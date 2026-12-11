@@ -1,5 +1,5 @@
 //! Cross-controller workbench coordination on [`super::AppModel`]: single-source-of-truth
-//! `Theme × ChromeStyle`, explicit `UiTheme` permission enforcement, sidebar visibility
+//! `Theme × WindowFrame × DockStyle`, explicit `UiTheme` permission enforcement, sidebar visibility
 //! contract, `ResetAppearance`, backup import/export, and settings synced to playback/updater.
 //! Single-controller workbench mutations live on [`crate::workbench::WorkbenchController`]
 //! via [`AppModel::workbench_mut`].
@@ -8,19 +8,19 @@ use std::fmt;
 use std::time::Instant;
 
 use iris_api::v2::ErrorCode;
-use iris_api::{DockMode, SidebarEntryPlacement, TitlebarMode, UiThemeSpec};
+use iris_api::{DockMode, TitlebarMode, UiThemeSpec};
 use iris_core::backup::{BackupError, BackupSelection};
 use iris_core::catalog::SidebarMode;
 use iris_core::player::Command;
 use iris_core::settings::{
-    AutoUpdateMode, ChromeStylePreference, FitWindowToVideoPreference, Hwdec, OnEof, OsdAnchor,
-    ResolvedChromeStyle, SubLang,
+    AutoUpdateMode, DockStyle, FitWindowToVideoPreference, Hwdec, OnEof, OsdAnchor, Settings,
+    SubLang, WindowFrame,
 };
 
 use super::AppModel;
 use crate::playback::{PlaybackActionOutcome, SessionPort};
 use crate::plugins::{
-    PluginBatchOutcome, PluginThemeOption, PluginThemeStatus, api_to_resolved_chrome_style,
+    PluginBatchOutcome, PluginThemeOption, PluginThemeStatus, theme_suggested_layout,
 };
 use crate::workbench::{BackupImportOutcome, WorkbenchDomainChanges};
 
@@ -39,21 +39,18 @@ impl fmt::Display for ThemeSelectError {
 
 impl std::error::Error for ThemeSelectError {}
 
-/// Single authoritative resolved window-shell layout configuration:
-/// `explicit user ChromeStylePreference > Auto + active theme.shell > active theme.preferred_chrome_style > Standard`.
-///
-/// Session-only hints (`sidebar_width`) never mutate `settings.conf`.
+/// Single authoritative window-shell configuration. Structure (frame, dock form, fit-to-video)
+/// comes only from user settings (directly or via a workspace preset); the active plugin theme
+/// contributes appearance only (`hide_dividers`, dock margin and capsule width).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EffectiveShellConfig {
-    pub chrome_style: ResolvedChromeStyle,
+    pub frame: WindowFrame,
+    pub dock_style: DockStyle,
     pub titlebar: TitlebarMode,
     pub dock: DockMode,
     pub hide_dividers: bool,
-    pub sidebar_entries: SidebarEntryPlacement,
     pub viewport_drag_window: bool,
     pub fit_window_to_video: bool,
-    /// Optional session-only sidebar width hint clamped to `160.0..=640.0`.
-    pub sidebar_width: Option<f32>,
     /// Floating dock max width: `Some(0.0)` = full-width, `Some(420.0..=1600.0)` = custom cap, `None` = default.
     pub floating_dock_max_width: Option<f32>,
     /// Outer margin around floating/hover dock clamped to `0.0..=48.0`.
@@ -61,151 +58,73 @@ pub struct EffectiveShellConfig {
 }
 
 impl EffectiveShellConfig {
-    /// Returns the baseline shell layout for a concrete [`ResolvedChromeStyle`] preset.
-    pub const fn preset(chrome_style: ResolvedChromeStyle) -> Self {
-        match chrome_style {
-            ResolvedChromeStyle::Standard | ResolvedChromeStyle::DualRow => Self {
-                chrome_style,
-                titlebar: TitlebarMode::Docked,
-                dock: DockMode::BottomHover,
-                hide_dividers: false,
-                sidebar_entries: SidebarEntryPlacement::Auto,
-                viewport_drag_window: false,
-                fit_window_to_video: false,
-                sidebar_width: None,
-                floating_dock_max_width: None,
-                dock_margin: None,
+    /// Returns the shell layout for a frame + dock pair with no theme appearance applied.
+    pub const fn preset(frame: WindowFrame, dock_style: DockStyle) -> Self {
+        let frameless = matches!(frame, WindowFrame::Frameless);
+        Self {
+            frame,
+            dock_style,
+            titlebar: if frameless {
+                TitlebarMode::Hidden
+            } else {
+                TitlebarMode::Docked
             },
-            ResolvedChromeStyle::Floating => Self {
-                chrome_style,
-                titlebar: TitlebarMode::OverlayHover,
-                dock: DockMode::FloatingAutoHide,
-                hide_dividers: false,
-                sidebar_entries: SidebarEntryPlacement::Auto,
-                viewport_drag_window: true,
-                fit_window_to_video: false,
-                sidebar_width: None,
-                floating_dock_max_width: None,
-                dock_margin: None,
+            dock: match dock_style {
+                DockStyle::Floating => DockMode::FloatingAutoHide,
+                DockStyle::Standard | DockStyle::DualRow => DockMode::BottomHover,
             },
-            ResolvedChromeStyle::Minimal => Self {
-                chrome_style,
-                titlebar: TitlebarMode::Hidden,
-                dock: DockMode::BottomHover,
-                hide_dividers: true,
-                sidebar_entries: SidebarEntryPlacement::Auto,
-                viewport_drag_window: true,
-                fit_window_to_video: false,
-                sidebar_width: None,
-                floating_dock_max_width: None,
-                dock_margin: None,
-            },
+            hide_dividers: frameless,
+            viewport_drag_window: frameless,
+            fit_window_to_video: false,
+            floating_dock_max_width: None,
+            dock_margin: None,
         }
     }
 
-    /// Resolves effective shell configuration with strict user-override precedence:
-    /// `explicit user ChromeStylePreference > Auto + theme.shell > theme.preferred_chrome_style > Standard`.
-    pub fn resolve(pref: ChromeStylePreference, theme: Option<&UiThemeSpec>) -> Self {
-        Self::resolve_from_hints(
-            pref,
-            theme.and_then(|t| t.preferred_chrome_style),
-            theme.and_then(|t| t.shell.as_ref()),
-        )
+    /// Resolves the shell from user settings plus the active theme's appearance hints.
+    /// Theme structure fields (`preferred_chrome_style`, `shell.titlebar` / `dock` /
+    /// `sidebar_entries` / `viewport_drag_window` / `fit_window_to_video` / `sidebar_width`) are
+    /// ignored here; see [`crate::theme_suggested_layout`].
+    pub fn resolve(settings: &Settings, theme: Option<&UiThemeSpec>) -> Self {
+        Self::resolve_from_hints(settings, theme.and_then(|t| t.shell.as_ref()))
     }
 
     pub(crate) fn resolve_from_hints(
-        pref: ChromeStylePreference,
-        preferred_chrome_style: Option<iris_api::ChromeStyle>,
+        settings: &Settings,
         shell: Option<&iris_api::UiShellSpec>,
     ) -> Self {
-        match pref {
-            ChromeStylePreference::Standard => Self::preset(ResolvedChromeStyle::Standard),
-            ChromeStylePreference::Floating => Self::preset(ResolvedChromeStyle::Floating),
-            ChromeStylePreference::DualRow => Self::preset(ResolvedChromeStyle::DualRow),
-            ChromeStylePreference::Minimal => Self::preset(ResolvedChromeStyle::Minimal),
-            ChromeStylePreference::Auto => {
-                let base_style = preferred_chrome_style
-                    .map(api_to_resolved_chrome_style)
-                    .unwrap_or(ResolvedChromeStyle::Standard);
-                let mut cfg = Self::preset(base_style);
-                if let Some(shell) = shell {
-                    if let Some(titlebar) = shell.titlebar {
-                        cfg.titlebar = titlebar;
-                    }
-                    if let Some(dock) = shell.dock {
-                        cfg.dock = match dock {
-                            // Bottom playback/status bar uses hover-to-reveal overlay semantics
-                            // with zero docked height across chrome styles; explicit Hidden stays hidden.
-                            DockMode::Docked => DockMode::BottomHover,
-                            other => other,
-                        };
-                    }
-                    if let Some(hide_dividers) = shell.hide_dividers {
-                        cfg.hide_dividers = hide_dividers;
-                    }
-                    if let Some(sidebar_entries) = shell.sidebar_entries {
-                        cfg.sidebar_entries = sidebar_entries;
-                    }
-                    if let Some(viewport_drag_window) = shell.viewport_drag_window {
-                        cfg.viewport_drag_window = viewport_drag_window;
-                    }
-                    if let Some(fit_window_to_video) = shell.fit_window_to_video {
-                        cfg.fit_window_to_video = fit_window_to_video;
-                    }
-                    cfg.sidebar_width = shell
-                        .sidebar_width
-                        .filter(|v| v.is_finite())
-                        .map(|v| v.clamp(160.0, 640.0));
-                    cfg.floating_dock_max_width = shell
-                        .floating_dock_max_width
-                        .filter(|v| v.is_finite() && *v >= 0.0)
-                        .map(|v| {
-                            if v == 0.0 {
-                                0.0
-                            } else {
-                                v.clamp(420.0, 1600.0)
-                            }
-                        });
-                    cfg.dock_margin = shell
-                        .dock_margin
-                        .filter(|v| v.is_finite())
-                        .map(|v| v.clamp(0.0, 48.0));
-                }
-                cfg
+        let mut cfg = Self::preset(settings.window_frame, settings.dock_style);
+        cfg.fit_window_to_video = settings.fit_window_to_video == FitWindowToVideoPreference::On;
+        if let Some(shell) = shell {
+            if let Some(hide_dividers) = shell.hide_dividers {
+                cfg.hide_dividers = hide_dividers;
             }
+            cfg.floating_dock_max_width = shell
+                .floating_dock_max_width
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| {
+                    if v == 0.0 {
+                        0.0
+                    } else {
+                        v.clamp(420.0, 1600.0)
+                    }
+                });
+            cfg.dock_margin = shell
+                .dock_margin
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.0, 48.0));
         }
+        cfg
     }
 
-    pub const fn with_fit_window_to_video(mut self, pref: FitWindowToVideoPreference) -> Self {
-        match pref {
-            FitWindowToVideoPreference::Auto => {}
-            FitWindowToVideoPreference::On => self.fit_window_to_video = true,
-            FitWindowToVideoPreference::Off => self.fit_window_to_video = false,
-        }
-        self
-    }
-
+    /// Sidebar view entries move into the sidebar when the titlebar that normally holds them is hidden.
     pub const fn shows_sidebar_entries(&self) -> bool {
-        matches!(
-            self.sidebar_entries,
-            SidebarEntryPlacement::Top | SidebarEntryPlacement::Bottom
-        ) || (matches!(self.sidebar_entries, SidebarEntryPlacement::Auto)
-            && matches!(self.titlebar, TitlebarMode::Hidden))
-    }
-
-    pub const fn sidebar_entries_at_top(&self) -> bool {
-        matches!(self.sidebar_entries, SidebarEntryPlacement::Top)
-    }
-
-    pub const fn sidebar_entries_at_bottom(&self) -> bool {
-        matches!(self.sidebar_entries, SidebarEntryPlacement::Bottom)
-            || (matches!(self.sidebar_entries, SidebarEntryPlacement::Auto)
-                && matches!(self.titlebar, TitlebarMode::Hidden))
+        matches!(self.titlebar, TitlebarMode::Hidden)
     }
 
     /// Returns `true` when the playback dock should keep its 2-row (`DualRow`) layout while visible.
     pub const fn dock_is_dual_row(&self) -> bool {
-        matches!(self.chrome_style, ResolvedChromeStyle::DualRow)
+        matches!(self.dock_style, DockStyle::DualRow)
     }
 
     /// Returns `true` when the bottom playback/status dock reveals on hover as a zero-height overlay.
@@ -238,39 +157,21 @@ impl<S> AppModel<S> {
             .active_theme_display_name(&self.workbench.settings.theme_id)
     }
 
-    /// Returns the `ChromeStyle` preferred by the currently active plugin theme, if any.
-    pub fn theme_preferred_chrome_style(&self) -> Option<ResolvedChromeStyle> {
-        self.plugins
-            .active_theme_summary()
-            .and_then(|t| t.preferred_chrome_style)
-            .map(api_to_resolved_chrome_style)
+    /// Window layout the active plugin theme recommends, if it declares one. Shown as a
+    /// suggestion only; themes never change the window structure.
+    pub fn theme_suggested_layout(&self) -> Option<(WindowFrame, DockStyle)> {
+        let summary = self.plugins.active_theme_summary()?;
+        theme_suggested_layout(summary.preferred_chrome_style, summary.shell.as_ref())
     }
 
-    /// Single authoritative resolution of the active host chrome style:
-    /// `User explicit ChromeStylePreference > Active plugin theme preferred_chrome_style > Standard`.
-    pub fn effective_chrome_style(&self) -> ResolvedChromeStyle {
-        match self.workbench.settings.chrome_style {
-            ChromeStylePreference::Standard => ResolvedChromeStyle::Standard,
-            ChromeStylePreference::Floating => ResolvedChromeStyle::Floating,
-            ChromeStylePreference::DualRow => ResolvedChromeStyle::DualRow,
-            ChromeStylePreference::Minimal => ResolvedChromeStyle::Minimal,
-            ChromeStylePreference::Auto => self
-                .theme_preferred_chrome_style()
-                .unwrap_or(ResolvedChromeStyle::Standard),
-        }
-    }
-
-    /// Single authoritative resolution of the active window shell layout configuration
-    /// combining user `chrome_style` preference, active plugin `theme.preferred_chrome_style`,
-    /// and declarative `theme.shell` overrides.
+    /// Single authoritative resolution of the active window shell configuration.
     pub fn effective_shell_config(&self) -> EffectiveShellConfig {
-        let summary = self.plugins.active_theme_summary();
         EffectiveShellConfig::resolve_from_hints(
-            self.workbench.settings.chrome_style,
-            summary.and_then(|t| t.preferred_chrome_style),
-            summary.and_then(|t| t.shell.as_ref()),
+            &self.workbench.settings,
+            self.plugins
+                .active_theme_summary()
+                .and_then(|t| t.shell.as_ref()),
         )
-        .with_fit_window_to_video(self.workbench.settings.fit_window_to_video)
     }
 
     /// Updates persisted `settings.fit_window_to_video` cleanly.
@@ -286,9 +187,23 @@ impl<S> AppModel<S> {
         self.workbench.settings.osd_anchor
     }
 
-    /// Updates persisted `settings.chrome_style` cleanly with no destructive side effects.
-    pub fn set_chrome_style(&mut self, pref: ChromeStylePreference) -> WorkbenchDomainChanges {
-        self.workbench.set_chrome_style(pref)
+    /// Updates persisted `settings.window_frame`.
+    pub fn set_window_frame(&mut self, frame: WindowFrame) -> WorkbenchDomainChanges {
+        self.workbench.set_window_frame(frame)
+    }
+
+    /// Updates persisted `settings.dock_style`.
+    pub fn set_dock_style(&mut self, style: DockStyle) -> WorkbenchDomainChanges {
+        self.workbench.set_dock_style(style)
+    }
+
+    /// Atomically updates persisted `settings.window_frame` and `settings.dock_style`.
+    pub fn set_window_layout(
+        &mut self,
+        frame: WindowFrame,
+        style: DockStyle,
+    ) -> WorkbenchDomainChanges {
+        self.workbench.set_window_layout(frame, style)
     }
 
     /// Updates persisted `settings.privacy_mode` cleanly.

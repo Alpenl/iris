@@ -24,8 +24,7 @@ use iris_core::player::{
     SessionEvent, Track, TrackKind,
 };
 use iris_core::settings::{
-    ChromeStylePreference, DEFAULT_UI_FONT_SCALE, Hwdec, OnEof, OsdAnchor, ResolvedChromeStyle,
-    Settings, SubLang,
+    DEFAULT_UI_FONT_SCALE, DockStyle, Hwdec, OnEof, OsdAnchor, Settings, SubLang, WindowFrame,
 };
 use iris_core::store::Store;
 use iris_core::vault::CredentialVault;
@@ -354,10 +353,10 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
         build_test_app_model(&dir, Rc::clone(&trace));
     let now = Instant::now();
 
-    // 1. Fresh defaults: sidebar starts closed, ChromeStyle is Auto -> Standard, OSD TopCenter.
+    // 1. Fresh defaults: sidebar starts closed, standard frame + dock, OSD TopCenter.
     assert!(!app.settings().directory_open);
-    assert_eq!(app.settings().chrome_style, ChromeStylePreference::Auto);
-    assert_eq!(app.effective_chrome_style(), ResolvedChromeStyle::Standard);
+    assert_eq!(app.settings().window_frame, WindowFrame::Standard);
+    assert_eq!(app.settings().dock_style, DockStyle::Standard);
     assert_eq!(app.effective_osd_anchor(), OsdAnchor::TopCenter);
     assert!(app.playback_mut().set_speed(1.25).error.is_none());
 
@@ -378,13 +377,14 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
 
     // 3. `ResetAppearance` restores Graphite defaults and keeps `WindowSession` healthy.
     let _ = app.set_theme_id("oled").expect("built-in theme");
-    let _ = app.set_chrome_style(ChromeStylePreference::Floating);
+    let _ = app.set_window_frame(WindowFrame::Frameless);
+    let _ = app.set_dock_style(DockStyle::Floating);
     let _ = app.workbench_mut().set_osd_anchor(OsdAnchor::BottomCenter);
     let _ = app.workbench_mut().toggle_always_on_top();
     let _ = app.workbench_mut().step_ui_font_scale(0.2);
     let _ = app.workbench_mut().set_ui_font("Inter");
     let _ = app.workbench_mut().set_mono_font("Fira Code");
-    assert_eq!(app.effective_chrome_style(), ResolvedChromeStyle::Floating);
+    assert_eq!(app.effective_shell_config().dock_style, DockStyle::Floating);
     assert_eq!(app.effective_osd_anchor(), OsdAnchor::BottomCenter);
 
     let reset = app.reset_appearance(now);
@@ -392,8 +392,8 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
     assert!(reset.workbench.layout_changed);
     assert_eq!(reset.workbench.always_on_top_changed, Some(false));
     assert_eq!(app.settings().theme_id, "graphite");
-    assert_eq!(app.settings().chrome_style, ChromeStylePreference::Auto);
-    assert_eq!(app.effective_chrome_style(), ResolvedChromeStyle::Standard);
+    assert_eq!(app.settings().window_frame, WindowFrame::Standard);
+    assert_eq!(app.settings().dock_style, DockStyle::Standard);
     assert_eq!(app.effective_osd_anchor(), OsdAnchor::TopCenter);
     assert!(!app.settings().always_on_top);
     assert!((app.settings().ui_font_scale - DEFAULT_UI_FONT_SCALE).abs() < 1e-6);
@@ -411,11 +411,8 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
         assert!(st_snap.favorite);
         assert_eq!(ui_snap.theme_id, "graphite");
         assert!(!ui_snap.directory_open);
-        assert_eq!(ui_snap.chrome_style_pref, ChromeStylePreference::Auto);
-        assert_eq!(
-            ui_snap.effective_chrome_style,
-            ResolvedChromeStyle::Standard
-        );
+        assert_eq!(ui_snap.window_frame, WindowFrame::Standard);
+        assert_eq!(ui_snap.dock_style, DockStyle::Standard);
         assert_eq!(
             ui_snap.sidebar_tabs,
             vec![SidebarMode::Playlist, SidebarMode::Browse]
@@ -930,7 +927,7 @@ fn install_plugin_with_grants(
 }
 
 #[test]
-fn effective_chrome_style_precedence_theme_permission_denial_and_reset_appearance() {
+fn theme_layout_is_only_a_suggestion_with_permission_denial_and_reset_appearance() {
     let dir = TempAppDir::new("theme-chrome");
     let trace = Rc::new(RefCell::new(Vec::new()));
     let (mut app, settings_file, _, _) = build_test_app_model(&dir, trace);
@@ -1011,10 +1008,9 @@ fn effective_chrome_style_precedence_theme_permission_denial_and_reset_appearanc
         PluginThemeStatus::PermissionDenied
     );
 
-    // 2. Auto ChromeStyle precedence: built-in theme -> Standard; plugin theme with hint -> Floating;
-    // plugin theme without hint -> Standard; explicit preference always overrides plugin theme.
-    assert_eq!(app.effective_chrome_style(), ResolvedChromeStyle::Standard);
-    assert_eq!(app.theme_preferred_chrome_style(), None);
+    // 2. Themes never change the window structure: a theme's layout hint is only a suggestion,
+    // and the effective frame + dock always follow the user's settings.
+    assert_eq!(app.theme_suggested_layout(), None);
 
     let wb = app
         .set_theme_id("plugin:demo.floating-theme")
@@ -1025,24 +1021,23 @@ fn effective_chrome_style_precedence_theme_permission_denial_and_reset_appearanc
         Some("Floating Amber")
     );
     assert_eq!(
-        app.theme_preferred_chrome_style(),
-        Some(ResolvedChromeStyle::Floating)
+        app.theme_suggested_layout(),
+        Some((WindowFrame::Frameless, DockStyle::Floating))
     );
-    assert_eq!(app.effective_chrome_style(), ResolvedChromeStyle::Floating);
+    let shell = app.effective_shell_config();
+    assert_eq!(shell.frame, WindowFrame::Standard);
+    assert_eq!(shell.dock_style, DockStyle::Standard);
 
-    let _ = app.set_chrome_style(ChromeStylePreference::Standard);
-    assert_eq!(app.effective_chrome_style(), ResolvedChromeStyle::Standard);
-    let _ = app.set_chrome_style(ChromeStylePreference::DualRow);
-    assert_eq!(app.effective_chrome_style(), ResolvedChromeStyle::DualRow);
-    let _ = app.set_chrome_style(ChromeStylePreference::Floating);
-    assert_eq!(app.effective_chrome_style(), ResolvedChromeStyle::Floating);
-    let _ = app.set_chrome_style(ChromeStylePreference::Auto);
-    assert_eq!(app.effective_chrome_style(), ResolvedChromeStyle::Floating);
+    let _ = app.set_dock_style(DockStyle::DualRow);
+    assert!(app.effective_shell_config().dock_is_dual_row());
+    let _ = app.set_window_frame(WindowFrame::Frameless);
+    assert_eq!(app.effective_shell_config().frame, WindowFrame::Frameless);
 
     app.set_theme_id("plugin:demo.plain-theme")
         .expect("plain theme switch succeeds");
-    assert_eq!(app.theme_preferred_chrome_style(), None);
-    assert_eq!(app.effective_chrome_style(), ResolvedChromeStyle::Standard);
+    assert_eq!(app.theme_suggested_layout(), None);
+    assert_eq!(app.effective_shell_config().frame, WindowFrame::Frameless);
+    assert!(app.effective_shell_config().dock_is_dual_row());
 
     // 3. Switching to an ungranted `UiTheme` plugin fails with `Denied`, preserving previous `theme_id`!
     app.set_theme_id("plugin:demo.floating-theme")
@@ -1058,13 +1053,13 @@ fn effective_chrome_style_precedence_theme_permission_denial_and_reset_appearanc
         "plugin:demo.floating-theme"
     );
     assert_eq!(
-        app.theme_preferred_chrome_style(),
-        Some(ResolvedChromeStyle::Floating)
+        app.theme_suggested_layout(),
+        Some((WindowFrame::Frameless, DockStyle::Floating))
     );
 
     // 4. `reset_appearance` disables UiTheme plugins, clears active plugin theme immediately,
     // and resets all appearance fields cleanly.
-    let _ = app.set_chrome_style(ChromeStylePreference::DualRow);
+    let _ = app.set_dock_style(DockStyle::DualRow);
     let _ = app.workbench_mut().set_osd_anchor(OsdAnchor::TopLeft);
     let _ = app.workbench_mut().toggle_always_on_top();
     let _ = app.workbench_mut().step_ui_font_scale(0.15);
@@ -1079,8 +1074,8 @@ fn effective_chrome_style_precedence_theme_permission_denial_and_reset_appearanc
     );
     assert!(app.active_plugin_theme().is_none());
     assert_eq!(app.settings().theme_id, "graphite");
-    assert_eq!(app.settings().chrome_style, ChromeStylePreference::Auto);
-    assert_eq!(app.effective_chrome_style(), ResolvedChromeStyle::Standard);
+    assert_eq!(app.settings().window_frame, WindowFrame::Standard);
+    assert_eq!(app.settings().dock_style, DockStyle::Standard);
     assert_eq!(app.effective_osd_anchor(), OsdAnchor::TopCenter);
     assert!(!app.settings().always_on_top);
     assert!((app.settings().ui_font_scale - DEFAULT_UI_FONT_SCALE).abs() < 1e-6);
@@ -1414,19 +1409,28 @@ fn play_queue_eof_auto_advances_across_orders_while_preserving_loop_file_and_sin
 }
 
 #[test]
-fn effective_shell_config_enforces_user_precedence_and_clamps_shell_metrics() {
+fn effective_shell_config_follows_settings_and_takes_only_appearance_from_theme() {
     use iris_api::{
         ChromeStyle, DockMode, SidebarEntryPlacement, TitlebarMode, UiShellSpec, UiThemeSpec,
     };
-    use iris_core::settings::{
-        ChromeStylePreference, FitWindowToVideoPreference, ResolvedChromeStyle,
-    };
+    use iris_core::settings::FitWindowToVideoPreference;
 
     use crate::EffectiveShellConfig;
 
-    // 1. Default Auto + no theme -> Standard preset (dock uses zero-height bottom hover overlay).
-    let default_cfg = EffectiveShellConfig::resolve(ChromeStylePreference::Auto, None);
-    assert_eq!(default_cfg.chrome_style, ResolvedChromeStyle::Standard);
+    let settings = |frame, dock, fit| Settings {
+        window_frame: frame,
+        dock_style: dock,
+        fit_window_to_video: fit,
+        ..Settings::default()
+    };
+    let std_settings = settings(
+        WindowFrame::Standard,
+        DockStyle::Standard,
+        FitWindowToVideoPreference::Off,
+    );
+
+    // 1. Defaults: titlebar docked, bottom hover dock, no drag, no fit.
+    let default_cfg = EffectiveShellConfig::resolve(&std_settings, None);
     assert_eq!(default_cfg.titlebar, TitlebarMode::Docked);
     assert_eq!(default_cfg.dock, DockMode::BottomHover);
     assert!(!default_cfg.dock_is_dual_row());
@@ -1436,52 +1440,35 @@ fn effective_shell_config_enforces_user_precedence_and_clamps_shell_metrics() {
     assert!(!default_cfg.fit_window_to_video);
     assert!(!default_cfg.shows_sidebar_entries());
 
-    // 1b. DualRow keeps 2-row dock layout identity while resolving to bottom hover overlay.
-    let dual_cfg = EffectiveShellConfig::resolve(ChromeStylePreference::DualRow, None);
-    assert_eq!(dual_cfg.chrome_style, ResolvedChromeStyle::DualRow);
-    assert_eq!(dual_cfg.titlebar, TitlebarMode::Docked);
-    assert_eq!(dual_cfg.dock, DockMode::BottomHover);
-    assert!(dual_cfg.dock_is_dual_row());
-    assert!(dual_cfg.dock_is_hover_overlay());
+    // 2. Frame and dock combine independently.
+    let dual = EffectiveShellConfig::resolve(
+        &settings(
+            WindowFrame::Frameless,
+            DockStyle::DualRow,
+            FitWindowToVideoPreference::On,
+        ),
+        None,
+    );
+    assert_eq!(dual.titlebar, TitlebarMode::Hidden);
+    assert!(dual.dock_is_dual_row());
+    assert!(dual.hide_dividers);
+    assert!(dual.viewport_drag_window);
+    assert!(dual.fit_window_to_video);
+    assert!(dual.shows_sidebar_entries());
+    let floating = EffectiveShellConfig::resolve(
+        &settings(
+            WindowFrame::Standard,
+            DockStyle::Floating,
+            FitWindowToVideoPreference::Off,
+        ),
+        None,
+    );
+    assert_eq!(floating.titlebar, TitlebarMode::Docked);
+    assert_eq!(floating.dock, DockMode::FloatingAutoHide);
 
-    // 1c. Floating resolves to floating auto-hide hover overlay.
-    let floating_cfg = EffectiveShellConfig::resolve(ChromeStylePreference::Floating, None);
-    assert_eq!(floating_cfg.chrome_style, ResolvedChromeStyle::Floating);
-    assert_eq!(floating_cfg.dock, DockMode::FloatingAutoHide);
-    assert!(floating_cfg.dock_is_hover_overlay());
-
-    // 1d. Legacy plugin `shell.dock = DockMode::Docked` normalizes to hover-to-reveal BottomHover.
-    let legacy_docked_theme = UiThemeSpec {
-        shell: Some(UiShellSpec {
-            dock: Some(DockMode::Docked),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let legacy_docked_cfg =
-        EffectiveShellConfig::resolve(ChromeStylePreference::Auto, Some(&legacy_docked_theme));
-    assert_eq!(legacy_docked_cfg.dock, DockMode::BottomHover);
-    assert!(legacy_docked_cfg.dock_is_hover_overlay());
-
-    // 2. Auto + Minimal preset without shell block applies Minimal defaults.
-    let minimal_theme = UiThemeSpec {
+    // 3. Theme structure fields are ignored; appearance fields apply and clamp.
+    let structural_theme = UiThemeSpec {
         preferred_chrome_style: Some(ChromeStyle::Minimal),
-        ..Default::default()
-    };
-    let minimal_cfg =
-        EffectiveShellConfig::resolve(ChromeStylePreference::Auto, Some(&minimal_theme));
-    assert_eq!(minimal_cfg.chrome_style, ResolvedChromeStyle::Minimal);
-    assert_eq!(minimal_cfg.titlebar, TitlebarMode::Hidden);
-    assert_eq!(minimal_cfg.dock, DockMode::BottomHover);
-    assert!(minimal_cfg.hide_dividers);
-    assert!(minimal_cfg.viewport_drag_window);
-    assert!(!minimal_cfg.fit_window_to_video);
-    assert!(minimal_cfg.shows_sidebar_entries());
-    assert!(minimal_cfg.sidebar_entries_at_bottom());
-
-    // 3. Auto + theme.shell overrides preset and clamps metrics cleanly.
-    let custom_shell_theme = UiThemeSpec {
-        preferred_chrome_style: Some(ChromeStyle::Floating),
         shell: Some(UiShellSpec {
             titlebar: Some(TitlebarMode::Hidden),
             dock: Some(DockMode::Hidden),
@@ -1489,81 +1476,34 @@ fn effective_shell_config_enforces_user_precedence_and_clamps_shell_metrics() {
             sidebar_entries: Some(SidebarEntryPlacement::Top),
             viewport_drag_window: Some(true),
             fit_window_to_video: Some(true),
-            sidebar_width: Some(900.0),           // clamps to 640
+            sidebar_width: Some(900.0),
             floating_dock_max_width: Some(200.0), // clamps to 420
             dock_margin: Some(99.0),              // clamps to 48
         }),
         ..Default::default()
     };
-    let custom_cfg =
-        EffectiveShellConfig::resolve(ChromeStylePreference::Auto, Some(&custom_shell_theme));
-    assert_eq!(custom_cfg.chrome_style, ResolvedChromeStyle::Floating);
-    assert_eq!(custom_cfg.titlebar, TitlebarMode::Hidden);
-    assert_eq!(custom_cfg.dock, DockMode::Hidden);
-    assert!(!custom_cfg.dock_is_hover_overlay());
-    assert!(custom_cfg.hide_dividers);
-    assert!(custom_cfg.fit_window_to_video);
-    assert!(custom_cfg.shows_sidebar_entries());
-    assert!(custom_cfg.sidebar_entries_at_top());
-    assert_eq!(custom_cfg.sidebar_width, Some(640.0));
-    assert_eq!(custom_cfg.floating_dock_max_width, Some(420.0));
-    assert_eq!(custom_cfg.dock_margin, Some(48.0));
+    let themed = EffectiveShellConfig::resolve(&std_settings, Some(&structural_theme));
+    assert_eq!(themed.titlebar, TitlebarMode::Docked);
+    assert_eq!(themed.dock, DockMode::BottomHover);
+    assert!(!themed.viewport_drag_window);
+    assert!(!themed.fit_window_to_video);
+    assert!(!themed.shows_sidebar_entries());
+    assert!(themed.hide_dividers);
+    assert_eq!(themed.floating_dock_max_width, Some(420.0));
+    assert_eq!(themed.dock_margin, Some(48.0));
 
-    // 4. `floating_dock_max_width: 0.0` is preserved as full-width; low bounds clamp cleanly; NaN ignored.
+    // 4. `floating_dock_max_width: 0.0` stays full-width; NaN margin is dropped.
     let zero_max_theme = UiThemeSpec {
         shell: Some(UiShellSpec {
-            sidebar_width: Some(80.0),          // clamps to 160
-            floating_dock_max_width: Some(0.0), // stays 0.0 (full width)
-            dock_margin: Some(f32::NAN),        // dropped to None
+            floating_dock_max_width: Some(0.0),
+            dock_margin: Some(f32::NAN),
             ..Default::default()
         }),
         ..Default::default()
     };
-    let zero_cfg =
-        EffectiveShellConfig::resolve(ChromeStylePreference::Auto, Some(&zero_max_theme));
-    assert_eq!(zero_cfg.sidebar_width, Some(160.0));
+    let zero_cfg = EffectiveShellConfig::resolve(&std_settings, Some(&zero_max_theme));
     assert_eq!(zero_cfg.floating_dock_max_width, Some(0.0));
     assert_eq!(zero_cfg.dock_margin, None);
-
-    // 5. Explicit user ChromeStylePreference ALWAYS overrides active plugin `theme.shell`.
-    let user_override =
-        EffectiveShellConfig::resolve(ChromeStylePreference::Standard, Some(&custom_shell_theme));
-    assert_eq!(
-        user_override,
-        EffectiveShellConfig::preset(ResolvedChromeStyle::Standard)
-    );
-
-    // 6. Explicit user FitWindowToVideoPreference overrides both presets and theme.shell.
-    assert!(
-        default_cfg
-            .with_fit_window_to_video(FitWindowToVideoPreference::On)
-            .fit_window_to_video
-    );
-    assert!(
-        minimal_cfg
-            .with_fit_window_to_video(FitWindowToVideoPreference::On)
-            .fit_window_to_video
-    );
-    assert!(
-        !minimal_cfg
-            .with_fit_window_to_video(FitWindowToVideoPreference::Off)
-            .fit_window_to_video
-    );
-    assert!(
-        !custom_cfg
-            .with_fit_window_to_video(FitWindowToVideoPreference::Off)
-            .fit_window_to_video
-    );
-    assert!(
-        !minimal_cfg
-            .with_fit_window_to_video(FitWindowToVideoPreference::Auto)
-            .fit_window_to_video
-    );
-    assert!(
-        custom_cfg
-            .with_fit_window_to_video(FitWindowToVideoPreference::Auto)
-            .fit_window_to_video
-    );
 }
 
 #[test]
@@ -1650,7 +1590,7 @@ fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_
     let _ = app.workbench_mut().set_seek_step(10.0);
     let _ = app.workbench_mut().set_directory_side(Side::Left);
     let _ = app.set_on_eof(OnEof::Pause);
-    let _ = app.set_chrome_style(ChromeStylePreference::Standard);
+    let _ = app.set_dock_style(DockStyle::Standard);
 
     // Install & approve the Bilibili preset plugin.
     let _ = app.review_plugin_package(pkg_path);
@@ -1671,13 +1611,14 @@ fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_
         "plugin preset must appear in unified catalog"
     );
 
-    // Switch into B站模式 -> applies theme, chrome_style, right sidebar, on_eof=Next, seek_step=5s.
+    // Switch into B站模式 -> applies theme, frameless + floating dock, right sidebar, on_eof=Next, seek_step=5s.
     let sw = app
         .switch_preset(&bili_preset_id, Some((1280., 800.)), now)
         .expect("switch to plugin preset");
     assert_eq!(sw.active_preset_id, bili_preset_id);
     assert_eq!(app.settings().theme_id, "plugin:community.bilibili");
-    assert_eq!(app.settings().chrome_style, ChromeStylePreference::Floating);
+    assert_eq!(app.settings().window_frame, WindowFrame::Frameless);
+    assert_eq!(app.settings().dock_style, DockStyle::Floating);
     assert_eq!(app.settings().directory_side, Side::Right);
     assert!(app.settings().directory_open);
     assert_eq!(app.settings().on_eof, OnEof::Next);
@@ -1703,7 +1644,7 @@ fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_
     assert_eq!(app.settings().seek_step, 10.0);
 
     // Save custom preset, tweak, update, rename, duplicate, and delete cleanly.
-    let _ = app.set_chrome_style(ChromeStylePreference::DualRow);
+    let _ = app.set_dock_style(DockStyle::DualRow);
     let saved = app
         .save_current_as_preset(
             "我的双行影院".into(),
@@ -2079,8 +2020,8 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
         .expect("select plugin baseline theme");
     assert!(app.active_plugin_theme().is_some());
     assert_eq!(
-        app.effective_chrome_style(),
-        iris_core::settings::ResolvedChromeStyle::Floating
+        app.theme_suggested_layout(),
+        Some((WindowFrame::Frameless, DockStyle::Floating))
     );
 
     // Install a plugin WITHOUT `ui_theme` permission so `select_theme` rejects it with
@@ -2139,8 +2080,8 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
         "fallback to valid plugin baseline theme must return its UiThemeSpec"
     );
     assert_eq!(
-        app.effective_chrome_style(),
-        iris_core::settings::ResolvedChromeStyle::Floating
+        app.theme_suggested_layout(),
+        Some((WindowFrame::Frameless, DockStyle::Floating))
     );
 
     // 4. Switching to a preset with `enable_plugins` + `open_source` targeting a disabled plugin

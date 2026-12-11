@@ -494,7 +494,8 @@ impl WorkbenchController {
             changes.layout_changed = true;
             changes.changed = true;
         }
-        if self.settings.chrome_style != merged.chrome_style
+        if self.settings.window_frame != merged.window_frame
+            || self.settings.dock_style != merged.dock_style
             || self.settings.fit_window_to_video != merged.fit_window_to_video
             || self.settings.directory_side != merged.directory_side
             || self.settings.directory_width != merged.directory_width

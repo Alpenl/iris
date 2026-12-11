@@ -7,6 +7,7 @@ use gpui::{Context, PathPromptOptions, Pixels, Point, Window};
 use iris_app::{ActiveSource, OpenOrigin};
 use iris_core::catalog::SidebarMode;
 use iris_core::library::Kind;
+use iris_core::settings::WindowFrame;
 
 use super::WindowShell;
 use super::actions::{
@@ -14,7 +15,8 @@ use super::actions::{
     JumpToTime, NewWindow, OpenCommandPalette, OpenFile, OpenFolder, OpenSettings, OpenStreamUrl,
     RefreshDirectory, RotateCcw, RotateCw, TakeScreenshot, ToggleAlwaysOnTop, ToggleDirectory,
     ToggleFavorite, ToggleFilmstrip, ToggleFullscreen, ToggleHFlip, ToggleImageSize, ToggleInfo,
-    TogglePrivacyMode, ToggleSearch, ToggleVFlip, TriggerPluginCommand, ZoomIn, ZoomOut,
+    TogglePrivacyMode, ToggleSearch, ToggleVFlip, ToggleWindowFrame, TriggerPluginCommand, ZoomIn,
+    ZoomOut,
 };
 use super::chrome::DirectoryPopup;
 use super::state::{BrowsePage, BuiltinDialog, EscapeStep};
@@ -193,6 +195,29 @@ impl WindowShell {
             },
             cx,
         );
+    }
+
+    pub(super) fn toggle_window_frame_action(
+        &mut self,
+        _: &ToggleWindowFrame,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.overlays.close_app_menu();
+        let had_hint = self.chrome.shown_minimal_sidebar_hint;
+        self.toggle_window_frame(Some(window), cx);
+        let frameless = self.settings().window_frame == WindowFrame::Frameless;
+        if had_hint || !frameless {
+            let loc = self.ui_locale();
+            self.show_toast(
+                if frameless {
+                    loc.pick("无边框窗口", "Frameless Window")
+                } else {
+                    loc.pick("标准窗口", "Standard Window")
+                },
+                cx,
+            );
+        }
     }
 
     pub(super) fn toggle_privacy_mode(

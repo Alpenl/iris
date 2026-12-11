@@ -8,7 +8,7 @@ use iris_core::keymap::KeymapScheme;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 use iris_core::player::{AspectMode, Session};
 #[cfg(any(debug_assertions, feature = "devtools"))]
-use iris_core::settings::{ChromeStylePreference, OnEof, ResolvedChromeStyle, Side};
+use iris_core::settings::{DockStyle, OnEof, Side, WindowFrame};
 #[cfg(any(debug_assertions, feature = "devtools"))]
 use iris_plugin_host::PluginInfo;
 
@@ -66,8 +66,8 @@ pub struct DebugUiSnapshot<'a> {
     pub queue_len: usize,
     pub keymap_scheme: KeymapScheme,
     pub theme_id: &'a str,
-    pub chrome_style_pref: ChromeStylePreference,
-    pub effective_chrome_style: ResolvedChromeStyle,
+    pub window_frame: WindowFrame,
+    pub dock_style: DockStyle,
     pub modal_open: bool,
     pub consent_open: bool,
     pub active_plugin_theme_loaded: bool,
@@ -139,8 +139,8 @@ impl<S: SessionPort> AppModel<S> {
             queue_len: self.catalog.queue().len(),
             keymap_scheme: self.workbench.keymap.scheme,
             theme_id: &s.theme_id,
-            chrome_style_pref: s.chrome_style,
-            effective_chrome_style: self.effective_chrome_style(),
+            window_frame: s.window_frame,
+            dock_style: s.dock_style,
             modal_open: self.plugins.active_modal().is_some(),
             consent_open: self.plugins.has_host_consent(),
             active_plugin_theme_loaded: self.plugins.active_theme().is_some(),

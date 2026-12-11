@@ -9,7 +9,7 @@ use gpui::{
 };
 use iris_core::library::Kind;
 use iris_core::player::format_time;
-use iris_core::settings::{ResolvedChromeStyle, Side};
+use iris_core::settings::{DockStyle, Side};
 
 use super::super::WindowShell;
 use super::super::actions::{ToggleFavorite, ToggleFullscreen, ToggleInfo};
@@ -116,7 +116,7 @@ impl DockVisibility {
         avail_w: f32,
         ui_scale: f32,
         kind: Kind,
-        style: ResolvedChromeStyle,
+        style: DockStyle,
     ) -> Self {
         Self::for_scaled_width_with_slots(
             avail_w,
@@ -131,7 +131,7 @@ impl DockVisibility {
         avail_w: f32,
         ui_scale: f32,
         kind: Kind,
-        style: ResolvedChromeStyle,
+        style: DockStyle,
         slots: DockSlotOccupancy,
     ) -> Self {
         let scale = if ui_scale.is_finite() {
@@ -151,14 +151,14 @@ impl DockVisibility {
     }
 
     #[cfg(test)]
-    pub(in crate::ui) fn for_width(avail_w: f32, kind: Kind, style: ResolvedChromeStyle) -> Self {
+    pub(in crate::ui) fn for_width(avail_w: f32, kind: Kind, style: DockStyle) -> Self {
         Self::for_width_with_slots(avail_w, kind, style, DockSlotOccupancy::WORST_CASE)
     }
 
     pub(in crate::ui) fn for_width_with_slots(
         avail_w: f32,
         kind: Kind,
-        style: ResolvedChromeStyle,
+        style: DockStyle,
         slots: DockSlotOccupancy,
     ) -> Self {
         let raw_w = if avail_w.is_finite() {
@@ -166,8 +166,8 @@ impl DockVisibility {
         } else {
             0.
         };
-        let floating = style == ResolvedChromeStyle::Floating;
-        let dual_row = style == ResolvedChromeStyle::DualRow;
+        let floating = style == DockStyle::Floating;
+        let dual_row = style == DockStyle::DualRow;
         // Gate plugin toolbar/status strictly on true geometric width (`raw_w`) so empty slots
         // never self-bootstrap plugin buttons onto a narrow dock and clip `More`/`Fullscreen`.
         let (show_plugin_status, show_plugin_toolbar) = match kind {
@@ -545,7 +545,7 @@ pub(super) fn render_floating_timeline_row(
 pub(super) fn render_dock_controls_row(
     model: &Entity<WindowShell>,
     kind: Kind,
-    style: ResolvedChromeStyle,
+    style: DockStyle,
     vis: DockVisibility,
     hide_dividers: bool,
     window: &Window,

@@ -4,22 +4,42 @@
 use std::collections::BTreeSet;
 
 use iris_api::v2::{Capability, Manifest};
-use iris_api::{ChromeStyle, UiThemeSpec};
+use iris_api::{ChromeStyle, DockMode, TitlebarMode, UiShellSpec, UiThemeSpec};
 use iris_core::locale::UiLocale;
-use iris_core::settings::ResolvedChromeStyle;
+use iris_core::settings::{DockStyle, WindowFrame};
 use iris_plugin_host::{PluginInfo, PluginRegistry, RegistryEntry, RegistryKind};
 
 use super::PluginController;
 use super::ports::PluginBatchOutcome;
 
-/// Maps a plugin-provided [`ChromeStyle`] hint to the host [`ResolvedChromeStyle`].
-pub const fn api_to_resolved_chrome_style(style: ChromeStyle) -> ResolvedChromeStyle {
-    match style {
-        ChromeStyle::Standard => ResolvedChromeStyle::Standard,
-        ChromeStyle::Floating => ResolvedChromeStyle::Floating,
-        ChromeStyle::DualRow => ResolvedChromeStyle::DualRow,
-        ChromeStyle::Minimal => ResolvedChromeStyle::Minimal,
+/// Window layout a plugin theme recommends through its legacy `preferred_chrome_style` /
+/// `shell` structure fields. Themes no longer apply these; the appearance page only offers
+/// them as a one-click suggestion. `None` when the theme declares no structure.
+pub fn theme_suggested_layout(
+    preferred: Option<ChromeStyle>,
+    shell: Option<&UiShellSpec>,
+) -> Option<(WindowFrame, DockStyle)> {
+    let mut layout = preferred.map(|style| match style {
+        ChromeStyle::Standard => (WindowFrame::Standard, DockStyle::Standard),
+        ChromeStyle::Floating => (WindowFrame::Frameless, DockStyle::Floating),
+        ChromeStyle::DualRow => (WindowFrame::Standard, DockStyle::DualRow),
+        ChromeStyle::Minimal => (WindowFrame::Frameless, DockStyle::Standard),
+    });
+    if let Some(shell) = shell {
+        if let Some(titlebar) = shell.titlebar {
+            let frame = match titlebar {
+                TitlebarMode::Docked => WindowFrame::Standard,
+                TitlebarMode::OverlayHover | TitlebarMode::Hidden => WindowFrame::Frameless,
+            };
+            layout.get_or_insert((frame, DockStyle::Standard)).0 = frame;
+        }
+        if shell.dock == Some(DockMode::FloatingAutoHide) {
+            layout
+                .get_or_insert((WindowFrame::Standard, DockStyle::Floating))
+                .1 = DockStyle::Floating;
+        }
     }
+    layout
 }
 
 /// Selectable plugin theme entry exposed to Settings -> Appearance and Command Palette.
@@ -30,7 +50,6 @@ pub struct PluginThemeOption {
     pub plugin_id: String,
     pub theme_id: String,
     pub display_name: String,
-    pub preferred_chrome_style: Option<ResolvedChromeStyle>,
 }
 
 /// Theme capability and permission status for an installed plugin card in Settings -> Plugins.
@@ -74,9 +93,6 @@ pub fn plugin_theme_options(plugins: &[PluginInfo]) -> Vec<PluginThemeOption> {
                 plugin_id: info.id.clone(),
                 theme_id: format!("plugin:{}", info.id),
                 display_name,
-                preferred_chrome_style: theme
-                    .preferred_chrome_style
-                    .map(api_to_resolved_chrome_style),
             })
         })
         .collect()
@@ -687,8 +703,6 @@ mod tests {
 
     #[test]
     fn plugin_theme_options_requires_both_declared_theme_and_ui_theme_grant() {
-        use iris_core::settings::ResolvedChromeStyle;
-
         let mk_theme_plugin = |id: &str, enabled: bool, has_theme: bool, granted_ui_theme: bool| {
             let grants: Vec<Capability> = if granted_ui_theme {
                 vec![Capability::UiTheme]
@@ -743,10 +757,6 @@ mod tests {
         assert_eq!(options[0].plugin_id, "good.theme");
         assert_eq!(options[0].theme_id, "plugin:good.theme");
         assert_eq!(options[0].display_name, "Theme good.theme");
-        assert_eq!(
-            options[0].preferred_chrome_style,
-            Some(ResolvedChromeStyle::Floating)
-        );
 
         assert_eq!(
             plugin_theme_status_for(&plugins[0], "plugin:good.theme"),
@@ -838,5 +848,34 @@ mod tests {
                 .collect();
             assert_eq!(actual, expected, "mismatch for query `{query}`");
         }
+    }
+
+    #[test]
+    fn theme_layout_hints_become_suggestions_not_structure() {
+        use iris_api::{ChromeStyle, DockMode, TitlebarMode, UiShellSpec};
+        use iris_core::settings::{DockStyle, WindowFrame};
+
+        assert_eq!(super::theme_suggested_layout(None, None), None);
+        assert_eq!(
+            super::theme_suggested_layout(Some(ChromeStyle::Minimal), None),
+            Some((WindowFrame::Frameless, DockStyle::Standard))
+        );
+        let shell = UiShellSpec {
+            titlebar: Some(TitlebarMode::OverlayHover),
+            dock: Some(DockMode::FloatingAutoHide),
+            ..UiShellSpec::default()
+        };
+        assert_eq!(
+            super::theme_suggested_layout(None, Some(&shell)),
+            Some((WindowFrame::Frameless, DockStyle::Floating))
+        );
+        let visual_only = UiShellSpec {
+            hide_dividers: Some(true),
+            ..UiShellSpec::default()
+        };
+        assert_eq!(
+            super::theme_suggested_layout(None, Some(&visual_only)),
+            None
+        );
     }
 }

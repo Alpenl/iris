@@ -373,8 +373,6 @@ impl WindowShell {
             auto_width: s.directory_width_auto,
             density: s.sidebar_row_density,
             ui_scale: s.ui_font_scale,
-            shell_width_hint: shell.sidebar_width,
-            shell_hint_overridden: self.chrome.sidebar_width_hint_overridden,
             ref_width,
             viewport_w: live_vw,
             floating,
@@ -388,26 +386,15 @@ impl WindowShell {
 
     pub(in crate::ui) fn effective_sidebar_width_for_fit(&self, ref_width: f32) -> f32 {
         let s = self.settings();
-        let shell = self.effective_shell_config();
         resolve_responsive_sidebar_width(SidebarWidthParams {
             custom_width: s.directory_width,
             auto_width: s.directory_width_auto,
             density: s.sidebar_row_density,
             ui_scale: s.ui_font_scale,
-            shell_width_hint: shell.sidebar_width,
-            shell_hint_overridden: self.chrome.sidebar_width_hint_overridden,
             ref_width,
             viewport_w: 0.0,
             floating: false,
         })
-    }
-
-    pub(in crate::ui) fn sync_shell_sidebar_width_hint(&mut self) {
-        let next_hint = self.effective_shell_config().sidebar_width;
-        if next_hint != self.chrome.last_shell_sidebar_width {
-            self.chrome.last_shell_sidebar_width = next_hint;
-            self.chrome.sidebar_width_hint_overridden = false;
-        }
     }
 
     #[inline]
@@ -465,7 +452,9 @@ mod tests {
     use gpui::{Bounds, point, px, size};
     use iris_api::{DockMode, SidebarEntryPlacement, TitlebarMode, UiShellSpec, UiThemeSpec};
     use iris_app::{EffectiveShellConfig, SidebarWidthParams, resolve_responsive_sidebar_width};
-    use iris_core::settings::{ChromeStylePreference, ResolvedChromeStyle, SidebarRowDensity};
+    use iris_core::settings::{
+        DockStyle, FitWindowToVideoPreference, Settings, SidebarRowDensity, WindowFrame,
+    };
 
     use super::{
         AppMenuVerticalAnchor, FloatingDockGeometry, compute_app_menu_placement,
@@ -477,7 +466,7 @@ mod tests {
 
     #[test]
     fn minimal_top_bar_requires_windowed_hidden_hover_and_title() {
-        let minimal = EffectiveShellConfig::preset(ResolvedChromeStyle::Minimal);
+        let minimal = EffectiveShellConfig::preset(WindowFrame::Frameless, DockStyle::Standard);
         let mut pres = resolve_shell_presentation(minimal, false, true, false);
         assert!(super::should_show_minimal_top_bar(pres, false, true, true));
         assert!(!super::should_show_minimal_top_bar(pres, true, true, true));
@@ -494,7 +483,7 @@ mod tests {
     #[test]
     fn minimal_shell_keeps_frameless_titlebar_and_reveals_window_controls_on_hover_or_any_sidebar()
     {
-        let minimal = EffectiveShellConfig::preset(ResolvedChromeStyle::Minimal);
+        let minimal = EffectiveShellConfig::preset(WindowFrame::Frameless, DockStyle::Standard);
         for (has_media, dir_open) in [(false, false), (false, true), (true, false), (true, true)] {
             let pres = resolve_shell_presentation(minimal, false, has_media, dir_open);
             assert!(!pres.docked_titlebar);
@@ -592,10 +581,9 @@ mod tests {
             exited, false, false, false, true
         ));
 
-        // Non-hidden modes never mount Minimal controls; Standard & DualRow resolve to edge-flush
-        // bottom-hover docks with zero docked height; Floating polls only while `overlay_titlebar_enabled`
-        // is active (sidebar closed during media playback).
-        let standard = EffectiveShellConfig::preset(ResolvedChromeStyle::Standard);
+        // Standard & DualRow resolve to edge-flush bottom-hover docks with docked titlebars;
+        // Floating dock combines orthogonally with Standard or Frameless windows.
+        let standard = EffectiveShellConfig::preset(WindowFrame::Standard, DockStyle::Standard);
         let std_pres = resolve_shell_presentation(standard, false, true, false);
         assert!(std_pres.dock_visible);
         assert!(std_pres.dock_floating);
@@ -612,7 +600,7 @@ mod tests {
         ));
         assert!(!should_poll_titlebar_hover(std_pres, true));
 
-        let dual_row = EffectiveShellConfig::preset(ResolvedChromeStyle::DualRow);
+        let dual_row = EffectiveShellConfig::preset(WindowFrame::Standard, DockStyle::DualRow);
         let dual_pres = resolve_shell_presentation(dual_row, false, true, false);
         assert!(dual_row.dock_is_dual_row());
         assert!(dual_row.dock_is_hover_overlay());
@@ -621,23 +609,23 @@ mod tests {
         assert!(dual_pres.dock_auto_hide);
         assert!(!dual_pres.floating_dock.capsule);
 
-        let floating = EffectiveShellConfig::preset(ResolvedChromeStyle::Floating);
-        let flt_overlay = resolve_shell_presentation(floating, false, true, false);
-        assert!(!should_show_minimal_window_controls(
-            flt_overlay,
-            false,
-            true,
-            true
-        ));
-        assert!(should_poll_titlebar_hover(flt_overlay, true));
-        assert!(!should_poll_titlebar_hover(flt_overlay, false));
-        let flt_docked = resolve_shell_presentation(floating, false, true, true);
-        assert!(!should_poll_titlebar_hover(flt_docked, true));
+        let frameless_floating =
+            EffectiveShellConfig::preset(WindowFrame::Frameless, DockStyle::Floating);
+        let flt_pres = resolve_shell_presentation(frameless_floating, false, true, false);
+        assert!(flt_pres.windowed_titlebar_hidden);
+        assert!(should_poll_titlebar_hover(flt_pres, true));
+        assert!(!should_poll_titlebar_hover(flt_pres, false));
+
+        let std_floating = EffectiveShellConfig::preset(WindowFrame::Standard, DockStyle::Floating);
+        let std_flt_pres = resolve_shell_presentation(std_floating, false, true, false);
+        assert!(std_flt_pres.docked_titlebar);
+        assert!(!std_flt_pres.windowed_titlebar_hidden);
+        assert!(!should_poll_titlebar_hover(std_flt_pres, true));
     }
 
     #[test]
     fn floating_and_dock_modes_respect_margins_max_width_and_hidden_dock() {
-        let floating = EffectiveShellConfig::preset(ResolvedChromeStyle::Floating);
+        let floating = EffectiveShellConfig::preset(WindowFrame::Frameless, DockStyle::Floating);
         let fg = resolve_floating_dock_geometry(floating);
         assert_eq!(
             fg,
@@ -652,19 +640,28 @@ mod tests {
             compute_dock_available_width(1440.0, false, false, 280.0, true, fg),
             FLOATING_DOCK_MAX_W
         );
-        // Floating overlay titlebar stays docked when sidebar is open or empty state.
-        assert!(resolve_shell_presentation(floating, false, false, false).docked_titlebar);
-        assert!(resolve_shell_presentation(floating, false, true, true).docked_titlebar);
-        assert!(resolve_shell_presentation(floating, false, true, false).overlay_titlebar_enabled);
+        // Frameless + Floating keeps titlebar hidden in both empty and open-sidebar states.
+        assert!(resolve_shell_presentation(floating, false, false, false).windowed_titlebar_hidden);
+        assert!(resolve_shell_presentation(floating, false, true, true).windowed_titlebar_hidden);
+        let std_floating = EffectiveShellConfig::preset(WindowFrame::Standard, DockStyle::Floating);
+        assert!(resolve_shell_presentation(std_floating, false, true, false).docked_titlebar);
 
-        // Edge-flush full-width override (`floating_dock_max_width: 0`, `dock_margin: 0`).
+        // Edge-flush full-width appearance override (`floating_dock_max_width: 0`, `dock_margin: 0`).
+        // Structure fields (`titlebar`, `dock`, `sidebar_entries`, `fit_window_to_video`, `sidebar_width`)
+        // in `theme.shell` are ignored; appearance hints apply to user settings.
+        let frameless_settings = Settings {
+            window_frame: WindowFrame::Frameless,
+            dock_style: DockStyle::Standard,
+            fit_window_to_video: FitWindowToVideoPreference::Off,
+            ..Settings::default()
+        };
         let custom_spec = UiThemeSpec {
             shell: Some(UiShellSpec {
-                titlebar: Some(TitlebarMode::Hidden),
-                dock: Some(DockMode::BottomHover),
-                hide_dividers: Some(true),
+                titlebar: Some(TitlebarMode::Docked),
+                dock: Some(DockMode::Hidden),
+                hide_dividers: Some(false),
                 sidebar_entries: Some(SidebarEntryPlacement::Top),
-                viewport_drag_window: Some(true),
+                viewport_drag_window: Some(false),
                 fit_window_to_video: Some(true),
                 sidebar_width: Some(240.0),
                 floating_dock_max_width: Some(0.0),
@@ -672,7 +669,12 @@ mod tests {
             }),
             ..Default::default()
         };
-        let custom = EffectiveShellConfig::resolve(ChromeStylePreference::Auto, Some(&custom_spec));
+        let custom = EffectiveShellConfig::resolve(&frameless_settings, Some(&custom_spec));
+        assert_eq!(custom.titlebar, TitlebarMode::Hidden);
+        assert_eq!(custom.dock, DockMode::BottomHover);
+        assert!(!custom.fit_window_to_video);
+        assert!(!custom.hide_dividers);
+        assert!(custom.viewport_drag_window);
         let cg = resolve_floating_dock_geometry(custom);
         assert_eq!(
             cg,
@@ -698,8 +700,8 @@ mod tests {
             }),
             ..Default::default()
         };
-        let cap_cfg =
-            EffectiveShellConfig::resolve(ChromeStylePreference::Auto, Some(&capsule_spec));
+        let std_settings = Settings::default();
+        let cap_cfg = EffectiveShellConfig::resolve(&std_settings, Some(&capsule_spec));
         let cap_g = resolve_floating_dock_geometry(cap_cfg);
         assert_eq!(cap_g.margin_bottom, 20.0);
         assert_eq!(cap_g.margin_x, 20.0);
@@ -711,15 +713,10 @@ mod tests {
         );
 
         // `DockMode::Hidden` suppresses dock cleanly in both windowed and fullscreen.
-        let hidden_spec = UiThemeSpec {
-            shell: Some(UiShellSpec {
-                dock: Some(DockMode::Hidden),
-                ..Default::default()
-            }),
-            ..Default::default()
+        let hidden_cfg = EffectiveShellConfig {
+            dock: DockMode::Hidden,
+            ..EffectiveShellConfig::preset(WindowFrame::Standard, DockStyle::Standard)
         };
-        let hidden_cfg =
-            EffectiveShellConfig::resolve(ChromeStylePreference::Auto, Some(&hidden_spec));
         for fs in [false, true] {
             let p = resolve_shell_presentation(hidden_cfg, fs, true, false);
             assert!(!p.dock_visible);
@@ -728,27 +725,21 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_width_hint_is_session_only_and_yields_to_user_override() {
-        let base = |custom: f32, auto: bool, hint: Option<f32>, overridden: bool, vw: f32| {
+    fn responsive_sidebar_width_uses_auto_and_custom_widths() {
+        let base = |custom: f32, auto: bool, vw: f32| {
             resolve_responsive_sidebar_width(SidebarWidthParams {
                 custom_width: custom,
                 auto_width: auto,
                 density: SidebarRowDensity::Compact,
                 ui_scale: 1.0,
-                shell_width_hint: hint,
-                shell_hint_overridden: overridden,
                 ref_width: vw,
                 viewport_w: vw,
                 floating: false,
             })
         };
-        assert_eq!(base(280.0, false, None, false, 1280.0), 280.0);
-        assert_eq!(base(280.0, true, None, false, 1280.0), 301.0);
-        assert_eq!(base(280.0, false, Some(220.0), false, 1280.0), 220.0);
-        assert_eq!(base(280.0, false, Some(100.0), false, 1280.0), 160.0);
-        assert_eq!(base(280.0, false, Some(999.0), false, 0.0), 640.0);
-        assert_eq!(base(310.0, false, Some(220.0), true, 1280.0), 310.0);
-        assert_eq!(base(280.0, false, Some(f32::NAN), false, 1280.0), 280.0);
+        assert_eq!(base(280.0, false, 1280.0), 280.0);
+        assert_eq!(base(280.0, true, 1280.0), 301.0);
+        assert_eq!(base(310.0, false, 1280.0), 310.0);
     }
 
     #[test]

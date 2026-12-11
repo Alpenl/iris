@@ -1,4 +1,4 @@
-//! Compact single-row sidebar fallback entry strip for hidden-titlebar (`Minimal`)
+//! Compact single-row sidebar fallback entry strip for hidden-titlebar (frameless)
 //! and explicit `sidebar_entries` (`Top` / `Bottom`) layouts.
 //!
 //! Hosts ONLY the missing titlebar app-level entries (`Pin`, `Settings`, conditional
@@ -10,7 +10,6 @@ use gpui::{
     Stateful, StatefulInteractiveElement, Styled, Window, WindowControlArea, canvas, div,
     prelude::FluentBuilder, px,
 };
-use iris_api::SidebarEntryPlacement;
 use iris_app::EffectiveShellConfig;
 
 use super::super::WindowShell;
@@ -31,19 +30,16 @@ use crate::theme::ThemeTokens;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SidebarEntriesPosition {
     Hidden,
-    Top,
     Bottom,
 }
 
 pub(super) fn resolve_sidebar_entries_position(
     shell: EffectiveShellConfig,
 ) -> SidebarEntriesPosition {
-    if !shell.shows_sidebar_entries() {
-        SidebarEntriesPosition::Hidden
-    } else if shell.sidebar_entries_at_top() {
-        SidebarEntriesPosition::Top
-    } else {
+    if shell.shows_sidebar_entries() {
         SidebarEntriesPosition::Bottom
+    } else {
+        SidebarEntriesPosition::Hidden
     }
 }
 
@@ -86,10 +82,7 @@ pub(in crate::ui) fn can_merge_entries_into_controls_header(
     control_h_sm: f32,
     control_h_md: f32,
 ) -> bool {
-    if !needs_controls_header
-        || !shell.shows_sidebar_entries()
-        || shell.sidebar_entries != SidebarEntryPlacement::Auto
-    {
+    if !needs_controls_header || !shell.shows_sidebar_entries() {
         return false;
     }
     if is_macos {
@@ -466,7 +459,6 @@ pub(super) fn should_show_sidebar_bottom_entries(
 
 pub(super) fn render_sidebar_entries(
     model: &Entity<WindowShell>,
-    at_top: bool,
     pinned_bottom: bool,
     floating: bool,
     sidebar_w: f32,
@@ -506,11 +498,7 @@ pub(super) fn render_sidebar_entries(
     let bar_slot = m.chrome.probes.sidebar_bottom_bounds.clone();
 
     div()
-        .id(if at_top {
-            "sidebar-entries-top"
-        } else {
-            "sidebar-entries-bottom"
-        })
+        .id("sidebar-entries-bottom")
         .w_full()
         .h(px(row_h))
         .pl(px(8.))
@@ -519,36 +507,30 @@ pub(super) fn render_sidebar_entries(
         .items_center()
         .gap(px(4.))
         .overflow_hidden()
-        .when(at_top, |d| {
-            d.flex_none()
-                .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
+        .when(pinned_bottom, |d| d.relative().flex_none())
+        .when(!pinned_bottom, |d| {
+            d.absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .bg(t.overlay)
+                .occlude()
         })
-        .when(!at_top, |d| {
-            d.when(pinned_bottom, |d| d.relative().flex_none())
-                .when(!pinned_bottom, |d| {
-                    d.absolute()
-                        .bottom_0()
-                        .left_0()
-                        .right_0()
-                        .bg(t.overlay)
-                        .occlude()
-                })
-                .border_t_1()
-                .border_color(if !hide_dividers {
-                    t.line_strong
-                } else {
-                    t.line
-                })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                .child(
-                    canvas(move |b, _, _| bar_slot.set(Some(b)), |_, _, _, _| {})
-                        .absolute()
-                        .inset_0()
-                        .size_full(),
-                )
+        .border_t_1()
+        .border_color(if !hide_dividers {
+            t.line_strong
+        } else {
+            t.line
         })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .child(
+            canvas(move |b, _, _| bar_slot.set(Some(b)), |_, _, _, _| {})
+                .absolute()
+                .inset_0()
+                .size_full(),
+        )
         .children(app_menu_btn)
         .children(presets_btn)
         .child(div().flex_1().min_w(px(0.)))
@@ -559,9 +541,8 @@ pub(super) fn render_sidebar_entries(
 
 #[cfg(test)]
 mod tests {
-    use iris_api::{SidebarEntryPlacement, TitlebarMode, UiShellSpec, UiThemeSpec};
     use iris_app::EffectiveShellConfig;
-    use iris_core::settings::{ChromeStylePreference, ResolvedChromeStyle};
+    use iris_core::settings::{DockStyle, WindowFrame};
 
     use super::{
         SidebarEntriesPosition, can_merge_entries_into_controls_header,
@@ -570,50 +551,20 @@ mod tests {
     };
 
     #[test]
-    fn sidebar_entries_position_respects_auto_top_bottom_and_hidden() {
+    fn sidebar_entries_show_at_bottom_only_without_titlebar() {
         assert_eq!(
             resolve_sidebar_entries_position(EffectiveShellConfig::preset(
-                ResolvedChromeStyle::Standard
+                WindowFrame::Standard,
+                DockStyle::Standard
             )),
             SidebarEntriesPosition::Hidden
         );
         assert_eq!(
             resolve_sidebar_entries_position(EffectiveShellConfig::preset(
-                ResolvedChromeStyle::Minimal
+                WindowFrame::Frameless,
+                DockStyle::Standard
             )),
             SidebarEntriesPosition::Bottom
-        );
-
-        let top_spec = UiThemeSpec {
-            shell: Some(UiShellSpec {
-                titlebar: Some(TitlebarMode::Docked),
-                sidebar_entries: Some(SidebarEntryPlacement::Top),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        assert_eq!(
-            resolve_sidebar_entries_position(EffectiveShellConfig::resolve(
-                ChromeStylePreference::Auto,
-                Some(&top_spec)
-            )),
-            SidebarEntriesPosition::Top
-        );
-
-        let hidden_spec = UiThemeSpec {
-            shell: Some(UiShellSpec {
-                titlebar: Some(TitlebarMode::Hidden),
-                sidebar_entries: Some(SidebarEntryPlacement::Hidden),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        assert_eq!(
-            resolve_sidebar_entries_position(EffectiveShellConfig::resolve(
-                ChromeStylePreference::Auto,
-                Some(&hidden_spec)
-            )),
-            SidebarEntriesPosition::Hidden
         );
     }
 
@@ -640,7 +591,7 @@ mod tests {
         assert!(mac_std + 20.0 + 3.0 * 24.0 + 16.0 <= 220.0 + 0.01);
         assert!(win_std + 20.0 + 4.0 * 24.0 + 20.0 <= 220.0 + 0.01);
 
-        let minimal = EffectiveShellConfig::preset(ResolvedChromeStyle::Minimal);
+        let minimal = EffectiveShellConfig::preset(WindowFrame::Frameless, DockStyle::Standard);
         // Windows right sidebar merges into top crown at >= 250px (1.0x, incl. 256px default) /
         // >= 274px (1.35x), falling back cleanly to the bottom strip on narrower widths without
         // colliding with `minimal-win-controls`.
@@ -736,7 +687,7 @@ mod tests {
         ));
         assert!(!should_show_sidebar_bottom_entries(
             false,
-            SidebarEntriesPosition::Top,
+            SidebarEntriesPosition::Hidden,
             false,
             "plugin:hongguo:binge-16-9",
             false,

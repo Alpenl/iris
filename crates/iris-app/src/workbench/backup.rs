@@ -240,7 +240,7 @@ mod tests {
     use iris_core::bookmarks::{LocationStore, PinnedBookmark};
     use iris_core::keymap::KeymapScheme;
     use iris_core::media_uri::MediaUri;
-    use iris_core::settings::ChromeStylePreference;
+    use iris_core::settings::WindowFrame;
 
     use crate::workbench::StartupWorkbench;
 
@@ -266,7 +266,7 @@ mod tests {
         )
         .workbench;
         let _ = src.set_theme_id("daylight");
-        let _ = src.set_chrome_style(ChromeStylePreference::Floating);
+        let _ = src.set_window_frame(WindowFrame::Frameless);
         let _ = src.set_keymap_scheme(KeymapScheme::Iina);
         let bookmarks = vec![PinnedBookmark {
             id: "bm-1".into(),
@@ -300,10 +300,7 @@ mod tests {
         assert_eq!(err, BackupError::WriteBlocked(vec!["keymap.json"]));
         // Zero mutation on any other store either!
         assert_eq!(blocked_wb.settings().theme_id, "graphite");
-        assert_eq!(
-            blocked_wb.settings().chrome_style,
-            ChromeStylePreference::Auto
-        );
+        assert_eq!(blocked_wb.settings().window_frame, WindowFrame::Standard);
         assert!(blocked_loc.bookmarks.is_empty());
         assert_eq!(
             std::fs::read_to_string(blocked_dir.join("keymap.json")).unwrap(),
@@ -352,10 +349,7 @@ mod tests {
         assert!(outcome.workbench.theme_changed);
         assert!(outcome.workbench.keymap_changed);
         assert_eq!(dst_wb.settings().theme_id, "daylight");
-        assert_eq!(
-            dst_wb.settings().chrome_style,
-            ChromeStylePreference::Floating
-        );
+        assert_eq!(dst_wb.settings().window_frame, WindowFrame::Frameless);
         assert_eq!(dst_wb.keymap().scheme, KeymapScheme::Iina);
         assert_eq!(dst_loc.bookmarks.len(), 1);
 
@@ -374,7 +368,7 @@ mod tests {
         )
         .workbench;
         let _ = src.set_theme_id("daylight");
-        let _ = src.set_chrome_style(ChromeStylePreference::Floating);
+        let _ = src.set_window_frame(WindowFrame::Frameless);
         let _ = src.set_keymap_scheme(KeymapScheme::Iina);
         let incoming_bookmarks = vec![PinnedBookmark {
             id: "bm-imported".into(),
@@ -413,7 +407,7 @@ mod tests {
             .expect_err("keymap disk-write failure must return BackupError::Io");
         assert!(matches!(err, BackupError::Io(_)));
         assert_eq!(wb_km.settings().theme_id, "nord");
-        assert_eq!(wb_km.settings().chrome_style, ChromeStylePreference::Auto);
+        assert_eq!(wb_km.settings().window_frame, WindowFrame::Standard);
         assert_eq!(wb_km.keymap().scheme, KeymapScheme::MpvClassic);
         assert_eq!(loc_km.bookmarks, vec![kept_bm.clone()]);
         // Rolled-back settings.conf on disk still matches prior settings.
@@ -443,7 +437,7 @@ mod tests {
             .expect_err("locations disk-write failure must return BackupError::Io");
         assert!(matches!(err, BackupError::Io(_)));
         assert_eq!(wb_loc.settings().theme_id, "nord");
-        assert_eq!(wb_loc.settings().chrome_style, ChromeStylePreference::Auto);
+        assert_eq!(wb_loc.settings().window_frame, WindowFrame::Standard);
         assert_eq!(wb_loc.keymap().scheme, KeymapScheme::MpvClassic);
         assert_eq!(loc_fail.bookmarks, vec![kept_bm]);
         // Earlier settings.conf and keymap.json disk writes are rolled back to prior values.

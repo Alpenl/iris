@@ -1,7 +1,7 @@
 //! Sparse `1B+` workspace presets (`LayoutPatch`, `PlaybackPatch`, `PluginPatch`)
 //! and reversible personal-baseline runtime (`PresetRuntime`).
 //!
-//! Aligned with `Theme × ChromeStylePreference × FitWindowToVideoPreference`:
+//! Aligned with `Theme × WindowFrame × DockStyle × FitWindowToVideoPreference`:
 //! supports built-in presets, persisted user custom presets (`presets.json`,
 //! Fail-Closed), and runtime plugin-contributed presets via unified
 //! `WorkspacePreset` evaluation without depending on `iris-api`.
@@ -16,12 +16,12 @@ use crate::catalog::SidebarMode;
 use crate::fs_util;
 use crate::player::AspectMode;
 use crate::settings::{
-    AssOverride, AudioChannelsMode, AudioEqPreset, ChromeStylePreference, DEFAULT_DIRECTORY_WIDTH,
-    DEFAULT_UI_FONT_SCALE, DeinterlaceMode, FitWindowToVideoPreference, MAX_DIRECTORY_WIDTH,
-    MAX_SPEED, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_POS, MAX_SUB_SCALE,
-    MAX_SUB_SHADOW_OFFSET, MAX_UI_FONT_SCALE, MIN_DIRECTORY_WIDTH, MIN_SPEED, MIN_SUB_BACK_OPACITY,
-    MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET, MIN_UI_FONT_SCALE,
-    OnEof, OsdAnchor, PhotoDefault, Settings, Side, sanitize_sub_font,
+    AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_DIRECTORY_WIDTH, DEFAULT_UI_FONT_SCALE,
+    DeinterlaceMode, DockStyle, FitWindowToVideoPreference, MAX_DIRECTORY_WIDTH, MAX_SPEED,
+    MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_POS, MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET,
+    MAX_UI_FONT_SCALE, MIN_DIRECTORY_WIDTH, MIN_SPEED, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE,
+    MIN_SUB_POS, MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET, MIN_UI_FONT_SCALE, OnEof, OsdAnchor,
+    PhotoDefault, Settings, Side, WindowFrame, legacy_chrome_style, sanitize_sub_font,
 };
 
 pub use runtime::PresetRuntime;
@@ -94,7 +94,8 @@ pub enum PresetOrigin {
 #[serde(default)]
 pub struct LayoutPatch {
     pub theme_id: Option<String>,
-    pub chrome_style: Option<ChromeStylePreference>,
+    pub window_frame: Option<WindowFrame>,
+    pub dock_style: Option<DockStyle>,
     pub fit_window_to_video: Option<FitWindowToVideoPreference>,
     pub directory_side: Option<Side>,
     pub directory_width: Option<f32>,
@@ -257,7 +258,7 @@ def_preset_bits! {
     (4, ON_TOP, |a, b| a.always_on_top == b.always_on_top, |d, s| d.always_on_top = s.always_on_top),
     (5, FILMSTRIP, |a, b| a.photo_filmstrip == b.photo_filmstrip, |d, s| d.photo_filmstrip = s.photo_filmstrip),
     (6, THEME, |a, b| a.theme_id == b.theme_id, |d, s| d.theme_id.clone_from(&s.theme_id)),
-    (7, CHROME_STYLE, |a, b| a.chrome_style == b.chrome_style, |d, s| d.chrome_style = s.chrome_style),
+    (7, WINDOW_FRAME, |a, b| a.window_frame == b.window_frame, |d, s| d.window_frame = s.window_frame),
     (8, FIT_WINDOW, |a, b| a.fit_window_to_video == b.fit_window_to_video, |d, s| d.fit_window_to_video = s.fit_window_to_video),
     (9, OSD_ANCHOR, |a, b| a.osd_anchor == b.osd_anchor, |d, s| d.osd_anchor = s.osd_anchor),
     (10, UI_FONT_SCALE, |a, b| (a.ui_font_scale - b.ui_font_scale).abs() <= 0.005, |d, s| d.ui_font_scale = s.ui_font_scale),
@@ -278,6 +279,7 @@ def_preset_bits! {
     (25, AUDIO_PITCH, |a, b| a.audio_pitch_correction == b.audio_pitch_correction, |d, s| d.audio_pitch_correction = s.audio_pitch_correction),
     (26, PHOTO_DEFAULT, |a, b| a.photo_default == b.photo_default, |d, s| d.photo_default = s.photo_default),
     (27, SINGLE_CLICK_PAUSE, |a, b| a.single_click_pause == b.single_click_pause, |d, s| d.single_click_pause = s.single_click_pause),
+    (28, DOCK_STYLE, |a, b| a.dock_style == b.dock_style, |d, s| d.dock_style = s.dock_style),
 }
 
 pub(super) fn set_plugin_disabled(list: &mut Vec<String>, id: &str, disabled: bool) {
@@ -528,11 +530,12 @@ impl PresetManager {
             WorkspacePreset {
                 id: "cinema".into(),
                 name: "沉浸观影".into(),
-                description: "纯黑 OLED 主题 · 悬浮底栏 · 收起侧栏".into(),
+                description: "纯黑 OLED 主题 · 无边框 · 悬浮胶囊控制栏 · 收起侧栏".into(),
                 origin: PresetOrigin::Builtin,
                 layout: Some(LayoutPatch {
                     theme_id: Some("oled".into()),
-                    chrome_style: Some(ChromeStylePreference::Floating),
+                    window_frame: Some(WindowFrame::Frameless),
+                    dock_style: Some(DockStyle::Floating),
                     directory_open: Some(false),
                     osd_anchor: Some(OsdAnchor::TopCenter),
                     ..Default::default()
@@ -546,11 +549,12 @@ impl PresetManager {
             },
             WorkspacePreset {
                 id: "minimal".into(),
-                name: "极简无边框".into(),
-                description: "隐藏标题栏 · 底部悬停控制 · 无边框沉浸视口".into(),
+                name: "无边框".into(),
+                description: "隐藏标题栏 · 拖动画面移动窗口 · 收起侧栏".into(),
                 origin: PresetOrigin::Builtin,
                 layout: Some(LayoutPatch {
-                    chrome_style: Some(ChromeStylePreference::Minimal),
+                    window_frame: Some(WindowFrame::Frameless),
+                    dock_style: Some(DockStyle::Standard),
                     directory_open: Some(false),
                     ..Default::default()
                 }),
@@ -581,7 +585,8 @@ impl PresetManager {
                 description: "640×360 无边框窗口置顶 · 贴合画面比例".into(),
                 origin: PresetOrigin::Builtin,
                 layout: Some(LayoutPatch {
-                    chrome_style: Some(ChromeStylePreference::Minimal),
+                    window_frame: Some(WindowFrame::Frameless),
+                    dock_style: Some(DockStyle::Standard),
                     fit_window_to_video: Some(FitWindowToVideoPreference::On),
                     directory_open: Some(false),
                     always_on_top: Some(true),
@@ -656,7 +661,8 @@ impl PresetManager {
             let mut lp = LayoutPatch::default();
             if scope.layout {
                 lp.theme_id = Some(active.theme_id.clone());
-                lp.chrome_style = Some(active.chrome_style);
+                lp.window_frame = Some(active.window_frame);
+                lp.dock_style = Some(active.dock_style);
                 lp.fit_window_to_video = Some(active.fit_window_to_video);
                 lp.directory_side = Some(active.directory_side);
                 lp.directory_width = (!active.directory_width_auto).then(|| {
@@ -937,29 +943,35 @@ pub fn validate_custom_presets_list(
     Ok(out)
 }
 
-/// Parses `presets.json`, migrating retired legacy layout keys (`hide_titlebar` / `floating_dock`)
-/// into `chrome_style` when `chrome_style` is absent so pre-A1+B2 files load with zero errors.
+/// Parses `presets.json`, migrating retired layout keys (`chrome_style`, and the older
+/// `hide_titlebar` / `floating_dock`) into `window_frame` + `dock_style` when both new keys are
+/// absent, so files written by earlier versions load with zero errors.
 fn parse_persisted_custom_presets(bytes: &[u8]) -> Result<Vec<WorkspacePreset>, String> {
     let raw_items: Vec<serde_json::Value> =
         crate::bounded_json::decode(bytes, MAX_PRESETS_FILE_BYTES).map_err(|e| e.to_string())?;
     let mut out = Vec::with_capacity(raw_items.len());
     for item in raw_items {
-        let legacy_chrome = item.get("layout").and_then(|layout| {
-            if layout.get("chrome_style").is_some_and(|v| !v.is_null()) {
+        let legacy = item.get("layout").and_then(|layout| {
+            let set = |k: &str| layout.get(k).is_some_and(|v| !v.is_null());
+            if set("window_frame") || set("dock_style") {
                 return None;
             }
+            if let Some(name) = layout.get("chrome_style").and_then(|v| v.as_str()) {
+                return legacy_chrome_style(name);
+            }
             if layout.get("hide_titlebar").and_then(|v| v.as_bool()) == Some(true) {
-                Some(ChromeStylePreference::Minimal)
+                legacy_chrome_style("minimal")
             } else if layout.get("floating_dock").and_then(|v| v.as_bool()) == Some(true) {
-                Some(ChromeStylePreference::Floating)
+                legacy_chrome_style("floating")
             } else {
                 None
             }
         });
         let mut preset: WorkspacePreset =
             serde_json::from_value(item).map_err(|e| e.to_string())?;
-        if let (Some(style), Some(layout)) = (legacy_chrome, preset.layout.as_mut()) {
-            layout.chrome_style = Some(style);
+        if let (Some((frame, dock)), Some(layout)) = (legacy, preset.layout.as_mut()) {
+            layout.window_frame = Some(frame);
+            layout.dock_style = Some(dock);
         }
         out.push(preset);
     }
@@ -985,9 +997,8 @@ mod tests {
     use crate::catalog::SidebarMode;
     use crate::player::AspectMode;
     use crate::settings::{
-        AssOverride, AudioChannelsMode, AudioEqPreset, ChromeStylePreference,
-        DEFAULT_DIRECTORY_WIDTH, DeinterlaceMode, FitWindowToVideoPreference, OnEof, Settings,
-        Side,
+        AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_DIRECTORY_WIDTH, DeinterlaceMode,
+        DockStyle, FitWindowToVideoPreference, OnEof, Settings, Side, WindowFrame,
     };
     use crate::test_util::TestDir;
 
@@ -1041,6 +1052,11 @@ mod tests {
                     "id": "old-frameless",
                     "name": "Old Frameless",
                     "layout": { "hide_titlebar": true }
+                },
+                {
+                    "id": "old-chrome-style",
+                    "name": "Old Chrome Style",
+                    "layout": { "chrome_style": "dual_row", "fit_window_to_video": "auto" }
                 }
             ]"#,
         )
@@ -1050,8 +1066,8 @@ mod tests {
         assert!(!mgr.is_write_blocked());
         let builtin_minimal = mgr.get("minimal").expect("builtin minimal preset");
         assert_eq!(
-            builtin_minimal.layout.as_ref().unwrap().chrome_style,
-            Some(ChromeStylePreference::Minimal)
+            builtin_minimal.layout.as_ref().unwrap().window_frame,
+            Some(WindowFrame::Frameless)
         );
         assert_eq!(
             builtin_minimal.layout.as_ref().unwrap().fit_window_to_video,
@@ -1060,14 +1076,32 @@ mod tests {
         let theater = mgr.get("old-theater").expect("loaded old-theater");
         assert!(theater.is_custom());
         assert_eq!(
-            theater.layout.as_ref().unwrap().chrome_style,
-            Some(ChromeStylePreference::Floating)
+            theater.layout.as_ref().unwrap().window_frame,
+            Some(WindowFrame::Frameless)
+        );
+        assert_eq!(
+            theater.layout.as_ref().unwrap().dock_style,
+            Some(DockStyle::Floating)
         );
         assert_eq!(theater.playback.as_ref().unwrap().speed, Some(1.25));
         let frameless = mgr.get("old-frameless").expect("loaded old-frameless");
         assert_eq!(
-            frameless.layout.as_ref().unwrap().chrome_style,
-            Some(ChromeStylePreference::Minimal)
+            frameless.layout.as_ref().unwrap().window_frame,
+            Some(WindowFrame::Frameless)
+        );
+        assert_eq!(
+            frameless.layout.as_ref().unwrap().dock_style,
+            Some(DockStyle::Standard)
+        );
+        let retired = mgr
+            .get("old-chrome-style")
+            .expect("loaded old-chrome-style");
+        let layout = retired.layout.as_ref().unwrap();
+        assert_eq!(layout.window_frame, Some(WindowFrame::Standard));
+        assert_eq!(layout.dock_style, Some(DockStyle::DualRow));
+        assert_eq!(
+            layout.fit_window_to_video,
+            Some(FitWindowToVideoPreference::Off)
         );
     }
 
@@ -1077,7 +1111,7 @@ mod tests {
         let settings_path = dir.join("settings.conf");
         let mut settings = Settings {
             theme_id: "graphite".into(),
-            chrome_style: ChromeStylePreference::Standard,
+            window_frame: WindowFrame::Standard,
             fit_window_to_video: FitWindowToVideoPreference::Off,
             directory_side: Side::Left,
             directory_open: true,
@@ -1113,7 +1147,8 @@ mod tests {
             },
             layout: Some(LayoutPatch {
                 theme_id: Some("plugin:community.bilibili".into()),
-                chrome_style: Some(ChromeStylePreference::Floating),
+                window_frame: Some(WindowFrame::Frameless),
+                dock_style: Some(DockStyle::Floating),
                 directory_side: Some(Side::Right),
                 directory_width: Some(360.0),
                 directory_open: Some(true),
@@ -1142,7 +1177,8 @@ mod tests {
         let tr = rt.switch_to_preset(&bili_id, Some(&bili), &mut settings, cur_layout);
         assert_eq!(settings.active_preset, bili_id);
         assert_eq!(settings.theme_id, "plugin:community.bilibili");
-        assert_eq!(settings.chrome_style, ChromeStylePreference::Floating);
+        assert_eq!(settings.window_frame, WindowFrame::Frameless);
+        assert_eq!(settings.dock_style, DockStyle::Floating);
         assert_eq!(settings.directory_side, Side::Right);
         assert_eq!(settings.directory_width, 360.0);
         assert!(!settings.directory_width_auto);
@@ -1187,7 +1223,8 @@ mod tests {
         );
         assert_eq!(settings.active_preset, "default");
         assert_eq!(settings.theme_id, "graphite");
-        assert_eq!(settings.chrome_style, ChromeStylePreference::Standard);
+        assert_eq!(settings.window_frame, WindowFrame::Standard);
+        assert_eq!(settings.dock_style, DockStyle::Standard);
         assert_eq!(settings.directory_side, Side::Left);
         assert_eq!(settings.directory_width, DEFAULT_DIRECTORY_WIDTH);
         assert!(settings.directory_width_auto);

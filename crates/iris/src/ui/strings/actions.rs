@@ -147,6 +147,7 @@ pub(crate) fn action_title(locale: UiLocale, id: &str) -> &'static str {
         "toggle_fullscreen" => locale.pick("切换全屏", "Toggle Fullscreen"),
         "cycle_window_size" => locale.pick("循环切换窗口大小", "Cycle Window Size"),
         "toggle_always_on_top" => locale.pick("切换窗口置顶", "Toggle Always on Top"),
+        "toggle_window_frame" => locale.pick("切换无边框窗口", "Toggle Frameless Window"),
         "toggle_info" => media_info_label(locale),
         "cycle_preset" => locale.pick("循环切换工作区预设", "Cycle Workspace Preset"),
         "toggle_privacy_mode" => locale.pick("切换隐私模式", "Toggle Privacy Mode"),
@@ -231,6 +232,9 @@ pub(in crate::ui) fn action_search_keywords(id: &str) -> &'static str {
             "window size cycle default custom fullscreen enter ck chuangkou daxiao quanping huiche"
         }
         "toggle_always_on_top" => "pin always on top zd zhiding",
+        "toggle_window_frame" => {
+            "frameless borderless window frame titlebar wbk wubiankuang wubiaotilan chuangkou"
+        }
         "toggle_info" => "info stats media codec fps xq xiangqing tongji",
         "cycle_preset" => "preset workspace mode layout cycle ys yushe gongzuoqu moshi",
         "toggle_privacy_mode" => "privacy incognito private history clear ys yinsi wuhen lishi",

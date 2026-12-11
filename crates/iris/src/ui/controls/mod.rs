@@ -1,5 +1,5 @@
 //! Calm host playback dock (`render_dock`): hidden on empty state, typed media transport
-//! bound cleanly to [`ResolvedChromeStyle`] (`Standard`, `DualRow`, `Floating`), plus volume bar.
+//! bound cleanly to [`DockStyle`] (`Standard`, `DualRow`, `Floating`), plus volume bar.
 
 mod dock;
 mod fields;
@@ -14,7 +14,7 @@ use gpui::{
     div, prelude::FluentBuilder, px,
 };
 use iris_core::library::Kind;
-use iris_core::settings::ResolvedChromeStyle;
+use iris_core::settings::DockStyle;
 
 pub(in crate::ui) use dock::{DockOverflowControl, DockSlotOccupancy, DockVisibility};
 #[cfg(test)]
@@ -52,12 +52,8 @@ pub(super) const fn dock_row_pad_x(compact: bool) -> f32 {
     if compact { 8. } else { 10. }
 }
 
-pub(super) fn dock_uses_floating_timeline(style: ResolvedChromeStyle, dock_floating: bool) -> bool {
-    dock_floating
-        || matches!(
-            style,
-            ResolvedChromeStyle::Floating | ResolvedChromeStyle::Minimal
-        )
+pub(super) fn dock_uses_floating_timeline(style: DockStyle, dock_floating: bool) -> bool {
+    dock_floating || style == DockStyle::Floating
 }
 
 pub(super) fn dock_sep(compact: bool, hide_dividers: bool, t: ThemeTokens) -> Div {
@@ -117,7 +113,7 @@ impl WindowShell {
             return base;
         }
         let shell = self.effective_shell_config();
-        let style = shell.chrome_style;
+        let style = shell.dock_style;
         if dock_uses_floating_timeline(style, pres.dock_floating) {
             base + 20.
         } else if shell.dock_is_dual_row() {
@@ -167,7 +163,7 @@ impl WindowShell {
             avail_w,
             self.settings().ui_font_scale,
             kind,
-            self.effective_shell_config().chrome_style,
+            self.effective_shell_config().dock_style,
             self.dock_slot_occupancy(),
         )
     }
@@ -188,14 +184,13 @@ pub(in crate::ui) fn render_dock(
     let t = ThemeTokens::of(cx);
     let kind = m.playback_view().kind().unwrap_or(Kind::Video);
     let shell = m.effective_shell_config();
-    let style = shell.chrome_style;
+    let style = shell.dock_style;
     let vis = m.dock_visibility_for_kind(kind, window);
     let pres = m.shell_presentation();
     let has_timeline = matches!(kind, Kind::Video | Kind::Audio);
     let capsule = floating && pres.floating_dock.capsule;
     let use_floating_timeline = dock_uses_floating_timeline(style, floating);
-    let show_seam_timeline =
-        has_timeline && !use_floating_timeline && style == ResolvedChromeStyle::Standard;
+    let show_seam_timeline = has_timeline && !use_floating_timeline && style == DockStyle::Standard;
     let total_h = m.effective_dock_height(t);
     let pad_x = dock_row_pad_x(vis.compact);
     let gap_x = if vis.compact { 2. } else { 4. };
@@ -434,42 +429,24 @@ pub(super) fn render_volume(
 
 #[cfg(test)]
 mod tests {
-    use iris_core::settings::ResolvedChromeStyle;
+    use iris_core::settings::DockStyle;
 
     use super::{dock_row_pad_x, dock_uses_floating_timeline};
 
     #[test]
     fn hover_overlay_av_docks_unify_on_integrated_floating_timeline_and_symmetric_padding() {
         // Docked (non-floating) Standard and DualRow keep seam / flat inline timelines.
-        assert!(!dock_uses_floating_timeline(
-            ResolvedChromeStyle::Standard,
-            false,
-        ));
-        assert!(!dock_uses_floating_timeline(
-            ResolvedChromeStyle::DualRow,
-            false,
-        ));
-        // All hover-overlay AV docks (Standard, DualRow, Floating, Minimal) enclose their
+        assert!(!dock_uses_floating_timeline(DockStyle::Standard, false,));
+        assert!(!dock_uses_floating_timeline(DockStyle::DualRow, false,));
+        // All hover-overlay AV docks (Standard, DualRow, Floating) enclose their
         // timeline inside the 2-row hover dock box so there is zero seam-overhang hazard.
-        for style in [
-            ResolvedChromeStyle::Standard,
-            ResolvedChromeStyle::DualRow,
-            ResolvedChromeStyle::Floating,
-            ResolvedChromeStyle::Minimal,
-        ] {
+        for style in [DockStyle::Standard, DockStyle::DualRow, DockStyle::Floating] {
             assert!(
                 dock_uses_floating_timeline(style, true),
                 "expected integrated floating timeline for hover {style:?}"
             );
         }
-        assert!(dock_uses_floating_timeline(
-            ResolvedChromeStyle::Floating,
-            false,
-        ));
-        assert!(dock_uses_floating_timeline(
-            ResolvedChromeStyle::Minimal,
-            false,
-        ));
+        assert!(dock_uses_floating_timeline(DockStyle::Floating, false,));
         assert_eq!(dock_row_pad_x(true), 8.0);
         assert_eq!(dock_row_pad_x(false), 10.0);
     }

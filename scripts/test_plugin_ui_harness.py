@@ -42,8 +42,8 @@ def _make_snapshot(**overrides) -> dict:
     snap = {
         "theme_id": "graphite",
         "active_plugin_theme_loaded": False,
-        "chrome_style_pref": "auto",
-        "effective_chrome_style": "standard",
+        "window_frame": "standard",
+        "dock_style": "standard",
         "directory_open": False,
         "sidebar_tabs": ["playlist", "browse"],
         "dock_visible": True,
@@ -53,13 +53,12 @@ def _make_snapshot(**overrides) -> dict:
         "renders": 14,
         "window": {"w": 1440.0, "h": 900.0},
         "shell": {
-            "minimal": False,
+            "frameless": False,
             "titlebar_mode": "docked",
             "titlebar_hidden": False,
             "titlebar_visible": True,
             "dock_mode": "bottom_hover",
             "hide_dividers": False,
-            "sidebar_entries": "auto",
             "sidebar_entries_visible": False,
             "viewport_drag_window": False,
             "effective_sidebar_width": 280.0,
@@ -368,7 +367,8 @@ class ValidateUiSnapshotTests(unittest.TestCase):
                 light,
                 expect_dock_visible=True,
                 expected_theme_id="example.daylight-studio",
-                expected_effective_chrome_style="standard",
+                expected_window_frame="standard",
+                expected_dock_style="standard",
             ),
             [],
         )
@@ -376,8 +376,9 @@ class ValidateUiSnapshotTests(unittest.TestCase):
         # Translucent floating cinema-ui
         cinema = _make_snapshot(
             theme_id="example.cinema-ui",
-            chrome_style_pref="auto",
-            effective_chrome_style="floating",
+            window_frame="standard",
+            dock_style="floating",
+            shell={"dock_mode": "floating_auto_hide"},
             colors={
                 "window_bg": "#161310",
                 "dock_bg": "#1E1813EB",
@@ -398,7 +399,9 @@ class ValidateUiSnapshotTests(unittest.TestCase):
             harness.validate_ui_snapshot(
                 cinema,
                 expect_dock_visible=True,
-                expected_effective_chrome_style="floating",
+                expected_window_frame="standard",
+                expected_dock_style="floating",
+                expected_dock_mode="floating_auto_hide",
                 expect_translucent_dock=True,
             ),
             [],
@@ -515,49 +518,51 @@ class ValidateUiSnapshotTests(unittest.TestCase):
         errs_impossible = harness.validate_ui_snapshot(impossible)
         self.assertTrue(any("toolbar_visible=4 > toolbar_total=3" in e for e in errs_impossible), msg=errs_impossible)
 
-    def test_expected_effective_chrome_style_precedence(self):
-        self.assertEqual(harness.expected_effective_chrome_style("graphite", "auto"), "standard")
-        self.assertEqual(harness.expected_effective_chrome_style("example.cinema-ui", "auto"), "floating")
-        self.assertEqual(harness.expected_effective_chrome_style("example.pot-studio", "auto"), "dual_row")
-        self.assertEqual(harness.expected_effective_chrome_style("example.daylight-studio", "auto"), "standard")
-        self.assertEqual(harness.expected_effective_chrome_style("example.slate-minimal", "auto"), "minimal")
-        self.assertEqual(harness.expected_effective_chrome_style("example.cinema-ui", "standard"), "standard")
-        self.assertEqual(harness.expected_effective_chrome_style("example.slate-minimal", "standard"), "standard")
-        self.assertEqual(harness.expected_effective_chrome_style("graphite", "dual_row"), "dual_row")
-        self.assertEqual(harness.expected_effective_chrome_style("graphite", "minimal"), "minimal")
+    def test_expected_shell_contract_themes_never_override_structure(self):
+        std = harness.expected_shell_contract("graphite", "standard", "standard")
+        self.assertFalse(std["frameless"])
+        self.assertEqual(std["titlebar_mode"], "docked")
+        self.assertEqual(std["dock_mode"], "bottom_hover")
+        self.assertFalse(std["hide_dividers"])
+        self.assertFalse(std["viewport_drag_window"])
+        self.assertIsNone(std["dock_margin"])
 
-        slate_auto = harness.expected_shell_contract("example.slate-minimal", "auto")
-        self.assertTrue(slate_auto["minimal"])
-        self.assertEqual(slate_auto["titlebar_mode"], "hidden")
-        self.assertTrue(slate_auto["titlebar_hidden"])
-        self.assertEqual(slate_auto["dock_mode"], "bottom_hover")
-        self.assertTrue(slate_auto["hide_dividers"])
-        self.assertEqual(slate_auto["sidebar_entries"], "bottom")
-        self.assertTrue(slate_auto["viewport_drag_window"])
-        self.assertEqual(slate_auto["dock_margin"], 0.0)
+        # Themes never override window frame or dock style, only appearance hints.
+        cinema_std = harness.expected_shell_contract("example.cinema-ui", "standard", "standard")
+        self.assertEqual(cinema_std, std)
 
-        # Explicit user preference overrides declarative `theme.shell`.
-        slate_standard = harness.expected_shell_contract("example.slate-minimal", "standard")
-        self.assertFalse(slate_standard["minimal"])
-        self.assertEqual(slate_standard["titlebar_mode"], "docked")
-        self.assertFalse(slate_standard["hide_dividers"])
-        self.assertIsNone(slate_standard["dock_margin"])
+        slate_std = harness.expected_shell_contract("example.slate-minimal", "standard", "standard")
+        self.assertFalse(slate_std["frameless"])
+        self.assertEqual(slate_std["titlebar_mode"], "docked")
+        self.assertFalse(slate_std["titlebar_hidden"])
+        self.assertEqual(slate_std["dock_mode"], "bottom_hover")
+        self.assertTrue(slate_std["hide_dividers"])
+        self.assertFalse(slate_std["viewport_drag_window"])
+        self.assertEqual(slate_std["dock_margin"], 0.0)
+
+        slate_frameless = harness.expected_shell_contract("example.slate-minimal", "frameless", "floating")
+        self.assertTrue(slate_frameless["frameless"])
+        self.assertEqual(slate_frameless["titlebar_mode"], "hidden")
+        self.assertTrue(slate_frameless["titlebar_hidden"])
+        self.assertEqual(slate_frameless["dock_mode"], "floating_auto_hide")
+        self.assertTrue(slate_frameless["hide_dividers"])
+        self.assertTrue(slate_frameless["viewport_drag_window"])
+        self.assertEqual(slate_frameless["dock_margin"], 0.0)
 
     def test_minimal_slate_shell_probes_and_reset_appearance_overlay_clear(self):
         slate_closed = _make_snapshot(
             theme_id="example.slate-minimal",
-            chrome_style_pref="auto",
-            effective_chrome_style="minimal",
+            window_frame="frameless",
+            dock_style="standard",
             directory_open=False,
             dock_visible=True,
             shell={
-                "minimal": True,
+                "frameless": True,
                 "titlebar_mode": "hidden",
                 "titlebar_hidden": True,
                 "titlebar_visible": False,
                 "dock_mode": "bottom_hover",
                 "hide_dividers": True,
-                "sidebar_entries": "bottom",
                 "sidebar_entries_visible": False,
                 "viewport_drag_window": True,
                 "effective_sidebar_width": 280.0,
@@ -596,15 +601,15 @@ class ValidateUiSnapshotTests(unittest.TestCase):
                 expect_dock_visible=True,
                 expect_directory_open=False,
                 expected_theme_id="example.slate-minimal",
-                expected_effective_chrome_style="minimal",
+                expected_window_frame="frameless",
+                expected_dock_style="standard",
                 expect_translucent_dock=True,
                 expect_borderless_line=True,
-                expected_minimal=True,
+                expected_frameless=True,
                 expected_titlebar_mode="hidden",
                 expect_titlebar_hidden=True,
                 expected_dock_mode="bottom_hover",
                 expect_hide_dividers=True,
-                expected_sidebar_entries="bottom",
                 expect_sidebar_entries_visible=False,
                 expect_viewport_drag_window=True,
                 expected_dock_margin=0.0,
@@ -625,7 +630,7 @@ class ValidateUiSnapshotTests(unittest.TestCase):
                 slate_open,
                 expect_dock_visible=True,
                 expect_directory_open=True,
-                expected_minimal=True,
+                expected_frameless=True,
                 expect_titlebar_hidden=True,
                 expect_hide_dividers=True,
                 expect_sidebar_entries_visible=True,
@@ -634,14 +639,14 @@ class ValidateUiSnapshotTests(unittest.TestCase):
             [],
         )
 
-        # Floating overlay_hover at bottom dock hides titlebar and omits dock sidebar_toggle cleanly.
+        # Frameless + floating dock hides titlebar and hosts sidebar_toggle inside dock cleanly.
         floating_dock = _make_snapshot(
-            chrome_style_pref="floating",
-            effective_chrome_style="floating",
+            window_frame="frameless",
+            dock_style="floating",
             dock_visible=True,
             shell={
-                "minimal": False,
-                "titlebar_mode": "overlay_hover",
+                "frameless": True,
+                "titlebar_mode": "hidden",
                 "titlebar_hidden": True,
                 "titlebar_visible": False,
                 "dock_mode": "floating_auto_hide",
@@ -649,7 +654,7 @@ class ValidateUiSnapshotTests(unittest.TestCase):
             },
             bounds={
                 "settings": None,
-                "sidebar_toggle": None,
+                "sidebar_toggle": {"x": 352.0, "y": 840.0, "w": 28.0, "h": 28.0},
                 "dock": {"x": 340.0, "y": 836.0, "w": 760.0, "h": 56.0},
                 "more_menu": {"x": 1064.0, "y": 860.0, "w": 28.0, "h": 28.0},
                 "app_menu": None,
@@ -659,8 +664,10 @@ class ValidateUiSnapshotTests(unittest.TestCase):
             harness.validate_ui_snapshot(
                 floating_dock,
                 expect_dock_visible=True,
-                expected_effective_chrome_style="floating",
-                expected_titlebar_mode="overlay_hover",
+                expected_window_frame="frameless",
+                expected_dock_style="floating",
+                expected_frameless=True,
+                expected_titlebar_mode="hidden",
                 expect_titlebar_hidden=True,
                 expected_dock_mode="floating_auto_hide",
             ),
@@ -961,7 +968,8 @@ state = {{
     "h": 900.0,
     "media": None,
     "theme_id": "graphite",
-    "pref": "auto",
+    "window_frame": "standard",
+    "dock_style": "standard",
     "dir_open": False,
     "renders": 10,
     "installed": set(),
@@ -991,47 +999,18 @@ def active_plugin_theme_loaded():
         return False
     return tid in state["installed"]
 
-def effective_style():
-    if state["pref"] != "auto":
-        return state["pref"]
-    if state["theme_id"] in BUILTINS or active_plugin_theme_loaded():
-        return THEMES[state["theme_id"]][0]
-    return "standard"
-
 def effective_shell():
-    eff = effective_style()
-    if eff in ("standard", "dual_row"):
-        cfg = {{
-            "minimal": False,
-            "titlebar_mode": "docked",
-            "dock_mode": "bottom_hover",
-            "hide_dividers": False,
-            "sidebar_entries": "auto",
-            "viewport_drag_window": False,
-            "dock_margin": None,
-        }}
-    elif eff == "floating":
-        cfg = {{
-            "minimal": False,
-            "titlebar_mode": "overlay_hover",
-            "dock_mode": "floating_auto_hide",
-            "hide_dividers": False,
-            "sidebar_entries": "auto",
-            "viewport_drag_window": True,
-            "dock_margin": None,
-        }}
-    else:
-        cfg = {{
-            "minimal": True,
-            "titlebar_mode": "hidden",
-            "dock_mode": "bottom_hover",
-            "hide_dividers": True,
-            "sidebar_entries": "auto",
-            "viewport_drag_window": True,
-            "dock_margin": None,
-        }}
-    if state["pref"] == "auto" and state["theme_id"] == "example.slate-minimal":
-        cfg["sidebar_entries"] = "bottom"
+    frameless = state["window_frame"] == "frameless"
+    cfg = {{
+        "frameless": frameless,
+        "titlebar_mode": "hidden" if frameless else "docked",
+        "dock_mode": "floating_auto_hide" if state["dock_style"] == "floating" else "bottom_hover",
+        "hide_dividers": frameless,
+        "viewport_drag_window": frameless,
+        "dock_margin": None,
+    }}
+    if state["theme_id"] == "example.slate-minimal" and active_plugin_theme_loaded():
+        cfg["hide_dividers"] = True
         cfg["dock_margin"] = 0.0
     return cfg
 
@@ -1105,7 +1084,8 @@ while True:
                 emit("[iris/control] key enter handled=true")
             elif arg == "secondary-alt-shift-r":
                 state["theme_id"] = "graphite"
-                state["pref"] = "auto"
+                state["window_frame"] = "standard"
+                state["dock_style"] = "standard"
                 if not state["leak_overlay"]:
                     state["overlay_nodes"] = 0
                     state["timed_cues"] = 0
@@ -1127,8 +1107,29 @@ while True:
                 emit(f"[iris/control] set_theme {{arg}} ok")
             else:
                 emit(f"[iris/control] set_theme {{arg}} failed: denied")
+        elif cmd == "set_window_frame":
+            state["window_frame"] = arg
+            state["hovered"] = False
+            state["bottom_hovered"] = False
+            state["sidebar_bottom_hovered"] = False
+            state["renders"] += 1
+            emit(f"[iris/control] set_window_frame {{arg}} ok")
+        elif cmd == "set_dock_style":
+            state["dock_style"] = arg
+            state["hovered"] = False
+            state["bottom_hovered"] = False
+            state["sidebar_bottom_hovered"] = False
+            state["renders"] += 1
+            emit(f"[iris/control] set_dock_style {{arg}} ok")
         elif cmd == "set_chrome_style":
-            state["pref"] = arg
+            legacy_map = {{
+                "auto": ("standard", "standard"),
+                "standard": ("standard", "standard"),
+                "floating": ("frameless", "floating"),
+                "dual_row": ("standard", "dual_row"),
+                "minimal": ("frameless", "standard"),
+            }}
+            state["window_frame"], state["dock_style"] = legacy_map[arg]
             state["hovered"] = False
             state["bottom_hovered"] = False
             state["sidebar_bottom_hovered"] = False
@@ -1152,23 +1153,16 @@ while True:
         elif cmd == "ui_json":
             if state["storm"]:
                 state["renders"] += 1
-            eff = effective_style()
             sh = effective_shell()
             w, h = state["w"], state["h"]
             sb_w = 280.0
             dock_vis = state["media"] is not None and (
                 sh["dock_mode"] not in ("bottom_hover", "floating_auto_hide") or state["bottom_hovered"]
             )
-            title_vis = (sh["titlebar_mode"] == "docked") or (sh["titlebar_mode"] == "overlay_hover" and (state["hovered"] or state["dir_open"]))
+            title_vis = sh["titlebar_mode"] == "docked"
             title_hidden = not title_vis
-            sb_entries_bottom = sh["sidebar_entries"] == "bottom" or (
-                sh["sidebar_entries"] == "auto" and sh["titlebar_mode"] == "hidden"
-            )
-            sb_entries_vis = state["dir_open"] and (
-                sh["sidebar_entries"] == "top"
-                or (sb_entries_bottom and state["sidebar_bottom_hovered"])
-            )
-            dock_h = 68.0 if eff == "dual_row" else (36.0 if eff == "minimal" else 44.0)
+            sb_entries_vis = state["dir_open"] and sh["titlebar_mode"] == "hidden" and state["sidebar_bottom_hovered"]
+            dock_h = 68.0 if state["dock_style"] == "dual_row" else (36.0 if state["window_frame"] == "frameless" else 44.0)
             dock_x = sb_w if state["dir_open"] else 0.0
             dock_w = max(0.0, w - dock_x)
             dock = {{"x": dock_x, "y": h - dock_h, "w": dock_w, "h": dock_h}} if dock_vis else None
@@ -1196,8 +1190,8 @@ while True:
             payload = {{
                 "theme_id": state["theme_id"],
                 "active_plugin_theme_loaded": loaded,
-                "chrome_style_pref": state["pref"],
-                "effective_chrome_style": eff,
+                "window_frame": state["window_frame"],
+                "dock_style": state["dock_style"],
                 "directory_open": state["dir_open"],
                 "sidebar_tabs": ["playlist", "browse"],
                 "dock_visible": dock_vis,
@@ -1207,13 +1201,12 @@ while True:
                 "renders": state["renders"],
                 "window": {{"w": w, "h": h}},
                 "shell": {{
-                    "minimal": sh["minimal"],
+                    "frameless": sh["frameless"],
                     "titlebar_mode": sh["titlebar_mode"],
                     "titlebar_hidden": title_hidden,
                     "titlebar_visible": title_vis,
                     "dock_mode": sh["dock_mode"],
                     "hide_dividers": sh["hide_dividers"],
-                    "sidebar_entries": sh["sidebar_entries"],
                     "sidebar_entries_visible": sb_entries_vis,
                     "viewport_drag_window": sh["viewport_drag_window"],
                     "effective_sidebar_width": sb_w,
@@ -1293,8 +1286,8 @@ class EndToEndMockIpcTests(unittest.TestCase):
             data = json.loads(report_ok.read_text(encoding="utf-8"))
             self.assertEqual(code, 0, msg=f"unexpected failures: {data.get('failures')}")
             self.assertTrue(data["ok"])
-            self.assertEqual(data["stages"]["matrix_sweep"]["total"], 165)
-            self.assertEqual(data["stages"]["matrix_sweep"]["passed"], 165)
+            self.assertEqual(data["stages"]["matrix_sweep"]["total"], 198)
+            self.assertEqual(data["stages"]["matrix_sweep"]["passed"], 198)
             self.assertTrue(data["stages"]["minimal_shell"]["ok"])
             self.assertEqual(data["stages"]["minimal_shell"]["theme_id"], "example.slate-minimal")
             self.assertTrue(data["stages"]["reset_appearance"]["ok"])

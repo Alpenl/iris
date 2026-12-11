@@ -1115,7 +1115,7 @@ fn dock_separator_collapsing_strips_leading_trailing_adjacent_and_spacer_edges()
 #[test]
 fn dock_visibility_and_more_menu_overflow_cover_all_controls_without_gaps_or_duplicates() {
     use iris_core::library::Kind;
-    use iris_core::settings::ResolvedChromeStyle;
+    use iris_core::settings::DockStyle;
 
     use super::controls::{
         DockOverflowControl, DockVisibility, MAX_VISIBLE_TOOLBAR_BUTTONS, visible_toolbar_count,
@@ -1161,11 +1161,7 @@ fn dock_visibility_and_more_menu_overflow_cover_all_controls_without_gaps_or_dup
     ];
 
     for width in [480.0_f32, 600.0, 960.0, 1440.0] {
-        for style in [
-            ResolvedChromeStyle::Standard,
-            ResolvedChromeStyle::Floating,
-            ResolvedChromeStyle::DualRow,
-        ] {
+        for style in [DockStyle::Standard, DockStyle::Floating, DockStyle::DualRow] {
             for (kind, expected) in [
                 (Kind::Video, expected_video.as_slice()),
                 (Kind::Audio, expected_audio.as_slice()),
@@ -1342,16 +1338,14 @@ fn settings_form_visibility_search_badges_and_escape_cleanup_prevent_focus_deadl
 #[test]
 fn dock_visibility_scaling_dual_extras_floating_status_and_filmstrip_window_bounds() {
     use iris_core::library::Kind;
-    use iris_core::settings::ResolvedChromeStyle;
+    use iris_core::settings::DockStyle;
 
     use super::controls::{DockOverflowControl, DockVisibility, FLOATING_DOCK_MAX_W};
     use super::viewport_cards::photo_filmstrip_window_len;
 
     // High ui_scale shrinks effective dock width so secondary controls overflow before clipping.
-    let unscaled =
-        DockVisibility::for_scaled_width(720., 1.0, Kind::Video, ResolvedChromeStyle::Standard);
-    let scaled =
-        DockVisibility::for_scaled_width(720., 1.35, Kind::Video, ResolvedChromeStyle::Standard);
+    let unscaled = DockVisibility::for_scaled_width(720., 1.0, Kind::Video, DockStyle::Standard);
+    let scaled = DockVisibility::for_scaled_width(720., 1.35, Kind::Video, DockStyle::Standard);
     assert!(unscaled.show_volume_bars && unscaled.show_speed);
     assert!(!scaled.show_volume_bars && !scaled.show_speed);
     assert!(
@@ -1366,35 +1360,17 @@ fn dock_visibility_scaling_dual_extras_floating_status_and_filmstrip_window_boun
     );
 
     // DualRow extra video buttons (-1f / +1f / A-B) stay gated until >= 780 logical px.
-    assert!(
-        !DockVisibility::for_width(680., Kind::Video, ResolvedChromeStyle::DualRow)
-            .show_dual_extras
-    );
-    assert!(
-        !DockVisibility::for_width(760., Kind::Video, ResolvedChromeStyle::DualRow)
-            .show_dual_extras
-    );
-    assert!(
-        DockVisibility::for_width(780., Kind::Video, ResolvedChromeStyle::DualRow).show_dual_extras
-    );
-    assert!(
-        !DockVisibility::for_width(1200., Kind::Video, ResolvedChromeStyle::Standard)
-            .show_dual_extras
-    );
-    assert!(
-        !DockVisibility::for_width(1200., Kind::Audio, ResolvedChromeStyle::DualRow)
-            .show_dual_extras
-    );
+    assert!(!DockVisibility::for_width(680., Kind::Video, DockStyle::DualRow).show_dual_extras);
+    assert!(!DockVisibility::for_width(760., Kind::Video, DockStyle::DualRow).show_dual_extras);
+    assert!(DockVisibility::for_width(780., Kind::Video, DockStyle::DualRow).show_dual_extras);
+    assert!(!DockVisibility::for_width(1200., Kind::Video, DockStyle::Standard).show_dual_extras);
+    assert!(!DockVisibility::for_width(1200., Kind::Audio, DockStyle::DualRow).show_dual_extras);
 
     // Floating dock capsule shows plugin UiStatus badges and normal (non-compact) spacing/readout
     // across all media kinds at max width (760px >= 680px), staying compact below 680px.
     for kind in [Kind::Video, Kind::Audio, Kind::Photo] {
-        let floating = DockVisibility::for_scaled_width(
-            FLOATING_DOCK_MAX_W,
-            1.0,
-            kind,
-            ResolvedChromeStyle::Floating,
-        );
+        let floating =
+            DockVisibility::for_scaled_width(FLOATING_DOCK_MAX_W, 1.0, kind, DockStyle::Floating);
         assert!(
             floating.show_plugin_status,
             "Floating dock at FLOATING_DOCK_MAX_W should show UiStatus for {kind:?}"
@@ -1404,7 +1380,7 @@ fn dock_visibility_scaling_dual_extras_floating_status_and_filmstrip_window_boun
             "Floating dock at 760px should use normal spacing/readout for {kind:?}"
         );
         let narrow_floating =
-            DockVisibility::for_scaled_width(640., 1.0, kind, ResolvedChromeStyle::Floating);
+            DockVisibility::for_scaled_width(640., 1.0, kind, DockStyle::Floating);
         assert!(narrow_floating.compact);
     }
 
@@ -1540,7 +1516,7 @@ fn dock_slot_reclamation_popover_clamping_and_sidebar_nav_firewall_hold_under_sc
     use gpui::{Action, KeyContext};
     use iris_core::keymap::{Keymap, KeymapScheme};
     use iris_core::library::Kind;
-    use iris_core::settings::ResolvedChromeStyle;
+    use iris_core::settings::DockStyle;
 
     use super::actions::{
         CycleWindowSize, ExitFullscreen, OpenCommandPalette, OpenFile, RotateCw, SeekForwardExact,
@@ -1604,19 +1580,15 @@ fn dock_slot_reclamation_popover_clamping_and_sidebar_nav_firewall_hold_under_sc
         }
         .reclaimed_width_for_kind(Kind::Photo)
     );
-    let narrow_with_two_tb = DockVisibility::for_width_with_slots(
-        536.0,
-        Kind::Video,
-        ResolvedChromeStyle::Standard,
-        two_tb_slots,
-    );
+    let narrow_with_two_tb =
+        DockVisibility::for_width_with_slots(536.0, Kind::Video, DockStyle::Standard, two_tb_slots);
     assert!(!narrow_with_two_tb.show_plugin_toolbar);
 
     let vis_reclaimed = DockVisibility::for_scaled_width_with_slots(
         744.0,
         1.35,
         Kind::Video,
-        ResolvedChromeStyle::Standard,
+        DockStyle::Standard,
         one_tb_slots,
     );
     assert!(vis_reclaimed.show_volume_bars);

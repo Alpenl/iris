@@ -13,7 +13,7 @@ use iris_core::catalog::SidebarMode;
 use iris_core::library::{SortBy, SortOrder};
 use iris_core::locale::UiLocale;
 use iris_core::preset::PresetCaptureScope;
-use iris_core::settings::{ChromeStylePreference, FitWindowToVideoPreference};
+use iris_core::settings::{DockStyle, FitWindowToVideoPreference, WindowFrame};
 
 use super::WindowShell;
 use super::actions::{app_menus, rebind_keys};
@@ -28,8 +28,7 @@ impl WindowShell {
     pub(super) fn sync_theme_tokens(&mut self, cx: &mut Context<Self>) {
         let (theme_id, plugin_theme, scale) = self.app.select_active_theme();
         self.chrome.cached_shell_config =
-            EffectiveShellConfig::resolve(self.settings().chrome_style, plugin_theme.as_ref())
-                .with_fit_window_to_video(self.settings().fit_window_to_video);
+            EffectiveShellConfig::resolve(self.settings(), plugin_theme.as_ref());
         // Never let a newly opening secondary window (before plugin replay) or a disconnected
         // 5th+ native-only window clobber sibling windows' active global plugin theme/icons
         // with a Graphite fallback.
@@ -61,7 +60,6 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn sync_shell_transitions(&mut self, cx: &mut Context<Self>) {
-        self.sync_shell_sidebar_width_hint();
         self.reconcile_app_menu();
         let now_hidden = self.effective_shell_config().titlebar == TitlebarMode::Hidden;
         let entered_hidden = !self.chrome.last_titlebar_hidden && now_hidden;
@@ -222,15 +220,53 @@ impl WindowShell {
         }
     }
 
-    pub(in crate::ui) fn set_chrome_style_pref(
+    pub(in crate::ui) fn set_window_frame_pref(
         &mut self,
-        pref: ChromeStylePreference,
+        frame: WindowFrame,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let wb = self.app.set_chrome_style(pref);
+        let wb = self.app.set_window_frame(frame);
+        self.apply_workbench_changes(wb, window, cx);
+    }
+
+    /// Flips between the standard titlebar and frameless window (palette, shortcut, context menu).
+    pub(in crate::ui) fn toggle_window_frame(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let next = match self.settings().window_frame {
+            WindowFrame::Standard => WindowFrame::Frameless,
+            WindowFrame::Frameless => WindowFrame::Standard,
+        };
+        self.set_window_frame_pref(next, window, cx);
+    }
+
+    pub(in crate::ui) fn set_dock_style_pref(
+        &mut self,
+        style: DockStyle,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let wb = self.app.set_dock_style(style);
         self.apply_workbench_changes(wb, window, cx);
         if self.auto_hide_chrome_active() && self.dock_is_visible() {
+            self.reveal_dock(cx);
+        }
+    }
+
+    pub(in crate::ui) fn set_window_layout_pref(
+        &mut self,
+        frame: WindowFrame,
+        style: DockStyle,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let dock_changed = self.settings().dock_style != style;
+        let wb = self.app.set_window_layout(frame, style);
+        self.apply_workbench_changes(wb, window, cx);
+        if dock_changed && self.auto_hide_chrome_active() && self.dock_is_visible() {
             self.reveal_dock(cx);
         }
     }

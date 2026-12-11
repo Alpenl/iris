@@ -43,8 +43,8 @@ pub use commands::PluginPlaylistStep;
 pub use consent::REVIEW_EXPIRY;
 pub use directory::{
     AuditCapabilityGroup, CapabilityAuditEntry, CapabilityAuditGroup, PluginDirectoryState,
-    PluginThemeOption, PluginThemeStatus, api_to_resolved_chrome_style, capability_audit_groups,
-    filtered_registry_entries, plugin_theme_options, plugin_theme_status_for,
+    PluginThemeOption, PluginThemeStatus, capability_audit_groups, filtered_registry_entries,
+    plugin_theme_options, plugin_theme_status_for, theme_suggested_layout,
 };
 pub use enhance::{PendingHostAnnotation, can_seek_skip_range};
 pub use github::{PLUGIN_AUTO_CHECK_INTERVAL, PluginGithubCardState, PluginGithubMirror};

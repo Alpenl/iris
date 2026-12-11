@@ -582,6 +582,15 @@ pub const ACTIONS: &[ActionEntry] = &[
         "t",
         "secondary-shift-t",
     ),
+    act(
+        "toggle_window_frame",
+        C_WIN,
+        CTX_WS,
+        "secondary-shift-b",
+        "secondary-shift-b",
+        "secondary-shift-b",
+        "secondary-shift-b",
+    ),
     act("toggle_info", C_WIN, CTX_VP, "i", "i", "tab", "i"),
     act(
         "open_palette",

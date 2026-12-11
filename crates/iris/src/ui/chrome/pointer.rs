@@ -495,7 +495,6 @@ impl WindowShell {
         }
         if let Some((start_x, start_w)) = self.chrome.resizing_dir {
             if ev.pressed_button == Some(MouseButton::Left) {
-                self.chrome.sidebar_width_hint_overridden = true;
                 let wb = self.app.workbench_mut().drag_sidebar_width(
                     f32::from(ev.position.x),
                     f32::from(window.viewport_size().width),
