@@ -82,7 +82,10 @@ python3 -B scripts/build-official-plugins.py --check --output Resources/Plugins
 1. **不私自打碎已绿 PR**：Review 已在 CI 全绿的 PR 时，先向用户汇报高优先级缺陷并确认处理策略（直接合并 / 汇总到最后一个 PR 统一修复 / 单独开 follow-up PR），不要逐个强推覆盖已绿提交导致串行重跑多轮 CI。
 2. **批量合并只在最终整合树上验一次**：连续合入多个 PR 时，不在每个中间 rebase 节点反复跑全套本地测试、`clippy` 或 Wasm 重建；只在最终整合好的代码树上集中跑一次验证。
 3. **合并后立即发版走单次 `main` Checks 闭环**：用户要求“合并后直接发下个版本”时，将版本号 bump 与 `CHANGELOG.md` 直接跟在合并之后提交到 `main`（不再额外开版本 bump PR 跑重复的 `pull_request` CI），只等待最终发版 commit 的一次受信任 `push` `Checks` 全绿后即打 tag 触发发布构建。
-
+4. **失败只重跑失败项**：`main` 的 push `Checks` 失败时，在该次运行上选择 “Re-run failed jobs”，不要用 `workflow_dispatch` 重跑整套；门禁读取同一次运行最新 attempt 的 jobs，要求必需 job 均属于该 attempt 且成功。
+5. **Tag 选择已绿提交**：tag 不必打在 prepare 提交上；任何已在 `main` 上、`Cargo.toml` 版本正确且 push `Checks` 全绿的后续提交都可以。
+6. **发版期间暂停合并**：暂停合并其他 PR，避免 `main` 前移导致 `Checks` 被取消重跑。
+7. **媒体配方与预编译包同步**：改动 `build-media.py` 或 `sources.lock.json` 的 PR，必须从该分支通过 `media-sdk-release.yml` 的 `workflow_dispatch` 构建预编译包，再用 `fetch-media-sdk.py write-lock` 在同一 PR 刷新 lock；PR 离线校验会拒绝过期 lock。
 
 ---
 

@@ -97,7 +97,7 @@
 | 5.5 | 只能动态链接：macOS 放 `Iris.app/Contents/Frameworks/*.dylib`，Windows 放主程序同级 `*.dll`。绝不静态链进 `iris`。 | 已遵守 |
 | 5.6 | 每个安装包内置完整 `compliance/` 目录（含第三方许可证全文、`sources.lock.json` 锁定修订、构建配置与校验清单），可复现构建脚本随仓库 Tag 发布。每个目标平台的三类对应源码包（`*.corresponding-source.tar.gz` 媒体 C 库、`*.rust-corresponding-source.tar.gz` Rust 依赖、`*.iris-corresponding-source.tar.gz` Iris 本体）与安装包挂在同一个 GitHub Release，安装程序和 ZIP 共用；包内 `CORRESPONDING-SOURCE.txt` 列出其 SHA-256。Release 页面不附加冗余的 `.licenses.tar.gz`。保留动态库替换权。 | 构建和打包脚本强制产出 |
 | 5.7 | `deny.toml` 检查 Rust 依赖的安全公告、许可证、依赖选型和来源。 | CI 持续检查 |
-| 5.8 | 维护两套平台的 LGPL 构建流水线是**持续成本**，要计入里程碑。为避免每次发版重复编译全部 C/C++ 上游，采用独立版本化预构建 `media-sdk` 策略（`#124` 方案 A）：仅在升级上游源码或构建脚本时通过 `.github/workflows/media-sdk-release.yml` 重建并发布非最新预构建包（`media-sdk-v*`，`--prerelease --latest=false`，不干扰 `iris-updater`），经 `scripts/release/media-sdk-prebuilt.lock.json` 锁定配方与产物的 SHA-256；常规 CI 与发版直接验签复用，`sources.lock.json` 或 `build-media.py` 任一变更即自动失效回退源码编译，且 `package.py` 照常做全量 LGPL 源码与动态链接审计。 | 已落地（`fetch-media-sdk.py` + `media-sdk-release.yml`） |
+| 5.8 | 维护两套平台的 LGPL 构建流水线是**持续成本**，要计入里程碑。为避免每次发版重复编译全部 C/C++ 上游，采用独立版本化预构建 `media-sdk` 策略（`#124` 方案 A）：仅在升级上游源码或构建脚本时通过 `.github/workflows/media-sdk-release.yml` 重建并发布非最新预构建包（`media-sdk-v*`，`--prerelease --latest=false`，不干扰 `iris-updater`），经 `scripts/release/media-sdk-prebuilt.lock.json` 锁定配方与产物的 SHA-256；常规 CI 与发版直接验签复用，`sources.lock.json` 或 `build-media.py` 任一变更即自动失效回退源码编译；PR 的 `validate` 离线新鲜度检查要求在同一 PR 构建新预编译包并刷新 lock，且 `package.py` 照常做全量 LGPL 源码与动态链接审计。 | 已落地（`fetch-media-sdk.py` + `media-sdk-release.yml`） |
 | 5.9 | 宽松协议本身**不保证**“只有我能出商业版”：是否需要 CLA 或版权归属安排仍待决。 | 待决 |
 
 ## 6. 色彩

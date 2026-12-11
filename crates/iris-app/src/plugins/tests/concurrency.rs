@@ -38,7 +38,7 @@ fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_sibl
     // answer Browse #2 (`folder_2`) echoing `{{REQ}}`, and replay Browse #1's saved ID on `emit_old`!
     let save_browse_one = format!(
         "{{{{SAVE_REQ}}}}{}",
-        serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap()
+        init_sources.replace("Source", "Browse One Saved")
     );
     let page_two = serde_json::to_string(&Reply::Ok {
         ok: vec![HostCommand::ProvideSourcePage {
@@ -145,6 +145,17 @@ fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_sibl
             _ => None,
         })
         .expect("browse #1 timeout scheduled");
+
+    // Cancellation can discard Browse #1 before the guest executes SAVE_REQ.
+    // Wait for the SetSources acknowledgement emitted after saving the ID;
+    // otherwise emit_old constructs an invalid empty ID and faults the plugin.
+    wait_until("browse #1 request ID saved", || {
+        let _ = rig.poll(t0);
+        rig.ctrl
+            .media_sources()
+            .iter()
+            .any(|(_, _, source)| source.name == "Browse One Saved")
+    });
 
     // Supersede Browse #1 with Browse #2 (`folder_2`).
     let (ok2, _) = rig.ctrl.browse_source(

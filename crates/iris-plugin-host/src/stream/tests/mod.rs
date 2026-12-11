@@ -102,8 +102,12 @@ fn request(url: &str, method: &str, extra: &str) -> Vec<u8> {
     let url = url::Url::parse(url).unwrap();
     let authority = format!("{}:{}", url.host_str().unwrap(), url.port().unwrap());
     let mut socket = TcpStream::connect(&authority).unwrap();
+    // Hang guard only. Keep it above the relay's own tolerated stalls
+    // (`PRE_BODY_TIMEOUT` is 5 s, upstream retries up to 15 s): a 3 s guard
+    // tripped as WouldBlock on a loaded macOS Intel runner while a 5 MiB body was
+    // still streaming.
     socket
-        .set_read_timeout(Some(Duration::from_secs(3)))
+        .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
     write!(
         socket,
