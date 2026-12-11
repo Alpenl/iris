@@ -944,7 +944,7 @@ impl VideoPreviewUiState {
         self.hover_latest = None;
         self.thumb_images.clear();
         if let Some(svc) = &self.service {
-            svc.clear_hover_cache();
+            svc.clear_all();
         }
     }
 

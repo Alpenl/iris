@@ -2647,7 +2647,7 @@ fn unified_playback_modes_cycle_toggle_loop_queue_stop_after_current_and_snapsho
 fn privacy_mode_keeps_queue_json_memory_only_across_mutations_and_shutdown() {
     let dir = TempAppDir::new("privacy-queue");
     let trace = Rc::new(RefCell::new(Vec::new()));
-    let (mut app, _, store_dir, _) = build_test_app_model(&dir, trace);
+    let (mut app, _, store_dir, media) = build_test_app_model(&dir, trace);
     let now = Instant::now();
     let queue_file = store_dir.join("queue.json");
 
@@ -2661,6 +2661,11 @@ fn privacy_mode_keeps_queue_json_memory_only_across_mutations_and_shutdown() {
     assert!(app.settings().privacy_mode);
 
     assert!(app.push_queue_item(QueueItem::new(
+        MediaUri::Local(media.clone()),
+        "Active Secret",
+        Kind::Video,
+    )));
+    assert!(app.push_queue_item(QueueItem::new(
         MediaUri::Local(clip_a.clone()),
         "Secret A",
         Kind::Video,
@@ -2673,6 +2678,9 @@ fn privacy_mode_keeps_queue_json_memory_only_across_mutations_and_shutdown() {
     assert!(app.move_queue_item(0, 1));
     let _ = app.set_queue_order(QueueOrder::RepeatAll);
     let _ = app.cycle_queue_order();
+    assert!(app.is_queue_active_for_current());
+    let (_, mode_queue_changed) = app.set_playback_mode(OnEof::RepeatAll);
+    assert!(mode_queue_changed);
     let imported = app.import_playlist_items(
         vec![QueueItem::new(
             MediaUri::HttpUrl("https://cdn.example/private.mp4".into()),
@@ -2683,10 +2691,10 @@ fn privacy_mode_keeps_queue_json_memory_only_across_mutations_and_shutdown() {
         false,
     );
     assert_eq!(imported.added, 1);
-    assert_eq!(app.catalog().queue().len(), 3);
+    assert_eq!(app.catalog().queue().len(), 4);
     assert!(
         !queue_file.exists(),
-        "privacy_mode must not create queue.json on queue mutations or playlist import"
+        "privacy_mode must not create queue.json on queue mutations, playback mode change, or playlist import"
     );
 
     // Sync progress and full shutdown must also keep queue.json untouched in privacy mode.
