@@ -109,6 +109,7 @@ struct VisualTransform {
 
 pub struct Session {
     mpv: Arc<Mpv>,
+    mpv_has_zlib: bool,
     event_pump: backend::EventPump,
     event_rx: RefCell<Option<UnboundedReceiver<SessionUpdate>>>,
     receipts: CommandReceipts,
@@ -134,12 +135,19 @@ impl Session {
     }
 
     fn from_mpv(mpv: Arc<Mpv>, start_paused: bool) -> Result<Self> {
+        let mpv_has_zlib = backend::mpv_supports_zlib(&mpv);
+        if !mpv_has_zlib {
+            log::info!(
+                "libmpv lacks native zlib support; Matroska playback will fall back to lavf demuxer"
+            );
+        }
         let video_recovery = VideoRecoveryHandle::new(mpv.clone());
         let (event_pump, event_rx) =
             backend::spawn_event_pump(mpv.clone(), video_recovery.clone())?;
         let receipts = CommandReceipts::new();
         Ok(Self {
             mpv,
+            mpv_has_zlib,
             event_pump,
             event_rx: RefCell::new(Some(event_rx)),
             machine: PlayerMachine::new(receipts.clone()),
@@ -390,6 +398,13 @@ impl Session {
         {
             owned_opts.push(("start", format!("+{resume:.3}")));
         }
+        if !self.mpv_has_zlib
+            && req.photo.is_none()
+            && matches!(req.kind, Kind::Video | Kind::Audio)
+            && backend::is_matroska_remote(&main_url, &req.title)
+        {
+            owned_opts.push(("demuxer", "lavf".into()));
+        }
 
         let mut pending_subs = Vec::new();
         for sub in req.subtitles {
@@ -473,6 +488,13 @@ impl Session {
             owned_opts.extend(p.mpv_options());
         } else if matches!(kind, Kind::Video | Kind::Audio) && resume.is_finite() && resume > 0. {
             owned_opts.push(("start", format!("{resume:.3}")));
+        }
+        if !self.mpv_has_zlib
+            && photo.is_none()
+            && matches!(kind, Kind::Video | Kind::Audio)
+            && backend::is_matroska_path(path)
+        {
+            owned_opts.push(("demuxer", "lavf".into()));
         }
 
         let unpause = self.should_unpause_on_open(kind, user_open);
