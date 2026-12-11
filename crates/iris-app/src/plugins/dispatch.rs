@@ -915,14 +915,16 @@ impl PluginController {
             Notice::Installed(record) => {
                 self.clear_plugin_github_state(&record.plugin_id);
                 let has_modal = self.window.active_modal().is_some();
+                let name = self.display_name(&record.plugin_id);
                 out.merge(self.consent.on_installed(
-                    &record.plugin_id,
+                    &name,
                     has_modal,
                     &mut self.modal,
                     self.locale,
                 ));
             }
             Notice::Uninstalled(plugin_id) => {
+                let name = self.display_name(&plugin_id);
                 self.clear_plugin_github_state(&plugin_id);
                 out.merge(self.cleanup_playback_ref(ctx, Some(&plugin_id), None, now));
                 out.merge(self.reconcile_active_source(ctx.active_source));
@@ -930,8 +932,8 @@ impl PluginController {
                 out.domain.presets_changed = true;
                 out.domain.uninstalled_changed = true;
                 let msg = match self.locale {
-                    iris_core::locale::UiLocale::ZhHans => format!("已删除插件 {plugin_id}"),
-                    iris_core::locale::UiLocale::En => format!("Removed plugin {plugin_id}"),
+                    iris_core::locale::UiLocale::ZhHans => format!("已删除插件 {name}"),
+                    iris_core::locale::UiLocale::En => format!("Removed plugin {name}"),
                 };
                 out.push_toast(msg, false);
             }
@@ -945,13 +947,13 @@ impl PluginController {
                 out.domain.theme_changed = true;
                 out.domain.presets_changed = true;
                 if manual {
-                    let pid = &installed.plugin_id;
+                    let name = self.display_name(&installed.plugin_id);
                     let msg = match self.locale {
                         iris_core::locale::UiLocale::ZhHans => {
-                            format!("已将 {pid} 更新至 v{version}")
+                            format!("已将 {name} 更新至 v{version}")
                         }
                         iris_core::locale::UiLocale::En => {
-                            format!("Updated {pid} to v{version}")
+                            format!("Updated {name} to v{version}")
                         }
                     };
                     out.push_toast(msg, false);

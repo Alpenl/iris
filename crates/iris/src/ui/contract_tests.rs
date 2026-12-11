@@ -931,20 +931,20 @@ fn root_nav_priority_settings_tabs_and_dir_search_enter_respect_five_layer_stack
         RootNavLayer::Workspace
     );
 
-    // Settings tab Alt+1..=6 and '[' / ']' stepping cover all 6 tabs cleanly.
-    assert_eq!(SETTINGS_TABS.len(), 6);
+    // Settings tab Alt+1..=7 and '[' / ']' stepping cover all 7 tabs cleanly.
+    assert_eq!(SETTINGS_TABS.len(), 7);
     for (idx, &expected) in SETTINGS_TABS.iter().enumerate() {
         let key = (idx + 1).to_string();
         assert_eq!(settings_tab_for_digit(&key), Some(expected));
     }
     assert_eq!(settings_tab_for_digit("0"), None);
-    assert_eq!(settings_tab_for_digit("7"), None);
+    assert_eq!(settings_tab_for_digit("8"), None);
     assert_eq!(
         step_settings_tab(SettingsTab::General, -1),
-        SettingsTab::Plugins
+        SettingsTab::About
     );
     assert_eq!(
-        step_settings_tab(SettingsTab::Plugins, 1),
+        step_settings_tab(SettingsTab::About, 1),
         SettingsTab::General
     );
     assert!(matching_settings_entries("   ").is_empty());
@@ -1332,6 +1332,20 @@ fn settings_form_visibility_search_badges_and_escape_cleanup_prevent_focus_deadl
             .any(|(tab, _, badge)| *tab == SettingsTab::General && badge == "General › Basic"),
         "expected startup hit in General › Basic: {startup_hits:?}"
     );
+    let about_hits = matching_settings_entries_for(UiLocale::En, "iris-plugins");
+    assert!(
+        about_hits
+            .iter()
+            .any(|(tab, _, badge)| *tab == SettingsTab::About && badge == "About"),
+        "expected iris-plugins hit in About: {about_hits:?}"
+    );
+    let update_hits = matching_settings_entries_for(UiLocale::En, "update");
+    assert!(
+        update_hits
+            .iter()
+            .any(|(tab, _, badge)| *tab == SettingsTab::About && badge == "About"),
+        "expected update hit in About: {update_hits:?}"
+    );
     assert!(matching_settings_entries_for(UiLocale::En, "always on top").is_empty());
 }
 
@@ -1678,7 +1692,7 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
 
     let mut km = Keymap::default();
     km.overrides.insert("preset:cinema".into(), "alt-1".into());
-    km.overrides.insert("preset:minimal".into(), "enter".into());
+    km.overrides.insert("preset:compact".into(), "enter".into());
     let bindings = runtime_bindings(&km);
 
     let cycle_binding = bindings
@@ -1706,11 +1720,11 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
         .iter()
         .find(|b| {
             ActivatePreset {
-                id: "minimal".into(),
+                id: "compact".into(),
             }
             .partial_eq(b.action())
         })
-        .expect("preset:minimal must bind ActivatePreset");
+        .expect("preset:compact must bind ActivatePreset");
 
     let modal_ctx = [
         KeyContext::parse("Workspace").unwrap(),

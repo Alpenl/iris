@@ -5,13 +5,13 @@
 //! macOS (`IS_MACOS`):
 //! - Left: runtime-sized native `NSWindow` traffic-light spacer → (`SidebarToggle` when `Side::Left`)
 //! - Middle: pointer-threshold drag area with `IRIS` (responsive `vX.Y.Z`) + filename-prioritized breadcrumb
-//! - Right: `[UpdatePill?]` `[Pin]` `[Settings]` (`[SidebarToggle]` when `Side::Right`)
+//! - Right: `[UpdatePill?]` `[PresetPill]` `[Frameless]` `[Pin]` `[Settings]` (`[SidebarToggle]` when `Side::Right`)
 //!
 //! Windows (`!IS_MACOS`):
 //! - Left: compact `☰` in-window App Menu → (`SidebarToggle` when `Side::Left`)
 //! - Middle: `WindowControlArea::Drag` (leaving top 4px unobstructed for `HTTOP` when windowed)
 //!   containing `IRIS` (responsive `vX.Y.Z`) + divider + filename-prioritized breadcrumb
-//! - Right: `[UpdatePill?]` `[PresetPill]` `[Settings]` (`[SidebarToggle]` when `Side::Right`) |
+//! - Right: `[UpdatePill?]` `[PresetPill]` `[Frameless]` `[Settings]` (`[SidebarToggle]` when `Side::Right`) |
 //!   `[Pin]` + compact 40px Win11 OS caption trio (`WindowControlArea::{Min, Max, Close}` with
 //!   inactive dimming & `#C42B1C` Close hover)
 
@@ -22,12 +22,12 @@ use gpui::{
 };
 use iris_app::UpdaterState;
 use iris_core::locale::UiLocale;
-use iris_core::settings::Side;
+use iris_core::settings::{Side, WindowFrame};
 
 use super::WindowShell;
 use super::actions::{
     NewWindow, OpenCommandPalette, OpenFile, OpenFolder, OpenSettings, OpenStreamUrl,
-    ToggleAlwaysOnTop, TogglePrivacyMode,
+    ToggleAlwaysOnTop, TogglePrivacyMode, ToggleWindowFrame,
 };
 use super::chrome::{AppMenuVerticalAnchor, compute_app_menu_placement};
 use super::kit::list_row::with_kb_focus_ring;
@@ -70,6 +70,7 @@ const WIN_CAPTION_BTN_W: f32 = 40.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RightToolKind {
+    Frameless,
     Pin,
     Settings,
     SidebarToggle,
@@ -124,12 +125,12 @@ fn resolve_minimal_controls_backdrop(
 }
 
 fn titlebar_right_tool_order(is_macos: bool, directory_side: Side) -> &'static [RightToolKind] {
-    use RightToolKind::{Pin, Settings, SidebarToggle};
+    use RightToolKind::{Frameless, Pin, Settings, SidebarToggle};
     match (is_macos, directory_side) {
-        (true, Side::Left) => &[Pin, Settings],
-        (true, Side::Right) => &[Pin, Settings, SidebarToggle],
-        (false, Side::Left) => &[Settings],
-        (false, Side::Right) => &[Settings, SidebarToggle],
+        (true, Side::Left) => &[Frameless, Pin, Settings],
+        (true, Side::Right) => &[Frameless, Pin, Settings, SidebarToggle],
+        (false, Side::Left) => &[Frameless, Settings],
+        (false, Side::Right) => &[Frameless, Settings, SidebarToggle],
     }
 }
 
@@ -152,6 +153,8 @@ pub(super) fn render_titlebar(
     let brand_version = render_brand_version(show_version, t, cx);
     let mut sidebar_btn = Some(render_sidebar_button(model, m, modal_open, t).into_any_element());
     let mut settings_btn = Some(render_settings_button(model, m, modal_open, t).into_any_element());
+    let mut frameless_btn =
+        Some(render_frameless_button(model, m, modal_open, t).into_any_element());
     let mut pin_btn = Some(render_pin_button(model, m, modal_open, t).into_any_element());
     let update_pill = render_update_pill(model, m, modal_open, t);
     let compact_preset = win_w / t.ui_scale.max(1.0) < 680.;
@@ -176,6 +179,7 @@ pub(super) fn render_titlebar(
         titlebar_right_tool_order(platform::IS_MACOS, dir_side)
             .iter()
             .filter_map(|tool| match tool {
+                RightToolKind::Frameless => frameless_btn.take(),
                 RightToolKind::Pin => pin_btn.take(),
                 RightToolKind::Settings => settings_btn.take(),
                 RightToolKind::SidebarToggle => sidebar_btn.take(),
@@ -1203,6 +1207,71 @@ fn render_win_minimal_pin_button(
         })
 }
 
+fn render_frameless_button(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    modal_open: bool,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    const GROUP: &str = "win-frameless";
+    let loc = m.ui_locale();
+    let frameless = m.settings().window_frame == WindowFrame::Frameless;
+    let hint = m.key_hint("toggle_window_frame");
+    let tip_label = if frameless {
+        loc.pick("恢复标准窗口", "Standard Window")
+    } else {
+        loc.pick("无边框窗口", "Frameless Window")
+    };
+    let interactive = !modal_open;
+    let btn_h = if platform::IS_MACOS {
+        t.control_h_md
+    } else {
+        t.control_h_sm
+    };
+    div()
+        .id((GROUP, usize::from(frameless)))
+        .group(GROUP)
+        .h(btn_h)
+        .min_w(btn_h)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(t.radius_sm)
+        .when(frameless, |d| {
+            d.bg(t.selected).border_1().border_color(t.accent)
+        })
+        .when(interactive, |d| d.tooltip(tip(tip_label, hint)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .when(modal_open, |d| d.opacity(0.45))
+        .when(!interactive, |d| d.cursor_default())
+        .when(interactive, |d| {
+            d.cursor_pointer()
+                .hover(move |s| {
+                    if frameless {
+                        s.bg(t.hover).border_color(t.accent)
+                    } else {
+                        s.bg(t.hover)
+                    }
+                })
+                .active(move |s| s.bg(t.selected))
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.toggle_window_frame_action(&ToggleWindowFrame, w, cx);
+                }))
+        })
+        .child(
+            icon(
+                Icon::Frameless,
+                14.,
+                if frameless { t.accent } else { t.text_dim },
+            )
+            .when(interactive, |ic| {
+                ic.group_hover(GROUP, move |s| s.text_color(t.text))
+            }),
+        )
+}
+
 fn render_pin_button(
     model: &Entity<WindowShell>,
     m: &WindowShell,
@@ -1763,21 +1832,21 @@ mod tests {
 
     #[test]
     fn sidebar_toggle_moves_to_right_tool_edge_when_directory_is_on_right() {
-        use RightToolKind::{Pin, Settings, SidebarToggle};
+        use RightToolKind::{Frameless, Pin, Settings, SidebarToggle};
         assert_eq!(
             titlebar_right_tool_order(true, Side::Left),
-            &[Pin, Settings]
+            &[Frameless, Pin, Settings]
         );
         assert_eq!(
             titlebar_right_tool_order(true, Side::Right),
-            &[Pin, Settings, SidebarToggle]
+            &[Frameless, Pin, Settings, SidebarToggle]
         );
         // On Windows, Pin lives inside the dedicated 4-control caption cluster so
         // SidebarToggle or the divider never splits Pin from [Min, Max, Close].
         let win_left = titlebar_right_tool_order(false, Side::Left);
         let win_right = titlebar_right_tool_order(false, Side::Right);
-        assert_eq!(win_left, &[Settings]);
-        assert_eq!(win_right, &[Settings, SidebarToggle]);
+        assert_eq!(win_left, &[Frameless, Settings]);
+        assert_eq!(win_right, &[Frameless, Settings, SidebarToggle]);
         assert!(!win_left.contains(&Pin));
         assert!(!win_right.contains(&Pin));
     }

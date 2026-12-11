@@ -486,12 +486,13 @@ impl PluginController {
                     self.github.in_flight_upgrade_meta.remove(&pid);
                     log::warn!("GitHub deferred update submission failed for {pid}: {err:?}");
                     let err_label = crate::i18n::error_code_label(self.locale, err);
+                    let plugin_name = self.display_name(&pid);
                     let msg = match self.locale {
                         iris_core::locale::UiLocale::ZhHans => {
-                            format!("应用 {pid} 更新失败 · {err_label}")
+                            format!("应用 {plugin_name} 更新失败 · {err_label}")
                         }
                         iris_core::locale::UiLocale::En => {
-                            format!("Failed to apply update for {pid} · {err_label}")
+                            format!("Failed to apply update for {plugin_name} · {err_label}")
                         }
                     };
                     out.push_toast(msg, true);

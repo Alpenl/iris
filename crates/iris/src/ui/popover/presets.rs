@@ -483,34 +483,34 @@ mod tests {
         let model =
             build_presets_model_from_parts(UiLocale::En, all, "night-watch", true, |_| None);
         let entries = model.entries();
-        // 5 built-in + 1 plugin + 1 custom + 4 footer (SaveNew, UpdateActive, Reapply, Manage) = 11.
-        assert_eq!(entries.len(), 11);
-        // Built-in header at dom 0 -> rows at 1..=5.
+        // 4 built-in + 1 plugin + 1 custom + 4 footer (SaveNew, UpdateActive, Reapply, Manage) = 10.
+        assert_eq!(entries.len(), 10);
+        // Built-in header at dom 0 -> rows at 1..=4.
         assert_eq!(entries[0].scroll_child, Some(1));
-        assert_eq!(entries[4].scroll_child, Some(5));
-        // Divider at 6, plugin header at 7 -> plugin preset at 8.
-        assert_eq!(entries[5].scroll_child, Some(8));
+        assert_eq!(entries[3].scroll_child, Some(4));
+        // Divider at 5, plugin header at 6 -> plugin preset at 7.
+        assert_eq!(entries[4].scroll_child, Some(7));
         assert_eq!(
-            entries[5].action,
+            entries[4].action,
             PopoverAction::ActivatePreset("plugin:demo".into())
         );
-        // Divider at 9, custom header at 10 -> custom preset at 11.
-        assert_eq!(entries[6].scroll_child, Some(11));
+        // Divider at 8, custom header at 9 -> custom preset at 10.
+        assert_eq!(entries[5].scroll_child, Some(10));
         assert_eq!(
-            entries[6].action,
+            entries[5].action,
             PopoverAction::ActivatePreset("night-watch".into())
         );
         // Sticky footer actions have scroll_child == None.
-        for footer in &entries[7..] {
+        for footer in &entries[6..] {
             assert_eq!(footer.scroll_child, None);
         }
-        assert_eq!(entries[7].action, PopoverAction::SaveNewPreset);
+        assert_eq!(entries[6].action, PopoverAction::SaveNewPreset);
         assert_eq!(
-            entries[8].action,
+            entries[7].action,
             PopoverAction::UpdateActivePreset("night-watch".into())
         );
-        assert_eq!(entries[9].action, PopoverAction::ReapplyActivePreset);
-        assert_eq!(entries[10].action, PopoverAction::ManagePresets);
+        assert_eq!(entries[8].action, PopoverAction::ReapplyActivePreset);
+        assert_eq!(entries[9].action, PopoverAction::ManagePresets);
 
         // Out-of-range focus index clamps cleanly to the last trailing footer action.
         let parts = model.into_render_parts(Some(999));

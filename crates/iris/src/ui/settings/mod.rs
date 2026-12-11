@@ -1,6 +1,7 @@
 //! In-window centered modal settings center built on
-//! `kit::modal::modal_shell` with a 6-tab left navigation rail (`1..=6`).
+//! `kit::modal::modal_shell` with a 7-tab left navigation rail (`1..=7`).
 
+mod about;
 mod appearance;
 mod backup;
 mod file_associations;
@@ -38,13 +39,14 @@ use crate::assets::Icon;
 use crate::platform::reveal_in_file_manager_label;
 use crate::theme::ThemeTokens;
 
-pub(in crate::ui) const SETTINGS_TABS: [SettingsTab; 6] = [
+pub(in crate::ui) const SETTINGS_TABS: [SettingsTab; 7] = [
     SettingsTab::General,
     SettingsTab::Appearance,
     SettingsTab::Playback,
     SettingsTab::Tracks,
     SettingsTab::Shortcuts,
     SettingsTab::Plugins,
+    SettingsTab::About,
 ];
 
 pub(in crate::ui) fn settings_tab_for_digit(key: &str) -> Option<SettingsTab> {
@@ -55,6 +57,7 @@ pub(in crate::ui) fn settings_tab_for_digit(key: &str) -> Option<SettingsTab> {
         "4" => 3,
         "5" => 4,
         "6" => 5,
+        "7" => 6,
         _ => return None,
     };
     SETTINGS_TABS.get(idx).copied()
@@ -507,12 +510,14 @@ pub(in crate::ui) fn render_settings(
             SettingsTab::Plugins => {
                 plugins::settings_plugins(model, window, t, cx).into_any_element()
             }
+            SettingsTab::About => about::settings_about(model, t, cx).into_any_element(),
         };
         vec![page]
     };
 
     let nav_search = div()
         .w_full()
+        .flex_none()
         .px(px(8.))
         .pb(px(6.))
         .child(render_text_field(
@@ -622,13 +627,18 @@ pub(in crate::ui) fn render_settings(
                 .min_h(px(0.))
                 .overflow_y_scroll()
                 .p(px(18.))
-                .flex()
-                .flex_col()
-                .gap(px(if searching { 8. } else { 14. }))
-                .when(!blocked_configs.is_empty(), |d| {
-                    d.child(render_write_blocked_banner(&blocked_configs, loc, t))
-                })
-                .children(page_items),
+                .child(
+                    div()
+                        .w_full()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .gap(px(if searching { 8. } else { 14. }))
+                        .when(!blocked_configs.is_empty(), |d| {
+                            d.child(render_write_blocked_banner(&blocked_configs, loc, t))
+                        })
+                        .children(page_items),
+                ),
         );
 
     let mut content = div()

@@ -622,6 +622,7 @@ pub(in crate::ui) fn render_text_field(
         .id(spec.id)
         .relative()
         .h(field_h)
+        .min_h(field_h)
         .w_full()
         .min_w(px(0.))
         .px(px(8.))

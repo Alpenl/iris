@@ -632,7 +632,7 @@ fn viewport_context_entries(m: &WindowShell, can_select_mixed: bool) -> Vec<Cont
     let frameless = m.settings().window_frame == WindowFrame::Frameless;
     out.push(ContextEntry::item(
         "cm-vp-frameless",
-        Some(Icon::Maximize),
+        Some(Icon::Frameless),
         if frameless {
             loc.pick("恢复标准窗口", "Standard Window")
         } else {

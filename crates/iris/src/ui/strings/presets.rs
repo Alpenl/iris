@@ -14,7 +14,6 @@ pub(in crate::ui) fn preset_display_name(loc: UiLocale, preset: &WorkspacePreset
     match preset.id.as_str() {
         "default" => default_preset_name(loc).to_owned(),
         "cinema" => loc.pick("沉浸观影", "Cinema").to_owned(),
-        "minimal" => loc.pick("无边框", "Frameless").to_owned(),
         "study" => loc.pick("精听学习", "Study").to_owned(),
         "compact" => loc.pick("小窗置顶", "Compact").to_owned(),
         _ => preset.name.clone(),
@@ -33,12 +32,6 @@ pub(in crate::ui) fn preset_display_description(loc: UiLocale, preset: &Workspac
             .pick(
                 "OLED 纯黑配色、无边框、悬浮胶囊控制栏、收起侧栏",
                 "Pure black OLED theme, frameless window, floating controls, sidebar hidden",
-            )
-            .to_owned(),
-        "minimal" => loc
-            .pick(
-                "隐藏标题栏 · 拖动画面移动窗口 · 收起侧栏",
-                "Hidden titlebar · drag the picture to move the window · sidebar hidden",
             )
             .to_owned(),
         "study" => loc
@@ -280,7 +273,7 @@ pub(in crate::ui) const fn active_card_label(loc: UiLocale) -> &'static str {
 }
 
 pub(in crate::ui) const fn save_current_btn(loc: UiLocale) -> &'static str {
-    loc.pick("保存当前为新预设…", "Save Current as Preset…")
+    loc.pick("保存当前为新预设", "Save Current as Preset")
 }
 
 pub(in crate::ui) const fn switch_btn(loc: UiLocale) -> &'static str {

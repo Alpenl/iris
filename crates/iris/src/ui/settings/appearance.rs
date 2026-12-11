@@ -555,6 +555,16 @@ fn custom_fonts_section(
     let ui_seed = s.ui_font.clone();
     let mono_seed = s.mono_font.clone();
     let has_custom = !ui_seed.is_empty() || !mono_seed.is_empty();
+    // Highlight Apply only while either font field holds an unapplied edit.
+    let fonts_dirty = {
+        let fields = &model.read(cx).text_inputs.form_fields;
+        fields
+            .get(settings_keys::UI_FONT)
+            .is_some_and(|st| st.text().trim() != s.ui_font)
+            || fields
+                .get(settings_keys::MONO_FONT)
+                .is_some_and(|st| st.text().trim() != s.mono_font)
+    };
     let enter_apply: FormEnterCallback = Rc::new(|this, w, cx| {
         apply_custom_font_fields(this, cx);
         this.text_inputs.active_form_key = None;
@@ -579,10 +589,18 @@ fn custom_fonts_section(
                         .max_w_full()
                         .flex_wrap()
                         .child(
-                            chip_button("apply-fonts-btn", s_str::apply_fonts_btn(loc), true, t)
-                                .on_click(model_listener(model, |this, _, _, cx| {
+                            chip_button(
+                                "apply-fonts-btn",
+                                s_str::apply_fonts_btn(loc),
+                                fonts_dirty,
+                                t,
+                            )
+                            .on_click(model_listener(
+                                model,
+                                |this, _, _, cx| {
                                     apply_custom_font_fields(this, cx);
-                                })),
+                                },
+                            )),
                         )
                         .when(has_custom, |d| {
                             d.child(

@@ -16,7 +16,9 @@ use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::preset::{
     PresetLayout, PresetManager, PresetRuntime, PresetTransition, is_plugin_preset_id,
 };
-use iris_core::settings::{DEFAULT_WINDOW_SIZE, MAX_SPEED, MIN_SPEED, Settings, SettingsLoad};
+use iris_core::settings::{
+    DEFAULT_WINDOW_SIZE, MAX_SPEED, MIN_SPEED, Settings, SettingsLoad, WindowFrame,
+};
 
 pub use backup::BackupImportOutcome;
 pub use presets::{PresetDeleteStep, PresetSaveStep, PresetSwitchStep};
@@ -333,6 +335,16 @@ impl WorkbenchController {
             let tr = preset_rt.apply_startup_preset(&preset, &mut settings, initial_layout);
             pending_startup_open_source = tr.open_source.clone();
             startup_preset_transition = Some(tr);
+        } else if wanted == "minimal" {
+            // Retired built-in `minimal` preset: frameless is now an independent window toggle.
+            // Preserve the user's frameless frame without keeping a dangling preset ID.
+            settings.active_preset = "default".into();
+            settings.window_frame = WindowFrame::Frameless;
+            preset_rt = PresetRuntime::new(
+                settings.clone(),
+                settings_path.clone(),
+                loaded.write_blocked,
+            );
         } else {
             settings.active_preset = "default".into();
         }

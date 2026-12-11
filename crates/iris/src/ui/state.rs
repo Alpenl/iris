@@ -114,6 +114,7 @@ pub(crate) enum SettingsTab {
     Tracks,
     Shortcuts,
     Plugins,
+    About,
 }
 
 /// Sub-page of Settings -> General.

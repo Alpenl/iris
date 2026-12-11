@@ -383,3 +383,78 @@ pub(in crate::ui) const fn file_assoc_macos_guidance(loc: UiLocale) -> &'static 
         "Finder → Right-click file → Get Info → Open with: Iris → Change All",
     )
 }
+
+// ── About tab ─────────────────────────────────────────────────────────────────
+
+pub(in crate::ui) const fn about_tagline(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "面向视频、音频与图片的跨平台原生桌面播放器",
+        "Cross-platform native desktop media player for video, audio, and photos",
+    )
+}
+
+pub(in crate::ui) const fn about_links_section_label(loc: UiLocale) -> &'static str {
+    loc.pick("项目与社区链接", "Project & Community Links")
+}
+
+pub(in crate::ui) const fn about_open_link_btn(loc: UiLocale) -> &'static str {
+    loc.pick("打开", "Open")
+}
+
+pub(in crate::ui) const fn about_repo_title(loc: UiLocale) -> &'static str {
+    loc.pick("GitHub 主仓库", "GitHub Repository")
+}
+
+pub(in crate::ui) const fn about_repo_desc(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "查看源码、架构文档与开发进度",
+        "Browse source code, architecture docs, and roadmap",
+    )
+}
+
+pub(in crate::ui) const fn about_org_title(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "插件组织（iris-plugins）",
+        "Plugin Organization (iris-plugins)",
+    )
+}
+
+pub(in crate::ui) const fn about_org_desc(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "社区插件仓库、目录索引与插件开发模板",
+        "Community plugins, directory registry, and plugin templates",
+    )
+}
+
+pub(in crate::ui) const fn about_releases_title(loc: UiLocale) -> &'static str {
+    loc.pick("版本发布与更新日志", "Releases & Changelog")
+}
+
+pub(in crate::ui) const fn about_releases_desc(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "下载各平台安装包、便携包与对应源码归档",
+        "Download platform installers, portable zips, and source archives",
+    )
+}
+
+pub(in crate::ui) const fn about_issues_title(loc: UiLocale) -> &'static str {
+    loc.pick("问题反馈与功能建议", "Issues & Feature Requests")
+}
+
+pub(in crate::ui) const fn about_issues_desc(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "提交 Bug 报告或参与新功能讨论",
+        "Report bugs or suggest improvements on GitHub",
+    )
+}
+
+pub(in crate::ui) const fn about_security_title(loc: UiLocale) -> &'static str {
+    loc.pick("安全漏洞私密报告", "Report a Security Vulnerability")
+}
+
+pub(in crate::ui) const fn about_security_desc(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "通过 GitHub Security Advisories 私密提交安全问题",
+        "Privately report security issues via GitHub Security Advisories",
+    )
+}

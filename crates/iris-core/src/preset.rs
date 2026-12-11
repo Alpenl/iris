@@ -514,7 +514,7 @@ impl PresetManager {
         }
     }
 
-    /// The 5 built-in presets aligned with `Theme × ChromeStyle × FitWindowToVideo`.
+    /// The 4 built-in presets aligned with `Theme × WindowFrame × DockStyle × FitWindowToVideo`.
     pub fn builtin_presets() -> Vec<WorkspacePreset> {
         vec![
             WorkspacePreset {
@@ -544,21 +544,6 @@ impl PresetManager {
                     on_eof: Some(OnEof::Pause),
                     ..Default::default()
                 }),
-                plugins: None,
-                open_source: None,
-            },
-            WorkspacePreset {
-                id: "minimal".into(),
-                name: "无边框".into(),
-                description: "隐藏标题栏 · 拖动画面移动窗口 · 收起侧栏".into(),
-                origin: PresetOrigin::Builtin,
-                layout: Some(LayoutPatch {
-                    window_frame: Some(WindowFrame::Frameless),
-                    dock_style: Some(DockStyle::Standard),
-                    directory_open: Some(false),
-                    ..Default::default()
-                }),
-                playback: None,
                 plugins: None,
                 open_source: None,
             },
@@ -621,7 +606,7 @@ impl PresetManager {
     }
 
     pub fn is_builtin_id(id: &str) -> bool {
-        matches!(id, "default" | "cinema" | "minimal" | "study" | "compact")
+        matches!(id, "default" | "cinema" | "study" | "compact")
     }
 
     fn allocate_custom_id(&self, preferred: &str, name: &str) -> String {
@@ -1064,13 +1049,14 @@ mod tests {
 
         let mgr = PresetManager::load_from(&file);
         assert!(!mgr.is_write_blocked());
-        let builtin_minimal = mgr.get("minimal").expect("builtin minimal preset");
+        assert!(mgr.get("minimal").is_none());
+        let builtin_cinema = mgr.get("cinema").expect("builtin cinema preset");
         assert_eq!(
-            builtin_minimal.layout.as_ref().unwrap().window_frame,
+            builtin_cinema.layout.as_ref().unwrap().window_frame,
             Some(WindowFrame::Frameless)
         );
         assert_eq!(
-            builtin_minimal.layout.as_ref().unwrap().fit_window_to_video,
+            builtin_cinema.layout.as_ref().unwrap().fit_window_to_video,
             None
         );
         let theater = mgr.get("old-theater").expect("loaded old-theater");
