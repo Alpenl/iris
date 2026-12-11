@@ -221,15 +221,15 @@ pub(super) fn redact_url(raw: &str) -> String {
 }
 
 fn redact_text_cow(raw: &str) -> Cow<'_, str> {
-    let without_homes = redact_home_paths_cow(raw);
-    let without_urls = match without_homes {
-        Cow::Borrowed(s) => redact_embedded_urls_cow(s),
-        Cow::Owned(s) => match redact_embedded_urls_cow(&s) {
+    let without_urls = redact_embedded_urls_cow(raw);
+    let without_homes = match without_urls {
+        Cow::Borrowed(s) => redact_home_paths_cow(s),
+        Cow::Owned(s) => match redact_home_paths_cow(&s) {
             Cow::Borrowed(_) => Cow::Owned(s),
             Cow::Owned(next) => Cow::Owned(next),
         },
     };
-    let without_assignments = match without_urls {
+    let without_assignments = match without_homes {
         Cow::Borrowed(s) => redact_secret_assignments_cow(s),
         Cow::Owned(s) => match redact_secret_assignments_cow(&s) {
             Cow::Borrowed(_) => Cow::Owned(s),
@@ -315,16 +315,58 @@ fn redact_home_paths_cow(input: &str) -> Cow<'_, str> {
         {
             let match_start = i - 2;
             let sep = bytes[i + 6];
-            let mut end = i + 7;
-            while end < bytes.len()
-                && bytes[end] != b'\\'
-                && bytes[end] != b'/'
-                && !bytes[end].is_ascii_whitespace()
-                && !matches!(bytes[end], b'"' | b'\'' | b')' | b']' | b',')
-            {
-                end += 1;
-            }
-            if end > i + 7 {
+            let name_start = i + 7;
+            // Scan up to the next matching path separator first so Windows profile names
+            // containing spaces (`C:\Users\John Doe\...`) are fully redacted without eating
+            // unrelated prose when no trailing separator exists.
+            let mut end = {
+                let mut scan = name_start;
+                let mut found_sep = None;
+                while scan < bytes.len() && scan - name_start <= 128 {
+                    let c = bytes[scan];
+                    if c == sep {
+                        if scan > name_start && bytes[scan - 1] != b' ' {
+                            found_sep = Some(scan);
+                        }
+                        break;
+                    }
+                    if matches!(
+                        c,
+                        b'\\'
+                            | b'/'
+                            | b'\r'
+                            | b'\n'
+                            | b'\t'
+                            | b'"'
+                            | b'\''
+                            | b')'
+                            | b']'
+                            | b','
+                            | b':'
+                            | b'*'
+                            | b'?'
+                            | b'<'
+                            | b'>'
+                            | b'|'
+                    ) {
+                        break;
+                    }
+                    scan += 1;
+                }
+                found_sep.unwrap_or_else(|| {
+                    let mut token_end = name_start;
+                    while token_end < bytes.len()
+                        && bytes[token_end] != b'\\'
+                        && bytes[token_end] != b'/'
+                        && !bytes[token_end].is_ascii_whitespace()
+                        && !matches!(bytes[token_end], b'"' | b'\'' | b')' | b']' | b',')
+                    {
+                        token_end += 1;
+                    }
+                    token_end
+                })
+            };
+            if end > name_start {
                 let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
                 buf.push_str(&input[copied..match_start]);
                 buf.push_str("<USER_HOME>");
@@ -481,14 +523,25 @@ fn redact_embedded_urls_cow(input: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+const URL_SCHEMES: &[&[u8]] = &[
+    b"webdavs", b"webdav", b"socks5h", b"socks5", b"socks4a", b"socks4", b"https", b"rtsps",
+    b"rtmps", b"http", b"rtsp", b"rtmp", b"ftps", b"sftp", b"davs", b"file", b"wss", b"ftp",
+    b"dav", b"smb", b"ws",
+];
+
 fn find_url_scheme(s: &str) -> Option<usize> {
     let b = s.as_bytes();
     let mut i = 2;
     while i + 3 <= b.len() {
         if b[i] == b':' && b[i + 1] == b'/' && b[i + 2] == b'/' {
-            for scheme in [&b"https"[..], b"http", b"wss", b"ws"] {
+            for &scheme in URL_SCHEMES {
                 let len = scheme.len();
-                if i >= len && b[i - len..i].eq_ignore_ascii_case(scheme) {
+                if i >= len
+                    && b[i - len..i].eq_ignore_ascii_case(scheme)
+                    && (i == len
+                        || !(b[i - len - 1].is_ascii_alphanumeric()
+                            || matches!(b[i - len - 1], b'+' | b'-' | b'.')))
+                {
                     return Some(i - len);
                 }
             }
@@ -758,5 +811,57 @@ mod tests {
         ] {
             assert!(!is_sensitive_key_ci(clean), "false positive on {clean}");
         }
+    }
+
+    #[test]
+    fn redaction_covers_media_proxy_file_schemes_and_windows_spaced_usernames() {
+        use super::redact_text;
+
+        assert_eq!(
+            redact_text("open rtsp://admin:secret@cam.local:554/live?token=1"),
+            "open rtsp://cam.local:554/<redacted>"
+        );
+        assert_eq!(
+            redact_text("mirror ftp://user:pw@files.example/pub/a.mp4"),
+            "mirror ftp://files.example/<redacted>"
+        );
+        assert_eq!(
+            redact_text("proxy socks5://u:p@127.0.0.1:1080/route"),
+            "proxy socks5://127.0.0.1:1080/<redacted>"
+        );
+        assert_eq!(
+            redact_text("dav webdav://u:p@nas.local:8443/Movies/ep1.mkv?sig=1"),
+            "dav webdav://nas.local:8443/<redacted>"
+        );
+        assert_eq!(
+            redact_text("dav davs://u:p@nas.local/Movies/ep1.mkv"),
+            "dav davs://nas.local/<redacted>"
+        );
+        assert_eq!(
+            redact_text("local file:///Users/alice/Videos/secret.mp4"),
+            "local file://<redacted>"
+        );
+        assert_eq!(
+            redact_text("local file:///C:/Users/John%20Doe/Videos/secret.mp4"),
+            "local file://<redacted>"
+        );
+
+        let win_spaced =
+            redact_text(r"Cannot open C:\Users\John Doe\AppData\Local\Iris\iris.log: denied");
+        assert!(!win_spaced.contains("John"), "{win_spaced}");
+        assert!(!win_spaced.contains("Doe"), "{win_spaced}");
+        assert_eq!(
+            win_spaced,
+            r"Cannot open <USER_HOME>\AppData\Local\Iris\iris.log: denied"
+        );
+
+        let win_slash_spaced = redact_text("read C:/Users/Jane Mary Smith/Videos/clip.mp4 ok");
+        assert_eq!(win_slash_spaced, "read <USER_HOME>/Videos/clip.mp4 ok");
+
+        // Without trailing separator, prose after username is not swallowed.
+        assert_eq!(
+            redact_text(r"Failed opening C:\Users\alice from D:\media\a.mp4"),
+            r"Failed opening <USER_HOME> from D:\media\a.mp4"
+        );
     }
 }

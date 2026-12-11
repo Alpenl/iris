@@ -20,7 +20,9 @@ pub use annotations::{
 };
 pub use queue::{MAX_QUEUE_BYTES, MAX_QUEUE_ITEMS, QueueStore, QueueStoreError};
 use recent::read_recent;
-use tsv::{canonical_hex_matches, decode_any_media_uri, push_hex, read_tsv};
+use tsv::{
+    RowStatus, TsvReadOutcome, canonical_hex_matches, decode_any_media_uri, push_hex, read_tsv,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Record {
@@ -73,8 +75,12 @@ impl ProgressFlush {
         let path = self.dir.join("records.tsv");
         let mut records = Records::new();
         let mut extras = ExtraColumns::new();
-        let (_, scrub) = Store::read_records(&path, &mut records, &mut extras).ok()?;
-        let mut changed = scrub;
+        let outcome = Store::read_records(&path, &mut records, &mut extras).ok()?;
+        if outcome.corrupt {
+            log::warn!("refusing to overwrite corrupt records.tsv during background flush");
+            return None;
+        }
+        let mut changed = outcome.needs_rewrite;
         let mut applied = BTreeMap::new();
         for (key, edit) in &self.edits {
             let Some((position, duration)) = edit.progress else {
@@ -149,6 +155,8 @@ pub struct Store {
     clear_all_recent: bool,
     refresh_records: bool,
     refresh_recent: bool,
+    records_write_blocked: bool,
+    recent_write_blocked: bool,
     backing_dir: Option<PathBuf>,
 }
 
@@ -174,22 +182,38 @@ impl Store {
                 // Each canonical file is atomically replaced. Read the last complete
                 // snapshots now, and defer any migration or writes until we own the lock.
                 let mut ignored_extras = ExtraColumns::new();
-                if let Err(e) = Self::read_records(
+                match Self::read_records(
                     &dir.join("records.tsv"),
                     &mut store.records,
                     &mut ignored_extras,
                 ) {
-                    log::error!("reading records during lock contention: {e}");
+                    Ok(outcome) => {
+                        if outcome.corrupt {
+                            store.records_write_blocked = true;
+                        }
+                    }
+                    Err(e) => {
+                        store.records_write_blocked = true;
+                        log::error!("reading records during lock contention: {e}");
+                    }
                 }
                 store.rebuild_fast_records();
                 let mut ignored_recent_extras = ExtraColumns::new();
-                if let Err(e) = read_recent(
+                match read_recent(
                     &dir.join("recent.tsv"),
                     &mut store.recent,
                     &mut store.recent_titles,
                     &mut ignored_recent_extras,
                 ) {
-                    log::error!("reading recent list during lock contention: {e}");
+                    Ok(outcome) => {
+                        if outcome.corrupt {
+                            store.recent_write_blocked = true;
+                        }
+                    }
+                    Err(e) => {
+                        store.recent_write_blocked = true;
+                        log::error!("reading recent list during lock contention: {e}");
+                    }
                 }
             }
             Err(e) => log::error!("locking media store failed: {e}"),
@@ -203,6 +227,12 @@ impl Store {
 
     pub fn records(&self) -> &BTreeMap<String, Record> {
         &self.records
+    }
+    pub fn is_records_write_blocked(&self) -> bool {
+        self.records_write_blocked
+    }
+    pub fn is_recent_write_blocked(&self) -> bool {
+        self.recent_write_blocked
     }
     pub fn annotations(&self, uri: &MediaUri) -> Option<&Annotations> {
         self.annotations.get(uri)
@@ -232,7 +262,7 @@ impl Store {
         path: &Path,
         out: &mut Records,
         extras: &mut ExtraColumns,
-    ) -> io::Result<(bool, bool)> {
+    ) -> io::Result<TsvReadOutcome> {
         let mut bytes = record_bytes(out);
         read_tsv(path, |line| {
             let mut fields = line.splitn(5, '\t');
@@ -243,34 +273,31 @@ impl Store {
                 fields.next(),
                 fields.next(),
             ) else {
-                return true;
+                return RowStatus::Corrupt;
             };
             let (Some(uri), Ok(position), Ok(duration)) = (
                 decode_any_media_uri(raw),
                 position.parse::<f64>(),
                 duration.parse::<f64>(),
             ) else {
-                return true;
+                return RowStatus::Corrupt;
             };
-            if !uri.may_share_identity()
-                || !position.is_finite()
-                || !duration.is_finite()
-                || position < 0.
-                || duration < 0.
-            {
-                return true;
+            if !position.is_finite() || !duration.is_finite() || position < 0. || duration < 0. {
+                return RowStatus::Corrupt;
             }
             let key = uri.to_uri_string();
             if key.is_empty() || key.len() > MAX_RECORD_KEY {
-                return true;
+                return RowStatus::Corrupt;
             }
-            let mut scrub = !canonical_hex_matches(raw, &key);
+            if !uri.may_share_identity() {
+                return RowStatus::NeedsRewrite;
+            }
+            let mut needs_rewrite = !canonical_hex_matches(raw, &key);
             if let Some(extra) = tail {
                 if valid_extra_tail(extra) {
                     extras.insert(key.clone(), extra.to_owned());
                 } else {
-                    extras.remove(&key);
-                    scrub = true;
+                    return RowStatus::Corrupt;
                 }
             } else {
                 extras.remove(&key);
@@ -290,10 +317,14 @@ impl Store {
                 bytes += cost;
             }
             if bytes > MAX_RECORD_BYTES * 2 || out.len() > MAX_RECORDS * 2 {
-                scrub |= prune_records(out, &BTreeMap::new());
+                needs_rewrite |= prune_records(out, &BTreeMap::new());
                 bytes = record_bytes(out);
             }
-            scrub
+            if needs_rewrite {
+                RowStatus::NeedsRewrite
+            } else {
+                RowStatus::Ok
+            }
         })
     }
 
@@ -353,7 +384,8 @@ impl Store {
     }
 
     pub fn prepare_progress_flush(&mut self) -> Option<ProgressFlush> {
-        if self.refresh_records
+        if self.records_write_blocked
+            || self.refresh_records
             || self.refresh_recent
             || self.clear_all_progress
             || self.clear_all_recent
@@ -412,16 +444,18 @@ impl Store {
     }
 
     fn sync(&mut self, dir: &Path) {
-        if (self.refresh_records || self.clear_all_progress || !self.edits.is_empty())
+        if (self.refresh_records
+            || (!self.records_write_blocked && (self.clear_all_progress || !self.edits.is_empty())))
             && let Err(e) = self.sync_records(dir)
         {
             log::error!("synchronizing records failed: {e}");
         }
         if (self.refresh_recent
-            || self.clear_all_recent
-            || !self.recent_pushes.is_empty()
-            || !self.recent_removals.is_empty()
-            || !self.recent_title_updates.is_empty())
+            || (!self.recent_write_blocked
+                && (self.clear_all_recent
+                    || !self.recent_pushes.is_empty()
+                    || !self.recent_removals.is_empty()
+                    || !self.recent_title_updates.is_empty())))
             && let Err(e) = self.sync_recent(dir)
         {
             log::error!("synchronizing recent list failed: {e}");
@@ -429,23 +463,60 @@ impl Store {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.refresh_records
-            || self.refresh_recent
-            || self.clear_all_progress
-            || self.clear_all_recent
-            || !self.edits.is_empty()
-            || !self.recent_pushes.is_empty()
-            || !self.recent_removals.is_empty()
-            || !self.recent_title_updates.is_empty()
+        let records_dirty = self.refresh_records
+            || (!self.records_write_blocked && (self.clear_all_progress || !self.edits.is_empty()));
+        let recent_dirty = self.refresh_recent
+            || (!self.recent_write_blocked
+                && (self.clear_all_recent
+                    || !self.recent_pushes.is_empty()
+                    || !self.recent_removals.is_empty()
+                    || !self.recent_title_updates.is_empty()));
+        records_dirty || recent_dirty
     }
 
     fn sync_records(&mut self, dir: &Path) -> io::Result<()> {
+        if self.records_write_blocked && !self.refresh_records {
+            return Ok(());
+        }
         let path = dir.join("records.tsv");
         let legacy_path = dir.join("uri_records.tsv");
         let mut records = Records::new();
         let mut extras = ExtraColumns::new();
-        let (legacy, _) = Self::read_records(&legacy_path, &mut records, &mut extras)?;
-        let (_, scrub) = Self::read_records(&path, &mut records, &mut extras)?;
+        let legacy_outcome = match Self::read_records(&legacy_path, &mut records, &mut extras) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                if self.refresh_records {
+                    self.records_write_blocked = true;
+                    self.refresh_records = false;
+                }
+                return Err(e);
+            }
+        };
+        let current_outcome = match Self::read_records(&path, &mut records, &mut extras) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                if self.refresh_records {
+                    self.records_write_blocked = true;
+                    self.refresh_records = false;
+                }
+                return Err(e);
+            }
+        };
+        if legacy_outcome.corrupt || current_outcome.corrupt {
+            log::warn!(
+                "parsing records from {} failed; keeping file intact and blocking writes",
+                path.display()
+            );
+            self.records_write_blocked = true;
+            if self.refresh_records {
+                self.records = records;
+                self.rebuild_fast_records();
+                self.refresh_records = false;
+            }
+            return Ok(());
+        }
+        self.records_write_blocked = false;
+        let legacy = legacy_outcome.existed;
         if legacy {
             // Commit the merged base and retire the old file before accepting deletes.
             // Repeating this pair after interruption is idempotent.
@@ -453,7 +524,7 @@ impl Store {
             Self::write_records(&path, &records, &extras)?;
             fs_util::retry_sharing_violation(|| std::fs::remove_file(&legacy_path))?;
         }
-        let mut changed = scrub && !legacy;
+        let mut changed = current_outcome.needs_rewrite && !legacy;
         if self.clear_all_progress {
             changed |= clear_record_progress(&mut records) > 0;
         }

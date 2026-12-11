@@ -2642,3 +2642,164 @@ fn unified_playback_modes_cycle_toggle_loop_queue_stop_after_current_and_snapsho
 
     app.shutdown_plugins();
 }
+
+#[test]
+fn privacy_mode_keeps_queue_json_memory_only_across_mutations_and_shutdown() {
+    let dir = TempAppDir::new("privacy-queue");
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let (mut app, _, store_dir, _) = build_test_app_model(&dir, trace);
+    let now = Instant::now();
+    let queue_file = store_dir.join("queue.json");
+
+    let clip_a = dir.join("secret-a.mp4");
+    let clip_b = dir.join("secret-b.mp4");
+    std::fs::write(&clip_a, b"a").unwrap();
+    std::fs::write(&clip_b, b"b").unwrap();
+
+    // Enable privacy mode before any queue mutations.
+    let _ = app.set_privacy_mode(true);
+    assert!(app.settings().privacy_mode);
+
+    assert!(app.push_queue_item(QueueItem::new(
+        MediaUri::Local(clip_a.clone()),
+        "Secret A",
+        Kind::Video,
+    )));
+    let _ = app.insert_queue_next(QueueItem::new(
+        MediaUri::Local(clip_b.clone()),
+        "Secret B",
+        Kind::Video,
+    ));
+    assert!(app.move_queue_item(0, 1));
+    let _ = app.set_queue_order(QueueOrder::RepeatAll);
+    let _ = app.cycle_queue_order();
+    let imported = app.import_playlist_items(
+        vec![QueueItem::new(
+            MediaUri::HttpUrl("https://cdn.example/private.mp4".into()),
+            "Imported",
+            Kind::Video,
+        )],
+        0,
+        false,
+    );
+    assert_eq!(imported.added, 1);
+    assert_eq!(app.catalog().queue().len(), 3);
+    assert!(
+        !queue_file.exists(),
+        "privacy_mode must not create queue.json on queue mutations or playlist import"
+    );
+
+    // Sync progress and full shutdown must also keep queue.json untouched in privacy mode.
+    app.save_current_progress_sync(now);
+    assert!(!queue_file.exists());
+    let mut coord = WindowShutdownCoordinator::default();
+    assert!(app.shutdown_with_coordinator_and_persist(
+        &mut coord,
+        None,
+        false,
+        now,
+        || {},
+        || {},
+        || {},
+    ));
+    assert!(
+        !queue_file.exists(),
+        "privacy_mode shutdown must not persist queue.json to disk"
+    );
+
+    // Disabling privacy mode restores normal queue.json persistence.
+    let dir2 = TempAppDir::new("non-privacy-queue");
+    let trace2 = Rc::new(RefCell::new(Vec::new()));
+    let (mut app2, _, store_dir2, _) = build_test_app_model(&dir2, trace2);
+    let queue_file2 = store_dir2.join("queue.json");
+    assert!(app2.push_queue_item(QueueItem::new(
+        MediaUri::Local(clip_a),
+        "Public A",
+        Kind::Video,
+    )));
+    assert!(queue_file2.exists());
+    app2.shutdown_plugins();
+}
+
+#[test]
+fn write_blocked_configs_reports_corrupt_queue_records_recent_and_import_guards_minimal() {
+    use iris_core::backup::BackupSelection;
+
+    let dir = TempAppDir::new("write-blocked-all");
+    let settings_file = dir.join("settings.conf");
+    let keymap_file = dir.join("keymap.json");
+    let presets_file = dir.join("presets.json");
+    let store_dir = dir.join("store");
+    let locations_file = dir.join("locations.json");
+    let plugins_dir = dir.join("plugins-v2");
+    let media = dir.join("sample.mp4");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::write(&media, b"mp4").unwrap();
+
+    // Corrupt presets.json, queue.json, records.tsv, and recent.tsv.
+    std::fs::write(&presets_file, "{ broken presets").unwrap();
+    std::fs::write(store_dir.join("queue.json"), "{ broken queue").unwrap();
+    std::fs::write(store_dir.join("records.tsv"), "bad\t1\tNaN\t10\n").unwrap();
+    std::fs::write(store_dir.join("recent.tsv"), [0xff, 0xfe, b'\n']).unwrap();
+
+    let now = Instant::now();
+    let wb =
+        StartupWorkbench::from_paths_with_presets(settings_file.clone(), keymap_file, presets_file)
+            .workbench;
+    let host = Arc::new(
+        PluginHost::open_in(&plugins_dir, CredentialVault::in_memory(), &[], false)
+            .expect("open host"),
+    );
+    let gh_updater = Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled());
+    let (plugins, _wake) = PluginController::open_shared_window(
+        Arc::clone(&host),
+        gh_updater,
+        &[],
+        "graphite",
+        Vec::new(),
+        now,
+    );
+    let catalog = CatalogController::with_stores(
+        LocationStore::load_from(&locations_file),
+        Store::load_from_dir(&store_dir),
+        SidebarMode::Browse,
+        SortBy::Name,
+        SortOrder::Asc,
+        now,
+    );
+    let trace = Rc::new(RefCell::<Vec<&'static str>>::default());
+    let playback = PlaybackOrchestrator::new(MockAppSession::new(media, trace), now);
+    let mut app = AppModel::from_parts(playback, catalog, plugins, wb);
+
+    let blocked = app.write_blocked_configs();
+    assert!(blocked.contains(&"presets.json"), "{blocked:?}");
+    assert!(blocked.contains(&"queue.json"), "{blocked:?}");
+    assert!(blocked.contains(&"records.tsv"), "{blocked:?}");
+    assert!(blocked.contains(&"recent.tsv"), "{blocked:?}");
+
+    // Importing settings-only with `active_preset = minimal` while `presets.json` is write-blocked
+    // must NOT clobber `active_preset` or force `WindowFrame::Frameless`.
+    let settings_only_bundle = br#"{
+        "schema_version": 1,
+        "app_version": "0.0.30",
+        "sections": {
+            "settings_conf": "active_preset = minimal\nwindow_frame = standard\n"
+        }
+    }"#;
+    let sel = BackupSelection {
+        settings: true,
+        keymap: false,
+        bookmarks: false,
+        presets: false,
+    };
+    let (outcome, _) = app
+        .import_profile_bundle_bytes(settings_only_bundle, sel, now)
+        .expect("settings-only import succeeds while presets.json is blocked");
+    assert!(outcome.settings_changed);
+    assert_eq!(app.settings().active_preset, "minimal");
+    assert_eq!(app.settings().window_frame, WindowFrame::Standard);
+    assert_eq!(Settings::load_from(&settings_file).active_preset, "minimal");
+
+    app.shutdown_plugins();
+    host.shutdown();
+}

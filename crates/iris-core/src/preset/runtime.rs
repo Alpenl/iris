@@ -256,12 +256,33 @@ impl PresetRuntime {
         &self.baseline
     }
 
-    /// Synchronizes the clean personal baseline from a sibling window without writing
-    /// to disk, ensuring future edits or shutdown saves never clobber peer changes.
-    pub fn sync_external_baseline(&mut self, baseline: Settings) {
-        self.plugin_capture_baseline = baseline.disabled_plugins.clone();
-        self.observed_plugins = baseline.disabled_plugins.clone();
-        self.baseline = baseline;
+    /// Synchronizes the clean personal baseline and active-preset revert state from a sibling
+    /// window without writing to disk, aligning window-local fields (`directory_open`,
+    /// `always_on_top`, `window_width`/`window_height`, `speed`) to `local_active_settings` so
+    /// subsequent edits in this window never bake temporary preset overrides into `settings.conf`
+    /// and switching back to `"default"` reverts cleanly.
+    pub fn sync_external_runtime(&mut self, source: &Self, local_active_settings: &Settings) {
+        self.baseline = source.baseline.clone();
+        self.plugin_capture_baseline = source.plugin_capture_baseline.clone();
+        self.observed_plugins = source.observed_plugins.clone();
+        self.has_active_preset = source.has_active_preset;
+        self.initial_plugins = source.initial_plugins.clone();
+        self.revert = source.revert.clone();
+        if self.has_active_preset {
+            if self.revert.active_mask & mask::DIR_OPEN != 0 {
+                self.revert.applied.directory_open = local_active_settings.directory_open;
+            }
+            if self.revert.active_mask & mask::ON_TOP != 0 {
+                self.revert.applied.always_on_top = local_active_settings.always_on_top;
+            }
+            if self.revert.active_mask & mask::WIN_SIZE != 0 {
+                self.revert.applied.window_width = local_active_settings.window_width;
+                self.revert.applied.window_height = local_active_settings.window_height;
+            }
+            if self.revert.active_mask & mask::SPEED != 0 {
+                self.revert.applied.speed = local_active_settings.speed;
+            }
+        }
     }
 
     /// Applies shutdown-only session metrics (`volume`, `speed`, and optional window

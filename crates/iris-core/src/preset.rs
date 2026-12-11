@@ -928,12 +928,12 @@ pub fn validate_custom_presets_list(
     Ok(out)
 }
 
-/// Parses `presets.json`, migrating retired layout keys (`chrome_style`, and the older
-/// `hide_titlebar` / `floating_dock`) into `window_frame` + `dock_style` when both new keys are
-/// absent, so files written by earlier versions load with zero errors.
-fn parse_persisted_custom_presets(bytes: &[u8]) -> Result<Vec<WorkspacePreset>, String> {
-    let raw_items: Vec<serde_json::Value> =
-        crate::bounded_json::decode(bytes, MAX_PRESETS_FILE_BYTES).map_err(|e| e.to_string())?;
+/// Parses custom presets from already-decoded JSON values, migrating retired layout keys
+/// (`chrome_style`, and the older `hide_titlebar` / `floating_dock`) into
+/// `window_frame` + `dock_style` when both new keys are absent.
+pub(crate) fn parse_custom_presets_from_values(
+    raw_items: Vec<serde_json::Value>,
+) -> Result<Vec<WorkspacePreset>, String> {
     let mut out = Vec::with_capacity(raw_items.len());
     for item in raw_items {
         let legacy = item.get("layout").and_then(|layout| {
@@ -961,6 +961,15 @@ fn parse_persisted_custom_presets(bytes: &[u8]) -> Result<Vec<WorkspacePreset>, 
         out.push(preset);
     }
     Ok(out)
+}
+
+/// Parses `presets.json`, migrating retired layout keys (`chrome_style`, and the older
+/// `hide_titlebar` / `floating_dock`) into `window_frame` + `dock_style` when both new keys are
+/// absent, so files written by earlier versions load with zero errors.
+fn parse_persisted_custom_presets(bytes: &[u8]) -> Result<Vec<WorkspacePreset>, String> {
+    let raw_items: Vec<serde_json::Value> =
+        crate::bounded_json::decode(bytes, MAX_PRESETS_FILE_BYTES).map_err(|e| e.to_string())?;
+    parse_custom_presets_from_values(raw_items)
 }
 
 /// Helper used by tests and defaults.

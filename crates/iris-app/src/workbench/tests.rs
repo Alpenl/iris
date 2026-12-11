@@ -1015,4 +1015,96 @@ fn retired_minimal_active_preset_migrates_to_frameless_without_clobbering_custom
     assert_eq!(custom_wb.settings().active_preset, "minimal");
     assert_eq!(custom_wb.settings().theme_id, "nord");
     assert_eq!(custom_wb.settings().window_frame, WindowFrame::Standard);
+
+    // 3. When `presets.json` is corrupt/write-blocked, startup must NOT rewrite `active_preset`
+    //    (whether `"minimal"` or any custom slug) or clobber `window_frame`.
+    let corrupt_dir = TempWorkbenchDir::new("corrupt-presets-minimal");
+    let corrupt_settings = corrupt_dir.join("settings.conf");
+    let corrupt_keymap = corrupt_dir.join("keymap.json");
+    let corrupt_presets = corrupt_dir.join("presets.json");
+    std::fs::write(
+        &corrupt_settings,
+        "active_preset = minimal\nwindow_frame = standard\n",
+    )
+    .unwrap();
+    std::fs::write(&corrupt_presets, "{ broken json ").unwrap();
+    let mut blocked_wb = StartupWorkbench::from_paths_with_presets(
+        corrupt_settings.clone(),
+        corrupt_keymap,
+        corrupt_presets,
+    )
+    .workbench;
+    assert!(blocked_wb.is_presets_write_blocked());
+    assert_eq!(blocked_wb.settings().active_preset, "minimal");
+    assert_eq!(blocked_wb.settings().window_frame, WindowFrame::Standard);
+    // Saving an unrelated setting preserves `active_preset = minimal` and `window_frame = standard`.
+    let _ = blocked_wb.set_seek_step(7.0);
+    let saved = Settings::load_from(&corrupt_settings);
+    assert_eq!(saved.active_preset, "minimal");
+    assert_eq!(saved.window_frame, WindowFrame::Standard);
+    assert_eq!(saved.seek_step, 7.0);
+}
+
+#[test]
+fn multi_window_sync_preserves_preset_runtime_and_prevents_baking_overrides_into_baseline() {
+    use iris_core::preset::PresetLayout;
+
+    let dir = TempWorkbenchDir::new("multi-window-preset-sync");
+    let settings_file = dir.join("settings.conf");
+    let keymap_file = dir.join("keymap.json");
+
+    let mut win_a =
+        StartupWorkbench::from_paths(settings_file.clone(), keymap_file.clone()).workbench;
+    let _ = win_a.set_theme_id("graphite");
+    let _ = win_a.set_window_frame(WindowFrame::Standard);
+    let _ = win_a.set_dock_style(DockStyle::Standard);
+    let _ = win_a.set_seek_step(10.0);
+
+    let mut win_b = win_a.clone_for_secondary_window().workbench;
+    win_b.settings.directory_open = true;
+    win_b.settings.always_on_top = false;
+
+    // 1. Window A activates `"cinema"` (`oled`, `Frameless`, `Floating`, `directory_open = false`)
+    //    and broadcasts a sync snapshot to Window B.
+    let cinema = win_a.presets().get("cinema").cloned();
+    let _ = win_a.switch_to_resolved_preset("cinema", cinema.as_ref(), PresetLayout::default());
+    assert_eq!(win_a.settings().active_preset, "cinema");
+    assert_eq!(win_a.settings().theme_id, "oled");
+    assert_eq!(win_a.settings().window_frame, WindowFrame::Frameless);
+    assert_eq!(win_a.settings().dock_style, DockStyle::Floating);
+
+    let snap = win_a.export_sync_snapshot();
+    let delta = win_b.apply_sync_snapshot(&snap);
+    assert!(delta.changed && delta.theme_changed && delta.layout_changed);
+    assert_eq!(win_b.settings().active_preset, "cinema");
+    assert_eq!(win_b.settings().theme_id, "oled");
+    assert_eq!(win_b.settings().window_frame, WindowFrame::Frameless);
+    assert_eq!(win_b.settings().dock_style, DockStyle::Floating);
+    assert!(win_b.settings().directory_open);
+    assert!(!win_b.is_preset_modified());
+
+    // 2. User edits an unrelated setting (`seek_step = 7.0`) in Window B:
+    //    `settings.conf` MUST NOT bake `"cinema"`'s temporary overrides (`oled`/`Frameless`/`Floating`).
+    let _ = win_b.set_seek_step(7.0);
+    let disk_after_edit = Settings::load_from(&settings_file);
+    assert_eq!(disk_after_edit.active_preset, "cinema");
+    assert_eq!(disk_after_edit.seek_step, 7.0);
+    assert_eq!(disk_after_edit.theme_id, "graphite");
+    assert_eq!(disk_after_edit.window_frame, WindowFrame::Standard);
+    assert_eq!(disk_after_edit.dock_style, DockStyle::Standard);
+
+    // 3. Returning to `"default"` from Window B cleanly reverts all preset overrides to baseline
+    //    while keeping the user's `seek_step = 7.0` edit.
+    let _ = win_b.switch_to_resolved_preset("default", None, PresetLayout::default());
+    assert_eq!(win_b.settings().active_preset, "default");
+    assert_eq!(win_b.settings().theme_id, "graphite");
+    assert_eq!(win_b.settings().window_frame, WindowFrame::Standard);
+    assert_eq!(win_b.settings().dock_style, DockStyle::Standard);
+    assert_eq!(win_b.settings().seek_step, 7.0);
+    let disk_after_revert = Settings::load_from(&settings_file);
+    assert_eq!(disk_after_revert.active_preset, "default");
+    assert_eq!(disk_after_revert.theme_id, "graphite");
+    assert_eq!(disk_after_revert.window_frame, WindowFrame::Standard);
+    assert_eq!(disk_after_revert.dock_style, DockStyle::Standard);
+    assert_eq!(disk_after_revert.seek_step, 7.0);
 }

@@ -12,12 +12,12 @@ use crate::fs_util;
 use crate::media_uri::MediaUri;
 
 use super::{
-    ExtraColumns, MAX_RECORD_KEY, Store, canonical_hex_matches, decode_any_media_uri, push_hex,
-    read_tsv, tsv::decode_hex_bytes, valid_extra_tail,
+    ExtraColumns, MAX_RECORD_KEY, RowStatus, Store, TsvReadOutcome, canonical_hex_matches,
+    decode_any_media_uri, push_hex, read_tsv, tsv::decode_hex_bytes, valid_extra_tail,
 };
 
 pub(super) const MAX_RECENT: usize = 20;
-const MAX_RECENT_TITLE_BYTES: usize = 256;
+pub(super) const MAX_RECENT_TITLE_BYTES: usize = 256;
 
 /// Strips control characters and Unicode bidi overrides, collapses whitespace, and
 /// bounds the UTF-8 byte length so each serialized TSV row fits well inside `MAX_LINE`.
@@ -70,34 +70,32 @@ pub(super) fn read_recent(
     out: &mut Vec<MediaUri>,
     titles: &mut BTreeMap<String, String>,
     extras: &mut ExtraColumns,
-) -> io::Result<(bool, bool)> {
+) -> io::Result<TsvReadOutcome> {
     read_tsv(path, |line| {
         let mut fields = line.splitn(3, '\t');
         let (Some(raw_uri), opt_title, extra) = (fields.next(), fields.next(), fields.next())
         else {
-            return true;
+            return RowStatus::Corrupt;
         };
         let raw_uri = raw_uri.trim();
         let Some(uri) = decode_any_media_uri(raw_uri) else {
-            return true;
+            return RowStatus::Corrupt;
         };
         let key = uri.to_uri_string();
-        if !uri.may_share_identity()
-            || key.is_empty()
-            || key.len() > MAX_RECORD_KEY
-            || out.len() >= MAX_RECENT
-            || out.contains(&uri)
-        {
-            return true;
+        if key.is_empty() || key.len() > MAX_RECORD_KEY {
+            return RowStatus::Corrupt;
         }
-        let mut scrub = !canonical_hex_matches(raw_uri, &key);
+        if !uri.may_share_identity() || out.len() >= MAX_RECENT || out.contains(&uri) {
+            return RowStatus::NeedsRewrite;
+        }
+        let mut needs_rewrite = !canonical_hex_matches(raw_uri, &key);
         let mut has_extra = false;
         if let Some(tail) = extra {
             if valid_extra_tail(tail) {
                 extras.entry(key.clone()).or_insert_with(|| tail.to_owned());
                 has_extra = true;
             } else {
-                scrub = true;
+                return RowStatus::Corrupt;
             }
         }
         if let Some(raw_title) = opt_title {
@@ -105,21 +103,25 @@ pub(super) fn read_recent(
             if raw_title.is_empty() {
                 // An empty title slot is valid as a placeholder before future extra columns.
                 if !has_extra {
-                    scrub = true;
+                    needs_rewrite = true;
                 }
             } else if let Some(decoded) = decode_hex_utf8(raw_title, MAX_RECENT_TITLE_BYTES)
                 .and_then(|s| sanitize_recent_title(&s))
             {
                 if !canonical_hex_matches(raw_title, &decoded) {
-                    scrub = true;
+                    needs_rewrite = true;
                 }
                 titles.entry(key).or_insert(decoded);
             } else {
-                scrub = true;
+                return RowStatus::Corrupt;
             }
         }
         out.push(uri);
-        scrub
+        if needs_rewrite {
+            RowStatus::NeedsRewrite
+        } else {
+            RowStatus::Ok
+        }
     })
 }
 
@@ -263,25 +265,38 @@ pub(super) fn backfill_plugin_titles<'a>(
     changed
 }
 
+pub(super) enum RecentSyncOutcome {
+    Synced(Vec<MediaUri>, BTreeMap<String, String>),
+    WriteBlocked(Vec<MediaUri>, BTreeMap<String, String>),
+}
+
 pub(super) fn sync_recent_files(
     dir: &Path,
     clear_all_recent: bool,
     removals: &HashSet<MediaUri>,
     pushes: &[(MediaUri, Option<String>)],
     title_updates: &BTreeMap<String, (String, bool)>,
-) -> io::Result<(Vec<MediaUri>, BTreeMap<String, String>)> {
+) -> io::Result<RecentSyncOutcome> {
     let path = dir.join("recent.tsv");
     let legacy_path = dir.join("recent_uris.tsv");
     let mut recent = Vec::new();
     let mut titles = BTreeMap::new();
     let mut extras = ExtraColumns::new();
-    let (_, scrub) = read_recent(&path, &mut recent, &mut titles, &mut extras)?;
-    let (legacy, _) = read_recent(&legacy_path, &mut recent, &mut titles, &mut extras)?;
+    let current_outcome = read_recent(&path, &mut recent, &mut titles, &mut extras)?;
+    let legacy_outcome = read_recent(&legacy_path, &mut recent, &mut titles, &mut extras)?;
+    if current_outcome.corrupt || legacy_outcome.corrupt {
+        log::warn!(
+            "parsing recent list from {} failed; keeping file intact and blocking writes",
+            path.display()
+        );
+        return Ok(RecentSyncOutcome::WriteBlocked(recent, titles));
+    }
+    let legacy = legacy_outcome.existed;
     if legacy {
         write_recent(&path, &recent, &titles, &extras)?;
         fs_util::retry_sharing_violation(|| std::fs::remove_file(&legacy_path))?;
     }
-    let mut changed = scrub && !legacy;
+    let mut changed = current_outcome.needs_rewrite && !legacy;
     if clear_all_recent && (!recent.is_empty() || !titles.is_empty()) {
         recent.clear();
         titles.clear();
@@ -310,7 +325,7 @@ pub(super) fn sync_recent_files(
     if changed {
         write_recent(&path, &recent, &titles, &extras)?;
     }
-    Ok((recent, titles))
+    Ok(RecentSyncOutcome::Synced(recent, titles))
 }
 
 impl Store {
@@ -331,21 +346,47 @@ impl Store {
     }
 
     pub(super) fn sync_recent(&mut self, dir: &Path) -> io::Result<()> {
-        let (recent, titles) = sync_recent_files(
+        if self.recent_write_blocked && !self.refresh_recent {
+            return Ok(());
+        }
+        let outcome = match sync_recent_files(
             dir,
             self.clear_all_recent,
             &self.recent_removals,
             &self.recent_pushes,
             &self.recent_title_updates,
-        )?;
-        self.recent = recent;
-        self.recent_titles = titles;
-        self.recent_pushes.clear();
-        self.recent_removals.clear();
-        self.recent_title_updates.clear();
-        self.clear_all_recent = false;
-        self.refresh_recent = false;
-        Ok(())
+        ) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                if self.refresh_recent {
+                    self.recent_write_blocked = true;
+                    self.refresh_recent = false;
+                }
+                return Err(e);
+            }
+        };
+        match outcome {
+            RecentSyncOutcome::WriteBlocked(recent, titles) => {
+                self.recent_write_blocked = true;
+                if self.refresh_recent {
+                    self.recent = recent;
+                    self.recent_titles = titles;
+                    self.refresh_recent = false;
+                }
+                Ok(())
+            }
+            RecentSyncOutcome::Synced(recent, titles) => {
+                self.recent_write_blocked = false;
+                self.recent = recent;
+                self.recent_titles = titles;
+                self.recent_pushes.clear();
+                self.recent_removals.clear();
+                self.recent_title_updates.clear();
+                self.clear_all_recent = false;
+                self.refresh_recent = false;
+                Ok(())
+            }
+        }
     }
 
     pub fn push_recent(&mut self, uri: &MediaUri) {

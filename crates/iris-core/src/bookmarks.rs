@@ -196,6 +196,12 @@ impl LocationStore {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if self.write_blocked {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "locations.json is write-blocked",
+            ));
+        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         fs_util::atomic_write(path, json.as_bytes())
@@ -412,6 +418,10 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         assert_eq!(store.bookmarks.len(), 1);
         assert_eq!(store.bookmarks[0].id, "bm-new");
+        let err = store
+            .save_to(&file)
+            .expect_err("write-blocked store must reject direct save_to");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), corrupt);
     }
 

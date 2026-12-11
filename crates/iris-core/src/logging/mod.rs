@@ -94,7 +94,10 @@ pub fn init() {
                     Some(rotating)
                 }
                 Err(e) => {
-                    eprintln!("Iris: cannot open log {}: {e}", path.display());
+                    eprintln!(
+                        "{}",
+                        redact_text(&format!("Iris: cannot open log {}: {e}", path.display()))
+                    );
                     None
                 }
             }
@@ -127,7 +130,13 @@ pub fn init() {
                     true
                 }
                 Err(e) => {
-                    eprintln!("Iris: cannot open event log {}: {e}", events_path.display());
+                    eprintln!(
+                        "{}",
+                        redact_text(&format!(
+                            "Iris: cannot open event log {}: {e}",
+                            events_path.display()
+                        ))
+                    );
                     false
                 }
             }
@@ -213,7 +222,6 @@ fn format_panic_payload(info: &PanicHookInfo<'_>) -> (String, String, String) {
 }
 
 fn install_panic_hook() {
-    let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let (thread, location, message) = format_panic_payload(info);
         let raw_bt = Backtrace::force_capture().to_string();
@@ -247,7 +255,6 @@ fn install_panic_hook() {
         }
         eprint!("{line}");
         flush();
-        prev(info);
     }));
 }
 

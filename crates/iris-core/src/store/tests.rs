@@ -193,15 +193,12 @@ fn unified_store_roundtrips_and_migrates_legacy_path_and_webdav_tsvs() {
     let dir = TestDir::new("store-unified");
 
     // Seed legacy `records.tsv` (raw local path) + legacy `uri_records.tsv` (`webdav://` URI)
-    // + legacy `recent.tsv` + `recent_uris.tsv` + corrupt row.
+    // + legacy `recent.tsv` + `recent_uris.tsv`.
     let legacy_local = "/素材/hello\tworld\n100%.mp4";
     let legacy_webdav = "webdav://home-nas/Movies/Sci%20Fi/ep1.mkv";
     std::fs::write(
         dir.join("records.tsv"),
-        format!(
-            "{}\t1\t25.000\t100.000\ninvalid\t1\tNaN\t60\n",
-            hex_str(legacy_local)
-        ),
+        format!("{}\t1\t25.000\t100.000\n", hex_str(legacy_local)),
     )
     .unwrap();
     std::fs::write(
@@ -492,33 +489,53 @@ fn in_flight_progress_flush_never_resurrects_first_play_progress_after_reset_or_
 }
 
 #[test]
-fn tsv_stores_preserve_future_trailing_columns_and_still_scrub_invalid_rows() {
+fn tsv_stores_preserve_future_trailing_columns_including_long_keys() {
     let dir = TestDir::new("store-forward-compat");
     let clip_a = MediaUri::parse("https://example.test/a.mp4");
     let clip_b = MediaUri::parse("https://example.test/b.mp4");
+    // Long key near MAX_RECORD_KEY combined with future trailing columns must stay within MAX_LINE.
+    let long_prefix = "https://example.test/";
+    let long_url = format!(
+        "{long_prefix}{}.mp4",
+        "x".repeat(super::MAX_RECORD_KEY - long_prefix.len() - 4)
+    );
+    let long_clip = MediaUri::parse(&long_url);
     let key_a = hex_str(&clip_a.to_uri_string());
     let key_b = hex_str(&clip_b.to_uri_string());
+    let key_long = hex_str(&long_clip.to_uri_string());
     let title_a = hex_str("Episode A");
+    let long_title = hex_str(&"T".repeat(super::recent::MAX_RECENT_TITLE_BYTES));
+    let long_extra = "e".repeat(super::MAX_EXTRA_COLUMNS_BYTES);
 
     std::fs::write(
         dir.join("records.tsv"),
         format!(
-            "{key_a}\t1\t20.000\t120.000\tfuture_col1\tfuture_col2\ninvalid\t1\tNaN\t60\tbad\n"
+            "{key_a}\t1\t20.000\t120.000\tfuture_col1\tfuture_col2\n{key_long}\t1\t10.000\t60.000\t{long_extra}\n"
         ),
     )
     .unwrap();
     std::fs::write(
         dir.join("recent.tsv"),
-        format!("{key_a}\t{title_a}\tmeta_a\t99\n{key_b}\t\tmeta_b\n"),
+        format!("{key_a}\t{title_a}\tmeta_a\t99\n{key_b}\t\tmeta_b\n{key_long}\t{long_title}\t{long_extra}\n"),
     )
     .unwrap();
 
     let mut store = Store::load_from_dir(dir.path());
+    assert!(!store.is_records_write_blocked());
+    assert!(!store.is_recent_write_blocked());
     assert!(store.is_favorite(&clip_a));
+    assert!(store.is_favorite(&long_clip));
     assert_eq!(store.resume(&clip_a), 20.0);
-    assert_eq!(store.recent(), &[clip_a.clone(), clip_b.clone()]);
+    assert_eq!(
+        store.recent(),
+        &[clip_a.clone(), clip_b.clone(), long_clip.clone()]
+    );
     assert_eq!(store.recent_title(&clip_a), Some("Episode A"));
     assert_eq!(store.recent_title(&clip_b), None);
+    assert_eq!(
+        store.recent_title(&long_clip).map(str::len),
+        Some(super::recent::MAX_RECENT_TITLE_BYTES)
+    );
 
     // Mutate progress via background ProgressFlush and promote recent entry.
     assert!(store.remember(&clip_a, 35.0, 120.0, false));
@@ -528,14 +545,87 @@ fn tsv_stores_preserve_future_trailing_columns_and_still_scrub_invalid_rows() {
     store.push_recent(&clip_b);
 
     let records_text = std::fs::read_to_string(dir.join("records.tsv")).unwrap();
-    assert_eq!(
-        records_text,
-        format!("{key_a}\t1\t35.000\t120.000\tfuture_col1\tfuture_col2\n")
-    );
+    assert!(records_text.contains(&format!(
+        "{key_a}\t1\t35.000\t120.000\tfuture_col1\tfuture_col2\n"
+    )));
+    assert!(records_text.contains(&format!("{key_long}\t1\t10.000\t60.000\t{long_extra}\n")));
     let recent_text = std::fs::read_to_string(dir.join("recent.tsv")).unwrap();
     assert_eq!(
         recent_text,
-        format!("{key_b}\t\tmeta_b\n{key_a}\t{title_a}\tmeta_a\t99\n")
+        format!(
+            "{key_b}\t\tmeta_b\n{key_a}\t{title_a}\tmeta_a\t99\n{key_long}\t{long_title}\t{long_extra}\n"
+        )
+    );
+}
+
+#[test]
+fn corrupt_invalid_utf8_and_oversized_tsv_rows_fail_closed_without_overwriting() {
+    let dir = TestDir::new("store-fail-closed");
+    let clip_a = MediaUri::parse("https://example.test/a.mp4");
+    let clip_b = MediaUri::parse("https://example.test/b.mp4");
+    let key_a = hex_str(&clip_a.to_uri_string());
+
+    // 1. Corrupt row in records.tsv & invalid UTF-8 in recent.tsv must fail closed.
+    let corrupt_records = format!("{key_a}\t1\t20.000\t120.000\ninvalid\t1\tNaN\t60\n");
+    let mut corrupt_recent = format!("{key_a}\n").into_bytes();
+    corrupt_recent.extend_from_slice(&[0xff, 0xfe, b'\n']);
+    std::fs::write(dir.join("records.tsv"), &corrupt_records).unwrap();
+    std::fs::write(dir.join("recent.tsv"), &corrupt_recent).unwrap();
+
+    let mut store = Store::load_from_dir(dir.path());
+    assert!(store.is_records_write_blocked());
+    assert!(store.is_recent_write_blocked());
+    // Valid rows still readable in memory, while disk stays untouched.
+    assert!(store.is_favorite(&clip_a));
+    assert_eq!(store.recent(), std::slice::from_ref(&clip_a));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("records.tsv")).unwrap(),
+        corrupt_records
+    );
+    assert_eq!(
+        std::fs::read(dir.join("recent.tsv")).unwrap(),
+        corrupt_recent
+    );
+
+    // Subsequent mutations, background flush, and shutdown save must NOT overwrite either file.
+    assert!(store.toggle_favorite(&clip_b));
+    assert!(store.remember(&clip_b, 42.0, 120.0, false));
+    assert!(store.prepare_progress_flush().is_none());
+    store.push_recent(&clip_b);
+    store.save();
+    store.save_on_shutdown();
+    assert_eq!(
+        std::fs::read_to_string(dir.join("records.tsv")).unwrap(),
+        corrupt_records
+    );
+    assert_eq!(
+        std::fs::read(dir.join("recent.tsv")).unwrap(),
+        corrupt_recent
+    );
+
+    // 2. Oversized (> MAX_LINE) rows also fail closed without auto-scrubbing.
+    let over_dir = TestDir::new("store-oversized-fail-closed");
+    let oversized_records = format!(
+        "{key_a}\t1\t10.000\t60.000\n{}\n",
+        "a".repeat(super::tsv::MAX_LINE + 32)
+    );
+    let oversized_recent = format!("{key_a}\n{}\n", "b".repeat(super::tsv::MAX_LINE + 32));
+    std::fs::write(over_dir.join("records.tsv"), &oversized_records).unwrap();
+    std::fs::write(over_dir.join("recent.tsv"), &oversized_recent).unwrap();
+
+    let mut over_store = Store::load_from_dir(over_dir.path());
+    assert!(over_store.is_records_write_blocked());
+    assert!(over_store.is_recent_write_blocked());
+    assert!(over_store.toggle_favorite(&clip_b));
+    over_store.push_recent(&clip_b);
+    over_store.save();
+    assert_eq!(
+        std::fs::read_to_string(over_dir.join("records.tsv")).unwrap(),
+        oversized_records
+    );
+    assert_eq!(
+        std::fs::read_to_string(over_dir.join("recent.tsv")).unwrap(),
+        oversized_recent
     );
 }
 

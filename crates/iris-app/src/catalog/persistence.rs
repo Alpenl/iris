@@ -242,6 +242,15 @@ impl CatalogController {
         res
     }
 
+    /// Persists pending `PlayQueue` changes to `queue.json` unless `privacy_mode` is enabled,
+    /// keeping privacy-mode queue mutations strictly in-memory.
+    pub fn save_queue_if_allowed(&mut self, privacy_mode: bool) -> Result<bool, QueueStoreError> {
+        if privacy_mode {
+            return Ok(false);
+        }
+        self.save_queue()
+    }
+
     fn save_progress_with(
         &mut self,
         progress: Option<PlayerProgress>,
@@ -257,7 +266,7 @@ impl CatalogController {
         if self.store.is_dirty() {
             save(&mut self.store);
         }
-        let _ = self.save_queue();
+        let _ = self.save_queue_if_allowed(privacy_mode);
         self.last_save = now;
     }
 
