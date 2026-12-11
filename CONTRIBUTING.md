@@ -6,6 +6,7 @@
 
 - 用 [新建 Issue](https://github.com/Alpenl/iris/issues/new/choose) 里的表单：问题反馈或功能建议。中文、英文都可以。
 - 怎么用、还没想清楚的想法：到本仓库的 [Discussions](https://github.com/Alpenl/iris/discussions)（Q&A、Ideas）。
+- 安全问题：不要公开提 issue，按 [SECURITY.md](SECURITY.md) 私下报告。
 - 社区插件（哔哩哔哩、YouTube、主题等）的问题：到 [iris-plugins](https://github.com/iris-plugins) 下对应仓库；插件开发讨论到 [iris-plugins/.github 的 Discussions](https://github.com/iris-plugins/.github/discussions)。
 
 ## 提交代码

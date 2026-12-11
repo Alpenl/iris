@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: 安全问题 / Security vulnerability
+    url: https://github.com/Alpenl/iris/security/advisories/new
+    about: 不要公开提 issue，请私下报告。
   - name: 使用问题 / Questions
     url: https://github.com/Alpenl/iris/discussions/categories/q-a
     about: 不确定是不是 bug、怎么设置、怎么用，先到 Q&A 问。
