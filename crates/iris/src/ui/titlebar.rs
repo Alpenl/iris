@@ -1,5 +1,6 @@
 //! Platform-native windowed and frameless-overlay title bar: permanent immutable host
-//! chrome across all `ResolvedChromeStyle` modes and media kinds.
+//! chrome across all [`WindowFrame`](iris_core::settings::WindowFrame) / [`DockStyle`](iris_core::settings::DockStyle)
+//! layouts and media kinds.
 //!
 //! macOS (`IS_MACOS`):
 //! - Left: runtime-sized native `NSWindow` traffic-light spacer → (`SidebarToggle` when `Side::Left`)

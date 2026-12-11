@@ -6,7 +6,7 @@ use gpui::{
 };
 use iris_core::library::Kind;
 use iris_core::player::{TrackKind, format_time};
-use iris_core::settings::{ResolvedChromeStyle, Side};
+use iris_core::settings::{DockStyle, Side};
 
 use super::super::super::WindowShell;
 use super::super::super::actions::{
@@ -34,7 +34,7 @@ use crate::theme::{ThemeFonts, ThemeTokens};
 pub(super) fn build_av_tokens(
     model: &Entity<WindowShell>,
     kind: Kind,
-    style: ResolvedChromeStyle,
+    style: DockStyle,
     vis: DockVisibility,
     t: ThemeTokens,
     window: &Window,

@@ -5,10 +5,10 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use gpui::{Bounds, Context, Pixels, Window, px, size};
-use iris_api::{DockMode, SidebarEntryPlacement, TitlebarMode};
+use iris_api::{DockMode, TitlebarMode};
 use iris_app::EffectiveShellConfig;
 use iris_core::catalog::SidebarMode;
-use iris_core::settings::{ChromeStylePreference, ResolvedChromeStyle};
+use iris_core::settings::{DockStyle, WindowFrame, legacy_chrome_style};
 
 use super::WindowShell;
 use super::controls::visible_toolbar_count_for_width;
@@ -24,33 +24,35 @@ pub(super) fn parse_mouse_command(line: &str) -> Option<(&str, f32, f32)> {
     Some((cmd, it.next()?, it.next()?))
 }
 
-fn parse_chrome_style_pref(raw: &str) -> Option<ChromeStylePreference> {
+fn parse_window_frame(raw: &str) -> Option<WindowFrame> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "auto" | "follow_theme" => Some(ChromeStylePreference::Auto),
-        "standard" => Some(ChromeStylePreference::Standard),
-        "floating" => Some(ChromeStylePreference::Floating),
-        "dual_row" | "dual-row" => Some(ChromeStylePreference::DualRow),
-        "minimal" => Some(ChromeStylePreference::Minimal),
+        "standard" => Some(WindowFrame::Standard),
+        "frameless" => Some(WindowFrame::Frameless),
         _ => None,
     }
 }
 
-fn chrome_style_pref_str(pref: ChromeStylePreference) -> &'static str {
-    match pref {
-        ChromeStylePreference::Auto => "auto",
-        ChromeStylePreference::Standard => "standard",
-        ChromeStylePreference::Floating => "floating",
-        ChromeStylePreference::DualRow => "dual_row",
-        ChromeStylePreference::Minimal => "minimal",
+fn parse_dock_style(raw: &str) -> Option<DockStyle> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "standard" => Some(DockStyle::Standard),
+        "floating" => Some(DockStyle::Floating),
+        "dual_row" | "dual-row" => Some(DockStyle::DualRow),
+        _ => None,
     }
 }
 
-fn resolved_chrome_style_str(style: ResolvedChromeStyle) -> &'static str {
+fn window_frame_str(frame: WindowFrame) -> &'static str {
+    match frame {
+        WindowFrame::Standard => "standard",
+        WindowFrame::Frameless => "frameless",
+    }
+}
+
+fn dock_style_str(style: DockStyle) -> &'static str {
     match style {
-        ResolvedChromeStyle::Standard => "standard",
-        ResolvedChromeStyle::Floating => "floating",
-        ResolvedChromeStyle::DualRow => "dual_row",
-        ResolvedChromeStyle::Minimal => "minimal",
+        DockStyle::Standard => "standard",
+        DockStyle::Floating => "floating",
+        DockStyle::DualRow => "dual_row",
     }
 }
 
@@ -68,15 +70,6 @@ fn dock_mode_str(mode: DockMode) -> &'static str {
         DockMode::FloatingAutoHide => "floating_auto_hide",
         DockMode::BottomHover => "bottom_hover",
         DockMode::Hidden => "hidden",
-    }
-}
-
-fn sidebar_entries_str(placement: SidebarEntryPlacement) -> &'static str {
-    match placement {
-        SidebarEntryPlacement::Auto => "auto",
-        SidebarEntryPlacement::Top => "top",
-        SidebarEntryPlacement::Bottom => "bottom",
-        SidebarEntryPlacement::Hidden => "hidden",
     }
 }
 
@@ -145,8 +138,8 @@ fn json_bounds(rect: Option<Bounds<Pixels>>) -> String {
 struct UiJsonInput<'a> {
     theme_id: &'a str,
     active_plugin_theme_loaded: bool,
-    chrome_style_pref: ChromeStylePreference,
-    effective_chrome_style: ResolvedChromeStyle,
+    window_frame: WindowFrame,
+    dock_style: DockStyle,
     shell: EffectiveShellConfig,
     titlebar_hidden: bool,
     titlebar_visible: bool,
@@ -194,13 +187,13 @@ fn format_ui_json(input: &UiJsonInput<'_>) -> String {
         .join(",");
     let t = input.tokens;
     let s = input.shell;
-    let minimal = s.chrome_style == ResolvedChromeStyle::Minimal;
+    let frameless = s.frame == WindowFrame::Frameless;
     format!(
-        "{{\"theme_id\":{},\"active_plugin_theme_loaded\":{},\"chrome_style_pref\":{},\"effective_chrome_style\":{},\"directory_open\":{},\"sidebar_tabs\":[{}],\"dock_visible\":{},\"chrome_visible\":{},\"consent_open\":{},\"installed_plugins\":[{}],\"renders\":{},\"window\":{{\"w\":{:.2},\"h\":{:.2}}},\"shell\":{{\"minimal\":{},\"titlebar_mode\":{},\"titlebar_hidden\":{},\"titlebar_visible\":{},\"dock_mode\":{},\"hide_dividers\":{},\"sidebar_entries\":{},\"sidebar_entries_visible\":{},\"viewport_drag_window\":{},\"fit_window_to_video\":{},\"effective_sidebar_width\":{:.2},\"floating_dock_max_width\":{},\"dock_margin\":{}}},\"colors\":{{\"window_bg\":{},\"dock_bg\":{},\"text\":{},\"text_muted\":{},\"text_dim\":{},\"text_faint\":{},\"accent\":{},\"accent_text\":{},\"danger\":{},\"line\":{},\"line_strong\":{}}},\"bounds\":{{\"settings\":{},\"sidebar_toggle\":{},\"dock\":{},\"more_menu\":{},\"app_menu\":{}}},\"plugins\":{{\"toolbar_total\":{},\"toolbar_visible\":{},\"status_total\":{},\"overlay_nodes\":{},\"timed_cues\":{}}}}}",
+        "{{\"theme_id\":{},\"active_plugin_theme_loaded\":{},\"window_frame\":{},\"dock_style\":{},\"directory_open\":{},\"sidebar_tabs\":[{}],\"dock_visible\":{},\"chrome_visible\":{},\"consent_open\":{},\"installed_plugins\":[{}],\"renders\":{},\"window\":{{\"w\":{:.2},\"h\":{:.2}}},\"shell\":{{\"frameless\":{},\"titlebar_mode\":{},\"titlebar_hidden\":{},\"titlebar_visible\":{},\"dock_mode\":{},\"hide_dividers\":{},\"sidebar_entries_visible\":{},\"viewport_drag_window\":{},\"fit_window_to_video\":{},\"effective_sidebar_width\":{:.2},\"floating_dock_max_width\":{},\"dock_margin\":{}}},\"colors\":{{\"window_bg\":{},\"dock_bg\":{},\"text\":{},\"text_muted\":{},\"text_dim\":{},\"text_faint\":{},\"accent\":{},\"accent_text\":{},\"danger\":{},\"line\":{},\"line_strong\":{}}},\"bounds\":{{\"settings\":{},\"sidebar_toggle\":{},\"dock\":{},\"more_menu\":{},\"app_menu\":{}}},\"plugins\":{{\"toolbar_total\":{},\"toolbar_visible\":{},\"status_total\":{},\"overlay_nodes\":{},\"timed_cues\":{}}}}}",
         json_escape(public_theme_id),
         input.active_plugin_theme_loaded,
-        json_escape(chrome_style_pref_str(input.chrome_style_pref)),
-        json_escape(resolved_chrome_style_str(input.effective_chrome_style)),
+        json_escape(window_frame_str(input.window_frame)),
+        json_escape(dock_style_str(input.dock_style)),
         input.directory_open,
         tabs_json,
         input.dock_visible,
@@ -210,13 +203,12 @@ fn format_ui_json(input: &UiJsonInput<'_>) -> String {
         input.renders,
         input.window_w,
         input.window_h,
-        minimal,
+        frameless,
         json_escape(titlebar_mode_str(s.titlebar)),
         input.titlebar_hidden,
         input.titlebar_visible,
         json_escape(dock_mode_str(s.dock)),
         s.hide_dividers,
-        json_escape(sidebar_entries_str(s.sidebar_entries)),
         input.sidebar_entries_visible,
         s.viewport_drag_window,
         s.fit_window_to_video,
@@ -339,9 +331,9 @@ impl WindowShell {
                 let snap = self.app.debug_ui_snapshot();
                 let shell = self.effective_shell_config();
                 eprintln!(
-                    "[iris/control] ui style_pref={:?} style={:?} tb_mode={:?} dock_mode={:?} hide_div={} dir_open={} seek_step={:.1} top={} filmstrip={} thumbs={} sb_mode={:?} rows={} queue={} search_open={} search_q={:?} palette={} palette_q={:?} scheme={:?} theme={} tb_hover={} ctx_menu={} modal={} consent={} sources={} osd={:?} toast={:?}",
-                    snap.chrome_style_pref,
-                    snap.effective_chrome_style,
+                    "[iris/control] ui frame={:?} dock_style={:?} tb_mode={:?} dock_mode={:?} hide_div={} dir_open={} seek_step={:.1} top={} filmstrip={} thumbs={} sb_mode={:?} rows={} queue={} search_open={} search_q={:?} palette={} palette_q={:?} scheme={:?} theme={} tb_hover={} ctx_menu={} modal={} consent={} sources={} osd={:?} toast={:?}",
+                    snap.window_frame,
+                    snap.dock_style,
                     shell.titlebar,
                     shell.dock,
                     shell.hide_dividers,
@@ -405,8 +397,8 @@ impl WindowShell {
                 let json = format_ui_json(&UiJsonInput {
                     theme_id: snap.theme_id,
                     active_plugin_theme_loaded: snap.active_plugin_theme_loaded,
-                    chrome_style_pref: snap.chrome_style_pref,
-                    effective_chrome_style: snap.effective_chrome_style,
+                    window_frame: snap.window_frame,
+                    dock_style: snap.dock_style,
                     shell,
                     titlebar_hidden,
                     titlebar_visible,
@@ -459,9 +451,27 @@ impl WindowShell {
                     }
                 }
             }
-            "set_chrome_style" => match parse_chrome_style_pref(arg) {
-                Some(pref) => {
-                    self.set_chrome_style_pref(pref, Some(window), cx);
+            "set_window_frame" => match parse_window_frame(arg) {
+                Some(frame) => {
+                    self.set_window_frame_pref(frame, Some(window), cx);
+                    eprintln!("[iris/control] set_window_frame {arg} ok");
+                }
+                None => {
+                    eprintln!("[iris/control] set_window_frame {arg} failed: invalid frame");
+                }
+            },
+            "set_dock_style" => match parse_dock_style(arg) {
+                Some(style) => {
+                    self.set_dock_style_pref(style, Some(window), cx);
+                    eprintln!("[iris/control] set_dock_style {arg} ok");
+                }
+                None => {
+                    eprintln!("[iris/control] set_dock_style {arg} failed: invalid dock style");
+                }
+            },
+            "set_chrome_style" => match legacy_chrome_style(arg) {
+                Some((frame, dock)) => {
+                    self.set_window_layout_pref(frame, dock, Some(window), cx);
                     eprintln!("[iris/control] set_chrome_style {arg} ok");
                 }
                 None => {
@@ -535,9 +545,12 @@ mod tests {
     use gpui::{Bounds, point, px, size};
     use iris_app::EffectiveShellConfig;
     use iris_core::catalog::SidebarMode;
-    use iris_core::settings::{ChromeStylePreference, ResolvedChromeStyle};
+    use iris_core::settings::{DockStyle, WindowFrame};
 
-    use super::{UiJsonInput, format_ui_json, normalize_debug_theme_arg, parse_chrome_style_pref};
+    use super::{
+        UiJsonInput, format_ui_json, normalize_debug_theme_arg, parse_dock_style,
+        parse_window_frame,
+    };
     use crate::theme::ThemeTokens;
 
     #[test]
@@ -555,19 +568,17 @@ mod tests {
             Some("plugin:example.cinema-ui")
         );
         assert_eq!(normalize_debug_theme_arg("  "), None);
+        assert_eq!(parse_window_frame("standard"), Some(WindowFrame::Standard));
         assert_eq!(
-            parse_chrome_style_pref("auto"),
-            Some(ChromeStylePreference::Auto)
+            parse_window_frame("frameless"),
+            Some(WindowFrame::Frameless)
         );
-        assert_eq!(
-            parse_chrome_style_pref("dual_row"),
-            Some(ChromeStylePreference::DualRow)
-        );
-        assert_eq!(
-            parse_chrome_style_pref("minimal"),
-            Some(ChromeStylePreference::Minimal)
-        );
-        assert_eq!(parse_chrome_style_pref("bogus"), None);
+        assert_eq!(parse_window_frame("bogus"), None);
+        assert_eq!(parse_dock_style("standard"), Some(DockStyle::Standard));
+        assert_eq!(parse_dock_style("floating"), Some(DockStyle::Floating));
+        assert_eq!(parse_dock_style("dual_row"), Some(DockStyle::DualRow));
+        assert_eq!(parse_dock_style("dual-row"), Some(DockStyle::DualRow));
+        assert_eq!(parse_dock_style("bogus"), None);
     }
 
     #[test]
@@ -575,9 +586,9 @@ mod tests {
         let json = format_ui_json(&UiJsonInput {
             theme_id: "plugin:example.cinema-ui",
             active_plugin_theme_loaded: true,
-            chrome_style_pref: ChromeStylePreference::Auto,
-            effective_chrome_style: ResolvedChromeStyle::Floating,
-            shell: EffectiveShellConfig::preset(ResolvedChromeStyle::Floating),
+            window_frame: WindowFrame::Standard,
+            dock_style: DockStyle::Floating,
+            shell: EffectiveShellConfig::preset(WindowFrame::Standard, DockStyle::Floating),
             titlebar_hidden: false,
             titlebar_visible: true,
             sidebar_entries_visible: false,
@@ -612,23 +623,23 @@ mod tests {
         assert!(!json.contains('\n'));
         assert!(json.contains("\"theme_id\":\"example.cinema-ui\""));
         assert!(json.contains("\"active_plugin_theme_loaded\":true"));
-        assert!(json.contains("\"chrome_style_pref\":\"auto\""));
-        assert!(json.contains("\"effective_chrome_style\":\"floating\""));
+        assert!(json.contains("\"window_frame\":\"standard\""));
+        assert!(json.contains("\"dock_style\":\"floating\""));
         assert!(json.contains("\"sidebar_tabs\":[\"playlist\",\"browse\"]"));
         assert!(json.contains("\"consent_open\":true"));
         assert!(json.contains("\"installed_plugins\":[\"example.cinema-ui\",\"iris.guides\"]"));
         assert!(json.contains("\"dock\":null"));
         assert!(json.contains("\"toolbar_total\":6,\"toolbar_visible\":4"));
-        assert!(json.contains("\"minimal\":false"));
-        assert!(json.contains("\"titlebar_mode\":\"overlay_hover\""));
+        assert!(json.contains("\"frameless\":false"));
+        assert!(json.contains("\"titlebar_mode\":\"docked\""));
         assert!(json.contains("\"dock_mode\":\"floating_auto_hide\""));
 
         let min_json = format_ui_json(&UiJsonInput {
             theme_id: "graphite",
             active_plugin_theme_loaded: false,
-            chrome_style_pref: ChromeStylePreference::Minimal,
-            effective_chrome_style: ResolvedChromeStyle::Minimal,
-            shell: EffectiveShellConfig::preset(ResolvedChromeStyle::Minimal),
+            window_frame: WindowFrame::Frameless,
+            dock_style: DockStyle::Standard,
+            shell: EffectiveShellConfig::preset(WindowFrame::Frameless, DockStyle::Standard),
             titlebar_hidden: true,
             titlebar_visible: false,
             sidebar_entries_visible: true,
@@ -661,8 +672,9 @@ mod tests {
         assert!(min_json.contains("\"active_plugin_theme_loaded\":false"));
         assert!(min_json.contains("\"consent_open\":false"));
         assert!(min_json.contains("\"installed_plugins\":[]"));
-        assert!(min_json.contains("\"effective_chrome_style\":\"minimal\""));
-        assert!(min_json.contains("\"minimal\":true"));
+        assert!(min_json.contains("\"window_frame\":\"frameless\""));
+        assert!(min_json.contains("\"dock_style\":\"standard\""));
+        assert!(min_json.contains("\"frameless\":true"));
         assert!(min_json.contains("\"titlebar_mode\":\"hidden\""));
         assert!(min_json.contains("\"titlebar_hidden\":true"));
         assert!(min_json.contains("\"dock_mode\":\"bottom_hover\""));

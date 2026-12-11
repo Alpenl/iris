@@ -30,8 +30,8 @@ use iris_core::locale::UiLocale;
 use iris_core::settings::Side;
 
 use self::entries::{
-    SidebarEntriesPosition, render_minimal_controls_crown, render_sidebar_entries,
-    resolve_sidebar_entries_position, should_show_sidebar_bottom_entries,
+    render_minimal_controls_crown, render_sidebar_entries, resolve_sidebar_entries_position,
+    should_show_sidebar_bottom_entries,
 };
 use super::context_menu::{ContextMenu, ContextTarget};
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
@@ -694,19 +694,6 @@ pub(in crate::ui) fn render_sidebar(
     let pres = m.shell_presentation();
     let pin_bottom_entries =
         sidebar_bottom_entries_pinned(pres.docked_titlebar, &m.settings().active_preset);
-    let top_entries = if !merge_entries_into_crown && entries_pos == SidebarEntriesPosition::Top {
-        Some(render_sidebar_entries(
-            model,
-            true,
-            false,
-            floating,
-            width,
-            scrollbar_right_inset,
-            cx,
-        ))
-    } else {
-        None
-    };
     let show_bottom_entries = should_show_sidebar_bottom_entries(
         merge_entries_into_crown,
         entries_pos,
@@ -718,7 +705,6 @@ pub(in crate::ui) fn render_sidebar(
     let bottom_entries = show_bottom_entries.then(|| {
         render_sidebar_entries(
             model,
-            false,
             pin_bottom_entries,
             floating,
             width,
@@ -789,7 +775,6 @@ pub(in crate::ui) fn render_sidebar(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .children(drawer_handle)
         .children(controls_header_spacer)
-        .children(top_entries)
         .child(mode_strip)
         .children(mode_actions)
         .child(body)
@@ -823,7 +808,6 @@ pub(in crate::ui) fn render_sidebar(
                         cx.stop_propagation();
                         if ev.click_count >= 2 {
                             this.chrome.resizing_dir = None;
-                            this.chrome.sidebar_width_hint_overridden = false;
                             let wb = this.app.workbench_mut().reset_directory_width_auto();
                             this.apply_workbench_changes(wb, Some(window), cx);
                             this.notify_ui(cx);

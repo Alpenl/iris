@@ -4,7 +4,7 @@
 
 use iris_core::locale::UiLocale;
 use iris_core::preset::{PresetOrigin, WorkspacePreset};
-use iris_core::settings::ChromeStylePreference;
+use iris_core::settings::{DockStyle, WindowFrame};
 
 pub(in crate::ui) const fn default_preset_name(loc: UiLocale) -> &'static str {
     loc.pick("默认工作区", "Default")
@@ -14,7 +14,7 @@ pub(in crate::ui) fn preset_display_name(loc: UiLocale, preset: &WorkspacePreset
     match preset.id.as_str() {
         "default" => default_preset_name(loc).to_owned(),
         "cinema" => loc.pick("沉浸观影", "Cinema").to_owned(),
-        "minimal" => loc.pick("极简无框", "Minimal").to_owned(),
+        "minimal" => loc.pick("无边框", "Frameless").to_owned(),
         "study" => loc.pick("精听学习", "Study").to_owned(),
         "compact" => loc.pick("小窗置顶", "Compact").to_owned(),
         _ => preset.name.clone(),
@@ -31,14 +31,14 @@ pub(in crate::ui) fn preset_display_description(loc: UiLocale, preset: &Workspac
             .to_owned(),
         "cinema" => loc
             .pick(
-                "OLED 纯黑配色、悬浮沉浸控制栏、收起侧栏",
-                "Pure black OLED theme, floating auto-hide dock, sidebar hidden",
+                "OLED 纯黑配色、无边框、悬浮胶囊控制栏、收起侧栏",
+                "Pure black OLED theme, frameless window, floating controls, sidebar hidden",
             )
             .to_owned(),
         "minimal" => loc
             .pick(
-                "隐藏标题栏 · 底部悬停控制 · 无边框沉浸视口",
-                "Hidden titlebar · bottom-hover controls · borderless viewport",
+                "隐藏标题栏 · 拖动画面移动窗口 · 收起侧栏",
+                "Hidden titlebar · drag the picture to move the window · sidebar hidden",
             )
             .to_owned(),
         "study" => loc
@@ -49,8 +49,8 @@ pub(in crate::ui) fn preset_display_description(loc: UiLocale, preset: &Workspac
             .to_owned(),
         "compact" => loc
             .pick(
-                "640×360 小窗、窗口置顶、极简无框与窗口贴合视频",
-                "640×360 compact window, always on top, minimal chrome, fit to video",
+                "640×360 小窗、窗口置顶、无边框与窗口贴合视频",
+                "640×360 compact window, always on top, frameless, fit to video",
             )
             .to_owned(),
         _ => preset.description.clone(),
@@ -181,8 +181,8 @@ pub(in crate::ui) const fn scope_heading(loc: UiLocale) -> &'static str {
 
 pub(in crate::ui) const fn scope_layout_label(loc: UiLocale) -> &'static str {
     loc.pick(
-        "界面与布局（主题、样式、缩放、侧栏、窗口置顶、OSD）",
-        "Appearance & Layout (theme, chrome style, UI scale, sidebar, pin, OSD)",
+        "界面与布局（主题、窗口与控制栏、缩放、侧栏、窗口置顶、OSD）",
+        "Appearance & Layout (theme, window & controls, UI scale, sidebar, pin, OSD)",
     )
 }
 
@@ -337,15 +337,24 @@ pub(in crate::ui) fn preset_summary_tags(loc: UiLocale, preset: &WorkspacePreset
             };
             tags.push(label);
         }
-        if let Some(style) = layout.chrome_style {
-            let s = match style {
-                ChromeStylePreference::Auto => loc.pick("样式自动", "Auto Chrome"),
-                ChromeStylePreference::Standard => loc.pick("标准停靠", "Standard"),
-                ChromeStylePreference::Floating => loc.pick("悬浮沉浸", "Floating"),
-                ChromeStylePreference::DualRow => loc.pick("双行工作台", "Dual Row"),
-                ChromeStylePreference::Minimal => loc.pick("极简无框", "Minimal"),
-            };
-            tags.push(s.to_owned());
+        if let Some(frame) = layout.window_frame {
+            tags.push(
+                match frame {
+                    WindowFrame::Standard => loc.pick("标准窗口", "Standard Window"),
+                    WindowFrame::Frameless => loc.pick("无边框", "Frameless"),
+                }
+                .to_owned(),
+            );
+        }
+        if let Some(dock) = layout.dock_style {
+            tags.push(
+                match dock {
+                    DockStyle::Standard => loc.pick("贴底控制栏", "Bottom Bar"),
+                    DockStyle::Floating => loc.pick("悬浮胶囊", "Floating Controls"),
+                    DockStyle::DualRow => loc.pick("双行控制栏", "Dual-Row Controls"),
+                }
+                .to_owned(),
+            );
         }
         if let Some(scale) = layout.ui_font_scale
             && (scale - 1.0).abs() > 0.01

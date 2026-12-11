@@ -191,20 +191,22 @@ Iris never writes to your local or remote media. All personal data lives in the 
 
 ```text
 crates/
+│  # Host
 ├── iris/                  GPUI desktop application: UI, native video compositing, platform integration
-├── iris-app/              Headless application orchestration (no GPUI, no direct iris-mpv):
-│                          PluginController, source/consent/modal/overlay workflows
+├── iris-app/              Headless orchestration (no GPUI, no direct iris-mpv): playback, catalog,
+│                          plugin and workbench controllers, update checks, window routing
 ├── iris-plugin-host/      Wasm plugin host (Wasmtime): plugin lifecycle, capability grants,
 │                          bounded network and file access, stream relay, media enhancements
-├── iris-updater/          Client self-updater (no GPUI, no plugin runtime): Ed25519-signed
-│                          manifest verification, SHA-256 staging, and in-place replacement
 ├── iris-core/             Headless core (no GPUI): player state machine, catalog and play queue,
 │                          presets, keymap, photo parsing and color matching, credential vault, logging
 ├── iris-base/             Runtime and network base (rt / net): managed threads, cancellation and
 │                          deadlines, HTTP(S) client, system DNS, loopback HTTP server, WebSocket/TCP
 ├── iris-mpv/              Hand-written libmpv FFI (client API, mpv_node, render handle)
-├── iris-api/              Headless plugin protocol (serde only)
-├── iris-plugin-sdk/       Guest-side SDK for writing Wasm plugins
+├── iris-updater/          Client self-updater (depends only on iris-base): Ed25519-signed
+│                          manifest verification, SHA-256 staging, and in-place replacement
+│  # Plugin API and official plugins
+├── iris-api/              Plugin protocol shared by host and plugins (serde only, on crates.io)
+├── iris-plugin-sdk/       Guest-side SDK for writing Wasm plugins (on crates.io)
 ├── iris-plugin-webdav/    Official WebDAV source plugin (iris.webdav)
 └── iris-plugin-guides/    Official composition guides plugin (iris.guides)
 examples/plugins/          Host regression fixtures (themes and SDK examples)
@@ -212,7 +214,7 @@ docs/                      Architecture, decisions and plugin specifications
 scripts/                   Project checks and build tooling
 ```
 
-Dependencies point one way: `iris` → `iris-app` → `iris-plugin-host` / `iris-updater` → `iris-core` → `iris-base`, plus `iris-core` → `iris-mpv`. Only `iris` uses GPUI, and no host crate depends on the guest SDK. `scripts/check-project.py` checks the dependency graph in CI. See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full rules.
+Dependencies point one way: `iris` → `iris-app` → `iris-plugin-host` → `iris-core` → `iris-base`. `iris-app` also uses `iris-updater`, which depends only on `iris-base`. `iris-mpv` is used by `iris-core` and by the video layer in `iris`. Only `iris` uses GPUI, and no host crate depends on the guest SDK. `scripts/check-project.py` checks the dependency graph in CI. See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full rules.
 
 ## Documentation
 

@@ -3,12 +3,12 @@
 
 use iris_core::library::{SortBy, SortOrder};
 use iris_core::settings::{
-    AutoUpdateMode, ChromeStylePreference, DEFAULT_DIRECTORY_WIDTH, DEFAULT_SUB_SCALE,
-    DEFAULT_UI_FONT_SCALE, DEFAULT_WINDOW_SIZE, FitWindowToVideoPreference, Hwdec,
-    MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SUB_SCALE, MAX_UI_FONT_SCALE,
-    MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS, MIN_SUB_SCALE, MIN_UI_FONT_SCALE, MouseAction,
-    OnEof, OsdAnchor, PhotoDefault, Settings, Side, SideButtonsMode, SidebarRowDensity, SubLang,
-    VideoWheel, WheelAction,
+    AutoUpdateMode, DEFAULT_DIRECTORY_WIDTH, DEFAULT_SUB_SCALE, DEFAULT_UI_FONT_SCALE,
+    DEFAULT_WINDOW_SIZE, DockStyle, FitWindowToVideoPreference, Hwdec, MAX_DIRECTORY_WIDTH,
+    MAX_FULLSCREEN_HIDE_MS, MAX_SUB_SCALE, MAX_UI_FONT_SCALE, MIN_DIRECTORY_WIDTH,
+    MIN_FULLSCREEN_HIDE_MS, MIN_SUB_SCALE, MIN_UI_FONT_SCALE, MouseAction, OnEof, OsdAnchor,
+    PhotoDefault, Settings, Side, SideButtonsMode, SidebarRowDensity, SubLang, VideoWheel,
+    WheelAction, WindowFrame,
 };
 
 use super::{WorkbenchController, WorkbenchDomainChanges};
@@ -69,9 +69,6 @@ const AUTO_SIDEBAR_BASE_CEIL_W: f32 = 360.0;
 const AUTO_SIDEBAR_COMFORTABLE_BONUS_W: f32 = 24.0;
 /// Proportional auto-width ratio (`23.5%` of `ref_width`, CSS `clamp(floor, 23.5vw, ceil)`).
 const AUTO_SIDEBAR_RATIO: f32 = 0.235;
-/// Session-only plugin `shell.sidebar_width` clamp range (matches [`crate::EffectiveShellConfig`]).
-const MIN_SHELL_SIDEBAR_HINT_W: f32 = 160.0;
-const MAX_SHELL_SIDEBAR_HINT_W: f32 = 640.0;
 
 /// Inputs for resolving the active sidebar width in logical pixels via
 /// [`resolve_responsive_sidebar_width`].
@@ -85,10 +82,6 @@ pub struct SidebarWidthParams {
     pub density: SidebarRowDensity,
     /// Global UI font scale (`settings.ui_font_scale`).
     pub ui_scale: f32,
-    /// Optional session-only plugin `shell.sidebar_width` hint (`160..=640`).
-    pub shell_width_hint: Option<f32>,
-    /// Set once the user manually overrides the active session plugin hint.
-    pub shell_hint_overridden: bool,
     /// Reference width for proportional auto sizing (live `viewport_w` normally, or a stable
     /// screen work-area width such as `work_w * 0.85` under Fit-to-Video to avoid resize loops).
     pub ref_width: f32,
@@ -225,17 +218,13 @@ pub fn compute_auto_sidebar_width(
 }
 
 /// Resolves the final logical sidebar width with strict precedence:
-/// `active un-overridden plugin shell_width_hint > responsive auto width > manual custom width`,
+/// `responsive auto width > manual custom width`,
 /// then clamps to [`max_sidebar_width`] whenever `viewport_w > 0.0`.
 ///
 /// Keeping `ref_width` separate from `viewport_w` lets Fit-to-Video pass a stable screen
 /// work-area reference width (e.g. `work_w * 0.85`) without creating a window-resize loop.
 pub fn resolve_responsive_sidebar_width(params: SidebarWidthParams) -> f32 {
-    let base = if !params.shell_hint_overridden
-        && let Some(hint) = params.shell_width_hint.filter(|v| v.is_finite())
-    {
-        hint.clamp(MIN_SHELL_SIDEBAR_HINT_W, MAX_SHELL_SIDEBAR_HINT_W)
-    } else if params.auto_width {
+    let base = if params.auto_width {
         compute_auto_sidebar_width(params.ref_width, params.ui_scale, params.density)
     } else if params.custom_width.is_finite() {
         params
@@ -275,8 +264,9 @@ fn sanitize_font_name(raw: &str) -> String {
 /// Resets appearance and chrome fields on `settings` back to the safe built-in Graphite defaults.
 pub fn apply_appearance_reset_defaults(settings: &mut Settings) {
     settings.theme_id = "graphite".into();
-    settings.chrome_style = ChromeStylePreference::Auto;
-    settings.fit_window_to_video = FitWindowToVideoPreference::Auto;
+    settings.window_frame = WindowFrame::Standard;
+    settings.dock_style = DockStyle::Standard;
+    settings.fit_window_to_video = FitWindowToVideoPreference::Off;
     settings.osd_anchor = OsdAnchor::TopCenter;
     settings.always_on_top = false;
     settings.ui_font_scale = DEFAULT_UI_FONT_SCALE;
@@ -293,12 +283,37 @@ impl WorkbenchController {
         WorkbenchDomainChanges::theme()
     }
 
-    /// Updates persisted `settings.chrome_style` cleanly with no destructive side effects.
-    pub fn set_chrome_style(&mut self, pref: ChromeStylePreference) -> WorkbenchDomainChanges {
-        if self.settings.chrome_style == pref {
+    /// Updates persisted `settings.window_frame`.
+    pub fn set_window_frame(&mut self, frame: WindowFrame) -> WorkbenchDomainChanges {
+        if self.settings.window_frame == frame {
             return WorkbenchDomainChanges::empty();
         }
-        self.settings.chrome_style = pref;
+        self.settings.window_frame = frame;
+        self.save_settings();
+        WorkbenchDomainChanges::layout()
+    }
+
+    /// Updates persisted `settings.dock_style`.
+    pub fn set_dock_style(&mut self, style: DockStyle) -> WorkbenchDomainChanges {
+        if self.settings.dock_style == style {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings.dock_style = style;
+        self.save_settings();
+        WorkbenchDomainChanges::layout()
+    }
+
+    /// Atomically updates persisted `settings.window_frame` and `settings.dock_style`.
+    pub fn set_window_layout(
+        &mut self,
+        frame: WindowFrame,
+        style: DockStyle,
+    ) -> WorkbenchDomainChanges {
+        if self.settings.window_frame == frame && self.settings.dock_style == style {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings.window_frame = frame;
+        self.settings.dock_style = style;
         self.save_settings();
         WorkbenchDomainChanges::layout()
     }

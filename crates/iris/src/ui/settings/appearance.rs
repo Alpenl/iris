@@ -1,5 +1,5 @@
 //! Appearance settings tab split into two sub-pages:
-//! `Theme & Fonts` (built-in & granted plugin themes, `ResetAppearance`, chrome style,
+//! `Theme & Fonts` (built-in & granted plugin themes, `ResetAppearance`, window frame & dock style,
 //! UI font scale, and custom UI/monospace fonts) and `Layout & Overlays` (sidebar dock
 //! side/width, OSD position, and controls auto-hide delay).
 
@@ -12,9 +12,7 @@ use gpui::{
 };
 use iris_app::{PluginThemeOption, WorkbenchDomainChanges};
 use iris_core::locale::UiLocale;
-use iris_core::settings::{
-    ChromeStylePreference, DEFAULT_UI_FONT_SCALE, ResolvedChromeStyle, Settings,
-};
+use iris_core::settings::{DEFAULT_UI_FONT_SCALE, DockStyle, Settings, WindowFrame};
 
 use super::super::WindowShell;
 use super::super::kit::form::{chip_button, segmented, setting_row, stepper_for};
@@ -281,20 +279,27 @@ fn theme_section(
         .into_any_element()
 }
 
-fn chrome_style_section(
+fn window_layout_section(
     model: &Entity<WindowShell>,
-    pref: ChromeStylePreference,
+    frame: WindowFrame,
+    dock: DockStyle,
     active_theme_name: Option<String>,
-    suggested_style: Option<ResolvedChromeStyle>,
+    suggested: Option<(WindowFrame, DockStyle)>,
     loc: UiLocale,
     t: ThemeTokens,
 ) -> AnyElement {
-    let auto_hint = (pref == ChromeStylePreference::Auto).then(|| {
-        match (active_theme_name.as_deref(), suggested_style) {
-            (Some(name), Some(style)) => s_str::chrome_style_auto_suggested_hint(loc, name, style),
-            _ => s_str::chrome_style_auto_default_hint(loc).to_owned(),
-        }
-    });
+    // A theme's layout is only offered, never applied: show it when it differs from the current one.
+    let suggestion = suggested
+        .filter(|s| *s != (frame, dock))
+        .zip(active_theme_name)
+        .map(|((f, d), name)| {
+            let layout = s_str::window_layout_label(loc, f, d);
+            (
+                s_str::theme_layout_suggestion_hint(loc, &name, &layout),
+                f,
+                d,
+            )
+        });
 
     bordered_section(t)
         .child(
@@ -304,36 +309,60 @@ fn chrome_style_section(
                         div()
                             .text_size(t.text_md)
                             .text_color(t.text)
-                            .child(s_str::chrome_style_section_title(loc)),
+                            .child(s_str::window_layout_section_title(loc)),
                     ),
                 )
                 .child(
                     div()
                         .text_size(t.text_sm)
                         .text_color(t.text_faint)
-                        .child(s_str::chrome_style_section_hint(loc)),
+                        .child(s_str::window_layout_section_hint(loc)),
                 ),
         )
-        .child(segmented(
-            "set-chrome-style",
-            &s_str::chrome_style_pref_options(loc),
-            pref,
+        .child(setting_row(
+            s_str::window_frame_label(loc),
+            "",
+            segmented(
+                "set-window-frame",
+                &s_str::window_frame_options(loc),
+                frame,
+                t,
+                model,
+                |this, val, w, cx| this.set_window_frame_pref(val, Some(w), cx),
+            ),
             t,
-            model,
-            |this, val, w, cx| {
-                this.set_chrome_style_pref(val, Some(w), cx);
-            },
         ))
-        .when_some(auto_hint, |d, hint| {
+        .child(setting_row(
+            s_str::dock_style_label(loc),
+            "",
+            segmented(
+                "set-dock-style",
+                &s_str::dock_style_options(loc),
+                dock,
+                t,
+                model,
+                |this, val, w, cx| this.set_dock_style_pref(val, Some(w), cx),
+            ),
+            t,
+        ))
+        .when_some(suggestion, |d, (hint, f, dk)| {
             d.child(
-                div()
-                    .text_size(t.text_xs)
-                    .text_color(if suggested_style.is_some() {
-                        t.accent
-                    } else {
-                        t.text_faint
-                    })
-                    .child(hint),
+                hstack(8.)
+                    .child(div().text_size(t.text_xs).text_color(t.accent).child(hint))
+                    .child(
+                        chip_button(
+                            "apply-theme-layout",
+                            s_str::apply_suggestion_btn(loc),
+                            false,
+                            t,
+                        )
+                        .on_click(model_listener(
+                            model,
+                            move |this, _, w, cx| {
+                                this.set_window_layout_pref(f, dk, Some(w), cx);
+                            },
+                        )),
+                    ),
             )
         })
         .into_any_element()
@@ -450,18 +479,15 @@ fn render_layout_overlays_page(
                 cx,
                 workbench_listener(model, |this| {
                     let cur = this.effective_sidebar_width();
-                    this.chrome.sidebar_width_hint_overridden = true;
                     this.app
                         .workbench_mut()
                         .step_directory_width_from(cur, -20.)
                 }),
                 workbench_listener(model, |this| {
                     let cur = this.effective_sidebar_width();
-                    this.chrome.sidebar_width_hint_overridden = true;
                     this.app.workbench_mut().step_directory_width_from(cur, 20.)
                 }),
                 workbench_listener(model, |this| {
-                    this.chrome.sidebar_width_hint_overridden = false;
                     this.app.workbench_mut().reset_directory_width_auto()
                 }),
             ),
@@ -655,7 +681,7 @@ pub(super) fn settings_appearance(
             let has_plugin_theme = m.app.active_plugin_theme().is_some();
             let plugin_themes = m.app.selectable_plugin_themes();
             let active_theme_name = m.app.active_plugin_theme_name();
-            let suggested_style = m.app.theme_preferred_chrome_style();
+            let suggested_layout = m.app.theme_suggested_layout();
             vstack(14.)
                 .w_full()
                 .child(theme_section(
@@ -667,11 +693,12 @@ pub(super) fn settings_appearance(
                     t,
                     cx,
                 ))
-                .child(chrome_style_section(
+                .child(window_layout_section(
                     model,
-                    s.chrome_style,
+                    s.window_frame,
+                    s.dock_style,
                     active_theme_name,
-                    suggested_style,
+                    suggested_layout,
                     loc,
                     t,
                 ))

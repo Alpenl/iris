@@ -16,26 +16,28 @@ use iris_core::preset::{
     plugin_preset_id, sanitize_preset,
 };
 use iris_core::settings::{
-    AssOverride, AudioChannelsMode, AudioEqPreset, ChromeStylePreference, DeinterlaceMode,
-    FitWindowToVideoPreference, OnEof, OsdAnchor, PhotoDefault, Side,
+    AssOverride, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, DockStyle,
+    FitWindowToVideoPreference, OnEof, OsdAnchor, PhotoDefault, Side, WindowFrame,
 };
 use iris_plugin_host::{PluginInfo, WindowSession};
 
-fn map_chrome_style(style: PresetChromeStyle) -> ChromeStylePreference {
+/// Maps the protocol's single `chrome_style` onto the host frame + dock pair. `auto` (follow
+/// the theme) leaves both unchanged: themes no longer decide the window structure.
+fn map_chrome_style(style: PresetChromeStyle) -> Option<(WindowFrame, DockStyle)> {
     match style {
-        PresetChromeStyle::Auto => ChromeStylePreference::Auto,
-        PresetChromeStyle::Standard => ChromeStylePreference::Standard,
-        PresetChromeStyle::Floating => ChromeStylePreference::Floating,
-        PresetChromeStyle::DualRow => ChromeStylePreference::DualRow,
-        PresetChromeStyle::Minimal => ChromeStylePreference::Minimal,
+        PresetChromeStyle::Auto => None,
+        PresetChromeStyle::Standard => Some((WindowFrame::Standard, DockStyle::Standard)),
+        PresetChromeStyle::Floating => Some((WindowFrame::Frameless, DockStyle::Floating)),
+        PresetChromeStyle::DualRow => Some((WindowFrame::Standard, DockStyle::DualRow)),
+        PresetChromeStyle::Minimal => Some((WindowFrame::Frameless, DockStyle::Standard)),
     }
 }
 
+/// `auto` (follow the theme) reads as off: themes no longer resize the window.
 fn map_fit_window(fit: PresetFitWindow) -> FitWindowToVideoPreference {
     match fit {
-        PresetFitWindow::Auto => FitWindowToVideoPreference::Auto,
         PresetFitWindow::On => FitWindowToVideoPreference::On,
-        PresetFitWindow::Off => FitWindowToVideoPreference::Off,
+        PresetFitWindow::Auto | PresetFitWindow::Off => FitWindowToVideoPreference::Off,
     }
 }
 
@@ -147,9 +149,11 @@ fn convert_layout_spec(
         }
         _ => None,
     };
+    let frame_dock = spec.chrome_style.and_then(map_chrome_style);
     LayoutPatch {
         theme_id,
-        chrome_style: spec.chrome_style.map(map_chrome_style),
+        window_frame: frame_dock.map(|(frame, _)| frame),
+        dock_style: frame_dock.map(|(_, dock)| dock),
         fit_window_to_video: spec.fit_window_to_video.map(map_fit_window),
         directory_side: spec.directory_side.map(map_side),
         directory_width: spec.directory_width,
@@ -248,7 +252,8 @@ pub(super) fn plugin_preset_authorized_for_programmatic_activation(
             return false;
         }
         if (l.theme_id.is_some()
-            || l.chrome_style.is_some()
+            || l.window_frame.is_some()
+            || l.dock_style.is_some()
             || l.fit_window_to_video.is_some()
             || l.osd_anchor.is_some()
             || l.photo_filmstrip.is_some())

@@ -482,8 +482,6 @@ pub(super) struct WindowChromeState {
     pub(super) pending_focus_reconcile: bool,
     pub(in crate::ui) last_viewport_w: f32,
     pub(in crate::ui) last_viewport_h: f32,
-    pub(super) last_shell_sidebar_width: Option<f32>,
-    pub(in crate::ui) sidebar_width_hint_overridden: bool,
     pub(in crate::ui) startup_synced: bool,
     pub(in crate::ui) last_titlebar_hidden: bool,
     pub(in crate::ui) shown_minimal_sidebar_hint: bool,
@@ -531,8 +529,6 @@ impl WindowChromeState {
             pending_focus_reconcile: false,
             last_viewport_w,
             last_viewport_h,
-            last_shell_sidebar_width: None,
-            sidebar_width_hint_overridden: false,
             startup_synced: false,
             last_titlebar_hidden: false,
             shown_minimal_sidebar_hint: false,
@@ -635,7 +631,7 @@ impl WindowShell {
             return false;
         }
         let shell = self.effective_shell_config();
-        if !shell.shows_sidebar_entries() || shell.sidebar_entries_at_top() {
+        if !shell.shows_sidebar_entries() {
             return false;
         }
         let floating = self.sidebar_floats();

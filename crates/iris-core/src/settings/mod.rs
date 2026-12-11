@@ -21,16 +21,16 @@ pub(crate) use parse::sanitize_bounded_text;
 pub use parse::sanitize_sub_font;
 pub use types::{
     AssOverride, AudioChannelsMode, AudioEqPreset, AutoUpdateMode, BOOST_MAX_VOLUME,
-    ChromeStylePreference, DEFAULT_DIRECTORY_WIDTH, DEFAULT_FULLSCREEN_HIDE_MS, DEFAULT_MAX_VOLUME,
+    DEFAULT_DIRECTORY_WIDTH, DEFAULT_FULLSCREEN_HIDE_MS, DEFAULT_MAX_VOLUME,
     DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SCALE,
     DEFAULT_SUB_SHADOW_OFFSET, DEFAULT_UI_FONT_SCALE, DEFAULT_WINDOW_SIZE, DeinterlaceMode,
-    FitWindowToVideoPreference, Hwdec, MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SPEED,
-    MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN, MAX_SUB_POS, MAX_SUB_SCALE,
-    MAX_SUB_SHADOW_OFFSET, MAX_UI_FONT_SCALE, MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS,
-    MIN_SPEED, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE,
-    MIN_SUB_SHADOW_OFFSET, MIN_UI_FONT_SCALE, MouseAction, OnEof, OsdAnchor, PhotoDefault,
-    ResolvedChromeStyle, ScreenshotFormat, Side, SideButtonsMode, SidebarRowDensity, SubLang,
-    VideoEqProfile, VideoWheel, WheelAction, sub_back_color_hex,
+    DockStyle, FitWindowToVideoPreference, Hwdec, MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS,
+    MAX_SPEED, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN, MAX_SUB_POS,
+    MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET, MAX_UI_FONT_SCALE, MIN_DIRECTORY_WIDTH,
+    MIN_FULLSCREEN_HIDE_MS, MIN_SPEED, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS,
+    MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET, MIN_UI_FONT_SCALE, MouseAction, OnEof, OsdAnchor,
+    PhotoDefault, ScreenshotFormat, Side, SideButtonsMode, SidebarRowDensity, SubLang,
+    VideoEqProfile, VideoWheel, WheelAction, WindowFrame, legacy_chrome_style, sub_back_color_hex,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -126,8 +126,10 @@ pub struct Settings {
     pub active_preset: String,
     /// Active UI visual theme ID (built-in or plugin-provided).
     pub theme_id: String,
-    /// Host chrome style preference (`auto`, `standard`, `floating`, `dual_row`, or `minimal`).
-    pub chrome_style: ChromeStylePreference,
+    /// Window frame: standard titlebar or frameless. Plugin themes never change it.
+    pub window_frame: WindowFrame,
+    /// Bottom playback dock form (`standard`, `floating`, `dual_row`).
+    pub dock_style: DockStyle,
     /// Fit windowed playback frame to the active video's display size and aspect ratio.
     pub fit_window_to_video: FitWindowToVideoPreference,
     /// Viewport anchor position for transient OSD and toast banners.
@@ -207,8 +209,9 @@ impl Default for Settings {
             plugin_developer_mode: false,
             active_preset: "default".into(),
             theme_id: DEFAULT_THEME_ID.into(),
-            chrome_style: ChromeStylePreference::Auto,
-            fit_window_to_video: FitWindowToVideoPreference::Auto,
+            window_frame: WindowFrame::Standard,
+            dock_style: DockStyle::Standard,
+            fit_window_to_video: FitWindowToVideoPreference::Off,
             osd_anchor: OsdAnchor::TopCenter,
             audio_device: DEFAULT_AUDIO_DEVICE.into(),
             volume_boost: false,
@@ -319,6 +322,9 @@ impl Settings {
     pub fn parse_conf_text(text: &str) -> Result<Self, String> {
         validate_conf_text(text)?;
         let mut s = Self::default();
+        let mut saw_window_frame = false;
+        let mut saw_dock_style = false;
+        let mut legacy_chrome: Option<(WindowFrame, DockStyle)> = None;
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -327,10 +333,43 @@ impl Settings {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
-            // Unknown keys, including the legacy network keys (`proxy_mode`, `proxy_url`,
-            // `fake_ip_doh_fallback`, `doh_resolvers`) of older files, are ignored.
-            if let Some(field) = FIELDS.iter().find(|f| f.key == k.trim()) {
-                (field.load)(&mut s, v.trim());
+            let key = k.trim();
+            let val = v.trim();
+            // Explicit `window_frame` / `dock_style` always take precedence over retired `chrome_style`
+            // regardless of line ordering in `settings.conf`.
+            match key {
+                "chrome_style" => {
+                    if let Some(pair) = legacy_chrome_style(val) {
+                        legacy_chrome = Some(pair);
+                    }
+                }
+                "window_frame" => {
+                    if let Some(frame) = WindowFrame::from_conf(val) {
+                        s.window_frame = frame;
+                        saw_window_frame = true;
+                    }
+                }
+                "dock_style" => {
+                    if let Some(dock) = DockStyle::from_conf(val) {
+                        s.dock_style = dock;
+                        saw_dock_style = true;
+                    }
+                }
+                _ => {
+                    // Unknown keys, including legacy network keys (`proxy_mode`, `proxy_url`,
+                    // `fake_ip_doh_fallback`, `doh_resolvers`) of older files, are ignored.
+                    if let Some(field) = FIELDS.iter().find(|f| f.key == key) {
+                        (field.load)(&mut s, val);
+                    }
+                }
+            }
+        }
+        if let Some((frame, dock)) = legacy_chrome {
+            if !saw_window_frame {
+                s.window_frame = frame;
+            }
+            if !saw_dock_style {
+                s.dock_style = dock;
             }
         }
         Ok(s)
@@ -598,7 +637,14 @@ const FIELDS: &[Field] = &[
     field!(plugin_developer_mode: bool),
     field!(active_preset: text or "default"),
     field!(theme_id: text or DEFAULT_THEME_ID),
-    field!(chrome_style: enum),
+    // Retired single key: handled in `parse_conf_text`, kept in `FIELDS` so `save_to` strips it.
+    Field {
+        key: "chrome_style",
+        load: |_, _| {},
+        save: |_| None,
+    },
+    field!(window_frame: enum),
+    field!(dock_style: enum),
     field!(fit_window_to_video: enum),
     field!(osd_anchor: enum),
     field!(audio_device: text or DEFAULT_AUDIO_DEVICE),
@@ -650,15 +696,15 @@ fn saved_window_pos(s: &Settings) -> Option<(f32, f32)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppLocale, AssOverride, AudioChannelsMode, AudioEqPreset, AutoUpdateMode,
-        ChromeStylePreference, ConfEnum, DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE,
-        DEFAULT_SUB_POS, DEFAULT_SUB_SHADOW_OFFSET, DEFAULT_UI_FONT_SCALE, DeinterlaceMode, FIELDS,
+        AppLocale, AssOverride, AudioChannelsMode, AudioEqPreset, AutoUpdateMode, ConfEnum,
+        DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS,
+        DEFAULT_SUB_SHADOW_OFFSET, DEFAULT_UI_FONT_SCALE, DeinterlaceMode, DockStyle, FIELDS,
         FitWindowToVideoPreference, Hwdec, MAX_DIRECTORY_WIDTH, MAX_SUB_BACK_OPACITY,
         MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN, MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET,
         MAX_UI_FONT_SCALE, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS,
         MIN_SUB_SHADOW_OFFSET, MouseAction, OnEof, OsdAnchor, PhotoDefault, ScreenshotFormat,
         Settings, Side, SideButtonsMode, SidebarRowDensity, SubLang, VideoEqProfile, VideoWheel,
-        WheelAction, sanitize_sub_font, sub_back_color_hex,
+        WheelAction, WindowFrame, sanitize_sub_font, sub_back_color_hex,
     };
     use crate::library::{SortBy, SortOrder};
 
@@ -719,7 +765,8 @@ mod tests {
             plugin_developer_mode: true,
             active_preset: "cinema".into(),
             theme_id: "oled".into(),
-            chrome_style: ChromeStylePreference::Floating,
+            window_frame: WindowFrame::Frameless,
+            dock_style: DockStyle::Floating,
             fit_window_to_video: FitWindowToVideoPreference::On,
             osd_anchor: OsdAnchor::BottomCenter,
             audio_device: "coreaudio/BuiltInSpeakerDevice".into(),
@@ -764,11 +811,9 @@ mod tests {
         assert_eq!(clamped.screenshot_format, ScreenshotFormat::Jpg);
         assert_eq!(clamped.volume, None);
         assert_eq!(clamped.theme_id, "graphite");
-        assert_eq!(clamped.chrome_style, ChromeStylePreference::Auto);
-        assert_eq!(
-            clamped.fit_window_to_video,
-            FitWindowToVideoPreference::Auto
-        );
+        assert_eq!(clamped.window_frame, WindowFrame::Standard);
+        assert_eq!(clamped.dock_style, DockStyle::Standard);
+        assert_eq!(clamped.fit_window_to_video, FitWindowToVideoPreference::Off);
         assert_eq!(clamped.osd_anchor, OsdAnchor::TopCenter);
         assert_eq!(clamped.audio_device, "auto");
         assert!(!clamped.volume_boost);
@@ -870,7 +915,7 @@ mod tests {
              side_buttons = media_prev_next\nsingle_click_pause = true\nphoto_double_click_actual = true\n\
              fullscreen_hide_ms = 2000\nphoto_default = fit\nsort_by = name\nsort_order = asc\n\
              screenshot_subs = true\nscreenshot_format = png\nalways_on_top = false\nphoto_filmstrip = true\n\
-             disabled_plugins = a,b\nplugin_developer_mode = false\nactive_preset = default\ntheme_id = graphite\nchrome_style = auto\nfit_window_to_video = auto\nosd_anchor = top_center\n\
+             disabled_plugins = a,b\nplugin_developer_mode = false\nactive_preset = default\ntheme_id = graphite\nwindow_frame = standard\ndock_style = standard\nfit_window_to_video = off\nosd_anchor = top_center\n\
              audio_device = auto\nvolume_boost = false\naudio_pitch_correction = true\n\
              ui_font_scale = 1.00\nauto_update = auto\nlocale = system\nprivacy_mode = false\n"
         );
@@ -886,7 +931,12 @@ mod tests {
             .filter(|line| !line.starts_with(' '))
             .filter_map(|line| line.split_once(':').map(|(name, _)| name))
             .collect();
-        let keys: Vec<&str> = FIELDS.iter().map(|f| f.key).collect();
+        // `chrome_style` is a retired read-only key with no struct field of its own.
+        let keys: Vec<&str> = FIELDS
+            .iter()
+            .map(|f| f.key)
+            .filter(|k| *k != "chrome_style")
+            .collect();
         assert_eq!(
             keys, struct_fields,
             "settings.conf keys must follow struct order"
@@ -990,33 +1040,20 @@ mod tests {
             AudioEqPreset::LateNight,
         ]);
         written(&[AppLocale::System, AppLocale::ZhHans, AppLocale::En]);
+        written(&[WindowFrame::Standard, WindowFrame::Frameless]);
+        written(&[DockStyle::Standard, DockStyle::Floating, DockStyle::DualRow]);
         written(&[
-            ChromeStylePreference::Auto,
-            ChromeStylePreference::Standard,
-            ChromeStylePreference::Floating,
-            ChromeStylePreference::DualRow,
-            ChromeStylePreference::Minimal,
-        ]);
-        written(&[
-            FitWindowToVideoPreference::Auto,
             FitWindowToVideoPreference::On,
             FitWindowToVideoPreference::Off,
         ]);
         assert_eq!(
-            ChromeStylePreference::from_conf("follow_theme"),
-            Some(ChromeStylePreference::Auto)
+            FitWindowToVideoPreference::from_conf("auto"),
+            Some(FitWindowToVideoPreference::Off)
         );
-        assert_eq!(
-            ChromeStylePreference::from_conf("dual-row"),
-            Some(ChromeStylePreference::DualRow)
-        );
-        assert_eq!(
-            ChromeStylePreference::from_conf("minimal"),
-            Some(ChromeStylePreference::Minimal)
-        );
-        assert_eq!(ChromeStylePreference::Minimal.conf_name(), "minimal");
-        assert_eq!(ChromeStylePreference::from_conf("future_shell"), None);
-        assert_eq!(ChromeStylePreference::DualRow.conf_name(), "dual_row");
+        assert_eq!(DockStyle::from_conf("dual-row"), Some(DockStyle::DualRow));
+        assert_eq!(DockStyle::DualRow.conf_name(), "dual_row");
+        assert_eq!(WindowFrame::Frameless.conf_name(), "frameless");
+        assert_eq!(WindowFrame::from_conf("future_frame"), None);
         assert_eq!(AppLocale::System.conf_name(), "system");
         assert_eq!(AppLocale::ZhHans.conf_name(), "zh-hans");
         assert_eq!(AppLocale::En.conf_name(), "en");
@@ -1072,7 +1109,7 @@ mod tests {
         let mut loaded = checked.settings;
         assert_eq!(loaded.volume, Some(42.0));
         assert_eq!(loaded.active_preset, "cinema");
-        assert_eq!(loaded.chrome_style, ChromeStylePreference::Auto);
+        assert_eq!(loaded.window_frame, WindowFrame::Standard);
         loaded.volume = Some(60.0);
         loaded.save_to(&file).unwrap();
 
@@ -1237,36 +1274,59 @@ mod tests {
     }
 
     #[test]
-    fn chrome_style_minimal_and_unknown_future_values_parse_cleanly() {
+    fn retired_chrome_style_migrates_once_and_unknown_future_values_parse_cleanly() {
         let dir = crate::test_util::TestDir::new("settings-chrome-style-minimal");
-        let file = dir.join("settings.conf");
-        std::fs::write(&file, "chrome_style = minimal\n").unwrap();
-        let checked = Settings::load_from_checked(&file);
-        assert!(!checked.write_blocked);
-        assert!(checked.error.is_none());
-        assert_eq!(
-            checked.settings.chrome_style,
-            ChromeStylePreference::Minimal
-        );
+        for (legacy, frame, dock) in [
+            ("minimal", WindowFrame::Frameless, DockStyle::Standard),
+            ("floating", WindowFrame::Frameless, DockStyle::Floating),
+            ("dual_row", WindowFrame::Standard, DockStyle::DualRow),
+            ("auto", WindowFrame::Standard, DockStyle::Standard),
+        ] {
+            let file = dir.join(format!("settings-{legacy}.conf"));
+            std::fs::write(&file, format!("chrome_style = {legacy}\n")).unwrap();
+            let checked = Settings::load_from_checked(&file);
+            assert!(!checked.write_blocked);
+            assert!(checked.error.is_none());
+            assert_eq!(checked.settings.window_frame, frame, "{legacy}");
+            assert_eq!(checked.settings.dock_style, dock, "{legacy}");
+            checked.settings.save_to(&file).unwrap();
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(
+                !text.contains("chrome_style"),
+                "{legacy}: retired key written back"
+            );
+            assert_eq!(Settings::load_from(&file).window_frame, frame);
+        }
 
         let future_file = dir.join("settings-future.conf");
         std::fs::write(
             &future_file,
-            "chrome_style = glass_future_v9\nsidebar_row_density = ultra_tall_v9\n",
+            "chrome_style = glass_future_v9\nwindow_frame = glass_v9\nsidebar_row_density = ultra_tall_v9\n",
         )
         .unwrap();
         let future_checked = Settings::load_from_checked(&future_file);
         assert!(!future_checked.write_blocked);
         assert!(future_checked.error.is_none());
-        assert_eq!(
-            future_checked.settings.chrome_style,
-            ChromeStylePreference::Auto
-        );
+        assert_eq!(future_checked.settings.window_frame, WindowFrame::Standard);
         assert_eq!(
             future_checked.settings.sidebar_row_density,
             SidebarRowDensity::Comfortable
         );
         assert!(future_checked.settings.directory_width_auto);
+
+        // Explicit new keys always win even when a retired `chrome_style` appears after them.
+        let ordered = Settings::parse_conf_text(
+            "window_frame = standard\ndock_style = dual_row\nchrome_style = minimal\n",
+        )
+        .unwrap();
+        assert_eq!(ordered.window_frame, WindowFrame::Standard);
+        assert_eq!(ordered.dock_style, DockStyle::DualRow);
+
+        let partial =
+            Settings::parse_conf_text("window_frame = standard\nchrome_style = floating\n")
+                .unwrap();
+        assert_eq!(partial.window_frame, WindowFrame::Standard);
+        assert_eq!(partial.dock_style, DockStyle::Floating);
     }
 
     #[test]

@@ -10,8 +10,7 @@ pub(in crate::ui) use system::*;
 
 use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::settings::{
-    ChromeStylePreference, FitWindowToVideoPreference, OsdAnchor, ResolvedChromeStyle, Side,
-    SidebarRowDensity,
+    DockStyle, FitWindowToVideoPreference, OsdAnchor, Side, SidebarRowDensity, WindowFrame,
 };
 
 use crate::ui::state::{
@@ -151,9 +150,9 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
         sub_view: Some(SettingsSubView::Appearance(AppearanceView::ThemeFonts)),
-        title_zh: "界面样式（跟随主题 / 标准停靠 / 悬浮沉浸 / 双行工作台 / 极简）",
-        title_en: "Chrome Style (Auto / Standard / Floating / Dual Row / Minimal)",
-        keywords: "样式 风格 标准 悬浮 双行 极简 无框 无标题栏 控制栏 标题栏 chrome style auto standard floating dual row minimal frameless borderless dock",
+        title_zh: "窗口（标准 / 无边框）与控制栏（贴底 / 悬浮胶囊 / 双行）",
+        title_en: "Window (Standard / Frameless) & Controls (Bottom Bar / Floating / Dual Row)",
+        keywords: "窗口 边框 无边框 无框 极简 无标题栏 标题栏 控制栏 贴底 悬浮 胶囊 双行 window frame frameless borderless minimal titlebar dock controls floating capsule dual row",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
@@ -406,67 +405,70 @@ pub(in crate::ui) const fn enabled_plugin_themes_label(loc: UiLocale) -> &'stati
     loc.pick("已授权的插件主题", "Granted Plugin Themes")
 }
 
-pub(in crate::ui) const fn chrome_style_section_title(loc: UiLocale) -> &'static str {
-    loc.pick("界面样式", "Chrome Style")
+pub(in crate::ui) const fn window_layout_section_title(loc: UiLocale) -> &'static str {
+    loc.pick("窗口与控制栏", "Window & Controls")
 }
 
-pub(in crate::ui) const fn chrome_style_section_hint(loc: UiLocale) -> &'static str {
+pub(in crate::ui) const fn window_layout_section_hint(loc: UiLocale) -> &'static str {
     loc.pick(
-        "控制标题栏与底部播放控制栏形态；「跟随主题」将采纳当前插件主题的推荐风格",
-        "Choose titlebar and bottom dock layout; Auto follows the active plugin theme's preferred style",
+        "无边框隐藏标题栏，拖动画面即可移动窗口；插件主题只改配色，不会切换这里",
+        "Frameless hides the titlebar and lets you drag the picture to move the window; plugin themes only change colors, never these",
     )
 }
 
-pub(in crate::ui) const fn chrome_style_pref_options(
-    loc: UiLocale,
-) -> [(&'static str, ChromeStylePreference); 5] {
+pub(in crate::ui) const fn window_frame_label(loc: UiLocale) -> &'static str {
+    loc.pick("窗口", "Window")
+}
+
+pub(in crate::ui) const fn dock_style_label(loc: UiLocale) -> &'static str {
+    loc.pick("控制栏", "Controls")
+}
+
+pub(in crate::ui) const fn window_frame_options(loc: UiLocale) -> [(&'static str, WindowFrame); 2] {
     [
-        (loc.pick("跟随主题", "Auto"), ChromeStylePreference::Auto),
-        (
-            loc.pick("标准停靠", "Standard"),
-            ChromeStylePreference::Standard,
-        ),
-        (
-            loc.pick("悬浮沉浸", "Floating"),
-            ChromeStylePreference::Floating,
-        ),
-        (
-            loc.pick("双行工作台", "Dual Row"),
-            ChromeStylePreference::DualRow,
-        ),
-        (loc.pick("极简", "Minimal"), ChromeStylePreference::Minimal),
+        (loc.pick("标准", "Standard"), WindowFrame::Standard),
+        (loc.pick("无边框", "Frameless"), WindowFrame::Frameless),
     ]
 }
 
-pub(in crate::ui) const fn resolved_chrome_style_label(
-    loc: UiLocale,
-    style: ResolvedChromeStyle,
-) -> &'static str {
-    match style {
-        ResolvedChromeStyle::Standard => loc.pick("标准停靠", "Standard"),
-        ResolvedChromeStyle::Floating => loc.pick("悬浮沉浸", "Floating"),
-        ResolvedChromeStyle::DualRow => loc.pick("双行工作台", "Dual Row"),
-        ResolvedChromeStyle::Minimal => loc.pick("极简", "Minimal"),
-    }
+pub(in crate::ui) const fn dock_style_options(loc: UiLocale) -> [(&'static str, DockStyle); 3] {
+    [
+        (loc.pick("贴底", "Bottom Bar"), DockStyle::Standard),
+        (loc.pick("悬浮胶囊", "Floating"), DockStyle::Floating),
+        (loc.pick("双行", "Dual Row"), DockStyle::DualRow),
+    ]
 }
 
-pub(in crate::ui) fn chrome_style_auto_suggested_hint(
+/// Short `frame · dock` label, e.g. `无边框 · 悬浮胶囊`.
+pub(in crate::ui) fn window_layout_label(
+    loc: UiLocale,
+    frame: WindowFrame,
+    dock: DockStyle,
+) -> String {
+    let frame_lbl = window_frame_options(loc)
+        .iter()
+        .find(|(_, x)| *x == frame)
+        .map_or("", |(l, _)| *l);
+    let dock_lbl = dock_style_options(loc)
+        .iter()
+        .find(|(_, x)| *x == dock)
+        .map_or("", |(l, _)| *l);
+    format!("{frame_lbl} · {dock_lbl}")
+}
+
+pub(in crate::ui) fn theme_layout_suggestion_hint(
     loc: UiLocale,
     theme_name: &str,
-    style: ResolvedChromeStyle,
+    layout: &str,
 ) -> String {
-    let style_lbl = resolved_chrome_style_label(loc, style);
     match loc {
-        UiLocale::ZhHans => format!("当前由「{theme_name}」建议：{style_lbl}"),
-        UiLocale::En => format!("Suggested by \"{theme_name}\": {style_lbl}"),
+        UiLocale::ZhHans => format!("「{theme_name}」推荐：{layout}"),
+        UiLocale::En => format!("\"{theme_name}\" recommends: {layout}"),
     }
 }
 
-pub(in crate::ui) const fn chrome_style_auto_default_hint(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "当前主题未指定推荐风格，默认使用「标准停靠」",
-        "Current theme has no style preference; using Standard",
-    )
+pub(in crate::ui) const fn apply_suggestion_btn(loc: UiLocale) -> &'static str {
+    loc.pick("应用", "Apply")
 }
 
 pub(in crate::ui) const fn ui_scale_title(loc: UiLocale) -> &'static str {
@@ -598,12 +600,8 @@ pub(in crate::ui) const fn fit_window_to_video_hint(loc: UiLocale) -> &'static s
 
 pub(in crate::ui) const fn fit_window_to_video_options(
     loc: UiLocale,
-) -> [(&'static str, FitWindowToVideoPreference); 3] {
+) -> [(&'static str, FitWindowToVideoPreference); 2] {
     [
-        (
-            loc.pick("跟随布局", "Follow Layout"),
-            FitWindowToVideoPreference::Auto,
-        ),
         (loc.pick("开启", "On"), FitWindowToVideoPreference::On),
         (loc.pick("关闭", "Off"), FitWindowToVideoPreference::Off),
     ]
@@ -638,8 +636,8 @@ pub(in crate::ui) const fn fullscreen_hide_title(loc: UiLocale) -> &'static str 
 
 pub(in crate::ui) const fn fullscreen_hide_hint(loc: UiLocale) -> &'static str {
     loc.pick(
-        "全屏、「悬浮沉浸」或「极简」模式下，鼠标静止多久后自动隐藏控制栏与光标",
-        "Idle delay before auto-hiding controls and cursor in fullscreen, Floating, or Minimal style",
+        "鼠标静止多久后自动隐藏播放控制栏与光标",
+        "Idle delay before auto-hiding the playback controls and cursor",
     )
 }
 
@@ -769,18 +767,18 @@ pub(in crate::ui) fn cleared_progress_toast(loc: UiLocale, count: usize) -> Stri
 mod tests {
     use iris_app::DiagnosticSource;
     use iris_core::locale::{AppLocale, UiLocale};
-    use iris_core::settings::{AutoUpdateMode, ResolvedChromeStyle};
+    use iris_core::settings::{AutoUpdateMode, DockStyle, WindowFrame};
 
     use super::{
         AppearanceView, GeneralView, LANGUAGE_ROW_TITLE, SETTINGS_SEARCH_INDEX, SettingsSubView,
         appearance_view_label, auto_update_options, auto_update_policy_hint,
-        chrome_style_pref_options, config_paths_section_label, fit_window_to_video_hint,
+        config_paths_section_label, dock_style_options, fit_window_to_video_hint,
         fit_window_to_video_options, general_view_label, history_cleanup_section_label,
         language_row_desc, locale_switched_toast, media, osd_anchor_options, prune_missing_btn,
-        pruned_missing_toast, resolved_chrome_style_label, search_target_badge, side_options,
-        sidebar_row_density_hint, sidebar_row_density_options, sidebar_row_density_title,
-        sidebar_width_auto_label, sidebar_width_hint, sub_view_label, tab_label, update_idle_desc,
-        window_startup_copy, window_startup_options, workspace,
+        pruned_missing_toast, search_target_badge, side_options, sidebar_row_density_hint,
+        sidebar_row_density_options, sidebar_row_density_title, sidebar_width_auto_label,
+        sidebar_width_hint, sub_view_label, tab_label, update_idle_desc, window_frame_options,
+        window_layout_label, window_startup_copy, window_startup_options, workspace,
     };
     use crate::ui::settings::SETTINGS_TABS;
     use crate::ui::state::SettingsTab;
@@ -812,12 +810,7 @@ mod tests {
         assert!(
             SETTINGS_SEARCH_INDEX
                 .iter()
-                .any(|e| { e.keywords.contains("minimal") && e.keywords.contains("极简") })
-        );
-        assert!(
-            chrome_style_pref_options(UiLocale::En)
-                .iter()
-                .any(|(_, pref)| *pref == iris_core::settings::ChromeStylePreference::Minimal)
+                .any(|e| { e.keywords.contains("frameless") && e.keywords.contains("无边框") })
         );
         for entry in SETTINGS_SEARCH_INDEX {
             assert!(!entry.title_zh.trim().is_empty());
@@ -933,24 +926,28 @@ mod tests {
             assert!(!update_idle_desc(UiLocale::ZhHans, mode).is_empty());
             assert!(!en.is_empty() && !has_cjk(en));
         }
-        for style in [
-            ResolvedChromeStyle::Standard,
-            ResolvedChromeStyle::Floating,
-            ResolvedChromeStyle::DualRow,
-            ResolvedChromeStyle::Minimal,
-        ] {
-            let en = resolved_chrome_style_label(UiLocale::En, style);
-            assert!(!resolved_chrome_style_label(UiLocale::ZhHans, style).is_empty());
-            assert!(!en.is_empty() && !has_cjk(en));
-        }
+        assert_eq!(
+            window_layout_label(
+                UiLocale::ZhHans,
+                WindowFrame::Frameless,
+                DockStyle::Floating
+            ),
+            "无边框 · 悬浮胶囊"
+        );
+        assert!(!has_cjk(&window_layout_label(
+            UiLocale::En,
+            WindowFrame::Frameless,
+            DockStyle::DualRow
+        )));
         for lbl in auto_update_options(UiLocale::En)
             .into_iter()
             .map(|(l, _)| l)
             .chain(
-                chrome_style_pref_options(UiLocale::En)
+                window_frame_options(UiLocale::En)
                     .into_iter()
                     .map(|(l, _)| l),
             )
+            .chain(dock_style_options(UiLocale::En).into_iter().map(|(l, _)| l))
             .chain(
                 fit_window_to_video_options(UiLocale::En)
                     .into_iter()

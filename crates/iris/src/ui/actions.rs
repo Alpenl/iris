@@ -41,6 +41,7 @@ actions!(
         OpenSettings,
         OpenCommandPalette,
         ToggleAlwaysOnTop,
+        ToggleWindowFrame,
         ToggleInfo,
         CyclePreset,
         TogglePrivacyMode,
@@ -141,6 +142,7 @@ fn push_action_binding(out: &mut Vec<KeyBinding>, action_id: &str, key: &str, ct
         "open_settings" => KeyBinding::new(key, OpenSettings, Some(ctx)),
         "open_palette" => KeyBinding::new(key, OpenCommandPalette, Some(ctx)),
         "toggle_always_on_top" => KeyBinding::new(key, ToggleAlwaysOnTop, Some(ctx)),
+        "toggle_window_frame" => KeyBinding::new(key, ToggleWindowFrame, Some(ctx)),
         "toggle_info" => KeyBinding::new(key, ToggleInfo, Some(ctx)),
         "cycle_preset" => KeyBinding::new(key, CyclePreset, Some(ctx)),
         "toggle_privacy_mode" => KeyBinding::new(key, TogglePrivacyMode, Some(ctx)),
@@ -369,6 +371,9 @@ impl WindowShell {
             "open_settings" => self.open_settings(&OpenSettings, window, cx),
             "open_palette" => self.open_command_palette(&OpenCommandPalette, window, cx),
             "toggle_always_on_top" => self.toggle_always_on_top(&ToggleAlwaysOnTop, window, cx),
+            "toggle_window_frame" => {
+                self.toggle_window_frame_action(&ToggleWindowFrame, window, cx)
+            }
             "toggle_info" => self.toggle_info(&ToggleInfo, window, cx),
             "cycle_preset" => self.cycle_preset_action(&CyclePreset, window, cx),
             "toggle_privacy_mode" => self.toggle_privacy_mode(&TogglePrivacyMode, window, cx),
@@ -476,6 +481,10 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::open_settings))
         .on_action(model_listener(model, WindowShell::open_command_palette))
         .on_action(model_listener(model, WindowShell::toggle_always_on_top))
+        .on_action(model_listener(
+            model,
+            WindowShell::toggle_window_frame_action,
+        ))
         .on_action(model_listener(model, WindowShell::toggle_info))
         .on_action(model_listener(model, WindowShell::cycle_preset_action))
         .on_action(model_listener(model, WindowShell::toggle_privacy_mode))
@@ -648,6 +657,10 @@ pub(crate) fn app_menus(locale: UiLocale) -> Vec<Menu> {
             action_title(locale, "toggle_always_on_top"),
             ToggleAlwaysOnTop,
         ));
+        view_items.push(MenuItem::action(
+            action_title(locale, "toggle_window_frame"),
+            ToggleWindowFrame,
+        ));
     }
     view_items.push(MenuItem::action(
         action_title(locale, "cycle_aspect"),
@@ -675,6 +688,10 @@ pub(crate) fn app_menus(locale: UiLocale) -> Vec<Menu> {
                 MenuItem::action(
                     action_title(locale, "toggle_always_on_top"),
                     ToggleAlwaysOnTop,
+                ),
+                MenuItem::action(
+                    action_title(locale, "toggle_window_frame"),
+                    ToggleWindowFrame,
                 ),
                 MenuItem::action(action_title(locale, "toggle_fullscreen"), ToggleFullscreen),
             ],

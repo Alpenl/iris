@@ -57,40 +57,53 @@ pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1280., 800.);
 pub(super) const DEFAULT_THEME_ID: &str = "graphite";
 pub(super) const DEFAULT_AUDIO_DEVICE: &str = "auto";
 
-/// User preference for host chrome layout style (`auto` follows the active plugin theme hint).
+/// Window frame: a standard titlebar, or frameless (titlebar hidden; window controls and
+/// media info appear on top-edge hover, and dragging the picture moves the window).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ChromeStylePreference {
+pub enum WindowFrame {
     #[default]
-    Auto,
     Standard,
+    Frameless,
+}
+
+/// Form of the bottom playback dock, independent of the window frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockStyle {
+    /// Full-width bar along the bottom edge.
+    #[default]
+    Standard,
+    /// Rounded capsule floating above the bottom edge.
     Floating,
+    /// Two rows: timeline above, controls below.
     DualRow,
-    Minimal,
+}
+
+/// Maps a retired single `chrome_style` value (`settings.conf`, `presets.json`) onto the
+/// frame + dock pair. `auto` followed the plugin theme, which no longer changes the window
+/// structure, so it becomes the standard pair.
+pub fn legacy_chrome_style(name: &str) -> Option<(WindowFrame, DockStyle)> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "auto" | "follow_theme" | "standard" => Some((WindowFrame::Standard, DockStyle::Standard)),
+        "floating" => Some((WindowFrame::Frameless, DockStyle::Floating)),
+        "dual_row" | "dual-row" => Some((WindowFrame::Standard, DockStyle::DualRow)),
+        "minimal" => Some((WindowFrame::Frameless, DockStyle::Standard)),
+        _ => None,
+    }
 }
 
 /// User preference for resizing and aspect-locking the windowed frame to the active video.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FitWindowToVideoPreference {
-    /// Follows the active layout preset or plugin theme shell (off by default on built-in shells).
-    #[default]
-    Auto,
     /// Always fit windowed playback to the video's display aspect ratio.
     On,
-    /// Never resize or aspect-lock the window to the video.
-    Off,
-}
-
-/// Concrete host chrome layout style applied by the window shell.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResolvedChromeStyle {
+    /// Never resize or aspect-lock the window to the video. Retired `auto` (follow the plugin
+    /// theme) reads as off: themes no longer change the window.
     #[default]
-    Standard,
-    Floating,
-    DualRow,
-    Minimal,
+    #[serde(alias = "auto", alias = "follow_layout")]
+    Off,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -598,28 +611,32 @@ impl ConfEnum for SortOrder {
         &[("asc", SortOrder::Asc), ("desc", SortOrder::Desc)];
 }
 
-impl ConfEnum for ChromeStylePreference {
+impl ConfEnum for WindowFrame {
     const NAMES: &'static [(&'static str, Self)] = &[
-        ("auto", ChromeStylePreference::Auto),
-        ("follow_theme", ChromeStylePreference::Auto),
-        ("standard", ChromeStylePreference::Standard),
-        ("floating", ChromeStylePreference::Floating),
-        ("dual_row", ChromeStylePreference::DualRow),
-        ("dual-row", ChromeStylePreference::DualRow),
-        ("minimal", ChromeStylePreference::Minimal),
+        ("standard", WindowFrame::Standard),
+        ("frameless", WindowFrame::Frameless),
+    ];
+}
+
+impl ConfEnum for DockStyle {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("standard", DockStyle::Standard),
+        ("floating", DockStyle::Floating),
+        ("dual_row", DockStyle::DualRow),
+        ("dual-row", DockStyle::DualRow),
     ];
 }
 
 impl ConfEnum for FitWindowToVideoPreference {
     const NAMES: &'static [(&'static str, Self)] = &[
-        ("auto", FitWindowToVideoPreference::Auto),
-        ("follow_layout", FitWindowToVideoPreference::Auto),
         ("on", FitWindowToVideoPreference::On),
         ("true", FitWindowToVideoPreference::On),
         ("yes", FitWindowToVideoPreference::On),
         ("off", FitWindowToVideoPreference::Off),
         ("false", FitWindowToVideoPreference::Off),
         ("no", FitWindowToVideoPreference::Off),
+        ("auto", FitWindowToVideoPreference::Off),
+        ("follow_layout", FitWindowToVideoPreference::Off),
     ];
 }
 

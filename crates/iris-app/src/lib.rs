@@ -52,10 +52,11 @@ pub use plugins::{
     PluginGithubCardState, PluginGithubMirror, PluginLogEntry, PluginModalState, PluginRegistry,
     PluginSideEffect, PluginSourceView, PluginThemeOption, PluginThemeStatus, QuotaItem,
     RegistryEntry, RegistryKind, SourceHealth, StartedThumbnailFetch, ThumbKey, ThumbnailCache,
-    ViewTimerSlot, api_to_resolved_chrome_style, can_seek_skip_range, capability_audit_groups,
-    error_code_label, error_code_label_for, filtered_registry_entries, find_plugin_playlist_index,
+    ViewTimerSlot, can_seek_skip_range, capability_audit_groups, error_code_label,
+    error_code_label_for, filtered_registry_entries, find_plugin_playlist_index,
     plugin_theme_options, plugin_theme_status_for, remote_search_query, resolve_playlist_current,
     run_view_timer, should_record_progress, should_suppress_playback_error_toast,
+    theme_suggested_layout,
 };
 pub use sidebar_pages::{BrowseRecentItem, browse_home_recent_items};
 pub use updater::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterController, UpdaterTransition};

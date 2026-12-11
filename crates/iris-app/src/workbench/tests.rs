@@ -1,4 +1,4 @@
-//! Headless unit tests for [`super::WorkbenchController`], `ChromeStyle` & appearance
+//! Headless unit tests for [`super::WorkbenchController`], window frame & appearance
 //! defaults/reset, Fail-Closed `settings.conf` protection, `initial_window_size`,
 //! and shortcut recording / conflict detection / scheme switching.
 
@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use iris_core::keymap::{ConflictTarget, Keymap, KeymapScheme};
 use iris_core::locale::UiLocale;
 use iris_core::settings::{
-    ChromeStylePreference, DEFAULT_DIRECTORY_WIDTH, DEFAULT_UI_FONT_SCALE, DEFAULT_WINDOW_SIZE,
+    DEFAULT_DIRECTORY_WIDTH, DEFAULT_UI_FONT_SCALE, DEFAULT_WINDOW_SIZE, DockStyle,
     MAX_DIRECTORY_WIDTH, MIN_DIRECTORY_WIDTH, OsdAnchor, Settings, Side, SidebarRowDensity,
+    WindowFrame,
 };
 
 use super::{
@@ -66,14 +67,15 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
         startup.settings().sidebar_row_density,
         SidebarRowDensity::Comfortable
     );
-    assert_eq!(startup.settings().chrome_style, ChromeStylePreference::Auto);
+    assert_eq!(startup.settings().window_frame, WindowFrame::Standard);
+    assert_eq!(startup.settings().dock_style, DockStyle::Standard);
     assert_eq!(startup.settings().osd_anchor, OsdAnchor::TopCenter);
 
     let mut wb = startup.workbench;
 
-    // `set_chrome_style` is a clean persisted mutation with zero destructive side effects.
+    // Frame / dock setters are clean persisted mutations with zero destructive side effects.
     assert_eq!(
-        wb.set_chrome_style(ChromeStylePreference::Auto),
+        wb.set_dock_style(DockStyle::Standard),
         WorkbenchDomainChanges::empty()
     );
     let _ = wb.set_theme_id("nord");
@@ -81,25 +83,22 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     let _ = wb.toggle_docked_directory();
     let _ = wb.set_seek_step(15.0);
 
-    let style_changes = wb.set_chrome_style(ChromeStylePreference::DualRow);
+    let style_changes = wb.set_dock_style(DockStyle::DualRow);
     assert!(style_changes.changed && style_changes.layout_changed);
     assert!(!style_changes.theme_changed);
-    assert_eq!(wb.settings().chrome_style, ChromeStylePreference::DualRow);
+    assert_eq!(wb.settings().dock_style, DockStyle::DualRow);
     assert_eq!(wb.settings().theme_id, "nord");
     assert_eq!(wb.settings().osd_anchor, OsdAnchor::BottomCenter);
     assert!(wb.settings().directory_open);
     assert_eq!(wb.settings().seek_step, 15.0);
 
     let disk_after_style = Settings::load_from(&settings_file);
-    assert_eq!(
-        disk_after_style.chrome_style,
-        ChromeStylePreference::DualRow
-    );
+    assert_eq!(disk_after_style.dock_style, DockStyle::DualRow);
     assert_eq!(disk_after_style.theme_id, "nord");
 
     // Mutate all appearance fields, then run `reset_appearance()` and verify exact defaults.
     let _ = wb.set_theme_id("plugin:rogue.theme");
-    let _ = wb.set_chrome_style(ChromeStylePreference::Floating);
+    let _ = wb.set_window_frame(WindowFrame::Frameless);
     let _ = wb.set_osd_anchor(OsdAnchor::TopRight);
     let (pinned, pin_changes) = wb.toggle_always_on_top();
     assert!(pinned && pin_changes.always_on_top_changed == Some(true));
@@ -116,7 +115,8 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     assert!(reset_changes.layout_changed);
     assert_eq!(reset_changes.always_on_top_changed, Some(false));
     assert_eq!(wb.settings().theme_id, "graphite");
-    assert_eq!(wb.settings().chrome_style, ChromeStylePreference::Auto);
+    assert_eq!(wb.settings().window_frame, WindowFrame::Standard);
+    assert_eq!(wb.settings().dock_style, DockStyle::Standard);
     assert_eq!(wb.settings().osd_anchor, OsdAnchor::TopCenter);
     assert!(!wb.settings().always_on_top);
     assert!((wb.settings().ui_font_scale - DEFAULT_UI_FONT_SCALE).abs() < 1e-6);
@@ -134,7 +134,7 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
 
     let disk_after_reset = Settings::load_from(&settings_file);
     assert_eq!(disk_after_reset.theme_id, "graphite");
-    assert_eq!(disk_after_reset.chrome_style, ChromeStylePreference::Auto);
+    assert_eq!(disk_after_reset.window_frame, WindowFrame::Standard);
     assert_eq!(disk_after_reset.osd_anchor, OsdAnchor::TopCenter);
     assert!(!disk_after_reset.always_on_top);
     assert!((disk_after_reset.ui_font_scale - DEFAULT_UI_FONT_SCALE).abs() < 1e-6);
@@ -349,7 +349,7 @@ fn corrupt_settings_conf_enforces_fail_closed_write_blocking() {
     assert!(wb.is_settings_write_blocked());
     assert_eq!(wb.write_blocked_configs(), vec!["settings.conf"]);
 
-    let _ = wb.set_chrome_style(ChromeStylePreference::Floating);
+    let _ = wb.set_window_frame(WindowFrame::Frameless);
     let _ = wb.reset_appearance();
     assert_eq!(
         std::fs::read_to_string(&settings_file).unwrap(),
@@ -685,43 +685,16 @@ fn responsive_sidebar_width_solver_covers_breakpoints_scales_density_and_fit_to_
         auto_width: true,
         density: SidebarRowDensity::Comfortable,
         ui_scale: 1.0,
-        shell_width_hint: Some(240.0),
-        shell_hint_overridden: false,
         ref_width: 1920.0,
         viewport_w: 1920.0,
         floating: false,
     };
-    // Priority 1: active plugin shell hint wins over auto & custom width.
-    assert_eq!(resolve_responsive_sidebar_width(base), 240.0);
-    // Plugin hint clamped to 160..=640, then capped by viewport safety limit.
-    assert_eq!(
-        resolve_responsive_sidebar_width(SidebarWidthParams {
-            shell_width_hint: Some(100.0),
-            ..base
-        }),
-        160.0
-    );
-    assert_eq!(
-        resolve_responsive_sidebar_width(SidebarWidthParams {
-            shell_width_hint: Some(900.0),
-            viewport_w: 1280.0,
-            ..base
-        }),
-        max_sidebar_width(1280.0, false)
-    );
-    // Priority 2: once hint is overridden (or absent), auto width applies.
-    assert_eq!(
-        resolve_responsive_sidebar_width(SidebarWidthParams {
-            shell_hint_overridden: true,
-            ..base
-        }),
-        384.0
-    );
-    // Priority 3: manual custom width applies when auto_width == false, capped on narrow docked viewport.
+    // Priority 1: auto width.
+    assert_eq!(resolve_responsive_sidebar_width(base), 384.0);
+    // Priority 2: manual custom width applies when auto_width == false, capped on narrow docked viewport.
     assert_eq!(
         resolve_responsive_sidebar_width(SidebarWidthParams {
             auto_width: false,
-            shell_width_hint: None,
             viewport_w: 1920.0,
             ..base
         }),
@@ -730,7 +703,6 @@ fn responsive_sidebar_width_solver_covers_breakpoints_scales_density_and_fit_to_
     assert_eq!(
         resolve_responsive_sidebar_width(SidebarWidthParams {
             auto_width: false,
-            shell_width_hint: None,
             viewport_w: 800.0,
             floating: false,
             ..base
@@ -741,7 +713,6 @@ fn responsive_sidebar_width_solver_covers_breakpoints_scales_density_and_fit_to_
     assert_eq!(
         resolve_responsive_sidebar_width(SidebarWidthParams {
             auto_width: false,
-            shell_width_hint: None,
             viewport_w: 800.0,
             floating: true,
             ..base
@@ -756,8 +727,6 @@ fn responsive_sidebar_width_solver_covers_breakpoints_scales_density_and_fit_to_
         auto_width: true,
         density: SidebarRowDensity::Comfortable,
         ui_scale: 1.0,
-        shell_width_hint: None,
-        shell_hint_overridden: false,
         ref_width: 1920.0 * 0.85,
         viewport_w: 0.0,
         floating: false,

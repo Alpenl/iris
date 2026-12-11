@@ -405,7 +405,6 @@ impl WindowShell {
         self.sync_theme_tokens(cx);
         let init_shell = self.effective_shell_config();
         self.chrome.last_titlebar_hidden = init_shell.titlebar == TitlebarMode::Hidden;
-        self.chrome.last_shell_sidebar_width = init_shell.sidebar_width;
         self.chrome.startup_synced = true;
         self.reconcile_plugin_presets(Some(window), cx);
         self.app.rebuild_directory_rows();

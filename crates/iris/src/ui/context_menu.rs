@@ -15,13 +15,13 @@ use iris_core::catalog::QueueItem;
 use iris_core::library::{self, Kind};
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
-use iris_core::settings::{OnEof, Side, SidebarRowDensity};
+use iris_core::settings::{OnEof, Side, SidebarRowDensity, WindowFrame};
 
 use super::WindowShell;
 use super::actions::{
     ClearAbLoop, CycleAbLoop, CycleAspect, CyclePlaybackMode, OpenCommandPalette, OpenFile,
     OpenFolder, OpenSettings, RefreshDirectory, RotateCw, TakeScreenshot, ToggleAlwaysOnTop,
-    ToggleInfo, ToggleLoop, TogglePause, TogglePrivacyMode,
+    ToggleInfo, ToggleLoop, TogglePause, TogglePrivacyMode, ToggleWindowFrame,
 };
 use super::controls::playback_mode_icon;
 use super::kit::list_row::with_kb_focus_ring;
@@ -84,6 +84,7 @@ enum ContextAction {
     ToggleSidebarRowDensity,
     TogglePrivacyMode,
     ToggleAlwaysOnTop,
+    ToggleWindowFrame,
     RevealLocal(PathBuf),
     PluginCommand {
         plugin_id: String,
@@ -627,6 +628,19 @@ fn viewport_context_entries(m: &WindowShell, can_select_mixed: bool) -> Vec<Cont
         m.key_hint("toggle_always_on_top"),
         pinned,
         ContextAction::ToggleAlwaysOnTop,
+    ));
+    let frameless = m.settings().window_frame == WindowFrame::Frameless;
+    out.push(ContextEntry::item(
+        "cm-vp-frameless",
+        Some(Icon::Maximize),
+        if frameless {
+            loc.pick("恢复标准窗口", "Standard Window")
+        } else {
+            loc.pick("无边框窗口", "Frameless Window")
+        },
+        m.key_hint("toggle_window_frame"),
+        frameless,
+        ContextAction::ToggleWindowFrame,
     ));
     if let Some(p) = cur_local {
         out.push(ContextEntry::Divider);
@@ -1193,6 +1207,9 @@ impl WindowShell {
             }
             ContextAction::ToggleAlwaysOnTop => {
                 self.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
+            }
+            ContextAction::ToggleWindowFrame => {
+                self.toggle_window_frame_action(&ToggleWindowFrame, w, cx);
             }
             ContextAction::RevealLocal(p) => {
                 cx.reveal_path(&p);
