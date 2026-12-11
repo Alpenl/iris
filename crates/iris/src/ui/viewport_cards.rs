@@ -336,6 +336,7 @@ pub(super) fn render_empty_state(
                 .child(
                     div()
                         .w_full()
+                        .flex_none()
                         .my_auto()
                         .px(px(24.))
                         .py(px(20.))

@@ -51,7 +51,7 @@ impl WindowShell {
     }
 
     pub(super) fn open_update_settings(&mut self, cx: &mut Context<Self>) {
-        self.open_settings_tab(Some(SettingsTab::About));
+        self.open_settings_tab(Some(SettingsTab::About), None, cx);
         self.notify_ui(cx);
         let handle = self.window_handle;
         let entity = cx.entity().downgrade();

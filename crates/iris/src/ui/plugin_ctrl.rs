@@ -72,12 +72,32 @@ impl WindowShell {
                 .is_some_and(|(pid, _)| self.is_inline_form_expecting(pid))
     }
 
+    /// True when a plugin modal is open as a floating center dialog rather than hosted
+    /// inline inside the Browse sidebar.
+    pub(in crate::ui) fn has_floating_plugin_modal(&self) -> bool {
+        self.plugins().active_modal().is_some() && !self.is_active_plugin_modal_inline()
+    }
+
+    /// Cancels an active (or still-loading) inline sidebar plugin form without ever
+    /// disturbing a floating center plugin modal.
+    pub(in crate::ui) fn cancel_inline_plugin_form(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.has_floating_plugin_modal()
+            && (self.is_active_plugin_modal_inline() || self.catalog_ui.inline_form.is_some())
+        {
+            self.cancel_active_plugin_modal(window, cx);
+        }
+    }
+
     pub(super) fn has_active_modal(&self) -> bool {
         self.has_host_consent()
             || self.overlays.settings_open
             || self.overlays.palette_open
             || self.overlays.dialog.is_some()
-            || (self.plugins().active_modal().is_some() && !self.is_active_plugin_modal_inline())
+            || self.has_floating_plugin_modal()
     }
 
     /// Single source of truth for any overlay that blocks background playback / workspace shortcuts.
@@ -398,11 +418,13 @@ impl WindowShell {
                     self.plugin_ui.resolve_timeout = None;
                     self.catalog_ui.remote_load = None;
                     self.overlays.close_menus();
+                    self.video_preview.clear_hover();
                     self.active_mut().image.reset();
                     self.sync_viewport_effects(cx);
                     dirty = true;
                 }
                 PluginSideEffect::PlaybackStopped => {
+                    self.video_preview.clear_hover();
                     self.active_mut().image.reset();
                     self.sleep_preventer
                         .set_active(self.app.playback().should_prevent_sleep());

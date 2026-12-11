@@ -440,7 +440,7 @@ impl WindowShell {
                 self.toggle_privacy_mode(&TogglePrivacyMode, window, cx);
             }
             AppMenuAction::Shortcuts => {
-                self.open_settings_tab(Some(SettingsTab::Shortcuts));
+                self.open_settings_tab(Some(SettingsTab::Shortcuts), Some(window), cx);
                 self.focus.focus(window);
                 self.reconcile_input_focus(window, cx);
                 self.wake_cursor(cx);

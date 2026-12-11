@@ -214,6 +214,8 @@ pub(super) fn render_sub_popover(
         .filter_map(|node| match node {
             RenderScrollNode::Static(SubStatic::Empty) => Some(
                 div()
+                    .w_full()
+                    .flex_none()
                     .px(px(10.))
                     .py(px(8.))
                     .text_size(t.text_sm)
@@ -237,6 +239,7 @@ pub(super) fn render_sub_popover(
                 Some(
                     div()
                         .w_full()
+                        .flex_none()
                         .flex()
                         .items_center()
                         .pr(px(6.))
@@ -494,10 +497,11 @@ pub(super) fn render_sub_popover(
                 .max_h(px(180.))
                 .overflow_y_scroll()
                 .track_scroll(&scroll_handle)
-                .py(px(4.))
+                .pt(px(4.))
                 .flex()
                 .flex_col()
-                .children(scroll_children),
+                .children(scroll_children)
+                .child(div().w_full().h(px(4.)).flex_none()),
         )
         .children(load_external_row)
 }
@@ -558,6 +562,8 @@ pub(super) fn render_audio_popover(
                 }
             }
             RenderScrollNode::Static(AudioStatic::EmptyTracks) => div()
+                .w_full()
+                .flex_none()
                 .px(px(10.))
                 .py(px(8.))
                 .text_size(t.text_sm)
@@ -589,6 +595,8 @@ pub(super) fn render_audio_popover(
                             ))
                         });
                 div()
+                    .w_full()
+                    .flex_none()
                     .mt(px(4.))
                     .border_t_1()
                     .border_color(t.line)
@@ -644,6 +652,8 @@ pub(super) fn render_audio_popover(
                     .into_any_element()
             }
             RenderScrollNode::Static(AudioStatic::OutputDeviceHeader) => div()
+                .w_full()
+                .flex_none()
                 .border_t_1()
                 .border_color(t.line)
                 .min_h(t.control_h_sm)
@@ -720,9 +730,10 @@ pub(super) fn render_audio_popover(
                 .min_h(px(0.))
                 .overflow_y_scroll()
                 .track_scroll(&scroll_handle)
-                .py(px(4.))
+                .pt(px(4.))
                 .flex()
                 .flex_col()
-                .children(scroll_children),
+                .children(scroll_children)
+                .child(div().w_full().h(px(4.)).flex_none()),
         )
 }

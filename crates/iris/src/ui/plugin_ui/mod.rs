@@ -1007,39 +1007,40 @@ pub(in crate::ui) fn render_plugin_sidebar(
         .flex_1()
         .min_h(px(0.))
         .overflow_y_scroll()
-        .p(px(10.))
         .flex()
         .flex_col()
-        .gap(px(14.))
-        .when(empty, |d| {
-            d.child(
-                div()
-                    .px(px(4.))
-                    .py(px(8.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
+        .child(
+            div()
+                .w_full()
+                .flex_none()
+                .p(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .when(empty, |d| {
+                    d.child(
                         div()
-                            .text_size(t.text_md)
-                            .text_color(t.text_dim)
-                            .child(loc.pick(
-                                "该插件当前没有面板内容",
-                                "This plugin has no panel content right now",
+                            .px(px(4.))
+                            .py(px(8.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(div().text_size(t.text_md).text_color(t.text_dim).child(
+                                loc.pick(
+                                    "该插件当前没有面板内容",
+                                    "This plugin has no panel content right now",
+                                ),
+                            ))
+                            .child(div().text_size(t.text_sm).text_color(t.text_faint).child(
+                                loc.pick(
+                                    "在 设置 → 插件 中启用或添加外部插件",
+                                    "Enable or add plugins in Settings → Plugins",
+                                ),
                             )),
                     )
-                    .child(
-                        div()
-                            .text_size(t.text_sm)
-                            .text_color(t.text_faint)
-                            .child(loc.pick(
-                                "在 设置 → 插件 中启用或添加外部插件",
-                                "Enable or add plugins in Settings → Plugins",
-                            )),
-                    ),
-            )
-        })
-        .children(panel_els)
+                })
+                .children(panel_els),
+        )
 }
 
 pub(in crate::ui) fn connected_green(t: ThemeTokens) -> Rgba {
@@ -1407,16 +1408,23 @@ pub(in crate::ui) fn render_inline_plugin_form(
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
-            .p(px(10.))
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .when_some(modal.subtitle.filter(|s| !s.trim().is_empty()), |d, sub| {
-                d.child(div().text_size(t.text_xs).text_color(t.text_dim).child(sub))
-            })
-            .children(widget_nodes)
-            .children(error_banner)
-            .children(footer)
+            .child(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .p(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .when_some(modal.subtitle.filter(|s| !s.trim().is_empty()), |d, sub| {
+                        d.child(div().text_size(t.text_xs).text_color(t.text_dim).child(sub))
+                    })
+                    .children(widget_nodes)
+                    .children(error_banner)
+                    .children(footer),
+            )
             .into_any_element()
     } else {
         vstack(10.)

@@ -310,7 +310,7 @@ impl WindowShell {
             recording_shortcut: self.overlays.recording_shortcut.is_some(),
             text_input_focused: self.text_inputs.is_any_focused(window),
             has_host_consent: self.has_host_consent(),
-            has_plugin_modal: self.plugins().active_modal().is_some(),
+            has_plugin_modal: self.has_floating_plugin_modal(),
             has_builtin_dialog: self.overlays.dialog.is_some(),
             palette_open: self.overlays.palette_open,
             settings_open: self.overlays.settings_open,
@@ -339,10 +339,11 @@ impl WindowShell {
             return;
         }
 
-        if matches!(
+        if (matches!(
             layer,
             RootNavLayer::PluginModal | RootNavLayer::BuiltinDialog | RootNavLayer::Settings
-        ) && key == "tab"
+        ) || (layer == RootNavLayer::Workspace && self.is_active_plugin_modal_inline()))
+            && key == "tab"
             && !mods.alt
             && !mods.control
             && !mods.platform

@@ -253,6 +253,7 @@ pub(super) fn render_info_overlay(
                 .child(
                     div()
                         .w_full()
+                        .flex_none()
                         .p(px(10.))
                         .flex()
                         .flex_col()

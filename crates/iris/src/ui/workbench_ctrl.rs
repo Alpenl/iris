@@ -310,6 +310,7 @@ impl WindowShell {
         let changed = wb.changed;
         if enabled {
             self.catalog_ui.hovered_recent_row = None;
+            self.video_preview.clear_caches();
             platform::clear_os_recent_documents();
         }
         self.apply_workbench_changes(wb, window, cx);
@@ -332,6 +333,7 @@ impl WindowShell {
     pub(in crate::ui) fn clear_recent_and_os_history(&mut self, cx: &mut Context<Self>) {
         self.app.clear_recent();
         self.catalog_ui.hovered_recent_row = None;
+        self.video_preview.clear_caches();
         platform::clear_os_recent_documents();
         let wid = self.window_id;
         cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
@@ -687,7 +689,7 @@ impl WindowShell {
     ) {
         self.overlays.close_app_menu();
         self.overlays.appearance_view = AppearanceView::Presets;
-        self.open_settings_tab(Some(SettingsTab::Appearance));
+        self.open_settings_tab(Some(SettingsTab::Appearance), Some(window), cx);
         self.focus.focus(window);
         self.reconcile_input_focus(window, cx);
         self.wake_cursor(cx);

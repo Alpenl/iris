@@ -14,7 +14,7 @@ use gpui::{App, Bounds, Context, Pixels, Point, SharedString, Size, Window, px};
 use iris_app::{
     EffectiveShellConfig, FIT_ASPECT_DEADBAND, InitialWindowState, MIN_WINDOW_SIZE,
     SidebarWidthParams, WindowFitAnchor, aspect_within_deadband, compute_fitted_window_rect,
-    effective_video_display_size, resolve_responsive_sidebar_width,
+    effective_video_display_size, resolve_responsive_sidebar_width, resolve_sidebar_layout_mode,
 };
 use iris_core::library::Kind;
 use iris_core::settings::{DEFAULT_WINDOW_SIZE, Side};
@@ -812,13 +812,13 @@ impl WindowShell {
     /// never teleports the OS window or sidebar under the pointer; closing the sidebar resumes it.
     #[inline]
     fn fit_window_to_video_active(&self) -> bool {
-        self.effective_shell_config().fit_window_to_video && !self.settings().directory_open
+        self.effective_shell_config().fit_window_to_video && !self.docked_sidebar_open()
     }
 
     fn fit_chrome_insets(&self, window: &Window, cx: &App) -> (f32, f32) {
         let t = ThemeTokens::of(cx);
         let pres = self.shell_presentation();
-        let chrome_w = if !self.is_fullscreen() && self.settings().directory_open {
+        let chrome_w = if !self.is_fullscreen() && self.docked_sidebar_open() {
             let work_w = self
                 .chrome
                 .geometry
@@ -971,7 +971,7 @@ impl WindowShell {
             && (platform::is_window_maximized(window)
                 || matches!(window.window_bounds(), gpui::WindowBounds::Maximized(_)));
         let actual_bounds = bounds_to_window_rect(window.bounds());
-        let docked_sidebar = !fs && self.settings().directory_open && !self.sidebar_floats();
+        let directory_open = self.settings().directory_open;
         let chrome_insets = self.one_shot_fit_chrome_insets(actual_bounds.w, cx);
         let input = WindowFitInput {
             enabled: self.fit_window_to_video_active(),
@@ -994,8 +994,12 @@ impl WindowShell {
             self.chrome.geometry.plan_one_shot_video_fit(
                 input,
                 || active_display_work_bounds(window, cx),
-                |target_win_w| {
-                    if !docked_sidebar {
+                |target_win_w, target_win_h| {
+                    if fs
+                        || !directory_open
+                        || resolve_sidebar_layout_mode(target_win_w, target_win_h, false)
+                            .is_floating()
+                    {
                         return 0.0;
                     }
                     let ref_width = if fit_pref_on {
@@ -1226,6 +1230,9 @@ impl WindowShell {
         let fs_out = self.app.broadcast_plugin_state_changed(Instant::now());
         self.apply_plugin_outcome(fs_out, Some(window), cx);
         self.broadcast_workspace_changed_now(Some(window), cx);
+        if fs {
+            self.cancel_inline_plugin_form(Some(window), cx);
+        }
         self.overlays.dir_popup = DirectoryPopup::Hidden;
         self.catalog_ui.sidebar_kb_active = false;
         self.sync_view_timer(cx);

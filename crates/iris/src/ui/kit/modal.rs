@@ -244,16 +244,39 @@ pub(in crate::ui) fn modal_shell(
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
-            .p(px(14.))
             .flex()
             .flex_col();
         if let Some(handle) = spec.body_scroll_handle {
             wrap = wrap.track_scroll(&handle);
-        }
-        if let Some(children) = spec.body_children {
-            wrap.gap(px(spec.body_gap)).children(children)
+            if let Some(children) = spec.body_children {
+                wrap.px(px(14.))
+                    .pt(px(14.))
+                    .gap(px(spec.body_gap))
+                    .children(
+                        children
+                            .into_iter()
+                            .map(|c| div().w_full().flex_none().flex().flex_col().child(c)),
+                    )
+                    .child(div().w_full().h(px(14.)).flex_none())
+            } else {
+                wrap.child(
+                    div()
+                        .w_full()
+                        .flex_none()
+                        .p(px(14.))
+                        .flex()
+                        .flex_col()
+                        .child(spec.body),
+                )
+            }
         } else {
-            wrap.child(spec.body)
+            let inner = div().w_full().flex_none().p(px(14.)).flex().flex_col();
+            let inner = if let Some(children) = spec.body_children {
+                inner.gap(px(spec.body_gap)).children(children)
+            } else {
+                inner.child(spec.body)
+            };
+            wrap.child(inner)
         }
     };
 
@@ -327,6 +350,7 @@ pub(in crate::ui) fn menu_row(
         .id(id)
         .h(t.row_h)
         .w_full()
+        .flex_none()
         .px(px(10.))
         .flex()
         .items_center()
@@ -369,5 +393,5 @@ pub(in crate::ui) fn menu_row(
 }
 
 pub(in crate::ui) fn menu_divider(t: ThemeTokens) -> Div {
-    div().h(px(1.)).my(px(4.)).bg(t.line)
+    div().w_full().flex_none().h(px(1.)).my(px(4.)).bg(t.line)
 }

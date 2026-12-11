@@ -614,6 +614,7 @@ pub(super) fn render_more_popover(
                 .into_any_element(),
             RenderScrollNode::Static(MoreStatic::SlideshowHeader) => hbetween(6.)
                 .w_full()
+                .flex_none()
                 .px(px(10.))
                 .pt(px(8.))
                 .pb(px(4.))
@@ -632,11 +633,14 @@ pub(super) fn render_more_popover(
                 .into_any_element(),
             RenderScrollNode::Static(MoreStatic::SlideshowInterval) => div()
                 .w_full()
+                .flex_none()
                 .px(px(10.))
                 .pt(px(4.))
                 .pb(px(8.))
                 .border_b_1()
                 .border_color(t.line)
+                .flex()
+                .flex_col()
                 .child(segmented(
                     "slideshow-int",
                     &slideshow_opts,
@@ -653,6 +657,7 @@ pub(super) fn render_more_popover(
             }
             RenderScrollNode::Static(MoreStatic::ChaptersHeader) => div()
                 .w_full()
+                .flex_none()
                 .mt(px(4.))
                 .border_t_1()
                 .border_color(t.line)

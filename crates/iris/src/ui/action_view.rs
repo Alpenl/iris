@@ -346,6 +346,7 @@ impl WindowShell {
         self.overlays.close_menus();
         if self.sidebar_floats() {
             if self.overlays.dir_popup.is_open() {
+                self.cancel_inline_plugin_form(Some(window), cx);
                 self.overlays.dir_popup = DirectoryPopup::Hidden;
                 self.catalog_ui.sidebar_kb_active = false;
                 self.catalog_ui.source_tab_dropdown_open = false;
@@ -364,6 +365,9 @@ impl WindowShell {
             self.broadcast_workspace_changed_now(Some(window), cx);
             self.notify_ui(cx);
             return;
+        }
+        if self.settings().directory_open {
+            self.cancel_inline_plugin_form(Some(window), cx);
         }
         let (dir_open, wb) = self.app.workbench_mut().toggle_docked_directory();
         if dir_open {
@@ -468,12 +472,12 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         if self.has_host_consent()
-            || self.plugins().active_modal().is_some()
+            || self.has_floating_plugin_modal()
             || self.overlays.dialog.is_some()
         {
             return;
         }
-        self.toggle_settings_panel();
+        self.toggle_settings_panel(Some(window), cx);
         self.focus.focus(window);
         self.reconcile_input_focus(window, cx);
         self.wake_cursor(cx);
@@ -487,12 +491,13 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         if self.has_host_consent()
-            || self.plugins().active_modal().is_some()
+            || self.has_floating_plugin_modal()
             || self.overlays.dialog.is_some()
         {
             return;
         }
         if self.overlays.toggle_palette() {
+            self.cancel_inline_plugin_form(Some(window), cx);
             self.text_inputs.palette_input.clear();
             self.overlays.palette_index = 0;
             self.text_inputs.palette_focus.focus(window);
@@ -547,10 +552,16 @@ impl WindowShell {
             self.cancel_host_consent(window, cx);
             return;
         }
-        let has_plugin_modal = self.plugins().active_modal().is_some();
+        let modal_layer = if self.has_floating_plugin_modal() {
+            super::state::PluginModalLayer::Floating
+        } else if self.is_active_plugin_modal_inline() || self.catalog_ui.inline_form.is_some() {
+            super::state::PluginModalLayer::Inline
+        } else {
+            super::state::PluginModalLayer::None
+        };
         let step = self.overlays.dismiss_next_escape(
             &mut self.text_inputs,
-            has_plugin_modal,
+            modal_layer,
             window.is_fullscreen(),
         );
         match step {

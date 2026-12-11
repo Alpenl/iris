@@ -14,8 +14,8 @@ use super::chrome::DirectoryPopup;
 use super::context_menu::{ContextMenu, ContextTarget};
 use super::kit::text_buffer::{TextInputBuffers, TextInputState};
 use super::state::{
-    BuiltinDialog, EscapeStep, MAX_THUMB_CACHE, MAX_THUMB_CONCURRENT, OverlayState, PopoverKind,
-    SettingsTab, ThumbCache,
+    BuiltinDialog, EscapeStep, MAX_THUMB_CACHE, MAX_THUMB_CONCURRENT, OverlayState,
+    PluginModalLayer, PopoverKind, SettingsTab, ThumbCache,
 };
 
 fn dummy_img() -> Arc<RenderImage> {
@@ -364,11 +364,11 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
     buf.search_input = TextInputState::with_text("clip");
 
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, true, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::Floating, true),
         EscapeStep::CancelRecording
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, true, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::Floating, true),
         EscapeStep::CancelPluginModal
     );
     let expected_tail = [
@@ -384,10 +384,13 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
         EscapeStep::ExitFullscreen,
     ];
     for step in expected_tail {
-        assert_eq!(ov.dismiss_next_escape(&mut buf, false, true), step);
+        assert_eq!(
+            ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, true),
+            step
+        );
     }
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, false, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
         EscapeStep::Noop
     );
     assert!(buf.palette_input.is_empty() && buf.search_input.is_empty());
@@ -614,23 +617,23 @@ fn five_layer_input_priority_stack_enforces_recorder_text_modal_workspace_and_fu
     let mut buf = TextInputBuffers::default();
     buf.search_open = true;
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, false, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, true),
         EscapeStep::CancelRecording
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, false, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, true),
         EscapeStep::CloseSettings
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, false, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, true),
         EscapeStep::ClosePopover
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, false, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, true),
         EscapeStep::CloseSearch
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, false, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, true),
         EscapeStep::ExitFullscreen
     );
 }
@@ -1004,25 +1007,25 @@ fn root_nav_priority_settings_tabs_and_dir_search_enter_respect_five_layer_stack
     };
     let mut buf = TextInputBuffers::default();
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, false, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
         EscapeStep::LeavePluginDetail
     );
     assert!(ov.settings_open);
     assert_eq!(ov.plugin_detail, None);
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, false, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
         EscapeStep::CloseSettings
     );
     assert!(!ov.settings_open);
     assert_eq!(ov.settings_search_index, None);
     assert!(!ov.settings_tab_kb_focused);
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, false, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
         EscapeStep::CloseContextMenu
     );
     assert_eq!(ov.context_menu_index, None);
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, false, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
         EscapeStep::ClosePopover
     );
     assert_eq!(ov.popover_index, None);
@@ -1269,20 +1272,20 @@ fn settings_form_visibility_search_badges_and_escape_cleanup_prevent_focus_deadl
     );
 
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, false, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
         EscapeStep::BlurSidebarForm
     );
     assert!(!buf.form_fields.contains_key("settings:global-search"));
     assert!(ov.settings_open && ov.plugin_detail.is_some());
 
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, false, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
         EscapeStep::LeavePluginDetail
     );
     assert!(ov.settings_open && ov.plugin_detail.is_none());
 
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, false, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
         EscapeStep::CloseSettings
     );
     assert!(!ov.settings_open);
@@ -1297,13 +1300,13 @@ fn settings_form_visibility_search_badges_and_escape_cleanup_prevent_focus_deadl
         TextInputState::with_text("webp"),
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, false, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
         EscapeStep::BlurSidebarForm
     );
     assert!(buf.active_form_key.is_none());
     assert!(buf.form_fields["settings:global-search"].is_empty());
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, false, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
         EscapeStep::CloseSettings
     );
 
@@ -1462,13 +1465,13 @@ fn app_menu_state_is_mutually_exclusive_with_menus_and_modals_and_dismisses_on_e
     overlay.open_app_menu(true);
     overlay.info_open = true;
     assert_eq!(
-        overlay.dismiss_next_escape(&mut buffers, false, false),
+        overlay.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false),
         EscapeStep::CloseAppMenu
     );
     assert!(overlay.app_menu.is_none());
     assert!(overlay.info_open);
     assert_eq!(
-        overlay.dismiss_next_escape(&mut buffers, false, false),
+        overlay.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false),
         EscapeStep::CloseInfo
     );
 }
@@ -1809,7 +1812,7 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
     assert!(!ov.settings_open);
     let mut buffers = TextInputBuffers::default();
     assert_eq!(
-        ov.dismiss_next_escape(&mut buffers, false, false),
+        ov.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false),
         EscapeStep::ClosePopover
     );
     assert!(ov.popover.is_none());
@@ -1821,7 +1824,7 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
     assert_eq!(ov.popover, Some(PopoverKind::PlaybackMode));
     assert!(!ov.settings_open);
     assert_eq!(
-        ov.dismiss_next_escape(&mut buffers, false, false),
+        ov.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false),
         EscapeStep::ClosePopover
     );
     assert!(ov.popover.is_none());
@@ -1834,7 +1837,7 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
     assert!(ov.dialog.is_some());
     buffers.active_form_key = Some("preset_name".into());
     assert_eq!(
-        ov.dismiss_next_escape(&mut buffers, false, false),
+        ov.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false),
         EscapeStep::CloseBuiltinDialog
     );
     assert!(ov.dialog.is_none());
@@ -1911,4 +1914,142 @@ fn privacy_mode_action_binding_search_and_sync_contracts() {
             .any(|(tab, _, _)| *tab == SettingsTab::General),
         "expected en privacy search hit: {en_hits:?}"
     );
+}
+
+#[test]
+fn inline_plugin_form_demotes_escape_below_overlays_and_does_not_claim_modal_nav_layer() {
+    use super::nav::{RootNavLayer, RootNavSnapshot, resolve_root_nav_layer};
+
+    // 1. An inline sidebar form does NOT set `has_plugin_modal` (which tracks floating
+    //    center modals only), so foreground overlays keep their own RootNavLayer priority.
+    assert_eq!(
+        resolve_root_nav_layer(RootNavSnapshot {
+            has_plugin_modal: false,
+            settings_open: true,
+            ..Default::default()
+        }),
+        RootNavLayer::Settings
+    );
+    assert_eq!(
+        resolve_root_nav_layer(RootNavSnapshot {
+            has_plugin_modal: false,
+            has_builtin_dialog: true,
+            ..Default::default()
+        }),
+        RootNavLayer::BuiltinDialog
+    );
+    assert_eq!(
+        resolve_root_nav_layer(RootNavSnapshot {
+            has_plugin_modal: false,
+            has_context_menu: true,
+            ..Default::default()
+        }),
+        RootNavLayer::ContextMenu
+    );
+    assert_eq!(
+        resolve_root_nav_layer(RootNavSnapshot {
+            has_plugin_modal: false,
+            has_popover: true,
+            ..Default::default()
+        }),
+        RootNavLayer::Popover
+    );
+
+    // 2. Escape peeling with an active inline sidebar plugin form MUST dismiss foreground
+    //    dialogs, palette, settings, context menu, popover, and info BEFORE cancelling the
+    //    inline form — and must cancel the inline form BEFORE dismissing a floating sidebar
+    //    drawer (`dir_popup`) or exiting fullscreen.
+    let mut ov = OverlayState::default();
+    let mut buf = TextInputBuffers::default();
+    buf.form_fields.insert(
+        "modal:iris.webdav:webdav.add:url".into(),
+        TextInputState::with_text("https://dav.example.com"),
+    );
+    ov.dialog = Some(BuiltinDialog::OpenUrl);
+    ov.palette_open = true;
+    ov.settings_open = true;
+    ov.context_menu = Some(ContextMenu {
+        pos: Point::new(px(12.), px(12.)),
+        target: ContextTarget::Viewport,
+    });
+    ov.popover = Some(PopoverKind::More);
+    ov.info_open = true;
+    ov.dir_popup = DirectoryPopup::Manual;
+
+    for expected in [
+        EscapeStep::CloseBuiltinDialog,
+        EscapeStep::ClosePalette,
+        EscapeStep::CloseSettings,
+        EscapeStep::CloseContextMenu,
+        EscapeStep::ClosePopover,
+        EscapeStep::CloseInfo,
+    ] {
+        assert_eq!(
+            ov.dismiss_next_escape(&mut buf, PluginModalLayer::Inline, true),
+            expected,
+            "foreground overlay {expected:?} must dismiss before inline plugin form"
+        );
+        // Inline modal fields remain untouched while foreground overlays are peeled.
+        assert!(
+            buf.form_fields
+                .contains_key("modal:iris.webdav:webdav.add:url")
+        );
+    }
+
+    // Once foreground overlays are gone, Esc cancels the inline form before closing dir_popup.
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::Inline, true),
+        EscapeStep::CancelPluginModal
+    );
+    assert!(
+        !buf.form_fields
+            .contains_key("modal:iris.webdav:webdav.add:url")
+    );
+    // Next Esc closes the floating sidebar drawer, then exits fullscreen.
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, true),
+        EscapeStep::CloseDirPopup
+    );
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, true),
+        EscapeStep::ExitFullscreen
+    );
+}
+
+#[test]
+fn video_preview_ui_state_evicts_caches_and_skips_slow_network_paths() {
+    use std::path::Path;
+
+    use iris_core::player::PreviewFrame;
+
+    use super::state::{VideoPreviewUiState, preview_frame_to_render_image};
+
+    let mut preview = VideoPreviewUiState::default();
+    let local_video = PathBuf::from("/local/movies/clip.mp4");
+    assert!(preview.needs_thumbnail(&local_video));
+    assert!(!preview.needs_thumbnail(Path::new(r"\\nas\media\clip.mp4")));
+    assert!(!preview.needs_thumbnail(Path::new(r"\\?\UNC\nas\media\clip.mp4")));
+
+    let frame = Arc::new(PreviewFrame {
+        width: 2,
+        height: 1,
+        stride: 8,
+        bgra: vec![10, 20, 240, 255, 240, 20, 10, 255],
+    });
+    let img = preview_frame_to_render_image(frame).expect("valid 2x1 preview frame");
+    preview.prepare_hover_request(&local_video, 5);
+    preview.insert_hover_image(5, Arc::clone(&img));
+    preview.insert_thumb_image(local_video.clone(), img);
+
+    assert!(preview.cached_hover(&local_video, 5).is_some());
+    assert!(preview.cached_thumbnail(&local_video).is_some());
+
+    preview.clear_caches();
+    assert!(preview.cached_hover(&local_video, 5).is_none());
+    assert!(preview.cached_thumbnail(&local_video).is_none());
+
+    preview.insert_thumb_image(local_video.clone(), dummy_img());
+    assert!(preview.cached_thumbnail(&local_video).is_some());
+    preview.shutdown();
+    assert!(preview.cached_thumbnail(&local_video).is_none());
 }
