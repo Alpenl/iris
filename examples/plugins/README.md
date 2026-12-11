@@ -1,5 +1,15 @@
 # Plugin v2 examples
 
+> **Writing a plugin? Start in the [`iris-plugins`](https://github.com/iris-plugins) organization, not here.**
+> Use [iris-plugin-template](https://github.com/iris-plugins/iris-plugin-template) (Rust → Wasm) or
+> [iris-theme-template](https://github.com/iris-plugins/iris-theme-template) (declarative theme), and the
+> [plugin docs](https://iris-plugins.github.io/iris-website/en/plugins/overview/) ([中文](https://iris-plugins.github.io/iris-website/plugins/overview/)).
+> Real plugins such as Bilibili, YouTube and Slate live there too.
+>
+> The plugins below stay in this repository as host regression fixtures: CI builds them, `crates/iris-plugin-host/tests/plugin_v2_examples.rs`
+> drives the two Wasm examples end to end, and the theme tests parse the five theme manifests. They are not listed in the community directory.
+> `examples/registry.json` is the community directory that Iris `<= v0.0.26` still fetches from this path; keep it at `schema_version: 1`.
+
 All examples target Iris Plugin Protocol v2 / ABI v2 and build into `.irisplugin` archives via `scripts/build-example-plugins.py`.
 
 ## Declarative Theme v2 + Shell & Safe Static SVG Icon Packs (zero Wasm)

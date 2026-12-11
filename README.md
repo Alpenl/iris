@@ -154,9 +154,9 @@ Plugins are WebAssembly modules that run in a [Wasmtime](https://wasmtime.dev) s
 - Draw interactive vector HUDs over the viewport. There are 7 overlay node types.
 - Write structured logs, which the host rate-limits and redacts.
 
-Official plugins: `iris.webdav` (WebDAV source) and `iris.guides` (composition guides), versioned independently (`0.1.0`, targeting `api_version: "0.0.1"`). Community themes and plugins hosted under the [`iris-plugins`](https://github.com/iris-plugins) organization can be discovered via the built-in read-only **Community Plugin & Theme Directory** (`iris-plugins/.github/main/registry.json`, [Registry Spec](docs/PLUGIN_REGISTRY.md)) or installed directly from GitHub Releases using any `owner/repo` (`github:owner/repo`, `owner/repo#v0.0.2` to pin a tag) or local `.irisplugin` package with streaming `SHA-256` verification, API version compatibility checks (`0.0.1`), native permission review, a grouped **Capability Audit Summary**, per-plugin diagnostics/quota drawers, and automatic background updates that preserve credentials and defer hot-reload while media is playing. The [`examples/plugins/`](examples/plugins) directory includes five zero-Wasm declarative Theme v2 packs (`slate-minimal`, `daylight-studio`, `nordic-glass`, `pot-studio`, `cinema-ui`) plus `watch-stats` and `virtual-audio` Wasm SDK examples, alongside the zero-dependency `scripts/iris-plugin.py` scaffolding and packaging CLI.
+Official plugins: `iris.webdav` (WebDAV source) and `iris.guides` (composition guides), versioned independently (`0.1.0`, targeting `api_version: "0.0.1"`). Community themes and plugins hosted under the [`iris-plugins`](https://github.com/iris-plugins) organization can be discovered via the built-in read-only **Community Plugin & Theme Directory** (`iris-plugins/.github/main/registry.json`, [Registry Spec](docs/PLUGIN_REGISTRY.md)) or installed directly from GitHub Releases using any `owner/repo` (`github:owner/repo`, `owner/repo#v0.0.2` to pin a tag) or local `.irisplugin` package with streaming `SHA-256` verification, API version compatibility checks (`0.0.1`), native permission review, a grouped **Capability Audit Summary**, per-plugin diagnostics/quota drawers, and automatic background updates that preserve credentials and defer hot-reload while media is playing. The [`examples/plugins/`](examples/plugins) directory holds host regression fixtures (five declarative themes plus the `watch-stats` and `virtual-audio` Wasm examples), alongside the zero-dependency `scripts/iris-plugin.py` scaffolding and packaging CLI.
 
-Start with the [Plugin Development Guide](docs/PLUGINS.md) and the [API 0.0.1 Migration Guide](docs/PLUGIN_API_0_0_1_MIGRATION.md).
+To write a plugin, start from the [plugin docs](https://iris-plugins.github.io/iris-website/en/plugins/overview/) and the [iris-plugin-template](https://github.com/iris-plugins/iris-plugin-template) or [iris-theme-template](https://github.com/iris-plugins/iris-theme-template) repositories in the [`iris-plugins`](https://github.com/iris-plugins) organization. [docs/PLUGINS.md](docs/PLUGINS.md) describes the host-side contract.
 
 ## Data and privacy
 
@@ -207,7 +207,7 @@ crates/
 ├── iris-plugin-sdk/       Guest-side SDK for writing Wasm plugins
 ├── iris-plugin-webdav/    Official WebDAV source plugin (iris.webdav)
 └── iris-plugin-guides/    Official composition guides plugin (iris.guides)
-examples/plugins/          Example plugins
+examples/plugins/          Host regression fixtures (themes and SDK examples)
 docs/                      Architecture, decisions and plugin specifications
 scripts/                   Project checks and build tooling
 ```
