@@ -1,6 +1,7 @@
 //! About settings tab: Iris version summary, software auto-updates, and
 //! official GitHub / plugin organization links.
 
+use crate::ui::kit::IconSize;
 use gpui::{
     AnyElement, App, Entity, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement,
     Styled, div, px,
@@ -67,7 +68,7 @@ fn render_link_row(link: AboutLink, loc: UiLocale, t: ThemeTokens, cx: &App) -> 
             hstack(10.)
                 .flex_1()
                 .min_w(px(0.))
-                .child(icon(link.glyph, 14., t.text_dim))
+                .child(icon(link.glyph, IconSize::Sm, t.text_dim, t))
                 .child(
                     vstack(2.)
                         .flex_1()

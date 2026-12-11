@@ -24,7 +24,7 @@ use iris_core::player::{
     SessionEvent, Track, TrackKind,
 };
 use iris_core::settings::{
-    DEFAULT_UI_FONT_SCALE, DockStyle, Hwdec, OnEof, OsdAnchor, Settings, SubLang, WindowFrame,
+    DockStyle, Hwdec, OnEof, OsdAnchor, Settings, SubLang, UiSize, WindowFrame,
 };
 use iris_core::store::Store;
 use iris_core::vault::CredentialVault;
@@ -381,7 +381,7 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
     let _ = app.set_dock_style(DockStyle::Floating);
     let _ = app.workbench_mut().set_osd_anchor(OsdAnchor::BottomCenter);
     let _ = app.workbench_mut().toggle_always_on_top();
-    let _ = app.workbench_mut().step_ui_font_scale(0.2);
+    let _ = app.workbench_mut().step_ui_size(1);
     let _ = app.workbench_mut().set_ui_font("Inter");
     let _ = app.workbench_mut().set_mono_font("Fira Code");
     assert_eq!(app.effective_shell_config().dock_style, DockStyle::Floating);
@@ -396,7 +396,7 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
     assert_eq!(app.settings().dock_style, DockStyle::Standard);
     assert_eq!(app.effective_osd_anchor(), OsdAnchor::TopCenter);
     assert!(!app.settings().always_on_top);
-    assert!((app.settings().ui_font_scale - DEFAULT_UI_FONT_SCALE).abs() < 1e-6);
+    assert_eq!(app.settings().ui_size, UiSize::Standard);
     assert!(app.settings().ui_font.is_empty());
     assert!(app.settings().mono_font.is_empty());
     assert!(app.active_plugin_theme().is_none());
@@ -1062,7 +1062,7 @@ fn theme_layout_is_only_a_suggestion_with_permission_denial_and_reset_appearance
     let _ = app.set_dock_style(DockStyle::DualRow);
     let _ = app.workbench_mut().set_osd_anchor(OsdAnchor::TopLeft);
     let _ = app.workbench_mut().toggle_always_on_top();
-    let _ = app.workbench_mut().step_ui_font_scale(0.15);
+    let _ = app.workbench_mut().step_ui_size(1);
     let _ = app.workbench_mut().set_ui_font("Noto Sans");
     let _ = app.workbench_mut().set_mono_font("JetBrains Mono");
 
@@ -1078,7 +1078,7 @@ fn theme_layout_is_only_a_suggestion_with_permission_denial_and_reset_appearance
     assert_eq!(app.settings().dock_style, DockStyle::Standard);
     assert_eq!(app.effective_osd_anchor(), OsdAnchor::TopCenter);
     assert!(!app.settings().always_on_top);
-    assert!((app.settings().ui_font_scale - DEFAULT_UI_FONT_SCALE).abs() < 1e-6);
+    assert_eq!(app.settings().ui_size, UiSize::Standard);
     assert!(app.settings().ui_font.is_empty());
     assert!(app.settings().mono_font.is_empty());
     assert_eq!(reset.workbench.always_on_top_changed, Some(false));

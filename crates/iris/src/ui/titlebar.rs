@@ -15,6 +15,8 @@
 //!   `[Pin]` + compact 40px Win11 OS caption trio (`WindowControlArea::{Min, Max, Close}` with
 //!   inactive dimming & `#C42B1C` Close hover)
 
+use super::kit::icon_px;
+use crate::ui::kit::IconSize;
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Entity, FontWeight, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, ParentElement, Rgba, Stateful, StatefulInteractiveElement, Styled,
@@ -1128,7 +1130,7 @@ fn render_pin_light(
                 .items_center()
                 .justify_center()
                 .child(
-                    icon(Icon::Pin, (d * 0.7).round(), rgb(0xFFFFFF)).when(!pinned, |ic| {
+                    icon_px(Icon::Pin, px((d * 0.7).round()), rgb(0xFFFFFF)).when(!pinned, |ic| {
                         ic.opacity(0.)
                             .group_hover(MAC_LIGHTS_GROUP, |s| s.opacity(1.))
                     }),
@@ -1190,9 +1192,11 @@ fn render_win_minimal_pin_button(
                     this.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
                 }))
         })
-        .child(icon(Icon::Pin, 12., rest_fg).when(interactive, |ic| {
-            ic.group_hover(GROUP, move |s| s.text_color(hover_fg))
-        }))
+        .child(
+            icon_px(Icon::Pin, px(12.), rest_fg).when(interactive, |ic| {
+                ic.group_hover(GROUP, move |s| s.text_color(hover_fg))
+            }),
+        )
         .when(pinned, |d| {
             d.child(
                 div()
@@ -1263,8 +1267,9 @@ fn render_frameless_button(
         .child(
             icon(
                 Icon::Frameless,
-                14.,
+                IconSize::Sm,
                 if frameless { t.accent } else { t.text_dim },
+                t,
             )
             .when(interactive, |ic| {
                 ic.group_hover(GROUP, move |s| s.text_color(t.text))
@@ -1326,10 +1331,15 @@ fn render_pin_button(
                 }))
         })
         .child(
-            icon(Icon::Pin, 14., if pinned { t.accent } else { t.text_dim })
-                .when(interactive, |ic| {
-                    ic.group_hover(GROUP, move |s| s.text_color(t.text))
-                }),
+            icon(
+                Icon::Pin,
+                IconSize::Sm,
+                if pinned { t.accent } else { t.text_dim },
+                t,
+            )
+            .when(interactive, |ic| {
+                ic.group_hover(GROUP, move |s| s.text_color(t.text))
+            }),
         )
 }
 
@@ -1415,24 +1425,26 @@ fn render_preset_pill(
         || {
             icon(
                 Icon::Layers,
-                12.,
+                IconSize::Sm,
                 if open || non_default {
                     t.accent
                 } else {
                     t.text_dim
                 },
+                t,
             )
             .into_any_element()
         },
         |p| {
             render_preset_icon(
                 &p.origin,
-                12.,
+                IconSize::Sm,
                 if open || non_default {
                     t.accent
                 } else {
                     t.text_dim
                 },
+                t,
             )
         },
     );
@@ -1678,7 +1690,7 @@ pub(in crate::ui) fn render_update_pill_for(
                         }
                     }))
             })
-            .child(icon(glyph, 11., t.accent))
+            .child(icon(glyph, IconSize::Sm, t.accent, t))
             .child(
                 ellipsis_text(label)
                     .text_size(t.text_sm)
@@ -1738,7 +1750,7 @@ fn win_caption_btn(
                 )
         })
         .child(
-            icon(glyph, 11., style.rest_fg).when(style.interactive, |ic| {
+            icon_px(glyph, px(11.), style.rest_fg).when(style.interactive, |ic| {
                 ic.group_hover(group, move |s| s.text_color(style.hover_fg))
             }),
         )

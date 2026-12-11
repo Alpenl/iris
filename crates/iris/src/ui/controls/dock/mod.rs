@@ -3,6 +3,7 @@
 
 mod rows;
 
+use crate::ui::kit::IconSize;
 use gpui::{
     AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
@@ -134,13 +135,10 @@ impl DockVisibility {
         style: DockStyle,
         slots: DockSlotOccupancy,
     ) -> Self {
-        let scale = if ui_scale.is_finite() {
-            ui_scale.clamp(
-                iris_core::settings::MIN_UI_FONT_SCALE,
-                iris_core::settings::MAX_UI_FONT_SCALE,
-            )
+        let scale = if ui_scale.is_finite() && ui_scale > 0. {
+            ui_scale
         } else {
-            1.0
+            iris_core::settings::UiSize::Standard.layout_scale()
         };
         let norm_w = if avail_w.is_finite() {
             avail_w.max(0.) / scale
@@ -662,7 +660,7 @@ pub(super) fn render_favorite_button(
     Some(
         ghost(("favorite", usize::from(favorite)), false, t)
             .child(if favorite {
-                icon(Icon::StarFill, 16., t.accent)
+                icon(Icon::StarFill, IconSize::Md, t.accent, t)
             } else {
                 icon_on_ghost(Icon::Star, t.text_dim, t)
             })

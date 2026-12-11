@@ -3,6 +3,7 @@
 //! UI font scale, and custom UI/monospace fonts) and `Layout & Overlays` (sidebar dock
 //! side/width, OSD position, and controls auto-hide delay).
 
+use crate::ui::kit::IconSize;
 use std::rc::Rc;
 
 use gpui::{
@@ -12,7 +13,7 @@ use gpui::{
 };
 use iris_app::{PluginThemeOption, WorkbenchDomainChanges};
 use iris_core::locale::UiLocale;
-use iris_core::settings::{DEFAULT_UI_FONT_SCALE, DockStyle, Settings, WindowFrame};
+use iris_core::settings::{DockStyle, Settings, UiSize, WindowFrame};
 
 use super::super::WindowShell;
 use super::super::kit::form::{chip_button, segmented, setting_row, stepper_for};
@@ -130,7 +131,9 @@ fn render_theme_card(
                             .text_color(t.text),
                     ),
                 )
-                .when(active, |d| d.child(icon(Icon::Check, 12., t.accent))),
+                .when(active, |d| {
+                    d.child(icon(Icon::Check, IconSize::Sm, t.accent, t))
+                }),
         )
         .child(
             hstack(0.).w_full().child(
@@ -305,12 +308,14 @@ fn window_layout_section(
         .child(
             vstack(2.)
                 .child(
-                    hstack(6.).child(icon(Icon::Layers, 14., t.accent)).child(
-                        div()
-                            .text_size(t.text_md)
-                            .text_color(t.text)
-                            .child(s_str::window_layout_section_title(loc)),
-                    ),
+                    hstack(6.)
+                        .child(icon(Icon::Layers, IconSize::Sm, t.accent, t))
+                        .child(
+                            div()
+                                .text_size(t.text_md)
+                                .text_color(t.text)
+                                .child(s_str::window_layout_section_title(loc)),
+                        ),
                 )
                 .child(
                     div()
@@ -396,31 +401,35 @@ fn apply_custom_font_fields(this: &mut WindowShell, cx: &mut Context<WindowShell
     this.show_toast(s_str::fonts_applied_toast(cur), cx);
 }
 
-fn ui_scale_row(
+fn ui_size_row(
     model: &Entity<WindowShell>,
-    ui_scale: f32,
+    size: UiSize,
     loc: UiLocale,
     t: ThemeTokens,
-    cx: &App,
 ) -> AnyElement {
+    let options = UiSize::ALL.map(|v| (crate::ui::strings::presets::ui_size_name(v, loc), v));
     setting_row(
-        s_str::ui_scale_title(loc),
-        s_str::ui_scale_hint(loc),
-        stepper_for(
-            "set-ui-font-scale",
-            format!("{:.0}%", ui_scale * 100.),
-            (ui_scale - DEFAULT_UI_FONT_SCALE).abs() > 0.01,
-            loc,
-            t,
-            cx,
-            workbench_listener(model, |this| {
-                this.app.workbench_mut().step_ui_font_scale(-0.05)
+        s_str::ui_size_title(loc),
+        s_str::ui_size_detail(loc, f32::from(t.text_md), f32::from(t.icon_md)),
+        hstack(8.)
+            .child(segmented(
+                "set-ui-size",
+                &options,
+                size,
+                t,
+                model,
+                |this, val, _, cx| {
+                    let changes = this.app.workbench_mut().set_ui_size(val);
+                    this.apply_workbench_changes(changes, None, cx);
+                },
+            ))
+            .when(size != UiSize::Standard, |d| {
+                d.child(
+                    chip_button("reset-ui-size", s_str::reset_default(loc), false, t).on_click(
+                        workbench_listener(model, |this| this.app.workbench_mut().reset_ui_size()),
+                    ),
+                )
             }),
-            workbench_listener(model, |this| {
-                this.app.workbench_mut().step_ui_font_scale(0.05)
-            }),
-            workbench_listener(model, |this| this.app.workbench_mut().reset_ui_font_scale()),
-        ),
         t,
     )
     .into_any_element()
@@ -702,6 +711,7 @@ pub(super) fn settings_appearance(
             let suggested_layout = m.app.theme_suggested_layout();
             vstack(14.)
                 .w_full()
+                .child(ui_size_row(model, s.ui_size, loc, t))
                 .child(theme_section(
                     model,
                     &s.theme_id,
@@ -720,7 +730,6 @@ pub(super) fn settings_appearance(
                     loc,
                     t,
                 ))
-                .child(ui_scale_row(model, s.ui_font_scale, loc, t, cx))
                 .child(custom_fonts_section(model, s, window, loc, t, cx))
                 .into_any_element()
         }

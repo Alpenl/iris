@@ -215,7 +215,7 @@ fn icon_pill_button(
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .when_some(icon_path, |d, path| {
-            d.child(plugin_icon_svg(path, 12., icon_col))
+            d.child(plugin_icon_svg(path, t.icon_sm, icon_col))
         })
         .child(ellipsis_text(label))
 }

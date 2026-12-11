@@ -1,6 +1,7 @@
 //! Unified virtual-list media/folder rows (`t.row_h`), keyboard focus rings,
 //! and interactive draggable virtual scrollbar (callback-only, zero host coupling).
 
+use crate::ui::kit::IconSize;
 use gpui::{
     AnyElement, App, Div, ElementId, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage,
@@ -147,7 +148,9 @@ pub(in crate::ui) fn select_row(
                             .child(meta),
                     )
                 })
-                .when(active, |d| d.child(icon(Icon::Check, 12., t.accent))),
+                .when(active, |d| {
+                    d.child(icon(Icon::Check, IconSize::Sm, t.accent, t))
+                }),
         )
 }
 
@@ -238,7 +241,7 @@ pub(in crate::ui) fn folder_row(
                     .bg(t.window_bg)
                     .border_1()
                     .border_color(t.line)
-                    .child(icon(glyph, 16., glyph_color)),
+                    .child(icon(glyph, IconSize::Md, glyph_color, t)),
             )
             .child(
                 div()
@@ -269,7 +272,7 @@ pub(in crate::ui) fn folder_row(
         base.pl(px(10.))
             .pr(px(14.))
             .gap(px(8.))
-            .child(icon(glyph, 14., glyph_color))
+            .child(icon(glyph, IconSize::Sm, glyph_color, t))
             .child(ellipsis_text(title).flex_1().text_size(t.text_md))
             .when_some(sub_text, |d, sub| {
                 d.child(
@@ -396,7 +399,7 @@ pub(in crate::ui) fn media_row(
                     .bg(t.window_bg)
                     .border_1()
                     .border_color(if spec.is_current { t.accent } else { t.line })
-                    .child(icon(glyph, 16., glyph_color))
+                    .child(icon(glyph, IconSize::Md, glyph_color, t))
                     .into_any_element()
             }
         };
@@ -490,7 +493,7 @@ pub(in crate::ui) fn media_row(
                     .h(px(24.))
                     .object_fit(gpui::ObjectFit::Contain)
                     .into_any_element(),
-                None => icon(glyph, 14., glyph_color).into_any_element(),
+                None => icon(glyph, IconSize::Sm, glyph_color, t).into_any_element(),
             })
             .child(middle_ellipsis_title(spec.title, t.text_md))
             .when(spec.is_live, |d| d.child(badge_pill("LIVE", true, t, cx)))
@@ -533,7 +536,7 @@ pub(in crate::ui) fn row_action_icon(
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .size(px(20.))
+        .size(t.icon_sm + px(6.))
         .flex_none()
         .flex()
         .items_center()
@@ -547,8 +550,9 @@ pub(in crate::ui) fn row_action_icon(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(icon(
             glyph,
-            12.,
+            IconSize::Sm,
             if active_accent { t.accent } else { t.text_dim },
+            t,
         ))
 }
 
@@ -752,16 +756,18 @@ mod tests {
 
     #[test]
     fn sidebar_density_row_and_cover_geometry_scales_cleanly_without_mutating_tokens() {
-        let t = ThemeTokens::resolve_scaled("graphite", None, 1.0);
+        let t =
+            ThemeTokens::resolve_scaled("graphite", None, iris_core::settings::UiSize::Standard);
         let compact_h = sidebar_row_height(t, SidebarRowDensity::Compact);
         let comfortable_h = sidebar_row_height(t, SidebarRowDensity::Comfortable);
         assert_eq!(compact_h, 28.);
-        assert_eq!(comfortable_h, 58.);
+        assert_eq!(comfortable_h, 64.);
         assert_eq!(f32::from(t.row_h), 28.);
-        assert_eq!(comfortable_cover_size(comfortable_h), (82., 46.));
-        assert_eq!(comfortable_icon_tile_size(comfortable_h), 38.);
+        assert_eq!(comfortable_cover_size(comfortable_h), (92., 52.));
+        assert_eq!(comfortable_icon_tile_size(comfortable_h), 44.);
 
-        let scaled = ThemeTokens::resolve_scaled("graphite", None, 1.35);
+        let scaled =
+            ThemeTokens::resolve_scaled("graphite", None, iris_core::settings::UiSize::XLarge);
         let scaled_h = sidebar_row_height(scaled, SidebarRowDensity::Comfortable);
         assert!(scaled_h > comfortable_h);
         let (sw, sh) = comfortable_cover_size(scaled_h);

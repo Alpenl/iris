@@ -16,12 +16,12 @@ use crate::catalog::SidebarMode;
 use crate::fs_util;
 use crate::player::AspectMode;
 use crate::settings::{
-    AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_DIRECTORY_WIDTH, DEFAULT_UI_FONT_SCALE,
-    DeinterlaceMode, DockStyle, FitWindowToVideoPreference, MAX_DIRECTORY_WIDTH, MAX_SPEED,
-    MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_POS, MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET,
-    MAX_UI_FONT_SCALE, MIN_DIRECTORY_WIDTH, MIN_SPEED, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE,
-    MIN_SUB_POS, MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET, MIN_UI_FONT_SCALE, OnEof, OsdAnchor,
-    PhotoDefault, Settings, Side, WindowFrame, legacy_chrome_style, sanitize_sub_font,
+    AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_DIRECTORY_WIDTH, DeinterlaceMode,
+    DockStyle, FitWindowToVideoPreference, MAX_DIRECTORY_WIDTH, MAX_SPEED, MAX_SUB_BACK_OPACITY,
+    MAX_SUB_BORDER_SIZE, MAX_SUB_POS, MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET, MIN_DIRECTORY_WIDTH,
+    MIN_SPEED, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE,
+    MIN_SUB_SHADOW_OFFSET, OnEof, OsdAnchor, PhotoDefault, Settings, Side, UiSize, WindowFrame,
+    legacy_chrome_style, sanitize_sub_font,
 };
 
 pub use runtime::PresetRuntime;
@@ -105,6 +105,8 @@ pub struct LayoutPatch {
     pub always_on_top: Option<bool>,
     pub photo_filmstrip: Option<bool>,
     pub osd_anchor: Option<OsdAnchor>,
+    pub ui_size: Option<UiSize>,
+    #[serde(default, skip_serializing)]
     pub ui_font_scale: Option<f32>,
 }
 
@@ -261,7 +263,7 @@ def_preset_bits! {
     (7, WINDOW_FRAME, |a, b| a.window_frame == b.window_frame, |d, s| d.window_frame = s.window_frame),
     (8, FIT_WINDOW, |a, b| a.fit_window_to_video == b.fit_window_to_video, |d, s| d.fit_window_to_video = s.fit_window_to_video),
     (9, OSD_ANCHOR, |a, b| a.osd_anchor == b.osd_anchor, |d, s| d.osd_anchor = s.osd_anchor),
-    (10, UI_FONT_SCALE, |a, b| (a.ui_font_scale - b.ui_font_scale).abs() <= 0.005, |d, s| d.ui_font_scale = s.ui_font_scale),
+    (10, UI_SIZE, |a, b| a.ui_size == b.ui_size, |d, s| d.ui_size = s.ui_size),
     (11, SPEED, |a, b| opt_f64_matches(a.speed, b.speed, 0.005), |d, s| d.speed = s.speed),
     (12, ON_EOF, |a, b| a.on_eof == b.on_eof, |d, s| d.on_eof = s.on_eof),
     (13, SEEK_STEP, |a, b| (a.seek_step - b.seek_step).abs() <= 0.01, |d, s| d.seek_step = s.seek_step),
@@ -358,10 +360,11 @@ pub fn sanitize_preset(preset: &mut WorkspacePreset) {
             .window_size
             .filter(|(w, h)| w.is_finite() && h.is_finite())
             .map(|(w, h)| (w.clamp(480., 7680.), h.clamp(300., 4320.)));
-        layout.ui_font_scale = layout
-            .ui_font_scale
-            .filter(|s| s.is_finite())
-            .map(|s| s.clamp(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE));
+        if let Some(old) = layout.ui_font_scale.take()
+            && layout.ui_size.is_none()
+        {
+            layout.ui_size = Some(UiSize::from_legacy_scale(old));
+        }
     }
     if let Some(pb) = &mut preset.playback {
         pb.speed = pb
@@ -660,11 +663,7 @@ impl PresetManager {
                 lp.always_on_top = Some(active.always_on_top);
                 lp.photo_filmstrip = Some(active.photo_filmstrip);
                 lp.osd_anchor = Some(active.osd_anchor);
-                lp.ui_font_scale = Some(
-                    active
-                        .ui_font_scale
-                        .clamp(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE),
-                );
+                lp.ui_size = Some(active.ui_size);
             }
             if scope.window_size {
                 lp.window_size = layout_snap
@@ -963,11 +962,6 @@ fn parse_persisted_custom_presets(bytes: &[u8]) -> Result<Vec<WorkspacePreset>, 
     Ok(out)
 }
 
-/// Helper used by tests and defaults.
-pub(super) const fn default_ui_font_scale() -> f32 {
-    DEFAULT_UI_FONT_SCALE
-}
-
 pub(super) const fn default_directory_width() -> f32 {
     DEFAULT_DIRECTORY_WIDTH
 }
@@ -981,6 +975,7 @@ mod tests {
     };
     use crate::catalog::SidebarMode;
     use crate::player::AspectMode;
+    use crate::settings::UiSize;
     use crate::settings::{
         AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_DIRECTORY_WIDTH, DeinterlaceMode,
         DockStyle, FitWindowToVideoPreference, OnEof, Settings, Side, WindowFrame,
@@ -1011,6 +1006,24 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("write-blocked"));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), corrupt);
+    }
+
+    #[test]
+    fn legacy_ui_scale_is_migrated_and_not_saved() {
+        let dir = TestDir::new("preset-ui-size");
+        let file = dir.join("presets.json");
+        std::fs::write(
+            &file,
+            r#"[{"id":"old-size","name":"Old","layout":{"ui_font_scale":1.25}}]"#,
+        )
+        .unwrap();
+        let store = PresetManager::load_from(&file);
+        let preset = store.presets.iter().find(|p| p.id == "old-size").unwrap();
+        assert_eq!(preset.layout.as_ref().unwrap().ui_size, Some(UiSize::Large));
+        assert_eq!(preset.layout.as_ref().unwrap().ui_font_scale, None);
+        let saved = serde_json::to_string(preset).unwrap();
+        assert!(!saved.contains("ui_font_scale"));
+        assert!(saved.contains("\"ui_size\":\"large\""));
     }
 
     #[test]

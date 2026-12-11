@@ -37,10 +37,29 @@ pub(in crate::ui) enum ButtonSize {
     Md,
 }
 
-pub(super) fn icon(glyph: Icon, size: f32, color: Rgba) -> Svg {
+#[derive(Clone, Copy)]
+pub(in crate::ui) enum IconSize {
+    Sm,
+    Md,
+    Lg,
+}
+impl IconSize {
+    pub(in crate::ui) fn pixels(self, t: ThemeTokens) -> gpui::Pixels {
+        match self {
+            Self::Sm => t.icon_sm,
+            Self::Md => t.icon_md,
+            Self::Lg => t.icon_lg,
+        }
+    }
+}
+pub(super) fn icon(glyph: Icon, size: IconSize, color: Rgba, t: ThemeTokens) -> Svg {
+    icon_px(glyph, size.pixels(t), color)
+}
+
+pub(super) fn icon_px(glyph: Icon, size: gpui::Pixels, color: Rgba) -> Svg {
     svg()
         .path(crate::assets::icon_path(glyph))
-        .size(px(size))
+        .size(size)
         .flex_none()
         .text_color(color)
 }
@@ -68,7 +87,7 @@ pub(super) fn ghost(id: impl Into<ElementId>, on: bool, t: ThemeTokens) -> State
 
 /// Icon inside a [`ghost`] button that brightens to `t.text` on hover.
 pub(super) fn icon_on_ghost(glyph: Icon, color: Rgba, t: ThemeTokens) -> Svg {
-    icon(glyph, 16., color).group_hover(GHOST, move |s| s.text_color(t.text))
+    icon(glyph, IconSize::Md, color, t).group_hover(GHOST, move |s| s.text_color(t.text))
 }
 
 /// Square ghost button holding a single 16px icon.
@@ -117,13 +136,15 @@ pub(in crate::ui) fn compact_icon_button(
                 .hover(|s| s.bg(t.hover).text_color(t.text))
         })
         .active(|s| s.bg(t.selected))
-        .child(icon(glyph, 14., fg).group_hover(GHOST, move |s| {
-            s.text_color(if on && accent_when_on {
-                t.accent
-            } else {
-                t.text
-            })
-        }))
+        .child(
+            icon(glyph, IconSize::Sm, fg, t).group_hover(GHOST, move |s| {
+                s.text_color(if on && accent_when_on {
+                    t.accent
+                } else {
+                    t.text
+                })
+            }),
+        )
 }
 
 /// Non-interactive muted `control_h_sm` icon button for dense toolbars when a modal blocks actions.
@@ -151,7 +172,7 @@ pub(in crate::ui) fn compact_icon_button_disabled(
         .opacity(0.45)
         .cursor_default()
         .when(on, |d| d.bg(t.selected))
-        .child(icon(glyph, 14., fg))
+        .child(icon(glyph, IconSize::Sm, fg, t))
 }
 
 /// Non-interactive muted icon button for boundary/disabled toolbar states.
@@ -173,7 +194,7 @@ pub(super) fn icon_button_disabled(
         .opacity(0.45)
         .cursor_default()
         .when(on, |d| d.bg(t.selected))
-        .child(icon(glyph, 16., t.text_dim))
+        .child(icon(glyph, IconSize::Md, t.text_dim, t))
 }
 
 /// Ghost button labelled in monospace (`1:1`, `1.00×`).
@@ -515,7 +536,8 @@ mod tests {
 
     #[test]
     fn button_disabled_omits_hover_style_and_uses_muted_default_cursor() {
-        let t = ThemeTokens::resolve_scaled("graphite", None, 1.0);
+        let t =
+            ThemeTokens::resolve_scaled("graphite", None, iris_core::settings::UiSize::Standard);
         for variant in [
             ButtonVariant::Primary,
             ButtonVariant::Secondary,

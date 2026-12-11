@@ -5,6 +5,7 @@
 //! save/update/reapply/manage actions, deriving both rendered rows and keyboard
 //! navigation entries from a single [`PopoverModel`].
 
+use crate::ui::kit::IconSize;
 use gpui::{
     AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, Rgba,
     SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, svg,
@@ -48,31 +49,32 @@ pub(super) enum PresetsRow {
 
 pub(in crate::ui) fn render_preset_icon(
     origin: &PresetOrigin,
-    size: f32,
+    size: IconSize,
     color: Rgba,
+    t: ThemeTokens,
 ) -> AnyElement {
     match origin {
         PresetOrigin::Plugin {
             icon: Some(name), ..
         } => {
             if let Some(ic) = Icon::from_name(name) {
-                icon(ic, size, color).into_any_element()
+                icon(ic, size, color, t).into_any_element()
             } else if let Some(path) = custom_icon_path(name) {
                 svg()
                     .path(path)
-                    .size(px(size))
+                    .size(size.pixels(t))
                     .flex_none()
                     .text_color(color)
                     .into_any_element()
             } else {
-                icon(Icon::Puzzle, size, color).into_any_element()
+                icon(Icon::Puzzle, size, color, t).into_any_element()
             }
         }
         PresetOrigin::Plugin { icon: None, .. } => {
-            icon(Icon::Puzzle, size, color).into_any_element()
+            icon(Icon::Puzzle, size, color, t).into_any_element()
         }
         PresetOrigin::Builtin | PresetOrigin::Custom => {
-            icon(Icon::Layers, size, color).into_any_element()
+            icon(Icon::Layers, size, color, t).into_any_element()
         }
     }
 }
@@ -264,7 +266,12 @@ fn render_preset_row(
                 this.dismiss_popover(cx);
                 this.activate_preset(&target_id, Some(w), cx);
             }))
-            .child(render_preset_icon(&preset.origin, 13., icon_color))
+            .child(render_preset_icon(
+                &preset.origin,
+                IconSize::Sm,
+                icon_color,
+                t,
+            ))
             .child(
                 div()
                     .flex_1()
@@ -311,7 +318,9 @@ fn render_preset_row(
                         .child(key),
                 )
             })
-            .when(active, |d| d.child(icon(Icon::Check, 12., t.accent))),
+            .when(active, |d| {
+                d.child(icon(Icon::Check, IconSize::Sm, t.accent, t))
+            }),
         kb_focused,
         t,
     )

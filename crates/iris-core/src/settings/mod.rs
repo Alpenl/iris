@@ -23,14 +23,14 @@ pub use types::{
     AssOverride, AudioChannelsMode, AudioEqPreset, AutoUpdateMode, BOOST_MAX_VOLUME,
     DEFAULT_DIRECTORY_WIDTH, DEFAULT_FULLSCREEN_HIDE_MS, DEFAULT_MAX_VOLUME,
     DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SCALE,
-    DEFAULT_SUB_SHADOW_OFFSET, DEFAULT_UI_FONT_SCALE, DEFAULT_WINDOW_SIZE, DeinterlaceMode,
-    DockStyle, FitWindowToVideoPreference, Hwdec, MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS,
-    MAX_SPEED, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN, MAX_SUB_POS,
-    MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET, MAX_UI_FONT_SCALE, MIN_DIRECTORY_WIDTH,
-    MIN_FULLSCREEN_HIDE_MS, MIN_SPEED, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS,
-    MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET, MIN_UI_FONT_SCALE, MouseAction, OnEof, OsdAnchor,
-    PhotoDefault, ScreenshotFormat, Side, SideButtonsMode, SidebarRowDensity, SubLang,
-    VideoEqProfile, VideoWheel, WheelAction, WindowFrame, legacy_chrome_style, sub_back_color_hex,
+    DEFAULT_SUB_SHADOW_OFFSET, DEFAULT_WINDOW_SIZE, DeinterlaceMode, DockStyle,
+    FitWindowToVideoPreference, Hwdec, MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SPEED,
+    MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN, MAX_SUB_POS, MAX_SUB_SCALE,
+    MAX_SUB_SHADOW_OFFSET, MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS, MIN_SPEED,
+    MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET,
+    MouseAction, OnEof, OsdAnchor, PhotoDefault, ScreenshotFormat, Side, SideButtonsMode,
+    SidebarRowDensity, SubLang, UiSize, VideoEqProfile, VideoWheel, WheelAction, WindowFrame,
+    legacy_chrome_style, sub_back_color_hex,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -140,8 +140,8 @@ pub struct Settings {
     pub volume_boost: bool,
     /// Preserve audio pitch when playback speed is not 1.0x (`mpv audio-pitch-correction`).
     pub audio_pitch_correction: bool,
-    /// Global UI typography & control height scale multiplier (`0.85`..=`1.35`).
-    pub ui_font_scale: f32,
+    /// Global UI size: Small, Standard, Large, or XLarge.
+    pub ui_size: UiSize,
     /// Optional custom UI font family name (empty uses built-in Space Grotesk).
     pub ui_font: String,
     /// Optional custom monospace font family name (empty uses built-in IBM Plex Mono).
@@ -216,7 +216,7 @@ impl Default for Settings {
             audio_device: DEFAULT_AUDIO_DEVICE.into(),
             volume_boost: false,
             audio_pitch_correction: true,
-            ui_font_scale: DEFAULT_UI_FONT_SCALE,
+            ui_size: UiSize::Standard,
             ui_font: String::new(),
             mono_font: String::new(),
             auto_update: AutoUpdateMode::AutoDownload,
@@ -323,6 +323,8 @@ impl Settings {
         validate_conf_text(text)?;
         let mut s = Self::default();
         let mut saw_window_frame = false;
+        let mut saw_ui_size = false;
+        let mut legacy_scale = None;
         let mut saw_dock_style = false;
         let mut legacy_chrome: Option<(WindowFrame, DockStyle)> = None;
         for line in text.lines() {
@@ -338,6 +340,13 @@ impl Settings {
             // Explicit `window_frame` / `dock_style` always take precedence over retired `chrome_style`
             // regardless of line ordering in `settings.conf`.
             match key {
+                "ui_size" => {
+                    saw_ui_size = true;
+                    s.ui_size = UiSize::from_conf(val).unwrap_or_default();
+                }
+                "ui_font_scale" => {
+                    legacy_scale = val.parse::<f32>().ok();
+                }
                 "chrome_style" => {
                     if let Some(pair) = legacy_chrome_style(val) {
                         legacy_chrome = Some(pair);
@@ -371,6 +380,11 @@ impl Settings {
             if !saw_dock_style {
                 s.dock_style = dock;
             }
+        }
+        if !saw_ui_size {
+            s.ui_size = legacy_scale
+                .map(UiSize::from_legacy_scale)
+                .unwrap_or_default();
         }
         Ok(s)
     }
@@ -650,20 +664,12 @@ const FIELDS: &[Field] = &[
     field!(audio_device: text or DEFAULT_AUDIO_DEVICE),
     field!(volume_boost: bool),
     field!(audio_pitch_correction: bool),
-    field!(ui_font_scale:
-    load = |s, v| {
-        if let Some(scale) = parse_finite::<f32>(v) {
-            s.ui_font_scale = scale.clamp(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE);
-        }
+    field!(ui_size: enum),
+    Field {
+        key: "ui_font_scale",
+        load: |_, _| {},
+        save: |_| None,
     },
-    save = |s| {
-        let scale = if s.ui_font_scale.is_finite() {
-            s.ui_font_scale.clamp(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)
-        } else {
-            DEFAULT_UI_FONT_SCALE
-        };
-        Some(format!("{scale:.2}"))
-    }),
     field!(ui_font: opt_text max 128),
     field!(mono_font: opt_text max 128),
     field!(auto_update: enum),
@@ -698,15 +704,64 @@ mod tests {
     use super::{
         AppLocale, AssOverride, AudioChannelsMode, AudioEqPreset, AutoUpdateMode, ConfEnum,
         DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS,
-        DEFAULT_SUB_SHADOW_OFFSET, DEFAULT_UI_FONT_SCALE, DeinterlaceMode, DockStyle, FIELDS,
-        FitWindowToVideoPreference, Hwdec, MAX_DIRECTORY_WIDTH, MAX_SUB_BACK_OPACITY,
-        MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN, MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET,
-        MAX_UI_FONT_SCALE, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS,
+        DEFAULT_SUB_SHADOW_OFFSET, DeinterlaceMode, DockStyle, FIELDS, FitWindowToVideoPreference,
+        Hwdec, MAX_DIRECTORY_WIDTH, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN,
+        MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS,
         MIN_SUB_SHADOW_OFFSET, MouseAction, OnEof, OsdAnchor, PhotoDefault, ScreenshotFormat,
-        Settings, Side, SideButtonsMode, SidebarRowDensity, SubLang, VideoEqProfile, VideoWheel,
-        WheelAction, WindowFrame, sanitize_sub_font, sub_back_color_hex,
+        Settings, Side, SideButtonsMode, SidebarRowDensity, SubLang, UiSize, VideoEqProfile,
+        VideoWheel, WheelAction, WindowFrame, sanitize_sub_font, sub_back_color_hex,
     };
     use crate::library::{SortBy, SortOrder};
+
+    #[test]
+    fn ui_size_migration_and_roundtrip() {
+        for (old, expected) in [
+            ("0.97", UiSize::Small),
+            ("0.98", UiSize::Standard),
+            ("1.175", UiSize::Standard),
+            ("1.18", UiSize::Large),
+            ("1.325", UiSize::Large),
+            ("1.33", UiSize::XLarge),
+            ("NaN", UiSize::Standard),
+            ("inf", UiSize::Standard),
+        ] {
+            assert_eq!(
+                Settings::parse_conf_text(&format!("ui_font_scale = {old}\n"))
+                    .unwrap()
+                    .ui_size,
+                expected
+            );
+        }
+        for new in ["large", "invalid"] {
+            for text in [
+                format!("ui_size = {new}\nui_font_scale = 0.9\n"),
+                format!("ui_font_scale = 0.9\nui_size = {new}\n"),
+            ] {
+                assert_eq!(
+                    Settings::parse_conf_text(&text).unwrap().ui_size,
+                    if new == "large" {
+                        UiSize::Large
+                    } else {
+                        UiSize::Standard
+                    }
+                );
+            }
+        }
+        let dir = crate::test_util::TestDir::new("ui-size");
+        let path = dir.join("settings.conf");
+        for size in UiSize::ALL {
+            std::fs::write(&path, "ui_font_scale = 1.25\nfuture_key = keep\n").unwrap();
+            let s = Settings {
+                ui_size: size,
+                ..Settings::default()
+            };
+            s.save_to(&path).unwrap();
+            assert_eq!(Settings::load_from(&path).ui_size, size);
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert!(!saved.contains("ui_font_scale"));
+            assert!(saved.contains("future_key = keep"));
+        }
+    }
 
     #[test]
     fn settings_roundtrip_and_clamps_invalid_values() {
@@ -772,7 +827,7 @@ mod tests {
             audio_device: "coreaudio/BuiltInSpeakerDevice".into(),
             volume_boost: true,
             audio_pitch_correction: false,
-            ui_font_scale: 1.15,
+            ui_size: UiSize::Large,
             ui_font: "Inter".into(),
             mono_font: "JetBrains Mono".into(),
             auto_update: AutoUpdateMode::NotifyOnly,
@@ -818,7 +873,7 @@ mod tests {
         assert_eq!(clamped.audio_device, "auto");
         assert!(!clamped.volume_boost);
         assert!(clamped.audio_pitch_correction);
-        assert_eq!(clamped.ui_font_scale, MAX_UI_FONT_SCALE);
+        assert_eq!(clamped.ui_size, UiSize::XLarge);
         assert_eq!(clamped.locale, AppLocale::ZhHans);
         clamped.save_to(&file).unwrap();
         let saved_text = std::fs::read_to_string(&file).unwrap();
@@ -831,7 +886,7 @@ mod tests {
         )
         .unwrap();
         let neg = Settings::load_from(&file);
-        assert_eq!(neg.ui_font_scale, DEFAULT_UI_FONT_SCALE);
+        assert_eq!(neg.ui_size, UiSize::Standard);
         assert_eq!(neg.sub_pos, MIN_SUB_POS);
         assert_eq!(neg.sub_border_size, MIN_SUB_BORDER_SIZE);
         assert_eq!(neg.sub_shadow_offset, DEFAULT_SUB_SHADOW_OFFSET);
@@ -917,7 +972,7 @@ mod tests {
              screenshot_subs = true\nscreenshot_format = png\nalways_on_top = false\nphoto_filmstrip = true\n\
              disabled_plugins = a,b\nplugin_developer_mode = false\nactive_preset = default\ntheme_id = graphite\nwindow_frame = standard\ndock_style = standard\nfit_window_to_video = off\nosd_anchor = top_center\n\
              audio_device = auto\nvolume_boost = false\naudio_pitch_correction = true\n\
-             ui_font_scale = 1.00\nauto_update = auto\nlocale = system\nprivacy_mode = false\n"
+             ui_size = standard\nauto_update = auto\nlocale = system\nprivacy_mode = false\n"
         );
     }
 
@@ -931,11 +986,11 @@ mod tests {
             .filter(|line| !line.starts_with(' '))
             .filter_map(|line| line.split_once(':').map(|(name, _)| name))
             .collect();
-        // `chrome_style` is a retired read-only key with no struct field of its own.
+        // Retired read-only keys have no struct fields of their own.
         let keys: Vec<&str> = FIELDS
             .iter()
             .map(|f| f.key)
-            .filter(|k| *k != "chrome_style")
+            .filter(|k| !matches!(*k, "chrome_style" | "ui_font_scale"))
             .collect();
         assert_eq!(
             keys, struct_fields,

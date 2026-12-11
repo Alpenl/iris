@@ -714,7 +714,7 @@ pub(super) fn render_badge(
     };
     let icon_el = icon_name
         .as_deref()
-        .and_then(|name| custom_plugin_icon(name, 11., fg_col));
+        .and_then(|name| custom_plugin_icon(name, t.icon_sm, fg_col));
     let action = action_id.filter(|a| !a.is_empty());
     let clickable = action.is_some();
     let pid_owned = ctx.pid.to_string();

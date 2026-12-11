@@ -9,6 +9,7 @@ mod more;
 pub(in crate::ui) mod presets;
 mod tracks;
 
+use crate::ui::kit::IconSize;
 use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
@@ -1100,10 +1101,17 @@ fn render_playback_mode_popover(
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(icon(glyph, 14., if active { t.accent } else { t.text_dim }))
+                            .child(icon(
+                                glyph,
+                                IconSize::Sm,
+                                if active { t.accent } else { t.text_dim },
+                                t,
+                            ))
                             .child(ellipsis_text(item.label).flex_1()),
                     )
-                    .when(active, |d| d.child(icon(Icon::Check, 12., t.accent))),
+                    .when(active, |d| {
+                        d.child(icon(Icon::Check, IconSize::Sm, t.accent, t))
+                    }),
                 item.kb_focused,
                 t,
             )
@@ -1330,7 +1338,7 @@ fn render_plugin_overflow_popover(
                                     button.tooltip.filter(|s| !s.is_empty()),
                                     |d, tip_str| d.tooltip(tip(tip_str, None)),
                                 )
-                                .child(plugin_icon_svg(icon_path, 14., icon_col))
+                                .child(plugin_icon_svg(icon_path, t.icon_sm, icon_col))
                                 .child(ellipsis_text(item.label).flex_1()),
                             item.kb_focused,
                             t,

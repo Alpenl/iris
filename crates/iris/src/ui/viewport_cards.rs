@@ -1,6 +1,8 @@
 //! Viewport child cards: pure-audio playback card, unified empty state with
 //! recent `MediaUri` history, and bottom photo thumbnail filmstrip.
 
+use super::kit::{IconSize, icon_px};
+
 use gpui::{
     AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton, ObjectFit,
     ParentElement, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage,
@@ -85,7 +87,7 @@ pub(super) fn render_audio_card(
                 .gap(px(12.))
                 .child(
                     div()
-                        .size(px(48.))
+                        .size(px((48. * t.ui_scale).round()))
                         .rounded(t.radius_md)
                         .bg(t.window_bg)
                         .border_1()
@@ -93,7 +95,11 @@ pub(super) fn render_audio_card(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon(Icon::Music, 22., t.accent)),
+                        .child(icon_px(
+                            Icon::Music,
+                            px((22. * t.ui_scale).round()),
+                            t.accent,
+                        )),
                 )
                 .child(
                     hstack(0.).w_full().child(
@@ -159,7 +165,7 @@ pub(super) fn render_media_error_card(
                 .gap(px(12.))
                 .child(
                     div()
-                        .size(px(44.))
+                        .size(px((44. * t.ui_scale).round()))
                         .rounded(t.radius_md)
                         .bg(t.window_bg)
                         .border_1()
@@ -167,7 +173,7 @@ pub(super) fn render_media_error_card(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon(Icon::Info, 20., t.danger)),
+                        .child(icon_px(Icon::Info, px((20. * t.ui_scale).round()), t.danger)),
                 )
                 .child(
                     div()
@@ -306,8 +312,9 @@ pub(super) fn render_empty_state(
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(icon(
                 glyph,
-                13.,
+                IconSize::Sm,
                 if accent_icon { t.accent } else { t.text_dim },
+                t,
             ))
             .child(label)
             .when_some(key, |d, k| {
@@ -426,7 +433,7 @@ pub(super) fn render_empty_state(
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation();
                                         })
-                                        .child(icon(Icon::Bookmark, 11., t.text_faint))
+                                        .child(icon(Icon::Bookmark, IconSize::Sm, t.text_faint, t))
                                         .child(loc.pick(
                                             "管理 WebDAV / 云盘 / 插件数据源 →",
                                             "Manage WebDAV / Cloud / Plugin Sources →",
@@ -456,7 +463,7 @@ pub(super) fn render_empty_state(
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation();
                                         })
-                                        .child(icon(Icon::Command, 11., t.text_faint))
+                                        .child(icon(Icon::Command, IconSize::Sm, t.text_faint, t))
                                         .child(button_title(
                                             loc,
                                             "open_palette",
@@ -636,8 +643,9 @@ pub(super) fn render_empty_state(
                                                 .hover(|s| s.bg(t.hover).text_color(t.text))
                                                 .child(icon(
                                                     glyph,
-                                                    13.,
+                                                    IconSize::Sm,
                                                     if remote { t.accent } else { t.text_faint },
+                                                    t,
                                                 ))
                                                 .child(ellipsis_text(label).flex_1())
                                                 .when_some(badge, |r, b| {
@@ -790,7 +798,7 @@ pub(super) fn render_photo_filmstrip(
                                 d.child(img(im).size_full().object_fit(ObjectFit::Cover))
                             })
                             .when(thumb.is_none(), |d| {
-                                d.child(icon(Icon::Photo, 14., t.text_faint))
+                                d.child(icon(Icon::Photo, IconSize::Sm, t.text_faint, t))
                             })
                     })),
             ),

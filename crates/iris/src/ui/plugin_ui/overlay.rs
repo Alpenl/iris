@@ -609,7 +609,7 @@ fn button_node(
         .map_or(t.radius_md, |r| px(r.clamp(0., 64.)));
     let glyph = icon_name
         .as_deref()
-        .and_then(|name| custom_plugin_icon(name, 12., icon_col));
+        .and_then(|name| custom_plugin_icon(name, px(12.), icon_col));
     let has_glyph = glyph.is_some();
     let pid = pid.to_owned();
     let action_id = action_id.clone();
@@ -618,7 +618,7 @@ fn button_node(
 
     let btn = div()
         .id(btn_id)
-        .h(px((f32::from(t.text_sm) * 2.1).ceil()))
+        .h(px(24.))
         .px(px(10.))
         .flex()
         .items_center()
@@ -629,7 +629,7 @@ fn button_node(
         .bg(bg_col)
         .border_1()
         .border_color(border_col)
-        .text_size(t.text_sm)
+        .text_size(px(11.))
         .text_color(text_col)
         .when_some(opacity.filter(|o| o.is_finite()), |d, o| {
             d.opacity(o.clamp(0., 1.))
@@ -698,7 +698,8 @@ mod tests {
 
     #[test]
     fn overlay_colors_honor_full_zero_to_one_opacity_and_polyline_dedup() {
-        let t = ThemeTokens::resolve_scaled("graphite", None, 1.0);
+        let t =
+            ThemeTokens::resolve_scaled("graphite", None, iris_core::settings::UiSize::Standard);
         let full = resolve_overlay_color(&Color::Hex("#FF0000".into()), 1.0, t);
         assert!((full.a - 1.0).abs() < 1e-6);
         let transparent = resolve_overlay_color(&Color::Hex("#FF0000".into()), 0.0, t);

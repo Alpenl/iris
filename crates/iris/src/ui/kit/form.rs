@@ -1,6 +1,7 @@
 //! Reusable form controls (`setting_row`, `toggle`, `checkbox`, `segmented`, `stepper_for`)
 //! backed by [`ThemeTokens`] radii and colors, decoupled from any concrete root view.
 
+use crate::ui::kit::IconSize;
 use gpui::{
     App, ClickEvent, Context, Div, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Rgba, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
@@ -100,8 +101,8 @@ pub(in crate::ui) fn toggle(
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .w(px(40.))
-        .h(px(22.))
+        .w(px(((f32::from(t.control_h_sm) - 2.) * (40. / 22.)).round()))
+        .h(t.control_h_sm - px(2.))
         .p(px(3.))
         .flex_none()
         .flex()
@@ -117,16 +118,17 @@ pub(in crate::ui) fn toggle(
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(on_click)
-        .child(div().size(px(14.)).rounded(t.radius_sm).bg(if on {
-            t.accent_text
-        } else {
-            t.text_dim
-        }))
+        .child(
+            div()
+                .size(t.control_h_sm - px(10.))
+                .rounded(t.radius_sm)
+                .bg(if on { t.accent_text } else { t.text_dim }),
+        )
 }
 
-pub(in crate::ui) fn check_indicator(checked: bool, size: f32, t: ThemeTokens) -> Div {
+pub(in crate::ui) fn check_indicator(checked: bool, t: ThemeTokens) -> Div {
     div()
-        .size(px(size))
+        .size(t.icon_sm + px(4.))
         .flex_none()
         .flex()
         .items_center()
@@ -136,7 +138,7 @@ pub(in crate::ui) fn check_indicator(checked: bool, size: f32, t: ThemeTokens) -
         .border_color(if checked { t.accent } else { t.line_strong })
         .bg(if checked { t.accent } else { t.window_bg })
         .when(checked, |d| {
-            d.child(icon(Icon::Check, size - 4., t.accent_text))
+            d.child(icon(Icon::Check, super::IconSize::Sm, t.accent_text, t))
         })
 }
 
@@ -156,7 +158,7 @@ pub(in crate::ui) fn checkbox(
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(on_click)
-        .child(check_indicator(checked, 15., t))
+        .child(check_indicator(checked, t))
         .child(
             div()
                 .flex_1()
@@ -240,7 +242,7 @@ pub(in crate::ui) fn stepper_box(
             .when(right_border, |d| d.border_r_1().border_color(t.line))
             .when(!right_border, |d| d.border_l_1().border_color(t.line))
             .hover(|s| s.bg(t.hover))
-            .child(icon(glyph, 12., t.text_dim))
+            .child(icon(glyph, IconSize::Sm, t.text_dim, t))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
     };
     div()

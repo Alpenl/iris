@@ -48,9 +48,59 @@ pub const DEFAULT_DIRECTORY_WIDTH: f32 = 288.;
 pub const MIN_DIRECTORY_WIDTH: f32 = 216.;
 pub const MAX_DIRECTORY_WIDTH: f32 = 520.;
 
-pub const DEFAULT_UI_FONT_SCALE: f32 = 1.0;
-pub const MIN_UI_FONT_SCALE: f32 = 0.85;
-pub const MAX_UI_FONT_SCALE: f32 = 1.35;
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiSize {
+    Small,
+    #[default]
+    Standard,
+    Large,
+    XLarge,
+}
+
+impl UiSize {
+    pub const ALL: [Self; 4] = [Self::Small, Self::Standard, Self::Large, Self::XLarge];
+
+    pub fn from_legacy_scale(scale: f32) -> Self {
+        if !scale.is_finite() {
+            Self::Standard
+        } else if scale < 0.98 {
+            Self::Small
+        } else if scale < 1.18 {
+            Self::Standard
+        } else if scale < 1.33 {
+            Self::Large
+        } else {
+            Self::XLarge
+        }
+    }
+
+    pub const fn layout_scale(self) -> f32 {
+        (match self {
+            Self::Small => 12.,
+            Self::Standard => 13.,
+            Self::Large => 15.,
+            Self::XLarge => 17.,
+        }) / 12.
+    }
+
+    pub fn as_str(self) -> &'static str {
+        self.conf_name()
+    }
+
+    pub fn step(self, delta: i32) -> Self {
+        Self::ALL[(self as i32 + delta).clamp(0, 3) as usize]
+    }
+}
+
+impl ConfEnum for UiSize {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("small", Self::Small),
+        ("standard", Self::Standard),
+        ("large", Self::Large),
+        ("xlarge", Self::XLarge),
+    ];
+}
 
 pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1280., 800.);
 

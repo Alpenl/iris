@@ -2,6 +2,7 @@
 //! (status, contributions, updates, permissions, diagnostics, removal), `Discover`
 //! (manual install + community directory) and `Permissions` (capability audit).
 
+use crate::ui::kit::IconSize;
 use gpui::{
     AnyElement, App, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
     MouseButton, ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement,
@@ -415,7 +416,7 @@ fn render_plugin_row(
         .on_click(model_listener(model, move |this, _, w, cx| {
             this.open_plugin_detail(&pid_open, w, cx);
         }))
-        .child(kind_tile(f.kind_icon(), 30., enabled, f.failed, t))
+        .child(kind_tile(f.kind_icon(), false, enabled, f.failed, t))
         .child(
             vstack(2.)
                 .flex_1()
@@ -662,7 +663,7 @@ fn render_detail_header(
             hstack(12.)
                 .w_full()
                 .items_start()
-                .child(kind_tile(f.kind_icon(), 40., enabled, f.failed, t))
+                .child(kind_tile(f.kind_icon(), true, enabled, f.failed, t))
                 .child(
                     vstack(3.)
                         .flex_1()
@@ -1242,7 +1243,8 @@ fn detail_section(title: &'static str, body: impl IntoElement, t: ThemeTokens) -
 }
 
 /// Square glyph tile marking a plugin's kind: accent while enabled, danger when failed.
-fn kind_tile(glyph: Icon, size: f32, enabled: bool, failed: bool, t: ThemeTokens) -> Div {
+fn kind_tile(glyph: Icon, large: bool, enabled: bool, failed: bool, t: ThemeTokens) -> Div {
+    let size = if large { IconSize::Lg } else { IconSize::Md };
     let color = if failed {
         t.danger
     } else if enabled {
@@ -1251,7 +1253,7 @@ fn kind_tile(glyph: Icon, size: f32, enabled: bool, failed: bool, t: ThemeTokens
         t.text_faint
     };
     div()
-        .size(px(size))
+        .size(size.pixels(t) * 2.)
         .flex_none()
         .flex()
         .items_center()
@@ -1260,7 +1262,7 @@ fn kind_tile(glyph: Icon, size: f32, enabled: bool, failed: bool, t: ThemeTokens
         .bg(t.panel)
         .border_1()
         .border_color(if failed { t.danger } else { t.line })
-        .child(icon(glyph, (size * 0.5).round(), color))
+        .child(icon(glyph, size, color, t))
 }
 
 pub(super) fn danger_pill(label: impl Into<SharedString>, t: ThemeTokens, cx: &App) -> Div {

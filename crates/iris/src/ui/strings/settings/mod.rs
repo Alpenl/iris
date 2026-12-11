@@ -158,9 +158,12 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
         sub_view: Some(SettingsSubView::Appearance(AppearanceView::ThemeFonts)),
-        title_zh: "界面字体缩放与自定义字体",
-        title_en: "UI Font Scale & Custom Fonts",
-        keywords: "字号 缩放 字体 等宽 font scale mono ui",
+        title_zh: "界面大小与自定义字体",
+        title_en: "Interface Size & Custom Fonts",
+        keywords: concat!(
+            "字号 缩放 字体 等宽 界面大小 大小 ",
+            "放大 缩小 size font scale mono ui"
+        ),
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
@@ -486,14 +489,23 @@ pub(in crate::ui) const fn apply_suggestion_btn(loc: UiLocale) -> &'static str {
     loc.pick("应用", "Apply")
 }
 
-pub(in crate::ui) const fn ui_scale_title(loc: UiLocale) -> &'static str {
-    loc.pick("界面字体缩放", "UI Font Scale")
+pub(in crate::ui) fn ui_size_detail(loc: UiLocale, text: f32, icon: f32) -> String {
+    format!(
+        "{} · {} {text} px · {} {icon} px",
+        ui_size_hint(loc),
+        loc.pick("正文", "Text"),
+        loc.pick("图标", "Icons")
+    )
 }
 
-pub(in crate::ui) const fn ui_scale_hint(loc: UiLocale) -> &'static str {
+pub(in crate::ui) const fn ui_size_title(loc: UiLocale) -> &'static str {
+    loc.pick("界面大小", "Interface Size")
+}
+
+pub(in crate::ui) const fn ui_size_hint(loc: UiLocale) -> &'static str {
     loc.pick(
-        "全局缩放界面字号与控件行高（85%–135%），实时生效",
-        "Scale UI text and control heights globally (85%–135%) live",
+        "文字、图标和按钮一起变，不影响画面和字幕",
+        "Text, icons and buttons resize together; video and subtitles stay unchanged",
     )
 }
 
