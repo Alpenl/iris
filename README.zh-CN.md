@@ -133,6 +133,10 @@ scripts/                   项目检查与构建工具
 
 依赖方向单向：`iris` → `iris-app` → `iris-plugin-host` / `iris-updater` → `iris-core` → `iris-base`，另有 `iris-core` → `iris-mpv`。只有 `iris` 使用 GPUI，宿主侧 crate 都不依赖 Guest SDK；`scripts/check-project.py` 在 CI 中检查依赖图。模块级职责与完整规则见 [架构文档](docs/ARCHITECTURE.md)。
 
+## 参与贡献
+
+欢迎提 Issue 和 PR。先读 [参与贡献](CONTRIBUTING.md)：较大的改动先开 issue，提交时按模板填写。
+
 ## 许可
 
 主程序按 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双重许可，由使用者任选。分发时动态链接源码自建的 LGPL 媒体库；第三方许可全文、构建配置与锁定源码清单（`sources.lock.json`）内置于各安装包 `compliance/` 目录，对应源码包与安装包随同一个 GitHub Release 发布，完整可复现构建脚本随仓库发布。详见 [决策记录](docs/DECISIONS.md#5-许可路线-b)。

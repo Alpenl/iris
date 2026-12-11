@@ -234,7 +234,7 @@ Dependencies point one way: `iris` → `iris-app` → `iris-plugin-host` / `iris
 
 ## Contributing
 
-Issues and pull requests are welcome. Before you submit a change, run the same checks as CI (the project scripts need Python 3.11 or later):
+Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first: open an issue before larger changes, and fill in the issue and pull request templates. Before you submit a change, run the same checks as CI (the project scripts need Python 3.11 or later):
 
 ```bash
 python3 scripts/check-project.py
@@ -245,7 +245,7 @@ cargo fmt --all -- --check
 ```
 
 ```bash
-cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings
 ```
 
 ```bash

@@ -83,3 +83,12 @@ python3 -B scripts/build-official-plugins.py --check --output Resources/Plugins
 2. **批量合并只在最终整合树上验一次**：连续合入多个 PR 时，不在每个中间 rebase 节点反复跑全套本地测试、`clippy` 或 Wasm 重建；只在最终整合好的代码树上集中跑一次验证。
 3. **合并后立即发版走单次 `main` Checks 闭环**：用户要求“合并后直接发下个版本”时，将版本号 bump 与 `CHANGELOG.md` 直接跟在合并之后提交到 `main`（不再额外开版本 bump PR 跑重复的 `pull_request` CI），只等待最终发版 commit 的一次受信任 `push` `Checks` 全绿后即打 tag 触发发布构建。
 
+
+---
+
+## 5. Issue、标签与提交约定
+
+1. **用模板开 issue**：用户反馈走 `.github/ISSUE_TEMPLATE/` 的问题反馈 / 功能建议表单；重构、设计调整和多步骤功能用“规划 / 跟踪”表单，必须写关闭条件。用 `gh` 等 API 开 issue 时同样按对应表单的小节写。
+2. **模块看标签，不看标题前缀**：用 `area:*` 标记模块（`player`、`ui`、`plugin`、`core`、`updater`）；只在部分平台复现的问题加 `platform:macos` / `platform:windows`。标题不再加 `[UI/侧栏]`、`[重构]` 这类前缀，类型交给 `bug` / `enhancement` / `refactor` / `tracking` 标签。
+3. **关闭时说明版本**：PR 用 `Fixes #N` 关联。用户报的 bug 或建议在修复发版后，回复一句“vX.Y.Z 已修复/已加入”，请对方验证；不修的用“Close as not planned”并写原因。
+4. **提交与 PR 标题**：Conventional Commits，`类型(范围): 说明`，范围用 crate 或模块名（`player`、`ui`、`plugin-host`、`sidebar` 等），中文或英文都行。PR 按 `.github/pull_request_template.md` 填写验证证据，未验证的平台写明。

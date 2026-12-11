@@ -1,0 +1,38 @@
+name: 规划 / 跟踪（维护者）
+description: 重构、设计调整、多步骤功能的立项与跟踪
+labels: [tracking]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        开立前先过 AGENTS.md 第 1 节的“三问”：现在坏了什么？能删掉什么概念？推迟 3 个月会怎样？
+        模块请用 `area:*` 标签标注，标题不必加 `[UI/侧栏]` 这类前缀。
+  - type: textarea
+    id: why
+    attributes:
+      label: 为什么要改
+      description: 对应哪个用户问题、缺陷或具体风险。
+    validations:
+      required: true
+  - type: textarea
+    id: plan
+    attributes:
+      label: 方案
+      description: 结构、取舍、分阶段计划。能删掉的概念写在这里。
+    validations:
+      required: true
+  - type: textarea
+    id: close
+    attributes:
+      label: 关闭条件
+      description: 满足哪些条件才能关闭。要改条件，先在 issue 里写明原因。
+      placeholder: |
+        - [ ] ...
+        - [ ] macOS / Windows 实机验收记录
+    validations:
+      required: true
+  - type: textarea
+    id: verify
+    attributes:
+      label: 验收方式
+      description: 用哪些测试、实机步骤或 CI 证明可用；哪些平台暂时无法验证。

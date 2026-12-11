@@ -1,0 +1,75 @@
+name: 问题反馈 / Bug report
+description: 播放、界面、更新等出错或卡死
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        谢谢反馈。下面几项填全，通常就不用再来回追问了。英文也可以。
+        社区插件（哔哩哔哩、YouTube、主题等）的问题请到 iris-plugins 下对应仓库反馈。
+  - type: input
+    id: version
+    attributes:
+      label: Iris 版本
+      description: 下载的版本号，或命令行 `iris --version` 的输出。
+      placeholder: v0.0.30
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 系统
+      options:
+        - macOS（Apple 芯片）
+        - macOS（Intel）
+        - Windows x64
+        - 其他
+    validations:
+      required: true
+  - type: input
+    id: os-version
+    attributes:
+      label: 系统版本
+      placeholder: macOS 15.2 / Windows 11 24H2
+  - type: dropdown
+    id: source
+    attributes:
+      label: 媒体来源
+      multiple: true
+      options:
+        - 本地文件
+        - WebDAV
+        - 插件（请在下面写插件名）
+        - 与媒体无关
+    validations:
+      required: true
+  - type: input
+    id: media
+    attributes:
+      label: 文件信息
+      description: 格式、编码、字幕类型等，知道多少写多少。不方便提供文件就写特征。
+      placeholder: MKV / HEVC 10bit / 内嵌 ASS 字幕
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开 ...
+        2. 点击 ...
+        3. 出现 ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望结果与实际结果
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志
+      description: |
+        macOS：`~/Library/Logs/Iris/iris.log`；Windows：`%LOCALAPPDATA%\Iris\iris.log`。
+        日志已统一脱敏，贴之前仍请自己看一遍有没有不想公开的内容。截图、录屏可直接拖进上面的输入框。
+      render: text
