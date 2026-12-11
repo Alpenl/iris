@@ -6,6 +6,8 @@ Iris 是一个以 [mpv](https://mpv.io) 为播放核心的高性能跨平台照�
 
 > **当前版本为 0.0.28（完整演进记录见 [CHANGELOG.md](CHANGELOG.md)）。** 项目只构建和打包与工作区版本一致的 `0.0.x`。启用 `0.1.x` 需要项目维护者手动授权并修改版本门禁。正式签名与公证需要发行凭据。
 
+写插件：[插件文档](https://iris-plugins.github.io/iris-website/plugins/overview/) · [插件模板](https://github.com/iris-plugins/iris-plugin-template) · [主题模板](https://github.com/iris-plugins/iris-theme-template)（都在 [`iris-plugins`](https://github.com/iris-plugins) 组织）
+
 文档：[变更日志](CHANGELOG.md) · [架构](docs/ARCHITECTURE.md) · [插件开发指南](docs/PLUGINS.md) · [API 0.0.1 迁移指南](docs/PLUGIN_API_0_0_1_MIGRATION.md) · [社区插件目录规范](docs/PLUGIN_REGISTRY.md) · [Plugin V2 架构](docs/PLUGIN_V2_ARCHITECTURE.md) · [Plugin V2 决议](docs/PLUGIN_V2_DECISIONS.md) · [决策与路线图](docs/DECISIONS.md) · [决议讨论录](docs/DISCUSSIONS.md) · [测试与实测记录](docs/TESTING.md)
 
 ## 核心特性
@@ -33,7 +35,7 @@ Iris 是一个以 [mpv](https://mpv.io) 为播放核心的高性能跨平台照�
   - 内置 **Iris 默认 / mpv 经典 / PotPlayer 风格 / IINA 风格** 四套零冲突键位方案一键热切换，支持设置全局搜索、快捷键实时过滤、解绑清空、冲突一键覆盖/定位、JSON 导入导出以及完整鼠标按键与修饰键+滚轮动作映射；内置 `!TextInput` 打字安全防火墙，命令面板自动收录全部核心动作并支持中英文/拼音模糊搜索。
 - **正交 Wasm 插件系统（`iris-api`，`protocol: 2`，接口版本 `0.0.1`）、`iris-plugins` 社区目录与开发工具链**：
   - 内置只读 **社区插件与主题目录（`registry.json`）** 默认从 [`iris-plugins`](https://github.com/iris-plugins) 组织索引（`iris-plugins/.github/main/registry.json`）拉取并展示组织内社区主题与插件，配合 **已装插件权限审计总览**；「手动安装 → GitHub 仓库…」(`owner/repo`) 与「本地安装包…」(`.irisplugin`) 仍保持无组织限制，安装 100% 路由至 **npm 风格 GitHub 插件安装与自动更新**（`SHA-256` 流式校验、`api_version` 兼容性检查与宿主原生权限审核弹窗，未扩权同源更新保留凭据且播放期暂存热更新）。
-  - 支持每插件单一工作区预设（`Manifest.preset` / `SetPreset` / `preset_v1`）与三层版本解耦（宿主 crate 跟随 `0.0.x`，`iris-api`/`iris-plugin-sdk` 固定 `0.0.1`，官方及示例插件独立 `0.1.0`）；配备零依赖 `scripts/iris-plugin.py` 脚手架/打包/热重载 CLI、`iris-plugin-sdk` 高层构建器与 `MockHost`、插件诊断日志/配额抽屉，以及 7 个覆盖纯声明式主题与 Wasm SDK 的官方示例插件。详见 [插件开发指南](docs/PLUGINS.md)、[API 0.0.1 迁移指南](docs/PLUGIN_API_0_0_1_MIGRATION.md) 与 [社区目录规范](docs/PLUGIN_REGISTRY.md)。
+  - 支持每插件单一工作区预设（`Manifest.preset` / `SetPreset` / `preset_v1`）与三层版本解耦（宿主 crate 跟随 `0.0.x`，`iris-api`/`iris-plugin-sdk` 固定 `0.0.1`，官方及示例插件独立 `0.1.0`）；配备零依赖 `scripts/iris-plugin.py` 脚手架/打包/热重载 CLI、`iris-plugin-sdk` 高层构建器与 `MockHost`、插件诊断日志/配额抽屉，以及 7 个覆盖纯声明式主题与 Wasm SDK 的回归测试示例（写插件请从 `iris-plugins` 组织的模板开始）。详见 [插件开发指南](docs/PLUGINS.md)、[API 0.0.1 迁移指南](docs/PLUGIN_API_0_0_1_MIGRATION.md) 与 [社区目录规范](docs/PLUGIN_REGISTRY.md)。
 
 ## 默认快捷键（Iris 标准方案，可在设置中切换 mpv / PotPlayer 方案或自由录制）
 
@@ -119,7 +121,7 @@ crates/
 └── iris-plugin-guides/    官方构图辅助线插件（iris.guides，独立版本 0.1.0）
 examples/
 ├── registry.json          兼容 <= v0.0.26 客户端的社区目录镜像（仅 iris-plugins/*，schema_version = 1）
-└── plugins/
+└── plugins/               宿主回归测试夹具（写插件请用 iris-plugins 组织的模板）
     ├── slate-minimal/     纯声明式极简无边框 Theme v2 + 单工作区预设示例
     ├── daylight-studio/   纯声明式浅色 Theme v2 + 细线 SVG 图标包示例
     ├── nordic-glass/      纯声明式冰蓝暗色 Theme v2 + IINA 悬浮双行胶囊示例
