@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Iris Windows Small Application Icon</title>
+  <defs>
+    <linearGradient id="silver-blade" gradientUnits="userSpaceOnUse" x1="0" y1="130.14" x2="0" y2="881.86">
+      <stop offset="0" stop-color="#E6EAF0"/>
+      <stop offset="1" stop-color="#AAB3C1"/>
+    </linearGradient>
+    <clipPath id="clip-outer-hex">
+      <path d="M 914.82 452 A 108 108 0 0 1 914.82 560 L 760.18 827.86 A 108 108 0 0 1 666.65 881.86 L 357.35 881.86 A 108 108 0 0 1 263.82 827.86 L 109.18 560 A 108 108 0 0 1 109.18 452 L 263.82 184.14 A 108 108 0 0 1 357.35 130.14 L 666.65 130.14 A 108 108 0 0 1 760.18 184.14 Z"/>
+    </clipPath>
+  </defs>
+  <g transform="translate(512 512) scale(1.1778879817) translate(-512 -506)">
+    <g clip-path="url(#clip-outer-hex)">
+      <!-- Continuous blades: no dark seams at small sizes. -->
+      <rect width="1024" height="1024" fill="url(#silver-blade)"/>
+      <path d="M 422 334 C 366 303 282 261 188 224 L 0 0 L 1024 0 L 1024 360 L 948 394 C 861 432 780 472 722 506 Z" fill="#F6531A"/>
+      <path d="M 422 684 L 722 506 C 780 472 861 432 948 394 L 1024 360 L 1024 1024 L 0 1024 L 250 845 C 300 783 358 727 422 684 Z" fill="#EA8010"/>
+      <!-- Slightly enlarged, sharp play triangle remains legible at 16px. -->
+      <path d="M 414 326 L 726 506 L 414 686 Z" fill="#0E131B"/>
+      <!-- Clip the centered stroke to keep the outer silhouette unchanged. -->
+      <path d="M 914.82 452 A 108 108 0 0 1 914.82 560 L 760.18 827.86 A 108 108 0 0 1 666.65 881.86 L 357.35 881.86 A 108 108 0 0 1 263.82 827.86 L 109.18 560 A 108 108 0 0 1 109.18 452 L 263.82 184.14 A 108 108 0 0 1 357.35 130.14 L 666.65 130.14 A 108 108 0 0 1 760.18 184.14 Z" fill="none" stroke="#141820" stroke-opacity="0.35" stroke-width="48"/>
+    </g>
+  </g>
+</svg>

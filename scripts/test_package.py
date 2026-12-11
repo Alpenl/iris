@@ -1764,6 +1764,11 @@ class GuestPolicyDriftTests(unittest.TestCase):
         svg_text = (package.ROOT / "Resources/AppIcon.svg").read_text(encoding="utf-8").strip()
         self.assertTrue(svg_text.startswith("<svg ") and svg_text.endswith("</svg>"))
 
+        for svg_path in ("Resources/AppIcon-windows.svg", "Resources/AppIcon-windows-small.svg"):
+            self.assertIn(svg_path, inputs)
+            svg_text = (package.ROOT / svg_path).read_text(encoding="utf-8").strip()
+            self.assertTrue(svg_text.startswith("<svg ") and svg_text.endswith("</svg>"))
+
         def parse_png_ihdr(data):
             self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
             ihdr_len, ihdr_tag = struct.unpack_from(">I4s", data, 8)
@@ -1854,6 +1859,10 @@ class GuestPolicyDriftTests(unittest.TestCase):
                 alphas = xor_data[3::4]
                 self.assertEqual(min(alphas), 0)
                 self.assertEqual(max(alphas), 255)
+                if dim == 48:
+                    # Guard against excessive Windows icon padding (#241).
+                    opaque_columns = [i % dim for i, alpha in enumerate(alphas) if alpha > 0]
+                    self.assertGreaterEqual(max(opaque_columns) - min(opaque_columns) + 1, dim * 0.92)
                 # Verify AND mask bit matches (alpha == 0) on every pixel and padding bits are zero.
                 for row in range(dim):
                     mask_row = and_data[row * and_stride:(row + 1) * and_stride]
@@ -1864,7 +1873,7 @@ class GuestPolicyDriftTests(unittest.TestCase):
                     for pad_bit in range(dim, and_stride * 8):
                         self.assertEqual((mask_row[pad_bit >> 3] >> (7 - (pad_bit & 7))) & 1, 0)
             ico_sizes.append(dim)
-        self.assertEqual(ico_sizes, [16, 24, 32, 48, 64, 128, 256])
+        self.assertEqual(ico_sizes, [16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 128, 256])
 
     def test_windows_installer_script_configures_setup_icon_and_shell_icon_refresh(self):
         iss_raw = (package.ROOT / "scripts/release/windows-installer.iss").read_bytes()
