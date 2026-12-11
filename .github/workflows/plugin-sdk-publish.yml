@@ -15,8 +15,12 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-24.04
-    # Holds CARGO_REGISTRY_TOKEN; add required reviewers on this environment to gate uploads.
+    # crates.io Trusted Publishing trusts this repository, workflow file and environment;
+    # no long-lived token is stored. Add required reviewers on the environment to gate uploads.
     environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -35,10 +39,13 @@ jobs:
           PY
       - name: Test
         run: cargo test --locked -p iris-api -p iris-plugin-sdk
+      - name: Exchange the GitHub OIDC token for a short-lived crates.io token
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
       - name: Publish versions not yet on crates.io
         shell: bash
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           set -euo pipefail
           # crates.io versions are immutable: upload only crates whose current version is missing.

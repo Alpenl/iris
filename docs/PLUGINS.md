@@ -35,7 +35,7 @@
 
 ## 2. 从公开 SDK 开始
 
-外部作者从 [iris-plugin-template](https://github.com/iris-plugins/iris-plugin-template) 开始，SDK 走 crates.io：`iris-plugin-sdk = "0.0.1"`（它会带上同版本的 `iris-api`）。两个 crate 的版本跟随插件接口版本，不跟随宿主版本，由 `.github/workflows/plugin-sdk-publish.yml` 发布（推 `plugin-sdk-v<版本>` 标签或手动触发，只上传 crates.io 上还没有的版本）。**发布后**，只要改了 `crates/iris-api` 或 `crates/iris-plugin-sdk` 里会进入发布包的内容，就要在发版前把对应 crate 的版本号加一（`0.0.x` 下每次加一都视为不兼容版本，外部插件需手动升级依赖），否则 crates.io 上的旧版本与仓库源码不一致。下面的脚本用于本仓库内开发：
+外部作者从 [iris-plugin-template](https://github.com/iris-plugins/iris-plugin-template) 开始，SDK 走 crates.io：`iris-plugin-sdk = "0.0.1"`（它会带上同版本的 `iris-api`）。两个 crate 的版本跟随插件接口版本，不跟随宿主版本，由 `.github/workflows/plugin-sdk-publish.yml` 发布（推 `plugin-sdk-v<版本>` 标签或手动触发，只上传 crates.io 上还没有的版本；凭据走 crates.io Trusted Publishing，不存长期 token）。**发布后**，只要改了 `crates/iris-api` 或 `crates/iris-plugin-sdk` 里会进入发布包的内容，就要在发版前把对应 crate 的版本号加一（`0.0.x` 下每次加一都视为不兼容版本，外部插件需手动升级依赖），否则 crates.io 上的旧版本与仓库源码不一致。下面的脚本用于本仓库内开发：
 
 ```text
 rustup target add wasm32-unknown-unknown
