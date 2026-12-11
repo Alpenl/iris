@@ -279,6 +279,9 @@ impl WindowShell {
             PointerCommand::OpenPalette => {
                 self.dispatch_action_id("open_palette", window, cx);
             }
+            PointerCommand::OpenFile => {
+                self.dispatch_action_id("open_file", window, cx);
+            }
             PointerCommand::OpenPrevMedia => self.step(-1, true, cx),
             PointerCommand::OpenNextMedia => self.step(1, true, cx),
             PointerCommand::ToggleActualAtCursor => {

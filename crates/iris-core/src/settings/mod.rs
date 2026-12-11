@@ -944,6 +944,15 @@ mod tests {
         written(&[Hwdec::AutoSafe, Hwdec::Off]);
         written(&[SubLang::ZhHans, SubLang::ZhHant, SubLang::En, SubLang::Auto]);
         written(&[VideoWheel::Volume, VideoWheel::None]);
+        written(&[
+            MouseAction::None,
+            MouseAction::TogglePlayback,
+            MouseAction::ToggleFullscreen,
+            MouseAction::ToggleMute,
+            MouseAction::ToggleAlwaysOnTop,
+            MouseAction::OpenPalette,
+            MouseAction::OpenFile,
+        ]);
         written(&[PhotoDefault::Fit, PhotoDefault::Actual]);
         written(&[
             ScreenshotFormat::Png,
@@ -1297,5 +1306,30 @@ mod tests {
         let disabled_text = std::fs::read_to_string(&file).unwrap();
         assert!(disabled_text.contains("privacy_mode = false\n"));
         assert!(!Settings::load_from(&file).privacy_mode);
+    }
+
+    #[test]
+    fn mouse_action_open_file_roundtrips_for_double_click_and_middle_click() {
+        let dir = crate::test_util::TestDir::new("settings-mouse-open-file");
+        let file = dir.join("settings.conf");
+        let settings = Settings {
+            video_double_click: MouseAction::OpenFile,
+            middle_click: MouseAction::OpenFile,
+            ..Settings::default()
+        };
+        settings.save_to(&file).unwrap();
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("video_double_click = open_file\n"));
+        assert!(saved.contains("middle_click = open_file\n"));
+
+        let checked = Settings::load_from_checked(&file);
+        assert!(!checked.write_blocked);
+        assert!(checked.error.is_none());
+        assert_eq!(checked.settings.video_double_click, MouseAction::OpenFile);
+        assert_eq!(checked.settings.middle_click, MouseAction::OpenFile);
+        assert_eq!(
+            serde_json::to_string(&MouseAction::OpenFile).unwrap(),
+            r#""open_file""#
+        );
     }
 }

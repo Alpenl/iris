@@ -38,7 +38,7 @@ pub(in crate::ui) const fn video_screenshots_section(loc: UiLocale) -> &'static 
     loc.pick("截图", "Screenshots")
 }
 
-pub(in crate::ui) const fn mouse_action_options(loc: UiLocale) -> [(&'static str, MouseAction); 6] {
+pub(in crate::ui) const fn mouse_action_options(loc: UiLocale) -> [(&'static str, MouseAction); 7] {
     [
         (
             loc.pick("全屏", "Fullscreen"),
@@ -51,6 +51,7 @@ pub(in crate::ui) const fn mouse_action_options(loc: UiLocale) -> [(&'static str
         (loc.pick("静音", "Mute"), MouseAction::ToggleMute),
         (loc.pick("置顶", "Pin"), MouseAction::ToggleAlwaysOnTop),
         (loc.pick("命令面板", "Palette"), MouseAction::OpenPalette),
+        (loc.pick("打开文件", "Open File"), MouseAction::OpenFile),
         (loc.pick("无", "None"), MouseAction::None),
     ]
 }

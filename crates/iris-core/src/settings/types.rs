@@ -264,6 +264,7 @@ pub enum MouseAction {
     ToggleMute,
     ToggleAlwaysOnTop,
     OpenPalette,
+    OpenFile,
 }
 
 /// Configurable mouse side-button (Back / Forward) mapping.
@@ -557,6 +558,7 @@ impl ConfEnum for MouseAction {
         ("toggle_mute", MouseAction::ToggleMute),
         ("toggle_always_on_top", MouseAction::ToggleAlwaysOnTop),
         ("open_palette", MouseAction::OpenPalette),
+        ("open_file", MouseAction::OpenFile),
     ];
 }
 

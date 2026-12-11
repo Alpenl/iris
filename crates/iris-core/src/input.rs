@@ -42,6 +42,7 @@ pub enum PointerCommand {
     ToggleMute,
     ToggleAlwaysOnTop,
     OpenPalette,
+    OpenFile,
     OpenPrevMedia,
     OpenNextMedia,
     ToggleActualAtCursor,
@@ -57,6 +58,7 @@ fn map_mouse_action(action: MouseAction) -> Option<PointerCommand> {
         MouseAction::ToggleMute => Some(PointerCommand::ToggleMute),
         MouseAction::ToggleAlwaysOnTop => Some(PointerCommand::ToggleAlwaysOnTop),
         MouseAction::OpenPalette => Some(PointerCommand::OpenPalette),
+        MouseAction::OpenFile => Some(PointerCommand::OpenFile),
     }
 }
 
@@ -398,6 +400,41 @@ mod tests {
                 c
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn double_click_open_file_resolves_for_video_empty_and_respects_photo_toggle() {
+        let mut video = ctx(Some(Kind::Video));
+        video.video_double_click = MouseAction::OpenFile;
+        assert_eq!(
+            resolve_pointer_input(PointerInput::DoubleClick, video),
+            Some(PointerCommand::OpenFile)
+        );
+
+        let mut empty = ctx(None);
+        empty.video_double_click = MouseAction::OpenFile;
+        empty.middle_click = MouseAction::OpenFile;
+        assert_eq!(
+            resolve_pointer_input(PointerInput::DoubleClick, empty),
+            Some(PointerCommand::OpenFile)
+        );
+        assert_eq!(
+            resolve_pointer_input(PointerInput::MiddleClick, empty),
+            Some(PointerCommand::OpenFile)
+        );
+
+        let mut photo = ctx(Some(Kind::Photo));
+        photo.video_double_click = MouseAction::OpenFile;
+        assert_eq!(
+            resolve_pointer_input(PointerInput::DoubleClick, photo),
+            Some(PointerCommand::ToggleActualAtCursor)
+        );
+
+        photo.photo_double_click_actual = false;
+        assert_eq!(
+            resolve_pointer_input(PointerInput::DoubleClick, photo),
+            Some(PointerCommand::OpenFile)
         );
     }
 }
