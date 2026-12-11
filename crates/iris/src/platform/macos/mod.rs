@@ -337,6 +337,10 @@ pub(crate) fn sync_window_icon(_window: &gpui::Window) {}
 /// Clears Iris's macOS native Recent Documents list (`NSDocumentController.clearRecentDocuments:`).
 pub(super) fn clear_os_recent_documents() {
     objc::rc::autoreleasepool(|| unsafe {
+        let is_main: BOOL = msg_send![class!(NSThread), isMainThread];
+        if is_main == NO {
+            return;
+        }
         let controller: id = msg_send![class!(NSDocumentController), sharedDocumentController];
         if controller != nil {
             let _: () = msg_send![controller, clearRecentDocuments: nil];

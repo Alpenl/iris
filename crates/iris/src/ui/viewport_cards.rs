@@ -572,6 +572,11 @@ pub(super) fn render_empty_state(
                                                                 this.clear_recent_and_os_history(
                                                                     cx,
                                                                 );
+                                                                let loc = this.ui_locale();
+                                                                this.show_toast(
+                                                                    super::strings::settings::cleared_recent_and_taskbar_toast(loc),
+                                                                    cx,
+                                                                );
                                                             }
                                                         },
                                                     )),

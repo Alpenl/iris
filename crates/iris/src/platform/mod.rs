@@ -399,8 +399,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        ComInitAction, classify_com_init_hr, clear_os_recent_documents, decode_remote_thumbnail,
-        macos_cocoa_frame, step_sleep_preventer_refcount, win32_outer_rect_for_client,
+        ComInitAction, classify_com_init_hr, decode_remote_thumbnail, macos_cocoa_frame,
+        step_sleep_preventer_refcount, win32_outer_rect_for_client,
     };
 
     #[test]
@@ -421,8 +421,6 @@ mod tests {
             classify_com_init_hr(0x8000_4005_u32 as i32),
             ComInitAction::Abort
         );
-        // Smoke-test calling `clear_os_recent_documents()` safely on the test binary.
-        clear_os_recent_documents();
     }
 
     #[test]

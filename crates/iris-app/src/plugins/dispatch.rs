@@ -609,11 +609,13 @@ impl PluginController {
                     } else if !p.breadcrumbs.is_empty() {
                         view.breadcrumbs = p.breadcrumbs.clone();
                     }
-                    ctx.store.backfill_plugin_recent_titles(
-                        pid,
-                        &p.source_id,
-                        p.entries.iter().map(|e| (e.id.as_str(), e.name.as_str())),
-                    );
+                    if !ctx.settings.privacy_mode {
+                        ctx.store.backfill_plugin_recent_titles(
+                            pid,
+                            &p.source_id,
+                            p.entries.iter().map(|e| (e.id.as_str(), e.name.as_str())),
+                        );
+                    }
                     self.browse.page_binding = Some(binding);
                     self.browse.push_page(page);
                     out.domain.catalog_changed = true;
