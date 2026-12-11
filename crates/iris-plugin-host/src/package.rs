@@ -348,9 +348,6 @@ impl Package {
 const MAX_DEV_DIR_DEPTH: usize = 16;
 
 pub(crate) fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -359,7 +356,7 @@ pub(crate) fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
             return true;
         }
     }
-    false
+    meta.file_type().is_symlink()
 }
 
 pub(crate) fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, ErrorCode> {
