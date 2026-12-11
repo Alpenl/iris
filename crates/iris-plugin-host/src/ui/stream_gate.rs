@@ -70,23 +70,25 @@ impl WindowSession {
             return Err(ErrorCode::Denied);
         }
         let scoped = Arc::new(playback).into_scoped();
-        {
+        let prev_session = {
             let mut slot = self
                 .active_stream
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if let Some(prev) = slot.replace(ActiveStream {
+            slot.replace(ActiveStream {
                 plugin_id: plugin_id.to_owned(),
                 owner,
                 admitted_generation: generation,
                 binding,
                 session: session.clone(),
-            }) && !Arc::ptr_eq(&prev.session, &session)
-            {
-                prev.session.cancel();
-            }
-        }
+            })
+            .filter(|prev| !Arc::ptr_eq(&prev.session, &session))
+            .map(|prev| prev.session)
+        };
         let result = open(scoped);
+        if let Some(prev) = prev_session {
+            prev.cancel();
+        }
         if result.is_err() {
             self.clear_active_stream();
             session.cancel();

@@ -77,7 +77,8 @@ impl VideoSurfaceBackend for WinVideoSurface {
         // intentionally not inferred from a 10-bit source or an HDR desktop.
         mpv.set_display_color_target("bt.709", "srgb")?;
         let initial_monitor = monitor_of(HWND(hwnd as *mut _));
-        update_display_profile(initial_monitor, &mpv);
+        let mut initial_icc = None;
+        update_display_profile(initial_monitor, &mpv, &mut initial_icc);
         let render_mpv = mpv.clone();
         let raw_scale = window.scale_factor() as f64;
         let scale = if raw_scale.is_finite() && raw_scale > 0. {
@@ -110,6 +111,7 @@ impl VideoSurfaceBackend for WinVideoSurface {
                         let _ = ready_tx.send(Ok(()));
                         let mut renderer = initial_renderer;
                         let mut current_monitor = initial_monitor;
+                        let mut applied_icc = initial_icc;
                         let mut last_check_gen = 0u64;
                         let mut retry_frame = false;
                         let mut minimized = false;
@@ -149,7 +151,7 @@ impl VideoSurfaceBackend for WinVideoSurface {
                                 let m = monitor_of(raw_hwnd);
                                 if m != current_monitor {
                                     current_monitor = m;
-                                    update_display_profile(m, &render_mpv);
+                                    update_display_profile(m, &render_mpv, &mut applied_icc);
                                 }
                             }
                             let draw_res = {
@@ -210,7 +212,12 @@ impl VideoSurfaceBackend for WinVideoSurface {
                                         break;
                                     };
                                     current_monitor = monitor_of(raw_hwnd);
-                                    update_display_profile(current_monitor, &render_mpv);
+                                    applied_icc = None;
+                                    update_display_profile(
+                                        current_monitor,
+                                        &render_mpv,
+                                        &mut applied_icc,
+                                    );
                                     let restored_vid = match saved_vid {
                                         Some(track) => match recovery.restore_vid(track) {
                                             Ok(restored) => restored,
@@ -741,18 +748,32 @@ impl Drop for Renderer {
     }
 }
 
-fn update_display_profile(monitor: isize, mpv: &RenderHandle) {
+fn should_apply_icc_profile(applied: &Option<String>, next: &str) -> bool {
+    applied.as_deref() != Some(next)
+}
+
+fn update_display_profile(monitor: isize, mpv: &RenderHandle, applied_icc: &mut Option<String>) {
     let result = monitor_profile(monitor).and_then(|path| {
+        if !should_apply_icc_profile(applied_icc, &path) {
+            return Ok(());
+        }
         mpv.set_display_icc_profile(&path)?;
         if !path.is_empty() {
             log::info!("display ICC queued: {path}");
         }
+        *applied_icc = Some(path);
         Ok(())
     });
     if let Err(e) = result {
         log::warn!("display ICC unavailable, using SDR sRGB: {e:#}");
-        if let Err(e) = mpv.set_display_icc_profile("") {
-            log::warn!("clearing display ICC profile: {e}");
+        if should_apply_icc_profile(applied_icc, "") {
+            match mpv.set_display_icc_profile("") {
+                Ok(()) => *applied_icc = Some(String::new()),
+                Err(e) => {
+                    *applied_icc = None;
+                    log::warn!("clearing display ICC profile: {e}");
+                }
+            }
         }
     }
 }
@@ -793,7 +814,21 @@ fn monitor_profile(monitor: isize) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::physical_rect;
+    use super::{physical_rect, should_apply_icc_profile};
+
+    #[test]
+    fn icc_profile_update_deduplicates_identical_paths() {
+        let mut applied = None;
+        let srgb = r"C:\WINDOWS\system32\spool\drivers\color\sRGB Color Space Profile.icm";
+        assert!(should_apply_icc_profile(&applied, srgb));
+        applied = Some(srgb.to_owned());
+        assert!(!should_apply_icc_profile(&applied, srgb));
+        assert!(should_apply_icc_profile(&applied, ""));
+        assert!(should_apply_icc_profile(
+            &applied,
+            r"C:\color\wide-gamut.icm"
+        ));
+    }
 
     #[test]
     fn physical_rect_avoids_fractional_dpi_overflow_in_4k_fullscreen() {

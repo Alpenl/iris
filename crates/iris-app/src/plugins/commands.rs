@@ -637,9 +637,9 @@ impl PluginController {
                 self.stream.scoped_released,
                 ctx.settings.privacy_mode,
             );
-            self.window.clear_active_stream();
             let _ = ctx.player.stop();
             ctx.player.release_scoped();
+            self.window.clear_active_stream();
             self.stream.scoped_released = false;
             self.stream.stream_plugin = None;
             self.stream.playlist_current = None;

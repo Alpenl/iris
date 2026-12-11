@@ -177,14 +177,36 @@ impl Session {
                         .mpv
                         .get_property_string("audio-codec-name")
                         .unwrap_or_default();
+                    let query_dim = |props: &[&str]| -> i64 {
+                        props
+                            .iter()
+                            .find_map(|prop| {
+                                self.mpv
+                                    .get_property_f64(prop)
+                                    .ok()
+                                    .filter(|v| v.is_finite() && *v > 0.)
+                                    .map(|v| v.round() as i64)
+                            })
+                            .unwrap_or(0)
+                    };
+                    let width = if self.machine.state.video_size.0 > 0 {
+                        self.machine.state.video_size.0
+                    } else {
+                        query_dim(&["video-out-params/dw", "dwidth", "width"])
+                    };
+                    let height = if self.machine.state.video_size.1 > 0 {
+                        self.machine.state.video_size.1
+                    } else {
+                        query_dim(&["video-out-params/dh", "dheight", "height"])
+                    };
                     logging::event(
                         logging::EventLevel::Info,
                         "player",
                         "media_loaded",
                         json!({
                             "kind": self.kind().map(|k| format!("{k:?}")),
-                            "width": self.machine.state.video_size.0,
-                            "height": self.machine.state.video_size.1,
+                            "width": width,
+                            "height": height,
                             "duration_s": self.machine.state.duration,
                             "hwdec": self.machine.state.hwdec,
                             "video_codec": video_codec,

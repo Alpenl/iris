@@ -102,6 +102,7 @@ fi
 #[cfg(any(target_os = "windows", test))]
 pub(super) const WINDOWS_SWAP_PS1: &str = r#"
 $ErrorActionPreference = 'Stop'
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
 try {
   $targetPid = [int]$env:IRIS_UPD_PID
   $waitTicks = [int]$env:IRIS_UPD_WAIT_TICKS
@@ -128,6 +129,7 @@ try {
     [Console]::Error.WriteLine(('Update aborted: PID {0} still running after {1} seconds; installation directory unchanged; staging directory: {2}' -f $targetPid, ($waitTicks / 10.0), $env:IRIS_UPD_STAGE))
     exit 2
   }
+  [Console]::Out.WriteLine(('Old process exited ({0} ms)' -f $sw.ElapsedMilliseconds))
   $backupRoot = Split-Path -Parent $env:IRIS_UPD_STAGE
   if (-not $backupRoot) { $backupRoot = $env:IRIS_UPD_STAGE }
   $backupDir = $null
@@ -182,40 +184,71 @@ try {
       if (-not [System.IO.Directory]::Exists($dst)) {
         [System.IO.Directory]::CreateDirectory($dst) | Out-Null
       }
-      Get-ChildItem -LiteralPath $src -Force | ForEach-Object {
-        $target = [System.IO.Path]::Combine($dst, $_.Name)
-        if ($_.PSIsContainer) {
-          Restore-TreeLiteral $_.FullName $target $useMove
-        } else {
-          Move-OrCopyFile $_.FullName $target $useMove
-        }
+      foreach ($dir in [System.IO.Directory]::EnumerateDirectories($src)) {
+        $target = [System.IO.Path]::Combine($dst, [System.IO.Path]::GetFileName($dir))
+        Restore-TreeLiteral $dir $target $useMove
+      }
+      foreach ($file in [System.IO.Directory]::EnumerateFiles($src)) {
+        $target = [System.IO.Path]::Combine($dst, [System.IO.Path]::GetFileName($file))
+        Move-OrCopyFile $file $target $useMove
       }
     }
-    function Apply-TreeFast([string]$src, [string]$dst, [string]$bak, [bool]$useMove, [System.Collections.ArrayList]$swappedList) {
+    function Apply-TreeFast([string]$src, [string]$dst, [string]$bak, [bool]$useMove, [System.Collections.ArrayList]$swappedList, [string]$dirBakRoot) {
       if (-not [System.IO.Directory]::Exists($dst)) {
         [System.IO.Directory]::CreateDirectory($dst) | Out-Null
       }
-      Get-ChildItem -LiteralPath $src -Force | ForEach-Object {
-        $target = [System.IO.Path]::Combine($dst, $_.Name)
-        $bakTarget = [System.IO.Path]::Combine($bak, $_.Name)
-        if ($_.PSIsContainer) {
-          Apply-TreeFast $_.FullName $target $bakTarget $useMove $swappedList
-        } else {
-          if ([System.IO.File]::Exists($target)) {
-            if (-not [System.IO.File]::Exists($bakTarget)) {
-              Move-OrCopyFile $target $bakTarget $useMove
+      foreach ($dir in [System.IO.Directory]::EnumerateDirectories($src)) {
+        $name = [System.IO.Path]::GetFileName($dir)
+        $target = [System.IO.Path]::Combine($dst, $name)
+        $bakTarget = [System.IO.Path]::Combine($bak, $name)
+        $movedDir = $false
+        if ($useMove) {
+          try {
+            if ([System.IO.Directory]::Exists($target)) {
+              $dirBak = [System.IO.Path]::Combine($dirBakRoot, ([string]$swappedList.Count))
+              [System.IO.Directory]::Move($target, $dirBak)
+              $null = $swappedList.Add(@('dir_bak', $dirBak, $target))
+            }
+            [System.IO.Directory]::Move($dir, $target)
+            $null = $swappedList.Add(@('dir_new', $dir, $target))
+            $movedDir = $true
+          } catch {
+            if ($swappedList.Count -gt 0) {
+              $last = $swappedList[$swappedList.Count - 1]
+              if ($last[0] -eq 'dir_bak' -and $last[2] -eq $target -and [System.IO.Directory]::Exists($last[1]) -and -not [System.IO.Directory]::Exists($target)) {
+                try {
+                  [System.IO.Directory]::Move($last[1], $target)
+                  $swappedList.RemoveAt($swappedList.Count - 1)
+                } catch { }
+              }
             }
           }
-          Move-OrCopyFile $_.FullName $target $useMove
-          $null = $swappedList.Add(@($_.FullName, $target))
         }
+        if (-not $movedDir) {
+          Apply-TreeFast $dir $target $bakTarget $useMove $swappedList $dirBakRoot
+        }
+      }
+      foreach ($file in [System.IO.Directory]::EnumerateFiles($src)) {
+        $name = [System.IO.Path]::GetFileName($file)
+        $target = [System.IO.Path]::Combine($dst, $name)
+        $bakTarget = [System.IO.Path]::Combine($bak, $name)
+        if ([System.IO.File]::Exists($target)) {
+          if (-not [System.IO.File]::Exists($bakTarget)) {
+            Move-OrCopyFile $target $bakTarget $useMove
+          }
+        }
+        Move-OrCopyFile $file $target $useMove
+        $null = $swappedList.Add(@('file', $file, $target))
       }
     }
     $backupDir = [System.IO.Path]::Combine($backupRoot, ('.iris-backup-' + $PID))
     if (Test-Path -LiteralPath $backupDir) {
       Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
     }
-    [System.IO.Directory]::CreateDirectory($backupDir) | Out-Null
+    $fileBackupDir = [System.IO.Path]::Combine($backupDir, 'f')
+    $dirBackupDir = [System.IO.Path]::Combine($backupDir, 'd')
+    [System.IO.Directory]::CreateDirectory($fileBackupDir) | Out-Null
+    [System.IO.Directory]::CreateDirectory($dirBackupDir) | Out-Null
     $dstFull = [System.IO.Path]::GetFullPath($env:IRIS_UPD_DST).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
     $bakFull = [System.IO.Path]::GetFullPath($backupDir)
     $sameVol = [System.IO.Path]::GetPathRoot($dstFull).Equals([System.IO.Path]::GetPathRoot($bakFull), [System.StringComparison]::OrdinalIgnoreCase)
@@ -234,7 +267,7 @@ try {
             if ($lc -eq 'unins000.exe' -or $lc -eq 'unins000.dat' -or $lc -eq 'unins001.exe' -or $lc -eq 'unins001.dat') { return }
             $cand = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($env:IRIS_UPD_DST, $norm))
             if ($cand.StartsWith($dstFull, [System.StringComparison]::OrdinalIgnoreCase) -and [System.IO.File]::Exists($cand)) {
-              $bakPath = [System.IO.Path]::Combine($backupDir, $norm)
+              $bakPath = [System.IO.Path]::Combine($fileBackupDir, $norm)
               Move-OrCopyFile $cand $bakPath $sameVol
               if (-not $sameVol) {
                 [System.IO.File]::SetAttributes($cand, [System.IO.FileAttributes]::Normal)
@@ -246,7 +279,7 @@ try {
       } else {
         Get-ChildItem -LiteralPath $env:IRIS_UPD_DST -Filter '*.dll' -File -ErrorAction SilentlyContinue |
           ForEach-Object {
-            $bakPath = [System.IO.Path]::Combine($backupDir, $_.Name)
+            $bakPath = [System.IO.Path]::Combine($fileBackupDir, $_.Name)
             Move-OrCopyFile $_.FullName $bakPath $sameVol
             if (-not $sameVol) {
               [System.IO.File]::SetAttributes($_.FullName, [System.IO.FileAttributes]::Normal)
@@ -254,7 +287,8 @@ try {
             }
           }
       }
-      Apply-TreeFast $env:IRIS_UPD_SRC $env:IRIS_UPD_DST $backupDir $sameVol $swapped
+      Apply-TreeFast $env:IRIS_UPD_SRC $env:IRIS_UPD_DST $fileBackupDir $sameVol $swapped $dirBackupDir
+      [Console]::Out.WriteLine(('Payload swap completed ({0} ms, sameVol={1})' -f $sw.ElapsedMilliseconds, $sameVol))
       if ($env:IRIS_UPD_MODE -eq 'dir_delta' -and $env:IRIS_UPD_VERSION) {
         try {
           $uninstKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{D8B2D853-0F4D-490C-B55E-61F686D0C1E8}_is1'
@@ -266,25 +300,31 @@ try {
       }
     } catch {
       try {
-        if ($sameVol) {
-          for ($k = $swapped.Count - 1; $k -ge 0; $k--) {
-            $pair = $swapped[$k]
-            if ([System.IO.File]::Exists($pair[1])) {
-              try { Move-OrCopyFile $pair[1] $pair[0] $true } catch { }
+        for ($k = $swapped.Count - 1; $k -ge 0; $k--) {
+          $entry = $swapped[$k]
+          $kind = $entry[0]
+          if ($kind -eq 'dir_new') {
+            if ([System.IO.Directory]::Exists($entry[2]) -and -not [System.IO.Directory]::Exists($entry[1])) {
+              try { [System.IO.Directory]::Move($entry[2], $entry[1]) } catch { }
             }
-          }
-        } else {
-          for ($k = $swapped.Count - 1; $k -ge 0; $k--) {
-            $pair = $swapped[$k]
-            if ([System.IO.File]::Exists($pair[1])) {
+          } elseif ($kind -eq 'dir_bak') {
+            if ([System.IO.Directory]::Exists($entry[1]) -and -not [System.IO.Directory]::Exists($entry[2])) {
+              try { [System.IO.Directory]::Move($entry[1], $entry[2]) } catch { }
+            }
+          } elseif ($sameVol) {
+            if ([System.IO.File]::Exists($entry[2])) {
+              try { Move-OrCopyFile $entry[2] $entry[1] $true } catch { }
+            }
+          } else {
+            if ([System.IO.File]::Exists($entry[2])) {
               try {
-                [System.IO.File]::SetAttributes($pair[1], [System.IO.FileAttributes]::Normal)
-                [System.IO.File]::Delete($pair[1])
+                [System.IO.File]::SetAttributes($entry[2], [System.IO.FileAttributes]::Normal)
+                [System.IO.File]::Delete($entry[2])
               } catch { }
             }
           }
         }
-        Restore-TreeLiteral $backupDir $env:IRIS_UPD_DST $sameVol
+        Restore-TreeLiteral $fileBackupDir $env:IRIS_UPD_DST $sameVol
       } catch { }
       if ($backupDir -and (Test-Path -LiteralPath $backupDir)) {
         Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -300,20 +340,28 @@ try {
       $cleanupStage = $env:IRIS_UPD_STAGE
     }
   }
-  [Console]::Out.WriteLine(('Relaunching updated application: {0}' -f $env:IRIS_UPD_EXE))
+  [Console]::Out.WriteLine(('Relaunching updated application: {0} ({1} ms)' -f $env:IRIS_UPD_EXE, $sw.ElapsedMilliseconds))
   $relaunchPsi = New-Object System.Diagnostics.ProcessStartInfo
   $relaunchPsi.FileName = $env:IRIS_UPD_EXE
   $relaunchPsi.WorkingDirectory = $env:IRIS_UPD_DST
   $relaunchPsi.UseShellExecute = $true
   $null = [System.Diagnostics.Process]::Start($relaunchPsi)
-  if ($backupDir -and (Test-Path -LiteralPath $backupDir)) {
-    Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+  if ($backupDir -and [System.IO.Directory]::Exists($backupDir)) {
+    try {
+      [System.IO.Directory]::Delete($backupDir, $true)
+    } catch {
+      Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
   }
   if ($cleanupStage) {
     for ($c = 0; $c -lt 5; $c++) {
-      if (-not (Test-Path -LiteralPath $cleanupStage)) { break }
-      Remove-Item -LiteralPath $cleanupStage -Recurse -Force -ErrorAction SilentlyContinue
-      if (Test-Path -LiteralPath $cleanupStage) { Start-Sleep -Milliseconds 100 }
+      if (-not [System.IO.Directory]::Exists($cleanupStage)) { break }
+      try {
+        [System.IO.Directory]::Delete($cleanupStage, $true)
+      } catch {
+        Remove-Item -LiteralPath $cleanupStage -Recurse -Force -ErrorAction SilentlyContinue
+      }
+      if ([System.IO.Directory]::Exists($cleanupStage)) { Start-Sleep -Milliseconds 100 }
     }
   }
   if ($env:IRIS_UPD_MODE -ne 'inno') {
@@ -1393,6 +1441,7 @@ pub(super) fn windows_swap_command(
 ) -> Command {
     let mut cmd = Command::new(powershell_exe());
     cmd.args([
+        "-NoLogo",
         "-NoProfile",
         "-NonInteractive",
         "-ExecutionPolicy",
@@ -1455,6 +1504,8 @@ mod tests {
         );
         assert!(WINDOWS_SWAP_PS1.contains("[System.IO.File]::Copy"));
         assert!(WINDOWS_SWAP_PS1.contains("[System.IO.Directory]::CreateDirectory"));
+        assert!(WINDOWS_SWAP_PS1.contains("[System.IO.Directory]::Move"));
+        assert!(WINDOWS_SWAP_PS1.contains("[System.IO.Directory]::EnumerateDirectories"));
         assert!(WINDOWS_SWAP_PS1.contains("System.Diagnostics.ProcessStartInfo"));
         assert!(WINDOWS_SWAP_PS1.contains("[System.Diagnostics.Process]::Start"));
         assert!(WINDOWS_SWAP_PS1.contains("Get-ChildItem -LiteralPath"));

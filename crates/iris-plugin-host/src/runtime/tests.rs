@@ -675,3 +675,67 @@ fn control_load_rejects_incompatible_api_version_with_diagnostic() {
     assert!(last_err.message.contains(iris_api::PLUGIN_API_VERSION));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn log_rate_limiter_deduplicates_identical_repeats_within_cooldown_and_enforces_burst_cap() {
+    use super::{LogDecision, LogRateLimiter};
+    use iris_api::v2::LogLevel;
+    use std::time::{Duration, Instant};
+
+    let mut limiter = LogRateLimiter::new();
+    let t0 = Instant::now();
+
+    assert_eq!(
+        limiter.decide(LogLevel::Warn, "cloud error 100103", t0),
+        LogDecision::Emit { suppressed: 0 }
+    );
+    // Identical messages every 10s inside the 60s cooldown must be suppressed from events.jsonl.
+    for step in 1..=5 {
+        assert_eq!(
+            limiter.decide(
+                LogLevel::Warn,
+                "cloud error 100103",
+                t0 + Duration::from_secs(step * 10),
+            ),
+            LogDecision::SuppressedRepeat
+        );
+    }
+    // Once cooldown expires, emit again with suppressed_since_last == 5.
+    assert_eq!(
+        limiter.decide(
+            LogLevel::Warn,
+            "cloud error 100103",
+            t0 + Duration::from_secs(60),
+        ),
+        LogDecision::Emit { suppressed: 5 }
+    );
+    // A different message or level emits immediately with suppressed == 0.
+    assert_eq!(
+        limiter.decide(
+            LogLevel::Error,
+            "cloud error 100103",
+            t0 + Duration::from_secs(61),
+        ),
+        LogDecision::Emit { suppressed: 0 }
+    );
+    assert_eq!(
+        limiter.decide(
+            LogLevel::Error,
+            "different failure",
+            t0 + Duration::from_secs(61),
+        ),
+        LogDecision::Emit { suppressed: 0 }
+    );
+    // Burst limit still caps > MAX_PER_SEC messages in the same 1s window.
+    let burst_t = t0 + Duration::from_secs(120);
+    for i in 0..LogRateLimiter::MAX_PER_SEC {
+        assert_eq!(
+            limiter.decide(LogLevel::Info, &format!("msg-{i}"), burst_t),
+            LogDecision::Emit { suppressed: 0 }
+        );
+    }
+    assert_eq!(
+        limiter.decide(LogLevel::Info, "msg-overflow", burst_t),
+        LogDecision::RateLimited
+    );
+}

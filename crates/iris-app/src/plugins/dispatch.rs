@@ -341,11 +341,11 @@ impl PluginController {
                     self.stream.scoped_released,
                     ctx.settings.privacy_mode,
                 );
-                self.window.clear_active_stream();
                 if let Err(err) = ctx.player.stop() {
                     log::warn!("stop playback command failed: {err:#}");
                 }
                 ctx.player.release_scoped();
+                self.window.clear_active_stream();
                 self.stream.scoped_released = false;
                 self.stream.stream_plugin = None;
                 self.stream.clear_playlist();
@@ -858,10 +858,17 @@ impl PluginController {
                 code,
                 message,
             } => {
-                log::warn!(
-                    "plugin error ({}, req={request:?}): {code:?} {message:?}",
-                    plugin.as_deref().unwrap_or("unknown")
-                );
+                if code == ErrorCode::Cancelled {
+                    log::debug!(
+                        "plugin error ({}, req={request:?}): {code:?} {message:?}",
+                        plugin.as_deref().unwrap_or("unknown")
+                    );
+                } else {
+                    log::warn!(
+                        "plugin error ({}, req={request:?}): {code:?} {message:?}",
+                        plugin.as_deref().unwrap_or("unknown")
+                    );
+                }
                 let has_modal = self.window.active_modal().is_some();
                 if self
                     .consent

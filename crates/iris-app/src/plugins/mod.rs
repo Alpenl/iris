@@ -914,10 +914,12 @@ impl PluginController {
         self.annotations.cancel_in_flight();
         self.clear_last_state_snapshot();
         let mut out = PluginBatchOutcome::default();
+        let had_scoped = player.has_scoped_stream();
+        if had_scoped {
+            player.release_scoped();
+        }
         match self.window.advance_media() {
             Ok(()) => {
-                let had_scoped = player.has_scoped_stream();
-                player.release_scoped();
                 if had_scoped {
                     self.stream.scoped_released = true;
                     out.domain.playback_changed = true;
@@ -929,6 +931,10 @@ impl PluginController {
                 (true, out)
             }
             Err(error) => {
+                if had_scoped {
+                    self.stream.scoped_released = true;
+                    out.domain.playback_changed = true;
+                }
                 log::warn!("advance_plugin_media failed: {error:?}");
                 let prefix = self
                     .locale

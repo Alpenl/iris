@@ -21,7 +21,7 @@ use super::{
     storage::Storage,
 };
 use iris_api::v2::{
-    ErrorCode, Generation, HostEvent, Id, Manifest, Role, source::SourceDescriptor,
+    ErrorCode, Generation, HostEvent, Id, LogLevel, Manifest, Role, source::SourceDescriptor,
 };
 use iris_base::rt::CancelToken;
 use std::{
@@ -30,29 +30,60 @@ use std::{
 };
 pub(super) use window::WindowState;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LogDecision {
+    /// Emit to structured telemetry (with optional count of prior suppressed repeats) and diagnostics.
+    Emit { suppressed: u32 },
+    /// Identical `(level, message)` repeated within `REPEAT_COOLDOWN`; omit from `events.jsonl`
+    /// while still allowing per-plugin diagnostic ring buffer recording.
+    SuppressedRepeat,
+    /// Exceeded per-second burst quota; drop completely.
+    RateLimited,
+}
+
 struct LogRateLimiter {
     window_start: std::time::Instant,
     count: u32,
+    last_emitted: Option<(LogLevel, String, std::time::Instant)>,
+    suppressed_repeats: u32,
 }
 impl LogRateLimiter {
     const MAX_PER_SEC: u32 = 20;
+    const REPEAT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+
     fn new() -> Self {
         Self {
             window_start: std::time::Instant::now(),
             count: 0,
+            last_emitted: None,
+            suppressed_repeats: 0,
         }
     }
-    fn allow(&mut self) -> bool {
-        let now = std::time::Instant::now();
+
+    fn decide(&mut self, level: LogLevel, redacted: &str, now: std::time::Instant) -> LogDecision {
         if now.duration_since(self.window_start) >= std::time::Duration::from_secs(1) {
             self.window_start = now;
             self.count = 0;
         }
         if self.count >= Self::MAX_PER_SEC {
-            return false;
+            return LogDecision::RateLimited;
         }
         self.count += 1;
-        true
+        if let Some((last_level, last_msg, last_at)) = self.last_emitted.as_mut()
+            && *last_level == level
+            && last_msg == redacted
+        {
+            if now.duration_since(*last_at) < Self::REPEAT_COOLDOWN {
+                self.suppressed_repeats = self.suppressed_repeats.saturating_add(1);
+                return LogDecision::SuppressedRepeat;
+            }
+            let suppressed = std::mem::take(&mut self.suppressed_repeats);
+            *last_at = now;
+            return LogDecision::Emit { suppressed };
+        }
+        self.suppressed_repeats = 0;
+        self.last_emitted = Some((level, redacted.to_owned(), now));
+        LogDecision::Emit { suppressed: 0 }
     }
 }
 pub(crate) struct Control {
