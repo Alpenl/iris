@@ -6,6 +6,23 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.33] — 2026-12-11
+
+### Added
+- **One-Shot Fit-to-Video on Entering Frameless Mode (PR #240)**:
+  - Entering Frameless mode (`Standard → Frameless`) now performs a one-shot window resize so the active video viewport tightly matches the video's aspect ratio (eliminating black bars while preserving approximate area and window center, without altering the persisted Fit-to-Video setting or locking subsequent manual resizes).
+  - When a docked sidebar is open, keeps the sidebar open and refines responsive sidebar width so the video canvas beside the sidebar tightly hugs the video aspect ratio.
+
+### Fixed
+- **Settings Segmented Controls Layout Regression (PR #239)**:
+  - Restored `.flex().flex_col()` on `#settings-scroll` (with padding on the inner `.w_full().flex_none().flex().flex_col()` wrapper) and converted `setting_row`'s right control container from `Display::Block` to flex so `segmented` option strips render on a single horizontal row without wrapping or overlapping, while preserving full `34px` height for scrollable settings search fields.
+- **~40× Faster Windows Post-Update Swap & Log Diagnostics Fixes (PR #238)**:
+  - Replaced slow per-file PowerShell `Get-ChildItem` recursion over `compliance/rust-licenses/` (~10.2s) with same-volume atomic `[System.IO.Directory]::Move` subdirectory swaps (with reverse-order rollback and per-file fallback) plus `.NET` `Directory::Enumerate*` and per-phase millisecond timing logs in `swap.log`.
+  - Stopped mpv playback / issued `loadfile replace` before cancelling the previous plugin loopback HTTP relay on media switches, eliminating spurious `ffmpeg/error: http: Stream ends prematurely` and `Packet corrupt` errors.
+  - Deduplicated Windows `update_display_profile` calls when monitors share the same ICC profile, downgraded expected shutdown `Cancelled` notices/plugin update check cancellations from `WARN` to `DEBUG`, added a 60s identical-message cooldown (`suppressed_since_last`) for guest plugin logs written to `events.jsonl`, and synchronously queried fallback video dimensions when `media_loaded` fires before `video-out-params` arrive.
+
+---
+
 ## [v0.0.32] — 2026-12-11
 
 ### Added
