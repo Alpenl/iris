@@ -8,7 +8,7 @@ Iris 在 **设置 → 插件 → 发现** 内提供只读的社区插件与主�
 
 1. **零新增信任边界与组织收口**：
    - `registry.json` 仅作为**只读发现索引**，绝不直接提供可执行二进制字节或跳过审核。
-   - **仅发现目录限 `iris-plugins` 组织**：内置目录（`PLUGIN_REGISTRY_ORG = "iris-plugins"`）仅展示 `github_spec` 归属 `iris-plugins` 组织的社区插件与主题；「手动安装 → GitHub 仓库…」(`owner/repo`) 与「本地安装包…」(`.irisplugin`) 仍保持无组织限制。
+   - **收口在目录审核，不在仓库归属**：`github_spec` 可以指向任意 GitHub owner 的仓库，作者保留自己的仓库。能否进入目录由 `iris-plugins/.github` 仓库 `registry.json` 的 PR 审核决定，该仓库 CI 按本节规则校验条目。卡片显示 `github_spec`，`author` 只是自述署名，不作身份依据。（`v0.0.29` 及更早的客户端只展示 `iris-plugins/*` 条目，其余条目告警跳过，不影响整个目录。）
    - 用户点击目录条目的「安装…」后，宿主首先验证 `min_iris_version` 与 `api_version`（遵循 `check_api_compatibility(PLUGIN_API_VERSION)` 语义），随后 **100% 委托给既有 `install_plugin_from_github(&entry.github_spec)` 流程**：经可信 GitHub 域名白名单解析 `SHA256SUMS` / `latest.json`（回退 GitHub Releases API）、流式校验 `.irisplugin` 的 `SHA-256`、执行包前检与 Wasm 预编译，并弹出**宿主原生高对比度权限审核弹窗**，未经用户显式批准绝不执行任何 Guest 代码。
 2. **传输与重定向约束**：
    - 复用现有 `PluginUpdaterHandle` 的 `ThreadRole::PluginUpdater` 后台线程（**零新增 OS 线程**）。
@@ -18,7 +18,7 @@ Iris 在 **设置 → 插件 → 发现** 内提供只读的社区插件与主�
    - 通过 `iris_base::bounded_json::decode` 解析：拒绝超过 `512 KiB`、嵌套超深、重复 JSON 键或未知字段（`#[serde(deny_unknown_fields)]`）。
    - `schema_version` 必须为 `1`，`entries` 最多 `256` 条（`MAX_REGISTRY_ENTRIES`）。
    - 每条记录的 `id` 必须通过 `iris_api::is_valid_id`，全目录唯一，且**严禁以 `iris.` 开头**（保留给官方内嵌插件）。
-   - 每条记录的 `github_spec` 必须通过 `GithubPluginSpec::parse_for` 校验，且 `spec.owner` 必须匹配 `iris-plugins`（大小写不敏感）；非组织条目会在 `parse_registry_json_for` 中记录告警并跳过，不会阻塞其余目录展示。
+   - 每条记录的 `github_spec` 必须通过 `GithubPluginSpec::parse_for` 校验。
    - 若提供 `api_version`，须为不超过 32 字节的合法 `major.minor.patch` 接口版本（`ApiVersion::parse`）。
    - 所有可读文本字段（`id`、`name`、`name_en`、`summary`、`summary_en`、`author`、`tags`、`updated_at`、`min_iris_version`、`api_version`）拒绝 ASCII 控制字符及 Unicode 双向控制符（`\u{061C}`、`\u{200E}..=\u{200F}`、`\u{202A}..=\u{202E}`、`\u{2066}..=\u{2069}`）。
    - `homepage` 若提供，必须为无凭据的 `https://` URL。
@@ -45,7 +45,7 @@ Iris 在 **设置 → 插件 → 发现** 内提供只读的社区插件与主�
 | `summary` | `string` | 是 | 默认中文简介，非空，≤ 280B |
 | `summary_en` | `string` | 否 | 英文简介，非空，≤ 280B |
 | `kind` | `"theme" \| "source" \| "tool"` | 是 | 分类过滤徽标 |
-| `github_spec` | `string` | 是 | 通过 `GithubPluginSpec::parse_for` 校验且 `owner` 为 `iris-plugins` 的 `owner/repo`、`#tag` 或 `github.com/.../releases/.../*.irisplugin` 链接 |
+| `github_spec` | `string` | 是 | 通过 `GithubPluginSpec::parse_for` 校验的 `owner/repo`、`#tag` 或 `github.com/.../releases/.../*.irisplugin` 链接 |
 | `author` | `string` | 否 | 作者名，≤ 64B |
 | `tags` | `string[]` | 否 | 最多 8 个，每个非空 ≤ 32B，自动去重 |
 | `homepage` | `string` | 否 | 仅允许无凭据 `https://` 链接，≤ 512B |

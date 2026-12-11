@@ -312,7 +312,7 @@ pub(super) fn render_plugin_directory(
         let installed_entry = installed_owners.get(&entry.id);
         let installed = installed_entry.is_some();
         let entry_owner = entry.github_owner();
-        let org_migration = matches!(
+        let source_migration = matches!(
             (installed_entry, entry_owner.as_deref()),
             (Some(Some(cur_owner)), Some(target_owner))
                 if !cur_owner.eq_ignore_ascii_case(target_owner)
@@ -331,7 +331,7 @@ pub(super) fn render_plugin_directory(
             .map(|cap| badge_pill(capability_label(loc, *cap), false, t, cx).into_any_element())
             .collect();
 
-        let action_el: AnyElement = if installed && !org_migration {
+        let action_el: AnyElement = if installed && !source_migration {
             chip_button(
                 ("plugin-dir-open", ix),
                 s_ws::plugin_dir_installed_btn(loc),
@@ -358,8 +358,8 @@ pub(super) fn render_plugin_directory(
             .cursor_default()
             .into_any_element()
         } else {
-            let btn_label = if org_migration {
-                s_ws::plugin_dir_switch_org_btn(loc)
+            let btn_label = if source_migration {
+                s_ws::plugin_dir_switch_source_btn(loc)
             } else {
                 s_ws::plugin_dir_install_btn(loc)
             };

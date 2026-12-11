@@ -40,9 +40,9 @@ pub use diagnostics::{
 pub use github::{
     DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_WEB_BASE, DEFAULT_PLUGIN_REGISTRY_URL,
     GithubCheckTarget, GithubPluginSpec, GithubPluginTarget, GithubSourceRecord,
-    MAX_REGISTRY_BYTES, MAX_REGISTRY_ENTRIES, PLUGIN_REGISTRY_ORG, PluginRegistry,
-    PluginUpdaterConfig, PluginUpdaterEvent, PluginUpdaterHandle, RegistryEntry, RegistryKind,
-    parse_github_plugin_spec, parse_registry_json,
+    MAX_REGISTRY_BYTES, MAX_REGISTRY_ENTRIES, PluginRegistry, PluginUpdaterConfig,
+    PluginUpdaterEvent, PluginUpdaterHandle, RegistryEntry, RegistryKind, parse_github_plugin_spec,
+    parse_registry_json,
 };
 pub use hub::{
     Binding, Commands, Notice, OriginSummary, PluginInfo, PluginStatus, ResolvedTimelineMeta,

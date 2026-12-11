@@ -20,9 +20,6 @@ use super::spec::GithubPluginSpec;
 /// Active UI locale used when formatting background registry fetch errors (`0 = En`, `1 = ZhHans`).
 static REGISTRY_ERROR_LOCALE: AtomicU8 = AtomicU8::new(0);
 
-/// Required GitHub organization owner for community registry plugin repositories.
-pub const PLUGIN_REGISTRY_ORG: &str = "iris-plugins";
-
 /// Canonical read-only GitHub raw CDN URL for the Iris community plugin & theme directory.
 pub const DEFAULT_PLUGIN_REGISTRY_URL: &str =
     "https://raw.githubusercontent.com/iris-plugins/.github/main/registry.json";
@@ -310,17 +307,10 @@ fn parse_registry_json_for(bytes: &[u8], locale: UiLocale) -> Result<PluginRegis
             });
         }
         let github_spec = validate_text_field("github_spec", &entry.github_spec, 512, locale)?;
-        let spec = GithubPluginSpec::parse_for(&github_spec, locale).map_err(|e| match locale {
+        GithubPluginSpec::parse_for(&github_spec, locale).map_err(|e| match locale {
             UiLocale::ZhHans => format!("目录条目 `{id}` 的 GitHub 地址无效：{e}"),
             UiLocale::En => format!("entry `{id}` has invalid github_spec: {e}"),
         })?;
-        if !spec.owner.eq_ignore_ascii_case(PLUGIN_REGISTRY_ORG) {
-            log::warn!(
-                "Skipping registry entry `{id}` outside `{PLUGIN_REGISTRY_ORG}` org (owner `{}`)",
-                spec.owner
-            );
-            continue;
-        }
         if !seen_ids.insert(id.clone()) {
             return Err(match locale {
                 UiLocale::ZhHans => format!("插件目录包含重复的插件 ID `{id}`"),
@@ -516,8 +506,8 @@ mod tests {
     use iris_base::rt::CancelToken;
 
     use super::{
-        DEFAULT_PLUGIN_REGISTRY_URL, MAX_REGISTRY_BYTES, PLUGIN_REGISTRY_ORG, RegistryKind,
-        fetch_plugin_registry, parse_registry_json, parse_trusted_registry_url,
+        DEFAULT_PLUGIN_REGISTRY_URL, MAX_REGISTRY_BYTES, RegistryKind, fetch_plugin_registry,
+        parse_registry_json, parse_trusted_registry_url,
     };
     use iris_api::{ApiCompatibility, ApiVersion, PLUGIN_API_VERSION};
 
@@ -542,10 +532,6 @@ mod tests {
                 .count(),
             4
         );
-        assert!(reg.entries.iter().all(|e| {
-            e.github_owner()
-                .is_some_and(|owner| owner.eq_ignore_ascii_case(PLUGIN_REGISTRY_ORG))
-        }));
         assert!(reg.entries.iter().all(|e| e.api_version.is_none()));
         assert!(
             reg.entries
@@ -570,29 +556,29 @@ mod tests {
     }
 
     #[test]
-    fn parse_registry_filters_non_org_entries_and_checks_api_version() {
+    fn parse_registry_keeps_any_github_owner_and_checks_api_version() {
         let mixed = br#"{
             "schema_version": 1,
             "entries": [
-                {"id":"third.party","name":"Third","summary":"Skip me","kind":"tool","github_spec":"Alpenl/iris-plugin-third"},
+                {"id":"third.party","name":"Third","summary":"Third-party repo","kind":"tool","github_spec":"Alpenl/iris-plugin-third"},
                 {"id":"community.ok","name":"OK","summary":"Org plugin","kind":"tool","github_spec":"IRIS-PLUGINS/iris-plugin-ok","api_version":"0.0.1"},
                 {"id":"community.future","name":"Future","summary":"New API","kind":"tool","github_spec":"iris-plugins/iris-plugin-future","api_version":"9.0.0"}
             ]
         }"#;
-        let reg = parse_registry_json(mixed).expect("non-org entry skipped gracefully");
-        assert_eq!(reg.entries.len(), 2);
-        assert_eq!(reg.entries[0].id, "community.ok");
-        assert_eq!(
-            reg.entries[0].github_owner().as_deref(),
-            Some("IRIS-PLUGINS")
-        );
-        assert_eq!(
-            reg.entries[0].api_compatibility(),
-            ApiCompatibility::Compatible
-        );
-        assert_eq!(reg.entries[1].id, "community.future");
+        // Listing is curated by reviewing `registry.json` itself; a directory install goes
+        // through the same digest check and permission review as a manual `owner/repo` one.
+        let reg = parse_registry_json(mixed).expect("entries from any owner are listed");
+        assert_eq!(reg.entries.len(), 3);
+        assert_eq!(reg.entries[0].id, "third.party");
+        assert_eq!(reg.entries[0].github_owner().as_deref(), Some("Alpenl"));
+        assert_eq!(reg.entries[1].id, "community.ok");
         assert_eq!(
             reg.entries[1].api_compatibility(),
+            ApiCompatibility::Compatible
+        );
+        assert_eq!(reg.entries[2].id, "community.future");
+        assert_eq!(
+            reg.entries[2].api_compatibility(),
             ApiCompatibility::HostTooOld {
                 plugin: ApiVersion::parse("9.0.0").unwrap(),
                 host: ApiVersion::parse(PLUGIN_API_VERSION).unwrap(),

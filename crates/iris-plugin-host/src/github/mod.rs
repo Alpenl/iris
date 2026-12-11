@@ -7,8 +7,8 @@ mod spec;
 mod updater;
 
 pub use registry::{
-    DEFAULT_PLUGIN_REGISTRY_URL, MAX_REGISTRY_BYTES, MAX_REGISTRY_ENTRIES, PLUGIN_REGISTRY_ORG,
-    PluginRegistry, RegistryEntry, RegistryKind, parse_registry_json,
+    DEFAULT_PLUGIN_REGISTRY_URL, MAX_REGISTRY_BYTES, MAX_REGISTRY_ENTRIES, PluginRegistry,
+    RegistryEntry, RegistryKind, parse_registry_json,
 };
 pub use spec::{
     GithubPluginSpec, GithubPluginTarget, GithubSourceRecord, parse_github_plugin_spec,
