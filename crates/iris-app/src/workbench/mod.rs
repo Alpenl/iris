@@ -498,7 +498,7 @@ impl WorkbenchController {
 
         let mut changes = WorkbenchDomainChanges::empty();
         if self.settings.theme_id != merged.theme_id
-            || self.settings.ui_font_scale != merged.ui_font_scale
+            || self.settings.ui_size != merged.ui_size
             || self.settings.ui_font != merged.ui_font
             || self.settings.mono_font != merged.mono_font
         {

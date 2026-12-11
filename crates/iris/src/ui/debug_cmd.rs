@@ -137,6 +137,7 @@ fn json_bounds(rect: Option<Bounds<Pixels>>) -> String {
 
 struct UiJsonInput<'a> {
     theme_id: &'a str,
+    ui_size: iris_core::settings::UiSize,
     active_plugin_theme_loaded: bool,
     window_frame: WindowFrame,
     dock_style: DockStyle,
@@ -188,7 +189,7 @@ fn format_ui_json(input: &UiJsonInput<'_>) -> String {
     let t = input.tokens;
     let s = input.shell;
     let frameless = s.frame == WindowFrame::Frameless;
-    format!(
+    let mut json = format!(
         "{{\"theme_id\":{},\"active_plugin_theme_loaded\":{},\"window_frame\":{},\"dock_style\":{},\"directory_open\":{},\"sidebar_tabs\":[{}],\"dock_visible\":{},\"chrome_visible\":{},\"consent_open\":{},\"installed_plugins\":[{}],\"renders\":{},\"window\":{{\"w\":{:.2},\"h\":{:.2}}},\"shell\":{{\"frameless\":{},\"titlebar_mode\":{},\"titlebar_hidden\":{},\"titlebar_visible\":{},\"dock_mode\":{},\"hide_dividers\":{},\"sidebar_entries_visible\":{},\"viewport_drag_window\":{},\"fit_window_to_video\":{},\"effective_sidebar_width\":{:.2},\"floating_dock_max_width\":{},\"dock_margin\":{}}},\"colors\":{{\"window_bg\":{},\"dock_bg\":{},\"text\":{},\"text_muted\":{},\"text_dim\":{},\"text_faint\":{},\"accent\":{},\"accent_text\":{},\"danger\":{},\"line\":{},\"line_strong\":{}}},\"bounds\":{{\"settings\":{},\"sidebar_toggle\":{},\"dock\":{},\"more_menu\":{},\"app_menu\":{}}},\"plugins\":{{\"toolbar_total\":{},\"toolbar_visible\":{},\"status_total\":{},\"overlay_nodes\":{},\"timed_cues\":{}}}}}",
         json_escape(public_theme_id),
         input.active_plugin_theme_loaded,
@@ -236,7 +237,35 @@ fn format_ui_json(input: &UiJsonInput<'_>) -> String {
         input.status_total,
         input.overlay_nodes,
         input.timed_cues,
-    )
+    );
+    json.pop();
+    json.push_str(&format!(
+        ",\"ui_size\":{},\"sizes\":{{",
+        json_escape(input.ui_size.as_str())
+    ));
+    let sizes = [
+        ("text_xs", t.text_xs),
+        ("text_sm", t.text_sm),
+        ("text_md", t.text_md),
+        ("text_lg", t.text_lg),
+        ("icon_sm", t.icon_sm),
+        ("icon_md", t.icon_md),
+        ("icon_lg", t.icon_lg),
+        ("control_h_sm", t.control_h_sm),
+        ("control_h_md", t.control_h_md),
+        ("row_h", t.row_h),
+        ("dock_h", t.dock_h),
+        ("titlebar_h", t.titlebar_h),
+    ];
+    json.push_str(
+        &sizes
+            .into_iter()
+            .map(|(name, value)| format!("\"{name}\":{}", f32::from(value)))
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    json.push_str("}}");
+    json
 }
 
 impl WindowShell {
@@ -396,6 +425,7 @@ impl WindowShell {
                 };
                 let json = format_ui_json(&UiJsonInput {
                     theme_id: snap.theme_id,
+                    ui_size: self.settings().ui_size,
                     active_plugin_theme_loaded: snap.active_plugin_theme_loaded,
                     window_frame: snap.window_frame,
                     dock_style: snap.dock_style,
@@ -585,6 +615,7 @@ mod tests {
     fn format_ui_json_emits_single_line_contract_payload_including_shell_state() {
         let json = format_ui_json(&UiJsonInput {
             theme_id: "plugin:example.cinema-ui",
+            ui_size: iris_core::settings::UiSize::Standard,
             active_plugin_theme_loaded: true,
             window_frame: WindowFrame::Standard,
             dock_style: DockStyle::Floating,
@@ -621,6 +652,9 @@ mod tests {
             timed_cues: 1,
         });
         assert!(!json.contains('\n'));
+        assert!(json.contains("\"ui_size\":\"standard\""));
+        assert!(json.contains("\"text_md\":13"));
+        assert!(json.contains("\"icon_sm\":14"));
         assert!(json.contains("\"theme_id\":\"example.cinema-ui\""));
         assert!(json.contains("\"active_plugin_theme_loaded\":true"));
         assert!(json.contains("\"window_frame\":\"standard\""));
@@ -636,6 +670,7 @@ mod tests {
 
         let min_json = format_ui_json(&UiJsonInput {
             theme_id: "graphite",
+            ui_size: iris_core::settings::UiSize::Standard,
             active_plugin_theme_loaded: false,
             window_frame: WindowFrame::Frameless,
             dock_style: DockStyle::Standard,

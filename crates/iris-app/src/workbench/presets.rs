@@ -42,7 +42,7 @@ impl WorkbenchController {
     ) -> PresetSwitchStep {
         let prev_preset_id = self.settings.active_preset.clone();
         let prev_theme = self.settings.theme_id.clone();
-        let prev_scale = self.settings.ui_font_scale;
+        let prev_size = self.settings.ui_size;
         let prev_disabled_plugins = self.settings.disabled_plugins.clone();
         let prev_pinned = self.settings.always_on_top;
         self.pending_startup_preset = None;
@@ -51,7 +51,7 @@ impl WorkbenchController {
 
         let transition = apply(&mut self.preset_rt, &mut self.settings);
         let theme_changed = self.settings.theme_id != prev_theme
-            || (self.settings.ui_font_scale - prev_scale).abs() > 0.005
+            || self.settings.ui_size != prev_size
             || prev_disabled_plugins != self.settings.disabled_plugins;
         let changes = WorkbenchDomainChanges {
             changed: true,

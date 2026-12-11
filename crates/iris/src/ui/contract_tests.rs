@@ -1359,7 +1359,12 @@ fn dock_visibility_scaling_dual_extras_floating_status_and_filmstrip_window_boun
 
     // High ui_scale shrinks effective dock width so secondary controls overflow before clipping.
     let unscaled = DockVisibility::for_scaled_width(720., 1.0, Kind::Video, DockStyle::Standard);
-    let scaled = DockVisibility::for_scaled_width(720., 1.35, Kind::Video, DockStyle::Standard);
+    let scaled = DockVisibility::for_scaled_width(
+        720.,
+        iris_core::settings::UiSize::XLarge.layout_scale(),
+        Kind::Video,
+        DockStyle::Standard,
+    );
     assert!(unscaled.show_volume_bars && unscaled.show_speed);
     assert!(!scaled.show_volume_bars && !scaled.show_speed);
     assert!(

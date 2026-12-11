@@ -1,6 +1,7 @@
 //! Unified `Files` sidebar view: 3-variant [`iris_app::DirRow`] (`Up`, `Item(CatalogItem)`, `LoadMore`)
 //! driving local directories, `MediaSource` plugins, and favorites without render mutations.
 
+use crate::ui::kit::IconSize;
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -132,7 +133,7 @@ fn entry_action_buttons(
                         cx,
                     );
                 }))
-                .child(svg().path(svg_path).size(px(12.)).text_color(t.text_dim))
+                .child(svg().path(svg_path).size(t.icon_sm).text_color(t.text_dim))
                 .into_any_element()
         })
         .collect()
@@ -472,7 +473,7 @@ fn source_banner(
                 .bg(t.window_bg)
                 .cursor_text()
                 .hover(|s| s.border_color(t.line_strong))
-                .child(icon(Icon::Search, 12., t.text_faint))
+                .child(icon(Icon::Search, IconSize::Sm, t.text_faint, t))
                 .child(
                     ellipsis_text(hint)
                         .flex_1()
@@ -571,7 +572,9 @@ fn source_banner(
                                     .hover(|s| s.bg(t.hover).text_color(t.text))
                             })
                             .child(ellipsis_text(label).flex_1())
-                            .when(active, |d| d.child(icon(Icon::Check, 11., t.accent)))
+                            .when(active, |d| {
+                                d.child(icon(Icon::Check, IconSize::Sm, t.accent, t))
+                            })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(model_listener(model, move |this, _, _, cx| {
                                 this.catalog_ui.source_tab_dropdown_open = false;
@@ -1368,8 +1371,9 @@ fn render_dir_row(
                 })
                 .child(icon(
                     Icon::Refresh,
-                    13.,
+                    IconSize::Sm,
                     if loading { t.accent } else { t.text_dim },
+                    t,
                 ))
                 .child(ellipsis_text(label).text_size(t.text_sm))
                 .on_click(model_listener(model, move |this, _, _, cx| {
@@ -1776,7 +1780,12 @@ pub(super) fn render_sidebar_files(
                                                         .rounded(t.radius_sm)
                                                         .cursor_pointer()
                                                         .hover(|s| s.bg(t.hover))
-                                                        .child(icon(Icon::Bookmark, 13., t.accent))
+                                                        .child(icon(
+                                                            Icon::Bookmark,
+                                                            IconSize::Sm,
+                                                            t.accent,
+                                                            t,
+                                                        ))
                                                         .child(
                                                             ellipsis_text(name)
                                                                 .flex_1()
@@ -1829,7 +1838,12 @@ pub(super) fn render_sidebar_files(
                                                     .rounded(t.radius_sm)
                                                     .cursor_pointer()
                                                     .hover(|s| s.bg(t.hover))
-                                                    .child(icon(glyph, 13., t.text_dim))
+                                                    .child(icon(
+                                                        glyph,
+                                                        IconSize::Sm,
+                                                        t.text_dim,
+                                                        t,
+                                                    ))
                                                     .child(
                                                         ellipsis_text(label)
                                                             .flex_1()

@@ -2,6 +2,7 @@
 //! `render_text_field` widget across Search, Palette, and Forms, and direct
 //! `WindowShell` / `EntityInputHandler` integration.
 
+use crate::ui::kit::IconSize;
 use std::cell::RefCell;
 use std::ops::{Deref, DerefMut, Range};
 use std::rc::Rc;
@@ -612,7 +613,7 @@ pub(in crate::ui) fn render_text_field(
                     }
                 }
             }))
-            .child(icon(Icon::Close, 11., t.text_dim))
+            .child(icon(Icon::Close, IconSize::Sm, t.text_dim, t))
     });
 
     let field_h = px(f32::from(spec.height).max(f32::from(min_field_h)));
@@ -640,8 +641,9 @@ pub(in crate::ui) fn render_text_field(
         .when_some(spec.leading_icon, |d, g| {
             d.child(icon(
                 g,
-                13.,
+                IconSize::Sm,
                 if accent_ring { t.accent } else { t.text_dim },
+                t,
             ))
         })
         .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, w, cx| {

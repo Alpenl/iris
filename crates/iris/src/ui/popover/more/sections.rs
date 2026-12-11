@@ -1,6 +1,7 @@
 //! Dynamic narrow-window overflow controls and 4-channel video EQ sections for the
 //! "More" popover, sharing a single [`ScrollNode<MoreStatic, MoreAction>`] model with keyboard navigation.
 
+use crate::ui::kit::IconSize;
 use gpui::{
     AnyElement, App, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
@@ -319,8 +320,9 @@ pub(super) fn render_overflow_volume_row(
                         } else {
                             Icon::Volume
                         },
-                        13.,
+                        IconSize::Sm,
                         if silent { t.accent } else { t.text_dim },
+                        t,
                     ))
                     .child(ellipsis_text(loc.pick("音量", "Volume")).flex_1()),
             )
@@ -363,7 +365,7 @@ pub(super) fn render_eq_section(
                 .min_w(px(0.))
                 .text_size(t.text_xs)
                 .text_color(t.text_dim)
-                .child(icon(Icon::Sliders, 12., t.text_faint))
+                .child(icon(Icon::Sliders, IconSize::Sm, t.text_faint, t))
                 .child(ellipsis_text(loc.pick("画面均衡器", "Video Equalizer")).flex_1()),
         )
         .child(

@@ -92,7 +92,7 @@ pub(in crate::ui) fn render_host_consent(
     }
     let loc = m.ui_locale();
     // Authorization uses native colors, unaffected by a plugin's selected theme.
-    let t = ThemeTokens::resolve_scaled("graphite", None, m.settings().ui_font_scale);
+    let t = ThemeTokens::resolve_scaled("graphite", None, m.settings().ui_size);
     let mono_font = ThemeFonts::of(cx).mono;
     let line = |text: String| {
         div()

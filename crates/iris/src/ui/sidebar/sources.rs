@@ -1,6 +1,7 @@
 //! 浏览 page home (继续观看, 位置, 插件面板) and the plugin panel page reached from it
 //! or from a plugin location's settings gear.
 
+use crate::ui::kit::IconSize;
 use gpui::{
     App, Div, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
     ScrollWheelEvent, SharedString, Stateful, StatefulInteractiveElement, Styled, div,
@@ -248,7 +249,7 @@ fn manage_plugins_row(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> 
                     this.reconcile_input_focus(w, cx);
                     this.notify_ui(cx);
                 }))
-                .child(icon(Icon::Settings, 12., t.text_dim))
+                .child(icon(Icon::Settings, IconSize::Sm, t.text_dim, t))
                 .child(
                     ellipsis_text(loc.pick("管理与发现插件", "Manage & Discover Plugins")).flex_1(),
                 ),
@@ -283,7 +284,12 @@ fn home_row(
         .cursor_pointer()
         .when(active, |d| d.bg(t.selected))
         .when(!active, |d| d.hover(|s| s.bg(t.hover)))
-        .child(icon(glyph, 13., if active { t.accent } else { t.text_dim }))
+        .child(icon(
+            glyph,
+            IconSize::Sm,
+            if active { t.accent } else { t.text_dim },
+            t,
+        ))
         .child(
             ellipsis_text(title)
                 .flex_1()
@@ -527,7 +533,7 @@ fn icon_title_row(glyph: Icon, title: String, t: ThemeTokens) -> Div {
         .flex()
         .items_center()
         .gap(px(6.))
-        .child(icon(glyph, 13., t.accent))
+        .child(icon(glyph, IconSize::Sm, t.accent, t))
         .child(
             ellipsis_text(title)
                 .flex_1()
@@ -881,12 +887,13 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                         .gap(px(6.))
                         .child(icon(
                             glyph,
-                            13.,
+                            IconSize::Sm,
                             if is_current || remote {
                                 t.accent
                             } else {
                                 t.text_faint
                             },
+                            t,
                         ))
                         .child(
                             middle_ellipsis_title(label.into(), t.text_sm)

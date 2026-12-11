@@ -7,8 +7,9 @@
 mod contrast;
 
 use gpui::{App, Global, Pixels, Rgba, SharedString, px, rgba};
-use iris_api::{ControlDensity, ThemeMode, UiThemeSpec};
+use iris_api::{ThemeMode, UiThemeSpec};
 use iris_core::locale::UiLocale;
+use iris_core::settings::UiSize;
 
 use self::contrast::guard_plugin_palette;
 
@@ -33,7 +34,8 @@ pub(crate) const SPACE_MD: f32 = 12.;
 pub(crate) const SPACE_LG: f32 = 16.;
 
 const MACOS_TITLEBAR_H: f32 = 36.;
-const WINDOWS_TITLEBAR_H: f32 = 30.;
+const WINDOWS_TITLEBAR_H: f32 = 32.;
+#[cfg(test)]
 const TITLEBAR_H: f32 = if cfg!(target_os = "macos") {
     MACOS_TITLEBAR_H
 } else {
@@ -369,6 +371,9 @@ pub(crate) struct ThemeTokens {
     pub(crate) control_h_sm: Pixels,
     pub(crate) control_h_md: Pixels,
     pub(crate) ui_scale: f32,
+    pub(crate) icon_sm: Pixels,
+    pub(crate) icon_md: Pixels,
+    pub(crate) icon_lg: Pixels,
 }
 
 impl Global for ThemeTokens {}
@@ -392,27 +397,34 @@ impl ThemeTokens {
         contrast::relative_luminance(self.window_bg) < 0.5
     }
 
-    /// Resolves `base_id` merged with optional plugin [`UiThemeSpec`] overrides at `1.0` scale.
+    /// Resolves `base_id` merged with optional plugin [`UiThemeSpec`] overrides at Standard size.
     pub(crate) fn resolve(base_id: &str, plugin_override: Option<&UiThemeSpec>) -> Self {
-        Self::resolve_scaled(base_id, plugin_override, 1.0)
+        Self::resolve_scaled(base_id, plugin_override, UiSize::Standard)
     }
 
     /// Resolves `base_id` merged with optional plugin [`UiThemeSpec`] overrides and
-    /// user `ui_font_scale` (`0.85`..=`1.35`), keeping `window_bg` opaque and enforcing
+    /// user `UiSize`, keeping `window_bg` opaque and enforcing
     /// anti-clipping container bounds across all scale factors.
     pub(crate) fn resolve_scaled(
         base_id: &str,
         plugin_override: Option<&UiThemeSpec>,
-        ui_font_scale: f32,
+        ui_size: UiSize,
     ) -> Self {
-        let s = if ui_font_scale.is_finite() {
-            ui_font_scale.clamp(
-                iris_core::settings::MIN_UI_FONT_SCALE,
-                iris_core::settings::MAX_UI_FONT_SCALE,
-            )
+        Self::resolve_for_platform(base_id, plugin_override, ui_size, cfg!(target_os = "macos"))
+    }
+
+    fn resolve_for_platform(
+        base_id: &str,
+        plugin_override: Option<&UiThemeSpec>,
+        ui_size: UiSize,
+        macos: bool,
+    ) -> Self {
+        let titlebar_base = if macos {
+            MACOS_TITLEBAR_H
         } else {
-            iris_core::settings::DEFAULT_UI_FONT_SCALE
+            WINDOWS_TITLEBAR_H
         };
+        let s = ui_size.layout_scale();
         let mut p = if plugin_override.and_then(|sp| sp.mode) == Some(ThemeMode::Light)
             && !base_id.eq_ignore_ascii_case("daylight")
             && !base_id.eq_ignore_ascii_case("paper")
@@ -421,13 +433,12 @@ impl ThemeTokens {
         } else {
             ThemePalette::for_id(base_id)
         };
-        let mut tb_h = TITLEBAR_H;
+        let mut tb_h = titlebar_base;
         let mut dk_h = DOCK_H;
         let mut rw_h = ROW_H;
         let mut radius = DEFAULT_CORNER_RADIUS;
         let mut radius_md = 0.0_f32;
         let mut radius_sm = 0.0_f32;
-        let mut density_mul = 1.0_f32;
         let mut accent_text = p.window_bg;
         let mut titlebar_bg = p.window_bg;
         let mut dock_bg = p.window_bg;
@@ -496,34 +507,37 @@ impl ThemeTokens {
             radius_sm = (radius * 0.40).round().clamp(0.0, 32.0);
             apply_metric_override(&mut radius_md, spec.corner_radius_md, 0.0, 32.0);
             apply_metric_override(&mut radius_sm, spec.corner_radius_sm, 0.0, 32.0);
-            if let Some(density) = spec.density {
-                density_mul = match density {
-                    ControlDensity::Compact => 0.90,
-                    ControlDensity::Standard => 1.0,
-                    ControlDensity::Comfortable => 1.12,
-                };
-            }
         }
 
-        let text_xs = px((10. * s).round());
-        let text_sm = px((11. * s).round());
-        let text_md = px((12. * s).round());
-        let text_lg = px((13. * s).round());
-        let control_h_sm = px((24. * s * density_mul).round().max(20.));
-        let control_h_md = px((28. * s * density_mul).round().max(24.));
-        let text_md_f = f32::from(text_md);
-        let tb_h = (tb_h * s * density_mul)
+        let [xs, sm, md, lg, ism, imd, ilg, csm, cmd, row, dock, mac, win] = match ui_size {
+            UiSize::Small => [
+                10., 11., 12., 13., 12., 16., 20., 24., 28., 28., 36., 36., 30.,
+            ],
+            UiSize::Standard => [
+                11., 12., 13., 15., 14., 16., 20., 24., 28., 28., 36., 36., 32.,
+            ],
+            UiSize::Large => [
+                12., 13., 15., 17., 16., 18., 22., 28., 32., 32., 40., 40., 36.,
+            ],
+            UiSize::XLarge => [
+                13., 15., 17., 20., 18., 20., 24., 32., 36., 36., 44., 44., 40.,
+            ],
+        };
+        let titlebar = if macos { mac } else { win };
+        let text_xs = px(xs);
+        let text_sm = px(sm);
+        let text_md = px(md);
+        let text_lg = px(lg);
+        let control_h_sm = px(csm);
+        let control_h_md = px(cmd);
+        let tb_h = (tb_h * titlebar / titlebar_base)
             .round()
-            .max(text_md_f + 6.)
-            .clamp(20., (96. * s * density_mul).ceil().max(20.));
-        let dk_h = (dk_h * s * density_mul)
+            .max((md * 1.8 + 6.).ceil());
+        let dk_h = (dk_h * dock / DOCK_H)
             .round()
-            .max(text_md_f + 10.)
-            .clamp(28., (120. * s * density_mul).ceil().max(28.));
-        let rw_h = (rw_h * s * density_mul)
-            .round()
-            .max(text_md_f + 4.)
-            .clamp(18., (72. * s * density_mul).ceil().max(18.));
+            .max((md * 1.8 + 8.).ceil())
+            .max(cmd + 4.);
+        let rw_h = (rw_h * row / ROW_H).round().max((md * 1.8).ceil());
 
         Self {
             window_bg: rgba(p.window_bg),
@@ -563,6 +577,9 @@ impl ThemeTokens {
             control_h_sm,
             control_h_md,
             ui_scale: s,
+            icon_sm: px(ism),
+            icon_md: px(imd),
+            icon_lg: px(ilg),
         }
     }
 }
@@ -615,6 +632,7 @@ fn apply_metric_override(slot: &mut f32, value: Option<f32>, min: f32, max: f32)
 
 #[cfg(test)]
 mod tests {
+    use iris_core::settings::UiSize;
     use std::path::Path;
 
     use gpui::{px, rgb, rgba};
@@ -623,8 +641,7 @@ mod tests {
 
     use super::contrast::{MIN_BRAND_CONTRAST, contrast, relative_luminance};
     use super::{
-        BUILTIN_THEMES, DOCK_H, MACOS_TITLEBAR_H, OLED_PALETTE, ROW_H, TITLEBAR_H, ThemeTokens,
-        WINDOWS_TITLEBAR_H, parse_hex_rgba,
+        BUILTIN_THEMES, DOCK_H, OLED_PALETTE, ROW_H, TITLEBAR_H, ThemeTokens, parse_hex_rgba,
     };
 
     #[test]
@@ -739,7 +756,7 @@ mod tests {
             let manifest: Manifest = iris_base::bounded_json::decode(raw.as_bytes(), 256 * 1024)
                 .unwrap_or_else(|e| panic!("parse {manifest_path:?}: {e}"));
             let spec = manifest.theme.expect("example plugin theme spec");
-            let t = ThemeTokens::resolve_scaled("graphite", Some(&spec), 1.0);
+            let t = ThemeTokens::resolve_scaled("graphite", Some(&spec), UiSize::Standard);
 
             assert!(
                 t.danger.r > t.danger.g && t.danger.r > t.danger.b && t.danger.a >= 0.9,
@@ -814,7 +831,7 @@ mod tests {
     #[test]
     fn clamps_extreme_and_non_finite_metrics_with_proportional_and_override_radii() {
         let cases = [
-            (-50.0, -10.0, -99.0, -5.0, 0.0, 0.0, 0.0, 20.0, 28.0, 18.0),
+            (-50.0, -10.0, -99.0, -5.0, 0.0, 0.0, 0.0, 30.0, 32.0, 24.0),
             (
                 999.0, 999.0, 999.0, 999.0, 32.0, 21.0, 13.0, 96.0, 120.0, 72.0,
             ),
@@ -831,7 +848,7 @@ mod tests {
                 ROW_H,
             ),
             (12.0, 40.0, 48.0, 30.0, 12.0, 8.0, 5.0, 40.0, 48.0, 30.0),
-            (20.0, 24.0, 30.0, 20.0, 20.0, 13.0, 8.0, 24.0, 30.0, 20.0),
+            (20.0, 24.0, 30.0, 20.0, 20.0, 13.0, 8.0, 30.0, 32.0, 24.0),
         ];
         for (r, tb, dk, rw, exp_lg, exp_md, exp_sm, exp_tb, exp_dk, exp_rw) in cases {
             let spec = UiThemeSpec {
@@ -923,53 +940,72 @@ mod tests {
     }
 
     #[test]
-    fn ui_font_scaling_prevents_container_clipping_across_full_range() {
-        for scale in [0.5, 0.85, 1.0, 1.2, 1.35, 2.0, f32::NAN] {
-            let t = ThemeTokens::resolve_scaled("graphite", None, scale);
-            assert!(
-                (0.85..=1.35).contains(&t.ui_scale),
-                "clamped ui_scale={}",
-                t.ui_scale
-            );
-            assert!(t.text_xs <= t.text_sm && t.text_sm <= t.text_md && t.text_md <= t.text_lg);
-            assert!(f32::from(t.row_h) >= f32::from(t.text_md) * 1.8);
-            assert!(f32::from(t.titlebar_h) >= f32::from(t.text_md) * 1.8 + 6.);
-            assert!(f32::from(t.dock_h) >= f32::from(t.text_md) * 1.8 + 8.);
-            assert!(f32::from(t.dock_h) >= f32::from(t.control_h_md) + 4.);
-            assert!(f32::from(t.control_h_sm) >= f32::from(t.text_sm) * 1.8);
-            assert!(f32::from(t.control_h_md) >= f32::from(t.text_md) * 1.8);
-        }
-        let max_t = ThemeTokens::resolve_scaled("graphite", None, 1.35);
-        assert_eq!(max_t.text_md, px(16.0));
-        assert!(f32::from(max_t.row_h) >= 29.0);
-        assert_eq!(super::theme_preview_colors("oled"), (0x000000, 0xFF5B1F));
-        assert_eq!(super::theme_preview_colors("glacier"), (0x0B0E14, 0x38BDF8));
-
-        // Verify both macOS (36px) and compact Windows (30px) default titlebar heights
-        // preserve anti-clipping and button clearance across all scale factors.
-        for (base_tb, expected_1x) in [(MACOS_TITLEBAR_H, 36.0), (WINDOWS_TITLEBAR_H, 30.0)] {
-            let spec = UiThemeSpec {
-                titlebar_height: Some(base_tb),
-                ..Default::default()
-            };
-            assert_eq!(
-                ThemeTokens::resolve("graphite", Some(&spec)).titlebar_h,
-                px(expected_1x)
-            );
-            for scale in [0.85, 1.0, 1.2, 1.35] {
-                let t = ThemeTokens::resolve_scaled("graphite", Some(&spec), scale);
-                assert!(
-                    f32::from(t.titlebar_h) >= f32::from(t.text_md) * 1.8 + 6.,
-                    "base_tb={base_tb} scale={scale}: titlebar_h={:?} text_md={:?}",
-                    t.titlebar_h,
-                    t.text_md
+    fn ui_size_tables_and_overrides() {
+        let tables = [
+            [
+                10., 11., 12., 13., 12., 16., 20., 24., 28., 28., 36., 36., 30.,
+            ],
+            [
+                11., 12., 13., 15., 14., 16., 20., 24., 28., 28., 36., 36., 32.,
+            ],
+            [
+                12., 13., 15., 17., 16., 18., 22., 28., 32., 32., 40., 40., 36.,
+            ],
+            [
+                13., 15., 17., 20., 18., 20., 24., 32., 36., 36., 44., 44., 40.,
+            ],
+        ];
+        for macos in [false, true] {
+            for (size, expected) in UiSize::ALL.into_iter().zip(tables) {
+                let t = ThemeTokens::resolve_for_platform("graphite", None, size, macos);
+                let actual = [
+                    t.text_xs,
+                    t.text_sm,
+                    t.text_md,
+                    t.text_lg,
+                    t.icon_sm,
+                    t.icon_md,
+                    t.icon_lg,
+                    t.control_h_sm,
+                    t.control_h_md,
+                    t.row_h,
+                    t.dock_h,
+                ];
+                assert_eq!(actual.map(f32::from), expected[..11]);
+                assert_eq!(
+                    f32::from(t.titlebar_h),
+                    expected[if macos { 11 } else { 12 }]
                 );
-                assert!(
-                    f32::from(t.titlebar_h) >= f32::from(t.control_h_sm) + 6.,
-                    "base_tb={base_tb} scale={scale}: titlebar_h={:?} control_h_sm={:?}",
-                    t.titlebar_h,
-                    t.control_h_sm
-                );
+                assert_eq!(t.ui_scale, size.layout_scale());
+                for value in [-100., 10000., f32::NAN, f32::INFINITY] {
+                    let mut results = Vec::new();
+                    for density in [
+                        iris_api::ControlDensity::Compact,
+                        iris_api::ControlDensity::Standard,
+                        iris_api::ControlDensity::Comfortable,
+                    ] {
+                        let spec = UiThemeSpec {
+                            titlebar_height: Some(value),
+                            dock_height: Some(value),
+                            row_height: Some(value),
+                            density: Some(density),
+                            ..Default::default()
+                        };
+                        let t =
+                            ThemeTokens::resolve_for_platform("graphite", Some(&spec), size, macos);
+                        assert!(f32::from(t.row_h) >= f32::from(t.text_md) * 1.8);
+                        assert!(f32::from(t.titlebar_h) >= f32::from(t.text_md) * 1.8 + 6.);
+                        assert!(f32::from(t.dock_h) >= f32::from(t.text_md) * 1.8 + 8.);
+                        assert!(t.dock_h >= t.control_h_md + px(4.));
+                        assert!(f32::from(t.control_h_sm) >= f32::from(t.text_sm) * 1.8);
+                        assert!(f32::from(t.control_h_md) >= f32::from(t.text_md) * 1.8);
+                        assert!(t.control_h_sm >= t.icon_sm + px(8.));
+                        assert!(t.control_h_md >= t.icon_md + px(8.));
+                        results.push(t);
+                    }
+                    assert_eq!(results[0], results[1]);
+                    assert_eq!(results[1], results[2]);
+                }
             }
         }
     }

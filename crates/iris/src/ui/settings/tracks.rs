@@ -1,6 +1,7 @@
 //! Subtitles & Audio settings tab: subtitle language/scale/position/style,
 //! audio downmix/EQ presets, volume boost, pitch correction, and output devices.
 
+use crate::ui::kit::IconSize;
 use std::rc::Rc;
 
 use gpui::{
@@ -570,7 +571,9 @@ fn render_audio_page(
                                             )
                                         }),
                                 )
-                                .when(active, |d| d.child(icon(Icon::Check, 13., t.accent)))
+                                .when(active, |d| {
+                                    d.child(icon(Icon::Check, IconSize::Sm, t.accent, t))
+                                })
                         })),
                 ),
         )

@@ -2,6 +2,7 @@
 //! 正在播放, 你排的队列, 接下来 · 来自来源 (a number grid for long episode lists) and a
 //! collapsed 已播放, all as fixed-height rows of one virtualized list.
 
+use crate::ui::kit::IconSize;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -689,7 +690,7 @@ fn render_row(
             .mx(px(4.))
             .rounded(t.radius_sm)
             .bg(t.selected)
-            .child(icon(Icon::Play, 12., t.accent))
+            .child(icon(Icon::Play, IconSize::Sm, t.accent, t))
             .child(
                 ellipsis_text(title)
                     .flex_1()

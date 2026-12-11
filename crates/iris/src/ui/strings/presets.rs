@@ -349,10 +349,8 @@ pub(in crate::ui) fn preset_summary_tags(loc: UiLocale, preset: &WorkspacePreset
                 .to_owned(),
             );
         }
-        if let Some(scale) = layout.ui_font_scale
-            && (scale - 1.0).abs() > 0.01
-        {
-            tags.push(format!("{}%", (scale * 100.0).round() as i32));
+        if let Some(size) = layout.ui_size {
+            tags.push(ui_size_label(size, loc));
         }
         if layout.always_on_top == Some(true) {
             tags.push(loc.pick("置顶", "Pinned").to_owned());
@@ -518,6 +516,25 @@ pub(in crate::ui) const fn fallback_default_toast(loc: UiLocale) -> &'static str
         "当前插件预设已不可用，已回退到默认工作区",
         "Active plugin preset is no longer available; restored Default workspace",
     )
+}
+
+pub(crate) fn ui_size_label(size: iris_core::settings::UiSize, loc: UiLocale) -> String {
+    format!(
+        "{}{}{}",
+        super::settings::ui_size_title(loc),
+        loc.pick("：", ": "),
+        ui_size_name(size, loc)
+    )
+}
+
+pub(crate) fn ui_size_name(size: iris_core::settings::UiSize, loc: UiLocale) -> &'static str {
+    use iris_core::settings::UiSize;
+    match size {
+        UiSize::Small => loc.pick("小", "Small"),
+        UiSize::Standard => loc.pick("标准", "Standard"),
+        UiSize::Large => loc.pick("大", "Large"),
+        UiSize::XLarge => loc.pick("特大", "Extra large"),
+    }
 }
 
 #[cfg(test)]
@@ -738,7 +755,7 @@ mod tests {
             description: String::new(),
             origin: PresetOrigin::Custom,
             layout: Some(LayoutPatch {
-                ui_font_scale: Some(1.25),
+                ui_size: Some(iris_core::settings::UiSize::Large),
                 ..Default::default()
             }),
             open_source: None,
@@ -746,8 +763,9 @@ mod tests {
             plugins: None,
         };
         assert!(
-            preset_summary_tags(UiLocale::En, &scaled_preset).contains(&"125%".to_owned()),
-            "UI scale tag must be surfaced in summary tags"
+            preset_summary_tags(UiLocale::En, &scaled_preset)
+                .contains(&"Interface Size: Large".to_owned()),
+            "UI size tag must be surfaced in summary tags"
         );
 
         let en_dynamic = [

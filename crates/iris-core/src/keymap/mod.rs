@@ -925,7 +925,7 @@ mod tests {
 
     #[test]
     fn builtin_schemes_have_zero_conflicts_and_lock_text_input_firewall() {
-        assert_eq!(ACTIONS.len(), 69);
+        assert_eq!(ACTIONS.len(), 72);
         for &scheme in KeymapScheme::ALL {
             let km = Keymap {
                 scheme,
@@ -936,6 +936,13 @@ mod tests {
             for is_macos in [true, false] {
                 for entry in ACTIONS {
                     let key = km.effective_key(entry.id);
+                    if scheme == KeymapScheme::MpvClassic
+                        && matches!(entry.id, "ui_size_up" | "ui_size_down" | "ui_size_reset")
+                    {
+                        assert!(key.is_empty());
+                        assert!(entry.gpui_contexts_for_os(&key, is_macos).is_empty());
+                        continue;
+                    }
                     assert!(!key.is_empty(), "missing key for {}", entry.id);
                     assert_eq!(
                         km.find_conflict_for_os(entry.context, &key, entry.id, is_macos),
@@ -1051,6 +1058,38 @@ mod tests {
             normalize_gpui_keystroke("p", mac, !mac, false, true).as_deref(),
             Some("secondary-shift-p")
         );
+    }
+
+    #[test]
+    fn ui_size_shortcuts_in_each_scheme() {
+        for (id, key) in [
+            ("ui_size_up", "secondary-="),
+            ("ui_size_down", "secondary--"),
+            ("ui_size_reset", "secondary-0"),
+        ] {
+            let action = find_action(id).unwrap();
+            for &scheme in KeymapScheme::ALL {
+                assert_eq!(
+                    action.key_for_scheme(scheme),
+                    if scheme == KeymapScheme::MpvClassic {
+                        ""
+                    } else {
+                        key
+                    }
+                );
+                assert_eq!(action.context, "Workspace");
+                for is_macos in [true, false] {
+                    let contexts =
+                        action.gpui_contexts_for_os(action.key_for_scheme(scheme), is_macos);
+                    let expected: &[&str] = if scheme == KeymapScheme::MpvClassic {
+                        &[]
+                    } else {
+                        &["Workspace"]
+                    };
+                    assert_eq!(contexts, expected, "{id}, {scheme:?}, macOS={is_macos}");
+                }
+            }
+        }
     }
 
     #[test]

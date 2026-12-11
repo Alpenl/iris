@@ -988,7 +988,7 @@ impl WindowShell {
             let custom_w = s.directory_width;
             let auto_w = s.directory_width_auto;
             let density = s.sidebar_row_density;
-            let ui_scale = s.ui_font_scale;
+            let ui_scale = s.ui_size.layout_scale();
             let fit_pref_on = self.effective_shell_config().fit_window_to_video;
             let work_w_opt = self.chrome.geometry.last_windowed_display_work_w();
             self.chrome.geometry.plan_one_shot_video_fit(

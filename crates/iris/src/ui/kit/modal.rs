@@ -1,6 +1,7 @@
 //! Centered modal dialog shell (`t.radius_lg`, scrim click/scroll isolation)
 //! and popup/context-menu row primitives, generic over any target GPUI entity.
 
+use crate::ui::kit::IconSize;
 use std::rc::Rc;
 
 use gpui::{
@@ -349,8 +350,9 @@ pub(in crate::ui) fn menu_row(
                 .when_some(glyph, |d, g| {
                     d.child(icon(
                         g,
-                        14.,
+                        IconSize::Sm,
                         if active_accent { t.accent } else { t.text_dim },
+                        t,
                     ))
                 })
                 .child(ellipsis_text(label)),

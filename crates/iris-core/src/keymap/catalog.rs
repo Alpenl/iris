@@ -136,7 +136,7 @@ impl ActionEntry {
             | "zoom_in" | "zoom_out" => {
                 &["Viewport && media == video", "Viewport && media == image"]
             }
-            "quit" | "open_settings" => {
+            "quit" | "open_settings" | "ui_size_up" | "ui_size_down" | "ui_size_reset" => {
                 match effective_gpui_context_for_os(self.context, keystroke, is_macos) {
                     Some("Workspace && !Modal") => &["Workspace"],
                     Some("Workspace && !TextInput && !Modal") => {
@@ -563,6 +563,33 @@ pub const ACTIONS: &[ActionEntry] = &[
         "f",
         "enter",
         "f",
+    ),
+    act(
+        "ui_size_up",
+        C_WIN,
+        CTX_WS,
+        "secondary-=",
+        "",
+        "secondary-=",
+        "secondary-=",
+    ),
+    act(
+        "ui_size_down",
+        C_WIN,
+        CTX_WS,
+        "secondary--",
+        "",
+        "secondary--",
+        "secondary--",
+    ),
+    act(
+        "ui_size_reset",
+        C_WIN,
+        CTX_WS,
+        "secondary-0",
+        "",
+        "secondary-0",
+        "secondary-0",
     ),
     act(
         "cycle_window_size",
