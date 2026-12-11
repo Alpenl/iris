@@ -386,7 +386,7 @@ impl Drop for Actor {
 }
 
 pub(super) struct TaskLease {
-    _reservation: Reservation,
+    reservation: Option<Reservation>,
     _read: Option<Arc<mailbox::ReadLease>>,
     outstanding: Arc<AtomicUsize>,
     operation: u64,
@@ -403,6 +403,10 @@ impl Drop for TaskLease {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.operation);
+        // Release quota before the actor can report itself quiescent, so a
+        // caller that waits for quiescence never still sees this task's quota.
+        drop(self.reservation.take());
+        drop(self._read.take());
         self.outstanding.fetch_sub(1, Ordering::AcqRel);
     }
 }
