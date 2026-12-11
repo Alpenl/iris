@@ -441,6 +441,17 @@ impl Session {
         self.apply_vf_filters_tracked(false).map(|_| ())
     }
 
+    pub(super) fn apply_restored_photo_vf_if_needed(&self) {
+        if self.kind() == Some(Kind::Photo)
+            && (self.machine.state.hflip
+                || self.machine.state.vflip
+                || self.enhancements.monitor_lut.is_some()
+                || (self.uses_filter_orientation() && self.visual.extra_rotate != 0))
+        {
+            let _ = self.apply_vf_filters();
+        }
+    }
+
     fn apply_vf_filters_tracked(&self, track_reply: bool) -> Result<Option<u64>> {
         if matches!(self.kind(), Some(Kind::Video | Kind::Photo)) {
             let _ = self
@@ -514,19 +525,16 @@ impl Session {
                 return;
             }
         }
-        let (err_lut, err_timeline, err_tracks) = match &mut self.machine.source {
-            MediaSourceState::Failed { enhancements, .. } => (
-                enhancements.lut.take(),
-                enhancements.timeline.take(),
-                std::mem::take(&mut enhancements.tracks),
-            ),
-            _ => (None, None, Vec::new()),
+        let taken_failed = match &mut self.machine.source {
+            MediaSourceState::Failed { enhancements, .. } => Some(std::mem::take(enhancements)),
+            _ => None,
         };
-        let monitor_lut = self
-            .enhancements
-            .monitor_lut
-            .clone()
-            .or_else(|| err_lut.and_then(|w| w.upgrade()));
+        let monitor_lut = self.enhancements.monitor_lut.clone().or_else(|| {
+            taken_failed
+                .as_ref()
+                .and_then(|e| e.lut.as_ref())
+                .and_then(std::sync::Weak::upgrade)
+        });
         let pending_opening_timeline = match &self.machine.source {
             MediaSourceState::Opening {
                 transport:
@@ -542,13 +550,16 @@ impl Session {
             .timeline_owner
             .clone()
             .map(|owner| (owner, self.machine.state.chapters.clone()))
-            .or(err_timeline)
+            .or_else(|| taken_failed.as_ref().and_then(|e| e.timeline.clone()))
             .or(pending_opening_timeline);
         let mut saved_plugin_tracks = self.enhancements.tracks.snapshot_wanted_live();
-        if saved_plugin_tracks.is_empty() {
-            saved_plugin_tracks = err_tracks
-                .into_iter()
-                .filter_map(|w| w.upgrade())
+        if saved_plugin_tracks.is_empty()
+            && let Some(failed) = &taken_failed
+        {
+            saved_plugin_tracks = failed
+                .tracks
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
                 .filter(|t| t.is_live())
                 .collect();
         }
@@ -639,6 +650,9 @@ impl Session {
         };
         self.machine.on_eof = saved_on_eof;
         if !reloaded {
+            if let Some(failed) = taken_failed {
+                self.machine.attach_failed_enhancements(failed);
+            }
             return;
         }
         self.machine.set_private_identity(private_identity);
@@ -657,10 +671,11 @@ impl Session {
             self.machine.state.chapters = chapters;
             self.update_plugin_chapter();
         }
-        if hflip
-            || vflip
-            || self.enhancements.monitor_lut.is_some()
-            || (self.uses_filter_orientation() && extra_rotate != 0)
+        // For `Kind::Photo`, `loadfile_with_options` passes a file-local `vf` option;
+        // defer restoring flips/rotation/LUT until `SessionEvent::Loaded` so file-local
+        // `vf` applied at `StartFile` cannot clobber the restored filter chain.
+        if self.kind() != Some(Kind::Photo)
+            && (hflip || vflip || self.enhancements.monitor_lut.is_some())
         {
             let _ = self.apply_vf_filters();
         }
@@ -917,7 +932,7 @@ mod tests {
     /// Synthesizes a minimal valid Matroska (`.mkv`) file with a silent PCM audio
     /// track, a chapter, and two zlib-compressed (`ContentCompAlgo=0`) embedded
     /// subtitle tracks (`S_TEXT/UTF8` and `S_TEXT/ASS`).
-    fn build_zlib_subtitle_mkv(utf8_cue: &str, ass_cue: &str) -> Vec<u8> {
+    pub(super) fn build_zlib_subtitle_mkv(utf8_cue: &str, ass_cue: &str) -> Vec<u8> {
         let mut ebml_body = Vec::new();
         ebml_body.extend_from_slice(&ebml_uint(&[0x42, 0x86], 1));
         ebml_body.extend_from_slice(&ebml_uint(&[0x42, 0xF7], 1));
@@ -1181,5 +1196,173 @@ mod tests {
             assert_eq!(session.mpv.get_property_string("demuxer").unwrap(), "");
             session.shutdown();
         }
+    }
+
+    #[test]
+    fn gpu_reset_recovery_preserves_failed_enhancements_on_error_and_photo_vf_on_load() {
+        use std::collections::BTreeMap;
+
+        use crate::media_uri::MediaUri;
+        use crate::photo::Photo;
+        use crate::player::machine::{FailedEnhancements, FailedTransport, MediaSourceState};
+        use crate::player::{Chapter, ExternalTrack, RemoteMediaRequest};
+        use crate::settings::Settings;
+
+        struct StubTrack;
+        impl ExternalTrack for StubTrack {
+            fn owner(&self) -> &str {
+                "plugin-a"
+            }
+            fn id(&self) -> &str {
+                "sub-1"
+            }
+            fn label(&self) -> &str {
+                "English"
+            }
+            fn lang(&self) -> Option<&str> {
+                Some("en")
+            }
+            fn is_audio(&self) -> bool {
+                false
+            }
+            fn url(&self) -> &str {
+                "http://127.0.0.1:9/sub.vtt"
+            }
+            fn is_live(&self) -> bool {
+                true
+            }
+        }
+
+        // Part 1: Failed retry must restore `FailedEnhancements` instead of dropping them.
+        let mut session = Session::new_headless(true).unwrap();
+        let dir = crate::test_util::TestDir::new("gpu-reset-photo-vf");
+        let lut: Arc<dyn MonitorLutFilter> = Arc::new(StubMonitorLut(dir.join("dummy.cube")));
+        let track: Arc<dyn ExternalTrack> = Arc::new(StubTrack);
+        session.machine.source = MediaSourceState::Failed {
+            identity: MediaIdentity {
+                local_path: None,
+                uri: "http://[::1".into(),
+                title: Some("Broken".into()),
+                private_identity: false,
+                kind: Kind::Video,
+                photo: None,
+            },
+            transport: FailedTransport::StoppedRemote {
+                last_remote: Box::new(RemoteMediaRequest {
+                    uri: MediaUri::HttpUrl("http://[::1".into()),
+                    playback_url: "http://[::1".into(),
+                    title: "Broken".into(),
+                    kind: Kind::Video,
+                    headers: BTreeMap::new(),
+                    subtitles: Vec::new(),
+                    is_live: false,
+                    photo: None,
+                }),
+            },
+            enhancements: FailedEnhancements {
+                lut: Some(Arc::downgrade(&lut)),
+                tracks: vec![Arc::downgrade(&track)],
+                timeline: Some((
+                    "plugin-a".into(),
+                    vec![Chapter {
+                        title: "Ch1".into(),
+                        time: 0.0,
+                    }],
+                )),
+            },
+            eof_paused: false,
+        };
+        session.recover_unloaded_after_gpu_reset(&Settings::default(), 0.0, [0.0, 0.0]);
+        match &session.machine.source {
+            MediaSourceState::Failed { enhancements, .. } => {
+                assert!(
+                    enhancements
+                        .lut
+                        .as_ref()
+                        .and_then(|w| w.upgrade())
+                        .is_some(),
+                    "failed reload must preserve FailedEnhancements.lut"
+                );
+                assert_eq!(
+                    enhancements.tracks.len(),
+                    1,
+                    "failed reload must preserve FailedEnhancements.tracks"
+                );
+                assert!(
+                    enhancements.timeline.is_some(),
+                    "failed reload must preserve FailedEnhancements.timeline"
+                );
+            }
+            _ => panic!("expected session to remain in Failed state after failed retry"),
+        }
+
+        // Part 2: Kind::Photo with file-local `vf` from `photo.mpv_options()` must not clobber
+        // restored user `hflip` after GPU-reset reload completes.
+        let mut events = session.events().unwrap();
+        let photo_path = dir.join("frame.y4m");
+        std::fs::write(
+            &photo_path,
+            format!(
+                "YUV4MPEG2 W16 H16 F10:1 Ip A1:1 C420jpeg\n{}",
+                format!("FRAME\n{}", "x".repeat(384)).repeat(2)
+            ),
+        )
+        .unwrap();
+        let photo_meta = Photo {
+            size: Some((16, 16)),
+            rotate_cw: 90,
+            filter_orientation: true,
+            ..Default::default()
+        };
+        assert_eq!(photo_meta.vf_chain(0).as_deref(), Some("format=rotate=90"));
+        session
+            .load(&photo_path, Some(Kind::Photo), Some(photo_meta), 0.0, true)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !session.state().loaded {
+            while let Ok(update) = events.try_recv() {
+                session.apply_update(&update);
+            }
+            assert!(Instant::now() < deadline, "initial photo load timed out");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Apply user display horizontal flip (source vflip because rotate_cw=90 swaps axes),
+        // simulate GPU-reset stop, then recover.
+        session.execute(Command::ToggleHFlip).unwrap();
+        assert!(session.state().vflip);
+        assert_eq!(session.display_flips(), (true, false));
+        session.mpv.command(&["stop"]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while session
+            .mpv
+            .get_property_string("path")
+            .is_ok_and(|p| !p.is_empty())
+        {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        session.recover_unloaded_after_gpu_reset(&Settings::default(), 0.0, [0.0, 0.0]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !session.state().loaded {
+            while let Ok(update) = events.try_recv() {
+                session.apply_update(&update);
+            }
+            assert!(Instant::now() < deadline, "recovered photo load timed out");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let vf = session.mpv.get_property_string("vf").unwrap_or_default();
+            if vf.contains("vflip") && vf.contains("rotate=90") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "restored photo vf was clobbered: got {vf:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        session.shutdown();
     }
 }

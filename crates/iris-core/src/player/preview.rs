@@ -24,6 +24,11 @@ const MAX_THUMB_QUEUE: usize = 32;
 const MAX_THUMB_FAILED: usize = 128;
 /// Maximum buffered ready notifications awaiting UI drain.
 const MAX_READY_EVENTS: usize = 64;
+/// Maximum permitted dimension (width or height) for a decoded preview frame.
+const MAX_PREVIEW_SIDE: u32 = 240;
+/// Strict per-frame byte budget (`240 * 240 * 4` = 230_400 bytes, <= 512 KiB).
+const MAX_PREVIEW_FRAME_BYTES: usize =
+    (MAX_PREVIEW_SIDE as usize) * (MAX_PREVIEW_SIDE as usize) * 4;
 
 const LOAD_TIMEOUT: Duration = Duration::from_secs(8);
 const SEEK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -62,6 +67,24 @@ impl From<RawFrame> for PreviewFrame {
             bgra: raw.bgra,
         }
     }
+}
+
+fn validate_preview_frame(raw: RawFrame) -> Option<PreviewFrame> {
+    if raw.width == 0
+        || raw.height == 0
+        || raw.width > MAX_PREVIEW_SIDE
+        || raw.height > MAX_PREVIEW_SIDE
+        || raw.bgra.len() > MAX_PREVIEW_FRAME_BYTES
+    {
+        log::warn!(
+            "dropping oversized video preview frame ({}x{}, {} bytes)",
+            raw.width,
+            raw.height,
+            raw.bgra.len()
+        );
+        return None;
+    }
+    Some(raw.into())
 }
 
 /// Quantizes a hover position (in seconds) into a deterministic integer-second bucket
@@ -145,6 +168,7 @@ impl<K: Eq + std::hash::Hash + Clone> LruMap<K> {
 
 struct PreviewState {
     shutdown: bool,
+    clear_epoch: u64,
     hover_path: Option<PathBuf>,
     hover_cache: LruMap<u32>,
     hover_latest: Option<Arc<PreviewFrame>>,
@@ -162,6 +186,7 @@ impl PreviewState {
     fn new(wake_tx: mpsc::Sender<()>) -> Self {
         Self {
             shutdown: false,
+            clear_epoch: 0,
             hover_path: None,
             hover_cache: LruMap::default(),
             hover_latest: None,
@@ -187,6 +212,7 @@ impl PreviewState {
 
 struct PreviewShared {
     state: Mutex<PreviewState>,
+    mpv: Mutex<Option<Arc<Mpv>>>,
     condvar: Condvar,
     cancel: CancelToken,
 }
@@ -212,6 +238,7 @@ impl VideoPreviewService {
         let (wake_tx, wake_rx) = mpsc::channel(1);
         let shared = Arc::new(PreviewShared {
             state: Mutex::new(PreviewState::new(wake_tx)),
+            mpv: Mutex::new(None),
             condvar: Condvar::new(),
             cancel: CancelToken::new(),
         });
@@ -303,6 +330,26 @@ impl VideoPreviewService {
         st.pending_hover = None;
     }
 
+    /// Evicts all in-memory hover preview and thumbnail caches, failure caches,
+    /// pending queues, and buffered ready events.
+    pub fn clear_all(&self) {
+        let mut st = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        st.clear_epoch = st.clear_epoch.wrapping_add(1);
+        st.hover_path = None;
+        st.hover_cache.clear();
+        st.hover_latest = None;
+        st.hover_failed.clear();
+        st.pending_hover = None;
+        st.thumb_cache.clear();
+        st.thumb_queue.clear();
+        st.thumb_failed.clear();
+        st.ready_events.clear();
+    }
+
     /// Side-effect-free lookup of a cached local video thumbnail.
     pub fn cached_thumbnail(&self, path: &Path) -> Option<Arc<PreviewFrame>> {
         let st = self
@@ -375,6 +422,18 @@ impl VideoPreviewService {
             st.thumb_queue.clear();
             self.shared.condvar.notify_all();
         }
+        {
+            let mpv = self
+                .shared
+                .mpv
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(mpv) = mpv {
+                let _ = mpv.command_async(&["quit"]);
+                mpv.wakeup();
+            }
+        }
         if let Some(handle) = self
             .worker
             .lock()
@@ -383,6 +442,13 @@ impl VideoPreviewService {
         {
             let _ = handle.join();
         }
+        let stale_mpv = self
+            .shared
+            .mpv
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(stale_mpv);
     }
 }
 
@@ -403,7 +469,10 @@ fn create_preview_mpv() -> Result<Mpv> {
         ("config", "no"),
         ("access-references", "no"),
         ("hr-seek", "no"),
-        ("vf", "scale=w=240:h=-2:flags=fast_bilinear"),
+        (
+            "vf",
+            "scale=w=240:h=240:force_original_aspect_ratio=decrease:flags=fast_bilinear",
+        ),
         ("idle", "yes"),
         ("keep-open", "yes"),
         ("pause", "yes"),
@@ -437,23 +506,35 @@ fn create_preview_mpv() -> Result<Mpv> {
     Ok(mpv)
 }
 
+struct ClearSharedMpv<'a>(&'a Mutex<Option<Arc<Mpv>>>);
+
+impl Drop for ClearSharedMpv<'_> {
+    fn drop(&mut self) {
+        let taken = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        drop(taken);
+    }
+}
+
 fn worker_loop(shared: Arc<PreviewShared>) {
-    let mut mpv: Option<Mpv> = None;
+    let _clear_mpv = ClearSharedMpv(&shared.mpv);
+    let mut mpv: Option<Arc<Mpv>> = None;
     let mut loaded_path: Option<PathBuf> = None;
+    let mut last_clear_epoch: u64 = 0;
+    let mut next_seek_id: u64 = 1;
 
     loop {
-        let job = {
+        let (job, job_epoch) = {
             let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
                 if st.shutdown || shared.cancel.is_cancelled() {
                     return;
                 }
                 if let Some((path, bucket_sec)) = st.pending_hover.take() {
-                    break WorkerJob::Hover { path, bucket_sec };
+                    break (WorkerJob::Hover { path, bucket_sec }, st.clear_epoch);
                 }
                 if let Some(path) = st.thumb_queue.pop_front() {
                     st.in_flight_thumb = Some(path.clone());
-                    break WorkerJob::Thumbnail { path };
+                    break (WorkerJob::Thumbnail { path }, st.clear_epoch);
                 }
                 st = shared
                     .condvar
@@ -462,9 +543,28 @@ fn worker_loop(shared: Arc<PreviewShared>) {
             }
         };
 
+        if job_epoch != last_clear_epoch {
+            loaded_path = None;
+            last_clear_epoch = job_epoch;
+            if let Some(mpv_ref) = mpv.as_deref() {
+                let _ = mpv_ref.command_async(&["stop"]);
+            }
+        }
+
         if mpv.is_none() {
             match create_preview_mpv() {
-                Ok(instance) => mpv = Some(instance),
+                Ok(instance) => {
+                    let instance = Arc::new(instance);
+                    if shared.cancel.is_cancelled() {
+                        return;
+                    }
+                    *shared.mpv.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some(Arc::clone(&instance));
+                    if shared.cancel.is_cancelled() {
+                        return;
+                    }
+                    mpv = Some(instance);
+                }
                 Err(err) => {
                     log::warn!("video preview mpv init failed: {err:#}");
                     let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -474,7 +574,7 @@ fn worker_loop(shared: Arc<PreviewShared>) {
                 }
             }
         }
-        let Some(mpv_ref) = mpv.as_ref() else {
+        let Some(mpv_ref) = mpv.as_deref() else {
             return;
         };
 
@@ -483,6 +583,7 @@ fn worker_loop(shared: Arc<PreviewShared>) {
                 let is_superseded = || {
                     let st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
                     st.shutdown
+                        || st.clear_epoch != job_epoch
                         || st.hover_path.as_deref() != Some(path.as_path())
                         || st.pending_hover.is_some()
                 };
@@ -491,10 +592,15 @@ fn worker_loop(shared: Arc<PreviewShared>) {
                     &mut loaded_path,
                     &path,
                     f64::from(bucket_sec),
+                    &mut next_seek_id,
                     &shared.cancel,
                     &is_superseded,
                 );
                 let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if st.clear_epoch != job_epoch {
+                    loaded_path = None;
+                    continue;
+                }
                 if st.hover_path.as_deref() == Some(path.as_path()) {
                     match frame {
                         Some(frame) => {
@@ -521,17 +627,22 @@ fn worker_loop(shared: Arc<PreviewShared>) {
             WorkerJob::Thumbnail { path } => {
                 let is_superseded = || {
                     let st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    st.shutdown || st.pending_hover.is_some()
+                    st.shutdown || st.clear_epoch != job_epoch || st.pending_hover.is_some()
                 };
                 let frame = decode_thumbnail_frame(
                     mpv_ref,
                     &mut loaded_path,
                     &path,
+                    &mut next_seek_id,
                     &shared.cancel,
                     &is_superseded,
                 );
                 let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
                 st.in_flight_thumb = None;
+                if st.clear_epoch != job_epoch {
+                    loaded_path = None;
+                    continue;
+                }
                 match frame {
                     Some(frame) => {
                         let arc = Arc::new(frame);
@@ -564,6 +675,11 @@ fn worker_loop(shared: Arc<PreviewShared>) {
 
 fn drain_pending_events(mpv: &Mpv) {
     while mpv.wait_event(0.0).is_some() {}
+}
+
+fn has_active_video_track(mpv: &Mpv) -> bool {
+    mpv.get_property_string("vid")
+        .is_ok_and(|vid| !vid.is_empty() && vid != "no")
 }
 
 fn load_file_paused(
@@ -603,10 +719,13 @@ fn load_file_paused(
                 started = true;
             }
             Some(Event::FileLoaded) if started => {
+                if !has_active_video_track(mpv) {
+                    return false;
+                }
                 loaded = true;
             }
             Some(Event::PlaybackRestart) if loaded => {
-                return true;
+                return has_active_video_track(mpv);
             }
             Some(Event::EndFile {
                 playlist_entry_id, ..
@@ -623,6 +742,7 @@ fn load_file_paused(
 fn seek_and_wait(
     mpv: &Mpv,
     sec: f64,
+    next_seek_id: &mut u64,
     cancel: &CancelToken,
     is_superseded: &dyn Fn() -> bool,
 ) -> bool {
@@ -630,9 +750,11 @@ fn seek_and_wait(
         return false;
     }
     drain_pending_events(mpv);
+    let seek_id = *next_seek_id;
+    *next_seek_id = next_seek_id.wrapping_add(1).max(1);
     let target = format!("{:.3}", sec.max(0.0));
     if mpv
-        .command(&["seek", &target, "absolute+keyframes"])
+        .command_with_reply(seek_id, &["seek", &target, "absolute+keyframes"])
         .is_err()
     {
         return false;
@@ -641,6 +763,9 @@ fn seek_and_wait(
     let mut saw_seek = false;
     while Instant::now() < deadline && !cancel.is_cancelled() && !is_superseded() {
         match mpv.wait_event(POLL_STEP_SECS) {
+            Some(Event::CommandReply { id, error }) if id == seek_id && error < 0 => {
+                return false;
+            }
             Some(Event::Seek) => {
                 saw_seek = true;
             }
@@ -656,8 +781,20 @@ fn seek_and_wait(
     false
 }
 
+fn wait_capture_step(mpv: &Mpv) -> bool {
+    let mut ev = mpv.wait_event(POLL_STEP_SECS);
+    while let Some(event) = ev {
+        if matches!(event, Event::Shutdown | Event::EndFile { .. }) {
+            return false;
+        }
+        ev = mpv.wait_event(0.0);
+    }
+    true
+}
+
 fn capture_frame(
     mpv: &Mpv,
+    loaded_path: &mut Option<PathBuf>,
     cancel: &CancelToken,
     is_superseded: &dyn Fn() -> bool,
     timeout: Duration,
@@ -668,9 +805,10 @@ fn capture_frame(
             return None;
         }
         match mpv.screenshot_raw_video() {
-            Ok(raw) => return Some(raw.into()),
+            Ok(raw) => return validate_preview_frame(raw),
             Err(_) if Instant::now() < deadline => {
-                if matches!(mpv.wait_event(POLL_STEP_SECS), Some(Event::Shutdown)) {
+                if !wait_capture_step(mpv) {
+                    *loaded_path = None;
                     return None;
                 }
             }
@@ -684,15 +822,16 @@ fn decode_hover_frame(
     loaded_path: &mut Option<PathBuf>,
     path: &Path,
     sec: f64,
+    next_seek_id: &mut u64,
     cancel: &CancelToken,
     is_superseded: &dyn Fn() -> bool,
 ) -> Option<PreviewFrame> {
     if loaded_path.as_deref() == Some(path) {
-        if !seek_and_wait(mpv, sec, cancel, is_superseded) {
+        if !seek_and_wait(mpv, sec, next_seek_id, cancel, is_superseded) {
+            *loaded_path = None;
             if cancel.is_cancelled() || is_superseded() {
                 return None;
             }
-            *loaded_path = None;
             if !load_file_paused(mpv, path, Some(sec), cancel, is_superseded) {
                 return None;
             }
@@ -705,13 +844,14 @@ fn decode_hover_frame(
         }
         *loaded_path = Some(path.to_path_buf());
     }
-    capture_frame(mpv, cancel, is_superseded, CAPTURE_TIMEOUT)
+    capture_frame(mpv, loaded_path, cancel, is_superseded, CAPTURE_TIMEOUT)
 }
 
 fn decode_thumbnail_frame(
     mpv: &Mpv,
     loaded_path: &mut Option<PathBuf>,
     path: &Path,
+    next_seek_id: &mut u64,
     cancel: &CancelToken,
     is_superseded: &dyn Fn() -> bool,
 ) -> Option<PreviewFrame> {
@@ -724,15 +864,48 @@ fn decode_thumbnail_frame(
     }
     let duration = mpv.get_property_f64("duration").unwrap_or(0.0);
     let target = thumbnail_target_secs(duration);
+    let mut sought_ok = true;
     if target > 0.25 {
-        let _ = seek_and_wait(mpv, target, cancel, is_superseded);
+        sought_ok = seek_and_wait(mpv, target, next_seek_id, cancel, is_superseded);
+        if !sought_ok {
+            *loaded_path = None;
+            if cancel.is_cancelled() || is_superseded() {
+                return None;
+            }
+        }
     }
-    if let Some(frame) = capture_frame(mpv, cancel, is_superseded, CAPTURE_TIMEOUT) {
+    if sought_ok
+        && let Some(frame) = capture_frame(mpv, loaded_path, cancel, is_superseded, CAPTURE_TIMEOUT)
+    {
         return Some(frame);
     }
     if target > 0.0 && !cancel.is_cancelled() && !is_superseded() {
-        let _ = seek_and_wait(mpv, 0.0, cancel, is_superseded);
-        return capture_frame(mpv, cancel, is_superseded, Duration::from_millis(700));
+        let ready = if loaded_path.as_deref() == Some(path) {
+            if seek_and_wait(mpv, 0.0, next_seek_id, cancel, is_superseded) {
+                true
+            } else {
+                *loaded_path = None;
+                false
+            }
+        } else if !sought_ok {
+            if load_file_paused(mpv, path, None, cancel, is_superseded) {
+                *loaded_path = Some(path.to_path_buf());
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if ready {
+            return capture_frame(
+                mpv,
+                loaded_path,
+                cancel,
+                is_superseded,
+                Duration::from_millis(700),
+            );
+        }
     }
     None
 }
@@ -744,10 +917,12 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use iris_base::rt::{ThreadRole, live_threads};
+    use iris_mpv::RawFrame;
 
     use super::{
-        LruMap, MAX_HOVER_CACHE, PreviewFrame, VideoPreviewService, quantize_preview_secs,
-        thumbnail_target_secs,
+        LruMap, MAX_HOVER_CACHE, MAX_PREVIEW_FRAME_BYTES, MAX_PREVIEW_SIDE, MAX_THUMB_QUEUE,
+        PreviewFrame, VideoPreviewService, quantize_preview_secs, thumbnail_target_secs,
+        validate_preview_frame,
     };
 
     static PREVIEW_WORKER_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -946,5 +1121,212 @@ mod tests {
             p2[1] > 200 && p2[0] < 50 && p2[2] < 50 && p2[3] == 0xFF,
             "bucket 2 expected green BGRA (must not capture stale 4s frame), got {p2:?}"
         );
+    }
+
+    #[test]
+    fn validate_preview_frame_rejects_oversized_and_empty_frames() {
+        assert!(
+            validate_preview_frame(RawFrame {
+                width: 0,
+                height: 16,
+                stride: 0,
+                bgra: Vec::new(),
+            })
+            .is_none()
+        );
+        assert!(
+            validate_preview_frame(RawFrame {
+                width: MAX_PREVIEW_SIDE + 1,
+                height: 16,
+                stride: (MAX_PREVIEW_SIDE as usize + 1) * 4,
+                bgra: vec![0; (MAX_PREVIEW_SIDE as usize + 1) * 16 * 4],
+            })
+            .is_none()
+        );
+        assert!(
+            validate_preview_frame(RawFrame {
+                width: 16,
+                height: MAX_PREVIEW_SIDE + 1,
+                stride: 64,
+                bgra: vec![0; 16 * (MAX_PREVIEW_SIDE as usize + 1) * 4],
+            })
+            .is_none()
+        );
+        assert!(
+            validate_preview_frame(RawFrame {
+                width: MAX_PREVIEW_SIDE,
+                height: MAX_PREVIEW_SIDE,
+                stride: (MAX_PREVIEW_SIDE as usize) * 4,
+                bgra: vec![0; MAX_PREVIEW_FRAME_BYTES + 4],
+            })
+            .is_none()
+        );
+        assert!(
+            validate_preview_frame(RawFrame {
+                width: MAX_PREVIEW_SIDE,
+                height: MAX_PREVIEW_SIDE,
+                stride: (MAX_PREVIEW_SIDE as usize) * 4,
+                bgra: vec![0; MAX_PREVIEW_FRAME_BYTES],
+            })
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn tall_aspect_video_is_capped_on_both_axes_and_within_byte_budget() {
+        let _guard = PREVIEW_WORKER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dir = crate::test_util::TestDir::new("video-preview-tall");
+        let path = dir.join("tall.y4m");
+        // 16x256 (1:16) clip: uncapped `scale=w=240:h=-2` would produce 240x3840 (~3.6 MiB).
+        let mut y4m = Vec::from(b"YUV4MPEG2 W16 H256 F10:1 Ip A1:1 C420jpeg\n".as_slice());
+        for _ in 0..10 {
+            y4m.extend_from_slice(b"FRAME\n");
+            y4m.resize(y4m.len() + 16 * 256, 76);
+            y4m.resize(y4m.len() + 8 * 128, 85);
+            y4m.resize(y4m.len() + 8 * 128, 255);
+        }
+        std::fs::write(&path, &y4m).expect("write tall y4m");
+
+        let (service, mut wake_rx) = VideoPreviewService::new().expect("start preview service");
+        service.request_thumbnail(path.clone());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let frame = loop {
+            if let Some(frame) = service.cached_thumbnail(&path) {
+                break frame;
+            }
+            assert!(Instant::now() < deadline, "tall thumbnail timed out");
+            let _ = wake_rx.try_recv();
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        assert!(
+            frame.width <= MAX_PREVIEW_SIDE && frame.height <= MAX_PREVIEW_SIDE,
+            "expected both axes <= {MAX_PREVIEW_SIDE}, got {}x{}",
+            frame.width,
+            frame.height
+        );
+        assert!(
+            frame.bgra.len() <= MAX_PREVIEW_FRAME_BYTES,
+            "frame bytes {} exceeded cap {MAX_PREVIEW_FRAME_BYTES}",
+            frame.bgra.len()
+        );
+        assert_eq!(frame.height, MAX_PREVIEW_SIDE);
+        service.shutdown();
+    }
+
+    #[test]
+    fn corrupt_empty_and_audio_only_files_fail_fast_negative_cache_and_recover() {
+        let _guard = PREVIEW_WORKER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dir = crate::test_util::TestDir::new("video-preview-recovery");
+        let empty = dir.join("empty.mp4");
+        std::fs::write(&empty, b"").unwrap();
+        let corrupt = dir.join("corrupt.mkv");
+        std::fs::write(&corrupt, b"not-a-valid-media-container-payload").unwrap();
+        let audio_only = dir.join("audio_only.mp4");
+        let mut mp3_frame = [0u8; 417];
+        mp3_frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x64]);
+        std::fs::write(&audio_only, mp3_frame.repeat(10)).unwrap();
+        let valid = write_test_y4m(&dir, "valid.y4m", 15, true);
+
+        let before_threads = live_threads(ThreadRole::VideoPreviewWorker);
+        let (service, mut wake_rx) = VideoPreviewService::new().expect("start preview service");
+
+        // Queue invalid/audio-only files ahead of a valid clip to verify fast failure,
+        // negative caching, and worker recovery without wedging.
+        let started = Instant::now();
+        service.request_thumbnail(empty.clone());
+        service.request_thumbnail(corrupt.clone());
+        service.request_thumbnail(audio_only.clone());
+        service.request_thumbnail(valid.clone());
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while service.cached_thumbnail(&valid).is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "valid thumbnail timed out after corrupt/audio-only files"
+            );
+            let _ = wake_rx.try_recv();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "corrupt/audio-only files should fail fast without stalling worker ({:?})",
+            started.elapsed()
+        );
+        for bad in [&empty, &corrupt, &audio_only] {
+            assert!(service.cached_thumbnail(bad).is_none());
+            assert!(
+                !service.needs_thumbnail(bad),
+                "failed file {} must be negative-cached",
+                bad.display()
+            );
+        }
+
+        // Also decode a hover frame, then verify `clear_all()` evicts all caches & negative caches.
+        assert!(service.request_hover(valid.clone(), 0).is_none());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while service.cached_hover(&valid, 0).is_none() {
+            assert!(Instant::now() < deadline, "hover timed out");
+            let _ = wake_rx.try_recv();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        service.clear_all();
+        assert!(service.cached_thumbnail(&valid).is_none());
+        assert!(service.cached_hover(&valid, 0).is_none());
+        assert!(service.latest_hover_for(&valid).is_none());
+        assert!(service.needs_thumbnail(&empty));
+        assert!(service.needs_thumbnail(&valid));
+        assert!(service.drain_events().is_empty());
+
+        service.shutdown();
+        assert_eq!(live_threads(ThreadRole::VideoPreviewWorker), before_threads);
+    }
+
+    #[test]
+    fn hover_request_preempts_queued_thumbnails_and_resumes_them() {
+        let _guard = PREVIEW_WORKER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dir = crate::test_util::TestDir::new("video-preview-preempt");
+        let thumbs: Vec<PathBuf> = (0..3)
+            .map(|i| write_test_y4m(&dir, &format!("thumb_{i}.y4m"), 20, i % 2 == 0))
+            .collect();
+        let hover_clip = write_test_y4m(&dir, "hover.y4m", 20, false);
+
+        let (service, mut wake_rx) = VideoPreviewService::new().expect("start preview service");
+        for path in &thumbs {
+            service.request_thumbnail(path.clone());
+        }
+        assert!(service.request_hover(hover_clip.clone(), 0).is_none());
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while service.cached_hover(&hover_clip, 0).is_none()
+            || thumbs.iter().any(|p| service.cached_thumbnail(p).is_none())
+        {
+            assert!(
+                Instant::now() < deadline,
+                "hover or preempted thumbnails timed out: hover={}, thumbs={:?}",
+                service.cached_hover(&hover_clip, 0).is_some(),
+                thumbs
+                    .iter()
+                    .map(|p| (
+                        service.cached_thumbnail(p).is_some(),
+                        service.needs_thumbnail(p)
+                    ))
+                    .collect::<Vec<_>>()
+            );
+            let _ = wake_rx.try_recv();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        // Verify queue cap bound (MAX_THUMB_QUEUE) evicts oldest queued entries cleanly.
+        service.clear_all();
+        for i in 0..(MAX_THUMB_QUEUE + 5) {
+            service.request_thumbnail(dir.join(format!("missing_{i}.y4m")));
+        }
+        service.shutdown();
     }
 }

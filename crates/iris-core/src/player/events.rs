@@ -69,6 +69,9 @@ impl Session {
         }
 
         let _ = self.run_ops(ops);
+        if matches!(event, SessionEvent::Loaded) && self.machine.state.loaded {
+            self.apply_restored_photo_vf_if_needed();
+        }
         for track in reattach {
             if track.is_live()
                 && let Err(err) = self.attach_plugin_track(track)
@@ -301,9 +304,11 @@ impl Session {
     }
 
     fn resync_after_overflow(&mut self) {
+        let Some(expected_id) = self.machine.source.entry_id() else {
+            return;
+        };
         let active_id = backend::active_playlist_entry_id(&self.mpv);
-        let expected_id = self.machine.source.entry_id();
-        if expected_id.is_some() && active_id != expected_id {
+        if active_id != Some(expected_id) {
             if self
                 .mpv
                 .get_property_string("idle-active")
@@ -379,6 +384,9 @@ impl Session {
             self.enhancements.loading_luts.clear();
             let (ops, reattach) = self.machine.promote_opening_to_loaded();
             let _ = self.run_ops(ops);
+            if self.machine.state.loaded {
+                self.apply_restored_photo_vf_if_needed();
+            }
             for track in reattach {
                 if track.is_live()
                     && let Err(err) = self.attach_plugin_track(track)

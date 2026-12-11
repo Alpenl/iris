@@ -507,11 +507,19 @@ impl Session {
         owned_opts.push(("loop-file", self.machine.loop_value(false).into()));
         let opt_refs: Vec<(&str, &str)> =
             owned_opts.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let entry_id = self
+        let previous_relay = self.event_pump.set_relay(Default::default());
+        let previous_scoped = self.event_pump.set_scoped(scoped::empty_scoped());
+        let entry_id = match self
             .mpv
-            .loadfile_with_options(mpv_path, "replace", &opt_refs)?;
-        self.event_pump.set_relay(Default::default());
-        self.event_pump.set_scoped(scoped::empty_scoped());
+            .loadfile_with_options(mpv_path, "replace", &opt_refs)
+        {
+            Ok(id) => id,
+            Err(err) => {
+                self.event_pump.set_relay(previous_relay);
+                self.event_pump.set_scoped(previous_scoped);
+                return Err(err.into());
+            }
+        };
         self.prepare_enhancements_for_load();
         let ops = self.machine.begin_load(
             entry_id,
@@ -765,7 +773,65 @@ mod tests {
                     Err(_) => std::thread::sleep(Duration::from_millis(5)),
                 }
             }
+            assert_eq!(session.state().video_size, (16, 16));
         }
+        session.shutdown();
+    }
+
+    #[test]
+    fn queue_overflow_while_idle_or_failed_does_not_mark_session_loaded() {
+        use std::time::{Duration, Instant};
+
+        let mut session = Session::new_headless(true).unwrap();
+        let clip = format!(
+            "memory://YUV4MPEG2 W16 H16 F10:1 Ip A1:1 C420jpeg\n{}",
+            format!("FRAME\n{}", "x".repeat(384)).repeat(30)
+        );
+        // Load directly into mpv so mpv still has a live `active_playlist_entry_id`,
+        // while `session.machine.source` remains `Idle` (`entry_id() == None`).
+        session
+            .mpv
+            .loadfile_with_options(&clip, "replace", &[("pause", "yes")])
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while session.mpv.get_property_f64("duration").is_err() {
+            assert!(Instant::now() < deadline, "mpv clip never loaded");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(matches!(
+            session.machine.source,
+            MediaSourceState::Idle { .. }
+        ));
+        session.apply(&SessionEvent::QueueOverflow);
+        assert!(
+            !session.state().loaded,
+            "QueueOverflow in Idle must not mark session loaded"
+        );
+
+        // Repeat in Failed state.
+        session.machine.begin_load(
+            99,
+            MediaIdentity {
+                local_path: None,
+                uri: "memory://failed".into(),
+                title: None,
+                private_identity: false,
+                kind: Kind::Video,
+                photo: None,
+            },
+            false,
+            OpeningTransport::Local,
+            false,
+        );
+        session.machine.transition_to_failed(Default::default());
+        assert!(session.is_failed());
+        session.apply(&SessionEvent::QueueOverflow);
+        assert!(
+            !session.state().loaded,
+            "QueueOverflow in Failed must not mark session loaded"
+        );
+        assert!(session.is_failed());
         session.shutdown();
     }
 }

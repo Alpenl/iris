@@ -1278,3 +1278,30 @@ fn on_eof_loop_file_property_and_optimistic_set_loop_across_all_five_modes() {
     assert!(!machine.state.loop_file);
     assert_eq!(ops, vec![MpvOp::cmd_async(&["set", "loop-file", "no"])]);
 }
+
+#[test]
+fn promote_opening_to_loaded_is_noop_when_idle_or_failed() {
+    let mut machine = PlayerMachine::new(CommandReceipts::new());
+    let (idle_ops, idle_reattach) = machine.promote_opening_to_loaded();
+    assert!(idle_ops.is_empty());
+    assert!(idle_reattach.is_empty());
+    assert!(!machine.state.loaded);
+    assert!(matches!(machine.source, MediaSourceState::Idle { .. }));
+
+    machine.begin_load(
+        7,
+        identity("file:///broken.mp4", Kind::Video),
+        false,
+        OpeningTransport::Local,
+        false,
+    );
+    machine.transition_to_failed(Default::default());
+    assert!(machine.source.is_failed());
+    assert!(!machine.state.loaded);
+
+    let (failed_ops, failed_reattach) = machine.promote_opening_to_loaded();
+    assert!(failed_ops.is_empty());
+    assert!(failed_reattach.is_empty());
+    assert!(!machine.state.loaded);
+    assert!(machine.source.is_failed());
+}
