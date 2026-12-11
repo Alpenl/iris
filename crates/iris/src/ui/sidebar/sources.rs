@@ -250,8 +250,7 @@ fn manage_plugins_row(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> 
                 }))
                 .child(icon(Icon::Settings, 12., t.text_dim))
                 .child(
-                    ellipsis_text(loc.pick("管理与发现插件…", "Manage & Discover Plugins…"))
-                        .flex_1(),
+                    ellipsis_text(loc.pick("管理与发现插件", "Manage & Discover Plugins")).flex_1(),
                 ),
         )
         .child(
@@ -462,7 +461,7 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
         .child(
             button(
                 "src-open-http",
-                loc.pick("打开网络流 URL…", "Open Network Stream…"),
+                loc.pick("打开网络流 URL", "Open Network Stream"),
                 ButtonVariant::Secondary,
                 ButtonSize::Sm,
                 t,

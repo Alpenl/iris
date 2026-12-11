@@ -971,6 +971,7 @@ impl PluginController {
                     network_changed,
                 );
                 out.status_changed = true;
+                let plugin_id = self.display_name(&plugin_id);
                 let message = match (self.locale, prior_manifest_unavailable) {
                     (iris_core::locale::UiLocale::ZhHans, true) => {
                         format!("插件 {plugin_id} v{version}：无法确认已安装版本，需要人工确认")

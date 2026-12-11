@@ -187,18 +187,20 @@ def _is_non_negative_int(value: Any) -> bool:
 
 
 def visible_toolbar_limit(width: float) -> int:
-    """Return the width-responsive visible toolbar button cap (``4`` / ``8`` / ``12``).
+    """Return the width-responsive visible toolbar button cap (``2`` / ``4`` / ``8`` / ``12``).
 
     Matches ``crates/iris/src/ui/plugin_ui/mod.rs::visible_toolbar_limit``.
     """
     if not _is_real_number(width) or width < 0.0:
-        return 4
+        return 2
     w = float(width)
-    if w >= 1120.0:
+    if w >= 1760.0:
         return 12
-    if w >= 760.0:
+    if w >= 1440.0:
         return 8
-    return 4
+    if w >= 1120.0:
+        return 4
+    return 2
 
 
 # ---------------------------------------------------------------------------

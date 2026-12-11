@@ -288,6 +288,21 @@ impl PluginController {
         self.window.list()
     }
 
+    /// The manifest name users know a plugin by, falling back to its id.
+    pub fn display_name(&self, plugin_id: &str) -> String {
+        self.list()
+            .iter()
+            .find(|info| info.id == plugin_id)
+            .and_then(|info| {
+                info.binding
+                    .as_ref()
+                    .map(|b| b.manifest.name.trim().to_owned())
+                    .or_else(|| info.manifest.as_deref().map(|m| m.name.trim().to_owned()))
+            })
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| plugin_id.to_owned())
+    }
+
     pub fn is_ready(&self, plugin_id: &str) -> bool {
         self.window.is_ready(plugin_id)
     }
@@ -433,6 +448,19 @@ impl PluginController {
 
     pub fn toolbar_buttons(&self) -> Vec<(&str, &ToolbarButton)> {
         self.window.toolbar_buttons()
+    }
+
+    /// Whether `plugin_id`'s control-bar contributions (toolbar buttons, status badges)
+    /// belong on screen now. A media-source or URL-resolver plugin's controls act on its
+    /// own streams, so they show only while that plugin's stream is playing; other
+    /// plugins' controls always show.
+    pub fn playback_controls_visible(&self, plugin_id: &str) -> bool {
+        let provides_media = self.window.list().iter().any(|p| {
+            p.id == plugin_id
+                && (p.has_capability(Capability::MediaSource)
+                    || p.has_capability(Capability::UrlResolver))
+        });
+        !provides_media || self.window.has_active_stream_for(Some(plugin_id))
     }
 
     pub fn overlay_nodes(&self) -> impl Iterator<Item = (&str, &OverlayNode)> {

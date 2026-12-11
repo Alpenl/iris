@@ -147,7 +147,7 @@ fn render_preset_card(
             chip_button(
                 SharedString::from(format!("preset-switch-{card_ix}")),
                 p_str::switch_btn(loc),
-                true,
+                false,
                 t,
             )
             .on_click(model_listener(model, move |this, _, w, cx| {

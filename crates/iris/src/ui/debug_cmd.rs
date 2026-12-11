@@ -375,8 +375,8 @@ impl WindowShell {
                 let vp_size = window.viewport_size();
                 let tokens = ThemeTokens::of(cx);
                 let probes = &self.chrome.probes;
-                let toolbar_total = self.plugins().toolbar_buttons().len();
-                let status_total = self.plugins().status_badges().len();
+                let toolbar_total = self.visible_toolbar_buttons().len();
+                let status_total = self.visible_status_badges().len();
                 let overlay_nodes = self.plugins().overlay_nodes().count();
                 let timed_cues = self.plugins().overlay_frame().map_or(0, |f| f.cues.len());
                 let dock_visible =

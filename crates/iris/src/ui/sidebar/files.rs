@@ -1336,7 +1336,7 @@ fn render_dir_row(
                 ctx.loc
                     .pick("加载失败，点击重试", "Load failed — click to retry")
             } else {
-                ctx.loc.pick("加载更多…", "Load more…")
+                ctx.loc.pick("加载更多", "Load more")
             };
             let text_col = if has_error {
                 t.danger
@@ -1707,7 +1707,7 @@ pub(super) fn render_sidebar_files(
                             d.child(
                                 button(
                                     "dir-empty-open-folder",
-                                    loc.pick("打开文件夹…", "Open Folder…"),
+                                    loc.pick("打开文件夹", "Open Folder"),
                                     ButtonVariant::Secondary,
                                     ButtonSize::Md,
                                     t,
@@ -1724,9 +1724,9 @@ pub(super) fn render_sidebar_files(
                             button(
                                 "dir-empty-open-file",
                                 if can_mixed {
-                                    loc.pick("打开文件 / 目录…", "Open File / Folder…")
+                                    loc.pick("打开文件 / 目录", "Open File / Folder")
                                 } else {
-                                    loc.pick("打开文件…", "Open File…")
+                                    loc.pick("打开文件", "Open File")
                                 },
                                 ButtonVariant::Secondary,
                                 ButtonSize::Md,

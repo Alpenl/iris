@@ -458,30 +458,31 @@ class ValidateUiSnapshotTests(unittest.TestCase):
         )
         self.assertTrue(any("settings" in e and "sidebar_toggle" in e for e in errs), msg=errs)
         self.assertTrue(any("overlaps bounds.dock" in e for e in errs), msg=errs)
-        self.assertTrue(any("toolbar_visible=13 exceeds cap 12" in e for e in errs), msg=errs)
+        self.assertTrue(any("toolbar_visible=13 exceeds cap 8" in e for e in errs), msg=errs)
         self.assertTrue(any("'browse' page" in e for e in errs), msg=errs)
         self.assertTrue(any("status_total=0 < expected minimum 1" in e for e in errs), msg=errs)
 
     def test_responsive_toolbar_cap_tracks_window_width(self):
         for width, expected in (
-            (float("nan"), 4),
-            (float("inf"), 4),
-            (-100.0, 4),
-            (0.0, 4),
-            (560.0, 4),
-            (759.9, 4),
-            (760.0, 8),
-            (960.0, 8),
-            (1119.9, 8),
-            (1120.0, 12),
-            (1440.0, 12),
+            (float("nan"), 2),
+            (float("inf"), 2),
+            (-100.0, 2),
+            (0.0, 2),
+            (560.0, 2),
+            (960.0, 2),
+            (1119.9, 2),
+            (1120.0, 4),
+            (1439.9, 4),
+            (1440.0, 8),
+            (1759.9, 8),
+            (1760.0, 12),
         ):
             self.assertEqual(harness.visible_toolbar_limit(width), expected, msg=f"width={width!r}")
 
         for (win_w, win_h), cap in (
-            ((560.0, 320.0), 4),
-            ((960.0, 640.0), 8),
-            ((1440.0, 900.0), 12),
+            ((560.0, 320.0), 2),
+            ((1200.0, 760.0), 4),
+            ((1440.0, 900.0), 8),
         ):
             base_bounds = {
                 "settings": {"x": win_w - 36.0, "y": 4.0, "w": 28.0, "h": 28.0},

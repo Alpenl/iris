@@ -220,7 +220,7 @@ pub(super) fn render_media_error_card(
                         .child(
                             bordered_button(
                                 "media-err-open",
-                                super::strings::actions::action_title(loc, "open_file"),
+                                button_title(loc, "open_file"),
                                 false,
                                 t,
                             )
@@ -259,7 +259,16 @@ pub(super) fn render_empty_state(
             .into_any_element();
     }
     let privacy_mode = m.settings().privacy_mode;
-    let recents = m.app.browse_home_recent_items(6);
+    // The docked 浏览 home already lists the same history as 继续观看; don't repeat it here.
+    let sidebar_lists_recents = m.docked_sidebar_open()
+        && m.app.sidebar_mode() == SidebarMode::Browse
+        && m.effective_browse_page() == BrowsePage::Home
+        && !m.catalog_ui.recent_history_collapsed;
+    let recents = if sidebar_lists_recents {
+        Vec::new()
+    } else {
+        m.app.browse_home_recent_items(6)
+    };
     let split_open = !cx.can_select_mixed_files_and_dirs();
     let open_local_key = m.key_hint("open_file");
     let open_folder_key = if split_open {
@@ -356,7 +365,7 @@ pub(super) fn render_empty_state(
                                         "open-file",
                                         Icon::FolderOpen,
                                         false,
-                                        super::strings::actions::action_title(loc, "open_file"),
+                                        button_title(loc, "open_file"),
                                         open_local_key,
                                     )
                                     .on_click(model_listener(model, |this, _, w, cx| {
@@ -369,7 +378,7 @@ pub(super) fn render_empty_state(
                                             "open-folder",
                                             Icon::Folder,
                                             false,
-                                            super::strings::actions::action_title(
+                                            button_title(
                                                 loc,
                                                 "open_folder",
                                             ),
@@ -385,7 +394,7 @@ pub(super) fn render_empty_state(
                                         "open-remote-stream",
                                         Icon::Globe,
                                         true,
-                                        super::strings::chrome::open_stream_label(loc),
+                                        super::strings::chrome::open_stream_dialog_title(loc),
                                         open_url_key,
                                     )
                                     .on_click(model_listener(model, |this, _, w, cx| {
@@ -448,7 +457,7 @@ pub(super) fn render_empty_state(
                                             cx.stop_propagation();
                                         })
                                         .child(icon(Icon::Command, 11., t.text_faint))
-                                        .child(super::strings::actions::action_title(
+                                        .child(button_title(
                                             loc,
                                             "open_palette",
                                         ))
@@ -527,7 +536,7 @@ pub(super) fn render_empty_state(
                                                 div()
                                                     .text_size(t.text_sm)
                                                     .text_color(t.text_dim)
-                                                    .child(loc.pick("最近打开", "Recent")),
+                                                    .child(loc.pick("继续观看", "Continue Watching")),
                                             )
                                             .child(
                                                 div()
@@ -786,4 +795,9 @@ pub(super) fn render_photo_filmstrip(
                     })),
             ),
     )
+}
+
+/// Command titles carry the menu-style trailing "…"; on a plain button it reads as noise.
+fn button_title(loc: iris_core::locale::UiLocale, id: &str) -> &'static str {
+    super::strings::actions::action_title(loc, id).trim_end_matches('…')
 }

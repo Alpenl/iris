@@ -214,20 +214,14 @@ pub(super) fn build_av_tokens(
         let audio_pop = m.overlays.popover == Some(PopoverKind::Audio);
         let slot = m.chrome.probes.anchor_audio.clone();
         let audio_col = if audio_pop { t.text } else { t.text_dim };
-        let audio_btn = if vis.show_audio_lang {
-            let audio = session.selected_track(TrackKind::Audio).map_or_else(
-                || match state.audio.as_str() {
-                    "" | "no" => "—".to_string(),
-                    track => track.to_string(),
-                },
-                |tr| {
-                    if tr.lang.is_empty() {
-                        tr.id.to_string()
-                    } else {
-                        tr.lang.to_ascii_uppercase()
-                    }
-                },
-            );
+        // A bare track number ("1") says nothing; label the button only with a language.
+        let audio_lang = vis
+            .show_audio_lang
+            .then(|| session.selected_track(TrackKind::Audio))
+            .flatten()
+            .filter(|tr| !tr.lang.is_empty())
+            .map(|tr| tr.lang.to_ascii_uppercase());
+        let audio_btn = if let Some(audio) = audio_lang {
             ghost(("audio", usize::from(audio_pop)), audio_pop, t)
                 .px(px(6.))
                 .gap(px(5.))

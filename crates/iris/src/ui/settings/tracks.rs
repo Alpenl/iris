@@ -115,6 +115,13 @@ fn sub_style_section(
     cx: &App,
 ) -> AnyElement {
     let has_custom_font = !s.sub_font.is_empty();
+    // Highlight Apply only while the field holds an unapplied edit.
+    let font_dirty = model
+        .read(cx)
+        .text_inputs
+        .form_fields
+        .get(settings_keys::SUB_FONT)
+        .is_some_and(|st| st.text().trim() != s.sub_font);
     let has_custom_style = has_custom_font
         || (s.sub_border_size - DEFAULT_SUB_BORDER_SIZE).abs() > 0.01
         || (s.sub_shadow_offset - DEFAULT_SUB_SHADOW_OFFSET).abs() > 0.01
@@ -193,10 +200,18 @@ fn sub_style_section(
                                 .max_w_full()
                                 .flex_wrap()
                                 .child(
-                                    chip_button("apply-sub-font", s_str::apply_label(loc), true, t)
-                                        .on_click(model_listener(model, |this, _, _, cx| {
+                                    chip_button(
+                                        "apply-sub-font",
+                                        s_str::apply_label(loc),
+                                        font_dirty,
+                                        t,
+                                    )
+                                    .on_click(model_listener(
+                                        model,
+                                        |this, _, _, cx| {
                                             apply_sub_font_field(this, cx);
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .when(has_custom_font, |d| {
                                     d.child(

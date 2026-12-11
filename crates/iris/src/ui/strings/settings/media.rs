@@ -346,7 +346,7 @@ pub(in crate::ui) const fn screenshot_dir_title(loc: UiLocale) -> &'static str {
 }
 
 pub(in crate::ui) const fn choose_folder_btn(loc: UiLocale) -> &'static str {
-    loc.pick("选择目录…", "Choose Folder…")
+    loc.pick("选择目录", "Choose Folder")
 }
 
 pub(in crate::ui) const fn shot_dir_reset_toast(loc: UiLocale) -> &'static str {

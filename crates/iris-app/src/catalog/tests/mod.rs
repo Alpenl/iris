@@ -206,7 +206,6 @@ fn local_directory_browsing_sorting_filtering_filmstrip_and_cached_parent_scan()
     assert_eq!(rig.catalog.playable_count(), 5);
     assert_eq!(rig.catalog.current_playable_number(), Some(3));
     assert_eq!(rig.catalog.sidebar_header_title(), "SummerTrip");
-    assert_eq!(rig.catalog.titlebar_folder_label(false), "SummerTrip");
     assert_eq!(
         rig.catalog
             .photo_counter_strings(Some(&current_pic_uri), true, true),
@@ -662,11 +661,6 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
         )
     });
     assert_eq!(rig.catalog.sidebar_header_title(), "Cloud Root");
-    assert!(
-        rig.catalog
-            .titlebar_folder_label(false)
-            .contains("Cloud Drive")
-    );
     assert!(matches!(
         rig.catalog.rows().last(),
         Some(DirRow::LoadMore { next_page, .. }) if next_page == "token_p2"

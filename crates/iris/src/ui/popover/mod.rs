@@ -23,7 +23,7 @@ use super::actions::{
     ToggleFavorite, ToggleFilmstrip, ToggleHFlip, ToggleImageSize, ToggleInfo, ToggleMute,
     ToggleSlideshow, ToggleVFlip,
 };
-use super::controls::{MAX_VISIBLE_TOOLBAR_BUTTONS, playback_mode_icon};
+use super::controls::playback_mode_icon;
 use super::kit::list_row::{select_row, with_kb_focus_ring};
 use super::kit::modal::menu_divider;
 use super::kit::{ellipsis_text, icon, tip};
@@ -477,7 +477,7 @@ fn build_plugin_overflow_model(
     PopoverModel<PluginOverflowStatic, PluginOverflowAction>,
 ) {
     let norm_w = m.plugin_slot_norm_width(Some(window));
-    let tb_limit = visible_toolbar_limit(norm_w).max(MAX_VISIBLE_TOOLBAR_BUTTONS);
+    let tb_limit = visible_toolbar_limit(norm_w);
     let st_limit = visible_status_badge_limit(norm_w);
     let toolbar_items = m
         .visible_toolbar_buttons()
