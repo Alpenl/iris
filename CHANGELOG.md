@@ -6,6 +6,27 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.31] — 2026-12-11
+
+### Added
+- **Independent Window Frame & Playback Dock Settings + Frameless Toggle (PR #235)**:
+  - Split `ChromeStylePreference` into orthogonal `WindowFrame` (`Standard` / `Frameless`) and `DockStyle` (`Standard` / `Floating` / `DualRow`), simplified `FitWindowToVideoPreference` to `On` / `Off`, and decoupled plugin themes from window structure so themes contribute appearance hints only and offer a one-click layout suggestion in Settings → Appearance via atomic `set_window_layout`.
+  - Wired `toggle_window_frame` (`Cmd/Ctrl+Shift+B`) across the keymap catalog, Command Palette, native app menus, and viewport context menu, and added one-time order-independent legacy `chrome_style` migration for `settings.conf` and `presets.json`.
+- **Security Policy & Private Vulnerability Reporting Entry (PR #232)**:
+  - Added bilingual `SECURITY.md`, linked private security advisory reporting in `.github/ISSUE_TEMPLATE/config.yml`, and referenced it in `CONTRIBUTING.md`.
+
+### Changed
+- **Release & CI Hardening (PR #233)**:
+  - Added offline freshness validation to `scripts/release/fetch-media-sdk.py validate`, added a 10-minute timeout and stale-lock warning to the macOS Homebrew fallback in `.github/workflows/check.yml`, stabilized flaky concurrency/stream tests in `iris-app` and `iris-plugin-host`, and documented batch-release guidance in `AGENTS.md` and `docs/DECISIONS.md`.
+- **README Workspace Layout & Dependency Summary (PR #235)**:
+  - Clarified host vs. plugin crate grouping and dependency directions in `README.md` and `README.zh-CN.md`.
+
+### Fixed
+- **Play-Source Plugin Control Scoping & Control Bar / Sidebar Polish (PR #234)**:
+  - Scoped media-source and URL-resolver plugin toolbar buttons and status badges to active playback from that plugin (`PluginController::playback_controls_visible`), tightened responsive toolbar caps (`2/4/8/12` across `<1120 / 1120 / 1440 / 1760`) so overflow buttons never push More/Fullscreen off narrow docks, unified stream-quality/audio-track/accent button styling, fixed large-card two-line title clipping in the sidebar, pointed titlebar breadcrumbs to the active playback source rather than the browsed sidebar folder, deduplicated "Continue Watching" on the empty viewport when visible in the sidebar, and cleaned up redundant button ellipses and plugin display names.
+
+---
+
 ## [v0.0.30] — 2026-12-11
 
 ### Added
