@@ -612,6 +612,12 @@ impl<S: SessionPort> AppModel<S> {
                 let sw = self.finish_preset_switch_step(&wanted, preset.name, step, false, now);
                 plugin_outcome.merge(sw.plugin_outcome);
                 outcome.workbench.merge(sw.workbench);
+            } else if wanted == "minimal" {
+                self.workbench
+                    .preset_rt
+                    .reset_active_preset_to_default(&mut self.workbench.settings);
+                let frame_change = self.workbench.set_window_frame(WindowFrame::Frameless);
+                outcome.workbench.merge(frame_change);
             } else {
                 self.workbench
                     .preset_rt

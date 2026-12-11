@@ -335,7 +335,7 @@ pub(super) fn render_plugin_directory(
             chip_button(
                 ("plugin-dir-open", ix),
                 s_ws::plugin_dir_installed_btn(loc),
-                true,
+                false,
                 t,
             )
             .on_click(model_listener(model, move |this, _, w, cx| {

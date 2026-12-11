@@ -1,4 +1,4 @@
-//! Software version & auto-update section of the General -> Basic settings sub-tab:
+//! Software version & auto-update section of the About settings tab:
 //! one status row driven by [`UpdaterState`] plus the auto-update policy selector.
 
 use std::time::Instant;

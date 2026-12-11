@@ -1,5 +1,5 @@
 //! General settings tab split into two sub-pages:
-//! `Basic` (UI language, startup window state, auto-updates, file associations) and
+//! `Basic` (UI language, startup window state, privacy mode, file associations) and
 //! `Data & Backup` (portable config backup & restore, config/log paths, history cleanup).
 
 use std::path::PathBuf;
@@ -24,7 +24,6 @@ use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
 use super::backup::render_backup_section;
 use super::file_associations::render_file_associations_section;
-use super::updates::render_update_section;
 use crate::platform::{IS_MACOS, reveal_in_file_manager_label};
 use crate::theme::{ThemeFonts, ThemeTokens};
 
@@ -394,13 +393,6 @@ pub(super) fn settings_general(
                 model,
                 s.privacy_mode,
                 m.is_confirming("clear-recent"),
-                loc,
-                t,
-            ))
-            .child(render_update_section(
-                model,
-                s.auto_update,
-                m.app.updater_state(),
                 loc,
                 t,
             ))

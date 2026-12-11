@@ -9,7 +9,7 @@ use gpui::Context;
 use iris_app::UpdaterState;
 
 use super::WindowShell;
-use super::state::{GeneralView, SettingsTab};
+use super::state::SettingsTab;
 use super::window_manager::WindowManager;
 
 impl WindowShell {
@@ -51,8 +51,7 @@ impl WindowShell {
     }
 
     pub(super) fn open_update_settings(&mut self, cx: &mut Context<Self>) {
-        self.overlays.general_view = GeneralView::Basic;
-        self.open_settings_tab(Some(SettingsTab::General));
+        self.open_settings_tab(Some(SettingsTab::About));
         self.notify_ui(cx);
         let handle = self.window_handle;
         let entity = cx.entity().downgrade();

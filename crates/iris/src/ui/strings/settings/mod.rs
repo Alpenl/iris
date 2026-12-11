@@ -1,5 +1,5 @@
-//! Centralized bilingual (`zh-Hans` / `en`) copy for the 6-tab Settings modal,
-//! global settings search index, General tab, and Appearance tab.
+//! Centralized bilingual (`zh-Hans` / `en`) copy for the 7-tab Settings modal,
+//! global settings search index, General tab, Appearance tab, and About tab.
 
 pub(in crate::ui) mod backup;
 pub(in crate::ui) mod media;
@@ -37,6 +37,7 @@ pub(in crate::ui) const fn tab_label(loc: UiLocale, tab: SettingsTab) -> &'stati
         SettingsTab::Tracks => loc.pick("字幕与音频", "Subtitles & Audio"),
         SettingsTab::Shortcuts => loc.pick("快捷键", "Shortcuts"),
         SettingsTab::Plugins => loc.pick("插件", "Plugins"),
+        SettingsTab::About => loc.pick("关于", "About"),
     }
 }
 
@@ -122,9 +123,9 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::General,
         sub_view: Some(SettingsSubView::General(GeneralView::Basic)),
-        title_zh: "自动更新与文件关联",
-        title_en: "Auto-Update & File Associations",
-        keywords: "更新 版本 文件关联 默认打开 update version association default app",
+        title_zh: "文件关联与默认播放器",
+        title_en: "File Associations & Default Player",
+        keywords: "文件关联 默认打开 默认播放器 关联 格式 association default app player",
     },
     SettingsSearchEntry {
         tab: SettingsTab::General,
@@ -265,6 +266,20 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         title_zh: "插件权限审计总览",
         title_en: "Plugin Capability Audit",
         keywords: "审计 权限 能力 安全 audit capability permissions security",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::About,
+        sub_view: None,
+        title_zh: "软件版本与自动更新",
+        title_en: "Software Version & Auto-Update",
+        keywords: "更新 版本 自动更新 检查更新 发布 update version auto check release",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::About,
+        sub_view: None,
+        title_zh: "关于 Iris、GitHub 仓库与插件组织链接",
+        title_en: "About Iris, GitHub Repository & Plugin Organization",
+        keywords: "关于 仓库 组织 源码 链接 反馈 问题 安全 about github repo repository org iris-plugins releases issues security",
     },
 ];
 
@@ -790,7 +805,7 @@ mod tests {
 
     #[test]
     fn settings_tabs_and_search_index_are_bilingual_and_complete() {
-        assert_eq!(SETTINGS_TABS.len(), 6);
+        assert_eq!(SETTINGS_TABS.len(), 7);
         assert!(LANGUAGE_ROW_TITLE.contains("Language") && LANGUAGE_ROW_TITLE.contains("语言"));
         for tab in SETTINGS_TABS {
             let zh = tab_label(UiLocale::ZhHans, tab);

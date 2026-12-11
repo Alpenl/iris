@@ -962,3 +962,57 @@ fn responsive_sidebar_layout_mode_bottom_drawer_compact_and_narrow_breakpoints()
     assert!(!sidebar_is_narrow_at(0.0));
     assert!(!sidebar_is_narrow_at(f32::NAN));
 }
+
+#[test]
+fn retired_minimal_active_preset_migrates_to_frameless_without_clobbering_custom_minimal() {
+    use iris_core::settings::WindowFrame;
+
+    // 1. Legacy `active_preset = minimal` with no custom preset named `minimal` migrates
+    //    cleanly to `default` + `WindowFrame::Frameless` and preserves frameless on save.
+    let dir = TempWorkbenchDir::new("retired-minimal-preset");
+    let settings_file = dir.join("settings.conf");
+    let keymap_file = dir.join("keymap.json");
+    let presets_file = dir.join("presets.json");
+    std::fs::write(
+        &settings_file,
+        "active_preset = minimal\nwindow_frame = standard\n",
+    )
+    .unwrap();
+    let mut wb = StartupWorkbench::from_paths_with_presets(
+        settings_file.clone(),
+        keymap_file.clone(),
+        presets_file.clone(),
+    )
+    .workbench;
+    assert_eq!(wb.settings().active_preset, "default");
+    assert_eq!(wb.settings().window_frame, WindowFrame::Frameless);
+    assert_eq!(wb.baseline_settings().active_preset, "default");
+    assert_eq!(wb.baseline_settings().window_frame, WindowFrame::Frameless);
+    // Persisting another setting writes the migrated state cleanly.
+    let _ = wb.set_theme_id("nord");
+    let reloaded = Settings::load_from(&settings_file);
+    assert_eq!(reloaded.active_preset, "default");
+    assert_eq!(reloaded.window_frame, WindowFrame::Frameless);
+
+    // 2. If the user created a custom preset whose id is `minimal`, startup keeps it intact.
+    let custom_dir = TempWorkbenchDir::new("custom-minimal-preset");
+    let custom_settings = custom_dir.join("settings.conf");
+    let custom_keymap = custom_dir.join("keymap.json");
+    let custom_presets = custom_dir.join("presets.json");
+    std::fs::write(
+        &custom_settings,
+        "active_preset = minimal\nwindow_frame = standard\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &custom_presets,
+        r#"[{"id":"minimal","name":"My Minimal","layout":{"theme_id":"nord"}}]"#,
+    )
+    .unwrap();
+    let custom_wb =
+        StartupWorkbench::from_paths_with_presets(custom_settings, custom_keymap, custom_presets)
+            .workbench;
+    assert_eq!(custom_wb.settings().active_preset, "minimal");
+    assert_eq!(custom_wb.settings().theme_id, "nord");
+    assert_eq!(custom_wb.settings().window_frame, WindowFrame::Standard);
+}
