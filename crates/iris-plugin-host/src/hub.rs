@@ -1,7 +1,6 @@
 //! Bounded multi-window coordinator (up to [`crate::MAX_PLUGIN_WINDOWS`]) and single-lock [`Inbox`].
 //! UI entry points only perform bounded validation/enqueue; compilation, disk and playback setup use workers.
 mod client;
-#[cfg(any(debug_assertions, feature = "devtools"))]
 mod dev_ops;
 mod dispatch;
 mod github_ops;
@@ -368,13 +367,11 @@ enum Command {
         allow: bool,
         insecure_auth: bool,
     },
-    #[cfg(any(debug_assertions, feature = "devtools"))]
     DevReview {
         window: Id,
         id: Id,
         path: PathBuf,
     },
-    #[cfg(any(debug_assertions, feature = "devtools"))]
     DevReload {
         window: Id,
         plugin: String,
@@ -390,7 +387,6 @@ struct Gate {
     completed: VecDeque<jobs::Completed>,
     windows: BTreeMap<Id, Weak<Inbox>>,
     diagnostics: DiagnosticsStore,
-    #[cfg(any(debug_assertions, feature = "devtools"))]
     dev_sources: BTreeMap<String, PathBuf>,
 }
 

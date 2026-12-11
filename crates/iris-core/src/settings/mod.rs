@@ -119,6 +119,9 @@ pub struct Settings {
     pub photo_filmstrip: bool,
     /// Plugin IDs explicitly disabled by the user.
     pub disabled_plugins: Vec<String>,
+    /// Release-build developer mode: shows local plugin dev-folder sideload and hot
+    /// reload. Off by default; each sideload still goes through permission review.
+    pub plugin_developer_mode: bool,
     /// Active workspace preset ID (`"default"`, built-in, custom slug, or `"plugin:<pid>:<id>"`).
     pub active_preset: String,
     /// Active UI visual theme ID (built-in or plugin-provided).
@@ -198,6 +201,7 @@ impl Default for Settings {
             always_on_top: false,
             photo_filmstrip: true,
             disabled_plugins: Vec::new(),
+            plugin_developer_mode: false,
             active_preset: "default".into(),
             theme_id: DEFAULT_THEME_ID.into(),
             chrome_style: ChromeStylePreference::Auto,
@@ -587,6 +591,7 @@ const FIELDS: &[Field] = &[
     field!(always_on_top: bool),
     field!(photo_filmstrip: bool),
     field!(disabled_plugins: ids),
+    field!(plugin_developer_mode: bool),
     field!(active_preset: text or "default"),
     field!(theme_id: text or DEFAULT_THEME_ID),
     field!(chrome_style: enum),
@@ -706,6 +711,7 @@ mod tests {
             always_on_top: true,
             photo_filmstrip: false,
             disabled_plugins: vec!["foo".into(), "bar".into()],
+            plugin_developer_mode: true,
             active_preset: "cinema".into(),
             theme_id: "oled".into(),
             chrome_style: ChromeStylePreference::Floating,
@@ -858,7 +864,7 @@ mod tests {
              side_buttons = media_prev_next\nsingle_click_pause = true\nphoto_double_click_actual = true\n\
              fullscreen_hide_ms = 2000\nphoto_default = fit\nsort_by = name\nsort_order = asc\n\
              screenshot_subs = true\nscreenshot_format = png\nalways_on_top = false\nphoto_filmstrip = true\n\
-             disabled_plugins = a,b\nactive_preset = default\ntheme_id = graphite\nchrome_style = auto\nfit_window_to_video = auto\nosd_anchor = top_center\n\
+             disabled_plugins = a,b\nplugin_developer_mode = false\nactive_preset = default\ntheme_id = graphite\nchrome_style = auto\nfit_window_to_video = auto\nosd_anchor = top_center\n\
              audio_device = auto\nvolume_boost = false\naudio_pitch_correction = true\n\
              ui_font_scale = 1.00\nauto_update = auto\nlocale = system\n"
         );

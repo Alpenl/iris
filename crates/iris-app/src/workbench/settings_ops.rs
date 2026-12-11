@@ -460,6 +460,12 @@ impl WorkbenchController {
         WorkbenchDomainChanges::changed()
     }
 
+    pub fn toggle_plugin_developer_mode(&mut self) -> WorkbenchDomainChanges {
+        self.settings.plugin_developer_mode = !self.settings.plugin_developer_mode;
+        self.save_settings();
+        WorkbenchDomainChanges::changed()
+    }
+
     pub fn toggle_screenshot_subs(&mut self) -> WorkbenchDomainChanges {
         self.settings.screenshot_subs = !self.settings.screenshot_subs;
         self.save_settings();

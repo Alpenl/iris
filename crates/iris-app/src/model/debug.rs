@@ -2,11 +2,6 @@
 //! on [`super::AppModel`], gated strictly behind `#[cfg(any(debug_assertions, feature = "devtools"))]`.
 
 #[cfg(any(debug_assertions, feature = "devtools"))]
-use std::path::PathBuf;
-
-#[cfg(any(debug_assertions, feature = "devtools"))]
-use iris_api::v2::{ErrorCode, Id};
-#[cfg(any(debug_assertions, feature = "devtools"))]
 use iris_core::catalog::{MediaFilter, SidebarMode};
 #[cfg(any(debug_assertions, feature = "devtools"))]
 use iris_core::keymap::KeymapScheme;
@@ -21,8 +16,6 @@ use iris_plugin_host::PluginInfo;
 use super::AppModel;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 use crate::playback::SessionPort;
-#[cfg(any(debug_assertions, feature = "devtools"))]
-use crate::plugins::PluginBatchOutcome;
 
 /// Parses a `filter <arg>` `IRIS_CONTROL` command token into a [`MediaFilter`].
 #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -154,78 +147,6 @@ impl<S: SessionPort> AppModel<S> {
             installed_plugins: sorted_installed_plugin_ids(self.plugins.list()),
             sources_len: self.plugins.media_sources().len(),
         }
-    }
-
-    /// Submits a local plugin development directory (or `.irisplugin` archive) for
-    /// standard Host Permission Review.
-    pub fn debug_dev_review_path(
-        &mut self,
-        path: PathBuf,
-    ) -> (Result<Id, ErrorCode>, PluginBatchOutcome) {
-        let mut out = PluginBatchOutcome::default();
-        let res = self.plugins.window().dev_review_path(path);
-        match res {
-            Ok(_) => out.push_toast(
-                self.active_locale
-                    .pick("正在验证本地开发插件…", "Verifying local dev plugin…"),
-                false,
-            ),
-            Err(error) => {
-                log::warn!("dev plugin review rejected: {error:?}");
-                let prefix = self
-                    .active_locale
-                    .pick("无法审核开发插件", "Cannot review dev plugin");
-                out.push_toast(
-                    format!(
-                        "{prefix} · {}",
-                        crate::i18n::error_code_label(self.active_locale, error)
-                    ),
-                    true,
-                );
-            }
-        }
-        self.reconcile_plugin_outcome(&mut out);
-        (res, out)
-    }
-
-    /// Triggers a dev-only hot-reload for `plugin_id` from `path` (or its
-    /// remembered in-memory dev source path when `path` is `None`).
-    pub fn debug_dev_reload_plugin(
-        &mut self,
-        plugin_id: &str,
-        path: Option<PathBuf>,
-    ) -> (Result<(), ErrorCode>, PluginBatchOutcome) {
-        let mut out = PluginBatchOutcome::default();
-        let res = self.plugins.window().dev_reload(plugin_id, path);
-        match res {
-            Ok(()) => {
-                let msg = match self.active_locale {
-                    iris_core::locale::UiLocale::ZhHans => format!("正在热重载 {plugin_id}…"),
-                    iris_core::locale::UiLocale::En => format!("Hot-reloading {plugin_id}…"),
-                };
-                out.push_toast(msg, false);
-            }
-            Err(error) => {
-                log::warn!("dev plugin reload rejected for {plugin_id}: {error:?}");
-                let err_label = crate::i18n::error_code_label(self.active_locale, error);
-                let msg = match self.active_locale {
-                    iris_core::locale::UiLocale::ZhHans => {
-                        format!("无法热重载 {plugin_id} · {err_label}")
-                    }
-                    iris_core::locale::UiLocale::En => {
-                        format!("Cannot hot-reload {plugin_id} · {err_label}")
-                    }
-                };
-                out.push_toast(msg, true);
-            }
-        }
-        self.reconcile_plugin_outcome(&mut out);
-        (res, out)
-    }
-
-    /// Returns the in-memory local dev source path currently associated with `plugin_id`.
-    pub fn debug_dev_source_path(&self, plugin_id: &str) -> Option<PathBuf> {
-        self.plugins.window().dev_source_path(plugin_id)
     }
 }
 
@@ -425,7 +346,7 @@ mod tests {
         assert!(!before.active_plugin_theme_loaded);
         assert!(before.installed_plugins.is_empty());
 
-        let (review_res, _) = app.debug_dev_review_path(dev_dir.clone());
+        let (review_res, _) = app.plugin_dev_review_path(dev_dir.clone());
         review_res.expect("enqueue dev review");
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {

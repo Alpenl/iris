@@ -638,22 +638,13 @@ def check_devtools_gates(pkgs: dict, root: Path):
         "crates/iris-core/src/player/mod.rs",
         "crates/iris-app/src/model/debug.rs",
     ]
+    # Plugin dev-folder sideload is a runtime setting (DECISIONS 4.18), not a build
+    # feature: iris-plugin-host must not grow a devtools feature again.
     if "iris-plugin-host" in pkgs:
-        host_default_feats = pkgs["iris-plugin-host"]["features"].get("default", [])
         _require(
-            "devtools" not in host_default_feats,
-            f"iris-plugin-host enables devtools by default: {host_default_feats}",
-        )
-        app_devtools = pkgs["iris-app"]["features"].get("devtools", [])
-        _require(
-            "iris-plugin-host/devtools" in app_devtools,
-            f"iris-app devtools feature must forward iris-plugin-host/devtools: {app_devtools}",
-        )
-        gated_rels.extend(
-            (
-                "crates/iris-plugin-host/src/installation/dev.rs",
-                "crates/iris-plugin-host/src/hub/dev_ops.rs",
-            )
+            "devtools" not in pkgs["iris-plugin-host"]["features"],
+            "iris-plugin-host must not define a devtools feature; gate dev sideload on "
+            "Settings::plugin_developer_mode in iris-app",
         )
     for gated_rel in gated_rels:
         gated_file = root / gated_rel

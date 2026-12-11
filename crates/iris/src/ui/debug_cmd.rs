@@ -492,7 +492,7 @@ impl WindowShell {
                 if arg.is_empty() {
                     eprintln!("[iris/control] plugin_dev_open failed: missing path");
                 } else {
-                    let (res, out) = self.app.debug_dev_review_path(PathBuf::from(arg));
+                    let (res, out) = self.app.plugin_dev_review_path(PathBuf::from(arg));
                     self.apply_plugin_outcome(out, None, cx);
                     match res {
                         Ok(id) => {
@@ -514,7 +514,7 @@ impl WindowShell {
                     eprintln!("[iris/control] plugin_reload failed: missing plugin_id");
                 } else {
                     self.evict_plugin_inline_svgs(plugin_id, Some(window), cx);
-                    let (res, out) = self.app.debug_dev_reload_plugin(plugin_id, path);
+                    let (res, out) = self.app.plugin_dev_reload(plugin_id, path);
                     self.apply_plugin_outcome(out, Some(window), cx);
                     match res {
                         Ok(()) => eprintln!("[iris/control] plugin_reload {plugin_id} ok"),

@@ -280,7 +280,6 @@ impl Worker {
                     if review.review.is_some() {
                         self.review_slots.remove(&id);
                     }
-                    #[cfg(any(debug_assertions, feature = "devtools"))]
                     self.dev_review_sources.remove(&id);
                     review.cancel.cancel();
                 }
@@ -295,13 +294,11 @@ impl Worker {
                     self.error(window, None, Some(id), error, None);
                 }
             }
-            #[cfg(any(debug_assertions, feature = "devtools"))]
             Command::DevReview { window, id, path } => {
                 if let Err(error) = self.review_dev_path(window, id, path) {
                     self.error(window, None, Some(id), error, None);
                 }
             }
-            #[cfg(any(debug_assertions, feature = "devtools"))]
             Command::DevReload {
                 window,
                 plugin,
@@ -376,7 +373,6 @@ impl Worker {
         }
         let lease = self.reserve_job_lease()?;
         let review = self.reviews.remove(&id).unwrap().review.unwrap();
-        #[cfg(any(debug_assertions, feature = "devtools"))]
         let dev_source = self.dev_review_sources.remove(&id);
         let is_bundled = review.is_bundled();
         let bootstrap = self.config.bootstrap.clone();
@@ -385,7 +381,6 @@ impl Worker {
         let result = self.submit_reserved(false, "install", lease, move || Work::Installed {
             window,
             id,
-            #[cfg(any(debug_assertions, feature = "devtools"))]
             dev_source,
             result: guarded(|| {
                 let (installed, superseded) =

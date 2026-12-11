@@ -2,12 +2,10 @@
 //! (status, contributions, updates, permissions, diagnostics, removal), `Discover`
 //! (manual install + community directory) and `Permissions` (capability audit).
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
-use gpui::PathPromptOptions;
 use gpui::{
     AnyElement, App, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px,
+    MouseButton, ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_api::v2::{Capability, Manifest};
 use iris_app::{PluginThemeStatus, RegistryKind};
@@ -16,7 +14,7 @@ use iris_core::locale::UiLocale;
 use iris_plugin_host::{GithubSourceRecord, Installed, PluginInfo, PluginStatus, plugins_dir};
 
 use super::super::WindowShell;
-use super::super::kit::form::{chip_button, toggle};
+use super::super::kit::form::{chip_button, setting_row, toggle};
 use super::super::kit::{
     ButtonSize, ButtonVariant, badge_pill, button, ellipsis_text, hbetween, hstack, icon,
     section_label, surface_card, tab_strip_item, vstack,
@@ -1201,9 +1199,27 @@ fn render_discover(
                     .on_click(model_listener(model, |this, _, _, cx| {
                         this.choose_plugin_package(cx);
                     })),
-                )
-                .when_some(dev_open_dir_button(model, loc, t), |d, btn| d.child(btn)),
+                ),
         );
+    let (dev_title, dev_hint) = s_ws::developer_mode_copy(loc);
+    let developer = surface_card(8., t)
+        .child(setting_row(
+            dev_title,
+            dev_hint,
+            toggle(
+                "plugin-developer-mode",
+                m.settings().plugin_developer_mode,
+                t,
+                model_listener(model, |this, _, _, cx| {
+                    let wb = this.app.workbench_mut().toggle_plugin_developer_mode();
+                    this.apply_workbench_changes(wb, None, cx);
+                }),
+            ),
+            t,
+        ))
+        .when_some(dev_open_dir_button(model, m, loc, t), |d, btn| {
+            d.child(div().flex().child(btn))
+        });
 
     vstack(16.)
         .w_full()
@@ -1211,6 +1227,7 @@ fn render_discover(
             model, m, window, loc, t, cx,
         ))
         .child(manual)
+        .child(developer)
         .into_any_element()
 }
 
@@ -1252,22 +1269,19 @@ pub(super) fn danger_pill(label: impl Into<SharedString>, t: ThemeTokens, cx: &A
         .text_color(t.danger)
 }
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
 fn is_dev_plugin(m: &WindowShell, pid: &str) -> bool {
-    m.app.debug_dev_source_path(pid).is_some()
+    m.app.plugin_dev_source_path(pid).is_some()
 }
 
-#[cfg(not(any(debug_assertions, feature = "devtools")))]
-fn is_dev_plugin(_m: &WindowShell, _pid: &str) -> bool {
-    false
-}
-
-#[cfg(any(debug_assertions, feature = "devtools"))]
 fn dev_open_dir_button(
     model: &Entity<WindowShell>,
+    m: &WindowShell,
     loc: UiLocale,
     t: ThemeTokens,
 ) -> Option<AnyElement> {
+    if !m.app.plugin_developer_mode_enabled() {
+        return None;
+    }
     Some(
         button(
             "open-dev-plugin-dir",
@@ -1292,7 +1306,7 @@ fn dev_open_dir_button(
                     && let Some(path) = paths.into_iter().next()
                 {
                     let _ = this.update(cx, |this, cx| {
-                        let (_, out) = this.app.debug_dev_review_path(path);
+                        let (_, out) = this.app.plugin_dev_review_path(path);
                         this.apply_plugin_outcome(out, None, cx);
                     });
                 }
@@ -1303,23 +1317,13 @@ fn dev_open_dir_button(
     )
 }
 
-#[cfg(not(any(debug_assertions, feature = "devtools")))]
-fn dev_open_dir_button(
-    _model: &Entity<WindowShell>,
-    _loc: UiLocale,
-    _t: ThemeTokens,
-) -> Option<AnyElement> {
-    None
-}
-
-#[cfg(any(debug_assertions, feature = "devtools"))]
 fn dev_reload_chip(
     model: &Entity<WindowShell>,
     m: &WindowShell,
     pid: &str,
     t: ThemeTokens,
 ) -> Option<AnyElement> {
-    m.app.debug_dev_source_path(pid)?;
+    m.app.plugin_dev_source_path(pid)?;
     let pid_dev = pid.to_owned();
     Some(
         chip_button(
@@ -1330,19 +1334,9 @@ fn dev_reload_chip(
         )
         .on_click(model_listener(model, move |this, _, w, cx| {
             this.evict_plugin_inline_svgs(&pid_dev, Some(w), cx);
-            let (_, out) = this.app.debug_dev_reload_plugin(&pid_dev, None);
+            let (_, out) = this.app.plugin_dev_reload(&pid_dev, None);
             this.apply_plugin_outcome(out, Some(w), cx);
         }))
         .into_any_element(),
     )
-}
-
-#[cfg(not(any(debug_assertions, feature = "devtools")))]
-fn dev_reload_chip(
-    _model: &Entity<WindowShell>,
-    _m: &WindowShell,
-    _pid: &str,
-    _t: ThemeTokens,
-) -> Option<AnyElement> {
-    None
 }

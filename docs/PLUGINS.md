@@ -8,7 +8,7 @@
 - **只读社区插件与主题目录（`registry.json`）**：打开「设置 → 插件 → 发现」顶部即展示「社区目录」，默认从 `https://raw.githubusercontent.com/iris-plugins/.github/main/registry.json` 拉取并按分类/关键词浏览经审核收录的社区主题皮肤与插件，仓库由作者各自维护（兼容旧版 `<= v0.0.26` 的同源索引见 [examples/registry.json](../examples/registry.json)，完整 Schema、收录规则与安全规则见 [社区目录规范](PLUGIN_REGISTRY.md)）。目录仅作只读发现，点击「安装…」前校验 `min_iris_version` 与 `api_version`，随后 100% 路由至下述 GitHub 安装校验与权限审核流，不引入任何新信任边界；同标签页下的「权限」子页提供按 5 类高敏感能力分组汇总的权限审计总览，点击插件条目可直接进入其详情页。
 - **从 GitHub 安装（npm 风格）**：在「设置 → 插件 → 发现」下方的「手动安装」卡片点击「GitHub 仓库…」（或通过命令面板）输入 `owner/repo`、`github:owner/repo`、`owner/repo#v0.0.2`（或 `@v0.0.2` 锁定版本）及完整 GitHub 仓库/Release 链接。宿主优先读取 GitHub Releases 的 `SHA256SUMS` / `latest.json`（回退 `api.github.com` 资产 `digest`），流式校验 `.irisplugin` 的 `SHA-256` 摘要与 Wasm 模块后打开宿主权限审核弹窗，不在批准前执行模块。
 - **从本地安装**：在「设置 → 插件 → 发现」下方的「手动安装」卡片点击「本地安装包…」选择 `.irisplugin` 包，经同样的快照校验与权限审核后安装。
-- **本地开发目录侧载与热重载（仅 debug / `--features devtools` 构建，普通发布版彻底剥离）**：在「设置 → 插件 → 发现」点击「开发目录…」选择本地解压插件目录（或通过 `scripts/iris-plugin.py open` / `IRIS_CONTROL` 的 `plugin_dev_open` 触发），首次加载仍须经标准宿主权限审核与 Wasm 预编译；后续在「已安装」中点击该插件进入详情页并点击「热重载」（或运行 `scripts/iris-plugin.py reload` / `plugin_reload`）时，若权限与 `network` 声明未扩张则保留原 `installation_id`（凭据、Cookie 与插件状态不丢失）原地热替换生效，若新增能力或变更网络范围则自动升级回权限审核弹窗（`Review`）。
+- **本地开发目录侧载与热重载（正式版需在「设置 → 插件 → 发现 → 开发者模式」手动打开，默认关闭；debug / `--features devtools` 构建始终可用）**：打开后在同一卡片点击「开发目录…」选择本地解压插件目录（或通过 `scripts/iris-plugin.py open` / `IRIS_CONTROL` 的 `plugin_dev_open` 触发），首次加载仍须经标准宿主权限审核与 Wasm 预编译；后续在「已安装」中点击该插件进入详情页并点击「热重载」（或运行 `scripts/iris-plugin.py reload` / `plugin_reload`）时，若权限与 `network` 声明未扩张则保留原 `installation_id`（凭据、Cookie 与插件状态不丢失）原地热替换生效，若新增能力或变更网络范围则自动升级回权限审核弹窗（`Review`）。
 
 在「设置 → 插件 → 已安装」点击任一插件行进入**插件详情页**，可集中查看运行状态、提供的功能（主题/数据源/命令快捷入口，若清单声明了 `settings_command_id` 则额外呈现一键「插件设置 / Settings」按钮直接派发该命令）、GitHub 来源与更新策略、已授予权限、删除入口以及可展开的**运行诊断**抽屉：宿主为每个插件维护 64 条有界环形日志缓冲（统一经 `iris_core::logging::redact_text` 脱敏、剥离控制/双向字符并按 512B 截断，限流丢弃计入 `dropped_logs`），集中记录 `HostCommand::Log`、`GuestError`、命令校验失败、忽略的未知主题扩展键警告与 Wasm trap；抽屉同步展示实时 `Ledger` 各类配额占用，并支持刷新、清空与一键复制脱敏诊断报告。
 
@@ -41,7 +41,7 @@
 rustup target add wasm32-unknown-unknown
 python -B scripts/iris-plugin.py init ./my-plugin --id vendor.demo --name "示例插件" --template basic   # 支持 basic | source | theme
 python -B scripts/iris-plugin.py pack ./my-plugin --dev-dir ./my-plugin/dist/dev
-python -B scripts/iris-plugin.py open ./my-plugin/dist/dev        # 需 debug / devtools 构建与 IRIS_CONTROL
+python -B scripts/iris-plugin.py open ./my-plugin/dist/dev        # 需 debug / devtools 构建与 IRIS_CONTROL；正式版用「开发者模式」里的按钮
 python -B scripts/iris-plugin.py reload vendor.demo ./my-plugin/dist/dev
 python -B scripts/build-example-plugins.py
 python -B scripts/test-plugin-v2-examples.py --release   # 默认即为 --release

@@ -1,6 +1,6 @@
-//! Dev-only (`debug_assertions` or `feature = "devtools"`) local plugin
-//! directory review and hot-reload with capability/network escalation gating.
-#![cfg(any(debug_assertions, feature = "devtools"))]
+//! Local plugin directory review and hot-reload with capability/network
+//! escalation gating. Release builds reach it only through the user-enabled
+//! developer mode (`Settings::plugin_developer_mode`, checked in `iris-app`).
 
 use std::{
     collections::BTreeSet,

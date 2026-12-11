@@ -13,7 +13,6 @@ use crate::{
 };
 use iris_api::v2::{ErrorCode, Generation, Id, source::PlaybackSnapshot};
 use iris_base::rt::{CancelToken, Deadline};
-#[cfg(any(debug_assertions, feature = "devtools"))]
 use std::path::PathBuf;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -83,7 +82,6 @@ pub(super) struct Worker {
     pub windows: BTreeMap<Id, Window>,
     pub reviews: BTreeMap<Id, PendingReview>,
     pub review_slots: BTreeSet<Id>,
-    #[cfg(any(debug_assertions, feature = "devtools"))]
     pub dev_review_sources: BTreeMap<Id, PathBuf>,
     pub official_reviews: BTreeMap<String, Review>,
     pub origins: BTreeMap<Id, super::origin::PendingOrigin>,
@@ -112,7 +110,6 @@ impl Worker {
             windows: BTreeMap::new(),
             reviews: BTreeMap::new(),
             review_slots: BTreeSet::new(),
-            #[cfg(any(debug_assertions, feature = "devtools"))]
             dev_review_sources: BTreeMap::new(),
             official_reviews: BTreeMap::new(),
             origins: BTreeMap::new(),
@@ -274,7 +271,6 @@ impl Worker {
             .collect();
         for id in stale {
             if let Some(review) = self.reviews.remove(&id) {
-                #[cfg(any(debug_assertions, feature = "devtools"))]
                 self.dev_review_sources.remove(&id);
                 let expired = review.expires.is_expired();
                 let window_gone = !self.windows.contains_key(&review.window);
