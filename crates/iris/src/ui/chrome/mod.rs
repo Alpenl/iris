@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use gpui::{App, Bounds, Context, Pixels, Point, SharedString, Size, Window, px};
 use iris_app::{
     EffectiveShellConfig, FIT_ASPECT_DEADBAND, InitialWindowState, MIN_WINDOW_SIZE,
-    WindowFitAnchor, aspect_within_deadband, compute_fitted_window_rect,
-    effective_video_display_size,
+    SidebarWidthParams, WindowFitAnchor, aspect_within_deadband, compute_fitted_window_rect,
+    effective_video_display_size, resolve_responsive_sidebar_width,
 };
 use iris_core::library::Kind;
 use iris_core::settings::{DEFAULT_WINDOW_SIZE, Side};
@@ -938,6 +938,103 @@ impl WindowShell {
         if let Some(target) = plan.schedule_bounds {
             self.schedule_set_window_bounds(window, target, cx);
         }
+    }
+
+    fn one_shot_fit_chrome_insets(&self, window_w: f32, cx: &App) -> (f32, f32) {
+        let t = ThemeTokens::of(cx);
+        let pres = self.shell_presentation();
+        let chrome_w =
+            if !self.is_fullscreen() && self.settings().directory_open && !self.sidebar_floats() {
+                self.effective_sidebar_width_for(window_w, false)
+            } else {
+                0.0
+            };
+        let mut chrome_h = 0.0;
+        if pres.docked_titlebar {
+            chrome_h += f32::from(t.titlebar_h);
+        }
+        if !self.is_fullscreen() && pres.dock_visible && !pres.dock_floating {
+            chrome_h += self.effective_dock_height(t);
+        }
+        (chrome_w, chrome_h)
+    }
+
+    /// Performs a one-shot resize so the video viewport tightly fits the active video's aspect
+    /// ratio (used when entering frameless mode while keeping any docked sidebar open).
+    pub(in crate::ui) fn fit_window_to_active_video_once(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fs = window.is_fullscreen();
+        let max = !fs
+            && (platform::is_window_maximized(window)
+                || matches!(window.window_bounds(), gpui::WindowBounds::Maximized(_)));
+        let actual_bounds = bounds_to_window_rect(window.bounds());
+        let docked_sidebar = !fs && self.settings().directory_open && !self.sidebar_floats();
+        let chrome_insets = self.one_shot_fit_chrome_insets(actual_bounds.w, cx);
+        let input = WindowFitInput {
+            enabled: self.fit_window_to_video_active(),
+            fullscreen: fs,
+            maximized: max,
+            resizing_sidebar: self.chrome.resizing_dir.is_some(),
+            chrome_insets,
+            sidebar_on_left: self.settings().directory_side == Side::Left,
+            active_video: self.active_video_with_key(),
+            actual_bounds,
+        };
+        let target = {
+            let s = self.settings();
+            let custom_w = s.directory_width;
+            let auto_w = s.directory_width_auto;
+            let density = s.sidebar_row_density;
+            let ui_scale = s.ui_font_scale;
+            let fit_pref_on = self.effective_shell_config().fit_window_to_video;
+            let work_w_opt = self.chrome.geometry.last_windowed_display_work_w();
+            self.chrome.geometry.plan_one_shot_video_fit(
+                input,
+                || active_display_work_bounds(window, cx),
+                |target_win_w| {
+                    if !docked_sidebar {
+                        return 0.0;
+                    }
+                    let ref_width = if fit_pref_on {
+                        work_w_opt
+                            .filter(|w| w.is_finite() && *w > 0.0)
+                            .map_or(DEFAULT_WINDOW_SIZE.0, |w| w * 0.85)
+                    } else if target_win_w.is_finite() && target_win_w > 0.0 {
+                        target_win_w
+                    } else {
+                        DEFAULT_WINDOW_SIZE.0
+                    };
+                    resolve_responsive_sidebar_width(SidebarWidthParams {
+                        custom_width: custom_w,
+                        auto_width: auto_w,
+                        density,
+                        ui_scale,
+                        ref_width,
+                        viewport_w: target_win_w,
+                        floating: false,
+                    })
+                },
+                Instant::now(),
+            )
+        };
+        if let Some(target) = target {
+            self.schedule_set_window_bounds(window, target, cx);
+        }
+    }
+
+    pub(in crate::ui) fn schedule_fit_window_to_active_video_once(&self, cx: &mut Context<Self>) {
+        let window_handle = self.window_handle;
+        cx.spawn(async move |this, cx| {
+            let _ = window_handle.update(cx, |_, window, app| {
+                let _ = this.update(app, |this, cx| {
+                    this.fit_window_to_active_video_once(window, cx);
+                });
+            });
+        })
+        .detach();
     }
 
     /// On macOS, when non-zero chrome insets (docked sidebar or docked titlebar/dock) prevent
