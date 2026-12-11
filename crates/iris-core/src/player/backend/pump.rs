@@ -1,11 +1,13 @@
 //! Background libmpv event pump, load/preloaded hooks, and event translation.
 
 use std::cell::Cell;
+use std::collections::VecDeque;
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use iris_mpv::{Event, Mpv, Value};
 use serde_json::json;
@@ -19,7 +21,7 @@ use super::super::model::{SessionEvent, SessionUpdate};
 use super::super::recovery::VideoRecoveryHandle;
 use super::super::relay::Service;
 use super::super::scoped;
-use super::references::{disable_hls, enable_hls};
+use super::references::{apply_hls_options, disable_hls};
 
 struct DispatchTimer {
     started: Instant,
@@ -121,10 +123,126 @@ pub(super) mod prop {
 
 pub(in crate::player) struct EventPump {
     cancel: CancelToken,
+    shutdown: CancelToken,
     relay: Arc<Mutex<Weak<Service>>>,
     scoped: Arc<Mutex<Weak<dyn ScopedStream>>>,
     recovery: VideoRecoveryHandle,
     thread: Cell<Option<JoinHandle<()>>>,
+}
+
+struct PendingLoadHook {
+    id: u64,
+    entry_id: Option<i64>,
+    result_rx: mpsc::Receiver<Result<Option<String>>>,
+    probe_cancel: CancelToken,
+}
+
+/// Wakes `MpvEventPump` even if the probe worker unwinds before finishing.
+/// Weak is used solely for waking `wait_event`; `MpvEventPump` owns a strong
+/// `Arc<Mpv>` for its entire lifetime and unconditionally continues every hook.
+struct WakeOnDrop(Weak<Mpv>);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        if let Some(mpv) = self.0.upgrade() {
+            mpv.wakeup();
+        }
+    }
+}
+
+fn finish_load_hook(mpv: &Mpv, id: u64, hls: &mut bool, result: Result<Option<String>>) {
+    match result {
+        Ok(Some(playlist)) => {
+            if apply_hls_options(mpv, &playlist).is_ok() {
+                *hls = true;
+            } else {
+                let _ = disable_hls(mpv);
+                log::warn!("could not prepare scoped HLS playback");
+                *hls = false;
+            }
+        }
+        Ok(None) => {
+            *hls = false;
+        }
+        Err(_) => {
+            let _ = disable_hls(mpv);
+            log::warn!("could not prepare scoped HLS playback");
+            *hls = false;
+        }
+    }
+    // SAFETY: `id` came from an `Event::Hook` delivered to this handle, and this
+    // function is called only after removing the `PendingLoadHook` from the queue,
+    // guaranteeing single continuation on the `MpvEventPump` thread.
+    let _ = unsafe { mpv.continue_hook(id) };
+}
+
+fn cancel_pending_hooks(mpv: &Mpv, pending_hooks: &mut VecDeque<PendingLoadHook>, hls: &mut bool) {
+    while let Some(hook) = pending_hooks.pop_front() {
+        hook.probe_cancel.cancel();
+        let _ = disable_hls(mpv);
+        *hls = false;
+        // SAFETY: `hook.id` came from an `Event::Hook` delivered to this handle
+        // and popping it guarantees `continue_hook` is called at most once.
+        let _ = unsafe { mpv.continue_hook(hook.id) };
+    }
+}
+
+fn cancel_pending_hooks_matching(
+    mpv: &Mpv,
+    pending_hooks: &mut VecDeque<PendingLoadHook>,
+    hls: &mut bool,
+    mut predicate: impl FnMut(&PendingLoadHook) -> bool,
+) {
+    let mut i = 0;
+    while i < pending_hooks.len() {
+        if predicate(&pending_hooks[i]) {
+            if let Some(hook) = pending_hooks.remove(i) {
+                hook.probe_cancel.cancel();
+                let _ = disable_hls(mpv);
+                *hls = false;
+                // SAFETY: `hook.id` came from an `Event::Hook` delivered to this handle
+                // and removing it guarantees `continue_hook` is called at most once.
+                let _ = unsafe { mpv.continue_hook(hook.id) };
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn drain_ready_load_hooks(
+    mpv: &Mpv,
+    pending_hooks: &mut VecDeque<PendingLoadHook>,
+    hls: &mut bool,
+    shutting_down: bool,
+) {
+    if shutting_down {
+        cancel_pending_hooks(mpv, pending_hooks, hls);
+        return;
+    }
+    let mut i = 0;
+    while i < pending_hooks.len() {
+        match pending_hooks[i].result_rx.try_recv() {
+            Ok(result) => {
+                if let Some(hook) = pending_hooks.remove(i) {
+                    finish_load_hook(mpv, hook.id, hls, result);
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                if let Some(hook) = pending_hooks.remove(i) {
+                    finish_load_hook(
+                        mpv,
+                        hook.id,
+                        hls,
+                        Err(anyhow!("HLS probe worker exited without result")),
+                    );
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                i += 1;
+            }
+        }
+    }
 }
 
 impl EventPump {
@@ -147,12 +265,14 @@ impl EventPump {
 
     pub(in crate::player) fn stop(&self, mpv: &Mpv) {
         if let Some(thread) = self.thread.take() {
-            // Continue any in-flight load hook until mpv acknowledges quit.
+            // Cancel any in-flight HLS probes and queue `quit` before waking the
+            // pump so every pending hook is continued into an already-queued shutdown.
+            self.shutdown.cancel();
             if mpv.command_async(&["quit"]).is_err() {
                 self.cancel.cancel();
                 self.recovery.on_shutdown();
-                mpv.wakeup();
             }
+            mpv.wakeup();
             let _ = thread.join();
         }
     }
@@ -186,6 +306,8 @@ pub(in crate::player) fn spawn_event_pump(
     let (tx, rx) = unbounded();
     let cancel = CancelToken::new();
     let stopped = cancel.clone();
+    let shutdown = CancelToken::new();
+    let shutting_down = shutdown.clone();
     let relay = Arc::new(Mutex::new(Weak::<Service>::new()));
     let source = relay.clone();
     let scoped_ref = Arc::new(Mutex::new(scoped::empty_scoped()));
@@ -195,15 +317,35 @@ pub(in crate::player) fn spawn_event_pump(
         let mut playing = None;
         let mut hls = false;
         let mut restricted = false;
+        let mut pending_hooks: VecDeque<PendingLoadHook> = VecDeque::new();
         let mut last_decode_burst: Option<Instant> = None;
         let mut suppressed_decode_errors: u32 = 0;
         while !stopped.is_cancelled() {
+            drain_ready_load_hooks(
+                &mpv,
+                &mut pending_hooks,
+                &mut hls,
+                shutting_down.is_cancelled(),
+            );
             let Some(raw) = mpv.wait_event(-1.0) else {
+                drain_ready_load_hooks(
+                    &mpv,
+                    &mut pending_hooks,
+                    &mut hls,
+                    shutting_down.is_cancelled(),
+                );
                 continue;
             };
+            drain_ready_load_hooks(
+                &mpv,
+                &mut pending_hooks,
+                &mut hls,
+                shutting_down.is_cancelled(),
+            );
             let _dispatch_timer = DispatchTimer::new(&raw);
             let scope = match &raw {
                 Event::Shutdown => {
+                    cancel_pending_hooks(&mpv, &mut pending_hooks, &mut hls);
                     pump_recovery.on_shutdown();
                     break;
                 }
@@ -215,6 +357,9 @@ pub(in crate::player) fn spawn_event_pump(
                     continue;
                 }
                 Event::StartFile(id) => {
+                    cancel_pending_hooks_matching(&mpv, &mut pending_hooks, &mut hls, |h| {
+                        h.entry_id != Some(*id)
+                    });
                     hls = false;
                     restricted = false;
                     playing = Some(*id);
@@ -224,6 +369,9 @@ pub(in crate::player) fn spawn_event_pump(
                 Event::EndFile {
                     playlist_entry_id, ..
                 } => {
+                    cancel_pending_hooks_matching(&mpv, &mut pending_hooks, &mut hls, |h| {
+                        h.entry_id == Some(*playlist_entry_id)
+                    });
                     pump_recovery.on_end_file(*playlist_entry_id);
                     if playing == Some(*playlist_entry_id) {
                         playing = None;
@@ -233,24 +381,75 @@ pub(in crate::player) fn spawn_event_pump(
                 Event::Hook { userdata, id } => {
                     match *userdata {
                         HOOK_LOAD => {
+                            let open_path = mpv.get_property_string("stream-open-filename");
                             restricted = scoped_source
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .upgrade()
                                 .is_some_and(|session| {
-                                    session.root_url().ok()
-                                        == mpv.get_property_string("stream-open-filename").ok()
+                                    session.root_url().ok().as_deref() == open_path.as_deref().ok()
                                 });
                             let service = source
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .upgrade();
                             if let Some(service) = service {
-                                match enable_hls(&mpv, &service) {
-                                    Ok(prepared) => hls = prepared,
-                                    Err(_) => {
-                                        let _ = disable_hls(&mpv);
-                                        log::warn!("could not prepare scoped HLS playback");
+                                if shutting_down.is_cancelled() {
+                                    let _ = disable_hls(&mpv);
+                                    hls = false;
+                                } else {
+                                    match open_path {
+                                        Ok(path) => match shutting_down.child() {
+                                            Ok(probe_cancel) => {
+                                                let (result_tx, result_rx) = mpsc::channel();
+                                                let worker_cancel = probe_cancel.clone();
+                                                let worker_mpv = Arc::downgrade(&mpv);
+                                                match spawn_thread(
+                                                    ThreadRole::HlsProbeWorker,
+                                                    move || {
+                                                        // Declare `_wake` first so it drops last
+                                                        // (after `result_tx` sends or disconnects
+                                                        // on unwind), ensuring `MpvEventPump`
+                                                        // always wakes up.
+                                                        let _wake = WakeOnDrop(worker_mpv);
+                                                        let result_tx = result_tx;
+                                                        let result = service
+                                                            .playlist_url_cancellable(
+                                                                &path,
+                                                                &worker_cancel,
+                                                            );
+                                                        let _ = result_tx.send(result);
+                                                    },
+                                                ) {
+                                                    Ok(_handle) => {
+                                                        pending_hooks.push_back(PendingLoadHook {
+                                                            id: *id,
+                                                            entry_id: playing,
+                                                            result_rx,
+                                                            probe_cancel,
+                                                        });
+                                                        continue;
+                                                    }
+                                                    Err(err) => {
+                                                        probe_cancel.cancel();
+                                                        let _ = disable_hls(&mpv);
+                                                        log::warn!(
+                                                            "could not spawn HLS probe worker: {err}"
+                                                        );
+                                                        hls = false;
+                                                    }
+                                                }
+                                            }
+                                            Err(_) => {
+                                                let _ = disable_hls(&mpv);
+                                                hls = false;
+                                            }
+                                        },
+                                        Err(_) => {
+                                            let _ = disable_hls(&mpv);
+                                            log::warn!("could not prepare scoped HLS playback");
+                                            hls = false;
+                                        }
                                     }
                                 }
                             }
@@ -357,10 +556,12 @@ pub(in crate::player) fn spawn_event_pump(
                 });
             }
         }
+        cancel_pending_hooks(&mpv, &mut pending_hooks, &mut hls);
     })?;
     Ok((
         EventPump {
             cancel,
+            shutdown,
             relay,
             scoped: scoped_ref,
             recovery,
@@ -494,5 +695,218 @@ mod timing_tests {
         ] {
             assert_eq!(dispatch_event_label(&event), tag);
         }
+    }
+}
+
+#[cfg(test)]
+mod async_hls_probe_tests {
+    use std::collections::BTreeMap;
+    use std::io::Write;
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use iris_base::net::loopback_http::read_request;
+
+    use crate::library::Kind;
+    use crate::media_uri::MediaUri;
+    use crate::player::{RemoteMediaRequest, Session, SessionEvent};
+    use crate::settings::Settings;
+
+    fn silent_mp3() -> Vec<u8> {
+        let mut frame = [0u8; 417];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x64]);
+        frame.repeat(20)
+    }
+
+    #[test]
+    fn slow_hls_probe_does_not_block_get_property_reply_or_shutdown() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (probe_started_tx, probe_started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else {
+                return;
+            };
+            let _ = read_request(&mut socket, Duration::from_secs(5), 24 * 1024);
+            let _ = probe_started_tx.send(());
+            // Hold the response for up to 10s (simulating a stalled upstream) until released.
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+
+        let mut session = Session::new_headless(true).unwrap();
+        let recovery = session.video_recovery();
+        let playback_url = format!("http://{addr}/slow.m3u8");
+        session
+            .open_remote(
+                RemoteMediaRequest {
+                    uri: MediaUri::HttpUrl(playback_url.clone()),
+                    playback_url,
+                    title: "Slow probe fixture".into(),
+                    headers: BTreeMap::new(),
+                    kind: Kind::Audio,
+                    is_live: false,
+                    photo: None,
+                    subtitles: Vec::new(),
+                },
+                &Settings::default(),
+                0.0,
+            )
+            .unwrap();
+
+        probe_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("HLS probe worker never contacted upstream server");
+
+        // 1. GetPropertyReply must be serviced promptly while HOOK_LOAD probe is blocked.
+        let query_started = Instant::now();
+        let (wake, woke) = mpsc::sync_channel(1);
+        let reply_rx = recovery
+            .request_active_vid(wake)
+            .expect("request_active_vid failed")
+            .expect("active playlist entry must be tracked before HOOK_LOAD");
+        woke.recv_timeout(Duration::from_millis(500))
+            .expect("MpvEventPump failed to deliver GetPropertyReply within 500ms during in-flight HOOK_LOAD");
+        reply_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("VideoRecoveryHandle reply channel never received result");
+        let query_elapsed = query_started.elapsed();
+        assert!(
+            query_elapsed < Duration::from_millis(500),
+            "GetPropertyReply took {query_elapsed:?} (expected < 500ms)"
+        );
+
+        // 2. Session::shutdown while the 10s upstream is still blocked must finish promptly.
+        let shutdown_started = Instant::now();
+        session.shutdown();
+        let shutdown_elapsed = shutdown_started.elapsed();
+        assert!(
+            shutdown_elapsed < Duration::from_secs(1),
+            "Session::shutdown took {shutdown_elapsed:?} (expected < 1s without hanging join)"
+        );
+
+        let _ = release_tx.send(());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn slow_hls_probe_completes_playback_and_restores_reference_policy() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (probe_started_tx, probe_started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            let mut probe_released = false;
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let Ok(raw) = read_request(&mut socket, Duration::from_secs(5), 24 * 1024) else {
+                    continue;
+                };
+                let req = String::from_utf8_lossy(&raw);
+                let path = req.split_ascii_whitespace().nth(1).unwrap_or("/");
+                if path == "/hls/index.m3u8" && !probe_released {
+                    let _ = probe_started_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                    probe_released = true;
+                }
+                let (status, content_type, body): (&str, &str, Vec<u8>) = match path {
+                    "/hls/index.m3u8" => (
+                        "200 OK",
+                        "application/vnd.apple.mpegurl",
+                        concat!(
+                            "#EXTM3U\n",
+                            "#EXT-X-VERSION:3\n",
+                            "#EXT-X-TARGETDURATION:1\n",
+                            "#EXT-X-MEDIA-SEQUENCE:0\n",
+                            "#EXTINF:0.5,\n",
+                            "seg0.mp3\n",
+                            "#EXT-X-ENDLIST\n",
+                        )
+                        .as_bytes()
+                        .to_vec(),
+                    ),
+                    "/hls/seg0.mp3" => ("200 OK", "audio/mpeg", silent_mp3()),
+                    _ => ("404 Not Found", "text/plain", Vec::new()),
+                };
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(&body);
+            }
+        });
+
+        let mut session = Session::new_headless(false).unwrap();
+        let recovery = session.video_recovery();
+        let mut events = session.events().unwrap();
+        let playback_url = format!("http://{addr}/hls/index.m3u8");
+        session
+            .open_remote(
+                RemoteMediaRequest {
+                    uri: MediaUri::HttpUrl(playback_url.clone()),
+                    playback_url,
+                    title: "Delayed HLS completion".into(),
+                    headers: BTreeMap::new(),
+                    kind: Kind::Audio,
+                    is_live: false,
+                    photo: None,
+                    subtitles: Vec::new(),
+                },
+                &Settings::default(),
+                0.0,
+            )
+            .unwrap();
+
+        probe_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("HLS probe worker never contacted upstream server");
+
+        // Confirm pump stays responsive while probe is held.
+        let (wake, woke) = mpsc::sync_channel(1);
+        let reply_rx = recovery.request_active_vid(wake).unwrap().unwrap();
+        woke.recv_timeout(Duration::from_millis(500)).unwrap();
+        reply_rx.recv_timeout(Duration::from_millis(500)).unwrap();
+
+        // Release probe and verify async HLS setup + HOOK_PRELOADED policy restore.
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !session.state().loaded {
+            if let Ok(update) = events.try_recv() {
+                if let Some(SessionEvent::Error(code)) = session.apply_update(&update) {
+                    panic!("delayed HLS playback failed: {code}");
+                }
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(session.state().loaded, "delayed HLS stream never loaded");
+        assert_eq!(
+            session
+                .mpv
+                .get_property_string("file-local-options/access-references")
+                .unwrap(),
+            "no"
+        );
+        assert_eq!(
+            session
+                .mpv
+                .get_property_string("file-local-options/demuxer")
+                .unwrap(),
+            ""
+        );
+
+        session.shutdown();
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
     }
 }

@@ -210,14 +210,15 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 
 ## 6. 并发模型、线程清单与预算
 
-所有生产环境的 OS 线程均在 `crates/iris-base/src/rt/mod.rs` 中由 `ThreadRole` 集中登记，并通过 `spawn_thread` / `spawn_thread_named` 创建。`scripts/check-project.py` 在静态检查阶段禁止 `crates/iris-base/src/rt/mod.rs` 以外的生产代码直接调用 `std::thread::spawn` 或 `std::thread::Builder`；下表按 `AGENTS.md` §2 同步记录全部 20 类受管线程的名称、预算与回收所有权：
+所有生产环境的 OS 线程均在 `crates/iris-base/src/rt/mod.rs` 中由 `ThreadRole` 集中登记，并通过 `spawn_thread` / `spawn_thread_named` 创建。`scripts/check-project.py` 在静态检查阶段禁止 `crates/iris-base/src/rt/mod.rs` 以外的生产代码直接调用 `std::thread::spawn` 或 `std::thread::Builder`；下表按 `AGENTS.md` §2 同步记录全部 21 类受管线程的名称、预算与回收所有权：
 
 | `ThreadRole` | 线程名 / 前缀 | 局部上限 | 全局上限 | 超限与背压策略 | 生命周期与回收所有权 |
 |---|---|---|---|---|---|
 | `ControlPipe` | `iris-control` | 1 | 1 | `WouldBlock` 拒绝重复监听 | 仅 debug / `devtools` 启动；进程退出结束 |
 | `SingleInstanceIpc` | `iris-open-files` | 1 | 1 | `WouldBlock` 拒绝重复监听 | Windows 主实例持有管道服务端，进程退出结束 |
 | `VideoSurface` | `iris-video` | 1 / 视口 | 视口数 | 每视口单实例构造 | 视口关闭时先释放 render context 并同步 `join` |
-| `MpvEventPump` | `iris-mpv-events` | 1 / `Session` | `Session` 数 | 每会话单实例构造 | `EventPump::stop` 发送 `quit` / `CancelToken` 并同步 `join` |
+| `MpvEventPump` | `iris-mpv-events` | 1 / `Session` | `Session` 数 | 每会话单实例构造；严禁在泵线程执行网络 I/O 或无界等待（`on_load` HLS 探测卸载至 `HlsProbeWorker`） | 唯一调用 `mpv_hook_continue` 的线程；`EventPump::stop` 先取消 `shutdown` 令牌与在途探测、异步发送 `quit` 并 `wakeup` 泵线程排空全部待续 hook 后同步 `join` |
+| `HlsProbeWorker` | `iris-hls-probe` | 按需短生命周期 | 16 | `WouldBlock` 或起线程失败立即回退非 HLS 并由 `MpvEventPump` 续行 hook | 仅执行单次 `Service::playlist_url_cancellable` HTTP 探测，经 `mpsc` + `mpv.wakeup()` 回传结果；同时受中继 `Service` 与 `EventPump` `shutdown` 双重 `CancelToken` 约束，探测结束或取消后自动退出（不 `join`） |
 | `MediaRelayListener` | `iris-media-relay` | 8 / `Session` | 无独立全局上限（按 `Session` 的 `RelayWorkerBudget` 限流） | `WouldBlock` 快速失败 | `Service::drop` 触发 `CancelToken` + `mio::Waker`，`iris-relay-reap` 回收 |
 | `MediaRelayReaper` | `iris-relay-reap` | 8 / `Session` | 无独立全局上限（按 `Session` 的 `RelayWorkerBudget` 限流） | 超限时回退同步 `join` | 短生命周期回收线程，负责非阻塞释放监听与在途请求线程 |
 | `MediaRelayWorker` | `iris-media-request` | 8 / 中继 | 32 / `Session` | 超限或起线程失败立即回 `503 Service Unavailable` | `CancelToken` 触发 `TcpStream::shutdown(Both)`，由 `MediaRelayReaper` `join` |

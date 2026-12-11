@@ -1,13 +1,8 @@
 //! Per-load demuxer reference policies.
-use crate::player::relay::Service;
 use anyhow::Result;
 use iris_mpv::Mpv;
 
-pub(super) fn enable_hls(mpv: &Mpv, service: &Service) -> Result<bool> {
-    let path = mpv.get_property_string("stream-open-filename")?;
-    let Some(playlist) = service.playlist_url(&path)? else {
-        return Ok(false);
-    };
+pub(super) fn apply_hls_options(mpv: &Mpv, playlist: &str) -> Result<()> {
     const PROTOCOLS: &str = "http,tcp,crypto";
     const FORMATS: &str = "hls,mpegts,mov,aac,ac3,eac3,mp3,webvtt";
     let options = format!(
@@ -18,9 +13,9 @@ pub(super) fn enable_hls(mpv: &Mpv, service: &Service) -> Result<bool> {
     mpv.set_property_string("file-local-options/demuxer", "lavf")?;
     mpv.set_property_string("file-local-options/demuxer-lavf-format", "hls")?;
     mpv.set_property_string("file-local-options/demuxer-lavf-o", &options)?;
-    mpv.set_property_string("stream-open-filename", &playlist)?;
+    mpv.set_property_string("stream-open-filename", playlist)?;
     mpv.set_property_string("file-local-options/access-references", "yes")?;
-    Ok(true)
+    Ok(())
 }
 
 pub(super) fn disable_hls(mpv: &Mpv) -> Result<()> {

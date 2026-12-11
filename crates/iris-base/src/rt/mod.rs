@@ -28,6 +28,7 @@ pub mod budget {
     pub const PLUGIN_UPDATER_THREADS_PER_HANDLE: usize = 1;
     pub const VIDEO_SURFACE_THREADS_PER_VIEWPORT: usize = 1;
     pub const MPV_EVENT_PUMP_THREADS_PER_SESSION: usize = 1;
+    pub const HLS_PROBE_WORKERS_GLOBAL: usize = 16;
 
     pub const MEDIA_RELAY_LISTENERS_GLOBAL: usize = 8;
     pub const MEDIA_RELAY_REAPERS_GLOBAL: usize = 8;
@@ -383,10 +384,11 @@ pub enum ThreadRole {
     PluginRelayWorker = 17,
     AppUpdater = 18,
     PluginUpdater = 19,
+    HlsProbeWorker = 20,
 }
 
 impl ThreadRole {
-    pub const COUNT: usize = 20;
+    pub const COUNT: usize = 21;
 
     pub const ALL: [Self; Self::COUNT] = [
         Self::ControlPipe,
@@ -409,6 +411,7 @@ impl ThreadRole {
         Self::PluginRelayWorker,
         Self::AppUpdater,
         Self::PluginUpdater,
+        Self::HlsProbeWorker,
     ];
 
     /// Canonical OS thread name (or prefix for suffixed actor/pool roles).
@@ -434,6 +437,7 @@ impl ThreadRole {
             Self::PluginRelayWorker => "iris-v2-range",
             Self::AppUpdater => "iris-updater",
             Self::PluginUpdater => "iris-plugin-updater",
+            Self::HlsProbeWorker => "iris-hls-probe",
         }
     }
 
@@ -445,6 +449,7 @@ impl ThreadRole {
             Self::ControlPipe => Some(budget::CONTROL_PIPE_THREADS),
             Self::SingleInstanceIpc => Some(budget::SINGLE_INSTANCE_THREADS),
             Self::AppUpdater => Some(budget::APP_UPDATER_THREADS),
+            Self::HlsProbeWorker => Some(budget::HLS_PROBE_WORKERS_GLOBAL),
             Self::VideoSurface
             | Self::MpvEventPump
             | Self::MediaRelayListener
@@ -467,6 +472,7 @@ impl ThreadRole {
 }
 
 static LIVE_THREADS: [AtomicUsize; ThreadRole::COUNT] = [
+    AtomicUsize::new(0),
     AtomicUsize::new(0),
     AtomicUsize::new(0),
     AtomicUsize::new(0),

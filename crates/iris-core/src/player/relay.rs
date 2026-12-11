@@ -705,7 +705,24 @@ impl Service {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn playlist_url(&self, candidate: &str) -> Result<Option<String>> {
+        self.playlist_url_with_cancel(candidate, None)
+    }
+
+    pub(super) fn playlist_url_cancellable(
+        &self,
+        candidate: &str,
+        probe_cancel: &HttpCancel,
+    ) -> Result<Option<String>> {
+        self.playlist_url_with_cancel(candidate, Some(probe_cancel))
+    }
+
+    fn playlist_url_with_cancel(
+        &self,
+        candidate: &str,
+        probe_cancel: Option<&HttpCancel>,
+    ) -> Result<Option<String>> {
         let url = Url::parse(candidate)?;
         if url.port() != Some(self.routes.authority.port()) || url.host_str() != Some("127.0.0.1") {
             return Ok(None);
@@ -721,16 +738,24 @@ impl Service {
             started: Instant::now(),
             outcome: "failed",
         };
+        let cancel = match probe_cancel {
+            Some(extra) => {
+                let child = self.cancel.child()?;
+                extra.link(&child)?;
+                child
+            }
+            None => self.cancel.clone(),
+        };
         let probe_range = format!("bytes=0-{}", MAX_ADAPTIVE_SNIFF - 1);
         let mut response = self.open(
             source.clone(),
             "GET",
             Some(&probe_range),
             Some(deadline),
-            &self.cancel,
+            &cancel,
         )?;
         if !matches!(response.status, 200 | 206) {
-            response = self.open(source.clone(), "GET", None, Some(deadline), &self.cancel)?;
+            response = self.open(source.clone(), "GET", None, Some(deadline), &cancel)?;
         }
         ensure!(
             matches!(response.status, 200 | 206),
@@ -748,6 +773,7 @@ impl Service {
                 Err(err) => return Err(err.into()),
             }
         }
+        ensure!(!cancel.is_cancelled(), "playlist probe cancelled");
         let hls = is_hls(&prefix[..used]);
         probe_timer.outcome = if hls { "hls" } else { "non_hls" };
         drop(probe_timer);
