@@ -12,8 +12,12 @@ pub(crate) struct Fetched {
     pub bytes: Vec<u8>,
     _memory: Reservation,
 }
+pub(crate) struct FetchedBytes {
+    pub bytes: Vec<u8>,
+    _memory: Reservation,
+}
 pub(crate) struct Thumbnail {
-    data: Fetched,
+    data: FetchedBytes,
 }
 impl Thumbnail {
     pub(crate) fn bytes(&self) -> &[u8] {
@@ -28,7 +32,7 @@ impl RemoteFactory {
         resource: &RemoteResource,
         cancel: &HttpCancel,
     ) -> Result<Thumbnail, ErrorCode> {
-        self.fetch(resource, cancel, 4 << 20)
+        self.fetch_bytes(resource, cancel, 4 << 20)
             .map(|data| Thumbnail { data })
     }
     pub(crate) fn reference(
@@ -69,12 +73,12 @@ impl RemoteFactory {
         grant.check_credentials(&target, &resource.headers)?;
         Ok(resource)
     }
-    pub(crate) fn fetch(
+    fn fetch_raw(
         &self,
         resource: &RemoteResource,
         cancel: &HttpCancel,
         limit: usize,
-    ) -> Result<Fetched, ErrorCode> {
+    ) -> Result<(Url, Vec<u8>, Reservation), ErrorCode> {
         if limit == 0 || limit > 16 << 20 {
             return Err(ErrorCode::QuotaExceeded);
         }
@@ -106,7 +110,7 @@ impl RemoteFactory {
         {
             return Err(ErrorCode::QuotaExceeded);
         }
-        let final_resource = self.reference(resource, &raw.url, raw.url.as_str())?;
+        let final_url = raw.url.clone();
         let mut bytes = Vec::new();
         let mut chunk = [0; 16384];
         loop {
@@ -119,6 +123,31 @@ impl RemoteFactory {
             }
             bytes.extend_from_slice(&chunk[..n]);
         }
+        Ok((final_url, bytes, memory))
+    }
+    /// Fetches a bounded standalone resource (subtitles, thumbnails) following
+    /// request-scoped cross-origin redirects without minting a new `NetworkGrant`
+    /// base resource for child references.
+    pub(crate) fn fetch_bytes(
+        &self,
+        resource: &RemoteResource,
+        cancel: &HttpCancel,
+        limit: usize,
+    ) -> Result<FetchedBytes, ErrorCode> {
+        let (_, bytes, memory) = self.fetch_raw(resource, cancel, limit)?;
+        Ok(FetchedBytes {
+            bytes,
+            _memory: memory,
+        })
+    }
+    pub(crate) fn fetch(
+        &self,
+        resource: &RemoteResource,
+        cancel: &HttpCancel,
+        limit: usize,
+    ) -> Result<Fetched, ErrorCode> {
+        let (final_url, bytes, memory) = self.fetch_raw(resource, cancel, limit)?;
+        let final_resource = self.reference(resource, &final_url, final_url.as_str())?;
         Ok(Fetched {
             resource: final_resource,
             bytes,

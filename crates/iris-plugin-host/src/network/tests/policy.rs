@@ -229,7 +229,8 @@ fn unsafe_urls_downgrades_and_revocations_fail_closed() {
         request
             .check_redirect(
                 &url::Url::parse("https://example.com/").unwrap(),
-                &url::Url::parse("http://example.com/").unwrap()
+                &url::Url::parse("http://example.com/").unwrap(),
+                true,
             )
             .is_err()
     );
@@ -321,5 +322,177 @@ fn tun_fake_ip_and_proxy_bypass_respect_domain_vs_private_origins() {
         priv_req
             .check_address(&priv_url, "198.18.0.10:8096".parse().unwrap())
             .is_err()
+    );
+}
+
+#[test]
+fn confirmed_origin_allows_scoped_public_https_443_redirects_and_blocks_unsafe_targets() {
+    // WebDAV-like declaration: net_public=false, net_hosts=[] (confirmed origin only).
+    let grant = NetworkGrant::new(
+        "webdav-redirect-policy".into(),
+        BTreeSet::from([Capability::NetHttp]),
+        NetworkDeclaration::default(),
+        &Ledger::default(),
+    )
+    .unwrap();
+    let lan_raw = "http://192.168.1.50:5244/dav/movie.mp4";
+    let lan_origin = grant
+        .confirm_origin(
+            lan_raw,
+            TransportKind::Http,
+            &["192.168.1.50".parse().unwrap()],
+        )
+        .unwrap();
+    let dav_raw = "https://dav.example:8443/movies/film.mkv";
+    let dav_origin = grant
+        .confirm_origin(dav_raw, TransportKind::Http, &["1.1.1.1".parse().unwrap()])
+        .unwrap();
+    let private_https_raw = "https://nas.example/secret";
+    let _private_https_origin = grant
+        .confirm_origin(
+            private_https_raw,
+            TransportKind::Http,
+            &["192.168.1.99".parse().unwrap()],
+        )
+        .unwrap();
+
+    let lan_url = normalize_url(lan_raw, TransportKind::Http).unwrap();
+    let dav_url = normalize_url(dav_raw, TransportKind::Http).unwrap();
+    let cdn_url = normalize_url(
+        "https://ipfs-gateway.qzy.xyz/ipfs/QmTest/film.mkv",
+        TransportKind::Http,
+    )
+    .unwrap();
+    let edge_url = normalize_url(
+        "https://edge.cdn.example/chunks/film.mkv?token=1",
+        TransportKind::Http,
+    )
+    .unwrap();
+
+    let lan_req = grant
+        .request(lan_raw, TransportKind::Http, Some(lan_origin))
+        .unwrap();
+    let dav_req = grant
+        .request(dav_raw, TransportKind::Http, Some(dav_origin))
+        .unwrap();
+    let sibling_req = grant
+        .request(dav_raw, TransportKind::Http, Some(dav_origin))
+        .unwrap();
+
+    // Non-read-only cross-origin redirects remain denied.
+    assert_eq!(
+        dav_req.check_redirect(&dav_url, &cdn_url, false),
+        Err(iris_api::v2::ErrorCode::Denied)
+    );
+
+    // Safe read-only http -> https upgrade and https -> https redirects to port 443 succeed.
+    assert!(lan_req.check_redirect(&lan_url, &cdn_url, true).is_ok());
+    assert!(dav_req.check_redirect(&dav_url, &cdn_url, true).is_ok());
+    // Chained https -> https redirect to another public port-443 host also succeeds.
+    assert!(dav_req.check_redirect(&cdn_url, &edge_url, true).is_ok());
+
+    // NetworkGrant and sibling RequestGrant are NEVER mutated by a redirect.
+    assert_eq!(
+        grant
+            .request(cdn_url.as_str(), TransportKind::Http, None)
+            .err(),
+        Some(iris_api::v2::ErrorCode::Denied)
+    );
+    assert_eq!(
+        sibling_req.check_url(&cdn_url),
+        Err(iris_api::v2::ErrorCode::Denied)
+    );
+
+    // Redirected target accepts public & TUN domain IPs, never private/loopback/link-local
+    // or the original confirmed origin's private IP pin.
+    assert!(
+        lan_req
+            .check_address(&cdn_url, "1.1.1.1:443".parse().unwrap())
+            .is_ok()
+    );
+    assert!(
+        lan_req
+            .check_address(&cdn_url, "198.18.0.15:443".parse().unwrap())
+            .is_ok()
+    );
+    assert!(
+        lan_req
+            .check_address(&cdn_url, "[64:ff9b::101:101]:443".parse().unwrap())
+            .is_ok()
+    );
+    for bad_addr in [
+        "192.168.1.50:443",
+        "127.0.0.1:443",
+        "10.0.0.1:443",
+        "169.254.169.254:443",
+        "[::1]:443",
+        "[fd00::1]:443",
+        "1.1.1.1:8443",
+    ] {
+        assert_eq!(
+            lan_req.check_address(&cdn_url, bad_addr.parse().unwrap()),
+            Err(iris_api::v2::ErrorCode::Denied),
+            "redirected target must reject {bad_addr}"
+        );
+    }
+
+    // Private LAN origin bypasses proxy, but redirected public HTTPS CDN uses normal proxy routing.
+    assert!(lan_req.bypass_proxy(&lan_url));
+    assert!(!lan_req.bypass_proxy(&cdn_url));
+
+    // Unsafe redirect targets must all fail closed.
+    for (from, to) in [
+        // https -> http downgrade
+        (dav_url.as_str(), "http://ipfs-gateway.qzy.xyz/film.mkv"),
+        (cdn_url.as_str(), "http://edge.cdn.example/film.mkv"),
+        // http -> http cross-origin (not granted by net_public/net_hosts)
+        (lan_url.as_str(), "http://ipfs-gateway.qzy.xyz/film.mkv"),
+        // non-443 ports
+        (dav_url.as_str(), "https://ipfs-gateway.qzy.xyz:8443/film"),
+        (lan_url.as_str(), "https://ipfs-gateway.qzy.xyz:9443/film"),
+        // private / loopback / link-local / TUN IP literals
+        (dav_url.as_str(), "https://127.0.0.1/secret"),
+        (dav_url.as_str(), "https://[::1]/secret"),
+        (dav_url.as_str(), "https://[::ffff:127.0.0.1]/secret"),
+        (dav_url.as_str(), "https://10.0.0.1/secret"),
+        (dav_url.as_str(), "https://192.168.1.50/secret"),
+        (dav_url.as_str(), "https://169.254.169.254/latest/meta-data"),
+        (dav_url.as_str(), "https://100.64.1.2/secret"),
+        (dav_url.as_str(), "https://198.18.0.1/secret"),
+        // localhost / .localhost / .local
+        (dav_url.as_str(), "https://localhost/secret"),
+        (dav_url.as_str(), "https://sub.localhost/secret"),
+        (dav_url.as_str(), "https://nas.local/secret"),
+        (dav_url.as_str(), "https://nas.local./secret"),
+        // another private confirmed origin on port 443
+        (dav_url.as_str(), "https://nas.example/secret"),
+        // bounce-back from external CDN into the private confirmed origin
+        (cdn_url.as_str(), lan_url.as_str()),
+    ] {
+        let prev = normalize_url(from, TransportKind::Http).unwrap();
+        let next = normalize_url(to, TransportKind::Http).unwrap();
+        let req = if from == lan_url.as_str() {
+            &lan_req
+        } else {
+            &dav_req
+        };
+        assert_eq!(
+            req.check_redirect(&prev, &next, true),
+            Err(iris_api::v2::ErrorCode::Denied),
+            "redirect {from} -> {to} must be denied"
+        );
+    }
+
+    // Revoking the confirmed origin immediately invalidates active redirected targets.
+    assert!(!lan_req.cancel().is_cancelled());
+    grant.revoke_origin(lan_origin).unwrap();
+    assert!(lan_req.cancel().is_cancelled());
+    assert_eq!(
+        lan_req.check_url(&cdn_url),
+        Err(iris_api::v2::ErrorCode::Denied)
+    );
+    assert_eq!(
+        lan_req.check_address(&cdn_url, "1.1.1.1:443".parse().unwrap()),
+        Err(iris_api::v2::ErrorCode::Denied)
     );
 }

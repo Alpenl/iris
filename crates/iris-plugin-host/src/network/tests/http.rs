@@ -910,3 +910,243 @@ fn cancelled_control_http_handles_are_reclaimed_on_media_advance_and_next_start(
     drop(grant);
     server.join().unwrap();
 }
+
+#[test]
+fn cross_origin_redirect_strips_credentials_respects_method_and_cancels_on_origin_revoke() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Mock CDN target server (simulates public HTTPS:443 CDN like ipfs-gateway.qzy.xyz).
+    let cdn_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cdn_url = format!(
+        "http://{}/ipfs/video.bin",
+        cdn_listener.local_addr().unwrap()
+    );
+    let cdn_accepts = Arc::new(AtomicUsize::new(0));
+    let cdn_accepts_srv = cdn_accepts.clone();
+    let (cdn_req_tx, cdn_req_rx) = mpsc::channel();
+    let (cdn_block_tx, cdn_block_rx) = mpsc::channel();
+    let cdn_thread = std::thread::spawn(move || {
+        // 1. First GET from 302 redirect (keep-alive).
+        let (mut s1, _) = cdn_listener.accept().unwrap();
+        cdn_accepts_srv.fetch_add(1, Ordering::SeqCst);
+        cdn_req_tx.send(headers(&mut s1)).unwrap();
+        s1.write_all(
+            b"HTTP/1.1 200 OK\r\nSet-Cookie: cdn_sid=should_ignore; Path=/\r\nContent-Length: 4\r\n\r\nBODY",
+        )
+        .unwrap();
+
+        // 2. Second request reuses keep-alive socket (POST -> 303 -> GET).
+        cdn_req_tx.send(headers(&mut s1)).unwrap();
+        s1.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\n303")
+            .unwrap();
+        drop(s1);
+
+        // 3. Third request stalls body so origin revocation can interrupt it.
+        let (mut s2, _) = cdn_listener.accept().unwrap();
+        cdn_accepts_srv.fetch_add(1, Ordering::SeqCst);
+        cdn_req_tx.send(headers(&mut s2)).unwrap();
+        s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+            .unwrap();
+        let _ = cdn_block_tx.send(());
+        let _ = s2.read(&mut [0u8; 1]);
+    });
+
+    // Confirmed origin server (simulates WebDAV server with auth + cookies + 302 redirects).
+    let origin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin_url = format!("http://{}/dav/file", origin_listener.local_addr().unwrap());
+    let cdn_loc = cdn_url.clone();
+    let (origin_req_tx, origin_req_rx) = mpsc::channel();
+    let origin_thread = std::thread::spawn(move || {
+        let handle_one = |resp: String| {
+            let (mut sock, _) = origin_listener.accept().unwrap();
+            origin_req_tx.send(headers(&mut sock)).unwrap();
+            sock.write_all(resp.as_bytes()).unwrap();
+        };
+        // 1. Prime origin cookie jar with same-origin 200.
+        handle_one(
+            "HTTP/1.1 200 OK\r\nSet-Cookie: dav_sid=secret; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .into(),
+        );
+        // 2. GET -> 302 to CDN (allowed; auth + Cookie + CookieJar must be stripped; Range kept).
+        handle_one(format!(
+            "HTTP/1.1 302 Found\r\nLocation: {cdn_loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ));
+        // 3. POST -> 307 to CDN (denied; non-read-only method).
+        handle_one(format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: {cdn_loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ));
+        // 4. POST -> 302 to CDN (denied; POST->302 does not get cross-origin public redirect).
+        handle_one(format!(
+            "HTTP/1.1 302 Found\r\nLocation: {cdn_loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ));
+        // 5. POST -> 303 to CDN (allowed; rewritten to bodyless GET with auth stripped).
+        handle_one(format!(
+            "HTTP/1.1 303 See Other\r\nLocation: {cdn_loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ));
+        // 6. GET -> 302 to disallowed targets (loopback, localhost, .local, non-443, http downgrade).
+        for bad in [
+            "https://127.0.0.1/evil",
+            "https://localhost/evil",
+            "https://nas.local/evil",
+            "https://cdn.example:8443/evil",
+            "http://cdn.example/evil",
+        ] {
+            handle_one(format!(
+                "HTTP/1.1 302 Found\r\nLocation: {bad}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ));
+        }
+        // 7. GET -> 302 to stalling CDN response for revocation interruption test.
+        handle_one(format!(
+            "HTTP/1.1 302 Found\r\nLocation: {cdn_loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ));
+    });
+
+    let (grant, executor, origin, ledger) = setup(&origin_url);
+    grant.confirm_insecure_auth(origin).unwrap();
+    grant.allow_test_redirect_target(&cdn_url);
+
+    // Direct request to the CDN without redirect must still fail closed (NetworkGrant untouched).
+    assert_eq!(
+        executor
+            .prepare(
+                Task::HttpStart {
+                    method: "GET".into(),
+                    url: cdn_url.clone(),
+                    headers: Vec::new(),
+                    body_handle: None,
+                    stream_body: false,
+                    follow_redirects: true,
+                    timeout_ms: Some(2000),
+                    origin_grant: None,
+                },
+                &BTreeMap::new(),
+                context(&ledger),
+            )
+            .err(),
+        Some(ErrorCode::Denied)
+    );
+
+    // 1. Prime origin CookieJar.
+    let prime = execute(&executor, start(&origin_url, origin, true, false), &ledger).unwrap();
+    assert_eq!(prime.value["status"], 200);
+    executor.close(handle(&prime).0).unwrap();
+    origin_req_rx.recv().unwrap();
+
+    // 2. GET with Authorization + explicit Cookie + Range follows 302 to CDN with credentials stripped.
+    let mut get_task = start(&origin_url, origin, true, false);
+    if let Task::HttpStart { headers, .. } = &mut get_task {
+        headers.push(("Authorization".into(), "Basic c2VjcmV0".into()));
+        headers.push(("Cookie".into(), "manual=secret".into()));
+        headers.push(("Range".into(), "bytes=0-3".into()));
+    }
+    let redirected = execute(&executor, get_task, &ledger).unwrap();
+    assert_eq!(redirected.value["status"], 200);
+    assert_eq!(redirected.value["url"], cdn_url);
+    assert_eq!(read_all(&executor, handle(&redirected), &ledger), b"BODY");
+
+    let origin_seen = origin_req_rx.recv().unwrap();
+    assert!(origin_seen.contains("Authorization: Basic c2VjcmV0\r\n"));
+    let cdn_seen = cdn_req_rx.recv().unwrap();
+    assert!(cdn_seen.starts_with("GET /ipfs/video.bin HTTP/1.1\r\n"));
+    assert!(cdn_seen.contains("Range: bytes=0-3\r\n"));
+    assert!(
+        !cdn_seen.to_ascii_lowercase().contains("authorization:"),
+        "Authorization leaked to redirected CDN: {cdn_seen}"
+    );
+    assert!(
+        !cdn_seen.to_ascii_lowercase().contains("cookie:"),
+        "Cookie leaked to redirected CDN: {cdn_seen}"
+    );
+
+    // 3 & 4. POST -> 307 and POST -> 302 cross-origin redirects must be denied.
+    for _ in 0..2 {
+        let post_task = Task::HttpStart {
+            method: "POST".into(),
+            url: origin_url.clone(),
+            headers: vec![("Authorization".into(), "Basic c2VjcmV0".into())],
+            body_handle: None,
+            stream_body: false,
+            follow_redirects: true,
+            timeout_ms: Some(2000),
+            origin_grant: Some(origin),
+        };
+        assert_eq!(
+            execute(&executor, post_task, &ledger).err(),
+            Some(ErrorCode::Denied)
+        );
+        origin_req_rx.recv().unwrap();
+    }
+
+    // 5. POST -> 303 -> GET cross-origin redirect succeeds with body & auth stripped and reuses keep-alive.
+    let body_blob = Arc::new(Blob::new(&ledger, "http-tests", b"payload".to_vec()).unwrap());
+    let blobs = BTreeMap::from([(42, body_blob)]);
+    let post_303 = Task::HttpStart {
+        method: "POST".into(),
+        url: origin_url.clone(),
+        headers: vec![
+            ("Authorization".into(), "Basic c2VjcmV0".into()),
+            ("Content-Type".into(), "text/plain".into()),
+        ],
+        body_handle: Some(Id(42)),
+        stream_body: false,
+        follow_redirects: true,
+        timeout_ms: Some(2000),
+        origin_grant: Some(origin),
+    };
+    let res_303 = run(executor
+        .prepare(post_303, &blobs, context(&ledger))
+        .unwrap())
+    .unwrap();
+    assert_eq!(res_303.value["status"], 200);
+    assert_eq!(read_all(&executor, handle(&res_303), &ledger), b"303");
+    origin_req_rx.recv().unwrap();
+    let cdn_303 = cdn_req_rx.recv().unwrap();
+    assert!(cdn_303.starts_with("GET /ipfs/video.bin HTTP/1.1\r\n"));
+    assert!(!cdn_303.to_ascii_lowercase().contains("authorization:"));
+    assert!(!cdn_303.to_ascii_lowercase().contains("cookie:"));
+    assert!(!cdn_303.to_ascii_lowercase().contains("content-type:"));
+
+    // 6. Disallowed redirect targets fail closed before dialing.
+    for _ in 0..5 {
+        assert_eq!(
+            execute(&executor, start(&origin_url, origin, true, false), &ledger).err(),
+            Some(ErrorCode::Denied)
+        );
+        origin_req_rx.recv().unwrap();
+    }
+
+    // 7. Revoking the confirmed origin immediately interrupts an active redirected read.
+    let stalled = execute(&executor, start(&origin_url, origin, true, false), &ledger).unwrap();
+    let stalled_handle = handle(&stalled);
+    drop(stalled);
+    origin_req_rx.recv().unwrap();
+    cdn_req_rx.recv().unwrap();
+    cdn_block_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let read_op = executor
+        .prepare(
+            Task::HttpRead {
+                handle: stalled_handle,
+                len: 64,
+            },
+            &BTreeMap::new(),
+            context(&ledger),
+        )
+        .unwrap();
+    let reader_th = std::thread::spawn(move || run(read_op));
+    std::thread::sleep(Duration::from_millis(20));
+    let revoked_at = Instant::now();
+    grant.revoke_origin(origin).unwrap();
+    assert!(reader_th.join().unwrap().is_err());
+    assert!(
+        revoked_at.elapsed() < Duration::from_secs(1),
+        "origin revocation must immediately cancel redirected socket"
+    );
+    assert_eq!(cdn_accepts.load(Ordering::SeqCst), 2);
+
+    executor.stop();
+    drop(grant);
+    origin_thread.join().unwrap();
+    cdn_thread.join().unwrap();
+    assert_eq!(ledger.used(None, Resource::Http), 0);
+}

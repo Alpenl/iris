@@ -351,11 +351,17 @@ fn follow(
             .join(location)
             .map_err(|_| ErrorCode::InvalidArgument)?;
         let next = normalize_url(next.as_str(), TransportKind::Http)?;
-        grant.check_redirect(&request.url, &next)?;
         let change = Origin::of(&request.url)? != Origin::of(&next)?;
-        if response.status == 303 && request.method != "HEAD"
-            || matches!(response.status, 301 | 302) && request.method == "POST"
-        {
+        let rewrite_to_get = response.status == 303 && request.method != "HEAD"
+            || matches!(response.status, 301 | 302) && request.method == "POST";
+        let next_body = if rewrite_to_get { None } else { body };
+        if change && next_body.is_some_and(|b| !b.is_empty()) {
+            return Err(ErrorCode::Denied);
+        }
+        let allow_public_cross_origin =
+            matches!(request.method.as_str(), "GET" | "HEAD") || response.status == 303;
+        grant.check_redirect(&request.url, &next, allow_public_cross_origin)?;
+        if rewrite_to_get {
             request.method = "GET".into();
             body = None;
             request
@@ -363,9 +369,6 @@ fn follow(
                 .retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
         }
         if change {
-            if body.is_some_and(|b| !b.is_empty()) {
-                return Err(ErrorCode::Denied);
-            }
             request.cookies = None;
             let mut kept = Vec::with_capacity(request.headers.len());
             for (name, value) in std::mem::take(&mut request.headers) {

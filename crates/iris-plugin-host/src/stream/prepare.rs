@@ -487,7 +487,7 @@ fn prepare_attachment(
         }
         Ok((reader, "bin"))
     } else {
-        let fetched = factory.fetch(&attachment.resource, session_cancel, 10 << 20)?;
+        let fetched = factory.fetch_bytes(&attachment.resource, session_cancel, 10 << 20)?;
         let extension = subtitle_format(&fetched.bytes)?;
         let reader = MemoryReader::new(fetched.bytes.clone(), factory.owner(), factory.ledger())?;
         Ok((Arc::new(reader) as Arc<dyn Reader>, extension))

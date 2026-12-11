@@ -944,3 +944,192 @@ fn primary_failure_cancels_hanging_non_default_audio_and_subtitle_attachments() 
     assert_eq!(ledger.used(None, Resource::HostBytes), 0);
     assert_eq!(ledger.used(None, Resource::Http), 0);
 }
+
+#[test]
+fn webdav_302_cross_origin_redirect_supports_probe_range_seek_subtitles_and_origin_revocation() {
+    use crate::stream::prepare::Preparation;
+    use iris_api::{
+        SourceEntryKind,
+        v2::stream::{Attachment, StreamSource, StreamSpec},
+    };
+
+    let (_, grant, ledger) = factory();
+    let total = 16usize * 1024;
+    let mut video_body = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2".to_vec();
+    video_body.extend((video_body.len()..total).map(|i| ((i * 19 + 5) % 251) as u8));
+    let sub_body = b"1\r\n00:00:01,000 --> 00:00:03,000\r\nHello from redirected WebDAV!\r\n";
+
+    // Mock CDN server serving both redirected video ranges and redirected subtitle file.
+    let cdn_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let cdn_addr = cdn_listener.local_addr().unwrap();
+    let cdn_video_url = format!("http://{cdn_addr}/ipfs/movie.mp4");
+    let cdn_sub_url = format!("http://{cdn_addr}/ipfs/movie.srt");
+    let (cdn_req_tx, cdn_req_rx) = std::sync::mpsc::channel();
+    let video_for_cdn = video_body.clone();
+    let cdn_th = std::thread::spawn(move || {
+        // Expect 3 CDN requests:
+        // 1. Initial probe_and_stash GET (Range: bytes=0-)
+        // 2. Subtitle attachment GET (no Range)
+        // 3. Seek Range GET (Range: bytes=8192-12287)
+        for _ in 0..3 {
+            let (mut sock, _) = cdn_listener.accept().unwrap();
+            let req = headers(&mut sock);
+            cdn_req_tx.send(req.clone()).unwrap();
+            if req.starts_with("GET /ipfs/movie.srt ") {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    sub_body.len()
+                );
+                sock.write_all(head.as_bytes()).unwrap();
+                sock.write_all(sub_body).unwrap();
+            } else if req.contains("Range: bytes=8192-12287\r\n") {
+                sock.write_all(&partial(
+                    8192,
+                    video_for_cdn.len(),
+                    &video_for_cdn[8192..12288],
+                    "cid-v1",
+                ))
+                .unwrap();
+            } else {
+                sock.write_all(&partial(0, video_for_cdn.len(), &video_for_cdn, "cid-v1"))
+                    .unwrap();
+            }
+        }
+    });
+
+    // Confirmed WebDAV origin server that always 302-redirects file GETs to the CDN.
+    let dav_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dav_addr = dav_listener.local_addr().unwrap();
+    let dav_video_url = format!("http://{dav_addr}/dav/movie.mp4");
+    let dav_sub_url = format!("http://{dav_addr}/dav/movie.srt");
+    let (dav_req_tx, dav_req_rx) = std::sync::mpsc::channel();
+    let cdn_video_loc = cdn_video_url.clone();
+    let cdn_sub_loc = cdn_sub_url.clone();
+    let dav_th = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut sock, _) = dav_listener.accept().unwrap();
+            let req = headers(&mut sock);
+            dav_req_tx.send(req.clone()).unwrap();
+            let loc = if req.starts_with("GET /dav/movie.srt ") {
+                &cdn_sub_loc
+            } else {
+                &cdn_video_loc
+            };
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    let origin_id = grant
+        .confirm_origin(
+            &dav_video_url,
+            TransportKind::Http,
+            &["127.0.0.1".parse().unwrap()],
+        )
+        .unwrap();
+    grant.confirm_insecure_auth(origin_id).unwrap();
+    grant.allow_test_redirect_target(&cdn_video_url);
+
+    let auth_headers = vec![
+        ("Authorization".into(), "Basic dXNlcjpwYXNz".into()),
+        ("Cookie".into(), "webdav_session=secret".into()),
+    ];
+    let spec = StreamSpec {
+        source_id: Some("webdav".into()),
+        entry_id: Some("/movie.mp4".into()),
+        title: Some("Redirected Movie".into()),
+        kind: Some(SourceEntryKind::Video),
+        is_live: false,
+        source: StreamSource::DirectHttp {
+            primary: RemoteResource {
+                url: dav_video_url.clone(),
+                headers: auth_headers.clone(),
+                origin_grant: Some(origin_id),
+            },
+            fallback_urls: Vec::new(),
+            identity: None,
+        },
+        variants: Vec::new(),
+        active_variant: None,
+        audio_tracks: Vec::new(),
+        subtitles: vec![Attachment {
+            id: "sub0".into(),
+            label: "movie.srt".into(),
+            lang: None,
+            resource: RemoteResource {
+                url: dav_sub_url,
+                headers: auth_headers,
+                origin_grant: Some(origin_id),
+            },
+            default: true,
+        }],
+    };
+
+    let playback = Preparation {
+        network: grant.clone(),
+        ledger: ledger.clone(),
+        generation: Generation::default(),
+        guest: None,
+        io: None,
+    }
+    .prepare(
+        &spec,
+        &std::collections::BTreeMap::new(),
+        &HttpCancel::default(),
+    )
+    .unwrap();
+
+    // 1. Subtitle attachment fetched through 302 redirect is attached and readable.
+    assert_eq!(playback.attachments.len(), 1);
+    let sub_got = request(&playback.attachments[0].url, "GET", "");
+    let sub_split = sub_got.windows(4).position(|p| p == b"\r\n\r\n").unwrap() + 4;
+    assert!(sub_got.starts_with(b"HTTP/1.1 200"));
+    assert_eq!(&sub_got[sub_split..], sub_body);
+
+    // 2. Initial playback GET serves full redirected video from stashed stream.
+    let initial = request(&playback.url, "GET", "");
+    let split = initial.windows(4).position(|p| p == b"\r\n\r\n").unwrap() + 4;
+    assert!(initial.starts_with(b"HTTP/1.1 200"));
+    assert_eq!(&initial[split..], video_body.as_slice());
+
+    // 3. Subsequent Range seek through relay follows 302 redirect and serves exact slice.
+    let seek = request(&playback.url, "GET", "Range: bytes=8192-12287\r\n");
+    let seek_split = seek.windows(4).position(|p| p == b"\r\n\r\n").unwrap() + 4;
+    assert!(seek.starts_with(b"HTTP/1.1 206"));
+    assert_eq!(&seek[seek_split..], &video_body[8192..12288]);
+
+    // Verify credentials reached the confirmed WebDAV origin, NEVER the redirected CDN.
+    for _ in 0..3 {
+        let dav_req = dav_req_rx.recv().unwrap();
+        assert!(dav_req.contains("Authorization: Basic dXNlcjpwYXNz\r\n"));
+        assert!(dav_req.contains("Cookie: webdav_session=secret\r\n"));
+        let cdn_req = cdn_req_rx.recv().unwrap();
+        assert!(
+            !cdn_req.to_ascii_lowercase().contains("authorization:"),
+            "Authorization leaked to CDN: {cdn_req}"
+        );
+        assert!(
+            !cdn_req.to_ascii_lowercase().contains("cookie:"),
+            "Cookie leaked to CDN: {cdn_req}"
+        );
+    }
+
+    // 4. Revoking the confirmed WebDAV origin immediately denies subsequent seeks on the stream.
+    grant.revoke_origin(origin_id).unwrap();
+    let after_revoke = request(&playback.url, "GET", "Range: bytes=0-63\r\n");
+    assert!(
+        after_revoke.starts_with(b"HTTP/1.1 403"),
+        "expected 403 after origin revocation, got: {:?}",
+        String::from_utf8_lossy(&after_revoke)
+    );
+
+    playback.relay.stop();
+    until(|| playback.relay.is_quiescent());
+    dav_th.join().unwrap();
+    cdn_th.join().unwrap();
+    drop((playback, grant));
+    assert_eq!(ledger.used(None, Resource::HostBytes), 0);
+    assert_eq!(ledger.used(None, Resource::Http), 0);
+}
