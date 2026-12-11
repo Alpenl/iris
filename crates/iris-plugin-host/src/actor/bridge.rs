@@ -88,7 +88,7 @@ impl Bridge {
         let id = next_id()?;
         shared.outstanding.fetch_add(1, Ordering::AcqRel);
         let lease = TaskLease {
-            _reservation: reservation,
+            reservation: Some(reservation),
             _read: read_lease,
             outstanding: shared.outstanding.clone(),
             operation: id,
