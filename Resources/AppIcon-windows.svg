@@ -1,0 +1,183 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Iris Application Icon</title>
+  <defs>
+    <clipPath id="clip-outer-hex">
+      <path d="M 914.82 452 A 108 108 0 0 1 914.82 560 L 760.18 827.86 A 108 108 0 0 1 666.65 881.86 L 357.35 881.86 A 108 108 0 0 1 263.82 827.86 L 109.18 560 A 108 108 0 0 1 109.18 452 L 263.82 184.14 A 108 108 0 0 1 357.35 130.14 L 666.65 130.14 A 108 108 0 0 1 760.18 184.14 Z"/>
+    </clipPath>
+    <clipPath id="clip-silver">
+      <path d="M 416 343.51 Q 416 334.51 408.85 330.47 C 356.89 301.45 276.28 263.6 186.34 228.18 L 60 215 L 60 815 L 246.52 842.15 C 297.96 778.27 357.24 721.29 408.77 681.73 Q 416 676.26 416 667.26 Z"/>
+    </clipPath>
+    <clipPath id="clip-orange">
+      <path d="M 715.06 496.8 L 427.25 330.63 C 375.99 300.52 288.34 258.67 189.66 219.82 L 200 90 L 965 90 L 965 385 L 946.19 389.88 C 860.45 427.4 781.04 467.1 729.14 496.68 Q 721.99 500.8 715.06 496.8 Z"/>
+    </clipPath>
+    <clipPath id="clip-amber">
+      <path d="M 422.02 684.39 L 724.25 509.9 C 775.3 480.06 858.94 437.89 949.81 398.12 L 965 405 L 965 920 L 230 920 L 253.48 847.85 C 302.27 787.26 358.03 733.08 407.3 694.27 Q 414.22 688.89 422.02 684.39 Z"/>
+    </clipPath>
+    <clipPath id="clip-play-glass">
+      <path d="M 695 495.61 A 12 12 0 0 1 695 516.39 L 447.5 659.29 A 12 12 0 0 1 429.5 648.89 L 429.5 363.11 A 12 12 0 0 1 447.5 352.71 Z"/>
+    </clipPath>
+
+    <!-- Anodized Dark Graphite Chassis & Precision Seam Channels -->
+    <linearGradient id="grad-chassis" x1="512" y1="128" x2="512" y2="884" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#222730"/>
+      <stop offset="50%" stop-color="#13161C"/>
+      <stop offset="100%" stop-color="#090B0E"/>
+    </linearGradient>
+
+    <!-- Blade 1: CNC Radial-Brushed Titanium Silver -->
+    <linearGradient id="grad-silver-base" x1="120" y1="220" x2="416" y2="795" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D7DEE8"/>
+      <stop offset="40%" stop-color="#E6EAF0"/>
+      <stop offset="74%" stop-color="#BAC3D0"/>
+      <stop offset="100%" stop-color="#9AA3B2"/>
+    </linearGradient>
+    <radialGradient id="grad-silver-hub" cx="412" cy="502" r="300" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.55"/>
+      <stop offset="45%" stop-color="#E5E9F0" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#7E8898" stop-opacity="0.22"/>
+    </radialGradient>
+    <linearGradient id="grad-silver-bevel-hi" x1="255" y1="225" x2="265" y2="795" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.82"/>
+      <stop offset="55%" stop-color="#F5F7FA" stop-opacity="0.52"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="grad-sheen-hi1" x1="206.51" y1="520.65" x2="337.33" y2="311.29" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="grad-sheen-hi2" x1="365.2" y1="709.76" x2="224.16" y2="591.41" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="grad-sheen-lo1" x1="246.11" y1="629.43" x2="210.59" y2="462.34" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#768192" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#768192" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#768192" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="grad-sheen-lo2" x1="423.33" y1="715.87" x2="304.72" y2="684.09" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#697384" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#697384" stop-opacity="0.36"/>
+      <stop offset="100%" stop-color="#697384" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Blade 2: Satin-Anodized Signal Orange (#FF5B1F) -->
+    <linearGradient id="grad-orange-base" x1="335" y1="130" x2="840" y2="495" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF703B"/>
+      <stop offset="48%" stop-color="#F6531A"/>
+      <stop offset="100%" stop-color="#D63D09"/>
+    </linearGradient>
+    <radialGradient id="grad-orange-glow" cx="505" cy="170" r="430" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFA078" stop-opacity="0.34"/>
+      <stop offset="72%" stop-color="#FF5B1F" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="grad-orange-bevel-hi" x1="520" y1="130" x2="580" y2="500" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFB899" stop-opacity="0.78"/>
+      <stop offset="60%" stop-color="#FF8E61" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#FF8E61" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Blade 3: Satin-Anodized Studio Amber (#E59934 / #EE8414) -->
+    <linearGradient id="grad-amber-base" x1="600" y1="420" x2="525" y2="880" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FB9B27"/>
+      <stop offset="52%" stop-color="#EA8010"/>
+      <stop offset="100%" stop-color="#C86306"/>
+    </linearGradient>
+    <radialGradient id="grad-amber-glow" cx="735" cy="510" r="440" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFC266" stop-opacity="0.30"/>
+      <stop offset="75%" stop-color="#E58312" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="grad-amber-bevel-hi" x1="590" y1="415" x2="590" y2="860" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFD98E" stop-opacity="0.82"/>
+      <stop offset="55%" stop-color="#FFB952" stop-opacity="0.40"/>
+      <stop offset="100%" stop-color="#FFB952" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Central Recessed Play Aperture & Multi-Coated Cinema Lens Glass -->
+    <linearGradient id="grad-play-bevel" x1="520" y1="330" x2="565" y2="682" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#050608"/>
+      <stop offset="52%" stop-color="#151A22"/>
+      <stop offset="100%" stop-color="#2D3543"/>
+    </linearGradient>
+    <linearGradient id="grad-play-glass" x1="425" y1="340" x2="680" y2="650" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1B2332"/>
+      <stop offset="40%" stop-color="#0E131B"/>
+      <stop offset="100%" stop-color="#07090D"/>
+    </linearGradient>
+    <radialGradient id="grad-lens-coating" cx="585" cy="575" r="205" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E4366" stop-opacity="0.48"/>
+      <stop offset="58%" stop-color="#142638" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#080A0E" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="grad-lens-sheen" x1="435" y1="335" x2="575" y2="515" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#A8CEFF" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Outer Perimeter Machined Bevel Rim -->
+    <linearGradient id="grad-outer-rim" x1="512" y1="130" x2="512" y2="882" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.48"/>
+      <stop offset="34%" stop-color="#FFFFFF" stop-opacity="0.14"/>
+      <stop offset="68%" stop-color="#000000" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.36"/>
+    </linearGradient>
+  </defs>
+
+  <g transform="translate(512 512) scale(1.1778879817) translate(-512 -506)">
+  <!-- Base Dark Graphite Chassis -->
+  <g>
+    <path d="M 914.82 452 A 108 108 0 0 1 914.82 560 L 760.18 827.86 A 108 108 0 0 1 666.65 881.86 L 357.35 881.86 A 108 108 0 0 1 263.82 827.86 L 109.18 560 A 108 108 0 0 1 109.18 452 L 263.82 184.14 A 108 108 0 0 1 357.35 130.14 L 666.65 130.14 A 108 108 0 0 1 760.18 184.14 Z" fill="url(#grad-chassis)"/>
+  </g>
+
+  <!-- Clipped Tri-Blade Optical Play Aperture -->
+  <g clip-path="url(#clip-outer-hex)">
+
+    <!-- 1. Left CNC Brushed Titanium Silver Blade -->
+    <g clip-path="url(#clip-silver)">
+      <path d="M 416 343.51 Q 416 334.51 408.85 330.47 C 356.89 301.45 276.28 263.6 186.34 228.18 L 60 215 L 60 815 L 246.52 842.15 C 297.96 778.27 357.24 721.29 408.77 681.73 Q 416 676.26 416 667.26 Z" fill="url(#grad-silver-base)"/>
+      <path d="M 416 506 L -2.98 535.3 L 258.67 116.58 Z" fill="url(#grad-sheen-hi1)"/>
+      <path d="M 416 506 L 314.39 913.52 L 32.31 676.83 Z" fill="url(#grad-sheen-hi2)"/>
+      <path d="M 416 506 L 76.21 752.87 L 5.18 418.68 Z" fill="url(#grad-sheen-lo1)"/>
+      <path d="M 416 506 L 430.66 925.74 L 193.43 862.18 Z" fill="url(#grad-sheen-lo2)"/>
+      <path d="M 416 343.51 Q 416 334.51 408.85 330.47 C 356.89 301.45 276.28 263.6 186.34 228.18 L 60 215 L 60 815 L 246.52 842.15 C 297.96 778.27 357.24 721.29 408.77 681.73 Q 416 676.26 416 667.26 Z" fill="url(#grad-silver-hub)"/>
+      <path d="M 416 458 A 48 48 0 0 0 416 554 M 416 442 A 64 64 0 0 0 416 570 M 416 426 A 80 80 0 0 0 416 586 M 416 410 A 96 96 0 0 0 416 602 M 416 394 A 112 112 0 0 0 416 618 M 416 378 A 128 128 0 0 0 416 634 M 416 362 A 144 144 0 0 0 416 650 M 416 346 A 160 160 0 0 0 416 666 M 416 330 A 176 176 0 0 0 416 682 M 416 314 A 192 192 0 0 0 416 698 M 416 298 A 208 208 0 0 0 416 714 M 416 282 A 224 224 0 0 0 416 730 M 416 266 A 240 240 0 0 0 416 746 M 416 250 A 256 256 0 0 0 416 762 M 416 234 A 272 272 0 0 0 416 778 M 416 218 A 288 288 0 0 0 416 794 M 416 202 A 304 304 0 0 0 416 810 M 416 186 A 320 320 0 0 0 416 826 M 416 170 A 336 336 0 0 0 416 842" fill="none" stroke="#FFFFFF" stroke-width="1.1" opacity="0.07"/>
+      <path d="M 416 343.51 Q 416 334.51 408.85 330.47 C 356.89 301.45 276.28 263.6 186.34 228.18 L 60 215 L 60 815 L 246.52 842.15 C 297.96 778.27 357.24 721.29 408.77 681.73 Q 416 676.26 416 667.26 Z" transform="translate(-2.4, -2.8)" fill="none" stroke="#5E6776" stroke-width="6.5" opacity="0.52"/>
+      <path d="M 416 343.51 Q 416 334.51 408.85 330.47 C 356.89 301.45 276.28 263.6 186.34 228.18 L 60 215 L 60 815 L 246.52 842.15 C 297.96 778.27 357.24 721.29 408.77 681.73 Q 416 676.26 416 667.26 Z" transform="translate(2.2, 2.8)" fill="none" stroke="url(#grad-silver-bevel-hi)" stroke-width="5.5"/>
+      <path d="M 416 343.51 Q 416 334.51 408.85 330.47 C 356.89 301.45 276.28 263.6 186.34 228.18 L 60 215 L 60 815 L 246.52 842.15 C 297.96 778.27 357.24 721.29 408.77 681.73 Q 416 676.26 416 667.26 Z" fill="none" stroke="#7E8796" stroke-width="1.8" opacity="0.72"/>
+    </g>
+
+    <!-- 2. Top-Right Satin-Anodized Signal Orange Blade -->
+    <g clip-path="url(#clip-orange)">
+      <path d="M 715.06 496.8 L 427.25 330.63 C 375.99 300.52 288.34 258.67 189.66 219.82 L 200 90 L 965 90 L 965 385 L 946.19 389.88 C 860.45 427.4 781.04 467.1 729.14 496.68 Q 721.99 500.8 715.06 496.8 Z" fill="url(#grad-orange-base)"/>
+      <path d="M 715.06 496.8 L 427.25 330.63 C 375.99 300.52 288.34 258.67 189.66 219.82 L 200 90 L 965 90 L 965 385 L 946.19 389.88 C 860.45 427.4 781.04 467.1 729.14 496.68 Q 721.99 500.8 715.06 496.8 Z" fill="url(#grad-orange-glow)"/>
+      <path d="M 715.06 496.8 L 427.25 330.63 C 375.99 300.52 288.34 258.67 189.66 219.82 L 200 90 L 965 90 L 965 385 L 946.19 389.88 C 860.45 427.4 781.04 467.1 729.14 496.68 Q 721.99 500.8 715.06 496.8 Z" transform="translate(-1.8, -3.2)" fill="none" stroke="#851E02" stroke-width="7" opacity="0.58"/>
+      <path d="M 715.06 496.8 L 427.25 330.63 C 375.99 300.52 288.34 258.67 189.66 219.82 L 200 90 L 965 90 L 965 385 L 946.19 389.88 C 860.45 427.4 781.04 467.1 729.14 496.68 Q 721.99 500.8 715.06 496.8 Z" transform="translate(1.6, 3.2)" fill="none" stroke="url(#grad-orange-bevel-hi)" stroke-width="6"/>
+      <path d="M 715.06 496.8 L 427.25 330.63 C 375.99 300.52 288.34 258.67 189.66 219.82 L 200 90 L 965 90 L 965 385 L 946.19 389.88 C 860.45 427.4 781.04 467.1 729.14 496.68 Q 721.99 500.8 715.06 496.8 Z" fill="none" stroke="#B63006" stroke-width="1.6" opacity="0.60"/>
+    </g>
+
+    <!-- 3. Bottom-Right Satin-Anodized Studio Amber Blade -->
+    <g clip-path="url(#clip-amber)">
+      <path d="M 422.02 684.39 L 724.25 509.9 C 775.3 480.06 858.94 437.89 949.81 398.12 L 965 405 L 965 920 L 230 920 L 253.48 847.85 C 302.27 787.26 358.03 733.08 407.3 694.27 Q 414.22 688.89 422.02 684.39 Z" fill="url(#grad-amber-base)"/>
+      <path d="M 422.02 684.39 L 724.25 509.9 C 775.3 480.06 858.94 437.89 949.81 398.12 L 965 405 L 965 920 L 230 920 L 253.48 847.85 C 302.27 787.26 358.03 733.08 407.3 694.27 Q 414.22 688.89 422.02 684.39 Z" fill="url(#grad-amber-glow)"/>
+      <path d="M 422.02 684.39 L 724.25 509.9 C 775.3 480.06 858.94 437.89 949.81 398.12 L 965 405 L 965 920 L 230 920 L 253.48 847.85 C 302.27 787.26 358.03 733.08 407.3 694.27 Q 414.22 688.89 422.02 684.39 Z" transform="translate(-2.0, -3.5)" fill="none" stroke="#7C3802" stroke-width="7.5" opacity="0.58"/>
+      <path d="M 422.02 684.39 L 724.25 509.9 C 775.3 480.06 858.94 437.89 949.81 398.12 L 965 405 L 965 920 L 230 920 L 253.48 847.85 C 302.27 787.26 358.03 733.08 407.3 694.27 Q 414.22 688.89 422.02 684.39 Z" transform="translate(1.5, 3.2)" fill="none" stroke="url(#grad-amber-bevel-hi)" stroke-width="6"/>
+      <path d="M 422.02 684.39 L 724.25 509.9 C 775.3 480.06 858.94 437.89 949.81 398.12 L 965 405 L 965 920 L 230 920 L 253.48 847.85 C 302.27 787.26 358.03 733.08 407.3 694.27 Q 414.22 688.89 422.02 684.39 Z" fill="none" stroke="#A44D03" stroke-width="1.6" opacity="0.55"/>
+    </g>
+
+    <!-- 4. Recessed Play Aperture Well & Multi-Coated Cinema Lens Glass -->
+    <path d="M 699.5 493.01 A 15 15 0 0 1 699.5 518.99 L 447.5 664.48 A 15 15 0 0 1 425 651.49 L 425 360.51 A 15 15 0 0 1 447.5 347.52 Z" fill="url(#grad-play-bevel)"/>
+    <g clip-path="url(#clip-play-glass)">
+      <path d="M 695 495.61 A 12 12 0 0 1 695 516.39 L 447.5 659.29 A 12 12 0 0 1 429.5 648.89 L 429.5 363.11 A 12 12 0 0 1 447.5 352.71 Z" fill="url(#grad-play-glass)"/>
+      <path d="M 695 495.61 A 12 12 0 0 1 695 516.39 L 447.5 659.29 A 12 12 0 0 1 429.5 648.89 L 429.5 363.11 A 12 12 0 0 1 447.5 352.71 Z" fill="url(#grad-lens-coating)"/>
+      <circle cx="385" cy="245" r="310" fill="url(#grad-lens-sheen)"/>
+      <path d="M 695 495.61 A 12 12 0 0 1 695 516.39 L 447.5 659.29 A 12 12 0 0 1 429.5 648.89 L 429.5 363.11 A 12 12 0 0 1 447.5 352.71 Z" transform="translate(0, 4.5)" fill="none" stroke="#020305" stroke-width="8" opacity="0.62"/>
+    </g>
+    <path d="M 695 495.61 A 12 12 0 0 1 695 516.39 L 447.5 659.29 A 12 12 0 0 1 429.5 648.89 L 429.5 363.11 A 12 12 0 0 1 447.5 352.71 Z" fill="none" stroke="#283242" stroke-width="1.5" opacity="0.65"/>
+
+    <!-- Unified Outer Perimeter Machined Chamfer -->
+    <path d="M 912.97 452.6 A 106.8 106.8 0 0 1 912.97 559.4 L 758.73 826.55 A 106.8 106.8 0 0 1 666.24 879.95 L 357.76 879.95 A 106.8 106.8 0 0 1 265.27 826.55 L 111.03 559.4 A 106.8 106.8 0 0 1 111.03 452.6 L 265.27 185.45 A 106.8 106.8 0 0 1 357.76 132.05 L 666.24 132.05 A 106.8 106.8 0 0 1 758.73 185.45 Z" fill="none" stroke="url(#grad-outer-rim)" stroke-width="4.5"/>
+  </g>
+  </g>
+</svg>
