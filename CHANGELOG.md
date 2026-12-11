@@ -6,6 +6,23 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.34] — 2026-12-12
+
+### Added
+- **4-Tier UI Size (`Small` / `Standard` / `Large` / `Extra Large`, PR #243)**:
+  - Replaced the continuous `ui_font_scale` slider and theme `density` multiplier with four deterministic integer size tiers (`Small`, `Standard` default, `Large`, `Extra Large`) scaling typography, icons, control heights, row height, dock height, and titlebar height together (Windows standard titlebar bumped from `30px` to `32px`), while keeping fixed system window control glyphs crisp.
+  - Added customizable shortcuts (`Cmd/Ctrl+=`, `Cmd/Ctrl+-`, `Cmd/Ctrl+0`, active inside Settings as well), Command Palette actions, automatic migration from legacy `ui_font_scale` in `settings.conf` and `presets.json`, proportional scaling for plugin theme metrics, and `ui_size`/`sizes` fields in `ui_json`.
+
+### Fixed
+- **Full-Canvas Windows Application Icon (PR #242, Fixes #241)**:
+  - Added dedicated borderless Windows icon masters (`Resources/AppIcon-windows.svg` and simplified `Resources/AppIcon-windows-small.svg` for `16–32px`) and rebuilt `crates/iris/app.ico` with 15 DPI frames (`16`–`256px`) so taskbar, desktop, and Start Menu icons fill the canvas cleanly at `100%`–`200%` scaling.
+- **Full Audit Remediation Across Updater, Plugin Host, Player, Persistence & UI (PR #244)**:
+  - **Release CI & Updater / Platform**: Fixed the `media-sdk-release.yml` stale-lock deadlock; hardened Windows swap scripts with cross-volume fallback, directory retry moves, per-file rollback tracking (`$rollbackOk` preserves backup on partial failure), Inno uninstall registry gating, and `WindowsDirDelta` `delete-list.txt` validation; cleaned `$STAGE_LOCAL` and verified executable before macOS swap; switched ZIP/delta extraction to two-pass symlink validation; fixed macOS `begin_window_drag` object retain (`StrongPtr::retain`) and Windows minimized-window (`IsIconic`) bounds guard.
+  - **Plugin Host & Official WebDAV Plugin**: Blocked `net_hosts`-only 302 cross-origin public redirect escapes and scoped `RequestGrant` per HTTP range request; fixed `ReadLease::drop` slot release ordering; cancelled in-flight `SourceRequests` on reload/upgrade and prevented uninstall-vs-upgrade resurrection races; fixed `iris-plugin-webdav` `probe_completed` stale-config and `seq`-mismatch races (rebuilt `Resources/Plugins/iris.webdav.irisplugin`); fixed chunked `200 OK` early EOF handling, dev sideload `HostBytes` accounting + Windows reparse-point rejection, and GitHub updater manual-check upgrade + `latest.json` same-repo prefix enforcement.
+  - **Player, Persistence & UI**: Hardened HLS hook ordering (`demuxer=lavf`), `QueueOverflow` resync, `Idle`/`Failed` guards, and abortable bounded `VideoPreviewService` shutdown + `clear_all()`; made `records.tsv`/`recent.tsv` strictly fail-closed on corruption; migrated legacy backup `chrome_style` custom presets; blocked `queue.json` persistence and cleared preview caches in privacy mode; synced `PresetRuntime` across windows; hardened log redaction; cleared remaining `Display::Block` layout traps, fixed floating-sidebar fit-to-video calculations and inline plugin form layering, and synced architecture/plugin docs and script gates.
+
+---
+
 ## [v0.0.33] — 2026-12-11
 
 ### Added
