@@ -6,6 +6,23 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.29] — 2026-12-11
+
+### Added
+- **Two-Page Sidebar (`Playlist` / `Browse`) & Responsive Narrow-Window Drawer (PR #209, PR #212)**:
+  - Reorganized the sidebar into two focused pages (`Playlist` and `Browse`), uniting local folders, plugin media sources, and plugin settings panels cleanly under the new sidebar architecture (`iris-app::sidebar_pages`, `iris::ui::sidebar::playlist`).
+  - Added automatic responsive sidebar width sizing and an overlay drawer mode for narrow windows.
+
+### Fixed
+- **Play-Source Navigation Isolation (PR #208)**:
+  - Kept `Next` / `Previous` playback stepping bound to the active playing source rather than jumping to another folder or source being browsed in the sidebar.
+- **Overlay Scrim Theming & WebDAV Copy Clarity (PR #211)**:
+  - Aligned overlay backdrop scrims with the active theme's `scrim` token and clarified outcome-focused user messages in `iris-plugin-webdav`.
+- **Plugin Host Task Lease Quota Ordering (PR #214)**:
+  - Released task quota reservations (`Reservation` and `ReadLease`) before decrementing `outstanding` in `TaskLease::drop` (`iris-plugin-host`), eliminating a race where a caller observing actor quiescence could still encounter leftover quota reservations.
+
+---
+
 ## [v0.0.28] — 2026-12-10
 
 ### Changed
