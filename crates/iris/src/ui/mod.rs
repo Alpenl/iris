@@ -49,7 +49,7 @@ mod views;
 pub(crate) mod window_manager;
 mod workbench_ctrl;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -57,7 +57,8 @@ use futures::StreamExt;
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Context, CursorStyle, Entity, ExternalPaths,
     FocusHandle, InteractiveElement, IntoElement, KeyContext, ParentElement, Pixels, Point, Render,
-    Styled, Subscription, Task, WeakEntity, Window, canvas, div, prelude::FluentBuilder, px,
+    RenderImage, Styled, Subscription, Task, WeakEntity, Window, canvas, div,
+    prelude::FluentBuilder, px,
 };
 use iris_api::TitlebarMode;
 use iris_app::{
@@ -80,7 +81,7 @@ pub(crate) use window_manager::{WindowLaunchAction, WindowManager};
 
 use chrome::WindowChromeState;
 use kit::text_field::TextInputHub;
-use state::{CatalogUiState, OverlayState};
+use state::{CatalogUiState, OverlayState, VideoPreviewUiState};
 use viewport::Viewport;
 use views::model_listener;
 
@@ -100,6 +101,7 @@ pub(in crate::ui) struct WindowShell {
     text_inputs: TextInputHub,
     chrome: WindowChromeState,
     plugin_ui: plugin_runtime::PluginUiState,
+    video_preview: VideoPreviewUiState,
     shutdown: WindowShutdownCoordinator,
     sleep_preventer: SleepPreventer,
     _pinch_monitor: Option<PinchMonitor>,
@@ -353,6 +355,7 @@ impl WindowShell {
                 initial_shell,
             ),
             plugin_ui: plugin_runtime::PluginUiState::default(),
+            video_preview: VideoPreviewUiState::default(),
             shutdown: WindowShutdownCoordinator::default(),
             sleep_preventer: SleepPreventer::new(),
             _pinch_monitor: pinch_monitor,
@@ -787,6 +790,138 @@ impl WindowShell {
         window.remove_window();
     }
 
+    pub(in crate::ui) fn cached_timeline_preview(
+        &self,
+        path: &Path,
+        bucket_sec: u32,
+    ) -> Option<Arc<RenderImage>> {
+        self.video_preview.cached_hover(path, bucket_sec)
+    }
+
+    pub(in crate::ui) fn request_timeline_preview_at(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let (path, duration) = {
+            let view = self.playback_view();
+            let st = view.state();
+            if view.kind() != Some(Kind::Video)
+                || st.is_live
+                || !st.duration.is_finite()
+                || st.duration <= 0.
+            {
+                return;
+            }
+            let Some(path) = view.current() else {
+                return;
+            };
+            (path.to_path_buf(), st.duration)
+        };
+        let Some(b) = self.chrome.probes.progress_bounds.get() else {
+            return;
+        };
+        let width = f32::from(b.size.width);
+        if !width.is_finite() || width <= 0. {
+            return;
+        }
+        let local_x = f32::from(x - b.origin.x).clamp(0., width);
+        let hover_t = (local_x as f64 / width as f64) * duration;
+        let bucket = iris_core::player::quantize_preview_secs(hover_t, duration);
+        if self
+            .video_preview
+            .prepare_hover_request(&path, bucket)
+            .is_some()
+        {
+            return;
+        }
+        let Some((svc, wake_rx)) = self.video_preview.ensure_service() else {
+            return;
+        };
+        let immediate = svc.request_hover(path, bucket);
+        if let Some(mut rx) = wake_rx {
+            let task = cx.spawn(async move |this, cx| {
+                while rx.next().await.is_some() {
+                    if this
+                        .update(cx, |this, cx| {
+                            if this.video_preview.drain_ready_events() {
+                                this.notify_ui(cx);
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            self.video_preview.set_wake_task(task);
+        }
+        if let Some(frame) = immediate
+            && let Some(img) =
+                platform::render_image_from_bgra(frame.width, frame.height, frame.bgra.clone())
+        {
+            self.video_preview.insert_hover_image(bucket, img);
+            self.notify_ui(cx);
+        }
+    }
+
+    pub(in crate::ui) fn cached_local_video_thumbnail(
+        &self,
+        path: &Path,
+    ) -> Option<Arc<RenderImage>> {
+        self.video_preview.cached_thumbnail(path)
+    }
+
+    pub(in crate::ui) fn needs_local_video_thumbnail(&self, path: &Path) -> bool {
+        self.video_preview.needs_thumbnail(path)
+    }
+
+    pub(in crate::ui) fn request_local_video_thumbnails(
+        &mut self,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some((svc, wake_rx)) = self.video_preview.ensure_service() else {
+            return;
+        };
+        let mut ready_now = Vec::new();
+        for path in paths {
+            if let Some(frame) = svc.cached_thumbnail(&path) {
+                ready_now.push((path, frame));
+            } else {
+                svc.request_thumbnail(path);
+            }
+        }
+        if let Some(mut rx) = wake_rx {
+            let task = cx.spawn(async move |this, cx| {
+                while rx.next().await.is_some() {
+                    if this
+                        .update(cx, |this, cx| {
+                            if this.video_preview.drain_ready_events() {
+                                this.notify_ui(cx);
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            self.video_preview.set_wake_task(task);
+        }
+        let mut updated = false;
+        for (path, frame) in ready_now {
+            if let Some(img) =
+                platform::render_image_from_bgra(frame.width, frame.height, frame.bgra.clone())
+            {
+                self.video_preview.insert_thumb_image(path, img);
+                updated = true;
+            }
+        }
+        if updated {
+            self.notify_ui(cx);
+        }
+    }
+
     /// Single explicit window shutdown coordinator used by window close, frameless close buttons,
     /// `WindowManager::shutdown_all_for_quit`, and `Drop` fallback.
     /// Destroys `VideoSurface` strictly BEFORE `Session::shutdown()`.
@@ -798,6 +933,7 @@ impl WindowShell {
             platform::clear_os_recent_documents();
         }
         self.catalog_ui.store_flush.take();
+        self.video_preview.shutdown();
         let window_state_to_save =
             persist_settings.then(|| self.chrome.geometry.shutdown_snapshot());
         let sleep_preventer = &mut self.sleep_preventer;

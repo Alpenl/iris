@@ -1064,6 +1064,36 @@ mod tests {
     }
 
     #[test]
+    fn registration_never_suppresses_explorer_video_thumbnails() {
+        let exe = Path::new(r"C:\Users\Alice\AppData\Local\Programs\Iris\iris.exe");
+        let entries = build_registration_entries(exe).expect("valid exe path");
+
+        // Windows Explorer loads video thumbnails via HKCR\.<ext>\ShellEx\{e357fccd-...}
+        // and SystemFileAssociations\video. Iris.Media must never overwrite extension
+        // default ProgIDs, ShellEx handlers, PerceivedType, or Treatment values.
+        for entry in &entries {
+            let subkey_lower = entry.subkey.to_ascii_lowercase();
+            assert!(
+                !subkey_lower.contains("shellex"),
+                "must not register ShellEx overrides: {entry:?}"
+            );
+            if let Some(name) = entry.name.as_deref() {
+                let name_lower = name.to_ascii_lowercase();
+                assert!(
+                    name_lower != "perceivedtype" && name_lower != "treatment",
+                    "must not override PerceivedType/Treatment: {entry:?}"
+                );
+            }
+            if subkey_lower.starts_with(r"software\classes\.") {
+                assert!(
+                    subkey_lower.ends_with(r"\openwithprogids"),
+                    "extension registration must stay scoped to OpenWithProgids: {entry:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn exe_path_normalization_strips_verbatim_prefixes_and_rejects_unsafe_chars() {
         assert_eq!(
             strip_verbatim_prefix(r"\\?\C:\Iris\iris.exe").as_ref(),

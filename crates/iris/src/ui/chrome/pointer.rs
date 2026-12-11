@@ -517,6 +517,7 @@ impl WindowShell {
             if ev.pressed_button == Some(MouseButton::Left) {
                 self.chrome.scrub.seek_dragged = true;
                 self.update_seek_preview(ev.position.x);
+                self.request_timeline_preview_at(ev.position.x, cx);
                 if self.chrome.scrub.last_seek_drag.elapsed() >= SEEK_DRAG_INTERVAL {
                     self.chrome.scrub.last_seek_drag = Instant::now();
                     self.seek_to_x(ev.position.x, false);
@@ -526,6 +527,7 @@ impl WindowShell {
             }
             self.notify_ui(cx);
         } else if self.chrome_shown() && self.chrome.scrub.timeline_hover {
+            self.request_timeline_preview_at(ev.position.x, cx);
             self.notify_ui(cx);
         }
         if ev.pressed_button == Some(MouseButton::Left) {

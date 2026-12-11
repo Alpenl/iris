@@ -241,6 +241,7 @@ impl WindowShell {
         self.chrome.scrub.seek_preview_ratio = None;
         self.chrome.scrub.seek_preview_timeout = None;
         self.chrome.scrub.timeline_hover = false;
+        self.video_preview.clear_hover();
         self.sync_favorite_scan_handle();
         self.scan_visible_favorites(cx);
         self.scroll_directory_to_current();
@@ -304,6 +305,7 @@ impl WindowShell {
                     self.apply_now_playing_snapshot(snapshot, cx);
                 }
                 self.sync_favorite_scan_handle();
+                self.video_preview.clear_hover();
                 self.active_mut().image.reset();
                 self.sync_viewport_effects(cx);
                 if is_error_toast {

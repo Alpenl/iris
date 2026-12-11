@@ -7,8 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpui::{RenderImage, ScrollHandle, SharedString, UniformListScrollHandle};
+use gpui::{RenderImage, ScrollHandle, SharedString, Task, UniformListScrollHandle};
 use iris_core::keymap::{ActionCategory, ConflictTarget};
+use iris_core::player::{
+    MAX_HOVER_CACHE, MAX_THUMB_CACHE as MAX_VIDEO_THUMB_CACHE, PreviewEvent, VideoPreviewService,
+};
 use iris_core::preset::PresetCaptureScope;
 use iris_core::store::ColorLabel;
 
@@ -813,6 +816,191 @@ impl ThumbCache {
             return true;
         }
         false
+    }
+}
+
+/// Window-local GPUI `RenderImage` cache backed by [`VideoPreviewService`] for
+/// seekbar hover previews (bounded LRU 64, evicted on video change) and local
+/// video sidebar thumbnails (bounded LRU 96).
+#[derive(Default)]
+pub(in crate::ui) struct VideoPreviewUiState {
+    service: Option<VideoPreviewService>,
+    wake_task: Option<Task<()>>,
+    hover_path: Option<PathBuf>,
+    hover_images: HashMap<u32, (u64, Arc<RenderImage>)>,
+    hover_latest: Option<Arc<RenderImage>>,
+    thumb_images: HashMap<PathBuf, (u64, Arc<RenderImage>)>,
+    tick: u64,
+}
+
+impl VideoPreviewUiState {
+    pub(in crate::ui) fn ensure_service(
+        &mut self,
+    ) -> Option<(
+        &VideoPreviewService,
+        Option<futures::channel::mpsc::Receiver<()>>,
+    )> {
+        if self.service.is_none() {
+            match VideoPreviewService::new() {
+                Ok((svc, wake_rx)) => {
+                    self.service = Some(svc);
+                    return self.service.as_ref().map(|s| (s, Some(wake_rx)));
+                }
+                Err(err) => {
+                    log::warn!("failed to start video preview worker: {err:#}");
+                    return None;
+                }
+            }
+        }
+        self.service.as_ref().map(|s| (s, None))
+    }
+
+    pub(in crate::ui) fn set_wake_task(&mut self, task: Task<()>) {
+        self.wake_task = Some(task);
+    }
+
+    /// Side-effect-free lookup of a decoded seekbar hover frame for `(path, bucket_sec)`,
+    /// falling back to the latest frame for the same video while scrubbing between buckets.
+    pub(in crate::ui) fn cached_hover(
+        &self,
+        path: &Path,
+        bucket_sec: u32,
+    ) -> Option<Arc<RenderImage>> {
+        if self.hover_path.as_deref() != Some(path) {
+            return None;
+        }
+        self.hover_images
+            .get(&bucket_sec)
+            .map(|(_, img)| Arc::clone(img))
+            .or_else(|| self.hover_latest.clone())
+    }
+
+    pub(in crate::ui) fn prepare_hover_request(
+        &mut self,
+        path: &Path,
+        bucket_sec: u32,
+    ) -> Option<Arc<RenderImage>> {
+        if self.hover_path.as_deref() != Some(path) {
+            self.hover_path = Some(path.to_path_buf());
+            self.hover_images.clear();
+            self.hover_latest = None;
+        }
+        if let Some((stamp, img)) = self.hover_images.get_mut(&bucket_sec) {
+            self.tick = self.tick.wrapping_add(1);
+            *stamp = self.tick;
+            let hit = Arc::clone(img);
+            self.hover_latest = Some(Arc::clone(&hit));
+            return Some(hit);
+        }
+        None
+    }
+
+    pub(in crate::ui) fn clear_hover(&mut self) {
+        self.hover_path = None;
+        self.hover_images.clear();
+        self.hover_latest = None;
+        if let Some(svc) = &self.service {
+            svc.clear_hover_cache();
+        }
+    }
+
+    /// Side-effect-free lookup of a decoded local video thumbnail.
+    pub(in crate::ui) fn cached_thumbnail(&self, path: &Path) -> Option<Arc<RenderImage>> {
+        self.thumb_images.get(path).map(|(_, img)| Arc::clone(img))
+    }
+
+    /// Side-effect-free check whether `path` should be queued for background video thumbnail decode
+    /// or hydrated from the backing service cache.
+    pub(in crate::ui) fn needs_thumbnail(&self, path: &Path) -> bool {
+        if self.thumb_images.contains_key(path) {
+            return false;
+        }
+        self.service
+            .as_ref()
+            .is_none_or(|svc| svc.cached_thumbnail(path).is_some() || svc.needs_thumbnail(path))
+    }
+
+    pub(in crate::ui) fn drain_ready_events(&mut self) -> bool {
+        let Some(svc) = &self.service else {
+            return false;
+        };
+        let events = svc.drain_events();
+        let mut changed = false;
+        for ev in events {
+            match ev {
+                PreviewEvent::HoverReady {
+                    path,
+                    bucket_sec,
+                    frame,
+                } => {
+                    if self.hover_path.as_deref() != Some(path.as_path()) {
+                        continue;
+                    }
+                    if let Some(img) = crate::platform::render_image_from_bgra(
+                        frame.width,
+                        frame.height,
+                        frame.bgra.clone(),
+                    ) {
+                        self.insert_hover_image(bucket_sec, img);
+                        changed = true;
+                    }
+                }
+                PreviewEvent::ThumbnailReady { path, frame } => {
+                    if let Some(img) = crate::platform::render_image_from_bgra(
+                        frame.width,
+                        frame.height,
+                        frame.bgra.clone(),
+                    ) {
+                        self.insert_thumb_image(path, img);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    pub(in crate::ui) fn insert_hover_image(&mut self, bucket_sec: u32, img: Arc<RenderImage>) {
+        self.tick = self.tick.wrapping_add(1);
+        let stamp = self.tick;
+        if self.hover_images.len() >= MAX_HOVER_CACHE
+            && !self.hover_images.contains_key(&bucket_sec)
+            && let Some(oldest) = self
+                .hover_images
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| *k)
+        {
+            self.hover_images.remove(&oldest);
+        }
+        self.hover_latest = Some(Arc::clone(&img));
+        self.hover_images.insert(bucket_sec, (stamp, img));
+    }
+
+    pub(in crate::ui) fn insert_thumb_image(&mut self, path: PathBuf, img: Arc<RenderImage>) {
+        self.tick = self.tick.wrapping_add(1);
+        let stamp = self.tick;
+        if self.thumb_images.len() >= MAX_VIDEO_THUMB_CACHE
+            && !self.thumb_images.contains_key(&path)
+            && let Some(oldest) = self
+                .thumb_images
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| k.clone())
+        {
+            self.thumb_images.remove(&oldest);
+        }
+        self.thumb_images.insert(path, (stamp, img));
+    }
+
+    pub(in crate::ui) fn shutdown(&mut self) {
+        self.wake_task.take();
+        self.hover_path = None;
+        self.hover_images.clear();
+        self.hover_latest = None;
+        if let Some(svc) = self.service.take() {
+            svc.shutdown();
+        }
     }
 }
 

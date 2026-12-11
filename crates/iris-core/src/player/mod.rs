@@ -8,6 +8,7 @@ mod inspect;
 mod machine;
 mod model;
 mod prepare;
+mod preview;
 mod recovery;
 mod relay;
 mod scoped;
@@ -44,6 +45,10 @@ pub use model::{
     SessionUpdate, Track, TrackKind, format_time, step_speed, step_speed_by_cents,
 };
 pub use prepare::{Prepared, PreparedQueue, prepare, prepare_queue};
+pub use preview::{
+    MAX_HOVER_CACHE, MAX_THUMB_CACHE, PreviewEvent, PreviewFrame, VideoPreviewService,
+    quantize_preview_secs, thumbnail_target_secs,
+};
 pub use recovery::{ActiveVideoTrack, VideoRecoveryHandle};
 #[doc(hidden)]
 pub use relay::fuzz_hls;

@@ -2,6 +2,7 @@
 //! driving local directories, `MediaSource` plugins, and favorites without render mutations.
 
 use std::ops::Range;
+use std::path::PathBuf;
 
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
@@ -794,21 +795,35 @@ fn favorite_star(
         .into_any_element()
 }
 
-/// Media row; pushes the item's URI onto `missing_thumbs` when a plugin thumbnail must be fetched.
+/// Media row; pushes the item's URI onto `missing_thumbs` when a plugin thumbnail must be fetched,
+/// or onto `missing_local_video_thumbs` when a local video thumbnail should be extracted.
 fn media_item_row(
     model: &Entity<WindowShell>,
     ix: usize,
     item: CatalogItem,
     ctx: &DirRowCtx<'_>,
     missing_thumbs: &mut Vec<MediaUri>,
+    missing_local_video_thumbs: &mut Vec<PathBuf>,
     cx: &App,
 ) -> AnyElement {
     let m = model.read(cx);
-    let thumbnail = m.cached_plugin_thumbnail(&item.uri);
-    if thumbnail.is_none() && m.needs_plugin_thumbnail(&item.uri) {
-        missing_thumbs.push(item.uri.clone());
-    }
     let kind = item.media_kind().unwrap_or(Kind::Video);
+    let thumbnail = match &item.uri {
+        MediaUri::Local(path) if kind == Kind::Video => {
+            let thumb = m.cached_local_video_thumbnail(path);
+            if thumb.is_none() && m.needs_local_video_thumbnail(path) {
+                missing_local_video_thumbs.push(path.clone());
+            }
+            thumb
+        }
+        _ => {
+            let thumb = m.cached_plugin_thumbnail(&item.uri);
+            if thumb.is_none() && m.needs_plugin_thumbnail(&item.uri) {
+                missing_thumbs.push(item.uri.clone());
+            }
+            thumb
+        }
+    };
     let store = m.catalog().store();
     let (entry_watched, entry_actions, entry_badge, entry_desc, active_folder_id) = {
         let active_fid = match m.catalog().active_source() {
@@ -902,6 +917,7 @@ fn render_dir_row(
     row: DirRow,
     ctx: &DirRowCtx<'_>,
     missing_thumbs: &mut Vec<MediaUri>,
+    missing_local_video_thumbs: &mut Vec<PathBuf>,
     cx: &App,
 ) -> AnyElement {
     let kb_focused = ctx.focused_ix == Some(ix);
@@ -1001,7 +1017,15 @@ fn render_dir_row(
         DirRow::Item(item) if item.is_folder() => {
             folder_item_row(model, ix, item, kb_focused, ctx.density, ctx.loc, ctx.t, cx)
         }
-        DirRow::Item(item) => media_item_row(model, ix, item, ctx, missing_thumbs, cx),
+        DirRow::Item(item) => media_item_row(
+            model,
+            ix,
+            item,
+            ctx,
+            missing_thumbs,
+            missing_local_video_thumbs,
+            cx,
+        ),
     }
 }
 
@@ -1124,19 +1148,33 @@ pub(super) fn render_sidebar_files(
                 t,
             };
             let mut missing_thumbs: Vec<MediaUri> = Vec::new();
+            let mut missing_local_video_thumbs: Vec<PathBuf> = Vec::new();
 
             let elements: Vec<AnyElement> = range
                 .map(|ix| match m.catalog().rows().get(ix).cloned() {
-                    Some(row) => render_dir_row(&model, ix, row, &row_ctx, &mut missing_thumbs, cx),
+                    Some(row) => render_dir_row(
+                        &model,
+                        ix,
+                        row,
+                        &row_ctx,
+                        &mut missing_thumbs,
+                        &mut missing_local_video_thumbs,
+                        cx,
+                    ),
                     None => div().h(px(row_h)).into_any_element(),
                 })
                 .collect();
 
-            if !missing_thumbs.is_empty() {
+            if !missing_thumbs.is_empty() || !missing_local_video_thumbs.is_empty() {
                 let weak = win.model.downgrade();
                 window.on_next_frame(move |_, cx| {
                     let _ = weak.update(cx, |this, cx| {
-                        this.request_plugin_thumbnails(missing_thumbs, cx);
+                        if !missing_thumbs.is_empty() {
+                            this.request_plugin_thumbnails(missing_thumbs, cx);
+                        }
+                        if !missing_local_video_thumbs.is_empty() {
+                            this.request_local_video_thumbnails(missing_local_video_thumbs, cx);
+                        }
                     });
                 });
             }

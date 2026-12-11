@@ -14,7 +14,7 @@ pub mod render;
 mod reply;
 pub(crate) mod sys;
 
-pub use event::{EndReason, Event, Format, Value};
+pub use event::{EndReason, Event, Format, RawFrame, Value};
 pub use render::RenderHandle;
 
 #[derive(Debug, Clone)]
@@ -328,6 +328,51 @@ impl Mpv {
         })
     }
 
+    /// Captures the current decoded video frame as tightly-packed straight BGRA
+    /// via `screenshot-raw video`.
+    pub fn screenshot_raw_video(&self) -> Result<RawFrame> {
+        let mut arg_values: [sys::mpv_node; 2] = [
+            sys::mpv_node {
+                u: sys::mpv_node_u {
+                    string: c"screenshot-raw".as_ptr().cast_mut(),
+                },
+                format: sys::MPV_FORMAT_STRING,
+            },
+            sys::mpv_node {
+                u: sys::mpv_node_u {
+                    string: c"video".as_ptr().cast_mut(),
+                },
+                format: sys::MPV_FORMAT_STRING,
+            },
+        ];
+        let mut arg_list = sys::mpv_node_list {
+            num: 2,
+            values: arg_values.as_mut_ptr(),
+            keys: ptr::null_mut(),
+        };
+        let mut args = sys::mpv_node {
+            u: sys::mpv_node_u {
+                list: &raw mut arg_list,
+            },
+            format: sys::MPV_FORMAT_NODE_ARRAY,
+        };
+        let mut result = sys::mpv_node {
+            u: sys::mpv_node_u { int64: 0 },
+            format: sys::MPV_FORMAT_NONE,
+        };
+        // SAFETY: `args` stays alive through `mpv_command_node`. On success, mpv
+        // populates `result` and transfers ownership to this caller.
+        check(
+            unsafe { sys::mpv_command_node(self.handle, &raw mut args, &raw mut result) },
+            || "screenshot-raw video".into(),
+        )?;
+        // SAFETY: `result` is a valid node returned by `mpv_command_node`.
+        let frame = unsafe { event::decode_raw_frame(&result) };
+        // SAFETY: Free the result node contents exactly once regardless of decode outcome.
+        unsafe { sys::mpv_free_node_contents(&raw mut result) };
+        frame
+    }
+
     pub fn set_property_string(&self, name: &str, value: &str) -> Result<()> {
         with_cstr(name, |n| {
             with_cstr(value, |v| {
@@ -631,6 +676,137 @@ mod tests {
         assert_eq!(mpv.get_property_string("target-trc")?, "bt.1886");
         render_handle.set_display_icc_profile("")?;
 
+        Ok(())
+    }
+
+    #[test]
+    fn headless_mpv_screenshot_raw_video_decodes_bgra_frame() -> Result<()> {
+        use std::time::{Duration, Instant};
+
+        let mut mpv = Mpv::create()?;
+        for (k, v) in [
+            ("vo", "null"),
+            ("ao", "null"),
+            ("aid", "no"),
+            ("sid", "no"),
+            ("hwdec", "no"),
+            ("idle", "yes"),
+            ("config", "no"),
+            ("access-references", "no"),
+            ("keep-open", "yes"),
+        ] {
+            mpv.set_option(k, v)?;
+        }
+        for opt in ["osc", "load-scripts"] {
+            match mpv.set_option(opt, "no") {
+                Ok(()) => {}
+                Err(e) if e.code == -5 => {}
+                Err(e) => return Err(e),
+            }
+        }
+        mpv.initialize()?;
+
+        // 16x16 YUV420 synthetic clip (10 fps, 2 seconds).
+        let clip = format!(
+            "memory://YUV4MPEG2 W16 H16 F10:1 Ip A1:1 C420jpeg\n{}",
+            format!("FRAME\n{}", "x".repeat(384)).repeat(20)
+        );
+        mpv.loadfile_with_options(&clip, "replace", &[("pause", "yes")])?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let frame = loop {
+            match mpv.screenshot_raw_video() {
+                Ok(frame) => break frame,
+                Err(err) if Instant::now() < deadline => {
+                    let _ = mpv.wait_event(0.02);
+                    let _ = err;
+                }
+                Err(err) => return Err(err),
+            }
+        };
+
+        assert_eq!(frame.width, 16);
+        assert_eq!(frame.height, 16);
+        assert_eq!(frame.stride, 16 * 4);
+        assert_eq!(frame.bgra.len(), 16 * 16 * 4);
+        assert!(frame.bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 0xFF));
+        Ok(())
+    }
+
+    #[test]
+    fn headless_mpv_screenshot_raw_video_preserves_bgra_channel_order_with_scale_filter()
+    -> Result<()> {
+        use std::time::{Duration, Instant};
+
+        let mut mpv = Mpv::create()?;
+        for (k, v) in [
+            ("vo", "null"),
+            ("ao", "null"),
+            ("aid", "no"),
+            ("sid", "no"),
+            ("hwdec", "no"),
+            ("idle", "yes"),
+            ("config", "no"),
+            ("access-references", "no"),
+            ("keep-open", "yes"),
+            ("hr-seek", "no"),
+            ("vf", "scale=w=240:h=-2:flags=fast_bilinear"),
+        ] {
+            mpv.set_option(k, v)?;
+        }
+        for opt in ["osc", "load-scripts"] {
+            match mpv.set_option(opt, "no") {
+                Ok(()) => {}
+                Err(e) if e.code == -5 => {}
+                Err(e) => return Err(e),
+            }
+        }
+        mpv.initialize()?;
+
+        // Pure red YUV420 (C420jpeg: Y=76, Cb=85, Cr=255) written to a temp file so binary bytes pass cleanly.
+        let mut y4m = Vec::from(b"YUV4MPEG2 W32 H16 F10:1 Ip A1:1 C420jpeg\n".as_slice());
+        for _ in 0..10 {
+            y4m.extend_from_slice(b"FRAME\n");
+            y4m.resize(y4m.len() + 32 * 16, 76); // Y
+            y4m.resize(y4m.len() + 16 * 8, 85); // U (Cb)
+            y4m.resize(y4m.len() + 16 * 8, 255); // V (Cr)
+        }
+        let path = std::env::temp_dir().join(format!(
+            "iris_mpv_red_bgra_{}_{:?}.y4m",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, &y4m).expect("write temp y4m");
+        let load_res = mpv.loadfile_with_options(
+            path.to_str().expect("utf-8 temp path"),
+            "replace",
+            &[("pause", "yes")],
+        );
+        let res = (|| -> Result<super::RawFrame> {
+            load_res?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match mpv.screenshot_raw_video() {
+                    Ok(frame) => return Ok(frame),
+                    Err(_) if Instant::now() < deadline => {
+                        let _ = mpv.wait_event(0.02);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        })();
+        let _ = std::fs::remove_file(&path);
+        let frame = res?;
+        assert_eq!(frame.width, 240);
+        assert_eq!(frame.height, 120);
+        // Center pixel must be pure red in straight BGRA: [B~0, G~0, R~255, A=255].
+        let center =
+            ((frame.height / 2) as usize * frame.width as usize + (frame.width / 2) as usize) * 4;
+        let px = &frame.bgra[center..center + 4];
+        assert!(
+            px[2] > 210 && px[0] < 40 && px[1] < 40 && px[3] == 0xFF,
+            "expected pure red in straight BGRA [B,G,R,A], got {px:?}"
+        );
         Ok(())
     }
 }

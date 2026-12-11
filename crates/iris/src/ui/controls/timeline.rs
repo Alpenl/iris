@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, StatefulInteractiveElement, Styled, Window, canvas, div,
+    ParentElement, Pixels, StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div,
     prelude::FluentBuilder, px, relative,
 };
 use iris_core::library::Kind;
@@ -19,10 +19,35 @@ use super::super::views::model_listener;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
 /// Height of the timeline's hit area, which straddles the bar's top edge.
-const SEAM_HIT: f32 = 12.;
+const SEAM_HIT: f32 = 14.;
 /// How much of that hit area lies above the bar, over the picture (leaving `4px` inside
 /// the dock top margin so `28px` control buttons in the `36px` dock are never overlapped).
-const SEAM_ABOVE: f32 = 8.;
+const SEAM_ABOVE: f32 = 10.;
+/// Maximum logical dimensions of the timeline hover video preview thumbnail card.
+const PREVIEW_MAX_W: f32 = 160.;
+const PREVIEW_MAX_H: f32 = 90.;
+
+/// Computes aspect-fitted `(width, height)` for a hover preview thumbnail inside `(max_w, max_h)`.
+fn preview_card_size(frame_w: i32, frame_h: i32, max_w: f32, max_h: f32) -> Option<(f32, f32)> {
+    if frame_w <= 0
+        || frame_h <= 0
+        || !max_w.is_finite()
+        || !max_h.is_finite()
+        || max_w < 16.
+        || max_h < 16.
+    {
+        return None;
+    }
+    let fw = frame_w as f32;
+    let fh = frame_h as f32;
+    let scale = (max_w / fw).min(max_h / fh);
+    if !scale.is_finite() || scale <= 0. {
+        return None;
+    }
+    let w = (fw * scale).round().clamp(16., max_w);
+    let h = (fh * scale).round().clamp(16., max_h);
+    Some((w, h))
+}
 
 /// Resolves track corner radius for integrated hover timelines so `0px`-radius Direction C
 /// themes keep crisp `1px` ends while rounded themes use full pill caps.
@@ -364,8 +389,8 @@ fn render_timeline_impl(
     let is_inline = matches!(mode, TimelineRenderMode::Inline { .. });
     let is_pill = matches!(mode, TimelineRenderMode::Inline { pill: true });
     let seam_bottom = matches!(mode, TimelineRenderMode::Seam { bottom: true });
-    let hit_h = if is_inline { 16. } else { SEAM_HIT };
-    let live_track_h = if is_pill { 4. } else { 2. };
+    let hit_h = if is_inline { 18. } else { SEAM_HIT };
+    let live_track_h = if is_pill { 4. } else { 3. };
     let live_track_top = if is_inline {
         ((hit_h - live_track_h) * 0.5).floor()
     } else {
@@ -415,7 +440,7 @@ fn render_timeline_impl(
                     .right_0()
                     .h(px(live_track_h))
                     .when(is_pill, |d| d.rounded(track_radius))
-                    .bg(t.line),
+                    .bg(t.timeline_track),
             )
             .child(
                 div()
@@ -452,12 +477,14 @@ fn render_timeline_impl(
     let track = if is_pill {
         if active { 6. } else { 4. }
     } else if active {
-        4.
+        5.
     } else {
-        2.
+        3.
     };
     let track_top = if is_inline {
         ((hit_h - track) * 0.5).floor()
+    } else if active {
+        SEAM_ABOVE - 1.
     } else {
         SEAM_ABOVE
     };
@@ -560,6 +587,17 @@ fn render_timeline_impl(
                 .into_any_element()
         })
         .collect();
+    let hover_cursor_x = active
+        .then(|| {
+            let b = m.chrome.probes.progress_bounds.get()?;
+            let p = m.chrome.mouse_pos?;
+            let width = f32::from(b.size.width);
+            if !width.is_finite() || width <= 2. {
+                return None;
+            }
+            Some(f32::from(p.x - b.origin.x).clamp(0., width))
+        })
+        .flatten();
     let label = active
         .then(|| {
             let b = m.chrome.probes.progress_bounds.get()?;
@@ -577,11 +615,30 @@ fn render_timeline_impl(
             let marker_label = annotations.and_then(|a| {
                 nearest_time_marker_label(a.markers.values(), hover_t, duration, width, loc)
             });
-            let max_box: f32 = match (marker_label.is_some(), chapter_title.is_some()) {
+            let preview_image = (session.kind() == Some(Kind::Video) && !state.is_live)
+                .then(|| session.current())
+                .flatten()
+                .and_then(|path| {
+                    let bucket = iris_core::player::quantize_preview_secs(hover_t, duration);
+                    m.cached_timeline_preview(path, bucket)
+                });
+            let preview_card = preview_image.and_then(|image| {
+                let sz = image.size(0);
+                let avail_w = PREVIEW_MAX_W.min((width - 12.).max(0.));
+                let (card_w, card_h) = preview_card_size(
+                    i32::from(sz.width),
+                    i32::from(sz.height),
+                    avail_w,
+                    PREVIEW_MAX_H,
+                )?;
+                Some((image, card_w, card_h))
+            });
+            let base_max_box: f32 = match (marker_label.is_some(), chapter_title.is_some()) {
                 (true, true) => 280.,
                 (true, false) | (false, true) => 220.,
                 (false, false) => (72. * t.ui_scale).ceil().max(64.),
             };
+            let max_box = base_max_box.max(preview_card.as_ref().map_or(0., |(_, w, _)| w + 4.));
             let (left, box_w, align) = timeline_bubble_layout(x, width, max_box)?;
             let fonts = ThemeFonts::of(cx);
             let bubble_wrap = div().absolute().left(px(left)).w(px(box_w)).flex();
@@ -596,61 +653,88 @@ fn render_timeline_impl(
             } else {
                 (box_w - 64.).max(48.)
             };
-            let bubble = bubble_wrap.child(
-                div()
-                    .min_h(t.control_h_sm)
-                    .max_w(px(box_w))
-                    .px(px(6.))
-                    .overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
+            let pill = div()
+                .min_h(t.control_h_sm)
+                .max_w(px(box_w))
+                .px(px(6.))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .rounded(t.radius_md)
+                .bg(t.panel)
+                .border_1()
+                .border_color(t.line_strong)
+                .font_family(fonts.mono)
+                .text_size(t.text_sm)
+                .text_color(t.text)
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .child(format_time(hover_t)),
+                )
+                .when_some(marker_label, |d, lbl| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .min_w(px(0.))
+                            .max_w(px(marker_max_w))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .size(px(5.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .bg(t.timeline_marker),
+                            )
+                            .child(
+                                ellipsis_text(lbl)
+                                    .font_family(fonts.ui.clone())
+                                    .text_size(t.text_xs)
+                                    .text_color(t.timeline_marker),
+                            ),
+                    )
+                })
+                .when_some(chapter_title, |d, ch| {
+                    d.child(
+                        ellipsis_text(ch)
+                            .font_family(fonts.ui)
+                            .text_size(t.text_xs)
+                            .text_color(t.text_dim),
+                    )
+                });
+            let content = if let Some((image, card_w, card_h)) = preview_card {
+                let thumb_box = div()
+                    .w(px(card_w.min(box_w)))
+                    .h(px(card_h))
                     .rounded(t.radius_md)
-                    .bg(t.panel)
+                    .overflow_hidden()
+                    .bg(t.window_bg)
                     .border_1()
                     .border_color(t.line_strong)
-                    .font_family(fonts.mono)
-                    .text_size(t.text_sm)
-                    .text_color(t.text)
                     .child(
-                        div()
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .child(format_time(hover_t)),
-                    )
-                    .when_some(marker_label, |d, lbl| {
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .min_w(px(0.))
-                                .max_w(px(marker_max_w))
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .size(px(5.))
-                                        .flex_none()
-                                        .rounded_full()
-                                        .bg(t.timeline_marker),
-                                )
-                                .child(
-                                    ellipsis_text(lbl)
-                                        .font_family(fonts.ui.clone())
-                                        .text_size(t.text_xs)
-                                        .text_color(t.timeline_marker),
-                                ),
-                        )
-                    })
-                    .when_some(chapter_title, |d, ch| {
-                        d.child(
-                            ellipsis_text(ch)
-                                .font_family(fonts.ui)
-                                .text_size(t.text_xs)
-                                .text_color(t.text_dim),
-                        )
-                    }),
-            );
+                        gpui::img(image)
+                            .size_full()
+                            .object_fit(gpui::ObjectFit::Contain),
+                    );
+                let col = div().max_w(px(box_w)).flex().flex_col().gap(px(4.));
+                let col = match align {
+                    BubbleAlign::Start => col.items_start(),
+                    BubbleAlign::Center => col.items_center(),
+                    BubbleAlign::End => col.items_end(),
+                };
+                if seam_bottom {
+                    col.child(pill).child(thumb_box).into_any_element()
+                } else {
+                    col.child(thumb_box).child(pill).into_any_element()
+                }
+            } else {
+                pill.into_any_element()
+            };
+            let bubble = bubble_wrap.child(content);
             Some(if seam_bottom {
                 bubble.top(px(hit_h + 4.))
             } else {
@@ -700,6 +784,9 @@ fn render_timeline_impl(
             let next = *hovered && dur.is_finite() && dur > 0.;
             if this.chrome.scrub.timeline_hover != next {
                 this.chrome.scrub.timeline_hover = next;
+                if next && let Some(pos) = this.chrome.mouse_pos {
+                    this.request_timeline_preview_at(pos.x, cx);
+                }
                 this.notify_ui(cx);
             }
         }))
@@ -716,6 +803,7 @@ fn render_timeline_impl(
                 this.chrome.scrub.last_seek_drag = Instant::now();
                 this.reveal_dock(cx);
                 this.update_seek_preview(ev.position.x);
+                this.request_timeline_preview_at(ev.position.x, cx);
                 this.seek_to_x(ev.position.x, true);
                 cx.stop_propagation();
                 this.notify_ui(cx);
@@ -764,6 +852,17 @@ fn render_timeline_impl(
         .children(annotation_marks)
         .children(ab_range_fill)
         .children(ab_marks)
+        .when_some(hover_cursor_x, |d, hx| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(px(track_top - 2.))
+                    .left(px((hx - 1.).max(0.)))
+                    .w(px(2.))
+                    .h(px(track + 4.))
+                    .bg(t.text_muted),
+            )
+        })
         .when(valid_dur, |d| {
             d.child(if is_pill {
                 let (thumb_w, thumb_h, thumb_r) = pill_thumb_geometry(t, active);
@@ -799,7 +898,8 @@ mod tests {
 
     use super::{
         BubbleAlign, ab_tick_left_px, nearest_time_marker_label, pick_adjacent_marker,
-        pill_thumb_geometry, pill_track_radius, timeline_bubble_layout, timeline_ratios,
+        pill_thumb_geometry, pill_track_radius, preview_card_size, timeline_bubble_layout,
+        timeline_ratios,
     };
     use crate::theme::ThemeTokens;
 
@@ -905,5 +1005,17 @@ mod tests {
             Some((10.0, "A".into()))
         );
         assert_eq!(pick_adjacent_marker(&sorted, 10.2, false), None);
+    }
+
+    #[test]
+    fn preview_card_size_fits_aspect_ratio_and_clamps_narrow_windows() {
+        assert_eq!(preview_card_size(240, 135, 160., 90.), Some((160., 90.)));
+        assert_eq!(preview_card_size(240, 120, 160., 90.), Some((160., 80.)));
+        assert_eq!(preview_card_size(240, 426, 160., 90.), Some((51., 90.)));
+        assert_eq!(preview_card_size(240, 135, 112., 90.), Some((112., 63.)));
+        assert_eq!(preview_card_size(0, 135, 160., 90.), None);
+        assert_eq!(preview_card_size(240, -1, 160., 90.), None);
+        assert_eq!(preview_card_size(240, 135, 10., 90.), None);
+        assert_eq!(preview_card_size(240, 135, f32::NAN, 90.), None);
     }
 }

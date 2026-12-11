@@ -126,6 +126,8 @@ pub(super) struct ThemePalette {
     pub(super) danger: u32,
     pub(super) overlay: u32,
     pub(super) scrim: u32,
+    pub(super) timeline_track: u32,
+    pub(super) timeline_buffer: u32,
 }
 
 const DANGER_DEFAULT: u32 = 0xF05252FF;
@@ -145,6 +147,8 @@ pub(super) const GRAPHITE_PALETTE: ThemePalette = ThemePalette {
     danger: DANGER_DEFAULT,
     overlay: 0x15171AE6,
     scrim: 0x00000099,
+    timeline_track: 0x5A616CFF,
+    timeline_buffer: 0x78808CFF,
 };
 
 const OLED_PALETTE: ThemePalette = ThemePalette {
@@ -162,6 +166,8 @@ const OLED_PALETTE: ThemePalette = ThemePalette {
     danger: DANGER_DEFAULT,
     overlay: 0x08090BEB,
     scrim: 0x000000BB,
+    timeline_track: 0x4F5663FF,
+    timeline_buffer: 0x6E7787FF,
 };
 
 const STUDIO_PALETTE: ThemePalette = ThemePalette {
@@ -179,6 +185,8 @@ const STUDIO_PALETTE: ThemePalette = ThemePalette {
     danger: DANGER_DEFAULT,
     overlay: 0x1C1A18E6,
     scrim: 0x09080799,
+    timeline_track: 0x635D56FF,
+    timeline_buffer: 0x827B72FF,
 };
 
 const GLACIER_PALETTE: ThemePalette = ThemePalette {
@@ -196,6 +204,8 @@ const GLACIER_PALETTE: ThemePalette = ThemePalette {
     danger: DANGER_DEFAULT,
     overlay: 0x111620E6,
     scrim: 0x04070CA6,
+    timeline_track: 0x4D5E7AFF,
+    timeline_buffer: 0x6B7FA1FF,
 };
 
 pub(super) const DAYLIGHT_PALETTE: ThemePalette = ThemePalette {
@@ -213,6 +223,8 @@ pub(super) const DAYLIGHT_PALETTE: ThemePalette = ThemePalette {
     danger: 0xC81E1EFF,
     overlay: 0xFFFFFFEB,
     scrim: 0x0F172A66,
+    timeline_track: 0x919AA8FF,
+    timeline_buffer: 0x747E8FFF,
 };
 
 pub(super) const PAPER_PALETTE: ThemePalette = ThemePalette {
@@ -230,6 +242,8 @@ pub(super) const PAPER_PALETTE: ThemePalette = ThemePalette {
     danger: 0xC81E1EFF,
     overlay: 0xF8F6F1EB,
     scrim: 0x1E1B1866,
+    timeline_track: 0x968E82FF,
+    timeline_buffer: 0x787065FF,
 };
 
 impl ThemePalette {
@@ -419,8 +433,8 @@ impl ThemeTokens {
         let mut dock_bg = p.window_bg;
         let mut sidebar_bg = p.panel;
         let mut card_bg = p.window_bg;
-        let mut timeline_track = p.line;
-        let mut timeline_buffer = p.line_strong;
+        let mut timeline_track = p.timeline_track;
+        let mut timeline_buffer = p.timeline_buffer;
         let mut timeline_fill = p.accent;
         let mut timeline_ab = p.text;
         let mut timeline_marker = p.accent;
@@ -449,8 +463,16 @@ impl ThemeTokens {
             dock_bg = p.window_bg;
             sidebar_bg = p.panel;
             card_bg = p.window_bg;
-            timeline_track = p.line;
-            timeline_buffer = p.line_strong;
+            timeline_track = if spec.line.is_some() {
+                p.line
+            } else {
+                p.timeline_track
+            };
+            timeline_buffer = if spec.line_strong.is_some() {
+                p.line_strong
+            } else {
+                p.timeline_buffer
+            };
             timeline_fill = p.accent;
             timeline_ab = p.text;
             timeline_marker = p.accent;
@@ -691,6 +713,8 @@ mod tests {
         assert_eq!(with_empty.text_faint, base.text_faint);
         assert_eq!(with_empty.dock_bg, base.dock_bg);
         assert_eq!(with_empty.overlay, base.overlay);
+        assert_eq!(with_empty.timeline_track, base.timeline_track);
+        assert_eq!(with_empty.timeline_buffer, base.timeline_buffer);
     }
 
     #[test]

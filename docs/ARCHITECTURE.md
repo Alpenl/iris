@@ -210,7 +210,7 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 
 ## 6. 并发模型、线程清单与预算
 
-所有生产环境的 OS 线程均在 `crates/iris-base/src/rt/mod.rs` 中由 `ThreadRole` 集中登记，并通过 `spawn_thread` / `spawn_thread_named` 创建。`scripts/check-project.py` 在静态检查阶段禁止 `crates/iris-base/src/rt/mod.rs` 以外的生产代码直接调用 `std::thread::spawn` 或 `std::thread::Builder`；下表按 `AGENTS.md` §2 同步记录全部 21 类受管线程的名称、预算与回收所有权：
+所有生产环境的 OS 线程均在 `crates/iris-base/src/rt/mod.rs` 中由 `ThreadRole` 集中登记，并通过 `spawn_thread` / `spawn_thread_named` 创建。`scripts/check-project.py` 在静态检查阶段禁止 `crates/iris-base/src/rt/mod.rs` 以外的生产代码直接调用 `std::thread::spawn` 或 `std::thread::Builder`；下表按 `AGENTS.md` §2 同步记录全部 22 类受管线程的名称、预算与回收所有权：
 
 | `ThreadRole` | 线程名 / 前缀 | 局部上限 | 全局上限 | 超限与背压策略 | 生命周期与回收所有权 |
 |---|---|---|---|---|---|
@@ -235,6 +235,7 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 | `PluginRelayWorker` | `iris-v2-range` | 8 / 中继 | 32 | 超限或起线程失败立即回 `503 Busy` | 子 `CancelToken` 绑定回环 `TcpStream`，Range 结束或取消后递减活跃计数退出 |
 | `AppUpdater` | `iris-updater` | 1 | 1 | `WouldBlock` 合并重复检查与下载请求 | 后台检查或流式校验解压完成后自动退出；关窗时触发 `CancelToken` 中断在途下载 |
 | `PluginUpdater` | `iris-plugin-updater` | 1 / `WindowManager` | 1 | 应用级共享单实例串行执行安装拉取、社区目录与更新巡检，结果路由至发起窗口/MRU 窗口 | 按需启动执行 GitHub Release 清单解析与流式 `SHA-256` 校验，应用退出触发 `CancelToken` 中断退出 |
+| `VideoPreviewWorker` | `iris-video-preview` | 1 / `VideoPreviewService` | `VideoPreviewService` 数 | 单无头 `libmpv` 工作线程；悬停请求合并为最新槽位并抢占缩略图队列，缩略图待解队列与双 LRU 缓存均有界 | `VideoPreviewService::drop` 触发 `CancelToken` 与条件变量唤醒并同步 `join` |
 
 ### 统一取消与截止时间原语
 

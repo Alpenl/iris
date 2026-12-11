@@ -344,6 +344,20 @@ fn decode_thumbnail_fallback(path: &Path, max_dim: u32) -> Option<Arc<RenderImag
     Some(Arc::new(RenderImage::new([image::Frame::new(rgba)])))
 }
 
+/// Wraps a tightly-packed straight-BGRA pixel buffer (such as [`iris_core::player::PreviewFrame`])
+/// into a GPUI [`RenderImage`] without swapping channels.
+pub(crate) fn render_image_from_bgra(
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+) -> Option<Arc<RenderImage>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let buf = image::RgbaImage::from_raw(width, height, bgra)?;
+    Some(Arc::new(RenderImage::new([image::Frame::new(buf)])))
+}
+
 /// Network thumbnails never become native file paths or GPU-loaded URLs.
 pub(crate) fn decode_remote_thumbnail(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     if bytes.len() > 4 << 20 {
@@ -400,7 +414,7 @@ mod tests {
 
     use super::{
         ComInitAction, classify_com_init_hr, decode_remote_thumbnail, macos_cocoa_frame,
-        step_sleep_preventer_refcount, win32_outer_rect_for_client,
+        render_image_from_bgra, step_sleep_preventer_refcount, win32_outer_rect_for_client,
     };
 
     #[test]
@@ -579,5 +593,19 @@ mod tests {
             bot_px[0] > 220 && bot_px[2] < 30 && bot_px[3] == 255,
             "expected bottom pixel blue (BGRA), got {bot_px:?}"
         );
+    }
+
+    #[test]
+    fn render_image_from_bgra_preserves_channel_order_and_rejects_bad_buffers() {
+        assert!(render_image_from_bgra(0, 1, vec![]).is_none());
+        assert!(render_image_from_bgra(2, 2, vec![0; 12]).is_none());
+        let bgra = vec![
+            10, 20, 240, 255, // red-dominant BGRA pixel
+            240, 20, 10, 255, // blue-dominant BGRA pixel
+        ];
+        let img = render_image_from_bgra(2, 1, bgra.clone()).expect("valid 2x1 bgra");
+        let sz = img.size(0);
+        assert_eq!((i32::from(sz.width), i32::from(sz.height)), (2, 1));
+        assert_eq!(img.as_bytes(0).expect("bgra bytes"), bgra.as_slice());
     }
 }

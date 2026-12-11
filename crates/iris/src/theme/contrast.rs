@@ -59,8 +59,13 @@ pub(super) fn guard_plugin_palette(p: &mut ThemePalette) {
 
 #[cfg(test)]
 mod tests {
-    use super::{MIN_TEXT_CONTRAST, contrast, relative_luminance};
+    use gpui::rgba;
+    use iris_api::UiThemeSpec;
+
+    use super::{MIN_TEXT_CONTRAST, composite, contrast, relative_luminance};
     use crate::theme::{BUILTIN_THEMES, ThemeTokens};
+
+    const MIN_TIMELINE_TRACK_CONTRAST: f32 = 2.2;
 
     #[test]
     fn builtin_palettes_meet_wcag_aa_legibility_and_oled_surface_separation() {
@@ -152,5 +157,41 @@ mod tests {
             "oled hover/panel separation {:.2} < 1.12",
             contrast(oled.hover, oled.panel)
         );
+    }
+
+    #[test]
+    fn builtin_timeline_tracks_meet_high_contrast_and_preserve_plugin_override() {
+        for info in BUILTIN_THEMES {
+            let t = ThemeTokens::resolve(info.id, None);
+            let overlay_bg = composite(t.overlay, t.window_bg);
+            for (surface_name, bg) in [
+                ("window_bg", t.window_bg),
+                ("panel", t.panel),
+                ("overlay", overlay_bg),
+            ] {
+                let track_cr = contrast(t.timeline_track, bg);
+                assert!(
+                    track_cr >= MIN_TIMELINE_TRACK_CONTRAST,
+                    "{}: timeline_track contrast on {surface_name} {:.2} < {MIN_TIMELINE_TRACK_CONTRAST}",
+                    info.id,
+                    track_cr
+                );
+                let buf_cr = contrast(t.timeline_buffer, bg);
+                assert!(
+                    buf_cr > track_cr,
+                    "{}: timeline_buffer contrast on {surface_name} ({buf_cr:.2}) must exceed timeline_track ({track_cr:.2})",
+                    info.id
+                );
+            }
+        }
+
+        let spec = UiThemeSpec {
+            timeline_track: Some("#334455".into()),
+            timeline_buffer: Some("#667788".into()),
+            ..Default::default()
+        };
+        let overridden = ThemeTokens::resolve("graphite", Some(&spec));
+        assert_eq!(overridden.timeline_track, rgba(0x334455FF));
+        assert_eq!(overridden.timeline_buffer, rgba(0x667788FF));
     }
 }

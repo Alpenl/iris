@@ -201,6 +201,139 @@ pub(crate) unsafe fn decode_event(ev: &sys::mpv_event) -> Option<Event> {
     Some(event)
 }
 
+/// Decoded straight-BGRA video frame captured via `screenshot-raw`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawFrame {
+    pub width: u32,
+    pub height: u32,
+    pub stride: usize,
+    pub bgra: Vec<u8>,
+}
+
+/// # Safety
+/// `result` must be a valid mpv node returned by a successful `screenshot-raw` command.
+pub(crate) unsafe fn decode_raw_frame(result: &sys::mpv_node) -> crate::Result<RawFrame> {
+    const MAX_DIM: u32 = 16_384;
+    const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+    let err = |msg: &str| crate::Error {
+        code: sys::MPV_ERROR_INVALID_PARAMETER,
+        context: format!("screenshot-raw: {msg}"),
+    };
+
+    if result.format != sys::MPV_FORMAT_NODE_MAP {
+        return Err(err("result is not a node map"));
+    }
+    // SAFETY: `format == MPV_FORMAT_NODE_MAP` selects the `list` union field.
+    let list_ptr = unsafe { result.u.list };
+    if list_ptr.is_null() {
+        return Err(err("result map is null"));
+    }
+    // SAFETY: `list_ptr` is non-null and points to a valid `mpv_node_list`.
+    let list = unsafe { &*list_ptr };
+    let len = usize::try_from(list.num).map_err(|_| err("negative map length"))?;
+    if len == 0 || list.keys.is_null() || list.values.is_null() {
+        return Err(err("empty result map"));
+    }
+
+    let mut width_i64: Option<i64> = None;
+    let mut height_i64: Option<i64> = None;
+    let mut stride_i64: Option<i64> = None;
+    let mut format_str: Option<String> = None;
+    let mut byte_array: Option<*mut sys::mpv_byte_array> = None;
+
+    for i in 0..len {
+        // SAFETY: `keys` and `values` are non-null arrays of at least `len` elements.
+        let key_ptr = unsafe { *list.keys.add(i) };
+        if key_ptr.is_null() {
+            continue;
+        }
+        // SAFETY: `key_ptr` is non-null and NUL-terminated; `values.add(i)` is in bounds.
+        let key = unsafe { CStr::from_ptr(key_ptr) }.to_bytes();
+        let value = unsafe { &*list.values.add(i) };
+        match (key, value.format) {
+            (b"w", sys::MPV_FORMAT_INT64) => width_i64 = Some(unsafe { value.u.int64 }),
+            (b"h", sys::MPV_FORMAT_INT64) => height_i64 = Some(unsafe { value.u.int64 }),
+            (b"stride", sys::MPV_FORMAT_INT64) => stride_i64 = Some(unsafe { value.u.int64 }),
+            (b"format", sys::MPV_FORMAT_STRING) => {
+                format_str = Some(unsafe { lossy(value.u.string) });
+            }
+            (b"data", sys::MPV_FORMAT_BYTE_ARRAY) => {
+                byte_array = Some(unsafe { value.u.ba });
+            }
+            _ => {}
+        }
+    }
+
+    let width = width_i64
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0 && v <= MAX_DIM)
+        .ok_or_else(|| err("missing or out-of-range width"))?;
+    let height = height_i64
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0 && v <= MAX_DIM)
+        .ok_or_else(|| err("missing or out-of-range height"))?;
+    let src_stride = stride_i64
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| err("missing or invalid stride"))?;
+    let fmt = format_str.as_deref().ok_or_else(|| err("missing format"))?;
+    let force_opaque = match fmt {
+        "bgr0" => true,
+        "bgra" => false,
+        other => {
+            return Err(crate::Error {
+                code: sys::MPV_ERROR_INVALID_PARAMETER,
+                context: format!("screenshot-raw: unsupported pixel format {other}"),
+            });
+        }
+    };
+
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| err("row byte overflow"))?;
+    if src_stride < row_bytes {
+        return Err(err("stride smaller than row width"));
+    }
+    let out_bytes = row_bytes
+        .checked_mul(height as usize)
+        .filter(|&n| n <= MAX_BYTES)
+        .ok_or_else(|| err("frame exceeds byte cap"))?;
+    let min_src_bytes = src_stride
+        .checked_mul((height as usize).saturating_sub(1))
+        .and_then(|n| n.checked_add(row_bytes))
+        .ok_or_else(|| err("source byte size overflow"))?;
+
+    let ba_ptr = byte_array.ok_or_else(|| err("missing data byte array"))?;
+    if ba_ptr.is_null() {
+        return Err(err("null data byte array"));
+    }
+    // SAFETY: `ba_ptr` is a valid non-null `mpv_byte_array` owned by `result`.
+    let ba = unsafe { &*ba_ptr };
+    if ba.data.is_null() || ba.size < min_src_bytes {
+        return Err(err("byte array data is null or truncated"));
+    }
+
+    // SAFETY: `ba.data` is valid for `ba.size >= min_src_bytes` bytes while `result` is live.
+    let src = unsafe { std::slice::from_raw_parts(ba.data.cast::<u8>(), ba.size) };
+    let mut bgra = Vec::with_capacity(out_bytes);
+    for y in 0..(height as usize) {
+        let start = y * src_stride;
+        bgra.extend_from_slice(&src[start..start + row_bytes]);
+    }
+    if force_opaque {
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px[3] = 0xFF;
+        }
+    }
+
+    Ok(RawFrame {
+        width,
+        height,
+        stride: row_bytes,
+        bgra,
+    })
+}
+
 /// # Safety
 /// `result` must be a valid mpv node returned by a successful command.
 pub(crate) unsafe fn load_entry_id(result: &sys::mpv_node) -> Option<i64> {
@@ -278,7 +411,7 @@ mod tests {
 
     use crate::sys;
 
-    use super::{EndReason, Event, Value, decode_event, load_entry_id};
+    use super::{EndReason, Event, Value, decode_event, decode_raw_frame, load_entry_id};
 
     #[test]
     fn decode_event_guards_null_data_pointers() {
@@ -449,5 +582,120 @@ mod tests {
             format: sys::MPV_FORMAT_NODE_MAP,
         };
         assert_eq!(unsafe { load_entry_id(&node) }, Some(77));
+    }
+
+    #[test]
+    fn decode_raw_frame_strips_row_padding_forces_bgr0_alpha_and_guards_malformed_nodes() {
+        let non_map = sys::mpv_node {
+            u: sys::mpv_node_u { int64: 0 },
+            format: sys::MPV_FORMAT_INT64,
+        };
+        assert!(unsafe { decode_raw_frame(&non_map) }.is_err());
+
+        // 2x2 bgr0 with 12-byte stride (4 bytes row padding) and zeroed alpha bytes.
+        let mut raw_pixels: Vec<u8> = vec![
+            10, 20, 30, 0, 40, 50, 60, 0, 99, 99, 99, 99, // row 0 + padding
+            70, 80, 90, 0, 100, 110, 120, 0, 88, 88, 88, 88, // row 1 + padding
+        ];
+        let mut ba = sys::mpv_byte_array {
+            data: raw_pixels.as_mut_ptr().cast(),
+            size: raw_pixels.len(),
+        };
+        let fmt = CString::new("bgr0").unwrap();
+        let k_w = CString::new("w").unwrap();
+        let k_h = CString::new("h").unwrap();
+        let k_stride = CString::new("stride").unwrap();
+        let k_fmt = CString::new("format").unwrap();
+        let k_data = CString::new("data").unwrap();
+        let mut keys = [
+            k_w.as_ptr().cast_mut(),
+            k_h.as_ptr().cast_mut(),
+            k_stride.as_ptr().cast_mut(),
+            k_fmt.as_ptr().cast_mut(),
+            k_data.as_ptr().cast_mut(),
+        ];
+        let mut values = [
+            sys::mpv_node {
+                u: sys::mpv_node_u { int64: 2 },
+                format: sys::MPV_FORMAT_INT64,
+            },
+            sys::mpv_node {
+                u: sys::mpv_node_u { int64: 2 },
+                format: sys::MPV_FORMAT_INT64,
+            },
+            sys::mpv_node {
+                u: sys::mpv_node_u { int64: 12 },
+                format: sys::MPV_FORMAT_INT64,
+            },
+            sys::mpv_node {
+                u: sys::mpv_node_u {
+                    string: fmt.as_ptr().cast_mut(),
+                },
+                format: sys::MPV_FORMAT_STRING,
+            },
+            sys::mpv_node {
+                u: sys::mpv_node_u { ba: &raw mut ba },
+                format: sys::MPV_FORMAT_BYTE_ARRAY,
+            },
+        ];
+        let mut list = sys::mpv_node_list {
+            num: 5,
+            values: values.as_mut_ptr(),
+            keys: keys.as_mut_ptr(),
+        };
+        let node = sys::mpv_node {
+            u: sys::mpv_node_u {
+                list: &raw mut list,
+            },
+            format: sys::MPV_FORMAT_NODE_MAP,
+        };
+        let frame = unsafe { decode_raw_frame(&node) }.expect("valid padded bgr0 frame");
+        assert_eq!(frame.width, 2);
+        assert_eq!(frame.height, 2);
+        assert_eq!(frame.stride, 8);
+        assert_eq!(
+            frame.bgra,
+            vec![
+                10, 20, 30, 255, 40, 50, 60, 255, // row 0 opaque
+                70, 80, 90, 255, 100, 110, 120, 255, // row 1 opaque
+            ]
+        );
+
+        // Truncated byte array must be rejected.
+        let mut short_ba = sys::mpv_byte_array {
+            data: raw_pixels.as_mut_ptr().cast(),
+            size: 10,
+        };
+        let mut short_values = values;
+        short_values[4].u.ba = &raw mut short_ba;
+        let mut short_list = sys::mpv_node_list {
+            num: 5,
+            values: short_values.as_mut_ptr(),
+            keys: keys.as_mut_ptr(),
+        };
+        let short_node = sys::mpv_node {
+            u: sys::mpv_node_u {
+                list: &raw mut short_list,
+            },
+            format: sys::MPV_FORMAT_NODE_MAP,
+        };
+        assert!(unsafe { decode_raw_frame(&short_node) }.is_err());
+
+        // Unsupported pixel format must be rejected.
+        let bad_fmt = CString::new("rgb24").unwrap();
+        let mut bad_values = values;
+        bad_values[3].u.string = bad_fmt.as_ptr().cast_mut();
+        let mut bad_list = sys::mpv_node_list {
+            num: 5,
+            values: bad_values.as_mut_ptr(),
+            keys: keys.as_mut_ptr(),
+        };
+        let bad_node = sys::mpv_node {
+            u: sys::mpv_node_u {
+                list: &raw mut bad_list,
+            },
+            format: sys::MPV_FORMAT_NODE_MAP,
+        };
+        assert!(unsafe { decode_raw_frame(&bad_node) }.is_err());
     }
 }
