@@ -6,6 +6,40 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.30] — 2026-12-11
+
+### Added
+- **Privacy Mode & OS Recent Documents Suppression (PR #221)**:
+  - Added a persistent `privacy_mode` setting and command palette / titlebar / Settings toggle that hides recent playback history in Browse Home and empty-viewport cards without mutating on-disk records, skips writing recent/resume history while enabled, and clears/suppresses macOS `NSDocumentController` and Windows Shell Jump List (`SHAddToRecentDocs`) entries.
+- **High-Contrast Timeline Track, Seekbar Video Preview & Local Video Thumbnails (PR #223)**:
+  - Raised timeline track contrast across built-in themes and added a headless `libmpv` `VideoPreviewService` (`VideoPreviewWorker`) powering live seekbar hover frame previews and bounded local video cover thumbnails in the sidebar, plus Windows file-association error localization.
+- **WebDAV Servers as Top-Level Locations, Inline Form with Live Probe & Error Recovery (PR #226)**:
+  - Promoted configurable/removable remote servers (such as WebDAV connections) to top-level entries in Browse Home 「位置」 with live connection health dots, an inline server configuration form with live WebDAV endpoint/auth probing, and actionable inline error recovery (`UpdateCredentials` / `EditSettings` / `Retry`).
+- **Sidebar Phase 3 Responsive Drawer, Narrow/Compact Layouts & Playlist Polish (PR #224)**:
+  - Completed Phase 3 of the two-page sidebar redesign: collapsed multi-tab source bars into a dropdown on narrow widths, refined compact header metrics and bottom/floating drawer behavior, and added watched-episode dimming using `Store::watched_ratio` and playlist anchors.
+- **Double-Click / Middle-Click "Open File" Action (PR #227)**:
+  - Added `MouseAction::OpenFile` (`open_file`) and `PointerCommand::OpenFile` so users can bind video double-click or middle-click to open the file picker in Settings.
+- **Release-Build Plugin Developer Mode (PR #225)**:
+  - Moved local plugin directory sideloading and hot reload out of `devtools`-only builds behind a default-off `plugin_developer_mode` setting (`设置 → 插件 → 发现`), preserving standard permission review on install and capability expansion.
+- **`iris-api` & `iris-plugin-sdk` Crates.io Publishing & Trusted Publishing (PR #220, PR #229)**:
+  - Enabled crates.io publishing (`publish = true`, metadata, and READMEs) for `iris-api` and `iris-plugin-sdk` with an automated `plugin-sdk-publish.yml` workflow authenticated via GitHub OIDC Trusted Publishing.
+
+### Changed
+- **Community Plugin Directory Decoupled from `iris-plugins` Org Ownership (PR #216)**:
+  - Removed `PLUGIN_REGISTRY_ORG` owner filtering so community plugins hosted in any GitHub repository can be listed via `iris-plugins/.github/registry.json` PR review while keeping identical SHA-256 and permission review checks.
+- **Async HLS Probe Offloaded from `MpvEventPump` (PR #218)**:
+  - Offloaded `on_load` HLS manifest probing onto a bounded `HlsProbeWorker` thread pool with dual `CancelToken` cancellation so slow/stalled remote probes can never block `MpvEventPump` or `mpv_hook_continue` shutdown draining.
+- **Windows x64 Live-Window QA Verification Record (PR #228)**:
+  - Recorded `v0.0.29` Windows x64 live-window QA results in `docs/TESTING.md`.
+
+### Fixed
+- **MKV Embedded Zlib-Compressed Subtitles (PR #219)**:
+  - Enabled `-Dzlib=enabled` (and enforced `#define HAVE_ZLIB 1`) in `scripts/release/build-media.py` for LGPL `libmpv` builds and added runtime `demuxer=lavf` fallback so zlib-compressed MKV subtitle tracks load reliably on Windows and macOS.
+- **Request-Scoped Public HTTPS 302 Redirects for Confirmed Plugin Origins (PR #222)**:
+  - Allowed confirmed plugin origins (such as WebDAV servers redirecting downloads to CDN object storage) to follow request-scoped public HTTPS 302 redirects while maintaining strict SSRF/private-network protections and sensitive-header stripping.
+
+---
+
 ## [v0.0.29] — 2026-12-11
 
 ### Added
