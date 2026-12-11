@@ -74,10 +74,8 @@ pub(super) fn render_plugin_toolbar_slot(
             .or_else(|| {
                 (btn.icon.is_some() && compact).then(|| crate::assets::icon_path(Icon::Puzzle))
             });
+        // `accent` tints the glyph; an orange frame on top read as a pressed primary button.
         let base = ghost(stable_id, hi, t)
-            .when(btn.accent, |d| {
-                d.border_1().border_color(custom_col.unwrap_or(t.accent))
-            })
             .tooltip(tip(tip_lbl, None))
             .on_click(model_listener(model, move |this, _, w, cx| {
                 this.invoke_plugin_action(&pid, &act, w, cx);
@@ -119,8 +117,6 @@ pub(super) fn render_plugin_toolbar_slot(
             cx,
         )
         .whitespace_nowrap()
-        .border_1()
-        .border_color(if pop_open { t.accent } else { t.line_strong })
         .when(pop_open, |d| d.bg(t.selected).text_color(t.accent))
         .tooltip(tip(
             loc.pick("更多插件工具栏操作", "More Plugin Toolbar Actions"),

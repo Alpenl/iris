@@ -259,7 +259,16 @@ pub(super) fn render_empty_state(
             .into_any_element();
     }
     let privacy_mode = m.settings().privacy_mode;
-    let recents = m.app.browse_home_recent_items(6);
+    // The docked 浏览 home already lists the same history as 继续观看; don't repeat it here.
+    let sidebar_lists_recents = m.docked_sidebar_open()
+        && m.app.sidebar_mode() == SidebarMode::Browse
+        && m.effective_browse_page() == BrowsePage::Home
+        && !m.catalog_ui.recent_history_collapsed;
+    let recents = if sidebar_lists_recents {
+        Vec::new()
+    } else {
+        m.app.browse_home_recent_items(6)
+    };
     let split_open = !cx.can_select_mixed_files_and_dirs();
     let open_local_key = m.key_hint("open_file");
     let open_folder_key = if split_open {
@@ -527,7 +536,7 @@ pub(super) fn render_empty_state(
                                                 div()
                                                     .text_size(t.text_sm)
                                                     .text_color(t.text_dim)
-                                                    .child(loc.pick("最近打开", "Recent")),
+                                                    .child(loc.pick("继续观看", "Continue Watching")),
                                             )
                                             .child(
                                                 div()

@@ -482,7 +482,7 @@ pub(in crate::ui) fn visible_status_badge_limit(norm_width: f32) -> usize {
     }
 }
 
-/// Width-responsive visible toolbar button budget (`4` / `8` / `12`) for a 1.0×-normalized dock width.
+/// Width-responsive visible toolbar button budget (`2` / `4` / `8` / `12`) for a 1.0×-normalized dock width.
 pub(in crate::ui) fn visible_toolbar_limit(norm_width: f32) -> usize {
     let w = if norm_width.is_finite() {
         norm_width.max(0.)
@@ -490,13 +490,16 @@ pub(in crate::ui) fn visible_toolbar_limit(norm_width: f32) -> usize {
         0.
     };
     // A 900-wide dock already carries transport, status, quality, audio, speed, volume,
-    // favorite and More/Fullscreen; eight plugin buttons there pushed Fullscreen off-screen.
-    if w >= 1440. {
+    // favorite and More/Fullscreen; four plugin buttons plus `+N` there still pushed
+    // More/Fullscreen off-screen, and eight at 1120 left no slack.
+    if w >= 1760. {
         12
-    } else if w >= 1120. {
+    } else if w >= 1440. {
         8
-    } else {
+    } else if w >= 1120. {
         4
+    } else {
+        2
     }
 }
 
@@ -781,11 +784,8 @@ pub(in crate::ui) fn render_plugin_status_slot(
                     .as_ref()
                     .map(|c| resolve_overlay_color(c, 1.0, t));
                 let dot_col = custom_col.or_else(|| badge.accent.then_some(t.accent));
-                let border_col = custom_col.unwrap_or(if badge.accent {
-                    t.accent
-                } else {
-                    t.line_strong
-                });
+                // The dot already marks `accent`; an orange frame too made every badge shout.
+                let border_col = custom_col.unwrap_or(t.line_strong);
                 let text_col =
                     custom_col.unwrap_or(if badge.accent { t.text } else { t.text_muted });
                 let tip_str = badge.tooltip.clone().unwrap_or_else(|| {
@@ -1713,14 +1713,15 @@ mod tests {
         assert_eq!(visible_status_badge_limit(1280.), 6);
         assert_eq!(visible_status_badge_limit(1920.), 6);
 
-        assert_eq!(visible_toolbar_limit(f32::NAN), 4);
-        assert_eq!(visible_toolbar_limit(-100.), 4);
-        assert_eq!(visible_toolbar_limit(893.), 4);
-        assert_eq!(visible_toolbar_limit(1119.9), 4);
-        assert_eq!(visible_toolbar_limit(1120.), 8);
-        assert_eq!(visible_toolbar_limit(1439.9), 8);
-        assert_eq!(visible_toolbar_limit(1440.), 12);
-        assert_eq!(visible_toolbar_limit(1920.), 12);
+        assert_eq!(visible_toolbar_limit(f32::NAN), 2);
+        assert_eq!(visible_toolbar_limit(-100.), 2);
+        assert_eq!(visible_toolbar_limit(893.), 2);
+        assert_eq!(visible_toolbar_limit(1119.9), 2);
+        assert_eq!(visible_toolbar_limit(1120.), 4);
+        assert_eq!(visible_toolbar_limit(1439.9), 4);
+        assert_eq!(visible_toolbar_limit(1440.), 8);
+        assert_eq!(visible_toolbar_limit(1759.9), 8);
+        assert_eq!(visible_toolbar_limit(1760.), 12);
         assert_eq!(status_badge_label_max_w(true, 1.0), 110.);
         assert_eq!(status_badge_label_max_w(false, 1.0), 136.);
         assert_eq!(status_badge_label_max_w(true, 1.35), 149.);
