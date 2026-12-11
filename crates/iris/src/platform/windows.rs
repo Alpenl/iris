@@ -1196,7 +1196,7 @@ pub(crate) fn prepare_set_window_bounds(
     let scale = window.scale_factor().max(0.5);
     Some(Box::new(move || unsafe {
         let hwnd = HWND(handle as *mut _);
-        if !IsWindow(Some(hwnd)).as_bool() {
+        if !IsWindow(Some(hwnd)).as_bool() || IsIconic(hwnd).as_bool() {
             return;
         }
         let is_fs = WIN_PINCH_STATES

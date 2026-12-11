@@ -14,10 +14,10 @@
 //!   platform-level checks (Mach-O + `codesign --verify --deep --strict` on macOS,
 //!   PE `MZ` header on Windows).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 use ring::digest::{Context as ShaContext, SHA256, digest};
@@ -27,6 +27,7 @@ use super::manifest::normalize_sha256_hex;
 use super::{MAX_EXTRACTED_BYTES, MAX_ZIP_ENTRIES, StageError, validate_relative_zip_path};
 
 pub const DELTA_MANIFEST_SCHEMA: u32 = 1;
+pub(super) const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
 const DELTA_MANIFEST_MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PATCH_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const CTRL_RECORD_BYTES: usize = 16;
@@ -357,13 +358,16 @@ pub(super) fn reconstruct_from_delta_zip(
         deleted_clean.push(clean);
     }
 
-    let target_root = out_root.join(expected.root_dir);
-    fs::create_dir_all(&target_root).context("failed to create reconstructed target root")?;
-
     let mut seen_paths = HashSet::with_capacity(doc.entries.len());
-    let mut written_total: u64 = 0;
-    let mut io_buf = vec![0u8; 256 * 1024];
+    let mut file_paths = HashSet::with_capacity(doc.entries.len());
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut symlink_map: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut planned_files = Vec::with_capacity(doc.entries.len());
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut planned_symlinks: Vec<(String, PathBuf, PathBuf)> = Vec::new();
 
+    // Pre-scan all entries before touching disk: reject duplicates, reserved uninstaller
+    // overwrites, escaping/chained symlinks, and any entry traversing a file or symlink ancestor.
     for entry in &doc.entries {
         let rel_posix = normalize_manifest_rel_path(entry.raw_path())?;
         if is_reserved_uninstaller_path(&rel_posix) {
@@ -379,6 +383,45 @@ pub(super) fn reconstruct_from_delta_zip(
             .into());
         }
         let rel = validate_relative_zip_path(&rel_posix)?;
+        match entry {
+            DeltaEntry::Symlink { link_target, .. } => {
+                let target_rel = validate_relative_symlink_target_portable(&rel, link_target)?;
+                #[cfg(not(unix))]
+                {
+                    let _ = target_rel;
+                    return Err(StageError::InvalidArchive(format!(
+                        "symlink entry not supported on this platform: {rel_posix}"
+                    ))
+                    .into());
+                }
+                #[cfg(unix)]
+                {
+                    symlink_map.insert(rel.clone(), target_rel.clone());
+                    planned_symlinks.push((rel_posix, rel, target_rel));
+                }
+            }
+            DeltaEntry::Copy { .. } | DeltaEntry::Patch { .. } | DeltaEntry::Replace { .. } => {
+                file_paths.insert(rel.clone());
+                planned_files.push((rel_posix, rel, entry));
+            }
+        }
+    }
+    check_no_file_or_symlink_ancestors(
+        file_paths.iter().chain(symlink_map.keys()),
+        &symlink_map,
+        &file_paths,
+    )?;
+    validate_symlink_chains(&symlink_map)?;
+
+    let target_root = out_root.join(expected.root_dir);
+    fs::create_dir_all(&target_root).context("failed to create reconstructed target root")?;
+
+    let mut written_total: u64 = 0;
+    let mut io_buf = vec![0u8; 256 * 1024];
+
+    // Pass 1: reconstruct all regular files before creating any symlinks.
+    for (rel_posix, rel, entry) in planned_files {
+        ensure_no_symlink_ancestors(&target_root, &rel)?;
         let dest = target_root.join(&rel);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
@@ -498,22 +541,27 @@ pub(super) fn reconstruct_from_delta_zip(
                 )?;
                 apply_unix_mode(&dest, *mode);
             }
-            DeltaEntry::Symlink { link_target, .. } => {
-                #[cfg(unix)]
-                {
-                    let target_rel = super::validate_relative_symlink_target(&rel, link_target)?;
-                    std::os::unix::fs::symlink(target_rel, &dest)?;
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = link_target;
-                    return Err(StageError::InvalidArchive(format!(
-                        "symlink entry not supported on this platform: {rel_posix}"
-                    ))
-                    .into());
-                }
-            }
+            DeltaEntry::Symlink { .. } => unreachable!("symlinks handled in pass 2"),
         }
+    }
+
+    // Pass 2: create validated symlinks after all regular files are in place.
+    for (rel_posix, rel, target_rel) in planned_symlinks {
+        ensure_no_symlink_ancestors(&target_root, &rel)?;
+        let dest = target_root.join(&rel);
+        if fs::symlink_metadata(&dest).is_ok() {
+            return Err(StageError::InvalidArchive(format!(
+                "symlink destination already exists: {rel_posix}"
+            ))
+            .into());
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target_rel, &dest)?;
+        #[cfg(not(unix))]
+        let _ = target_rel;
     }
 
     Ok(deleted_clean)
@@ -774,4 +822,155 @@ pub(super) fn sanitize_delete_rel_path(raw: &str) -> Option<PathBuf> {
         return None;
     }
     validate_relative_zip_path(&norm).ok()
+}
+
+pub(super) fn validate_relative_symlink_target_portable(
+    entry_rel: &Path,
+    raw_target: &str,
+) -> Result<PathBuf> {
+    if raw_target.len() as u64 > MAX_SYMLINK_TARGET_BYTES {
+        return Err(StageError::InvalidArchive(
+            "ZIP symlink target exceeds 4096 byte limit".into(),
+        )
+        .into());
+    }
+    #[cfg(unix)]
+    {
+        super::validate_relative_symlink_target(entry_rel, raw_target)
+    }
+    #[cfg(not(unix))]
+    {
+        if raw_target.is_empty()
+            || raw_target.contains('\0')
+            || raw_target.contains('\\')
+            || raw_target.starts_with('/')
+            || Path::new(raw_target).is_absolute()
+        {
+            return Err(
+                StageError::InvalidArchive(format!("unsafe symlink target: {raw_target}")).into(),
+            );
+        }
+        let mut resolved = entry_rel.parent().unwrap_or(Path::new("")).to_path_buf();
+        for comp in Path::new(raw_target).components() {
+            match comp {
+                Component::Normal(seg) => resolved.push(seg),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !resolved.pop() {
+                        return Err(StageError::InvalidArchive(format!(
+                            "symlink escapes extraction root: {raw_target}"
+                        ))
+                        .into());
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    return Err(StageError::InvalidArchive(format!(
+                        "invalid symlink target prefix: {raw_target}"
+                    ))
+                    .into());
+                }
+            }
+        }
+        Ok(PathBuf::from(raw_target))
+    }
+}
+
+pub(super) fn check_no_file_or_symlink_ancestors<'a>(
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+    symlink_paths: &HashMap<PathBuf, PathBuf>,
+    file_paths: &HashSet<PathBuf>,
+) -> Result<()> {
+    for path in paths {
+        for anc in path.ancestors().skip(1) {
+            if anc.as_os_str().is_empty() {
+                break;
+            }
+            if symlink_paths.contains_key(anc) {
+                return Err(StageError::InvalidArchive(format!(
+                    "archive entry traverses symlinked ancestor: {}",
+                    path.display()
+                ))
+                .into());
+            }
+            if file_paths.contains(anc) {
+                return Err(StageError::InvalidArchive(format!(
+                    "archive entry traverses regular file ancestor: {}",
+                    path.display()
+                ))
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_symlink_chains(symlink_map: &HashMap<PathBuf, PathBuf>) -> Result<()> {
+    fn resolve(
+        base_dir: &Path,
+        target: &Path,
+        symlink_map: &HashMap<PathBuf, PathBuf>,
+        depth: usize,
+    ) -> Result<PathBuf> {
+        const MAX_SYMLINK_DEPTH: usize = 16;
+        if depth > MAX_SYMLINK_DEPTH {
+            return Err(StageError::InvalidArchive(
+                "symlink chain exceeds maximum resolution depth".into(),
+            )
+            .into());
+        }
+        let mut cur = base_dir.to_path_buf();
+        for comp in target.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    cur.push(seg);
+                    if let Some(next_target) = symlink_map.get(&cur) {
+                        let parent = cur.parent().unwrap_or(Path::new(""));
+                        cur = resolve(parent, next_target, symlink_map, depth + 1)?;
+                    }
+                }
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !cur.pop() {
+                        return Err(StageError::InvalidArchive(
+                            "chained symlink escapes extraction root".into(),
+                        )
+                        .into());
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    return Err(StageError::InvalidArchive(
+                        "invalid symlink target component".into(),
+                    )
+                    .into());
+                }
+            }
+        }
+        Ok(cur)
+    }
+
+    for (entry_rel, target) in symlink_map {
+        let base_dir = entry_rel.parent().unwrap_or(Path::new(""));
+        resolve(base_dir, target, symlink_map, 0)?;
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_no_symlink_ancestors(root: &Path, rel: &Path) -> Result<()> {
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(StageError::InvalidArchive(format!(
+                    "path traverses symlinked component: {}",
+                    rel.display()
+                ))
+                .into());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
 }

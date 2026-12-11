@@ -13,7 +13,7 @@ use zip::write::SimpleFileOptions;
 
 use super::apply::{
     InstallTargetKind, cleanup_stale_updates, extract_zip_pure_rust, find_enclosing_mac_app_bundle,
-    inspect_exe_install_target,
+    inspect_exe_install_target, preflight_zip_entries,
 };
 use super::manifest::{
     LatestManifestAsset, LatestManifestDoc, PlatformTarget, parse_trusted_update_url,
@@ -2057,9 +2057,15 @@ fn macos_swap_helper_bumps_replaced_bundle_mtime() {
     let stage = dir.join("updates/v2");
     let payload = stage.join("extracted/Iris.app");
     std::fs::create_dir_all(&target).unwrap();
-    std::fs::create_dir_all(&payload).unwrap();
+    std::fs::create_dir_all(payload.join("Contents/MacOS")).unwrap();
     std::fs::write(target.join("ver"), "old").unwrap();
     std::fs::write(payload.join("ver"), "new").unwrap();
+    let payload_bin = payload.join("Contents/MacOS/iris");
+    std::fs::write(&payload_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&payload_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     // Backdate staged bundle mtime (simulating ditto -x -k preserving older CI zip mtime).
     if std::path::Path::new("/usr/bin/touch").is_file() {
@@ -2089,4 +2095,361 @@ fn macos_swap_helper_bumps_replaced_bundle_mtime() {
             "expected replaced bundle mtime ({replaced_mtime:?}) > backdated staged mtime ({staged_mtime:?})"
         );
     }
+}
+
+#[test]
+fn macos_and_windows_swap_scripts_enforce_safety_invariants() {
+    let mac = super::apply::MACOS_SWAP_SCRIPT;
+    let ditto_pos = mac
+        .find("/usr/bin/ditto \"$STAGED_APP\" \"$STAGE_LOCAL\"")
+        .expect("macOS swap script must have ditto cross-FS fallback");
+    let cp_pos = mac
+        .find("cp -Rp \"$STAGED_APP\" \"$STAGE_LOCAL\"")
+        .expect("macOS swap script must have cp -Rp cross-FS fallback");
+    let exec_check_pos = mac
+        .find("[ -x \"$STAGE_LOCAL/Contents/MacOS/iris\" ]")
+        .expect("macOS swap script must assert executable binary before swapping TARGET_APP");
+    let backup_move_pos = mac
+        .find("mv \"$TARGET_APP\" \"$BACKUP_APP\"")
+        .expect("macOS swap script must move TARGET_APP to BACKUP_APP");
+
+    // Both ditto and cp -Rp fallbacks must clean STAGE_LOCAL first to prevent nested Iris.app/Iris.app.
+    assert!(
+        mac[..ditto_pos].contains("rm -rf \"$STAGE_LOCAL\" && "),
+        "rm -rf \"$STAGE_LOCAL\" must precede ditto fallback"
+    );
+    assert!(
+        mac[ditto_pos..cp_pos].contains("rm -rf \"$STAGE_LOCAL\""),
+        "rm -rf \"$STAGE_LOCAL\" must precede cp -Rp fallback"
+    );
+    assert!(
+        cp_pos < exec_check_pos && exec_check_pos < backup_move_pos,
+        "executable check must run after staging and before moving TARGET_APP to BACKUP_APP"
+    );
+    let swap_move_pos = mac
+        .find("if mv \"$STAGE_LOCAL\" \"$TARGET_APP\"")
+        .expect("macOS swap script must move STAGE_LOCAL into TARGET_APP");
+    assert!(
+        mac[backup_move_pos..swap_move_pos].contains("rm -rf \"$STAGE_LOCAL\""),
+        "failed TARGET_APP backup must clean up STAGE_LOCAL"
+    );
+
+    let win = super::apply::WINDOWS_SWAP_PS1;
+    assert!(
+        !win.contains('"'),
+        "WINDOWS_SWAP_PS1 must contain zero literal double quotes"
+    );
+    assert!(
+        win.contains("$rollbackOk = $true"),
+        "WINDOWS_SWAP_PS1 must track rollback completeness"
+    );
+    assert!(
+        win.contains("function Move-DirWithRetry"),
+        "WINDOWS_SWAP_PS1 must retry rollback directory moves"
+    );
+    assert!(
+        win.contains("function Remove-EmptyDirs"),
+        "WINDOWS_SWAP_PS1 must clear empty leftover dirs before restoring dir_bak"
+    );
+    assert!(
+        win.contains("if ($rollbackOk)")
+            && win.contains("Rollback incomplete; original backup preserved at:"),
+        "WINDOWS_SWAP_PS1 must preserve backupDir and log its path when rollback is incomplete"
+    );
+    assert!(
+        win.contains("($_.Exception.HResult -band 0xFFFF) -eq 17")
+            && win.contains(".iris-vol-probe-"),
+        "WINDOWS_SWAP_PS1 must probe same-volume moves and fall back on ERROR_NOT_SAME_DEVICE"
+    );
+    let inno_gate_pos = win
+        .find("$isInnoDir = [System.IO.File]::Exists([System.IO.Path]::Combine($env:IRIS_UPD_DST, 'unins000.exe'))")
+        .expect("WINDOWS_SWAP_PS1 must gate Inno Uninstall registry update on unins000.exe/unins001.exe");
+    let reg_update_pos = win
+        .find("Set-ItemProperty -LiteralPath $uninstKey -Name 'DisplayVersion'")
+        .expect("WINDOWS_SWAP_PS1 must update DisplayVersion for Inno dir_delta");
+    assert!(inno_gate_pos < reg_update_pos);
+    assert!(win.contains("unins001.exe"));
+    assert!(win.contains("InstallLocation"));
+}
+
+#[cfg(unix)]
+#[test]
+fn macos_swap_aborts_before_touching_target_when_staged_binary_missing() {
+    let dir = TestDir::new("swap-missing-bin");
+    let target = dir.join("Iris.app");
+    let stage = dir.join("updates/v2");
+    let payload = stage.join("extracted/Iris.app");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::create_dir_all(&payload).unwrap();
+    std::fs::write(target.join("ver"), "old").unwrap();
+    std::fs::write(payload.join("ver"), "broken").unwrap();
+
+    let output = super::apply::macos_swap_command(999_999_999, &target, &payload, &stage, false, 3)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(std::fs::read_to_string(target.join("ver")).unwrap(), "old");
+    for entry in std::fs::read_dir(&*dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.contains(".new.") && !name.contains(".old."), "{name}");
+    }
+}
+
+#[test]
+fn zip_preflight_extraction_and_delta_reject_malicious_symlinks_and_duplicates() {
+    use super::delta::{DeltaReconstructExpectation, reconstruct_from_delta_zip};
+    use super::{
+        DELTA_MANIFEST_SCHEMA, DeltaEntry, DeltaManifestDoc, compute_canonical_tree_sha256,
+    };
+
+    let dir = TestDir::new("symlink-sec");
+
+    // 1. Escaping symlink inside ZIP rejected by preflight_zip_entries AND extract_zip_pure_rust.
+    let escape_zip = dir.join("escape-link.zip");
+    {
+        let f = std::fs::File::create(&escape_zip).unwrap();
+        let mut w = zip::ZipWriter::new(f);
+        w.add_symlink(
+            "Iris.app/link",
+            "../../etc/passwd",
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
+        w.finish().unwrap();
+    }
+    assert!(preflight_zip_entries(&escape_zip, true).is_err());
+    assert!(extract_zip_pure_rust(&escape_zip, &dir.join("out-escape")).is_err());
+
+    // 2. Symlink directory followed by child entry through that symlink rejected before creating files.
+    let ancestor_zip = dir.join("ancestor-link.zip");
+    {
+        let f = std::fs::File::create(&ancestor_zip).unwrap();
+        let mut w = zip::ZipWriter::new(f);
+        w.add_symlink("Iris.app/a/b", "..", SimpleFileOptions::default())
+            .unwrap();
+        w.start_file("Iris.app/a/b/evil.txt", SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(b"evil").unwrap();
+        w.finish().unwrap();
+    }
+    let out_anc = dir.join("out-anc");
+    std::fs::create_dir_all(&out_anc).unwrap();
+    assert!(preflight_zip_entries(&ancestor_zip, true).is_err());
+    assert!(extract_zip_pure_rust(&ancestor_zip, &out_anc).is_err());
+    assert!(!out_anc.join("Iris.app/a/evil.txt").exists());
+
+    // 3. Chained symlinks escaping extraction root rejected.
+    let chain_zip = dir.join("chain-link.zip");
+    {
+        let f = std::fs::File::create(&chain_zip).unwrap();
+        let mut w = zip::ZipWriter::new(f);
+        w.add_symlink("Iris.app/a/up", "../..", SimpleFileOptions::default())
+            .unwrap();
+        w.add_symlink("Iris.app/a/esc", "up/..", SimpleFileOptions::default())
+            .unwrap();
+        w.finish().unwrap();
+    }
+    assert!(preflight_zip_entries(&chain_zip, true).is_err());
+    assert!(extract_zip_pure_rust(&chain_zip, &dir.join("out-chain")).is_err());
+
+    // 4. Duplicate normalized entry paths in ZIP rejected.
+    let dup_zip = dir.join("dup.zip");
+    {
+        let f = std::fs::File::create(&dup_zip).unwrap();
+        let mut w = zip::ZipWriter::new(f);
+        w.start_file("Iris.app/file.txt", SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(b"first").unwrap();
+        w.start_file("Iris.app/./file.txt", SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(b"second").unwrap();
+        w.finish().unwrap();
+    }
+    assert!(preflight_zip_entries(&dup_zip, true).is_err());
+    assert!(extract_zip_pure_rust(&dup_zip, &dir.join("out-dup")).is_err());
+
+    // 5. Delta reconstruction rejects symlink-as-ancestor entry before creating any files.
+    let payload = b"evil";
+    let delta_doc = DeltaManifestDoc {
+        schema: DELTA_MANIFEST_SCHEMA,
+        from_version: "0.0.17".into(),
+        to_version: "0.0.18".into(),
+        platform: "macos-arm64".into(),
+        root_dir: "Iris.app".into(),
+        entries: vec![
+            DeltaEntry::Symlink {
+                path: "a/b".into(),
+                link_target: "..".into(),
+            },
+            DeltaEntry::Replace {
+                path: "a/b/evil.txt".into(),
+                sha256: hex_sha256(payload),
+                size: payload.len() as u64,
+                mode: None,
+                blob_id: "0".into(),
+            },
+        ],
+        deleted: Vec::new(),
+    };
+    let tree = compute_canonical_tree_sha256(&delta_doc).unwrap();
+    let delta_zip = dir.join("bad-delta-link.zip");
+    {
+        let f = std::fs::File::create(&delta_zip).unwrap();
+        let mut w = zip::ZipWriter::new(f);
+        w.start_file("delta-manifest.json", SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(&serde_json::to_vec(&delta_doc).unwrap())
+            .unwrap();
+        w.start_file("blobs/0", SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(payload).unwrap();
+        w.finish().unwrap();
+    }
+    let out_delta = dir.join("out-delta");
+    assert!(
+        reconstruct_from_delta_zip(
+            &delta_zip,
+            &dir,
+            &out_delta,
+            &DeltaReconstructExpectation {
+                from_version: "0.0.17",
+                to_version: "0.0.18",
+                platform: "macos-arm64",
+                root_dir: "Iris.app",
+                target_tree_sha256: &tree,
+            }
+        )
+        .is_err()
+    );
+    assert!(!out_delta.join("Iris.app/a/evil.txt").exists());
+
+    // 6. Legitimate macOS framework symlink structure passes preflight (and extraction on Unix).
+    let good_zip = dir.join("good-framework.zip");
+    {
+        let f = std::fs::File::create(&good_zip).unwrap();
+        let mut w = zip::ZipWriter::new(f);
+        w.add_symlink(
+            "Iris.app/Contents/Frameworks/F.framework/F",
+            "Versions/Current/F",
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
+        w.add_symlink(
+            "Iris.app/Contents/Frameworks/F.framework/Versions/Current",
+            "A",
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
+        w.start_file(
+            "Iris.app/Contents/Frameworks/F.framework/Versions/A/F",
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
+        w.write_all(b"dylib").unwrap();
+        w.finish().unwrap();
+    }
+    preflight_zip_entries(&good_zip, true).unwrap();
+    #[cfg(unix)]
+    {
+        let out_good = dir.join("out-good");
+        std::fs::create_dir_all(&out_good).unwrap();
+        extract_zip_pure_rust(&good_zip, &out_good).unwrap();
+        assert_eq!(
+            std::fs::read(out_good.join("Iris.app/Contents/Frameworks/F.framework/F")).unwrap(),
+            b"dylib"
+        );
+    }
+}
+
+#[test]
+fn windows_dir_delta_cache_hit_rewrites_corrupt_delete_list_and_rebuilds_when_missing() {
+    use super::apply::download_and_stage_delta_update;
+    use super::{DeltaTargetKind, ReleaseDeltaSpec, ReleaseUpdateInfo};
+    use iris_base::rt::CancelToken;
+
+    let dir = TestDir::new("delta-cache-delete-list");
+    let updates_root = dir.join("updates");
+    let stage_dir = updates_root.join("v0.0.18");
+    let payload_dir = stage_dir.join("extracted/Iris");
+    std::fs::create_dir_all(&payload_dir).unwrap();
+    std::fs::write(payload_dir.join("iris.exe"), b"MZ-test").unwrap();
+
+    let tree_sha = "a".repeat(64);
+    let ready_json = serde_json::json!({
+        "version": "0.0.18",
+        "sha256": tree_sha,
+        "kind": "windows_dir_delta",
+        "payload_rel": "extracted/Iris",
+        "used_delta": true,
+        "deleted_rel_paths": ["obsolete.dll", "sub/old.txt"]
+    });
+    std::fs::write(
+        stage_dir.join("ready.json"),
+        serde_json::to_vec_pretty(&ready_json).unwrap(),
+    )
+    .unwrap();
+    // Write a stale/truncated delete-list.txt; cache hit must rewrite it from marker.deleted_rel_paths.
+    std::fs::write(stage_dir.join("delete-list.txt"), "").unwrap();
+
+    let info = ReleaseUpdateInfo {
+        version: "0.0.18".into(),
+        tag: "v0.0.18".into(),
+        html_url: String::new(),
+        notes: String::new(),
+        published_at: None,
+        asset: None,
+        delta: None,
+    };
+    let delta = ReleaseDeltaSpec {
+        from_version: "0.0.17".into(),
+        platform: "windows-x86_64".into(),
+        target_kind: DeltaTargetKind::WindowsDir,
+        inno_compatible: true,
+        name: "Iris-0.0.17-to-0.0.18-windows-x86_64.delta.zip".into(),
+        url: "http://127.0.0.1:1/unreachable.delta.zip".into(),
+        sha256: "b".repeat(64),
+        size: 128,
+        full_size: Some(1024),
+        target_tree_sha256: tree_sha,
+    };
+    let target = InstallTargetKind::WindowsPortableDir {
+        app_dir: dir.join("app"),
+        exe_path: dir.join("app/iris.exe"),
+    };
+    let cancel = CancelToken::new();
+    let staged = download_and_stage_delta_update(
+        &updates_root,
+        &target,
+        "0.0.17",
+        &info,
+        &delta,
+        true,
+        &cancel,
+        &mut |_, _| {},
+    )
+    .expect("valid cache with delete-list.txt should hit without network");
+    assert_eq!(
+        staged.deleted_rel_paths,
+        vec!["obsolete.dll", "sub/old.txt"]
+    );
+    assert_eq!(
+        std::fs::read_to_string(stage_dir.join("delete-list.txt")).unwrap(),
+        "obsolete.dll\nsub/old.txt\n"
+    );
+
+    // Removing delete-list.txt invalidates the cache hit (so download is attempted and fails on unreachable URL).
+    std::fs::remove_file(stage_dir.join("delete-list.txt")).unwrap();
+    assert!(
+        download_and_stage_delta_update(
+            &updates_root,
+            &target,
+            "0.0.17",
+            &info,
+            &delta,
+            true,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .is_err()
+    );
 }
