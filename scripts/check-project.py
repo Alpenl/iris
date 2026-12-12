@@ -619,13 +619,34 @@ def run_cargo_tree(extra_args: list[str], *, cwd: Path = ROOT) -> str:
     return online.stdout
 
 
+# Cargo's {p} prints the original package name even when a manifest renames the dependency.
+IRIS_APP_TREE_ARGS = [
+    "-p", "iris-app", "-e", "normal,build,dev", "--target", "all",
+    "--color", "never", "--charset", "ascii", "--format", "{p}",
+]
+
+
 def check_no_transitive_gpui(tree_output: str):
-    """Reject any transitive `gpui` dependency in `cargo tree -p iris-app -e normal,build,dev --target all`."""
-    hit = re.search(r"(?m)(?:^|\s)gpui\s+v[0-9]", tree_output)
-    _require(
-        hit is None,
-        f"iris-app transitive dependency graph must never contain `gpui`:\n{tree_output}",
-    )
+    """Reject GPUI and show the offending branch, including build and dev edges."""
+    path: list[str] = []
+    for line in tree_output.splitlines():
+        # Both Cargo charsets use four columns per level. Headers belong to
+        # the parent at that depth, and apply until its next dependency group.
+        item = line.lstrip(" |`-│├└─")
+        depth = (len(line) - len(item)) // 4
+        if item in ("[build-dependencies]", "[dev-dependencies]"):
+            if depth < len(path):
+                path[depth] = f"{path[depth].split()[0]} {item}"
+            continue
+        if not item:
+            continue
+        package = item.split(maxsplit=1)[0]
+        path[depth:] = [package]
+
+        # Keep the actual ban independent of the indentation used for diagnostics.
+        if re.search(r"(?:^|\s)gpui\s+v[0-9]", line):
+            detail = " -> ".join(path) if package == "gpui" else line.strip()
+            raise AssertionError(f"iris-app transitive dependency graph must never contain `gpui`: {detail}")
 
 
 def check_devtools_gates(pkgs: dict, root: Path):
@@ -881,7 +902,7 @@ def main():
     with ThreadPoolExecutor(max_workers=6) as pool:
         suite_futs = [pool.submit(run_python_unit_suite, suite, cwd=ROOT) for suite in unit_suites]
         metadata_fut = pool.submit(_run_cargo_metadata, ROOT)
-        tree_fut = pool.submit(run_cargo_tree, ["-p", "iris-app", "-e", "normal,build,dev", "--target", "all"])
+        tree_fut = pool.submit(run_cargo_tree, IRIS_APP_TREE_ARGS)
         official_fut = pool.submit(_check_official_plugins_bundle, ROOT)
 
         # 1. Python syntax across scripts/ and examples/

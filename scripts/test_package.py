@@ -1477,10 +1477,6 @@ class CheckProjectHelperTests(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "iris-plugin-host/clippy.toml"):
                     check_project.check_clippy_disallowed_configs(fake_root)
 
-        check_project.check_no_transitive_gpui("iris-app v0.0.2\n├── iris-core v0.0.2\n└── iris-plugin-host v0.0.2\n")
-        with self.assertRaisesRegex(AssertionError, "gpui"):
-            check_project.check_no_transitive_gpui("iris-app v0.0.2\n└── gpui v0.2.2\n")
-
         with tempfile.TemporaryDirectory() as devtools_dir:
             dt_root = Path(devtools_dir)
             gated_rels = (
@@ -1577,6 +1573,55 @@ class CheckProjectHelperTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(AssertionError, "unregistered OS thread"):
                 check_project.check_thread_spawns(rel_other, bad)
+
+    def test_gpui_gate_reports_only_the_offending_branch(self):
+        tree = (
+            "iris-app v0.0.2 (/src/iris-app)\n"
+            "├── iris-core v0.0.2\n"
+            "│   └── safe v1.0.0\n"
+            "└── iris-plugin-host v0.0.2\n"
+            "    ├── safe v1.0.0 (*)\n"
+            "    └── gpui-tools v1.0.0\n"
+        )
+        check_project.check_no_transitive_gpui(tree)
+        with self.assertRaises(AssertionError) as ctx:
+            check_project.check_no_transitive_gpui(tree + "        └── gpui v0.2.2 (*)\n")
+        self.assertIn("iris-app -> iris-plugin-host -> gpui-tools -> gpui", str(ctx.exception))
+        self.assertNotIn("safe", str(ctx.exception))
+        self.assertNotIn("iris-core", str(ctx.exception))
+        with self.assertRaisesRegex(AssertionError, "iris-app -> gpui"):
+            check_project.check_no_transitive_gpui("iris-app v0.0.2\n└── gpui v0.2.2\n")
+        with self.assertRaisesRegex(AssertionError, "gpui"):
+            check_project.check_no_transitive_gpui("unknown prefix gpui v0.2.2\n")
+
+    def test_gpui_gate_tracks_renames_and_target_specific_dev_and_build_edges(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, deps in (
+                (
+                    "iris-app",
+                    "[target.'cfg(target_os = \"none\")'.dev-dependencies]\n"
+                    'helper = { path = "../helper" }\n',
+                ),
+                ("helper", '[dependencies]\nwidget = { path = "../widget" }\n'),
+                ("widget", '[build-dependencies]\nui = { package = "gpui", path = "../gpui" }\n'),
+                ("gpui", ""),
+            ):
+                crate = root / name
+                (crate / "src").mkdir(parents=True)
+                (crate / "src/lib.rs").touch()
+                (crate / "Cargo.toml").write_text(
+                    f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n{deps}', encoding="utf-8"
+                )
+            tree = subprocess.run(
+                ["cargo", "tree", "--offline", *check_project.IRIS_APP_TREE_ARGS],
+                cwd=root / "iris-app", check=True, capture_output=True, text=True,
+            ).stdout
+            with self.assertRaises(AssertionError) as ctx:
+                check_project.check_no_transitive_gpui(tree)
+            self.assertIn(
+                "iris-app [dev-dependencies] -> helper -> widget [build-dependencies] -> gpui", str(ctx.exception)
+            )
 
     def test_run_cargo_tree_falls_back_when_offline_cache_is_empty(self):
         extra = ["-p", "iris-app", "-e", "normal,build,dev", "--target", "all"]
