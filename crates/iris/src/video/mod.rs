@@ -147,6 +147,12 @@ impl<B: VideoSurfaceBackend> SurfaceAdapter<B> {
 pub(crate) struct VideoSurface(SurfaceAdapter<PlatformVideoSurface>);
 
 impl VideoSurface {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn request_redraw(&self) {
+        let SurfaceAdapter(backend) = &self.0;
+        backend.request_redraw();
+    }
+
     pub(crate) fn set_loading_cover(&mut self, color: Option<gpui::Rgba>) -> bool {
         self.0.set_loading_cover(color)
     }

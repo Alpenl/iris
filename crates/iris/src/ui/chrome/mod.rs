@@ -473,6 +473,8 @@ pub(in crate::ui) struct RenderThrottleState {
     last_cache_tick: Instant,
     last_bar_tick: Instant,
     render_count: Cell<u64>,
+    #[cfg(target_os = "macos")]
+    still_scheduled: Cell<bool>,
     /// Last GPUI scene's generation and whether it left the media surface exposed.
     /// This records the scene decision, not a presentation acknowledgment.
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -488,6 +490,8 @@ impl RenderThrottleState {
             last_cache_tick: now,
             last_bar_tick: now,
             render_count: Cell::new(0),
+            #[cfg(target_os = "macos")]
+            still_scheduled: Cell::new(false),
             #[cfg(any(debug_assertions, feature = "devtools"))]
             viewport_scene: Cell::new(None),
         }
@@ -497,6 +501,13 @@ impl RenderThrottleState {
         self.last_render_sec = -1;
         self.last_render_bar_px = -1;
         self.last_render_cache_px = -1;
+        #[cfg(target_os = "macos")]
+        self.still_scheduled.set(false);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::ui) fn claim_still_redraw(&self) -> bool {
+        !self.still_scheduled.replace(true)
     }
 
     pub(in crate::ui) fn record_render(&self) {
@@ -2035,6 +2046,18 @@ mod tests {
         );
         assert!(fb.clear_osd_if_seq(osd_seq));
         assert!(fb.active_banner().is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mpv_photo_requests_one_presentation_per_open_even_when_the_window_repaints() {
+        let mut render = RenderThrottleState::new(std::time::Instant::now());
+        assert!(render.claim_still_redraw());
+        render.record_render();
+        assert!(!render.claim_still_redraw());
+        render.reset();
+        assert!(render.claim_still_redraw());
+        assert!(!render.claim_still_redraw());
     }
 
     #[test]

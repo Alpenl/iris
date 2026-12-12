@@ -958,6 +958,30 @@ pub(in crate::ui) fn render_viewport(
         vp.video.borrow_mut().as_mut().is_some_and(|video| {
             video.set_loading_cover((!has_visual_surface).then_some(t.window_bg))
         });
+    // A same-size mpv still can finish under the previous CA transaction.
+    // After GPUI exposes this load, let the render worker present the retained
+    // frame once more. A later selection must not wake video or native photos.
+    #[cfg(target_os = "macos")]
+    if has_visual_surface
+        && kind == Some(Kind::Photo)
+        && session.native_photo_rotation().is_none()
+        && m.photo_ready()
+        && m.chrome.render.claim_still_redraw()
+    {
+        let generation = m.playback().load_generation();
+        let weak = model.downgrade();
+        window.on_next_frame(move |_, cx| {
+            let Some(model) = weak.upgrade() else { return };
+            let m = model.read(cx);
+            if generation == m.playback().load_generation()
+                && m.photo_ready()
+                && m.playback_view().native_photo_rotation().is_none()
+                && let Some(video) = m.active().video.borrow().as_ref()
+            {
+                video.request_redraw();
+            }
+        });
+    }
     let is_visual_zoomed =
         !media_failed && matches!(kind, Some(Kind::Photo | Kind::Video)) && m.image_can_pan();
     let panning = vp.drag_origin.is_some();
