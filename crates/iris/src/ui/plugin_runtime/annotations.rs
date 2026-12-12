@@ -146,6 +146,9 @@ impl WindowShell {
         edit: Option<StoreAnnotationEdit>,
         cx: &mut Context<Self>,
     ) {
+        if edit.is_some() && (self.gallery_open() || self.photo_open_failed()) {
+            return;
+        }
         let job = self.app.begin_host_annotation(edit);
         self.run_host_annotation(job, cx);
     }
@@ -155,6 +158,9 @@ impl WindowShell {
         action: PhotoHistoryAction,
         cx: &mut Context<Self>,
     ) {
+        if self.gallery_open() || self.photo_open_failed() {
+            return;
+        }
         let job = self.app.begin_photo_history(action);
         self.run_host_annotation(job, cx);
     }
@@ -295,7 +301,11 @@ fn photo_button(
     button
 }
 
-fn photo_filters(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> gpui::Div {
+pub(in crate::ui) fn photo_filters(
+    model: &Entity<WindowShell>,
+    t: ThemeTokens,
+    cx: &App,
+) -> gpui::Div {
     use PhotoColorFilter as Color;
     use PhotoRatingFilter as Rating;
     let m = model.read(cx);

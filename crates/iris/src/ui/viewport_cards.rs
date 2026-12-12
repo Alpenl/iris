@@ -754,7 +754,7 @@ fn filmstrip_position(
     hint
 }
 
-fn filmstrip_mark(mark: &Annotations) -> gpui::Div {
+pub(super) fn filmstrip_mark(mark: &Annotations) -> gpui::Div {
     // Keep a single small, high-contrast corner over arbitrary image colours.
     hstack(2.)
         .absolute()

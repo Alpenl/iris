@@ -853,7 +853,8 @@ impl WindowShell {
 
     /// True when the bottom photo thumbnail filmstrip is currently rendered inside `#video`.
     pub(in crate::ui) fn photo_filmstrip_visible(&self) -> bool {
-        self.settings().photo_filmstrip
+        !self.gallery_open()
+            && self.settings().photo_filmstrip
             && (!self.auto_hide_chrome_active() || self.chrome.chrome_visible)
             && self.photo_filmstrip_available()
     }

@@ -101,7 +101,7 @@ impl WindowShell {
         self.reset_directory_scroll();
         if self.catalog().search_query() != query {
             self.app.set_search_query(query);
-            if self.settings().photo_filmstrip {
+            if self.gallery_open() || self.settings().photo_filmstrip {
                 self.ensure_filmstrip_thumbnails(cx);
             }
         }

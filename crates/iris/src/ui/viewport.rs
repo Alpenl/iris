@@ -953,7 +953,7 @@ pub(in crate::ui) fn render_viewport(
     let focus = m.focus.clone();
 
     let kc = build_viewport_key_context_with_sidebar_modes(
-        m.has_blocking_overlay(),
+        m.has_blocking_overlay() || (m.gallery_open() && !m.sidebar_kb_nav_active()),
         dir_popup_open,
         m.sidebar_kb_nav_active(),
         m.sidebar_grid_nav_active(),
@@ -1109,13 +1109,16 @@ pub(in crate::ui) fn render_viewport(
         .children(super::plugin_runtime::overlay::render_timed_overlay(
             model, window, cx,
         ))
+        .when(m.gallery_open(), |d| {
+            d.child(super::photo_gallery::render(model, window, t, cx))
+        })
         .when(show_top_bar, |d| {
             d.child(super::titlebar::render_minimal_top_bar(model, window, cx))
         })
         .when_some(fs_chip_data, |d, (name, info)| {
             d.child(fullscreen_name_chip(name, info, dir_side, t, cx))
         })
-        .when(info_open && has_media, |d| {
+        .when(info_open && has_media && !m.gallery_open(), |d| {
             d.child(super::info::render_info_overlay(
                 model, fullscreen, window, cx,
             ))
@@ -1169,7 +1172,7 @@ pub(in crate::ui) fn render_viewport(
             },
         )
         .when(
-            floating_dock && chrome_visible && !bottom_drawer_open,
+            floating_dock && chrome_visible && !bottom_drawer_open && !m.gallery_open(),
             |d| {
                 d.child(floating_dock_bar(
                     floating_geom,

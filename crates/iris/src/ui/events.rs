@@ -232,9 +232,17 @@ impl WindowShell {
         }));
     }
 
+    pub(super) fn photo_open_failed(&self) -> bool {
+        let media = self.playback_view();
+        media.kind() == Some(Kind::Photo) && media.is_failed()
+    }
+
     /// Synchronizes window-local chrome/thumbnail/annotation UI state after `AppModel` has
     /// already committed a media open.
     pub(super) fn on_media_opened_ui(&mut self, cx: &mut Context<Self>) {
+        if self.playback_view().kind() != Some(Kind::Photo) || self.gallery_open() {
+            self.catalog_ui.gallery.reset();
+        }
         self.photos.peek = None;
         if self.playback_view().native_photo_rotation().is_some() {
             self.catalog_ui.slideshow.photo_ready(Instant::now());
@@ -646,12 +654,16 @@ impl WindowShell {
     }
 
     pub(super) fn ensure_filmstrip_thumbnails(&mut self, cx: &mut Context<Self>) {
+        if self.gallery_open() {
+            self.refresh_gallery(cx);
+            return;
+        }
         let prioritized = self.app.prioritized_filmstrip_window();
         self.catalog_ui.thumbs.enqueue_window(prioritized);
         self.pump_thumbnail_queue(cx);
     }
 
-    fn pump_thumbnail_queue(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn pump_thumbnail_queue(&mut self, cx: &mut Context<Self>) {
         for (job_id, path) in self.catalog_ui.thumbs.pop_next_batch() {
             let task = cx.background_executor().spawn(async move {
                 let decoded = platform::decode_thumbnail(&path, 160);
@@ -662,7 +674,10 @@ impl WindowShell {
                 let _ = this.update(cx, |this, cx| {
                     let changed = this.catalog_ui.thumbs.finish(job_id, path, decoded);
                     this.pump_thumbnail_queue(cx);
-                    if changed && this.chrome_shown() && this.settings().photo_filmstrip {
+                    if changed
+                        && (this.gallery_open()
+                            || (this.chrome_shown() && this.settings().photo_filmstrip))
+                    {
                         this.notify_ui(cx);
                     }
                 });

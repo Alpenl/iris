@@ -268,6 +268,7 @@ pub(in crate::ui) enum BrowsePage {
 #[derive(Default)]
 pub(in crate::ui) struct CatalogUiState {
     pub(in crate::ui) thumbs: ThumbCache,
+    pub(in crate::ui) gallery: super::photo_gallery::Gallery,
     pub(in crate::ui) dir_scroll: UniformListScrollHandle,
     pub(in crate::ui) dir_focus_index: Option<usize>,
     pub(in crate::ui) playlist_focus: Option<PlaylistFocusTarget>,
@@ -719,9 +720,10 @@ impl OverlayState {
     }
 }
 
-/// Which virtualized sidebar list owns an active pointer scrollbar drag.
+/// Which virtualized list owns an active pointer scrollbar drag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui) enum ScrollbarTarget {
+    Gallery,
     Files,
     Queue,
 }
@@ -771,6 +773,8 @@ pub(in crate::ui) struct ThumbCache {
     /// Missing paths in the latest window, including those already decoding.
     needed: Vec<PathBuf>,
     inflight: HashMap<PathBuf, ThumbDecode>,
+    // One screen at the current grid density, not the size of the catalog.
+    visible_capacity: usize,
     next_job: u64,
     tick: u64,
 }
@@ -786,6 +790,11 @@ impl ThumbCache {
         self.entries.len()
     }
 
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) fn workload(&self) -> (usize, usize, u64) {
+        (self.inflight.len(), self.needed.len(), self.next_job)
+    }
+
     pub(super) fn get(&self, path: &Path) -> Option<Arc<RenderImage>> {
         self.entries.get(path).map(|(_, img)| img.clone())
     }
@@ -799,6 +808,7 @@ impl ThumbCache {
                 job.invalidated = true;
             }
         }
+        self.visible_capacity = MAX_THUMB_CACHE.max(prioritized.len());
         for path in prioritized {
             if let Some((stamp, _)) = self.entries.get_mut(&path) {
                 self.tick += 1;
@@ -807,6 +817,7 @@ impl ThumbCache {
                 self.needed.push(path);
             }
         }
+        self.trim_to(self.visible_capacity);
     }
 
     pub(super) fn clear(&mut self) {
@@ -860,7 +871,14 @@ impl ThumbCache {
         let Some(img) = decoded else {
             return false;
         };
-        if self.entries.len() >= MAX_THUMB_CACHE
+        self.trim_to(self.visible_capacity.saturating_sub(1));
+        self.tick += 1;
+        self.entries.insert(path, (self.tick, img));
+        true
+    }
+
+    fn trim_to(&mut self, limit: usize) {
+        while self.entries.len() > limit
             && let Some(oldest) = self
                 .entries
                 .iter()
@@ -869,9 +887,6 @@ impl ThumbCache {
         {
             self.entries.remove(&oldest);
         }
-        self.tick += 1;
-        self.entries.insert(path, (self.tick, img));
-        true
     }
 }
 

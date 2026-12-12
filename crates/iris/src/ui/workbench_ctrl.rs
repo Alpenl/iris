@@ -311,6 +311,7 @@ impl WindowShell {
         self.sync_native_photo(cx);
         self.catalog_ui.hovered_recent_row = None;
         self.video_preview.clear_caches();
+        self.catalog_ui.gallery.reset();
         self.catalog_ui.thumbs.clear();
         self.ensure_filmstrip_thumbnails(cx);
     }

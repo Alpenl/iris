@@ -484,6 +484,9 @@ impl WindowShell {
                     platform::window_visibility(window),
                 );
             }
+            "gallery" => {
+                eprintln!("[iris/control] gallery {}", self.gallery_debug());
+            }
             "ui" => {
                 let snap = self.app.debug_ui_snapshot();
                 let shell = self.effective_shell_config();

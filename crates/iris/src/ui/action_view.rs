@@ -630,6 +630,8 @@ impl WindowShell {
             EscapeStep::ExitFullscreen | EscapeStep::Noop if self.photos.comparing() => {
                 self.toggle_photo_compare(cx);
             }
+            EscapeStep::ExitFullscreen | EscapeStep::Noop
+                if !self.sidebar_kb_nav_active() && self.dismiss_gallery_layer(cx) => {}
             EscapeStep::ExitFullscreen => {
                 self.catalog_ui.sidebar_kb_active = false;
                 self.chrome.geometry.prepare_manual_fullscreen_toggle(true);

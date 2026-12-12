@@ -34,6 +34,7 @@ mod native_photo;
 mod nav;
 mod palette;
 mod photo_controls;
+mod photo_gallery;
 mod plugin_ctrl;
 mod plugin_runtime;
 mod plugin_ui;
@@ -1363,7 +1364,8 @@ impl Render for IrisWindow {
 
         let fullscreen = m.is_fullscreen();
         let pres = m.shell_presentation();
-        let dock_bottom_docked = !fullscreen && pres.dock_visible && !pres.dock_floating;
+        let dock_bottom_docked =
+            !fullscreen && pres.dock_visible && !pres.dock_floating && !m.gallery_open();
         let recorder_focused = m.text_inputs.recorder_focus.is_focused(window);
         let recording = m.overlays.is_recording(recorder_focused);
         let probes_reset = m.chrome.probes.clone();

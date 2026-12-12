@@ -51,6 +51,7 @@ pub(super) enum PopoverAction {
     SetPhotoScale(f64),
     KeepPhotoView,
     ComparePhotos,
+    Gallery,
     NativePhotos,
     SetPlaybackMode(OnEof),
     SelectVariant {
@@ -383,6 +384,12 @@ fn build_photo_zoom_model(m: &WindowShell) -> PopoverModel<NeverStatic, ValueRow
     }
     let loc = m.ui_locale();
     for (label, action, active, available) in [
+        (
+            loc.pick("照片图库", "Photo Gallery"),
+            PopoverAction::Gallery,
+            m.gallery_open(),
+            m.can_open_gallery(),
+        ),
         (
             loc.pick("保持缩放和位置", "Keep Zoom & Pan"),
             PopoverAction::KeepPhotoView,
@@ -926,6 +933,10 @@ impl WindowShell {
             PopoverAction::KeepPhotoView => {
                 self.dismiss_popover(cx);
                 self.toggle_keep_photo_view(cx);
+            }
+            PopoverAction::Gallery => {
+                self.dismiss_popover(cx);
+                self.toggle_gallery(cx);
             }
             PopoverAction::ComparePhotos => {
                 self.dismiss_popover(cx);
