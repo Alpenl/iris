@@ -416,7 +416,7 @@ class Reports(unittest.TestCase):
         data = report.collect(self.target)
         self.assertEqual(set(data["records"]),
                          {"jit-smoke", "ignored-tests", "adaptive-receipt", "transport-receipt",
-                          "ab-receipt", "folder-skips", "photo-mode", "photo-culling", "photo-pipeline"})
+                          "ab-receipt", "folder-skips", "photo-mode", "photo-culling", "photo-pipeline", "photo-matrix"})
         self.assertEqual(set(data["matrix"]), {f"A{i:02d}" for i in range(1, 16)} | {f"L-{i:02d}" for i in range(1, 10)})
         self.assertEqual({row["status"] for row in data["matrix"].values()}, {"not_run"})
         self.assertIn("1.25", data["matrix"]["L-04"]["title"])
@@ -746,6 +746,8 @@ class CullingAndBundle(unittest.TestCase):
                         full=[[3600, 2400], [3600, 2400]], resident=69120000,
                         peek=["100%", "100%"], held=["100%", "100%"], released=True, restored=[0, 0, 0],
                         private_reuse=False, private_history=False, mpv=[False, True, False])
+        if evidence.host()[0] == "macos":
+            observed["occlusion"] = dict(native=[10, 11, frames["back_to_mpv"]], mpv=[8, 11, frames["first"]])
         path = self.path.with_name("photo-pipeline.json")
         fixtures = {}
         with evidence.record_run(self.root, {"photo-pipeline": path}, "release") as run:
@@ -762,6 +764,7 @@ class CullingAndBundle(unittest.TestCase):
         meta = json.loads(sidecar.read_bytes())
         raw = json.loads(path.read_bytes())
         for change in ({"private_history": True}, {"released": False}, {"burst": [49, 51]},
+                       {"private_path": "secret"}, {"windows": 2.0}, {"mpv": [0, 1, 0]}, {"occlusion": {}},
                        {"frames": dict(frames, pair=frames["pair"][::-1])}):
             changed = dict(raw, observations=dict(observed, **change))
             evidence.write_json(sidecar, dict(meta, result_sha256=evidence.write_json(path, changed)))

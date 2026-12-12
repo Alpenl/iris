@@ -38,6 +38,7 @@ SCRIPT_INPUTS = {
     "scripts/test-photo-mode.py",
     "scripts/test-photo-culling.py",
     "scripts/test-photo-pipeline.py",
+    "scripts/test-photo-matrix.py",
     "scripts/photo_matrix.py",
     "scripts/photo_matrix_heic.swift",
     "scripts/acceptance_bundle.py",

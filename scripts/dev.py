@@ -222,6 +222,7 @@ def main(argv=None) -> int:
     report.add_argument("--require-photo", action="store_true", help="Require a current, verified photo-mode result")
     report.add_argument("--require-culling", action="store_true", help="Require a current photo-culling result")
     report.add_argument("--require-pipeline", action="store_true", help="Require a current native photo window result")
+    report.add_argument("--require-matrix", action="store_true", help="Require a verified photo matrix window run")
     report.add_argument("--bundle", type=Path, metavar="OUT.zip", help="Create a new offline evidence ZIP")
     report.add_argument("--attach", type=Path, action="extend", nargs="+", default=[], metavar="FILE",
                         help="Add explicit JSON receipts or synthetic PNG/JPEG screenshots to --bundle. "
@@ -250,7 +251,7 @@ def main(argv=None) -> int:
             return report(args.output, args.format, args.github_summary,
                           require_plugins=args.require_plugins, require_photo=args.require_photo,
                           require_culling=args.require_culling, require_pipeline=args.require_pipeline,
-                          bundle=args.bundle, attachments=args.attach)
+                          require_matrix=args.require_matrix, bundle=args.bundle, attachments=args.attach)
         if args.action == "verify-bundle":
             from acceptance_bundle import verify_bundle
             data = verify_bundle(args.path)

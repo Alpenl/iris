@@ -34,7 +34,7 @@ class PathPolicyTests(unittest.TestCase):
             (["scripts/check-project.py"], SCRIPTS),
             (["scripts/photo-harness.py", "scripts/photo_frames.py", "scripts/test_photo_frames.py"], SCRIPTS),
             (["scripts/bench_photo.py", "scripts/dev_disk.py"], SCRIPTS),
-            (["scripts/photo_matrix.py", "scripts/photo_matrix_heic.swift", "scripts/test-photo-pipeline.py",
+            (["scripts/photo_matrix.py", "scripts/photo_matrix_heic.swift", "scripts/test-photo-pipeline.py", "scripts/test-photo-matrix.py",
               "scripts/test-photo-culling.py", "scripts/acceptance_bundle.py"], SCRIPTS),
             ([".github/actions/photo-desktop/action.yml"], PLATFORMS),
             (["docs/TESTING.md", "docs/PLUGIN_V2_ARCHITECTURE.md"], SCRIPTS),

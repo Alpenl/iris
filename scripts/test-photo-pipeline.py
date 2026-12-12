@@ -76,31 +76,61 @@ def visible(s, name, output):
     return [[list(plane[k]) for k in frames.CORNERS] for plane in samples]
 
 
-def verify_observations(data):
+def verify_pixels(planes, name):
+    layouts = VISIBLE[name]
+    if not isinstance(planes, list) or len(planes) != len(layouts):
+        raise ValueError("wrong number of comparison planes")
+    for plane, layout in zip(planes, layouts, strict=True):
+        if (not isinstance(plane, list) or len(plane) != 4
+                or any(not isinstance(c, list) or len(c) != 3 or
+                       any(type(v) is not int or not 0 <= v <= 255 for v in c) for c in plane)
+                or not frames.layout_matches(dict(zip(frames.CORNERS, plane, strict=True)), layout)):
+            raise ValueError(f"wrong pixels in {name}")
+
+
+def verify_observations(data, platform=None):
     if set(data["frames"]) != set(VISIBLE):
         raise ValueError("missing or unexpected rendered frames")
-    for name, layouts in VISIBLE.items():
-        planes = data["frames"][name]
-        if len(planes) != len(layouts):
-            raise ValueError("wrong number of comparison planes")
-        for plane, layout in zip(planes, layouts, strict=True):
-            if (not isinstance(plane, list) or len(plane) != 4
-                    or any(not isinstance(c, list) or len(c) != 3 or
-                           any(type(v) is not int or not 0 <= v <= 255 for v in c) for c in plane)
-                    or not frames.layout_matches(dict(zip(frames.CORNERS, plane, strict=True)), layout)):
-                raise ValueError(f"wrong pixels in {name}")
-    if (data["sequence"] != [0, 1, 2, 1, 0, 2, 1, 1] or any(type(i) is not int for i in data["sequence"])
-            or data["burst"] != [51, 49] or data["windows"] != 2
-            or data["full"] != [list(PHOTO["ORIGINAL"])] * 2
-            or data["peek"] != ["100%", "100%"] or data["restored"] != [0, 0, 0]
-            or data["held"] != ["100%", "100%"] or data["released"] is not True
-            or data["private_reuse"] is not False or data["private_history"] is not False
-            or data["mpv"] != [False, True, False]):
+    for name, planes in data["frames"].items():
+        verify_pixels(planes, name)
+    # Reject unexpected fields and distinguish JSON booleans from integers.
+    expected = dict(sequence=[0, 1, 2, 1, 0, 2, 1, 1], burst=[51, 49], windows=2,
+                    full=[list(PHOTO["ORIGINAL"])] * 2, peek=["100%", "100%"], restored=[0, 0, 0],
+                    held=["100%", "100%"], released=True, private_reuse=False, private_history=False,
+                    mpv=[False, True, False])
+    fixed = {k: v for k, v in data.items() if k not in {"resident", "frames", "occlusion"}}
+    if json.dumps(fixed, sort_keys=True) != json.dumps(expected, sort_keys=True):
         raise ValueError("incorrect photo switching, private history, or zoom observations")
+    mac = sys.platform == "darwin" if platform is None else platform == "macos"
+    if mac:
+        if set(data["occlusion"]) != {"native", "mpv"}:
+            raise ValueError("missing hidden-window checks")
+        for backend, image in (("native", "back_to_mpv"), ("mpv", "first")):
+            before, after, planes = data["occlusion"][backend]
+            if not (type(before) is type(after) is int and 0 < before < after):
+                raise ValueError("no repaint after restoring the hidden window")
+            verify_pixels(planes, image)
+    elif "occlusion" in data:
+        raise ValueError("unexpected macOS observations")
     # The reference and active plane must both be counted; WIC uses BGRA and
     # ImageIO may pad rows. No exact GPU texture byte assumption is needed.
     if type(data["resident"]) is not int or not 2 * 3600 * 2400 * 3 <= data["resident"] <= 400 * 1024**2:
         raise ValueError("invalid decoded byte count")
+
+
+def restore_after_turn(s, target, *, native, name):
+    """A hidden macOS window can be decoded but still painted with the loading background."""
+    status = lambda: reply(s, "window-visibility")
+    wait(status, lambda value: value == "visible", "visible before hiding")
+    key(s, "cmd-h")
+    wait(status, lambda value: value == "occluded", "window hidden")
+    before = s.query_ui_json()["renders"]
+    opened(s, target, native=native)
+    check(status() == "occluded", "turn did not finish while hidden")
+    reply(s, "focus-window 0")
+    wait(status, lambda value: value == "visible", "window restored")
+    planes = visible(s, name, None)
+    return [before, s.query_ui_json()["renders"], planes]
 
 
 def exercise(binary, album, replacement, output):
@@ -122,6 +152,11 @@ def exercise(binary, album, replacement, output):
             s.resize(960, 680)
             opened(s, a)
             first = mark(a, "first")["window_id"]
+            if sys.platform == "darwin":
+                sample = restore_after_turn(s, b, native=True, name="back_to_mpv")
+                observed["occlusion"] = {"native": sample}
+                opened(s, a)
+                visible(s, "first", None)
             key(s, "c")
             mark(b, "pair")
             key(s, "z")
@@ -219,6 +254,8 @@ def from_mpv(binary, a, b, data, output):
         single = at(s, b, after=pair["photo_generation"], native=False)
         data["frames"]["back_to_mpv"] = visible(s, "back_to_mpv", output)
         data["mpv"] = [t["photo_native"] for t in (initial, pair, single)]
+        if sys.platform == "darwin":
+            data["occlusion"]["mpv"] = restore_after_turn(s, a, native=False, name="first")
 
 
 def main():

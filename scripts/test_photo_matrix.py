@@ -77,6 +77,60 @@ class Recipe(unittest.TestCase):
                 inspect()
 
 
+class RenderMatrix(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import runpy
+        scripts = Path(__file__).resolve().parent
+        with patch.object(sys, "path", [str(scripts), *sys.path]):
+            cls.ui = runpy.run_path(str(scripts / "test-photo-matrix.py"))
+
+    @staticmethod
+    def view(item, layout):
+        rgb = ([[value] * 3 for value in item["gray"]] if "gray" in item
+               else [list(matrix.frames.SWATCHES[c]) for c in layout])
+        result = dict(rgb=rgb, profiled=True, samples=1, elapsed_ms=75)
+        if "alpha" in item:
+            result.update(alpha=[[0, 0, 0], [20, 50, 100]])
+        return result
+
+    def setUp(self):
+        rows = []
+        for item in self.ui["specs"](False, True):
+            views = [self.view(item, layout) for _, layout in self.ui["steps"](item)]
+            reference = views[0]["rgb"] if "profile" in item or item["mode"] == "CMYK" else None
+            source = item["display_size"] if max(item["size"]) <= 16384 else None
+            rows.append(dict(case=item["path"], views=views, native=bool(source), source=source, output=source,
+                             reference=reference))
+        self.rows = {row["case"]: row for row in rows}
+        rejected = [dict(case=name, retained=rows[0]["views"][0], recovered=rows[1]["views"][0])
+                    for name, kind in matrix.NEGATIVE.items() if kind != "metadata-error"]
+        self.data = dict(rows=rows, rejected=rejected, portable=False, case_pair=True)
+
+    def test_expected_views_and_files_are_recomputed_from_the_recipe(self):
+        summary = self.ui["verify_observations"](self.data, "macos")
+        self.assertEqual((summary["frames"], summary["max_error"], summary["fallback"]), (167, 0, 2))
+        fixtures = self.ui["expected_fixtures"](summary)
+        self.assertNotIn("image-67", fixtures)  # missing.png
+        self.assertIn("manifest", fixtures)
+        self.assertEqual(len(fixtures), 72)
+
+    def test_incomplete_evidence_and_substituted_frames_fail(self):
+        for row, changes in [
+            (self.data, dict(rejected=[])),
+            (self.data["rejected"][0], dict(recovered=self.data["rejected"][0]["retained"])),
+            (self.rows["valid/exif/o3.jpg"]["views"][1], dict(rgb=[[5, 5, 5]] * 4)),
+            (self.rows["valid/exif/o7.jpg"], dict(native=False)),
+            (self.rows["valid/icc/p3.png"]["views"][0], dict(profiled=False)),
+            (self.rows["valid/alpha/transparency.png"]["views"][0], dict(alpha=[[0, 0, 0]] * 2)),
+            (self.rows["valid/large/48mp.jpg"], dict(output=[640, 640])),
+            (self.rows["valid/large/tall.png"], dict(source=[100, 100])),
+            (self.rows["valid/heic/o1.heic"], dict(views=[])),
+        ]:
+            with self.subTest(changes=changes), patch.dict(row, changes), self.assertRaises(ValueError):
+                self.ui["verify_observations"](self.data, "macos")
+
+
 class Evidence(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))

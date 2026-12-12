@@ -23,11 +23,12 @@ FOLDER = runpy.run_path(str(ROOT / "scripts/test-folder-skips.py"))
 PHOTOS = runpy.run_path(str(ROOT / "scripts/test-photo-mode.py"))
 CULLING = runpy.run_path(str(ROOT / "scripts/test-photo-culling.py"))
 PIPELINE = runpy.run_path(str(ROOT / "scripts/test-photo-pipeline.py"))
+PHOTO_MATRIX = runpy.run_path(str(ROOT / "scripts/test-photo-matrix.py"))
 PLAYBACK = runpy.run_path(str(ROOT / "scripts/test-plugin-v2-playback.py"))
 TRANSPORT = runpy.run_path(str(ROOT / "scripts/test-plugin-v2-transport.py"))
 PLUGINS = ("jit-smoke", "ignored-tests")
 MATRIX_RECORDS = (*PLUGINS, "adaptive-receipt", "transport-receipt", "ab-receipt")
-RECORDS = (*MATRIX_RECORDS, "folder-skips", "photo-mode", "photo-culling", "photo-pipeline")
+RECORDS = (*MATRIX_RECORDS, "folder-skips", "photo-mode", "photo-culling", "photo-pipeline", "photo-matrix")
 ARCHIVES = ("plugin-v2-windows-jit-2026-11-24.json", "plugin-v2-windows-4k-transport-2026-11-25.json")
 
 # These are the reviewed observations, not a baseline count. Manual inventory rows
@@ -158,13 +159,23 @@ def _verify(target: Path, meta: dict, raw) -> dict:
     kind, fixtures = meta["kind"], meta["fixtures"]
     if kind == "ignored-tests":
         return _inventory(target, fixtures, raw)
-    if kind in ("jit-smoke", "folder-skips", "photo-mode", "photo-culling", "photo-pipeline"):
+    if kind in ("jit-smoke", "folder-skips", "photo-mode", "photo-culling", "photo-pipeline", "photo-matrix"):
         binary = _profile(target, meta["build_mode"]) / ("iris.exe" if os.name == "nt" else "iris")
         if not _matches(binary, meta["executable_sha256"]):
             raise ValueError("host identity mismatch")
+    if kind == "photo-matrix":
+        measured = PHOTO_MATRIX["verify_observations"](raw["observations"], meta["platform"])
+        if set(fixtures) - {"display"} != PHOTO_MATRIX["expected_fixtures"](measured):
+            raise ValueError("missing matrix digests")
+        subset = "portable subset without HEIC and wide gamut" if measured["portable"] else "including HEIC and ICC"
+        pair = "case-sensitive pair included" if measured["case_pair"] else "case-sensitive pair not run"
+        return {"summary": f'{measured["frames"]} screenshot states, {measured["native"]} native, '
+                           f'{measured["fallback"]} fallback, {measured["rejected"]} rejected. '
+                           f'Max channel error {measured["max_error"]}, {subset}, {pair}.',
+                "observations": measured}
     if kind == "photo-pipeline":
         observed = raw["observations"]
-        PIPELINE["verify_observations"](observed)
+        PIPELINE["verify_observations"](observed, meta["platform"])
         return {"summary": "Native photos, screen samples, A/B comparison, hold to inspect, 100 queued keys, "
                            "private mode, replacement, disconnection and mpv round trip verified.",
                 "observations": observed}
@@ -427,7 +438,8 @@ def _check_destinations(data, output, bundle, summary, attachments):
 
 def report(output: Path | None, fmt: str | None, github_summary: bool, require_plugins: bool,
            require_photo: bool = False, *, require_culling: bool = False,
-           require_pipeline: bool = False, bundle: Path | None = None, attachments: list[Path] | None = None) -> int:
+           require_pipeline: bool = False, require_matrix: bool = False,
+           bundle: Path | None = None, attachments: list[Path] | None = None) -> int:
     attachments = attachments or []
     if attachments and bundle is None:
         raise ValueError("--attach requires --bundle")
@@ -464,4 +476,5 @@ def report(output: Path | None, fmt: str | None, github_summary: bool, require_p
     missing_photo = require_photo and records["photo-mode"]["status"] != "passed"
     missing_culling = require_culling and records["photo-culling"]["status"] != "passed"
     missing_pipeline = require_pipeline and records["photo-pipeline"]["status"] != "passed"
-    return int(failed or missing_plugins or missing_photo or missing_culling or missing_pipeline)
+    missing_matrix = require_matrix and records["photo-matrix"]["status"] != "passed"
+    return int(failed or missing_plugins or missing_photo or missing_culling or missing_pipeline or missing_matrix)
