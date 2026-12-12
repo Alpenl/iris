@@ -264,6 +264,9 @@ pub(super) struct ToolbarButtonProbe {
 #[cfg(any(debug_assertions, feature = "devtools"))]
 type ToolbarButtonProbes = Rc<std::cell::RefCell<Vec<ToolbarButtonProbe>>>;
 
+#[cfg(any(debug_assertions, feature = "devtools"))]
+type PhotoButtonProbes = Rc<std::cell::RefCell<Vec<(&'static str, usize, Bounds<Pixels>)>>>;
+
 /// Measure the button itself, clipped to the current dock or scroll viewport.
 /// The absolute canvas contributes no width and does not register a hit target.
 #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -305,6 +308,8 @@ pub(super) struct LayoutProbes {
     pub(super) preview_painted: Rc<Cell<Option<(gpui::ImageId, u32)>>>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) directory_covers: Rc<std::cell::RefCell<Vec<(usize, usize)>>>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) photo_buttons: PhotoButtonProbes,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) retry_settings: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) vol_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -354,6 +359,7 @@ impl LayoutProbes {
         #[cfg(any(debug_assertions, feature = "devtools"))]
         {
             self.directory_covers.borrow_mut().clear();
+            self.photo_buttons.borrow_mut().clear();
             self.retry_settings.set(None);
             self.toolbar_buttons.borrow_mut().clear();
             self.toolbar_overflow_buttons.borrow_mut().clear();

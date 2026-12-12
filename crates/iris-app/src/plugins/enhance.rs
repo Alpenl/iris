@@ -50,6 +50,13 @@ struct ActiveAnnotation {
     local_photo_edit: bool,
 }
 
+#[cfg(any(debug_assertions, feature = "devtools"))]
+impl super::PluginController {
+    pub fn host_annotation_in_flight(&self) -> bool {
+        self.annotations.active.is_some()
+    }
+}
+
 impl AnnotationJobState {
     pub fn cancel_in_flight(&self) {
         if let Some(job) = &self.active {

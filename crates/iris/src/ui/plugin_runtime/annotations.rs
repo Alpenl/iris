@@ -264,6 +264,37 @@ impl WindowShell {
     }
 }
 
+/// Report only visible pieces of real controls. A clipped or offscreen control
+/// cannot be clicked by the window harness.
+fn photo_button(
+    m: &WindowShell,
+    kind: &'static str,
+    index: usize,
+    button: gpui::Stateful<gpui::Div>,
+) -> gpui::Stateful<gpui::Div> {
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let button = {
+        let probes = m.chrome.probes.photo_buttons.clone();
+        button.relative().child(
+            gpui::canvas(
+                move |rect, window, _| {
+                    let visible = rect.intersect(&window.content_mask().bounds);
+                    if visible.size.width > px(0.) && visible.size.height > px(0.) {
+                        probes.borrow_mut().push((kind, index, visible));
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0()
+            .size_full(),
+        )
+    };
+    #[cfg(not(any(debug_assertions, feature = "devtools")))]
+    let _ = (m, kind, index);
+    button
+}
+
 fn photo_filters(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> gpui::Div {
     use PhotoColorFilter as Color;
     use PhotoRatingFilter as Rating;
@@ -285,11 +316,16 @@ fn photo_filters(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> gpui:
         })
     };
     let rating_choice = |id: usize, text: String, rating| {
-        chip_button(
-            ("photo-rating-filter", id),
-            text,
-            current.rating == rating,
-            t,
+        photo_button(
+            m,
+            "rating-filter",
+            id,
+            chip_button(
+                ("photo-rating-filter", id),
+                text,
+                current.rating == rating,
+                t,
+            ),
         )
         .on_click(on_filter(PhotoFilter { rating, ..current }))
     };
@@ -309,7 +345,8 @@ fn photo_filters(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> gpui:
         } else {
             chip_button(id, loc.pick("无色标", "Unlabelled"), selected, t)
         };
-        choice.on_click(on_filter(PhotoFilter { color, ..current }))
+        photo_button(m, "color-filter", id.1, choice)
+            .on_click(on_filter(PhotoFilter { color, ..current }))
     });
     vstack(5.)
         .w_full()
@@ -328,11 +365,16 @@ fn photo_filters(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> gpui:
                 )
                 .when(current.active(), |d| {
                     d.child(
-                        chip_button(
-                            "reset-photo-filter",
-                            loc.pick("清除筛选", "Clear filters"),
-                            false,
-                            t,
+                        photo_button(
+                            m,
+                            "clear-filter",
+                            0,
+                            chip_button(
+                                "reset-photo-filter",
+                                loc.pick("清除筛选", "Clear filters"),
+                                false,
+                                t,
+                            ),
                         )
                         .on_click(on_filter(PhotoFilter::default())),
                     )
@@ -451,12 +493,14 @@ pub(in crate::ui) fn render_personal_annotations(
             compact_icon_button(id, Icon::Close, false, false, t)
                 .tooltip(tip(loc.pick("清除色标", "Clear color label"), None))
         };
-        button.on_click(model_listener(model, move |this, _, _, cx| {
-            if this.playback().load_generation() != generation {
-                return;
-            }
-            this.native_annotation(Some(StoreAnnotationEdit::Color { color }), cx);
-        }))
+        button
+            .when(photo, |d| photo_button(m, "label", i, d))
+            .on_click(model_listener(model, move |this, _, _, cx| {
+                if this.playback().load_generation() != generation {
+                    return;
+                }
+                this.native_annotation(Some(StoreAnnotationEdit::Color { color }), cx);
+            }))
     });
     if photo {
         let row = |label: &'static str, buttons: gpui::Div| {
@@ -500,7 +544,7 @@ pub(in crate::ui) fn render_personal_annotations(
                     ]
                     .map(|(action, id, label)| {
                         let enabled = m.app.can_replay_photo_edit(action);
-                        chip_button(id, label, false, t)
+                        photo_button(m, id, 0, chip_button(id, label, false, t))
                             .tooltip(m.act_tip(label, id))
                             .when(!enabled, |d| d.opacity(0.45).cursor_default())
                             .when(enabled, |d| {
@@ -519,16 +563,21 @@ pub(in crate::ui) fn render_personal_annotations(
                         ))
                         .child(row(
                             loc.pick("评分后自动下一张", "Advance after rating"),
-                            controls().child(crate::ui::kit::form::toggle(
-                                "photo-auto-advance",
-                                auto,
-                                t,
-                                model_listener(model, move |this, _, _, cx| {
-                                    if this.playback().load_generation() == generation {
-                                        this.app.set_photo_auto_advance(!auto);
-                                        this.notify_ui(cx);
-                                    }
-                                }),
+                            controls().child(photo_button(
+                                m,
+                                "auto",
+                                0,
+                                crate::ui::kit::form::toggle(
+                                    "photo-auto-advance",
+                                    auto,
+                                    t,
+                                    model_listener(model, move |this, _, _, cx| {
+                                        if this.playback().load_generation() == generation {
+                                            this.app.set_photo_auto_advance(!auto);
+                                            this.notify_ui(cx);
+                                        }
+                                    }),
+                                ),
                             )),
                         ))
                         .when(

@@ -397,6 +397,14 @@ impl WindowShell {
                 }
             }
             "open" => self.open_path(Path::new(arg), cx),
+            "scroll-info-end" => {
+                if self.overlays.info_open {
+                    let scroll = &self.overlays.info_scroll;
+                    scroll.set_offset(gpui::point(px(0.), -scroll.max_offset().height));
+                    self.notify_ui(cx);
+                }
+                eprintln!("[iris/control] scroll-info-end {}", self.overlays.info_open);
+            }
             "sidebar" => {
                 let (mode, page) = match arg {
                     "playlist" => (SidebarMode::Playlist, None),
@@ -509,6 +517,32 @@ impl WindowShell {
                     .get()
                     .map(|(id, sec)| format!("{{\"bucket\":{sec},\"id\":{}}}", id.0));
                 let wb = self.app.workbench();
+                let culling = if self.app.can_cull_photos() && !self.media_load_pending() {
+                    let controls = self
+                        .chrome
+                        .probes
+                        .photo_buttons
+                        .borrow()
+                        .iter()
+                        .map(|(kind, index, rect)| {
+                            format!(r#""{kind}-{index}":{}"#, json_bounds(Some(*rect)))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!(
+                        r#"{{"busy":{},"auto":{},"filter":{},"matches":{},"undo":{},"redo":{},"controls":{{{controls}}}}}"#,
+                        self.plugins().host_annotation_in_flight(),
+                        self.app.photo_auto_advance(),
+                        self.catalog().photo_filter().active(),
+                        self.app.matching_photo_count(),
+                        self.app
+                            .can_replay_photo_edit(iris_app::PhotoHistoryAction::Undo),
+                        self.app
+                            .can_replay_photo_edit(iris_app::PhotoHistoryAction::Redo),
+                    )
+                } else {
+                    "null".to_owned()
+                };
                 let covers = self
                     .chrome
                     .probes
@@ -526,7 +560,7 @@ impl WindowShell {
                         "\"write_blocked\":{},\"preview_epoch\":{},\"hover_buckets\":{:?},",
                         "\"video_thumbnails\":{},\"photo_thumbnails\":{},\"media_ready\":{},",
                         "\"photo_zoom\":{},\"photo_zoom_label\":{},\"filmstrip\":{},\"slideshow\":{},",
-                        "\"directory_covers\":[{}],\"retry_settings\":{},",
+                        "\"directory_covers\":[{}],\"photo_culling\":{},\"retry_settings\":{},",
                         "\"painted_preview\":{},\"timeline\":{}}}"
                     ),
                     self.window_id,
@@ -550,6 +584,7 @@ impl WindowShell {
                     json_bounds(self.chrome.probes.filmstrip_bounds.get()),
                     self.catalog_ui.slideshow.is_active(),
                     covers,
+                    culling,
                     json_bounds(self.chrome.probes.retry_settings.get()),
                     painted.as_deref().unwrap_or("null"),
                     json_bounds(self.chrome.probes.progress_bounds.get()),
