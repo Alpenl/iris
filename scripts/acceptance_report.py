@@ -23,12 +23,13 @@ FOLDER = runpy.run_path(str(ROOT / "scripts/test-folder-skips.py"))
 PHOTOS = runpy.run_path(str(ROOT / "scripts/test-photo-mode.py"))
 CULLING = runpy.run_path(str(ROOT / "scripts/test-photo-culling.py"))
 PIPELINE = runpy.run_path(str(ROOT / "scripts/test-photo-pipeline.py"))
+DETAIL = runpy.run_path(str(ROOT / "scripts/test-photo-detail.py"))
 PHOTO_MATRIX = runpy.run_path(str(ROOT / "scripts/test-photo-matrix.py"))
 PLAYBACK = runpy.run_path(str(ROOT / "scripts/test-plugin-v2-playback.py"))
 TRANSPORT = runpy.run_path(str(ROOT / "scripts/test-plugin-v2-transport.py"))
 PLUGINS = ("jit-smoke", "ignored-tests")
 MATRIX_RECORDS = (*PLUGINS, "adaptive-receipt", "transport-receipt", "ab-receipt")
-RECORDS = (*MATRIX_RECORDS, "folder-skips", "photo-mode", "photo-culling", "photo-pipeline", "photo-matrix")
+RECORDS = (*MATRIX_RECORDS, "folder-skips", "photo-mode", "photo-culling", "photo-pipeline", "photo-matrix", "photo-detail")
 ARCHIVES = ("plugin-v2-windows-jit-2026-11-24.json", "plugin-v2-windows-4k-transport-2026-11-25.json")
 
 # These are the reviewed observations, not a baseline count. Manual inventory rows
@@ -159,10 +160,19 @@ def _verify(target: Path, meta: dict, raw) -> dict:
     kind, fixtures = meta["kind"], meta["fixtures"]
     if kind == "ignored-tests":
         return _inventory(target, fixtures, raw)
-    if kind in ("jit-smoke", "folder-skips", "photo-mode", "photo-culling", "photo-pipeline", "photo-matrix"):
+    if kind in ("jit-smoke", "folder-skips", "photo-mode", "photo-culling", "photo-pipeline", "photo-matrix", "photo-detail"):
         binary = _profile(target, meta["build_mode"]) / ("iris.exe" if os.name == "nt" else "iris")
         if not _matches(binary, meta["executable_sha256"]):
             raise ValueError("host identity mismatch")
+    if kind == "photo-detail":
+        observed = raw["observations"]
+        DETAIL["verify_observations"](observed)
+        times = {backend: {key: observed[backend][key] for key in ("ack_ms", "ready_upper_ms", "visible_upper_ms")}
+                 for backend in ("mpv", "native")}
+        return {"summary": f'Centered 1:1 single-pixel detail verified. First matching capture within '
+                           f'{times["mpv"]["visible_upper_ms"]:.1f} ms on mpv and '
+                           f'{times["native"]["visible_upper_ms"]:.1f} ms on native.',
+                "observations": times}
     if kind == "photo-matrix":
         measured = PHOTO_MATRIX["verify_observations"](raw["observations"], meta["platform"])
         if set(fixtures) - {"display"} != PHOTO_MATRIX["expected_fixtures"](measured):
@@ -176,7 +186,7 @@ def _verify(target: Path, meta: dict, raw) -> dict:
     if kind == "photo-pipeline":
         observed = raw["observations"]
         PIPELINE["verify_observations"](observed, meta["platform"])
-        return {"summary": "Native photos, screen samples, A/B comparison, hold to inspect, 100 queued keys, "
+        return {"summary": "Native photos, screen samples, side-by-side comparison, hold to inspect, 100 queued keys, "
                            "private mode, replacement, disconnection and mpv round trip verified.",
                 "observations": observed}
     if kind == "photo-culling":
@@ -270,7 +280,7 @@ def _verify(target: Path, meta: dict, raw) -> dict:
 
 def _record(target: Path, kind: str, origin: dict) -> dict:
     path = target / ("v2-ci" if kind in PLUGINS else "v2-contracts") / f"{kind}.json"
-    item = {"path": "target/" + path.relative_to(target).as_posix(), "command": evidence.COMMANDS[kind]}
+    item = {"path": "target/" + path.relative_to(target).as_posix(), "command": evidence.command_for(kind, origin["platform"])}
     try:
         meta, raw = evidence.load_evidence(path, kind)
     except FileNotFoundError:
@@ -438,7 +448,7 @@ def _check_destinations(data, output, bundle, summary, attachments):
 
 def report(output: Path | None, fmt: str | None, github_summary: bool, require_plugins: bool,
            require_photo: bool = False, *, require_culling: bool = False,
-           require_pipeline: bool = False, require_matrix: bool = False,
+           require_pipeline: bool = False, require_matrix: bool = False, require_detail: bool = False,
            bundle: Path | None = None, attachments: list[Path] | None = None) -> int:
     attachments = attachments or []
     if attachments and bundle is None:
@@ -477,4 +487,6 @@ def report(output: Path | None, fmt: str | None, github_summary: bool, require_p
     missing_culling = require_culling and records["photo-culling"]["status"] != "passed"
     missing_pipeline = require_pipeline and records["photo-pipeline"]["status"] != "passed"
     missing_matrix = require_matrix and records["photo-matrix"]["status"] != "passed"
-    return int(failed or missing_plugins or missing_photo or missing_culling or missing_pipeline or missing_matrix)
+    missing_detail = require_detail and records["photo-detail"]["status"] != "passed"
+    return int(failed or missing_plugins or missing_photo or missing_culling or missing_pipeline
+               or missing_matrix or missing_detail)

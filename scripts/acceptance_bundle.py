@@ -15,9 +15,9 @@ import zipfile
 import zlib
 
 if __package__:
-    from .run_evidence import COMMANDS
+    from .run_evidence import COMMANDS, command_for
 else:
-    from run_evidence import COMMANDS
+    from run_evidence import COMMANDS, command_for
 
 SCHEMA = "iris.acceptance-bundle/1"
 FILE_LIMIT = 8 << 20
@@ -310,11 +310,8 @@ def _project(data):
                      and record.get("result_sha256") and record.get("build_mode")
                      and (harnesses if name == "ignored-tests" else record.get("executable_sha256")),
                      "Passed record lacks a matching verified source or binary")
-        command = COMMANDS.get(name)
-        if command:
-            if name == "ignored-tests" and row["status"] == "skipped":
-                command = "python3 -B scripts/run-plugin-v2-ci.py"
-            record["command"] = command + (" --release" if row.get("build_mode") == "release" else "")
+        if name in COMMANDS:
+            record["command"] = command_for(name, report["platform"], row.get("build_mode"), row["status"])
         report["records"][_identifier(name)] = record
     for code, row in data["matrix"].items():
         _require(row["status"] in STATES)

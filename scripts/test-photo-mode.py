@@ -337,7 +337,10 @@ def main():
     parser.add_argument("--bin", type=Path, required=True)
     parser.add_argument("--release", action="store_true", help="record a release devtools build")
     parser.add_argument("--ffmpeg", default="ffmpeg")
+    parser.add_argument("--allow-desktop-capture", action="store_true", help="Required on an isolated Windows desktop")
     args = parser.parse_args()
+    if os.name == "nt" and not args.allow_desktop_capture:
+        parser.error("Windows captures a desktop rectangle. Use --allow-desktop-capture on an isolated desktop.")
     for name in list(os.environ):
         if name.startswith("IRIS_"):
             os.environ.pop(name)

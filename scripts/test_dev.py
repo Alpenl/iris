@@ -29,6 +29,12 @@ def libtest(*names, code=0):
 
 
 class Commands(unittest.TestCase):
+    def test_windows_capture_instructions_only_accompany_real_desktop_sampling(self):
+        for kind in ("photo-pipeline", "photo-detail", "photo-matrix", "photo-mode"):
+            self.assertIn("--allow-desktop-capture", evidence.command_for(kind, "windows", "release"))
+            self.assertNotIn("--allow-desktop-capture", evidence.command_for(kind, "macos"))
+        self.assertNotIn("--allow-desktop-capture", evidence.command_for("photo-culling", "windows"))
+
     def setUp(self):
         self.space = self.enterContext(patch.object(dev.dev_disk, "check_build_space"))
         self.out = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
@@ -416,7 +422,7 @@ class Reports(unittest.TestCase):
         data = report.collect(self.target)
         self.assertEqual(set(data["records"]),
                          {"jit-smoke", "ignored-tests", "adaptive-receipt", "transport-receipt",
-                          "ab-receipt", "folder-skips", "photo-mode", "photo-culling", "photo-pipeline", "photo-matrix"})
+                          "ab-receipt", "folder-skips", "photo-mode", "photo-culling", "photo-pipeline", "photo-matrix", "photo-detail"})
         self.assertEqual(set(data["matrix"]), {f"A{i:02d}" for i in range(1, 16)} | {f"L-{i:02d}" for i in range(1, 10)})
         self.assertEqual({row["status"] for row in data["matrix"].values()}, {"not_run"})
         self.assertIn("1.25", data["matrix"]["L-04"]["title"])
