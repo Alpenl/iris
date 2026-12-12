@@ -87,7 +87,7 @@ class Animation(unittest.TestCase):
 
     def test_each_handoff_needs_native_pixels_and_a_stable_replacement_without_black(self):
         verify = CHECKS["verify_observations"]
-        for change in ("omit", "black", "stale", "missing-animation"):
+        for change in ("omit", "black", "old-swap", "stale", "missing-animation"):
             data = observations()
             sample = data["handoffs"][-1]
             rows = sample["still.png"]
@@ -95,6 +95,8 @@ class Animation(unittest.TestCase):
                 data["handoffs"].pop()
             elif change == "black":
                 rows.insert(0, dict(frame=0, paused=False, ms=20, rgb=[[0, 0, 0]] * 2))
+            elif change == "old-swap":
+                rows.insert(0, dict(frame=0, paused=False, ms=20, rgb=[[255, 255, 0]] * 2))
             elif change == "stale":
                 rows[-1]["rgb"] = [[255, 0, 0]] * 2
             else:

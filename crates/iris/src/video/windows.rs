@@ -28,6 +28,7 @@ use windows::Win32::{
             DCompositionCreateDevice, IDCompositionDevice, IDCompositionScaleTransform,
             IDCompositionTarget, IDCompositionTransform, IDCompositionVisual,
         },
+        Dwm::DwmFlush,
         Dxgi::{
             Common::*, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
             DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
@@ -743,10 +744,15 @@ impl Renderer {
         if self.has_frame
             && let Some(request) = handoff
         {
-            // The loading cover belongs to a different composition tree. Keep
-            // it up until the worker has both presented mpv and committed DComp.
-            // This is the render thread, outside all locks. A black clear never qualifies.
-            unsafe { self.comp.WaitForCommitCompletion()? };
+            // The tree and its flip-model swapchain have separate queues.
+            // DComp may have reattached the *previous* mpv buffer (or the
+            // startup black buffer) before DXGI's replacement is visible.
+            // SAFETY: Only this worker owns the DComp device. Wait outside
+            // all locks, once per photo handoff, never during normal video.
+            unsafe {
+                self.comp.WaitForCommitCompletion()?;
+                DwmFlush()?;
+            }
             pending
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)

@@ -40,7 +40,9 @@ OUTGOING = {"still.png": "RR", "still.webp": "MM"}
 PRESENTATION_LIMIT_MS = 1000
 # The first transition exercises a cold swap chain. Repeat with a populated
 # buffer so a previous still cannot stand in for the next native scene.
-HANDOFF = ("motion.webp", "still.png")
+# Leave yellow in mpv after each round. Accidentally revealing it during
+# the next red → magenta handoff must fail, even on the third iteration.
+HANDOFF = ("motion.webp", "still.png", "still.webp")
 REPEATS = 2
 
 

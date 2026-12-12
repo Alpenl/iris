@@ -401,7 +401,12 @@ impl Renderer {
         if !request.is_empty() {
             self.layout = None;
             let result = if srgb {
-                // Keep draining mpv while the photo layer covers the swap chain.
+                // The previous mpv buffer predates this native scene and
+                // cannot satisfy its eventual return to playback. A frame
+                // drained under this scene can still be drawn after it.
+                if self.photos.is_none() {
+                    self.has_frame = false;
+                }
                 self.has_frame |= skip_render_update(&self.render)?;
                 self.compose(layout, pending, &request)
             } else {
