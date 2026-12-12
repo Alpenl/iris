@@ -188,11 +188,15 @@ impl CatalogController {
     /// Closes any active plugin browse view and resets `active_source` to `Local`, bumping `dir_generation`
     /// so late browse pages or local refreshes cannot clobber the transition.
     pub fn close_plugin_browse(&mut self, plugins: &mut PluginController) -> PluginBatchOutcome {
+        // Every local open fences old plugin requests, including sibling
+        // turns. Only switching sources invalidates the local row index here.
         self.bump_dir_generation();
+        if !self.active_source.is_local() {
+            self.built_rows_key = None;
+        }
         let out = plugins.close_browse(&mut self.active_source);
         self.plugin_sort_override = None;
         self.active_source = ActiveSource::Local;
-        self.built_rows_key = None;
         out
     }
 

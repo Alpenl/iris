@@ -1288,7 +1288,12 @@ fn catalog_cache_coherence_lazy_index_favorites_and_unicode_search() {
         other => panic!("expected OpenCatalogItem step, got {other:?}"),
     }
 
-    // Same-folder install_local_directory + rebuild_rows hits the O(1) cache fast path and updates selection.
+    // Local UI navigation closes any plugin browse before preparing the file.
+    // This must still cancel stale work without dropping the lazy row index.
+    let generation = catalog.dir_generation;
+    let _ = catalog.close_plugin_browse(&mut plugins);
+    assert_ne!(catalog.dir_generation, generation);
+    assert!(catalog.built_rows_key.is_some());
     catalog.set_local_directory(local_dir, &plugins, Some(&sigma_uri), None);
     assert_eq!(catalog.filmstrip_index(), 0);
     assert_eq!(
