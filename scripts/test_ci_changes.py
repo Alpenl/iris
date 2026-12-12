@@ -30,7 +30,7 @@ class PathPolicyTests(unittest.TestCase):
     def test_only_root_and_docs_markdown_or_exact_script_paths_are_lightweight(self):
         for paths, expected in [
             ([], REBUILD),
-            (["README.zh-CN.md", "docs/sub dir/guide.md", "docs/.md"], DOCS),
+            (["CONTRIBUTING.md", "docs/sub dir/guide.md", "docs/.md"], DOCS),
             (["scripts/check-project.py"], SCRIPTS),
             (["README.md", "scripts/test_ci_changes.py", "scripts/test_New_v2.py"], SCRIPTS),
             (["scripts/make-photo-test-media.sh", "scripts/release/build-delta.py",
@@ -53,6 +53,13 @@ class PathPolicyTests(unittest.TestCase):
         ]:
             with self.subTest(path=path):
                 self.assertEqual(changes.classify([path], self.crates)[:3], PLATFORMS)
+
+    def test_source_distribution_documents_run_the_tests_that_read_them(self):
+        for path in ("README.md", "README.zh-CN.md", "docs/DECISIONS.md"):
+            with self.subTest(path=path):
+                self.assertEqual(changes.classify([path], self.crates)[:3], SCRIPTS)
+                self.assertEqual(changes.classify(["docs/TESTING.md", path], self.crates)[:3], SCRIPTS)
+                self.assertEqual(changes.classify([path, "crates/iris/src/main.rs"], self.crates)[:3], PLATFORMS)
 
     def test_every_official_source_and_published_readme_requires_rebuild(self):
         builder = runpy.run_path(str(changes.ROOT / "scripts/build-official-plugins.py"))
@@ -148,7 +155,7 @@ class GitChangesTests(unittest.TestCase):
 
     def test_single_parent_bad_revision_and_empty_diff_fail_closed(self):
         self.check(REBUILD, "--event", "pull_request")
-        self.write("README.md", "after\n")
+        self.write("CONTRIBUTING.md", "after\n")
         self.commit()
         self.check(REBUILD, "--event", "pull_request")
         self.check(REBUILD, "--base", "missing")
@@ -156,7 +163,7 @@ class GitChangesTests(unittest.TestCase):
         self.check(DOCS, "--base", "HEAD^")
         self.write("scripts/build-official-plugins.py", "OFFICIAL_SOURCE_CRATES = load()\n")
         self.commit()
-        self.write("README.md", "docs-only change with invalid source list\n")
+        self.write("CONTRIBUTING.md", "docs-only change with invalid source list\n")
         self.commit()
         self.check(REBUILD, "--base", "HEAD^")
         self.check(DOCS, "--base", "HEAD~3", "--head", "HEAD~2")
@@ -174,6 +181,9 @@ class GitChangesTests(unittest.TestCase):
             self.check(expected, "--event", "pull_request", "--github-output", str(self.output))
 
     def test_renames_include_both_old_and_new_paths(self):
+        self.git("mv", "README.md", "notes.md")
+        self.commit()
+        self.check(SCRIPTS, "--base", "HEAD^")
         source = "crates/iris-fixture/src/lib.rs"
         for old, new in [(source, "moved.md"), ("moved.md", source)]:
             self.git("mv", old, new)
@@ -181,8 +191,8 @@ class GitChangesTests(unittest.TestCase):
             self.assertIn(source, self.check(REBUILD, "--base", "HEAD^"))
 
     def test_local_includes_index_worktree_and_untracked_but_respects_ignores(self):
-        self.write("README.md", "staged\n")
-        self.git("add", "README.md")
+        self.write("CONTRIBUTING.md", "staged\n")
+        self.git("add", "CONTRIBUTING.md")
         self.write("target/debug/generated.rs", "ignored\n")
         self.check(DOCS, "--local")
         self.write("scripts/check-project.py", "# new script\n")

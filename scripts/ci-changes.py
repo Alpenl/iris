@@ -20,7 +20,11 @@ REBUILD_FILES = {
     ".github/workflows/check.yml",
 }
 # Apart from discovered unit tests, only these exact paths qualify.
-SCRIPT_FILES = {
+SCRIPT_INPUTS = {
+    # test_package.py verifies source distribution promises in these documents.
+    "README.md",
+    "README.zh-CN.md",
+    "docs/DECISIONS.md",
     "scripts/benchmark-plugin-v2.py",
     "scripts/check-project.py",
     "scripts/check-windows-installer.py",
@@ -81,17 +85,17 @@ def classify(paths: list[str], crates: tuple[str, ...]) -> Selection:
     for path in paths:
         if path in REBUILD_FILES or path.startswith(rebuild_dirs):
             return full_rebuild(f"Build input or check policy changed at {path!a}.")
-        if path.isprintable() and re.fullmatch(r"(?:docs/.*|[^/]+)\.md", path):
-            continue
         # Match the top-level unittest discovery in check-project.py.
-        if path in SCRIPT_FILES or re.fullmatch(r"scripts/test_[A-Za-z0-9_]+\.py", path):
+        if path in SCRIPT_INPUTS or re.fullmatch(r"scripts/test_[A-Za-z0-9_]+\.py", path):
             script = script or path
+        elif path.isprintable() and re.fullmatch(r"(?:docs/.*|[^/]+)\.md", path):
+            continue
         else:
             other = other or path
     if other:
         return Selection(False, False, False, f"Full checks. {other!a} needs the platform builds.")
     if script:
-        return Selection(False, True, False, f"Script checks. Changes limited to approved scripts ({script!a}) and docs.")
+        return Selection(False, True, False, f"Script checks. {script!a} needs project and packaging tests.")
     return Selection(True, False, False, "Docs only. All changed files are Markdown under docs/ or at the root.")
 
 
