@@ -1,21 +1,33 @@
 #!/usr/bin/env python3
 """Fast, zero-network architectural & security invariant gates for Iris."""
+import argparse
 import ast
 from concurrent.futures import ThreadPoolExecutor
 import difflib
+from importlib import import_module
 import json
 import re
+import shlex
 import subprocess
 import threading
 from pathlib import Path
 import sys
 import tomllib
+import unittest
 
 sys.dont_write_bytecode = True
 if not __debug__:
     raise RuntimeError("Optimization (-O / PYTHONOPTIMIZE) disables project invariant gates")
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# Additional scripts/test_*.py modules run automatically. Losing an established
+# suite must not silently shrink the gate.
+REQUIRED_PYTHON_SUITES = {
+    "scripts/test_package.py",
+    "scripts/test_iris_plugin_cli.py",
+    "scripts/test_plugin_ui_harness.py",
+}
 
 
 def _require(condition: bool, message: str):
@@ -788,29 +800,60 @@ def check_bounded_json_in_sync(base_src: str, sdk_src: str, api_wire: str):
         _require(False, f"bounded JSON validators drifted between iris-base and iris-plugin-sdk:\n{diff}")
 
 
+def discover_python_unit_suites(root: Path) -> list[str]:
+    """Only direct test_*.py files are unit suites. test-*.py scripts drive external tools or UI."""
+    return sorted(
+        path.relative_to(root).as_posix()
+        for path in (root / "scripts").glob("test_*.py")
+        if path.is_file() and not path.is_symlink()
+    )
+
+
+def _run_selected_suite(unit_suite: str):
+    # Match python -m unittest scripts/test_name.py, including relative imports.
+    sys.path[0] = str(ROOT)
+    try:
+        module = import_module(f"scripts.{Path(unit_suite).stem}")
+        if Path(module.__file__).resolve() != ROOT / unit_suite:
+            raise ImportError(f"Expected {unit_suite}, imported {module.__file__}")
+        suite = unittest.defaultTestLoader.loadTestsFromModule(module)
+        # Python 3.11's unittest CLI exits successfully for an empty suite.
+        if not suite.countTestCases():
+            raise RuntimeError(f"No unittest cases found in {unit_suite}")
+        result = unittest.TextTestRunner().run(suite)
+    except SystemExit as exc:
+        raise RuntimeError(f"{unit_suite} exited before unittest finished") from exc
+    if not result.wasSuccessful():
+        raise SystemExit(1)
+
+
+def _rerun_command(command: list[str]) -> str:
+    return subprocess.list2cmdline(command) if sys.platform == "win32" else shlex.join(command)
+
+
 def run_python_unit_suite(unit_suite: str, *, cwd: Path = ROOT):
-    """Run a Python unittest module, emitting captured output to stderr on failure."""
+    """Run one suite in isolation and keep each process's output together."""
+    command = [sys.executable, "-B", "scripts/check-project.py", "--python-unit-suite", unit_suite]
     completed = subprocess.run(
-        [sys.executable, "-B", "-m", "unittest", unit_suite],
+        command,
         cwd=cwd,
         check=False,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        errors="backslashreplace",
     )
-    if completed.returncode != 0:
+    stream = sys.stderr if completed.returncode else sys.stdout
+    status = f" failed (exit={completed.returncode})" if completed.returncode else ""
+    with _STDERR_LOCK:
+        print(f"=== {unit_suite}{status} ===", file=stream)
+        print(f"Rerun: {_rerun_command(command)}", file=stream)
         if completed.stdout:
-            with _STDERR_LOCK:
-                sys.stderr.write(f"=== {unit_suite} failed (exit={completed.returncode}) ===\n")
-                sys.stderr.write(completed.stdout)
-                if not completed.stdout.endswith("\n"):
-                    sys.stderr.write("\n")
-                sys.stderr.flush()
-        raise subprocess.CalledProcessError(
-            completed.returncode,
-            completed.args,
-            output=completed.stdout,
-        )
+            stream.write(completed.stdout)
+            if not completed.stdout.endswith("\n"):
+                stream.write("\n")
+        stream.flush()
+    completed.check_returncode()
 
 
 def _run_cargo_metadata(cwd: Path) -> dict:
@@ -853,9 +896,29 @@ def _check_official_plugins_bundle(cwd: Path):
 
 
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] == "--future-incompat-report":
-        check_future_incompatibilities(Path(sys.argv[2]))
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--future-incompat-report", metavar="PATH", help="Only check the Cargo report")
+    mode.add_argument("--python-unit-suite", metavar="FILE", help="Only run one scripts/test_*.py suite")
+    args = parser.parse_args()
+    if args.future_incompat_report is not None:
+        if not args.future_incompat_report.strip():
+            parser.error("--future-incompat-report requires a path")
+        check_future_incompatibilities(Path(args.future_incompat_report))
         return
+
+    unit_suites = discover_python_unit_suites(ROOT)
+    if args.python_unit_suite is not None:
+        if args.python_unit_suite not in unit_suites:
+            parser.error("--python-unit-suite requires an existing scripts/test_*.py file")
+        _run_selected_suite(args.python_unit_suite)
+        return
+
+    print("Discovered Python unit suites: " + (", ".join(unit_suites) or "(none)"), flush=True)
+    missing = sorted(REQUIRED_PYTHON_SUITES.difference(unit_suites))
+    if missing:
+        rerun = _rerun_command([sys.executable, "-B", "scripts/check-project.py"])
+        raise SystemExit(f"Missing required Python unit suites: {', '.join(missing)}\nRerun: {rerun}")
 
     raw_cache: dict[Path, str] = {}
     comments_cache: dict[Path, str] = {}
@@ -890,20 +953,14 @@ def main():
             prod_cache[path] = text
         return text
 
-    unit_suites = (
-        "scripts/test_package.py",
-        "scripts/test_iris_plugin_cli.py",
-        "scripts/test_plugin_ui_harness.py",
-    )
-
     # Pre-warm rustup serially so concurrent `cargo metadata` and `cargo tree` never race on rust-toolchain.toml.
     subprocess.run(["cargo", "--version"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
 
     with ThreadPoolExecutor(max_workers=6) as pool:
-        suite_futs = [pool.submit(run_python_unit_suite, suite, cwd=ROOT) for suite in unit_suites]
         metadata_fut = pool.submit(_run_cargo_metadata, ROOT)
         tree_fut = pool.submit(run_cargo_tree, IRIS_APP_TREE_ARGS)
         official_fut = pool.submit(_check_official_plugins_bundle, ROOT)
+        suite_futs = [pool.submit(run_python_unit_suite, suite, cwd=ROOT) for suite in unit_suites]
 
         # 1. Python syntax across scripts/ and examples/
         for directory in ("scripts", "examples"):
@@ -1252,8 +1309,14 @@ def main():
         # 8. Collect background verification gates
         check_no_transitive_gpui(tree_fut.result())
         official_fut.result()
-        for fut in suite_futs:
-            fut.result()
+        failed = []
+        for suite, fut in zip(unit_suites, suite_futs):
+            try:
+                fut.result()
+            except subprocess.CalledProcessError:
+                failed.append(suite)
+        if failed:
+            raise SystemExit(f"Failed Python unit suites: {', '.join(failed)}")
 
     print(
         "All checks passed: Python syntax, libmpv/clippy boundary, devtools gate, "
