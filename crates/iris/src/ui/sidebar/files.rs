@@ -1919,7 +1919,10 @@ pub(super) fn render_sidebar_files(
                         Some(cta),
                         t,
                     )
-                } else if filter != MediaFilter::All || has_search {
+                } else if filter != MediaFilter::All
+                    || has_search
+                    || m.catalog().photo_filter().active()
+                {
                     empty_list_box(
                         loc.pick("暂无匹配的目录条目", "No matching items"),
                         false,
@@ -1969,6 +1972,24 @@ pub(super) fn render_sidebar_files(
                     )
                 })
                 .children(filters)
+                .when(m.catalog().photo_filter().active(), |d| {
+                    d.child(
+                        hstack(4.).px(px(10.)).pb(px(4.)).child(
+                            bordered_button(
+                                "dir-clear-photo-filter",
+                                loc.pick("清除照片筛选", "Clear photo filters"),
+                                true,
+                                t,
+                            )
+                            .on_click(model_listener(
+                                model,
+                                |this, _, _, cx| {
+                                    this.change_photo_filter(Default::default(), cx);
+                                },
+                            )),
+                        ),
+                    )
+                })
                 .child(
                     div()
                         .relative()

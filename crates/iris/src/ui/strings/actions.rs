@@ -116,6 +116,11 @@ pub(crate) fn action_title(locale: UiLocale, id: &str) -> &'static str {
         "toggle_vflip" => locale.pick("垂直镜像翻转", "Flip Vertically"),
         "photo_prev" => locale.pick("上一张照片", "Previous Photo"),
         "photo_next" => locale.pick("下一张照片", "Next Photo"),
+        "photo_compare" => locale.pick("并排比较照片", "Compare Photos Side by Side"),
+        "photo_keep_view" => locale.pick("翻页保持缩放和位置", "Keep Zoom and Position"),
+        "photo_peek" => locale.pick("按住临时查看原图或全图", "Hold for Actual Size or Fit"),
+        "photo_undo" => locale.pick("撤销照片标记", "Undo Photo Mark"),
+        "photo_redo" => locale.pick("重做照片标记", "Redo Photo Mark"),
         "clear_photo_rating" => locale.pick("清除照片评分", "Clear Photo Rating"),
         "rate_photo_1" => locale.pick("照片评为 1 星", "Rate Photo 1 Star"),
         "rate_photo_2" => locale.pick("照片评为 2 星", "Rate Photo 2 Stars"),
@@ -217,6 +222,11 @@ pub(in crate::ui) fn action_search_keywords(id: &str) -> &'static str {
         "toggle_vflip" => "flip vertical fz fanzhuan",
         "photo_prev" => "photo image prev syz shangyizhang",
         "photo_next" => "photo image next xyz xiayizhang",
+        "photo_compare" => "photo compare reference side by side 对比 参考图",
+        "photo_keep_view" => "photo preserve zoom position 保持缩放",
+        "photo_peek" => "photo hold peek preview 临时 原图 适应",
+        "photo_undo" => "photo image mark rating undo chexiao",
+        "photo_redo" => "photo image mark rating redo chongzuo",
         id if iris_core::keymap::PHOTO_RATING_ACTIONS.contains(&id) => {
             "photo image rate rating stars 照片 图片 评分 星级 pingfen xingji"
         }

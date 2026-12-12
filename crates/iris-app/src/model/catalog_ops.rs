@@ -23,6 +23,14 @@ use crate::playback::{NowPlayingSnapshot, SessionPort};
 use crate::plugins::PluginBatchOutcome;
 use crate::workbench::WorkbenchDomainChanges;
 
+/// Replacing the renderer for the current photo must not replay history,
+/// queue selection, folder scanning results or plugin media-open side effects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalOpen {
+    Select,
+    SwitchPhotoBackend,
+}
+
 /// Outcome of committing an asynchronous local, multi-queue, or direct remote media open.
 #[derive(Debug)]
 pub enum MediaOpenCommit {
@@ -231,6 +239,7 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn cycle_sort(&mut self) -> (Option<(SortBy, SortOrder)>, WorkbenchDomainChanges) {
+        self.photo_edits.cancel_advance();
         let cur_uri = self.playback.session().current_media_uri();
         let cur_local = self.playback.session().current();
         let is_local = self.catalog.active_source().is_local();
@@ -245,11 +254,17 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn set_filter(&mut self, filter: MediaFilter) {
+        if self.catalog.filter() != filter || self.catalog.photo_filter().active() {
+            self.photo_edits.cancel_advance();
+        }
         let cur_uri = self.playback.session().current_media_uri();
         self.catalog.set_filter(filter, cur_uri.as_ref());
     }
 
     pub fn set_search_query(&mut self, query: String) {
+        if self.catalog.search_query() != query {
+            self.photo_edits.cancel_advance();
+        }
         let cur_uri = self.playback.session().current_media_uri();
         self.catalog.set_search_query(query, cur_uri.as_ref());
     }
@@ -264,8 +279,8 @@ impl<S: SessionPort> AppModel<S> {
         query: String,
         now: Instant,
     ) -> Option<(bool, PluginBatchOutcome)> {
+        self.set_search_query(query);
         let cur_uri = self.playback.session().current_media_uri();
-        self.catalog.set_search_query(query, cur_uri.as_ref());
         let (started, mut out) =
             self.catalog
                 .submit_directory_search(&mut self.plugins, cur_uri.as_ref(), now)?;
@@ -274,6 +289,9 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn clear_directory_search(&mut self, now: Instant) -> Option<(bool, PluginBatchOutcome)> {
+        if !self.catalog.search_query().is_empty() {
+            self.photo_edits.cancel_advance();
+        }
         let cur_uri = self.playback.session().current_media_uri();
         let (started, mut out) =
             self.catalog
@@ -602,6 +620,12 @@ impl<S: SessionPort> AppModel<S> {
         {
             return None;
         }
+        if self.catalog.photo_filter().active()
+            && let Some(path) = self.playback.pending_path()
+            && let Some(index) = self.catalog.photo_index(path)
+        {
+            return Some(index);
+        }
         let playing = self.catalog.filmstrip_index();
         if self.catalog.photo_paths().get(playing)?.as_path() != session.current()? {
             return None;
@@ -641,15 +665,12 @@ impl<S: SessionPort> AppModel<S> {
             return false;
         };
         if self.catalog.is_queue_active(Some(&current)) {
-            return delta != 0
-                && self
-                    .catalog
-                    .queue()
-                    .items()
-                    .iter()
-                    .any(|item| item.kind == Kind::Photo && item.uri != current);
+            return delta != 0 && self.catalog.has_other_queue_photo(&current);
         }
-        if current.as_local_path().is_some() && self.playback.pending_path().is_none() {
+        if current.as_local_path().is_some()
+            && self.playback.pending_path().is_none()
+            && !self.catalog.photo_filter().active()
+        {
             return delta != 0 && self.photo_filmstrip_available();
         }
         self.catalog.photo_step_target(&current, delta).is_some()
@@ -659,6 +680,22 @@ impl<S: SessionPort> AppModel<S> {
         self.catalog
             .photo_step_target(&self.current_photo_uri()?, delta)
     }
+
+    /// Compare pins pixels only within one local album. Ordinary navigation
+    /// can cross directories or invoke a plugin, even in a photo-only queue.
+    pub fn photo_compare_target(&self) -> Option<StepAction> {
+        let current = self.current_photo_uri()?;
+        let parent = current.as_local_path()?.parent()?;
+        let action = self.catalog.photo_step_target(&current, 1)?;
+        match &action {
+            StepAction::OpenMediaUri { uri, .. }
+                if *uri != current && uri.as_local_path()?.parent()? == parent =>
+            {
+                Some(action)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl AppModel<Session> {
@@ -666,27 +703,32 @@ impl AppModel<Session> {
         &mut self,
         generation: u64,
         prepared: Result<Prepared>,
+        intent: LocalOpen,
         now: Instant,
     ) -> MediaOpenCommit {
         if !self.playback.accept_prepared_load(generation) {
             return MediaOpenCommit::StaleGeneration;
         }
         let result = prepared.and_then(|prepared| {
+            if intent == LocalOpen::SwitchPhotoBackend {
+                self.playback.session_mut().switch_photo_backend(prepared)?;
+                self.playback
+                    .on_media_open_succeeded(self.workbench.settings.photo_default);
+                return Ok(());
+            }
             let resume = self
                 .catalog
                 .resume_for_local(self.workbench.settings.resume_playback, prepared.target());
             let dir = self.playback.session_mut().open(prepared, resume)?;
             self.catalog.install_local_directory(dir);
-            Ok(resume)
+            self.finish_local_media_open(resume);
+            Ok(())
         });
         match result {
-            Ok(resume) => {
-                self.finish_local_media_open(resume);
-                MediaOpenCommit::Opened {
-                    queued_count: None,
-                    flush_idle_subtitles: self.playback.session().kind().is_none(),
-                }
-            }
+            Ok(()) => MediaOpenCommit::Opened {
+                queued_count: None,
+                flush_idle_subtitles: self.playback.session().kind().is_none(),
+            },
             Err(error) => {
                 let now_playing = self.playback.on_media_open_failed(now);
                 self.rebuild_directory_rows();

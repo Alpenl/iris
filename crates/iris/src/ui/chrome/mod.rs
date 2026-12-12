@@ -264,6 +264,9 @@ pub(super) struct ToolbarButtonProbe {
 #[cfg(any(debug_assertions, feature = "devtools"))]
 type ToolbarButtonProbes = Rc<std::cell::RefCell<Vec<ToolbarButtonProbe>>>;
 
+#[cfg(any(debug_assertions, feature = "devtools"))]
+type PhotoButtonProbes = Rc<std::cell::RefCell<Vec<(&'static str, usize, Bounds<Pixels>)>>>;
+
 /// Measure the button itself, clipped to the current dock or scroll viewport.
 /// The absolute canvas contributes no width and does not register a hit target.
 #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -305,6 +308,8 @@ pub(super) struct LayoutProbes {
     pub(super) preview_painted: Rc<Cell<Option<(gpui::ImageId, u32)>>>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) directory_covers: Rc<std::cell::RefCell<Vec<(usize, usize)>>>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) photo_buttons: PhotoButtonProbes,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) retry_settings: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) vol_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -354,6 +359,7 @@ impl LayoutProbes {
         #[cfg(any(debug_assertions, feature = "devtools"))]
         {
             self.directory_covers.borrow_mut().clear();
+            self.photo_buttons.borrow_mut().clear();
             self.retry_settings.set(None);
             self.toolbar_buttons.borrow_mut().clear();
             self.toolbar_overflow_buttons.borrow_mut().clear();
@@ -464,6 +470,10 @@ pub(in crate::ui) struct RenderThrottleState {
     last_cache_tick: Instant,
     last_bar_tick: Instant,
     render_count: Cell<u64>,
+    /// Last GPUI scene's generation and whether it left the media surface exposed.
+    /// This records the scene decision, not a presentation acknowledgment.
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) viewport_scene: Cell<Option<(u64, bool)>>,
 }
 
 impl RenderThrottleState {
@@ -475,6 +485,8 @@ impl RenderThrottleState {
             last_cache_tick: now,
             last_bar_tick: now,
             render_count: Cell::new(0),
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            viewport_scene: Cell::new(None),
         }
     }
 
@@ -485,6 +497,8 @@ impl RenderThrottleState {
     }
 
     pub(in crate::ui) fn record_render(&self) {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        self.viewport_scene.set(None);
         self.render_count
             .set(self.render_count.get().saturating_add(1));
     }

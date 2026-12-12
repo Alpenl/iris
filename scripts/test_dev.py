@@ -15,6 +15,7 @@ from unittest.mock import Mock, call, patch
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
+import acceptance_bundle as bundle  # noqa: E402
 import acceptance_report as report  # noqa: E402
 import dev  # noqa: E402
 import run_evidence as evidence  # noqa: E402
@@ -28,7 +29,14 @@ def libtest(*names, code=0):
 
 
 class Commands(unittest.TestCase):
+    def test_windows_capture_instructions_only_accompany_real_desktop_sampling(self):
+        for kind in ("photo-pipeline", "photo-detail", "photo-matrix", "photo-mode"):
+            self.assertIn("--allow-desktop-capture", evidence.command_for(kind, "windows", "release"))
+            self.assertNotIn("--allow-desktop-capture", evidence.command_for(kind, "macos"))
+        self.assertNotIn("--allow-desktop-capture", evidence.command_for("photo-culling", "windows"))
+
     def setUp(self):
+        self.space = self.enterContext(patch.object(dev.dev_disk, "check_build_space"))
         self.out = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.enterContext(contextlib.redirect_stderr(io.StringIO()))
 
@@ -69,7 +77,7 @@ class Commands(unittest.TestCase):
         git("config", "user.name", "Fixture")
         git("config", "user.email", "fixture@example.invalid")
         (root / "scripts").mkdir()
-        for name in ("dev.py", "ci-changes.py", "rust_tests.py", "run_evidence.py", "build-official-plugins.py"):
+        for name in ("dev.py", "dev_disk.py", "ci-changes.py", "rust_tests.py", "run_evidence.py", "build-official-plugins.py"):
             shutil.copyfile(SCRIPTS / name, root / "scripts" / name)
         git("add", ".")
         git("commit", "-qm", "base")
@@ -98,6 +106,21 @@ class Commands(unittest.TestCase):
             self.assertEqual(run.call_count, 2)
             self.assertIn("scripts/check-project.py", run.call_args.args[0])
 
+    def test_no_cargo_on_space_preflight_failure_and_previews_are_read_only(self):
+        self.space.side_effect = ValueError("low disk")
+        with patch.object(subprocess, "run") as run:
+            self.assertEqual(dev.main(["test", "photo", "--dry-run"]), 0)
+            self.space.assert_not_called()
+            self.assertEqual(dev.main(["test", "photo"]), 1)
+            self.space.assert_called_once_with(dev.ROOT)
+            run.assert_not_called()
+        with patch.object(dev.dev_disk, "execute", return_value=0) as execute:
+            for args in (["disk"], ["clean"], ["clean", "--dry-run"], ["clean", "--apply"]):
+                self.assertEqual(dev.main(args), 0)
+                options, root = execute.call_args.args
+                self.assertEqual(root, dev.ROOT)
+                self.assertEqual(getattr(options, "apply", False), "--apply" in args)
+
     def test_playback_rejects_empty_filters_partial_coverage_and_failing_processes(self):
         core = libtest("player::machine::tests::coalesce", "store::folder_skip::tests::folder_skip_roundtrip")
         model = "model::tests::folder_skip_isolated"
@@ -123,16 +146,19 @@ class Commands(unittest.TestCase):
     def test_photo_requires_every_group_and_only_runs_rust_harnesses(self):
         groups = [
             ["photo::exif::tests::orientation", "geometry::tests::zoom",
+             "player::prepare::tests::native_photo_identity",
              "player::machine::tests::photo_load", "player::tests::photo_restart",
              "keymap::tests::photo_rating_bindings", "keymap::tests::builtin_schemes_have_zero_conflicts_test"],
             ["catalog::tests::photo_navigation", "catalog::tests::filmstrip_edges",
              "catalog::photo_prefetch::tests::priority", "playback::slideshow::tests::toggle",
              "playback::tests::photo_transform", "model::tests::photo_navigation_preserves_rating",
+             "model::tests::photo_edits::photo_history",
              "plugins::tests::late_decode_cannot_claim_media_opened_during_the_next_prepare"],
             ["ui::state::tests::filmstrip_clear", "ui::contract_tests::thumb_cache_lru",
              "ui::contract_tests::photo_ratings", "ui::viewport::tests::photo_zoom",
              "ui::viewport_cards::filmstrip_tests::label", "ui::info::tests::photo_format",
-             "ui::context_menu::tests::photo_menu"],
+             "ui::context_menu::tests::photo_menu", "ui::native_photo::tests::cancel",
+             "platform::photo::tests::photo_budget"],
         ]
         outputs = [libtest(*group) for group in groups]
         with patch.object(subprocess, "run", side_effect=outputs) as run:
@@ -144,6 +170,14 @@ class Commands(unittest.TestCase):
                 self.assertEqual(cmd[:4], ["cargo", "test", "--locked", "-p"])
                 self.assertIn("--test-threads=1", cmd)
                 self.assertNotIn("--ignored", cmd)
+        binaries = {("iris-core", "lib"): Path("core-test"), ("iris-app", "lib"): Path("app-test"),
+                    ("iris", "bin:iris"): Path("iris-test")}
+        with (patch.object(dev, "resolve_workspace_test_executables", return_value=binaries) as resolve,
+              patch.object(subprocess, "run", side_effect=outputs) as run):
+            self.assertEqual(dev.main(["test", "photo", "--workspace"]), 0)
+            self.assertEqual(resolve.call_args.args[1], list(binaries))
+            for (_, binary), invocation, command in zip(binaries.items(), run.call_args_list, commands, strict=True):
+                self.assertEqual(invocation.args[0], [str(binary), *command[command.index("--") + 1:]])
         for index, group in enumerate(groups):
             for missing in group:
                 partial = libtest(*(name for name in group if name != missing))
@@ -162,6 +196,41 @@ class Commands(unittest.TestCase):
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 3)) as run:
             self.assertEqual(dev.main(args), 3)
             self.assertEqual(run.call_args.args[0], [sys.executable, "-B", "scripts/performance.py", *args])
+
+    def test_desktop_runs_every_requested_suite_with_an_explicit_windows_capture_grant(self):
+        with (patch.object(dev, "host", return_value=("windows", "x86_64")),
+              patch.object(Path, "is_file", return_value=True),
+              patch.object(dev.subprocess, "run", return_value=Mock(returncode=0)) as run):
+            for command in (["test", "playback", "--desktop"], ["test", "photo", "--release"],
+                            ["test", "photo", "--workspace", "--desktop"], ["test", "photo", "--desktop"]):
+                self.assertEqual(dev.main(command), 1)
+            common = ["test", "photo", "--desktop", "--allow-desktop-capture"]
+            self.assertEqual(dev.main([*common, "--dry-run"]), 0)
+            run.assert_not_called()
+            self.assertEqual(dev.main([*common, "--matrix", "test corpus", "--mixed-media", "--release"]), 0)
+            self.assertEqual(len(run.call_args_list), 5)
+            for name, invocation in zip(("pipeline", "detail", "culling", "mode", "matrix"),
+                                        run.call_args_list, strict=True):
+                command = invocation.args[0]
+                self.assertIn(f"scripts/test-photo-{name}.py", command)
+                self.assertEqual("--allow-desktop-capture" in command, name != "culling")
+                self.assertIn("--release", command)
+                self.assertEqual(Path(command[command.index("--bin") + 1]).name, "iris.exe")
+            self.assertIn(str(Path("test corpus").resolve()), run.call_args.args[0])
+            run.reset_mock()
+            run.side_effect = [Mock(returncode=code) for code in (1, 0, 0)]
+            self.assertEqual(dev.main(common), 1)
+            self.assertEqual(run.call_count, 3)
+
+    def test_bench_and_compare_photo_use_the_same_harness(self):
+        for args, expected in [
+            (["bench", "photo"], ["bench"]),
+            (["bench", "photo", "--native", "--bin", "a path"], ["bench", "--native", "--bin", "a path"]),
+            (["compare", "a", "b", "--photo", "--json"], ["compare", "a", "b", "--json"]),
+        ]:
+            with self.subTest(args=args), patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 4)) as run:
+                self.assertEqual(dev.main(args), 4)
+                run.assert_called_once_with([sys.executable, "-B", "scripts/bench_photo.py", *expected], cwd=dev.ROOT)
 
 
 class Reports(unittest.TestCase):
@@ -264,6 +333,85 @@ class Reports(unittest.TestCase):
             with self.subTest(replies=replies), self.assertRaises(AssertionError):
                 script(session, "4", "right")
 
+    def test_photo_marks_wait_for_writer_before_one_disk_read(self):
+        read = report.PHOTOS["UI"]["read_photo_marks"]
+        window = Mock()
+        probes = iter([(False, None), (False, False), (True, True), (True, False)])
+
+        def reply(prefix):
+            ready, busy = next(probes)
+            controls = None if busy is None else {"busy": busy}
+            return 0, prefix + json.dumps({"media_ready": ready, "photo_culling": controls})
+
+        window.wait_for.side_effect = reply
+        db = Mock()
+
+        def load(encoding):
+            self.assertEqual(window.send.call_count, 4)
+            return '{"rating": 4}'
+
+        db.read_text.side_effect = load
+        self.assertEqual(read(window, db), {"rating": 4})
+        db.read_text.assert_called_once_with(encoding="utf-8")
+        # A genuine failure after acknowledgment must propagate immediately.
+        probes = iter([(True, False)])
+        db.read_text.side_effect = PermissionError()
+        with self.assertRaises(PermissionError):
+            read(window, db)
+        self.assertEqual(db.read_text.call_count, 2)
+
+    def test_culling_posted_click_must_change_membership_before_one_disk_read(self):
+        read = report.CULLING["read_saved_mark"]
+        mark = report.CULLING["marks"]
+        for button, color, count in (("label-5", "blue", 0), ("photo_undo-0", "green", 1),
+                                     ("photo_redo-0", "blue", 0)):
+            with self.subTest(button=button):
+                window, db = Mock(), Mock()
+                # A posted Windows click may still be idle. A fast commit may
+                # also finish between two samples, with no observable busy pulse.
+                before = dict(busy=False, filter=True, matches=1 - count, undo=True, redo=button == "photo_redo-0")
+                after = dict(before, matches=count, redo=button == "photo_undo-0")
+                states = [before, after]
+                if button == "label-5":
+                    states.insert(1, dict(after, busy=True))
+
+                def reply(prefix):
+                    ui = states.pop(0) if states else after
+                    return 0, prefix + json.dumps(dict(media_ready=True, photo_culling=ui))
+
+                window.wait_for.side_effect = reply
+                old_color = "green" if count == 0 else "blue"
+                db.read_text.side_effect = lambda encoding: json.dumps({"a": mark(4, old_color if states else color)})
+                result = read(window, db, {}, "a", 4, color, after_click=(button, count))
+                self.assertEqual(result, (mark(4, color), count))
+                self.assertFalse(states)
+                db.read_text.assert_called_once_with(encoding="utf-8")
+
+    def test_culling_failure_diagnoses_actual_marks_without_paths_or_marker_contents(self):
+        read = report.CULLING["read_saved_mark"]
+        mark = report.CULLING["marks"]
+        seed = {"private-sibling": mark(4, "red")}
+        row = mark(4, "green")
+        row["markers"]["seed"]["label"] = "private-text"
+        records = {"private-target": row, "private-extra": mark(2, "red")}
+        window, db = Mock(), Mock()
+        state = dict(media_ready=True, photo_culling=dict(busy=False, filter=True, matches=0, undo=True, redo=False))
+        window.wait_for.side_effect = lambda prefix: (0, prefix + json.dumps(state))
+        db.read_text.return_value = json.dumps(records)
+        with self.assertRaises(AssertionError) as failure:
+            read(window, db, seed, "private-target", 4, "blue", after_click=("label-5", 0))
+        message = str(failure.exception)
+        self.assertIn("label-5", message)
+        self.assertIn("rating=4, color=green, markers_match=False", message)
+        self.assertIn("changed_siblings=1, extra_records=1", message)
+        self.assertNotIn("private-", message)
+        db.read_text.assert_called_once_with(encoding="utf-8")
+        for change in ({"private-field": "private-data"}, {"rating": 4.0}, {"color": "private-data"}):
+            db.read_text.return_value = json.dumps({**seed, "private-target": dict(mark(4, "blue"), **change)})
+            with self.assertRaises(AssertionError) as failure:
+                read(window, db, seed, "private-target", 4, "blue")
+            self.assertNotIn("private-", str(failure.exception))
+
     def test_photo_report_compares_toolbar_to_mpv_and_does_not_grant_plugin_credit(self):
         path = self.target / "v2-contracts/photo-mode.json"
         red, green, blue, yellow = [237, 38, 40], [40, 223, 76], [34, 59, 237], [237, 214, 40]
@@ -306,6 +454,11 @@ class Reports(unittest.TestCase):
         data = publish()
         self.assertEqual(data["records"]["photo-mode"]["status"], "passed")
         self.assertEqual({r["status"] for r in data["matrix"].values()}, {"not_run"})
+        for entry in (observed, observed["menu"], observed["double_click"]):
+            with patch.dict(entry, path="/private-home/user-picture.jpg"):
+                invalid = publish()["records"]["photo-mode"]
+                self.assertEqual(invalid["status"], "invalid")
+                self.assertNotIn("private-home", json.dumps(invalid))
         for field, value in [("label", "98%"), ("zoom", 3.71), ("zoom", True), ("surface", [0, 0])]:
             with self.subTest(field=field, value=value), patch.dict(observed["panorama"], {field: value}):
                 self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
@@ -378,7 +531,7 @@ class Reports(unittest.TestCase):
         data = report.collect(self.target)
         self.assertEqual(set(data["records"]),
                          {"jit-smoke", "ignored-tests", "adaptive-receipt", "transport-receipt",
-                          "ab-receipt", "folder-skips", "photo-mode"})
+                          "ab-receipt", "folder-skips", "photo-mode", "photo-culling", "photo-pipeline", "photo-matrix", "photo-detail"})
         self.assertEqual(set(data["matrix"]), {f"A{i:02d}" for i in range(1, 16)} | {f"L-{i:02d}" for i in range(1, 10)})
         self.assertEqual({row["status"] for row in data["matrix"].values()}, {"not_run"})
         self.assertIn("1.25", data["matrix"]["L-04"]["title"])
@@ -623,6 +776,172 @@ class Reports(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt), evidence.record_run(SCRIPTS.parent, {kind: path}):
             raise KeyboardInterrupt
         self.assertEqual(report.collect(self.target)["records"][kind]["status"], "failed")
+
+
+class CullingAndBundle(unittest.TestCase):
+    """Replay the producer's receipt format in a real, isolated Git checkout without opening a window."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "GITHUB_", "CARGO_TARGET_DIR"))}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        self.enterContext(patch.object(report, "ROOT", self.root))
+        self.out = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.err = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
+        (self.root / ".gitignore").write_text("/target\n")
+        (self.root / "docs").mkdir()
+        for name in ("Cargo.toml", "docs/TESTING.md", "docs/PLUGIN_V2_ARCHITECTURE.md"):
+            shutil.copyfile(SCRIPTS.parent / name, self.root / name)
+        for args in (("init", "-q"), ("add", "."),
+                     ("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "sample")):
+            subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True)
+        self.target = self.root / "target"
+        self.path = self.target / "v2-contracts/photo-culling.json"
+        self.sidecar = evidence.evidence_path(self.path)
+        self.binary = self.target / "release" / ("iris.exe" if os.name == "nt" else "iris")
+        self.binary.parent.mkdir(parents=True)
+        self.binary.write_bytes(b"release test host")
+        self.zip = self.target / "results.zip"
+        self.output = self.target / "report.json"
+        self.summary = self.target / "step.md"
+        os.environ["GITHUB_STEP_SUMMARY"] = str(self.summary)
+
+    def publish(self):
+        observed = {
+            "counts": [4, 2, 1, 2, 1, 4, 3, 2, 1, 0, 1, 0, 4, 2, 1],
+            "ratings": [4, 0, 4, 2, 2, 2],
+            "labels": ["blue", "green", "blue", "green"],
+            "opened": ["a.png", "b.png", "a.png"],
+            "private_controls": None, "windows": 2,
+        }
+        report.CULLING["verify_observations"](observed)
+        write_card = report.CULLING["UI"]["ui"]["write_synthetic_test_png"]
+        with evidence.record_run(self.root, {"photo-culling": self.path}, "release") as run:
+            cards = [write_card(self.target / f"{name}.png", 480 + 40 * i, 360) for i, name in enumerate("abcd")]
+            fixtures = {p.name: run.watch(p) for p in cards}
+            host = run.watch(self.binary)
+            raw = dict(observations=observed, fixtures=fixtures, executable_sha256=host)
+            run.passed("photo-culling", raw, host, fixtures)
+
+    def test_real_receipt_and_synthetic_cards_round_trip_without_plugin_or_photo_mode_credit(self):
+        self.assertEqual(dev.main(["report", "--require-culling"]), 1)
+        self.publish()
+        args = ["report", "--bundle", str(self.zip), "--attach", str(self.target / "a.png"),
+                str(self.target / "b.png"), "--attach", str(self.sidecar), "--require-culling",
+                "--github-summary", "--output", str(self.output)]
+        self.assertEqual(dev.main(args), 0, self.err.getvalue())
+        data = json.loads(self.output.read_bytes())
+        row = data["records"]["photo-culling"]
+        self.assertEqual(row["status"], "passed")
+        self.assertEqual(row["observations"]["windows"], 2)
+        self.assertEqual(row["executable_sha256"], evidence.file_sha256(self.binary))
+        self.assertEqual(row["build_mode"], "release")
+        self.assertIn("--release", row["command"])
+        self.assertIn("photo-culling", self.summary.read_text(encoding="utf-8"))
+        self.assertEqual({m["status"] for m in data["matrix"].values()}, {"not_run"})
+        self.assertEqual(dev.main(["report", "--require-culling", "--require-photo"]), 1)
+        self.assertEqual(dev.main(["report", "--require-photo"]), 1)
+        (self.root / "untracked").write_bytes(b"dirty")
+        self.assertEqual(dev.main(["report", "--require-culling"]), 1)
+        self.assertEqual(dev.main(["verify-bundle", str(self.zip)]), 0)
+        verified = bundle.verify_bundle(self.zip)
+        self.assertEqual(verified["records"]["photo-culling"]["status"], "passed")
+        self.assertEqual([a["kind"] for a in verified["attachments"]], ["screenshot", "screenshot", "unverified"])
+        self.zip.write_bytes(self.zip.read_bytes()[:-1])
+        self.assertEqual(dev.main(["verify-bundle", str(self.zip)]), 1)
+
+    def test_pipeline_must_have_the_right_corners_and_release_state_even_after_rehashing(self):
+        self.assertEqual(dev.main(["report", "--require-pipeline"]), 1)
+        pipeline = report.PIPELINE
+        swatches = pipeline["frames"].SWATCHES
+        frames = {step: [[list(swatches[k]) for k in card] for card in layouts]
+                  for step, layouts in pipeline["VISIBLE"].items()}
+        observed = dict(frames=frames, sequence=[0, 1, 2, 1, 0, 2, 1, 1], burst=[51, 49], windows=2,
+                        full=[[3600, 2400], [3600, 2400]], resident=69120000,
+                        peek=["100%", "100%"], held=["100%", "100%"], released=True, restored=[0, 0, 0],
+                        private_reuse=False, private_history=False, mpv=[False, True, False])
+        if evidence.host()[0] == "macos":
+            observed["occlusion"] = dict(native=[10, 11, frames["back_to_mpv"]], mpv=[8, 11, frames["first"]])
+        path = self.path.with_name("photo-pipeline.json")
+        fixtures = {}
+        with evidence.record_run(self.root, {"photo-pipeline": path}, "release") as run:
+            for name in pipeline["CARDS"]:
+                card = self.target / name
+                card.write_bytes(name.encode())
+                fixtures[name] = run.watch(card)
+            digest = run.watch(self.binary)
+            run.passed("photo-pipeline", dict(executable_sha256=digest, fixtures=fixtures,
+                                              observations=observed), digest, fixtures)
+        self.assertEqual(dev.main(["report", "--require-pipeline"]), 0, self.err.getvalue())
+        self.assertEqual(dev.main(["report", "--require-photo"]), 1)
+        sidecar = evidence.evidence_path(path)
+        meta = json.loads(sidecar.read_bytes())
+        raw = json.loads(path.read_bytes())
+        for change in ({"private_history": True}, {"released": False}, {"burst": [49, 51]},
+                       {"private_path": "secret"}, {"windows": 2.0}, {"mpv": [0, 1, 0]}, {"occlusion": {}},
+                       {"frames": dict(frames, pair=frames["pair"][::-1])}):
+            changed = dict(raw, observations=dict(observed, **change))
+            evidence.write_json(sidecar, dict(meta, result_sha256=evidence.write_json(path, changed)))
+            self.assertEqual(report.collect(self.target)["records"]["photo-pipeline"]["status"], "invalid")
+
+    def test_invalid_observations_cannot_be_resealed_and_failure_survives_export(self):
+        self.publish()
+        original = self.path.read_bytes()
+        meta = json.loads(self.sidecar.read_bytes())
+        for changes in ({"windows": 2.0}, {"ratings": [4, False, 4, 2, 2, 2]},
+                        {"private_controls": {}}, {"opened": ["b.png", "a.png", "b.png"]}):
+            raw = json.loads(original)
+            raw["observations"].update(changes)
+            meta["result_sha256"] = evidence.write_json(self.path, raw)
+            evidence.write_json(self.sidecar, meta)
+            self.assertEqual(report.collect(self.target)["records"]["photo-culling"]["status"], "invalid")
+        self.publish()
+        self.binary.write_bytes(b"substituted")
+        self.assertEqual(dev.main(["report", "--bundle", str(self.zip), "--require-culling"]), 1)
+        self.assertEqual(dev.main(["verify-bundle", str(self.zip)]), 0)
+        self.assertEqual(bundle.verify_bundle(self.zip)["records"]["photo-culling"]["status"], "invalid")
+        self.publish()
+        self.sidecar.unlink()
+        self.assertEqual(dev.main(["report", "--require-culling"]), 1)
+
+    def test_report_collisions_and_existing_archives_never_modify_inputs_or_other_outputs(self):
+        self.publish()
+        self.summary.write_bytes(b"earlier step")
+        self.output.write_bytes(b"earlier report")
+        attached = self.target / "extra.json"
+        attached.write_bytes(b'{"status":"failed"}')
+        old = self.target / "existing.zip"
+        old.write_bytes(b"earlier evidence")
+        snapshot = {p: p.read_bytes() for p in (self.path, self.sidecar, self.binary, attached, old,
+                                                 self.output, self.summary)}
+        data = report.collect(self.target)
+        with patch.object(report, "collect", return_value=data):
+            for output, archive, summary in [
+                (attached, self.zip, self.summary), (self.output, self.zip, attached),
+                (self.output, self.zip, self.output), (self.zip, self.zip, self.summary),
+                (self.output, self.zip, self.zip), (self.output, old, self.summary),
+                (self.output, self.zip, None), (self.output, self.zip, self.sidecar),
+                (self.path, self.zip, self.summary), (self.binary, self.zip, self.summary),
+                (self.sidecar, self.zip, self.summary),
+            ]:
+                with self.subTest(output=output.name, archive=archive.name, summary=summary):
+                    os.environ["GITHUB_STEP_SUMMARY"] = str(summary) if summary else ""
+                    self.assertEqual(dev.main(["report", "--output", str(output), "--github-summary",
+                                               "--attach", str(attached), "--bundle", str(archive)]), 1)
+                    self.assertEqual({p: p.read_bytes() for p in snapshot}, snapshot)
+                    self.assertFalse(self.zip.exists())
+            self.assertEqual(dev.main(["report", "--attach", str(attached)]), 1)
+            os.environ["GITHUB_STEP_SUMMARY"] = str(self.summary)
+            self.assertEqual(dev.main(["report", "--output", str(self.summary), "--bundle", str(self.zip)]), 1)
+            self.assertEqual(dev.main(["report", "--output", str(self.output), "--bundle", str(self.zip),
+                                       "--attach", str(self.binary)]), 1)
+            alias = self.target / "also.json"
+            os.link(self.path, alias)
+            os.environ["GITHUB_STEP_SUMMARY"] = str(alias)
+            self.assertEqual(dev.main(["report", "--github-summary", "--bundle", str(self.zip)]), 1)
+            self.assertFalse(self.zip.exists())
+            self.assertEqual({p: p.read_bytes() for p in snapshot}, snapshot)
 
 
 if __name__ == "__main__":

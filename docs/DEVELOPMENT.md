@@ -19,6 +19,19 @@ python3 -B scripts/dev.py test photo
 - `test playback` 串行运行核心状态机、目录跳过设置、应用播放编排、窗口隔离和无头会话测试。任一组零命中、进程失败或测试输出不完整时返回非零。可加 `--dry-run` 看过滤条件。
 - `test photo` 检查照片头、方向与缩放、快捷键、翻页、幻灯片、缩略图和评分事务。每个过滤条件都要有通过的测试。这个命令无需桌面，也不会生成[实窗验收记录](TESTING.md#照片实测脚本)。
 
+CI 在工作区构建后运行 `test photo --workspace`，直接使用同一组 Rust 测试程序。`test photo --desktop` 单独运行实窗测试，要求已经构建同一提交的 devtools 程序。可加 `--dry-run` 查看命令。各项彼此独立，失败后继续跑其余项，最后统一返回非零。见[实窗验收及图册生成](TESTING.md#照片实测脚本)。
+
+## 构建空间与增量缓存
+
+```sh
+python3 -B scripts/dev.py disk
+python3 -B scripts/dev.py clean --dry-run
+```
+
+`disk` 只读汇总关联工作树的构建目录，列出空间占用、在用文件和内容相同的二进制。硬链接和 APFS 共享数据块会影响实际可回收量。`check` 和无头 `test` 在启动编译前检查目标卷，默认要求至少 2 GiB 空闲。可用 `IRIS_MIN_FREE_GIB` 设置整数阈值。预检无法预测构建峰值，也不自动删文件。
+
+`clean` 默认只预览。需要释放空间时，先停下该工作树的构建，再在支持文件描述符相对操作的 POSIX 系统运行 `python3 -B scripts/dev.py clean --apply`。它检查 Git 忽略规则、文件来源、占用及锁，只处理本工作树 `target/debug/incremental` 下可核实的完整 rustc 会话。共享或自定义目录、预建夹具、路径链接、文件正在使用以及无法确认占用时都会停止。程序、依赖、测试记录和其他项目不属于清理范围。Windows 可先运行 `disk` 查看占用。
+
 ## 复核当前版本的证据
 
 ```sh
@@ -32,7 +45,8 @@ python3 -B scripts/dev.py report --format json --output target/acceptance.json
 IRIS_V2_REUSE_WORKSPACE_TESTS=1 python3 -B scripts/run-plugin-v2-ci.py
 # 有可见桌面时，复用上一条命令生成的调试版。Windows 使用 target/debug/iris.exe。
 python3 -B scripts/test-folder-skips.py --bin target/debug/iris
-python3 -B scripts/test-photo-mode.py --bin target/debug/iris
+# Windows 在专用桌面显式追加 --allow-desktop-capture
+python3 -B scripts/dev.py test photo --desktop --mixed-media
 python3 -B scripts/test-plugin-v2-playback.py --ffmpeg "$(command -v ffmpeg)"
 python3 -B scripts/test-ab-playback.py --ffmpeg "$(command -v ffmpeg)" --ffprobe "$(command -v ffprobe)"
 python3 -B scripts/test-plugin-v2-transport.py --ffmpeg "$(command -v ffmpeg)" --ffprobe "$(command -v ffprobe)"
@@ -50,7 +64,19 @@ CI 可在插件专项后生成 JSON 并向作业摘要追加 Markdown。
 python3 -B scripts/dev.py report --require-plugins --github-summary --output target/v2-ci/acceptance.json
 ```
 
-`failed` 或 `invalid` 返回非零。`--require-plugins` 还要求同一次运行的宿主自检和工作区忽略用例清单均有效。`--require-photo` 要求当前提交、平台及二进制对应的 `photo-mode` 实窗记录有效。两个选项可以单独使用，也可同时指定。
+`failed` 或 `invalid` 返回非零。`--require-plugins` 还要求同一次运行的宿主自检和工作区忽略用例清单均有效。`--require-photo` 要求当前提交、平台及二进制对应的 `photo-mode` 实窗记录有效。照片项目可组合要求。`--require-culling` 检查选片和多窗口标记，`--require-pipeline` 检查原生切图与隐私，`--require-detail` 核对 1:1 单像素细节，`--require-matrix` 复核所选图册。便携图册和区分大小写的文件对会分开标明覆盖范围。
+
+### 导出离线验收包
+
+```sh
+python3 -B scripts/dev.py report --require-pipeline --require-culling --require-detail \
+  --format json --output target/verified-photo.json --bundle target/photo-check.zip
+python3 -B scripts/dev.py verify-bundle target/photo-check.zip
+```
+
+解压后用浏览器打开 `index.html`。`report.json` 提供工具可读的摘要，`SHA256SUMS` 记录包内文件摘要。使用新的 ZIP 文件名，避免覆盖先前证据。`verify-bundle` 复核结构、摘要和页面与数据的一致性，失败记录也可以完整保存。请另看各项状态。校验和无法认证作者。
+
+可在导出命令最后追加 `--attach 基线.json 候选.json 合成截图.png`。同类性能记录最多两份，先基线再候选。附件合计不超过 32 MiB，最多 16 件，单张截图及每个导出文件上限 8 MiB。工具会复算指标并只投影允许的字段，失败或不可比时保留原因。原始性能记录另存本地。截图会去掉文件元数据，**像素内容仍可见**，仅附加检查过的合成测试画面。
 
 ## 比较实测结果
 
@@ -58,4 +84,4 @@ python3 -B scripts/dev.py report --require-plugins --github-summary --output tar
 python3 -B scripts/dev.py compare v0.0.34 v0.0.35 --results-dir target/performance
 ```
 
-命令把两个版本和额外参数交给 `scripts/performance.py compare`，沿用其可比性检查和退出状态。
+命令把两个版本和额外参数交给 `scripts/performance.py compare`，沿用其可比性检查和退出状态。照片专项使用 [`bench photo` 和 `compare --photo`](PERFORMANCE.md#照片翻页与原图细节)。

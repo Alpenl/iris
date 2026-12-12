@@ -1,8 +1,10 @@
-"""Run the same Rust plugin tests via Cargo locally and via the compiled binaries in CI."""
+"""Run selected Rust suites via Cargo or the exact test executables of a workspace build."""
+import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 LIBTEST_FORMAT = ("--format=pretty", "--color=never")
@@ -15,6 +17,59 @@ PLUGIN_SUITES = {
     "plugin_v2_official": ("--ignored", "--test-threads=1"),
     "plugin_v2_examples": ("--ignored",),
 }
+
+
+# Cargo emits one native harness for each built test target. Names are only
+# unique within a crate (two relay benchmarks even share their leaf name).
+Target = tuple[str, str]
+
+
+PLUGIN_TARGETS = tuple(("iris-plugin-host", suite) for suite in PLUGIN_SUITES)
+WORKSPACE_TARGETS = ["cargo", "test", "--locked", "--workspace", "--no-run",
+                     "--message-format=json-render-diagnostics"]
+
+
+def parse_workspace_test_executables(json_lines: str, required=PLUGIN_TARGETS) -> dict[Target, Path]:
+    """Use this Cargo invocation's test artifacts, never files left in target/."""
+    bins = {}
+    for line in json_lines.splitlines():
+        if not line.startswith("{"):
+            continue
+        msg = json.loads(line)
+        if (msg.get("reason") != "compiler-artifact" or not msg.get("executable")
+                or msg.get("profile", {}).get("test") is not True):
+            continue
+        # Example packages in particular have a different directory and crate name.
+        with Path(msg["manifest_path"]).open("rb") as manifest:
+            crate = tomllib.load(manifest)["package"]["name"]
+        target = msg["target"]
+        kinds = target["kind"]
+        if "test" in kinds:
+            name = target["name"]
+        elif "lib" in kinds or "rlib" in kinds:
+            name = "lib"
+        else:
+            name = f"{kinds[0]}:{target['name']}"
+        key = crate, name
+        path = Path(msg["executable"])
+        if bins.setdefault(key, path) != path:
+            raise RuntimeError(f"Ambiguous test executable for {key}: {bins[key]}, {path}")
+    missing = [f"{crate}/{suite}" for crate, suite in required if (crate, suite) not in bins]
+    if missing:
+        raise RuntimeError(f"Missing compiled workspace test executables: {', '.join(missing)}")
+    return bins
+
+
+def resolve_workspace_test_executables(env: dict[str, str], required=PLUGIN_TARGETS) -> dict[Target, Path]:
+    result = subprocess.run(
+        WORKSPACE_TARGETS,
+        cwd=ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        encoding="utf-8",
+        check=True,
+    )
+    return parse_workspace_test_executables(result.stdout, required)
 
 
 def configure_mpv_env(env: dict[str, str], windows: bool | None = None) -> dict[str, str]:

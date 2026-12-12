@@ -1052,6 +1052,16 @@ impl PlayQueue {
     /// Find the next or previous distinct photo in one pass through the current order.
     /// Like manual navigation, this wraps. It does not reshuffle or consume queued entries.
     pub fn step_photo(&self, current: &MediaUri, delta: isize) -> Option<&QueueItem> {
+        self.step_photo_matching(current, delta, |_| true)
+    }
+
+    /// Retain queue order and removed-item anchors when culling a subset.
+    pub fn step_photo_matching(
+        &self,
+        current: &MediaUri,
+        delta: isize,
+        matches: impl Fn(&MediaUri) -> bool,
+    ) -> Option<&QueueItem> {
         let dir = delta.signum();
         if dir == 0 {
             return None;
@@ -1070,7 +1080,7 @@ impl PlayQueue {
         for _ in 0..len {
             let index = plan.as_ref().map_or(slot, |order| order[slot]);
             let item = &self.items[index];
-            if item.kind == Kind::Photo && &item.uri != current {
+            if item.kind == Kind::Photo && &item.uri != current && matches(&item.uri) {
                 return Some(item);
             }
             slot = (slot as isize + dir).rem_euclid(len as isize) as usize;

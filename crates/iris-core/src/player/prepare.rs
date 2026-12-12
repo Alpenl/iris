@@ -15,6 +15,8 @@ pub struct Prepared {
     pub(super) target: Option<PathBuf>,
     pub(super) kind: Option<Kind>,
     pub(super) photo: Option<Photo>,
+    pub(super) native_photo: bool,
+    photo_version: Option<photo::FileVersion>,
 }
 
 impl Prepared {
@@ -37,6 +39,22 @@ impl Prepared {
 
     pub fn kind(&self) -> Option<Kind> {
         self.kind
+    }
+
+    /// Version of the actual photo chosen by the scan, including folder opens.
+    pub fn photo_version(&self) -> Option<&photo::FileVersion> {
+        self.photo_version.as_ref()
+    }
+
+    /// Only a successfully decoded still with the same oriented source
+    /// dimensions may replace the backend load. Preview pixels can be smaller.
+    pub fn select_native_photo(&mut self, source: (u32, u32)) -> bool {
+        self.native_photo = self.kind == Some(Kind::Photo)
+            && self.target.is_some()
+            && source.0 > 0
+            && source.1 > 0
+            && self.photo.as_ref().and_then(|p| p.display_dimensions(0)) == Some(source);
+        self.native_photo
     }
 }
 
@@ -77,10 +95,16 @@ pub fn prepare(path: &Path, cached: Option<(PathBuf, ScanResult)>) -> Result<Pre
     {
         anyhow::bail!("media path is not a regular file");
     }
-    let photo = (kind == Some(Kind::Photo))
-        .then(|| target.as_deref().map(photo::probe))
-        .flatten();
+    let (photo, photo_version) = match target.as_deref() {
+        Some(path) if kind == Some(Kind::Photo) => {
+            let (photo, version) = photo::probe_for_open(path)?;
+            (Some(photo), version)
+        }
+        _ => (None, None),
+    };
     Ok(Prepared {
+        native_photo: false,
+        photo_version,
         folder,
         entries,
         subfolders,
@@ -142,7 +166,10 @@ pub fn prepare_queue(paths: Vec<PathBuf>) -> Option<PreparedQueue> {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let photo = (first.kind == Kind::Photo).then(|| photo::probe(&first.path));
+    let photo = (first.kind == Kind::Photo)
+        .then(|| photo::probe_for_open(&first.path).map(|(photo, _)| photo))
+        .transpose()
+        .ok()?;
     Some(PreparedQueue {
         folder,
         entries,
@@ -166,6 +193,131 @@ mod tests {
     };
     use crate::settings::Settings;
     use crate::test_util::TestDir;
+
+    #[test]
+    fn native_photo_switch_retains_user_rotation_and_private_identity_only_for_the_same_file() {
+        let dir = TestDir::new("native-switch");
+        let path = dir.join("one.png");
+        let other = dir.join("two.png");
+        std::fs::write(&path, tiny_jpeg()).unwrap();
+        std::fs::write(&other, tiny_jpeg()).unwrap();
+        let item = |path: &std::path::Path, native: bool| {
+            let mut p = prepare(path, None).unwrap();
+            let photo = p.photo.as_mut().unwrap();
+            photo.size = Some((48, 32));
+            photo.exif_orientation = Some(6);
+            if native {
+                assert!(p.select_native_photo((32, 48)));
+            }
+            p
+        };
+        let mut s = Session::new_headless(true).unwrap();
+        s.open(item(&path, true), 0.).unwrap();
+        s.set_private_identity(true);
+        s.execute(Command::RotateMedia(90)).unwrap();
+        s.execute(Command::ToggleHFlip).unwrap();
+        assert!(s.switch_photo_backend(item(&other, false)).is_err());
+        assert!(s.switch_photo_backend(item(&path, true)).is_err());
+        assert_eq!(s.native_photo_rotation(), Some(90));
+        for native in [false, true] {
+            s.switch_photo_backend(item(&path, native)).unwrap();
+            assert_eq!(s.is_native_photo(), native);
+            assert_eq!(s.display_rotation(), 180);
+            assert_eq!(s.display_flips(), (true, false));
+            assert!(!s.may_share_current_identity());
+        }
+        s.open(item(&other, true), 0.).unwrap();
+        assert_eq!(s.native_photo_rotation(), Some(0));
+        assert_eq!(s.display_flips(), (false, false));
+        assert!(s.may_share_current_identity());
+    }
+
+    #[test]
+    fn native_photo_has_no_backend_entry_and_ignores_late_player_updates() {
+        use crate::player::SessionUpdate;
+        let dir = TestDir::new("native-photo");
+        let path = dir.join("a.jpg");
+        std::fs::write(&path, tiny_jpeg()).unwrap();
+        let mut prepared = prepare(&path, None).unwrap();
+        let photo = prepared.photo.as_mut().unwrap();
+        photo.size = Some((4000, 3000));
+        photo.exif_orientation = Some(6);
+        assert!(!prepared.select_native_photo((4000, 3000)));
+        assert!(prepared.select_native_photo((3000, 4000)));
+        let mut session = Session::new_headless(true).unwrap();
+        session.open(prepared, 0.).unwrap();
+        assert_eq!(session.machine.source.entry_id(), None);
+        assert_eq!(
+            session.current(),
+            Some(library::safe_resolve_path(&path).as_path())
+        );
+        assert_eq!(session.display_size(), (3000, 4000));
+        assert!(session.state().loaded);
+        for event in [
+            SessionEvent::Error(-1),
+            SessionEvent::QueueOverflow,
+            SessionEvent::Width(9),
+            SessionEvent::SourceRotation(90),
+            SessionEvent::Ended(true),
+            SessionEvent::Loaded,
+        ] {
+            assert!(
+                session
+                    .apply_update(&SessionUpdate {
+                        playlist_entry_id: None,
+                        event
+                    })
+                    .is_none()
+            );
+        }
+        assert!(
+            session
+                .apply_update(&SessionUpdate {
+                    playlist_entry_id: Some(9),
+                    event: SessionEvent::Width(7)
+                })
+                .is_none()
+        );
+        assert!(
+            session
+                .apply_update(&SessionUpdate {
+                    playlist_entry_id: None,
+                    event: SessionEvent::Volume(71.)
+                })
+                .is_some()
+        );
+        assert!(session.state().loaded && !session.state().ended);
+        assert_eq!(session.state().volume, 71.);
+        assert_eq!(session.native_photo_rotation(), Some(0));
+        session.execute(Command::ToggleHFlip).unwrap();
+        assert_eq!(session.display_flips(), (true, false));
+        session.execute(Command::RotateMedia(90)).unwrap();
+        assert_eq!(session.display_flips(), (false, true));
+        assert_eq!(session.native_photo_rotation(), Some(90));
+        assert_eq!(session.display_size(), (4000, 3000));
+        assert_eq!(session.media_stats().resolution, Some((4000, 3000)));
+        assert!(session.mpv.get_property_string("path").is_err());
+        let screenshot = dir.join("shot.png");
+        assert!(
+            session
+                .execute(Command::Screenshot {
+                    path: screenshot.clone(),
+                    with_subs: false,
+                })
+                .is_err()
+        );
+        assert!(!screenshot.exists());
+        let video = dir.join("clip.mp4");
+        std::fs::write(&video, b"stub").unwrap();
+        let mut next = prepare(&video, None).unwrap();
+        assert!(!next.select_native_photo((4000, 3000)));
+        session.open(next, 0.).unwrap();
+        assert_eq!(session.native_photo_rotation(), None);
+        assert_eq!(session.kind(), Some(Kind::Video));
+        assert!(session.machine.source.entry_id().is_some());
+        assert_eq!(session.display_flips(), (false, false));
+        session.stop().unwrap();
+    }
 
     #[test]
     fn prepare_targets_file_or_first_entry_and_reuses_listing() {
@@ -197,6 +349,69 @@ mod tests {
         assert_eq!(other.entries().len(), 2);
 
         assert!(prepare(&dir.join("missing.mp4"), None).is_err());
+    }
+
+    #[test]
+    fn reject_empty_or_plain_text_photos_before_opening_a_path_folder_or_queue() {
+        let dir = TestDir::new("bad-photo");
+        let path = dir.join("one.png");
+        for data in [b"".as_slice(), b"plain text instead of pixels\n"] {
+            std::fs::write(&path, data).unwrap();
+            assert!(prepare(&path, None).is_err());
+            assert!(prepare(&dir, None).is_err());
+            assert!(prepare_queue(vec![path.clone()]).is_none());
+        }
+
+        // Unrecognised images are still the backend's decision, including
+        // textual Netpbm, SVG and XPM files with a misleading suffix.
+        for data in [
+            b"P1\n1 1\n0\n".as_slice(),
+            b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+            b"/* XPM */\nstatic char *x[]={\"1 1 1 1\",\"a c red\",\"a\"};",
+            b"\x00\x00\x01\x00",
+        ] {
+            std::fs::write(&path, data).unwrap();
+            assert!(prepare(&path, None).is_ok());
+        }
+    }
+
+    // A 2 x 1 grayscale JPEG, including the entropy-coded scan and EOI.
+    fn tiny_jpeg() -> Vec<u8> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        STANDARD
+            .decode(concat!(
+                "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkS",
+                "Ew8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAAB",
+                "AAIBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAABP/EABQQAQAAAAAAAAAAAAAAAAAA",
+                "AAD/2gAIAQEAAD8AO//Z",
+            ))
+            .unwrap()
+    }
+
+    #[test]
+    fn check_the_main_jpeg_scan_without_requiring_eoi_at_the_end_of_the_file() {
+        let dir = TestDir::new("jpeg-scan");
+        let path = dir.join("picture.png");
+        let mut jpeg = tiny_jpeg();
+        // A thumbnail's end marker in APP1 does not terminate the main scan.
+        jpeg.splice(2..2, *b"\xff\xe1\x00\x0cExif\0\0\xff\xd8\xff\xd9");
+        let eoi = jpeg.len() - 2;
+        std::fs::write(&path, &jpeg[..eoi]).unwrap();
+        assert_eq!(crate::photo::probe(&path).size, Some((2, 1)));
+        assert!(prepare(&path, None).is_err());
+        assert!(prepare_queue(vec![path.clone()]).is_none());
+
+        for tail in [
+            b"".as_slice(),
+            b"trailing data",
+            b"\0\0\0\x10ftypmp42\0\0\0\0",
+            &[0; 16 * 1024],
+        ] {
+            std::fs::write(&path, [&jpeg, tail].concat()).unwrap();
+            let item = prepare(&path, None).unwrap();
+            assert_eq!(item.photo.unwrap().size, Some((2, 1)));
+            assert!(prepare_queue(vec![path.clone()]).is_some());
+        }
     }
 
     #[test]

@@ -1,4 +1,7 @@
-use super::super::{WindowShell, actions::RatePhoto, state::BuiltinDialog, views::model_listener};
+use super::super::{
+    WindowShell, actions::RatePhoto, state::BuiltinDialog, views::model_listener,
+    window_manager::WindowManager,
+};
 use crate::{
     assets::Icon,
     theme::ThemeTokens,
@@ -7,6 +10,10 @@ use crate::{
 use gpui::{
     App, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, MouseButton,
     ParentElement, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+};
+use iris_app::{
+    PendingHostAnnotation, PhotoColorFilter, PhotoFilter, PhotoHistoryAction, PhotoRatingFilter,
+    PluginBatchOutcome,
 };
 use iris_core::library::Kind;
 use iris_core::locale::UiLocale;
@@ -81,6 +88,24 @@ pub(in crate::ui) fn unique_quick_marker_id(
 }
 
 impl WindowShell {
+    pub(in crate::ui) fn change_photo_filter(
+        &mut self,
+        filter: PhotoFilter,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.app.set_photo_filter(filter) {
+            return;
+        }
+        self.stop_slideshow();
+        self.catalog_ui.dir_focus_index = None;
+        self.reset_directory_scroll();
+        if self.catalog_ui.sidebar_kb_active {
+            self.sync_sidebar_kb_cursor();
+        }
+        self.ensure_filmstrip_thumbnails(cx);
+        self.notify_ui(cx);
+    }
+
     pub(in crate::ui) fn rate_photo(
         &mut self,
         action: &RatePhoto,
@@ -121,8 +146,25 @@ impl WindowShell {
         edit: Option<StoreAnnotationEdit>,
         cx: &mut Context<Self>,
     ) {
-        let saving = edit.is_some();
-        let (target, uri, edit, cancel, host_job) = match self.app.begin_host_annotation(edit) {
+        let job = self.app.begin_host_annotation(edit);
+        self.run_host_annotation(job, cx);
+    }
+
+    pub(in crate::ui) fn replay_photo_edit(
+        &mut self,
+        action: PhotoHistoryAction,
+        cx: &mut Context<Self>,
+    ) {
+        let job = self.app.begin_photo_history(action);
+        self.run_host_annotation(job, cx);
+    }
+
+    fn run_host_annotation(
+        &mut self,
+        job: Result<Option<PendingHostAnnotation>, PluginBatchOutcome>,
+        cx: &mut Context<Self>,
+    ) {
+        let (target, uri, edit, cancel, host_job) = match job {
             Ok(Some(args)) => args,
             Ok(None) => return,
             Err(outcome) => {
@@ -130,15 +172,25 @@ impl WindowShell {
                 return;
             }
         };
+        let saving = edit.is_some();
         let job = cx
             .background_executor()
             .spawn(async move { host_job.run(&target, &uri, edit.as_ref(), &cancel) });
         cx.spawn(async move |this, cx| {
             let (result, _lease) = job.await;
             let _ = this.update(cx, |this, cx| {
-                let (refresh, outcome) = this.app.finish_host_annotation(saving, result);
-                this.apply_plugin_outcome(outcome, None, cx);
-                if refresh {
+                let completed = this.app.finish_host_annotation(saving, result);
+                this.apply_plugin_outcome(completed.outcome, None, cx);
+                if let Some(snapshot) = completed.shared {
+                    let id = this.window_id;
+                    cx.defer(move |cx| {
+                        WindowManager::broadcast_photo_annotations(id, snapshot, cx)
+                    });
+                }
+                if let Some(action) = completed.advance {
+                    this.stop_slideshow();
+                    this.apply_step_action(action, true, cx);
+                } else if completed.refresh {
                     this.refresh_annotations(cx);
                 }
             });
@@ -212,6 +264,167 @@ impl WindowShell {
     }
 }
 
+/// Report only visible pieces of real controls. A clipped or offscreen control
+/// cannot be clicked by the window harness.
+fn photo_button(
+    m: &WindowShell,
+    kind: &'static str,
+    index: usize,
+    button: gpui::Stateful<gpui::Div>,
+) -> gpui::Stateful<gpui::Div> {
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let button = {
+        let probes = m.chrome.probes.photo_buttons.clone();
+        button.relative().child(
+            gpui::canvas(
+                move |rect, window, _| {
+                    let visible = rect.intersect(&window.content_mask().bounds);
+                    if visible.size.width > px(0.) && visible.size.height > px(0.) {
+                        probes.borrow_mut().push((kind, index, visible));
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0()
+            .size_full(),
+        )
+    };
+    #[cfg(not(any(debug_assertions, feature = "devtools")))]
+    let _ = (m, kind, index);
+    button
+}
+
+fn photo_filters(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> gpui::Div {
+    use PhotoColorFilter as Color;
+    use PhotoRatingFilter as Rating;
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let generation = m.playback().load_generation();
+    let current = m.catalog().photo_filter();
+    let count = m.app.matching_photo_count();
+    let scope = if m.app.is_queue_active_for_current() {
+        loc.pick("队列筛选", "Filter queue photos")
+    } else {
+        loc.pick("筛选照片", "Filter photos")
+    };
+    let on_filter = |next: PhotoFilter| {
+        model_listener(model, move |this, _: &gpui::ClickEvent, _, cx| {
+            if this.playback().load_generation() == generation {
+                this.change_photo_filter(next, cx);
+            }
+        })
+    };
+    let rating_choice = |id: usize, text: String, rating| {
+        photo_button(
+            m,
+            "rating-filter",
+            id,
+            chip_button(
+                ("photo-rating-filter", id),
+                text,
+                current.rating == rating,
+                t,
+            ),
+        )
+        .on_click(on_filter(PhotoFilter { rating, ..current }))
+    };
+    let row = || hstack(3.).w_full().flex_wrap();
+    let all = loc.pick("不限", "Any");
+    let color_choices = COLOR_LABELS.iter().copied().enumerate().map(|(id, label)| {
+        let color = label.map_or(Color::Unlabelled, Color::Label);
+        let selected = current.color == color;
+        let id = ("photo-color-filter", id);
+        let choice = if let Some(label) = label {
+            ghost(id, selected, t)
+                .min_w(t.control_h_sm)
+                .h(t.control_h_sm)
+                .when(selected, |d| d.border_1().border_color(t.text))
+                .child(div().size(t.icon_sm).rounded_full().bg(label_swatch(label)))
+                .tooltip(tip(color_label_name(loc, label), None))
+        } else {
+            chip_button(id, loc.pick("无色标", "Unlabelled"), selected, t)
+        };
+        photo_button(m, "color-filter", id.1, choice)
+            .on_click(on_filter(PhotoFilter { color, ..current }))
+    });
+    vstack(5.)
+        .w_full()
+        .pt(px(6.))
+        .mt(px(4.))
+        .border_t_1()
+        .border_color(t.line)
+        .child(
+            row()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(t.text_sm)
+                        .text_color(t.text)
+                        .child(format!("{scope} · {count}")),
+                )
+                .when(current.active(), |d| {
+                    d.child(
+                        photo_button(
+                            m,
+                            "clear-filter",
+                            0,
+                            chip_button(
+                                "reset-photo-filter",
+                                loc.pick("清除筛选", "Clear filters"),
+                                false,
+                                t,
+                            ),
+                        )
+                        .on_click(on_filter(PhotoFilter::default())),
+                    )
+                }),
+        )
+        .child(
+            row()
+                .child(rating_choice(0, all.to_owned(), Rating::Any))
+                .child(rating_choice(
+                    1,
+                    loc.pick("未评分", "Unrated").to_owned(),
+                    Rating::Unrated,
+                )),
+        )
+        .child(row().children((1u8..=5).map(|stars| {
+            rating_choice(
+                1 + usize::from(stars),
+                format!("{stars}★"),
+                Rating::Exact(stars),
+            )
+        })))
+        .child(row().children((1u8..=5).map(|stars| {
+            rating_choice(
+                6 + usize::from(stars),
+                format!("≥{stars}★"),
+                Rating::AtLeast(stars),
+            )
+        })))
+        .child(
+            row()
+                .child(
+                    chip_button("photo-any-color", all, current.color == Color::Any, t).on_click(
+                        on_filter(PhotoFilter {
+                            color: Color::Any,
+                            ..current
+                        }),
+                    ),
+                )
+                .children(color_choices),
+        )
+        .when(current.active() && count == 0, |d| {
+            d.child(
+                div()
+                    .text_size(t.text_sm)
+                    .text_color(t.text_dim)
+                    .child(loc.pick("没有匹配的照片", "No matching photos")),
+            )
+        })
+}
+
 pub(in crate::ui) fn render_personal_annotations(
     model: &Entity<WindowShell>,
     t: ThemeTokens,
@@ -280,12 +493,14 @@ pub(in crate::ui) fn render_personal_annotations(
             compact_icon_button(id, Icon::Close, false, false, t)
                 .tooltip(tip(loc.pick("清除色标", "Clear color label"), None))
         };
-        button.on_click(model_listener(model, move |this, _, _, cx| {
-            if this.playback().load_generation() != generation {
-                return;
-            }
-            this.native_annotation(Some(StoreAnnotationEdit::Color { color }), cx);
-        }))
+        button
+            .when(photo, |d| photo_button(m, "label", i, d))
+            .on_click(model_listener(model, move |this, _, _, cx| {
+                if this.playback().load_generation() != generation {
+                    return;
+                }
+                this.native_annotation(Some(StoreAnnotationEdit::Color { color }), cx);
+            }))
     });
     if photo {
         let row = |label: &'static str, buttons: gpui::Div| {
@@ -314,6 +529,63 @@ pub(in crate::ui) fn render_personal_annotations(
                     controls().children(ratings),
                 ))
                 .child(row(loc.pick("色标", "Color"), controls().children(colors)))
+                .when(m.app.can_cull_photos(), |panel| {
+                    let history = [
+                        (
+                            PhotoHistoryAction::Undo,
+                            "photo_undo",
+                            loc.pick("撤销", "Undo"),
+                        ),
+                        (
+                            PhotoHistoryAction::Redo,
+                            "photo_redo",
+                            loc.pick("重做", "Redo"),
+                        ),
+                    ]
+                    .map(|(action, id, label)| {
+                        let enabled = m.app.can_replay_photo_edit(action);
+                        photo_button(m, id, 0, chip_button(id, label, false, t))
+                            .tooltip(m.act_tip(label, id))
+                            .when(!enabled, |d| d.opacity(0.45).cursor_default())
+                            .when(enabled, |d| {
+                                d.on_click(model_listener(model, move |this, _, _, cx| {
+                                    if this.playback().load_generation() == generation {
+                                        this.replay_photo_edit(action, cx);
+                                    }
+                                }))
+                            })
+                    });
+                    let auto = m.app.photo_auto_advance();
+                    panel
+                        .child(row(
+                            loc.pick("标记历史", "Mark history"),
+                            hstack(4.).children(history),
+                        ))
+                        .child(row(
+                            loc.pick("评分后自动下一张", "Advance after rating"),
+                            controls().child(photo_button(
+                                m,
+                                "auto",
+                                0,
+                                crate::ui::kit::form::toggle(
+                                    "photo-auto-advance",
+                                    auto,
+                                    t,
+                                    model_listener(model, move |this, _, _, cx| {
+                                        if this.playback().load_generation() == generation {
+                                            this.app.set_photo_auto_advance(!auto);
+                                            this.notify_ui(cx);
+                                        }
+                                    }),
+                                ),
+                            )),
+                        ))
+                        .when(
+                            m.catalog().active_source().is_local()
+                                || m.app.is_queue_active_for_current(),
+                            |p| p.child(photo_filters(model, t, cx)),
+                        )
+                })
                 .into_any_element(),
         );
     }

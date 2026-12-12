@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, Window};
 use iris_app::{
-    EofOutcome, MediaOpenCommit, NowPlayingSnapshot, OpenMediaBatchAction, SAVE_EVERY,
+    EofOutcome, LocalOpen, MediaOpenCommit, NowPlayingSnapshot, OpenMediaBatchAction, SAVE_EVERY,
     StoreFlushIntent, SubtitleFlushOutcome, plan_open_paths,
 };
 use iris_core::library::Kind;
@@ -235,6 +235,11 @@ impl WindowShell {
     /// Synchronizes window-local chrome/thumbnail/annotation UI state after `AppModel` has
     /// already committed a media open.
     pub(super) fn on_media_opened_ui(&mut self, cx: &mut Context<Self>) {
+        self.photos.peek = None;
+        if self.playback_view().native_photo_rotation().is_some() {
+            self.catalog_ui.slideshow.photo_ready(Instant::now());
+            self.schedule_sync_window_fit(cx);
+        }
         self.overlays.info_scroll.set_offset(Default::default());
         if self.playback_view().kind() != Some(Kind::Photo) {
             self.stop_slideshow();
@@ -273,6 +278,7 @@ impl WindowShell {
             platform::clear_os_recent_documents();
         }
         self.sync_viewport_effects(cx);
+        self.photos.reusable = !self.settings().privacy_mode;
     }
 
     fn sync_photo_load_ui(&mut self, cx: &mut Context<Self>) {
@@ -309,14 +315,29 @@ impl WindowShell {
         commit: MediaOpenCommit,
         cx: &mut Context<Self>,
     ) {
+        self.finish_open_with_view(commit, None, cx);
+    }
+
+    fn finish_open_with_view(
+        &mut self,
+        commit: MediaOpenCommit,
+        previous: Option<iris_core::geometry::ImageView>,
+        cx: &mut Context<Self>,
+    ) {
         match commit {
             MediaOpenCommit::StaleGeneration => return,
             MediaOpenCommit::Opened {
                 queued_count,
                 flush_idle_subtitles,
             } => {
-                self.active_mut().image.reset();
+                if previous.is_some() {
+                    self.app.playback_mut().take_pending_photo_actual();
+                }
+                self.active_mut().image = previous.unwrap_or_default();
                 self.on_media_opened_ui(cx);
+                if previous.is_some() && self.playback_view().native_photo_rotation().is_none() {
+                    self.apply_image_view(cx);
+                }
                 if flush_idle_subtitles {
                     self.flush_pending_subtitles(cx);
                     let closed_out = self.app.broadcast_plugin_media_closed(Instant::now());
@@ -456,15 +477,35 @@ impl WindowShell {
     }
 
     pub(crate) fn open_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let native = self.photos.enabled() && self.active().video.borrow().is_some();
+        self.start_local_open(path, native, LocalOpen::Select, cx);
+    }
+
+    pub(super) fn switch_photo_backend(&mut self, native: bool, cx: &mut Context<Self>) {
+        if let Some(path) = self.playback_view().current().map(Path::to_owned) {
+            self.start_local_open(&path, native, LocalOpen::SwitchPhotoBackend, cx);
+        }
+    }
+
+    fn start_local_open(
+        &mut self,
+        path: &Path,
+        native: bool,
+        intent: LocalOpen,
+        cx: &mut Context<Self>,
+    ) {
+        self.end_photo_peek(None, cx);
         let coalesce = self.playback().should_coalesce_photo_open(path);
         if self.settings().privacy_mode {
             platform::clear_os_recent_documents();
         }
         self.cancel_media_loads();
-        self.close_plugin_browse();
-        self.save_progress_sync();
-        if !self.advance_plugin_media(cx) {
-            return;
+        if intent == LocalOpen::Select {
+            self.close_plugin_browse();
+            self.save_progress_sync();
+            if !self.advance_plugin_media(cx) {
+                return;
+            }
         }
         self.overlays.close_menus();
         let generation = self.app.begin_local_open(Some(path.to_path_buf()));
@@ -477,26 +518,99 @@ impl WindowShell {
             // A second loadfile during decode can block on mpv's core lock.
             // Give repeated keys one loading-indicator interval to settle.
             if coalesce {
-                cx.background_executor().timer(LOCAL_LOAD_DELAY).await;
+                let delay = if native {
+                    Duration::from_millis(32)
+                } else {
+                    LOCAL_LOAD_DELAY
+                };
+                cx.background_executor().timer(delay).await;
             }
             // Check before cloning the directory listing or probing the file.
             // Commit checks again in case navigation continued during prepare.
-            let Ok(Some((path, cached))) = this.update(cx, |this, cx| {
+            let Ok(Some((path, cached, request))) = this.update(cx, |this, cx| {
                 let path = this.playback().pending_path_for(generation)?;
                 this.schedule_loading_indicator(generation, cx);
-                Some((path.to_owned(), this.catalog().cached_parent_scan(path)))
+                Some((
+                    path.to_owned(),
+                    this.catalog().cached_parent_scan(path),
+                    native.then(|| this.photos.request(path)),
+                ))
             }) else {
                 return;
             };
-            let prepared = cx
+            let decode_scope = request.as_ref().map(|req| req.scope.clone());
+            let (mut prepared, decoded) = cx
                 .background_executor()
-                .spawn(async move { player::prepare(&path, cached) })
+                .spawn(async move {
+                    let prepared = player::prepare(&path, cached);
+                    let decoded = match (request, &prepared) {
+                        (Some(req), Ok(item)) => req.resolve(item).await,
+                        _ => None,
+                    };
+                    (prepared, decoded)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                let commit =
-                    this.app
-                        .commit_prepared_local_open(generation, prepared, Instant::now());
-                this.finish_media_open_commit(commit, cx);
+                if this.playback().pending_path_for(generation).is_none() {
+                    return;
+                }
+                let decoded = decoded
+                    .filter(|_| decode_scope.as_ref().is_some_and(|scope| scope.live()))
+                    .filter(|(frame, _)| prepared.as_mut().is_ok_and(|item| frame.select(item)));
+                let view = if intent == LocalOpen::SwitchPhotoBackend {
+                    Some(this.active().image)
+                } else {
+                    prepared
+                        .as_ref()
+                        .ok()
+                        .and_then(|item| this.view_for_photo_turn(item))
+                };
+                let compare = this.photos.compare_pending.take() == Some(generation);
+                let was_comparing = this.photos.comparing();
+                let commit = this.app.commit_prepared_local_open(
+                    generation,
+                    prepared,
+                    intent,
+                    Instant::now(),
+                );
+                let opened = matches!(commit, MediaOpenCommit::Opened { .. });
+                let reusable = !this.settings().privacy_mode
+                    && (intent == LocalOpen::Select || this.photos.reusable);
+                if opened && let Some(frame) = decoded {
+                    this.photos.install(frame, reusable);
+                }
+                this.finish_open_with_view(commit, view, cx);
+                if opened && intent == LocalOpen::SwitchPhotoBackend {
+                    this.photos.reusable = reusable;
+                }
+                if compare && !opened {
+                    this.show_toast(
+                        this.ui_locale()
+                            .pick("此照片无法并排比较", "This photo cannot be compared"),
+                        cx,
+                    );
+                }
+                if opened
+                    && this.playback_view().kind() == Some(Kind::Photo)
+                    && (compare || was_comparing)
+                {
+                    if this.playback_view().native_photo_rotation().is_none() {
+                        this.show_toast(
+                            this.ui_locale().pick(
+                                "此照片不支持并排比较，已恢复单图",
+                                "Comparison unavailable for this photo",
+                            ),
+                            cx,
+                        );
+                    } else if compare {
+                        this.toggle_photo_compare(cx);
+                    }
+                }
+                if this.playback_view().native_photo_rotation().is_some()
+                    && !this.media_load_pending()
+                {
+                    this.prefetch_photos(cx);
+                }
             });
         })
         .detach();

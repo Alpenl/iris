@@ -30,8 +30,10 @@ mod dialogs;
 mod events;
 mod info;
 mod kit;
+mod native_photo;
 mod nav;
 mod palette;
+mod photo_controls;
 mod plugin_ctrl;
 mod plugin_runtime;
 mod plugin_ui;
@@ -100,6 +102,7 @@ pub(in crate::ui) struct WindowShell {
     window_handle: AnyWindowHandle,
     focus: FocusHandle,
     viewport: Viewport,
+    photos: native_photo::NativePhotos,
     catalog_ui: CatalogUiState,
     overlays: OverlayState,
     text_inputs: TextInputHub,
@@ -119,6 +122,16 @@ pub(in crate::ui) struct WindowShell {
 }
 
 impl WindowShell {
+    fn handle_root_key_up(
+        &mut self,
+        event: &gpui::KeyUpEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.end_photo_peek(Some(&event.keystroke.key), cx);
+        self.app.playback_mut().reset_speed_shortcut_ramp();
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new_shared(
         window_id: u64,
@@ -159,6 +172,15 @@ impl WindowShell {
         if let Some(mut reset_rx) = video_reset_rx {
             cx.spawn(async move |this, cx| {
                 while let Some(reset) = reset_rx.next().await {
+                    if reset.photo_failed {
+                        if this
+                            .update(cx, |this, cx| this.sync_native_photo(cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
                     let Ok((is_photo, load_gen)) = this.update(cx, |this, _| {
                         (
                             this.playback_view().kind() == Some(Kind::Photo),
@@ -248,6 +270,7 @@ impl WindowShell {
                     if platform::IS_MACOS {
                         this.chrome.titlebar_hover = false;
                     }
+                    this.end_photo_peek(None, cx);
                     this.app.playback_mut().reset_speed_shortcut_ramp();
                 }
                 this.sync_window_and_viewport(window, cx);
@@ -359,6 +382,7 @@ impl WindowShell {
             window_handle,
             focus,
             viewport: Viewport::new(video),
+            photos: native_photo::NativePhotos::default(),
             catalog_ui: CatalogUiState::default(),
             overlays: OverlayState::default(),
             text_inputs,
@@ -621,6 +645,7 @@ impl WindowShell {
             }
             self.apply_image_change(previous, cx);
         }
+        self.sync_native_photo(cx);
         let t = ThemeTokens::of(cx);
         let pres = self.shell_presentation();
         let inset = if pres.dock_floating && self.chrome.chrome_visible {
@@ -956,6 +981,7 @@ impl WindowShell {
             platform::clear_os_recent_documents();
         }
         self.catalog_ui.store_flush.take();
+        self.photos.clear_history();
         self.video_preview.shutdown();
         self.plugin_ui.inline_svgs.clear_all();
         let window_state_to_save =
@@ -1369,12 +1395,7 @@ impl Render for IrisWindow {
                 &self.model,
                 WindowShell::handle_root_key_down,
             ))
-            .on_key_up(model_listener(
-                &self.model,
-                |this, _: &gpui::KeyUpEvent, _, _| {
-                    this.app.playback_mut().reset_speed_shortcut_ramp();
-                },
-            ))
+            .on_key_up(model_listener(&self.model, WindowShell::handle_root_key_up))
             .on_any_mouse_down(model_listener(
                 &self.model,
                 |this, ev: &gpui::MouseDownEvent, window, cx| {

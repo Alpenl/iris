@@ -294,6 +294,21 @@ impl Session {
             .filter(|p| !crate::library::is_slow_network_path(p))
             .and_then(|p| std::fs::metadata(p).ok())
             .map_or(0, |m| m.len());
+        if self.is_native_photo() {
+            return MediaStats {
+                file_name,
+                file_size,
+                resolution: Some(self.source_pixel_size()),
+                photo_colour: self.machine.state.photo_colour,
+                photo_exif: self.machine.state.photo_exif.clone(),
+                file_format: path
+                    .and_then(Path::extension)
+                    .and_then(|ext| ext.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase(),
+                ..Default::default()
+            };
+        }
         let prop_str = |name: &str| self.mpv.get_property_string(name).unwrap_or_default();
         let prop_f64 = |name: &str| {
             self.mpv
@@ -334,6 +349,9 @@ impl Session {
 
     /// Refreshes only the live-changing playback metrics on an existing `MediaStats` snapshot.
     pub fn refresh_dynamic_stats(&self, stats: &mut MediaStats) {
+        if self.is_native_photo() {
+            return;
+        }
         let prop_f64 = |name: &str| {
             self.mpv
                 .get_property_f64(name)

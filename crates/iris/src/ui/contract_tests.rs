@@ -106,7 +106,7 @@ fn thumb_cache_reuses_the_same_request_across_consecutive_windows() {
 
 #[test]
 fn photo_ratings_only_dispatch_in_an_unblocked_photo_viewport() {
-    use super::actions::{RatePhoto, runtime_bindings};
+    use super::actions::{RatePhoto, RedoPhotoMark, UndoPhotoMark, runtime_bindings};
     use super::viewport::build_viewport_key_context;
     use gpui::Action;
     use iris_core::keymap::{Keymap, KeymapScheme, PHOTO_RATING_ACTIONS};
@@ -116,8 +116,7 @@ fn photo_ratings_only_dispatch_in_an_unblocked_photo_viewport() {
         let mut keymap = Keymap::default();
         keymap.scheme = scheme;
         let bindings = runtime_bindings(&keymap);
-        for (rating, id) in PHOTO_RATING_ACTIONS.iter().enumerate() {
-            let action = RatePhoto(rating as u8);
+        let verify = |action: &dyn Action, id: &str| {
             let binding = bindings
                 .iter()
                 .find(|b| action.partial_eq(b.action()))
@@ -133,7 +132,12 @@ fn photo_ratings_only_dispatch_in_an_unblocked_photo_viewport() {
             for kind in [None, Some(Kind::Audio), Some(Kind::Video)] {
                 assert!(!matches(false, false, false, kind), "{id} {kind:?}");
             }
+        };
+        for (rating, id) in PHOTO_RATING_ACTIONS.iter().enumerate() {
+            verify(&RatePhoto(rating as u8), id);
         }
+        verify(&UndoPhotoMark, "photo_undo");
+        verify(&RedoPhotoMark, "photo_redo");
     }
 }
 

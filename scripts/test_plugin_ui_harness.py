@@ -1626,6 +1626,15 @@ class _StubHarnessSession:
 
 
 class DirectGuardUnitTests(unittest.TestCase):
+    def test_surface_diagnostic_never_echoes_the_log_or_media_path(self):
+        session = object.__new__(harness.IrisHarnessSession)
+        session.stderr_tail = ["opening /tmp/private.png", "video surface failed: CGLChoosePixelFormat failed secret"]
+        with patch.object(session, "close"), contextlib.redirect_stderr(io.StringIO()) as output:
+            session.__exit__(None, None, None)
+            self.assertEqual("", output.getvalue())
+            session.__exit__(RuntimeError, None, None)
+        self.assertEqual("Iris startup diagnostic: CGLChoosePixelFormat failed\n", output.getvalue())
+
     def test_profile_requires_a_live_temporary_directory_before_launch(self):
         profile = tempfile.TemporaryDirectory(prefix="iris-profile-guard-")
         with patch.object(harness.subprocess, "Popen") as popen:

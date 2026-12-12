@@ -1565,6 +1565,7 @@ class IrisHarnessSession:
         timeout: float = 20.0,
         log_path: Path | None = None,
         profile: tempfile.TemporaryDirectory[str] | None = None,
+        native_photos: bool = False,
     ) -> None:
         # Path.name drops all parent directories. Reject that mistake before
         # launching Iris with a profile relative to the caller's checkout.
@@ -1619,6 +1620,12 @@ class IrisHarnessSession:
                 "GPUI_DISABLE_DIRECT_COMPOSITION",
             ):
                 env.pop(stale_var, None)
+            # Keep this experimental backend opt-in even for sessions without
+            # a reusable profile. A caller's shell must not change the baseline.
+            if native_photos:
+                env["IRIS_NATIVE_PHOTOS"] = "1"
+            else:
+                env.pop("IRIS_NATIVE_PHOTOS", None)
             self.launch_started_ns = time.perf_counter_ns()
             self.proc = subprocess.Popen(
                 [str(self.binary)],
@@ -1946,8 +1953,19 @@ class IrisHarnessSession:
     def __enter__(self) -> IrisHarnessSession:
         return self
 
-    def __exit__(self, *_: object) -> None:
+    def __exit__(self, exc_type: object, *_: object) -> None:
         self.close()
+        # A surface initialization failure can quit GPUI with exit code zero
+        # before the next control reply. Never copy arbitrary stderr to CI.
+        if exc_type is not None:
+            for marker in (
+                "CGLChoosePixelFormat failed", "CGLCreateContext failed",
+                "could not activate the video CGL context", "creating mpv render context",
+                "video surface failed", "opening initial window",
+            ):
+                if any(marker in line for line in self.stderr_tail):
+                    print(f"Iris startup diagnostic: {marker}", file=sys.stderr)
+                    break
 
 
 # ---------------------------------------------------------------------------

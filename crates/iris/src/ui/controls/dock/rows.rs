@@ -352,9 +352,29 @@ pub(super) fn build_photo_tokens(
             });
         (p, tot, tip)
     };
+    let filtering = m.catalog().photo_filter().active();
+    let counter_tip = if filtering {
+        Some(
+            loc.pick(
+                "正在筛选照片，点击清除筛选",
+                "Photo filters active. Click to clear",
+            )
+            .to_owned(),
+        )
+    } else {
+        counter_tip
+    };
     toks.push(DockToken::Item(
         hstack(if vis.compact { 4. } else { 6. })
             .id("photo-counter")
+            .when(filtering, |d| {
+                d.bg(t.selected)
+                    .rounded(t.radius_sm)
+                    .cursor_pointer()
+                    .on_click(model_listener(model, |this, _, _, cx| {
+                        this.change_photo_filter(Default::default(), cx);
+                    }))
+            })
             .flex_none()
             .whitespace_nowrap()
             .px(px(if vis.compact { 4. } else { 6. }))

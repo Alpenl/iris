@@ -253,13 +253,13 @@ impl WindowShell {
             let (result, _lease) = job.await;
             let ok = result.is_ok();
             let _ = this.update(cx, |this, cx| {
-                let (refresh, outcome) = this.app.finish_host_annotation(true, result);
-                this.apply_plugin_outcome(outcome, None, cx);
+                let completed = this.app.finish_host_annotation(true, result);
+                this.apply_plugin_outcome(completed.outcome, None, cx);
                 if ok {
                     let prefix = this.ui_locale().pick("已添加标记", "Marker Added");
                     this.show_osd(format!("{prefix} · {label}"), cx);
                 }
-                if refresh {
+                if completed.refresh {
                     this.refresh_annotations(cx);
                 }
             });

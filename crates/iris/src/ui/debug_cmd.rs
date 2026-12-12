@@ -376,6 +376,15 @@ impl WindowShell {
             parts.next().unwrap_or("").trim(),
         );
         match cmd {
+            // GPUI's public keystroke dispatch covers key-down only. Exercise
+            // our release handler directly, without synthesizing OS input.
+            "key-up" => match gpui::Keystroke::parse(arg) {
+                Ok(keystroke) => {
+                    self.handle_root_key_up(&gpui::KeyUpEvent { keystroke }, window, cx);
+                    eprintln!("[iris/control] key-up ok");
+                }
+                Err(_) => eprintln!("[iris/control] key-up invalid"),
+            },
             "perf-start" => {
                 self.render_probe = Some(Default::default());
                 cx.notify();
@@ -385,6 +394,12 @@ impl WindowShell {
                 Some(probe) => eprintln!("[iris/control] perf {}", probe.borrow().json()),
                 None => eprintln!("[iris/control] perf null"),
             },
+            "window-visibility" => {
+                eprintln!(
+                    "[iris/control] window-visibility {}",
+                    platform::window_visibility(window)
+                );
+            }
             "snap" => match platform::snapshot_window(window, Path::new(arg)) {
                 Ok(()) => eprintln!("[iris/control] snap {arg} ok"),
                 Err(e) => eprintln!("[iris/control] snap failed: {e:#}"),
@@ -397,6 +412,14 @@ impl WindowShell {
                 }
             }
             "open" => self.open_path(Path::new(arg), cx),
+            "scroll-info-end" => {
+                if self.overlays.info_open {
+                    let scroll = &self.overlays.info_scroll;
+                    scroll.set_offset(gpui::point(px(0.), -scroll.max_offset().height));
+                    self.notify_ui(cx);
+                }
+                eprintln!("[iris/control] scroll-info-end {}", self.overlays.info_open);
+            }
             "sidebar" => {
                 let (mode, page) = match arg {
                     "playlist" => (SidebarMode::Playlist, None),
@@ -424,7 +447,7 @@ impl WindowShell {
                 let snap = self.app.debug_state_snapshot();
                 let vp_size = window.viewport_size();
                 eprintln!(
-                    "[iris/control] state pos={:.2} dur={:.2} paused={} vol={} muted={} speed={:.2} loop={} on_eof={} aspect={:?} sub_delay={:.1} video={:?} hwdec={} dir={} dir_w={:.0} side={:?} popup={} settings={} info={} popover={:?} chrome={} fullscreen={} video_rect={:?} dock={:?} filter={:?} favorite={} renders={} win=({:.1},{:.1})",
+                    "[iris/control] state pos={:.2} dur={:.2} paused={} vol={} muted={} speed={:.2} loop={} on_eof={} aspect={:?} sub_delay={:.1} video={:?} hwdec={} dir={} dir_w={:.0} side={:?} popup={} settings={} info={} popover={:?} chrome={} fullscreen={} video_rect={:?} dock={:?} filter={:?} favorite={} renders={} win=({:.1},{:.1}) visibility={}",
                     snap.time_pos,
                     snap.duration,
                     snap.paused,
@@ -458,6 +481,7 @@ impl WindowShell {
                     self.chrome.render.render_count(),
                     f32::from(vp_size.width),
                     f32::from(vp_size.height),
+                    platform::window_visibility(window),
                 );
             }
             "ui" => {
@@ -493,6 +517,31 @@ impl WindowShell {
                     self.chrome.feedback.toast(),
                 );
             }
+            "photo-path-matches" => {
+                let path = Path::new(arg);
+                if !path.is_absolute() || self.settings().privacy_mode || !self.photo_ready() {
+                    eprintln!("[iris/control] photo-path-matches false");
+                    return;
+                }
+                let current = self.playback_view().current_media_uri();
+                let expected = iris_core::media_uri::MediaUri::from(path);
+                if current.as_ref() == Some(&expected) {
+                    eprintln!("[iris/control] photo-path-matches true");
+                    return;
+                }
+                // Match the identity committed by prepare(), including a
+                // required Windows verbatim prefix for long paths. Compare
+                // the snapshot at command time, without I/O on the UI thread.
+                let path = path.to_owned();
+                cx.background_executor()
+                    .spawn(async move {
+                        let resolved = iris_core::library::safe_resolve_path(&path);
+                        let matches =
+                            current == Some(iris_core::media_uri::MediaUri::from(resolved));
+                        eprintln!("[iris/control] photo-path-matches {matches}");
+                    })
+                    .detach();
+            }
             "interaction" => {
                 // Do not dump media paths, clipboard data or user-entered text.
                 let (epoch, buckets, thumbnails) = self.video_preview.debug_cache_state();
@@ -509,6 +558,32 @@ impl WindowShell {
                     .get()
                     .map(|(id, sec)| format!("{{\"bucket\":{sec},\"id\":{}}}", id.0));
                 let wb = self.app.workbench();
+                let culling = if self.app.can_cull_photos() && !self.media_load_pending() {
+                    let controls = self
+                        .chrome
+                        .probes
+                        .photo_buttons
+                        .borrow()
+                        .iter()
+                        .map(|(kind, index, rect)| {
+                            format!(r#""{kind}-{index}":{}"#, json_bounds(Some(*rect)))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!(
+                        r#"{{"busy":{},"auto":{},"filter":{},"matches":{},"undo":{},"redo":{},"controls":{{{controls}}}}}"#,
+                        self.plugins().host_annotation_in_flight(),
+                        self.app.photo_auto_advance(),
+                        self.catalog().photo_filter().active(),
+                        self.app.matching_photo_count(),
+                        self.app
+                            .can_replay_photo_edit(iris_app::PhotoHistoryAction::Undo),
+                        self.app
+                            .can_replay_photo_edit(iris_app::PhotoHistoryAction::Redo),
+                    )
+                } else {
+                    "null".to_owned()
+                };
                 let covers = self
                     .chrome
                     .probes
@@ -524,9 +599,9 @@ impl WindowShell {
                         "\"palette_open\":{},\"palette_focus\":{},\"query_chars\":{},",
                         "\"pause_dispatches\":{},\"privacy\":{},\"save_pending\":{},",
                         "\"write_blocked\":{},\"preview_epoch\":{},\"hover_buckets\":{:?},",
-                        "\"video_thumbnails\":{},\"photo_thumbnails\":{},\"media_ready\":{},",
+                        "\"video_thumbnails\":{},\"photo_thumbnails\":{},\"media_ready\":{},{}, ",
                         "\"photo_zoom\":{},\"photo_zoom_label\":{},\"filmstrip\":{},\"slideshow\":{},",
-                        "\"directory_covers\":[{}],\"retry_settings\":{},",
+                        "\"directory_covers\":[{}],\"photo_culling\":{},\"retry_settings\":{},",
                         "\"painted_preview\":{},\"timeline\":{}}}"
                     ),
                     self.window_id,
@@ -542,14 +617,20 @@ impl WindowShell {
                     buckets,
                     thumbnails,
                     self.catalog_ui.thumbs.len(),
-                    !self.media_load_pending()
-                        && self.playback_view().state().loaded
-                        && !self.playback_view().is_failed(),
+                    if self.playback_view().kind() == Some(iris_core::library::Kind::Photo) {
+                        self.photo_ready()
+                    } else {
+                        !self.media_load_pending()
+                            && self.playback_view().state().loaded
+                            && !self.playback_view().is_failed()
+                    },
+                    self.photo_debug_fields(),
                     json_bounds(self.chrome.probes.anchor_photo_zoom.get()),
                     zoom_label,
                     json_bounds(self.chrome.probes.filmstrip_bounds.get()),
                     self.catalog_ui.slideshow.is_active(),
                     covers,
+                    culling,
                     json_bounds(self.chrome.probes.retry_settings.get()),
                     painted.as_deref().unwrap_or("null"),
                     json_bounds(self.chrome.probes.progress_bounds.get()),
@@ -706,6 +787,17 @@ impl WindowShell {
                         eprintln!("[iris/control] sim_device_reset unsupported");
                     }
                 }
+            }
+            "refresh-plugin-modal" => {
+                // Replay the modal invalidation delivered by plugin discovery
+                // through the same focus and input reconciliation as a poll.
+                self.app.mark_plugin_modal_focus_pending();
+                let mut out = iris_app::PluginBatchOutcome::default();
+                out.dirty_slots.modal = true;
+                out.domain.modal_changed = true;
+                self.apply_plugin_outcome(out, Some(window), cx);
+                let consumed = !self.plugins().modal().focus_pending();
+                eprintln!("[iris/control] refresh-plugin-modal {consumed}");
             }
             "plugin_dev_open" => {
                 if arg.is_empty() {

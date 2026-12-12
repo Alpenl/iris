@@ -105,6 +105,24 @@ impl PlayerMachine {
         {
             return None;
         }
+        // Stopping mpv may still deliver untagged dimensions, errors or
+        // queue overflow. Only global preferences and receipts survive.
+        if matches!(self.source, MediaSourceState::NativePhoto { .. })
+            && !matches!(
+                update.event,
+                SessionEvent::CommandReply { .. }
+                    | SessionEvent::AudioDevices(_)
+                    | SessionEvent::Volume(_)
+                    | SessionEvent::Muted(_)
+                    | SessionEvent::Speed(_)
+                    | SessionEvent::Paused(_)
+                    | SessionEvent::SubPos(_)
+                    | SessionEvent::Subtitles(_)
+                    | SessionEvent::SecondarySubtitles(_)
+            )
+        {
+            return None;
+        }
         let opening_photo = self.opening_local_photo();
         match &update.event {
             SessionEvent::Loaded | SessionEvent::Reconfigured if opening_photo => None,

@@ -463,6 +463,11 @@ impl PlayerMachine {
                 &ix.to_string(),
             ])])),
             Command::Screenshot { path, with_subs } => {
+                // The compositor owns the current pixels. Asking an idle mpv
+                // instance for a screenshot can never capture this photo.
+                if matches!(self.source, super::MediaSourceState::NativePhoto { .. }) {
+                    return Some(Err(anyhow::anyhow!("no mpv frame for a native photo")));
+                }
                 let target = match mpv_path(path) {
                     Ok(t) => t,
                     Err(e) => return Some(Err(e)),

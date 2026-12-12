@@ -14,8 +14,10 @@ import tomllib
 
 sys.dont_write_bytecode = True
 
+import dev_disk
 from run_evidence import host, source_state
-from rust_tests import LIBTEST_FORMAT, configure_mpv_env, passed_tests
+from rust_tests import (LIBTEST_FORMAT, WORKSPACE_TARGETS, configure_mpv_env, passed_tests,
+                        resolve_workspace_test_executables)
 
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON = [sys.executable, "-B"]
@@ -28,16 +30,18 @@ TEST_GROUPS = {
     ],
     "photo": [
         ("iris-core", ["--lib"], ["photo::", "geometry::tests::", "player::machine::tests::photo_",
+                                  "player::prepare::tests::native_photo_",
                                   "player::tests::photo_", "keymap::tests::photo_rating_",
                                   "keymap::tests::builtin_schemes_have_zero_conflicts_"]),
         ("iris-app", ["--lib"], ["catalog::tests::photo_", "catalog::tests::filmstrip_",
                                  "catalog::photo_prefetch::tests::", "playback::slideshow::tests::",
-                                 "playback::tests::photo_", "model::tests::photo_",
+                                 "playback::tests::photo_", "model::tests::photo_", "model::tests::photo_edits::",
                                  "plugins::tests::late_decode_cannot_claim_media_opened_"]),
         ("iris", ["--bin", "iris"], ["ui::state::tests::filmstrip_", "ui::contract_tests::thumb_cache_",
                                      "ui::contract_tests::photo_", "ui::viewport::tests::",
                                      "ui::viewport_cards::filmstrip_tests::", "ui::info::tests::photo_",
-                                     "ui::context_menu::tests::photo_"]),
+                                     "ui::context_menu::tests::photo_", "ui::native_photo::tests::",
+                                     "platform::photo::tests::"]),
     ],
 }
 
@@ -136,6 +140,8 @@ def check(base: str | None, dry_run: bool) -> int:
     # check-project already verifies the checked-in official Wasm and runs every offline Python suite.
     commands = [[*PYTHON, "scripts/check-project.py"]]
     if full:
+        if not dry_run:
+            dev_disk.check_build_space(ROOT)
         commands.extend([
             ["cargo", "fmt", "--all", "--", "--check"],
             ["cargo", "test", "--locked", "--workspace"],
@@ -149,15 +155,33 @@ def check(base: str | None, dry_run: bool) -> int:
     return 0
 
 
-def focused_tests(scope: str, dry_run: bool) -> int:
-    for crate, target, filters in TEST_GROUPS[scope]:
-        command = ["cargo", "test", "--locked", "-p", crate, *target, "--", *filters, "--test-threads=1", *LIBTEST_FORMAT]
+def focused_tests(scope: str, dry_run: bool, workspace: bool = False) -> int:
+    if not dry_run:
+        dev_disk.check_build_space(ROOT)
+    env = configure_mpv_env(os.environ.copy())
+    suites = TEST_GROUPS[scope]
+    binaries = {}
+    if workspace:
+        # Build with the same unified features as Checks. Selecting individual
+        # packages here can otherwise recompile much of the dependency graph.
+        _show(WORKSPACE_TARGETS)
+        keys = [(crate, "lib" if target == ["--lib"] else
+                 "bin:" + target[1] if target[0] == "--bin" else target[1]) for crate, target, _ in suites]
+        if not dry_run:
+            binaries = resolve_workspace_test_executables(env, keys)
+    for index, (crate, target, filters) in enumerate(suites):
+        if workspace:
+            key = keys[index]
+            command = [str(binaries[key]) if not dry_run else f"<{key[0]}/{key[1]}>"]
+        else:
+            command = ["cargo", "test", "--locked", "-p", crate, *target, "--"]
+        command.extend([*filters, "--test-threads=1", *LIBTEST_FORMAT])
         if "--test" in target:
             command.append("--exact")
         _show(command)
         if dry_run:
             continue
-        run = subprocess.run(command, cwd=ROOT, env=configure_mpv_env(os.environ.copy()),
+        run = subprocess.run(command, cwd=ROOT, env=env,
                              stdout=subprocess.PIPE, encoding="utf-8", errors="replace")
         print(run.stdout, end="", flush=True)
         run.check_returncode()
@@ -169,49 +193,125 @@ def focused_tests(scope: str, dry_run: bool) -> int:
             if not policy:
                 raise ValueError("no passing folder skip playback policy tests")
             names -= policy  # Also require ordinary playback coverage.
+        # One nested suite cannot also satisfy its more general parent.
+        covered = {max((p for p in filters if name.startswith(p)), key=len, default=None) for name in names}
         for prefix in filters:
-            if not any(name.startswith(prefix) for name in names):
+            if prefix not in covered:
                 raise ValueError(f"no passing test for {crate} {prefix}")
+    return 0
+
+
+def photo_desktop(args) -> int:
+    """Run all requested suites independently so one failure cannot hide the next."""
+    windows = host()[0] == "windows"
+    if windows and not args.allow_desktop_capture and not args.dry_run:
+        raise ValueError("Windows captures a desktop rectangle. Use --allow-desktop-capture on an isolated desktop.")
+    target = ROOT / (os.environ.get("CARGO_TARGET_DIR", "").strip() or "target")
+    binary = target / ("release" if args.release else "debug") / ("iris.exe" if windows else "iris")
+    if not args.dry_run and not binary.is_file():
+        raise ValueError("Build iris with --features iris/devtools before running desktop tests")
+    suites = {"pipeline": [], "detail": [], "culling": []}
+    if args.mixed_media:
+        suites["mode"] = []
+    if args.matrix:
+        suites["matrix"] = ["--matrix", str(args.matrix.resolve())]
+    failed = []
+    for name, extra in suites.items():
+        command = [*PYTHON, f"scripts/test-photo-{name}.py", "--bin", str(binary), *extra]
+        if args.release:
+            command.append("--release")
+        if windows and args.allow_desktop_capture and name != "culling":
+            command.append("--allow-desktop-capture")
+        _show(command)
+        if not args.dry_run and subprocess.run(command, cwd=ROOT).returncode:
+            failed.append(name)
+    if failed:
+        raise ValueError("Failed photo suites: " + ", ".join(failed))
     return 0
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="action", required=True)
+    dev_disk.register(commands)
     commands.add_parser("doctor", help="Check local prerequisites without building or installing")
     checks = commands.add_parser("check", help="Select local gates using the Checks path policy")
     checks.add_argument("--base", help="Include changes between the named local revision and HEAD")
     checks.add_argument("--dry-run", action="store_true", help="Show the selected commands only")
-    tests = commands.add_parser("test", help="Run focused, non-empty Rust test groups")
+    tests = commands.add_parser("test", help="Run focused Rust tests or explicit desktop checks", allow_abbrev=False)
     tests.add_argument("scope", choices=TEST_GROUPS)
     tests.add_argument("--dry-run", action="store_true")
-    report = commands.add_parser("report", help="Validate available evidence and summarize remaining acceptance work")
+    tests.add_argument("--workspace", action="store_true",
+                       help="Use test executables from a locked workspace build, as in CI")
+    tests.add_argument("--desktop", action="store_true", help="Photo windows, original-size pixels and culling")
+    tests.add_argument("--matrix", type=Path, help="Also display a verified photo_matrix.py corpus")
+    tests.add_argument("--mixed-media", action="store_true", help="Also test slideshows and mixed media with ffmpeg")
+    tests.add_argument("--release", action="store_true", help="Use a release devtools binary for desktop tests")
+    tests.add_argument("--allow-desktop-capture", action="store_true", help="Opt in on an isolated Windows desktop")
+    report = commands.add_parser("report", allow_abbrev=False, help="Validate available evidence and summarize remaining acceptance work")
     report.add_argument("--format", choices=["markdown", "json"])
     report.add_argument("--output", type=Path, help="Write to this file (default stdout)")
     report.add_argument("--github-summary", action="store_true", help="Append Markdown to GITHUB_STEP_SUMMARY")
     report.add_argument("--require-plugins", action="store_true", help="Require the complete runtime and inventory pair")
     report.add_argument("--require-photo", action="store_true", help="Require a current, verified photo-mode result")
+    report.add_argument("--require-culling", action="store_true", help="Require a current photo-culling result")
+    report.add_argument("--require-pipeline", action="store_true", help="Require a current native photo window result")
+    report.add_argument("--require-detail", action="store_true", help="Require a centered 1:1 photo detail run")
+    report.add_argument("--require-matrix", action="store_true", help="Require a verified photo matrix window run")
+    report.add_argument("--bundle", type=Path, metavar="OUT.zip", help="Create a new offline evidence ZIP")
+    report.add_argument("--attach", type=Path, action="extend", nargs="+", default=[], metavar="FILE",
+                        help="Add explicit JSON receipts or synthetic PNG/JPEG screenshots to --bundle. "
+                             "Pixels remain visible. Attach benchmark baseline before candidate.")
+    verify = commands.add_parser("verify-bundle", help="Check offline ZIP integrity without running tests")
+    verify.add_argument("path", type=Path)
+    bench = commands.add_parser("bench", help="Measure a built application on isolated photo fixtures")
+    bench.add_argument("suite", choices=["photo"])
+    bench.add_argument("options", nargs=argparse.REMAINDER, help="Options for bench_photo.py bench")
     compare = commands.add_parser("compare", help="Compare two measured revisions using performance.py")
     compare.add_argument("base")
     compare.add_argument("candidate")
     compare.add_argument("options", nargs=argparse.REMAINDER, help="Additional performance.py options, e.g. --results-dir")
     args = parser.parse_args(argv)
     try:
+        if args.action in ("disk", "clean"):
+            return dev_disk.execute(args, ROOT)
         if args.action == "doctor":
             return doctor()
         if args.action == "check":
             return check(args.base, args.dry_run)
         if args.action == "test":
-            return focused_tests(args.scope, args.dry_run)
+            if args.desktop:
+                if args.scope != "photo" or args.workspace:
+                    raise ValueError("--desktop requires test photo and cannot use --workspace")
+                return photo_desktop(args)
+            if args.mixed_media or args.matrix or args.release or args.allow_desktop_capture:
+                raise ValueError("Desktop options require test photo --desktop")
+            return focused_tests(args.scope, args.dry_run, args.workspace)
         if args.action == "report":
             from acceptance_report import report
             return report(args.output, args.format, args.github_summary,
-                          require_plugins=args.require_plugins, require_photo=args.require_photo)
-        return subprocess.run([*PYTHON, "scripts/performance.py", "compare", args.base, args.candidate, *args.options],
+                          require_plugins=args.require_plugins, require_photo=args.require_photo,
+                          require_culling=args.require_culling, require_pipeline=args.require_pipeline,
+                          require_matrix=args.require_matrix, require_detail=args.require_detail,
+                          bundle=args.bundle, attachments=args.attach)
+        if args.action == "verify-bundle":
+            from acceptance_bundle import verify_bundle
+            data = verify_bundle(args.path)
+            print(f"Bundle integrity verified (records={len(data['records'])}, "
+                  f"attachments={len(data['attachments'])}). See index.html for acceptance results.")
+            return 0
+        if args.action == "bench":
+            return subprocess.run([*PYTHON, "scripts/bench_photo.py", "bench", *args.options],
+                                  cwd=ROOT).returncode
+        script = "scripts/performance.py"
+        if "--photo" in args.options:
+            script = "scripts/bench_photo.py"
+            args.options.remove("--photo")
+        return subprocess.run([*PYTHON, script, "compare", args.base, args.candidate, *args.options],
                               cwd=ROOT).returncode
     except subprocess.CalledProcessError as error:
         return error.returncode
-    except (ValueError, OSError) as error:
+    except (ValueError, OSError, RuntimeError) as error:
         print(f"dev {args.action} failed: {error}", file=sys.stderr)
         return 1
 

@@ -66,7 +66,9 @@ impl Session {
             }
             Command::RotateMedia(delta_deg) => {
                 let next = (self.visual.extra_rotate + delta_deg.rem_euclid(360) as u16) % 360;
-                if self.uses_filter_orientation() {
+                if self.is_native_photo() {
+                    self.visual.extra_rotate = next;
+                } else if self.uses_filter_orientation() {
                     let previous = std::mem::replace(&mut self.visual.extra_rotate, next);
                     if let Err(error) = self.apply_vf_filters() {
                         self.visual.extra_rotate = previous;
@@ -86,7 +88,9 @@ impl Session {
                 } else {
                     self.machine.state.vflip = !self.machine.state.vflip;
                 }
-                if let Err(error) = self.apply_vf_filters() {
+                if !self.is_native_photo()
+                    && let Err(error) = self.apply_vf_filters()
+                {
                     (self.machine.state.hflip, self.machine.state.vflip) = previous;
                     // Filter submission may already have changed the hardware decoder.
                     let _ = self.apply_vf_filters();

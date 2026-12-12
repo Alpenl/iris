@@ -42,6 +42,8 @@ use crate::plugins::{
 };
 use crate::workbench::{StartupWorkbench, WindowStateSnapshot};
 
+mod photo_edits;
+
 struct TempAppDir {
     path: PathBuf,
 }
@@ -401,6 +403,40 @@ fn photo_selection_tracks_an_in_flight_turn_without_retargeting_the_player() {
 }
 
 #[test]
+fn photo_comparison_cannot_leave_the_local_album_in_a_mixed_queue() {
+    let dir = TempAppDir::new("photo-compare-queue");
+    let path = dir.join("a.jpg");
+    let current = MediaUri::from(path.clone());
+    for (other, supported) in [
+        (MediaUri::from(dir.join("b.jpg")), true),
+        (MediaUri::from(dir.join("other/b.jpg")), false),
+        (
+            MediaUri::HttpUrl("https://example.invalid/b.jpg".into()),
+            false,
+        ),
+        (
+            MediaUri::Plugin {
+                plugin_id: "sample".into(),
+                source_id: "photos".into(),
+                entry_id: "b".into(),
+            },
+            false,
+        ),
+    ] {
+        let profile = TempAppDir::new("photo-compare-profile");
+        let (mut app, _, _, _) = build_test_app_model(&profile, Rc::default());
+        app.playback.session_mut().kind = Some(Kind::Photo);
+        app.playback.session_mut().local_path = Some(path.clone());
+        assert!(app.push_queue_item(QueueItem::new(current.clone(), "a", Kind::Photo)));
+        assert!(app.push_queue_item(QueueItem::new(other.clone(), "b", Kind::Photo)));
+        assert!(
+            matches!(app.photo_step_target(1), Some(StepAction::OpenMediaUri { uri, .. }) if uri == other)
+        );
+        assert_eq!(app.photo_compare_target().is_some(), supported, "{other}");
+    }
+}
+
+#[test]
 fn photo_rating_and_colour_follow_the_original_file_across_navigation() {
     let dir = TempAppDir::new("photo-annotations");
     let (mut app, _, store_dir, _) = build_test_app_model(&dir, Rc::default());
@@ -417,6 +453,11 @@ fn photo_rating_and_colour_follow_the_original_file_across_navigation() {
         AnnotationEdit::Rating { rating: 0 },
     ] {
         app.playback.session_mut().local_path = Some(a.clone());
+        let expected = if let AnnotationEdit::Rating { rating } = &edit {
+            *rating
+        } else {
+            0
+        };
         let (target, uri, edit, cancel, job) =
             app.begin_host_annotation(Some(edit)).unwrap().unwrap();
         assert!(app.advance_plugin_media().0);
@@ -426,11 +467,6 @@ fn photo_rating_and_colour_follow_the_original_file_across_navigation() {
         assert!(result.is_ok(), "navigation cancelled a confirmed edit");
         app.finish_host_annotation(true, result);
         let disk = Store::load_from_dir(&store_dir);
-        let expected = if let Some(AnnotationEdit::Rating { rating }) = edit {
-            rating
-        } else {
-            0
-        };
         for store in [&disk, app.catalog.store()] {
             let saved = store.annotations(&MediaUri::Local(a.clone())).unwrap();
             assert_eq!(

@@ -2,6 +2,8 @@
 //! isolated by operating system.
 
 mod file_associations;
+mod photo;
+pub(crate) use photo::{PhotoPixels, decode_photo, forecast_bytes as photo_forecast_bytes};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
@@ -33,7 +35,7 @@ pub(crate) use macos::{
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{snapshot_window, synth_mouse};
+pub(crate) use macos::{snapshot_window, synth_mouse, window_visibility};
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{
     MediaKeyBridge, PinchMonitor, SleepPreventer, active_display_bounds, begin_window_drag,
@@ -45,7 +47,7 @@ pub(crate) use windows::{
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[cfg(target_os = "windows")]
-pub(crate) use windows::{snapshot_window, synth_mouse};
+pub(crate) use windows::{snapshot_window, synth_mouse, window_visibility};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

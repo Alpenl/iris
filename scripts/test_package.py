@@ -1501,33 +1501,76 @@ class CheckProjectHelperTests(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "iris-plugin-host/clippy.toml"):
                     check_project.check_clippy_disallowed_configs(fake_root)
 
-        with tempfile.TemporaryDirectory() as devtools_dir:
-            dt_root = Path(devtools_dir)
-            gated_rels = (
-                "crates/iris/src/debug.rs",
-                "crates/iris-core/src/player/mod.rs",
-                "crates/iris-app/src/model/debug.rs",
-            )
-            for gated_rel in gated_rels:
-                target = dt_root / gated_rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text('#[cfg(any(debug_assertions, feature = "devtools"))]\n', encoding="utf-8")
-            valid_pkgs = {
-                "iris": {"features": {"devtools": ["iris-core/devtools", "iris-app/devtools"]}},
-                "iris-core": {"features": {"devtools": []}},
-                "iris-app": {"features": {"devtools": ["iris-core/devtools"]}},
-            }
-            check_project.check_devtools_gates(valid_pkgs, dt_root)
-            for crate_name in ("iris", "iris-core", "iris-app"):
-                bad_pkgs = {
-                    **valid_pkgs,
-                    crate_name: {"features": {"default": ["devtools"]}},
-                }
-                with self.assertRaisesRegex(AssertionError, "enables devtools by default"):
-                    check_project.check_devtools_gates(bad_pkgs, dt_root)
-            (dt_root / "crates/iris-app/src/model/debug.rs").write_text("pub fn ungated() {}\n", encoding="utf-8")
-            with self.assertRaisesRegex(AssertionError, "missing devtools cfg gate"):
-                check_project.check_devtools_gates(valid_pkgs, dt_root)
+            shutil.copy2(check_project.ROOT / "crates/iris-plugin-host/clippy.toml",
+                         fake_root / "crates/iris-plugin-host/clippy.toml")
+            ui = fake_root / "crates/iris/clippy.toml"
+            original = ui.read_text(encoding="utf-8")
+            for method in ("Settings::save_to", "Store::save", "AnnotationTarget::transact",
+                           "Mpv::get_property_f64", "Session::audio_devices", "VideoAttachSlot::session"):
+                with self.subTest(method=method), self.assertRaisesRegex(AssertionError, method):
+                    ui.write_text(original.replace(f'::{method}"', '::removed"'), encoding="utf-8")
+                    check_project.check_clippy_disallowed_configs(fake_root)
+
+    def test_default_features_cannot_reach_devtools_through_alias_or_normal_dependency(self):
+        pkgs = {
+            "iris": {"features": {"default": ["shell"], "shell": [], "devtools": ["model/devtools"]},
+                     "dependencies": [{"name": "iris-app", "rename": "model", "kind": None}]},
+            "iris-app": {"features": {"diagnostics": ["iris-core/devtools"]},
+                         "dependencies": [{"name": "iris-core"}]},
+            "iris-core": {"features": {"devtools": []}},
+        }
+        check_project.check_devtools_gates(pkgs, check_project.ROOT)
+        for name in pkgs:
+            bad = {**pkgs, name: {"features": {"default": ["devtools"]}}}
+            with self.assertRaisesRegex(AssertionError, "enables devtools by default"):
+                check_project.check_default_devtools(bad)
+        for child in ("devtools", "model/devtools", "model/diagnostics"):
+            pkgs["iris"]["features"]["shell"] = [child]
+            with self.subTest(child=child), self.assertRaisesRegex(AssertionError, "enables devtools by default"):
+                check_project.check_default_devtools(pkgs)
+        dep = pkgs["iris"]["dependencies"][0]
+        pkgs["iris"]["features"]["shell"] = []
+        dep["features"] = ["diagnostics"]
+        with self.assertRaisesRegex(AssertionError, "iris-core enables devtools"):
+            check_project.check_default_devtools(pkgs)
+        dep["kind"] = "dev"
+        check_project.check_default_devtools(pkgs)
+        dep.update(kind=None, optional=True)
+        pkgs["iris"]["features"]["shell"] = ["model?/devtools"]
+        check_project.check_default_devtools(pkgs)
+        pkgs["iris"]["features"]["shell"].append("dep:model")
+        with self.assertRaisesRegex(AssertionError, "enables devtools by default"):
+            check_project.check_default_devtools(pkgs)
+
+    def test_release_profile_cannot_enable_control_via_debug_assertions(self):
+        pkgs = {name: {"features": {}} for name in check_project.CONTROL_CRATES}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for section in ("release", "release.package.iris"):
+                (root / "Cargo.toml").write_text(f"[profile.{section}]\ndebug-assertions = true\n", encoding="utf-8")
+                with self.assertRaisesRegex(AssertionError, "debug assertions"):
+                    check_project.check_devtools_gates(pkgs, root)
+
+    def test_only_non_release_cfg_can_protect_the_control_channel(self):
+        guard = '#[cfg(any(debug_assertions, feature = "devtools"))]'
+        for rel, item in (
+            ("crates/iris/src/main.rs", 'let c = std::env::var_os(r#"IRIS_CONTROL"#);'),
+            ("crates/iris/src/debug.rs", "pub(crate) fn control_channel() {}"),
+            ("crates/iris/src/ui/mod.rs", "mod debug_cmd;"),
+            ("crates/iris/src/ui/window_manager.rs", "if let Some(pipe) = debug::control_channel() {}"),
+            ("crates/iris-core/src/player/mod.rs", "pub fn debug_property() {}"),
+        ):
+            with self.subTest(rel=rel):
+                check_project.check_control_gate(rel, guard + item)
+                check_project.check_control_gate(rel, guard.replace("#[", "#![") + item)
+                check_project.check_control_gate(rel, '#[cfg(test)] mod tests { ' + item + ' }')
+                check_project.check_control_gate(rel, '#[cfg(any(test,debug_assertions))]' + item)
+                check_project.check_control_gate(rel, 'const EXAMPLE: &str = r##"' + item + '"##;')
+                for unsafe in (f"// {guard}\n", guard + "fn unrelated() {}",
+                               '#[cfg(not(feature = "devtools"))]',
+                               '#[cfg(any(feature = "devtools", target_os = "windows"))]'):
+                    with self.assertRaisesRegex(AssertionError, "missing devtools cfg gate"):
+                        check_project.check_control_gate(rel, unsafe + item)
 
     def test_lock_poisoning_gate_checks_production_code_only(self):
         rel = Path("crates/iris-core/src/demo.rs")
@@ -3810,12 +3853,16 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                     self.assertNotIn("${{", rhs, msg=f"{wf_name} line {idx + 1} interpolates GitHub expression inside run:")
                 idx += 1
 
-        for wf_path in sorted((root / ".github/workflows").glob("*.yml")):
-            wf_name = wf_path.name
+        # A local composite comes from this checkout. Its run blocks and
+        # external action references carry the same requirements as the caller.
+        composites = {f"./{path.parent.relative_to(root).as_posix()}": path
+                      for path in (root / ".github/actions").glob("*/action.yml")}
+        for wf_path in sorted([*(root / ".github/workflows").glob("*.yml"), *composites.values()]):
+            wf_name = wf_path.relative_to(root).as_posix()
             wf_text = wf_path.read_text(encoding="utf-8")
             assert_no_run_expr_injection(wf_name, wf_text)
             for uses_match in re.findall(r"(?m)^\s*(?:-\s*)?uses:\s*([^\s#]+)", wf_text):
-                if uses_match.startswith("./.github/workflows/"):
+                if uses_match.startswith("./.github/workflows/") or uses_match in composites:
                     continue
                 self.assertRegex(
                     uses_match,

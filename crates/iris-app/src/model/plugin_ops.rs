@@ -9,7 +9,7 @@ use std::time::Instant;
 use iris_api::v2::{ErrorCode, Id};
 use iris_api::{PluginModal, SourceManageAction};
 use iris_core::library::Kind;
-use iris_core::store::{AnnotationEdit, AnnotationSnapshot};
+use iris_core::store::AnnotationEdit;
 use iris_plugin_host::{Event as PluginEvent, PluginDiagnosticsSnapshot, RegistryKind};
 
 use super::AppModel;
@@ -31,6 +31,12 @@ impl<S: SessionPort> AppModel<S> {
         }
         if out.domain.uninstalled_changed && self.reconcile_missing_plugin_theme() {
             out.domain.theme_changed = true;
+        }
+        if out.domain.annotations_changed {
+            self.photo_edits.observe(self.catalog.store());
+            if self.catalog.invalidate_photo_filter() {
+                out.domain.catalog_changed = true;
+            }
         }
         if out.domain.catalog_changed || out.domain.favorites_changed {
             self.rebuild_directory_rows();
@@ -678,24 +684,16 @@ impl<S: SessionPort> AppModel<S> {
             .catalog
             .begin_host_annotation(&mut self.plugins, player, edit)
         {
-            Ok(v) => Ok(v),
+            Ok(Some(mut job)) => {
+                self.guard_local_photo_edit(&mut job);
+                Ok(Some(job))
+            }
+            Ok(None) => Ok(None),
             Err(mut out) => {
                 self.reconcile_plugin_outcome(&mut out);
                 Err(out)
             }
         }
-    }
-
-    pub fn finish_host_annotation(
-        &mut self,
-        saving: bool,
-        result: Result<AnnotationSnapshot, ErrorCode>,
-    ) -> (bool, PluginBatchOutcome) {
-        let (refresh, mut out) =
-            self.catalog
-                .finish_host_annotation(&mut self.plugins, saving, result);
-        self.reconcile_plugin_outcome(&mut out);
-        (refresh, out)
     }
 }
 

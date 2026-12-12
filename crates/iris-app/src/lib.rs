@@ -18,16 +18,18 @@ pub use iris_core::locale::{AppLocale, UiLocale};
 pub use catalog::{
     BookmarkAction, CatalogController, CatalogCounts, CompletedFavoriteScan, DirRow,
     DirectStreamTarget, FavoriteScanJob, LocalRefreshTicket, OpenBatchPlan, OpenMediaBatchAction,
-    PlaylistExportOutcome, PlaylistImportOutcome, QueueOrder, SAVE_EVERY, StepAction,
-    StoreFlushIntent, StoreFlushReceipt, can_step_queue, default_playlist_export_dir,
-    ensure_m3u8_extension, export_queue_to_m3u8_file, fav_uri_to_catalog_item,
-    load_playlist_from_path, parse_direct_stream_input, parse_direct_stream_input_for,
-    plan_open_paths, playlist_entries_to_queue_items, resolve_queue_paths,
+    PhotoColorFilter, PhotoFilter, PhotoRatingFilter, PlaylistExportOutcome, PlaylistImportOutcome,
+    QueueOrder, SAVE_EVERY, StepAction, StoreFlushIntent, StoreFlushReceipt, can_step_queue,
+    default_playlist_export_dir, ensure_m3u8_extension, export_queue_to_m3u8_file,
+    fav_uri_to_catalog_item, load_playlist_from_path, parse_direct_stream_input,
+    parse_direct_stream_input_for, plan_open_paths, playlist_entries_to_queue_items,
+    resolve_queue_paths,
 };
 pub use iris_updater::{UpdaterEvent, UpdaterState};
 pub use model::{
-    AppModel, EffectiveShellConfig, MediaOpenCommit, PresetDeleteOutcome, PresetSaveOutcome,
-    PresetSwitchOutcome, ResetAppearanceOutcome, ThemeSelectError,
+    AppModel, EffectiveShellConfig, HostAnnotationCompletion, LocalOpen, MediaOpenCommit,
+    PhotoHistoryAction, PresetDeleteOutcome, PresetSaveOutcome, PresetSwitchOutcome,
+    ResetAppearanceOutcome, ThemeSelectError,
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub use model::{DebugStateSnapshot, DebugUiSnapshot, parse_debug_filter};

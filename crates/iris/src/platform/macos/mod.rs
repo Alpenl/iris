@@ -22,6 +22,7 @@ use super::{MediaKey, NativeLightSlot, NowPlaying, PinchEvent};
 pub(super) use imageio::decode_thumbnail_imageio;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub(crate) use imageio::snapshot_window;
+pub(crate) use imageio::{PhotoPixels, decode_photo};
 
 pub(super) fn show_profile_error(message: &str) {
     // SAFETY: AppKit runs on the main thread. The alert owns its strings
@@ -103,6 +104,28 @@ fn ns_window(window: &gpui::Window) -> Option<id> {
     let view = ns_view(window)?;
     let win: id = unsafe { msg_send![view, window] };
     (win != nil).then_some(win)
+}
+
+/// Query only this test window. Its backing store may contain a valid image
+/// while the window is minimized or fully covered.
+#[cfg(any(debug_assertions, feature = "devtools"))]
+pub(crate) fn window_visibility(window: &gpui::Window) -> &'static str {
+    let Some(win) = ns_window(window) else {
+        return "missing";
+    };
+    // SAFETY: Called from the GPUI window callback on AppKit's main thread.
+    unsafe {
+        let minimized: BOOL = msg_send![win, isMiniaturized];
+        let occlusion: usize = msg_send![win, occlusionState];
+        if minimized == YES {
+            "minimized"
+        } else if occlusion & (1 << 1) != 0 {
+            // NSWindowOcclusionStateVisible
+            "visible"
+        } else {
+            "occluded"
+        }
+    }
 }
 
 #[link(name = "AppKit", kind = "framework")]

@@ -5,7 +5,7 @@ use gpui::{
     Action, App, Context, Div, Entity, InteractiveElement, KeyBinding, Menu, MenuItem, OsAction,
     SharedString, Stateful, SystemMenuType, Window, actions,
 };
-use iris_app::WorkbenchDomainChanges;
+use iris_app::{PhotoHistoryAction, WorkbenchDomainChanges};
 use iris_core::keymap::{self, Keymap};
 use iris_core::locale::UiLocale;
 
@@ -80,6 +80,11 @@ actions!(
         OpenPreviousMedia,
         NextPhoto,
         PreviousPhoto,
+        ComparePhotos,
+        KeepPhotoView,
+        PeekPhoto,
+        UndoPhotoMark,
+        RedoPhotoMark,
         NewWindow,
         OpenFile,
         OpenFolder,
@@ -187,6 +192,11 @@ fn push_action_binding(out: &mut Vec<KeyBinding>, action_id: &str, key: &str, ct
         "next_time_marker" => KeyBinding::new(key, NextTimeMarker, Some(ctx)),
         "photo_prev" => KeyBinding::new(key, PreviousPhoto, Some(ctx)),
         "photo_next" => KeyBinding::new(key, NextPhoto, Some(ctx)),
+        "photo_compare" => KeyBinding::new(key, ComparePhotos, Some(ctx)),
+        "photo_keep_view" => KeyBinding::new(key, KeepPhotoView, Some(ctx)),
+        "photo_peek" => KeyBinding::new(key, PeekPhoto, Some(ctx)),
+        "photo_undo" => KeyBinding::new(key, UndoPhotoMark, Some(ctx)),
+        "photo_redo" => KeyBinding::new(key, RedoPhotoMark, Some(ctx)),
         "open_prev" => KeyBinding::new(key, OpenPreviousMedia, Some(ctx)),
         "open_next" => KeyBinding::new(key, OpenNextMedia, Some(ctx)),
         "toggle_image_size" => KeyBinding::new(key, ToggleImageSize, Some(ctx)),
@@ -466,6 +476,11 @@ impl WindowShell {
             "toggle_slideshow" => self.toggle_slideshow(&ToggleSlideshow, window, cx),
             "photo_prev" => self.prev_photo(&PreviousPhoto, window, cx),
             "photo_next" => self.next_photo(&NextPhoto, window, cx),
+            "photo_compare" => self.toggle_photo_compare(cx),
+            "photo_keep_view" => self.toggle_keep_photo_view(cx),
+            "photo_peek" => self.toggle_image_size(&ToggleImageSize, window, cx),
+            "photo_undo" => self.replay_photo_edit(PhotoHistoryAction::Undo, cx),
+            "photo_redo" => self.replay_photo_edit(PhotoHistoryAction::Redo, cx),
             "open_prev" => self.prev_item(&OpenPreviousMedia, window, cx),
             "open_next" => self.next_item(&OpenNextMedia, window, cx),
             "open_file" => self.open_file(&OpenFile, window, cx),
@@ -590,6 +605,21 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::next_photo))
         .on_action(model_listener(model, WindowShell::prev_photo))
         .on_action(model_listener(model, WindowShell::rate_photo))
+        .on_action(model_listener(model, |this, _: &ComparePhotos, _, cx| {
+            this.toggle_photo_compare(cx);
+        }))
+        .on_action(model_listener(model, |this, _: &KeepPhotoView, _, cx| {
+            this.toggle_keep_photo_view(cx);
+        }))
+        .on_action(model_listener(model, |this, _: &PeekPhoto, window, cx| {
+            this.begin_photo_peek(window, cx);
+        }))
+        .on_action(model_listener(model, |this, _: &UndoPhotoMark, _, cx| {
+            this.replay_photo_edit(PhotoHistoryAction::Undo, cx);
+        }))
+        .on_action(model_listener(model, |this, _: &RedoPhotoMark, _, cx| {
+            this.replay_photo_edit(PhotoHistoryAction::Redo, cx);
+        }))
         .on_action(model_listener(model, WindowShell::new_window))
         .on_action(model_listener(model, WindowShell::open_file))
         .on_action(model_listener(model, WindowShell::open_folder))

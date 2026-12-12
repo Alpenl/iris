@@ -679,16 +679,24 @@ impl Keymap {
             return custom.clone();
         }
         find_action(action_id)
-            .filter(|entry| !self.rating_default_shadowed(entry, cfg!(target_os = "macos")))
+            .filter(|entry| !self.photo_default_shadowed(entry, cfg!(target_os = "macos")))
             .map(|entry| entry.key_for_scheme(self.scheme).to_owned())
             .unwrap_or_default()
     }
 
-    // A rating default yields to existing custom bindings, including the one
+    // A culling default yields to existing custom bindings, including the one
     // being re-recorded. Check overrides only, never recurse into other defaults.
-    fn rating_default_shadowed(&self, entry: &ActionEntry, is_macos: bool) -> bool {
+    fn photo_default_shadowed(&self, entry: &ActionEntry, is_macos: bool) -> bool {
         if self.overrides.is_empty()
-            || !PHOTO_RATING_ACTIONS.contains(&entry.id)
+            || !(PHOTO_RATING_ACTIONS.contains(&entry.id)
+                || matches!(
+                    entry.id,
+                    "photo_undo"
+                        | "photo_redo"
+                        | "photo_compare"
+                        | "photo_keep_view"
+                        | "photo_peek"
+                ))
             || self.is_overridden(entry.id)
         {
             return false;
@@ -931,7 +939,7 @@ impl Keymap {
                 .map_or_else(|| entry.key_for_scheme(self.scheme), String::as_str);
             if !key.is_empty()
                 && canonicalize_for_host(key, is_macos).as_ref() == Some(&needle)
-                && !self.rating_default_shadowed(entry, is_macos)
+                && !self.photo_default_shadowed(entry, is_macos)
             {
                 return Some(ConflictTarget::Action(entry.id));
             }
@@ -975,6 +983,11 @@ mod tests {
             ("photo_next", "1", "rate_photo_1"),
             ("preset:test", "2", "rate_photo_2"),
             ("plugin:demo:pick", "3", "rate_photo_3"),
+            ("photo_prev", "secondary-z", "photo_undo"),
+            ("photo_next", "secondary-shift-z", "photo_redo"),
+            ("photo_prev", "c", "photo_compare"),
+            ("photo_prev", "k", "photo_keep_view"),
+            ("photo_prev", "z", "photo_peek"),
         ] {
             km.overrides.insert(owner.into(), key.into());
             assert!(km.effective_key(rating).is_empty());
@@ -1012,7 +1025,7 @@ mod tests {
 
     #[test]
     fn builtin_schemes_have_zero_conflicts_and_lock_text_input_firewall() {
-        assert_eq!(ACTIONS.len(), 78);
+        assert_eq!(ACTIONS.len(), 83);
         for &scheme in KeymapScheme::ALL {
             let km = Keymap {
                 scheme,

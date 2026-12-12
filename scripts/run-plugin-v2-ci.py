@@ -15,7 +15,6 @@ import subprocess
 import sys
 import tarfile
 import time
-import tomllib
 import urllib.error
 import urllib.request
 import zipfile
@@ -24,7 +23,8 @@ sys.dont_write_bytecode = True
 
 from release.plugin_runtime import verify_runtime_receipt
 from run_evidence import RunEvidence, file_sha256 as _file_sha256, host, record_run
-from rust_tests import LIBTEST_FORMAT, PLUGIN_SUITES, configure_mpv_env, passed_tests, plugin_test_args
+from rust_tests import (LIBTEST_FORMAT, PLUGIN_SUITES, Target, configure_mpv_env, parse_workspace_test_executables,
+                        passed_tests, plugin_test_args, resolve_workspace_test_executables)
 
 if not __debug__:
     raise RuntimeError("Optimization (-O / PYTHONOPTIMIZE) disables plugin v2 CI checks")
@@ -275,54 +275,6 @@ def build_fixtures_bundle(output_dir: Path):
         shutil.copy2(pkg, examples_out / pkg.name)
     shutil.copy2(c_guest, contracts_out / "contract-c.wasm")
     shutil.copy2(rust_guest, contracts_out / "iris_v2_contract_guest.wasm")
-
-
-# Cargo emits one native harness for each built test target. Names are only
-# unique within a crate (two relay benchmarks even share their leaf name).
-Target = tuple[str, str]
-
-
-def parse_workspace_test_executables(json_lines: str) -> dict[Target, Path]:
-    """Use this Cargo invocation's test artifacts, never files left in target/."""
-    bins = {}
-    for line in json_lines.splitlines():
-        if not line.startswith("{"):
-            continue
-        msg = json.loads(line)
-        if (msg.get("reason") != "compiler-artifact" or not msg.get("executable")
-                or msg.get("profile", {}).get("test") is not True):
-            continue
-        # Example packages in particular have a different directory and crate name.
-        with Path(msg["manifest_path"]).open("rb") as manifest:
-            crate = tomllib.load(manifest)["package"]["name"]
-        target = msg["target"]
-        kinds = target["kind"]
-        if "test" in kinds:
-            name = target["name"]
-        elif "lib" in kinds or "rlib" in kinds:
-            name = "lib"
-        else:
-            name = f"{kinds[0]}:{target['name']}"
-        key = crate, name
-        path = Path(msg["executable"])
-        if bins.setdefault(key, path) != path:
-            raise RuntimeError(f"Ambiguous test executable for {key}: {bins[key]}, {path}")
-    missing = [suite for suite in PLUGIN_SUITES if ("iris-plugin-host", suite) not in bins]
-    if missing:
-        raise RuntimeError(f"Missing compiled iris-plugin-host test executables: {', '.join(missing)}")
-    return bins
-
-
-def resolve_workspace_test_executables(env: dict[str, str]) -> dict[Target, Path]:
-    result = subprocess.run(
-        ["cargo", "test", "--locked", "--workspace", "--no-run", "--message-format=json-render-diagnostics"],
-        cwd=ROOT,
-        env=env,
-        stdout=subprocess.PIPE,
-        encoding="utf-8",
-        check=True,
-    )
-    return parse_workspace_test_executables(result.stdout)
 
 
 def ignored_names(label: str, listing: str) -> set[str]:

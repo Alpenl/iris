@@ -6,6 +6,7 @@
 
 mod catalog_ops;
 mod debug;
+mod photo_edits;
 mod playback_ops;
 mod plugin_ops;
 mod presets_ops;
@@ -36,9 +37,10 @@ use crate::workbench::{
     WorkbenchSyncSnapshot,
 };
 
-pub use catalog_ops::MediaOpenCommit;
+pub use catalog_ops::{LocalOpen, MediaOpenCommit};
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub use debug::{DebugStateSnapshot, DebugUiSnapshot, parse_debug_filter};
+pub use photo_edits::{HostAnnotationCompletion, PhotoHistoryAction};
 pub use presets_ops::{PresetDeleteOutcome, PresetSaveOutcome, PresetSwitchOutcome};
 pub use workbench_ops::{EffectiveShellConfig, ResetAppearanceOutcome, ThemeSelectError};
 
@@ -59,6 +61,7 @@ pub struct AppModel<S = Session> {
     pub(crate) last_non_loop_on_eof: OnEof,
     pub(crate) queue_stop_after_current: bool,
     privacy_epoch: u64,
+    photo_edits: photo_edits::PhotoEdits,
 }
 
 impl AppModel<Session> {
@@ -181,6 +184,7 @@ impl<S> AppModel<S> {
             last_non_loop_on_eof,
             queue_stop_after_current: false,
             privacy_epoch: 0,
+            photo_edits: Default::default(),
         }
     }
 
@@ -480,6 +484,7 @@ impl<S: SessionPort> AppModel<S> {
     /// any pending local edits safely under lock) and rebuilds catalog rows.
     pub fn refresh_shared_stores(&mut self) -> bool {
         let favs_changed = self.catalog.refresh_shared_stores();
+        self.photo_edits.observe(self.catalog.store());
         self.rebuild_directory_rows();
         favs_changed
     }
