@@ -13,6 +13,17 @@ struct State {
     next: Instant,
     error: Option<ErrorCode>,
     refreshing: bool,
+    #[cfg(test)]
+    frozen: Option<Instant>,
+}
+impl State {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.frozen {
+            return now;
+        }
+        Instant::now()
+    }
 }
 struct Live {
     session: Weak<StreamSession>,
@@ -57,7 +68,7 @@ impl Refresh for Live {
         if cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
         }
-        if Instant::now() < state.next {
+        if state.now() < state.next {
             return state.error.map_or(Ok(()), Err);
         }
         state.refreshing = true;
@@ -80,7 +91,7 @@ impl Refresh for Live {
         guard.armed = false;
         let outcome = match result {
             Ok(document) => {
-                state.next = Instant::now()
+                state.next = state.now()
                     + if document.live {
                         document.refresh_after
                     } else {
@@ -91,7 +102,7 @@ impl Refresh for Live {
             }
             Err(error) => {
                 if error != ErrorCode::Cancelled {
-                    state.next = Instant::now() + Duration::from_secs(1);
+                    state.next = state.now() + Duration::from_secs(1);
                     state.error = Some(error);
                 }
                 Err(error)
@@ -109,7 +120,11 @@ pub(crate) fn attach(
     if !document.live {
         return Ok(());
     }
-    session.set_refresh(Arc::new(Live {
+    session.set_refresh(Arc::new(new_live(session, source, document)))
+}
+
+fn new_live(session: &Arc<StreamSession>, source: RemoteResource, document: &Converted) -> Live {
+    Live {
         session: Arc::downgrade(session),
         factory: session.factory.clone(),
         source,
@@ -117,7 +132,27 @@ pub(crate) fn attach(
             next: Instant::now() + document.refresh_after,
             error: None,
             refreshing: false,
+            #[cfg(test)]
+            frozen: None,
         })),
         changed: Arc::new(Condvar::new()),
-    }))
+    }
+}
+
+/// Freeze only this session's refresh deadlines across relay worker threads.
+#[cfg(test)]
+pub(in crate::stream) fn attach_with_clock(
+    session: &Arc<StreamSession>,
+    source: RemoteResource,
+    document: &Converted,
+) -> impl Fn(Duration) + use<> {
+    assert!(document.live);
+    let live = new_live(session, source, document);
+    let state = Arc::clone(&live.state);
+    {
+        let mut state = state.lock().unwrap();
+        state.frozen = Some(state.next - document.refresh_after);
+    }
+    session.set_refresh(Arc::new(live)).unwrap();
+    move |elapsed| *state.lock().unwrap().frozen.as_mut().unwrap() += elapsed
 }
