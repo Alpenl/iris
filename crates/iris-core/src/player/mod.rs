@@ -44,7 +44,7 @@ pub use model::{
     PlayerActionError, RemoteMediaRequest, RemoteSubtitle, SPEED_STEPS, SessionEvent,
     SessionUpdate, Track, TrackKind, format_time, step_speed, step_speed_by_cents,
 };
-pub use prepare::{Prepared, PreparedQueue, prepare, prepare_queue};
+pub use prepare::{Prepared, prepare, prepare_queue};
 pub use preview::{
     MAX_HOVER_CACHE, MAX_THUMB_CACHE, PreviewEvent, PreviewFrame, VideoPreviewService,
     quantize_preview_secs, thumbnail_target_secs,
@@ -376,28 +376,6 @@ impl Session {
             }
             Some(path) => self.load(&path, kind, photo, resume, true)?,
             None => self.stop()?,
-        }
-        Ok(dir)
-    }
-
-    pub fn open_prepared_queue(
-        &mut self,
-        prepared: PreparedQueue,
-        resume: f64,
-    ) -> Result<LocalDirectory> {
-        let PreparedQueue {
-            folder,
-            entries,
-            photo,
-        } = prepared;
-        let first = entries.first().map(|e| (e.path.clone(), e.kind));
-        let dir = LocalDirectory {
-            folder: Some(folder),
-            entries,
-            subfolders: Vec::new(),
-        };
-        if let Some((first_path, first_kind)) = first {
-            self.load(&first_path, Some(first_kind), photo, resume, true)?;
         }
         Ok(dir)
     }
