@@ -50,6 +50,7 @@ runs:
           target/v2-contracts/photo-gallery*.json
           target/v2-contracts/photo-transfer*.json
           target/v2-contracts/photo-previews*.json
+          target/v2-contracts/photo-reading*.json
           target/v2-contracts/photo-culling*.json
           target/v2-contracts/photo-pipeline*.json
           target/v2-contracts/photo-detail*.json

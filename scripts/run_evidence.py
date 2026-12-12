@@ -26,6 +26,7 @@ COMMANDS = {
     "photo-pipeline": "python3 -B scripts/test-photo-pipeline.py --bin <iris>",
     "photo-detail": "python3 -B scripts/test-photo-detail.py --bin <iris>",
     "photo-animation": "python3 -B scripts/test-photo-animation.py --bin <iris>",
+    "photo-reading": "python3 -B scripts/test-photo-reading.py --bin <iris>",
     "photo-previews": "python3 -B scripts/test-photo-previews.py --bin <iris>",
     "photo-gallery": "python3 -B scripts/test-photo-gallery.py --bin <iris>",
     "photo-transfer": "python3 -B scripts/test-photo-transfer.py --bin <iris> --allow-desktop",
@@ -37,6 +38,8 @@ PHOTO_INPUTS = {
     "photo-culling": {"a.png", "b.png", "c.png", "d.png"},
     "photo-animation": {"motion.gif", "motion.apng", "poster.png", "motion.webp", "still.png", "still.webp"},
     "photo-gallery": {"cards.json"},
+    "photo-reading": {"dates:0.png", "dates:1.png", "dates:2.png", "broken:a.png", "broken:b.png", "broken:c.png",
+                      "none:a.png", "none:b.png", "detail:tall.png", "detail:alpha.png"},
     "photo-previews": {"plain.jxl", "alpha.jxl", "right.dng", "strips.dng", "truncated.jxl", "truncated.dng"},
     "photo-transfer": {"oriented.png", "second.png", "excluded.png", "existing.png"},
 }
@@ -98,7 +101,7 @@ def command_for(kind: str, system: str, mode: str | None = None, status: str | N
     if kind == "ignored-tests" and status == "skipped":
         return "python3 -B scripts/run-plugin-v2-ci.py"
     command = COMMANDS[kind]
-    if system == "windows" and kind in {"photo-pipeline", "photo-detail", "photo-matrix", "photo-mode", "photo-animation", "photo-gallery", "photo-previews"}:
+    if system == "windows" and kind in {"photo-pipeline", "photo-detail", "photo-matrix", "photo-mode", "photo-animation", "photo-gallery", "photo-previews", "photo-reading"}:
         command += " --allow-desktop-capture"
     return command + (" --release" if mode == "release" else "")
 

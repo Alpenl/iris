@@ -30,7 +30,7 @@ def libtest(*names, code=0):
 
 class Commands(unittest.TestCase):
     def test_windows_capture_instructions_only_accompany_real_desktop_sampling(self):
-        for kind in ("photo-pipeline", "photo-detail", "photo-matrix", "photo-mode", "photo-gallery", "photo-animation", "photo-previews"):
+        for kind in ("photo-pipeline", "photo-detail", "photo-matrix", "photo-mode", "photo-gallery", "photo-animation", "photo-previews", "photo-reading"):
             self.assertIn("--allow-desktop-capture", evidence.command_for(kind, "windows", "release"))
             self.assertNotIn("--allow-desktop-capture", evidence.command_for(kind, "macos"))
         self.assertNotIn("--allow-desktop-capture", evidence.command_for("photo-culling", "windows"))
@@ -220,8 +220,8 @@ class Commands(unittest.TestCase):
             run.reset_mock()
             self.assertEqual(dev.main([*common, "--collection"]), 0)
             commands = [call.args[0] for call in run.call_args_list]
-            self.assertEqual(len(commands), 7)
-            for name, cmd in zip(("animation", "gallery", "transfer", "previews"), commands[3:], strict=True):
+            self.assertEqual(len(commands), 8)
+            for name, cmd in zip(("animation", "gallery", "transfer", "previews", "reading"), commands[3:], strict=True):
                 self.assertIn(f"scripts/test-photo-{name}.py", cmd)
                 self.assertEqual("--allow-desktop-capture" in cmd, name != "transfer")
                 self.assertEqual("--allow-desktop" in cmd, name == "transfer")
@@ -565,7 +565,7 @@ class Reports(unittest.TestCase):
         self.assertEqual(set(data["records"]),
                          {"jit-smoke", "ignored-tests", "adaptive-receipt", "transport-receipt",
                           "ab-receipt", "folder-skips", "photo-mode", "photo-culling", "photo-pipeline", "photo-matrix", "photo-detail",
-                          "photo-gallery", "photo-transfer", "photo-animation", "photo-previews"})
+                          "photo-gallery", "photo-transfer", "photo-animation", "photo-previews", "photo-reading"})
         self.assertEqual(set(data["matrix"]), {f"A{i:02d}" for i in range(1, 16)} | {f"L-{i:02d}" for i in range(1, 10)})
         self.assertEqual({row["status"] for row in data["matrix"].values()}, {"not_run"})
         self.assertIn("1.25", data["matrix"]["L-04"]["title"])
