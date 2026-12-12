@@ -222,6 +222,13 @@ class Commands(unittest.TestCase):
             self.assertEqual(dev.main(common), 1)
             self.assertEqual(run.call_count, 3)
 
+    def test_bench_video_forwards_capture_and_offline_verification(self):
+        for mode in ("capture", "verify"):
+            with self.subTest(mode=mode), patch.object(dev.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                self.assertEqual(dev.main(["bench", "video", mode, "example"]), 0)
+                run.assert_called_once_with([sys.executable, "-B", "scripts/bench_video.py", mode, "example"], cwd=dev.ROOT)
+
     def test_bench_and_compare_photo_use_the_same_harness(self):
         for args, expected in [
             (["bench", "photo"], ["bench"]),
