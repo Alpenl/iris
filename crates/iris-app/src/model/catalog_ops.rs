@@ -597,10 +597,63 @@ impl<S: SessionPort> AppModel<S> {
         default_playlist_export_dir(self.catalog.local_dir().folder())
     }
 
+    /// The local filmstrip belongs to the visible folder, never to an unrelated queue.
+    pub fn photo_filmstrip_available(&self) -> bool {
+        let session = self.playback.session();
+        let photos = self.catalog.photo_paths();
+        session.kind() == Some(Kind::Photo)
+            && photos.len() >= 2
+            && photos
+                .get(self.catalog.filmstrip_index())
+                .is_some_and(|path| Some(path.as_path()) == session.current())
+            && (self.catalog.queue().is_empty()
+                || !self
+                    .catalog
+                    .is_queue_active(session.current_media_uri().as_ref()))
+    }
+
     pub fn prioritized_filmstrip_window(&self) -> Vec<PathBuf> {
-        let is_photo = self.playback.session().kind() == Some(Kind::Photo);
+        self.catalog.prioritized_filmstrip_window(
+            self.photo_filmstrip_available(),
+            self.workbench.settings.photo_filmstrip,
+        )
+    }
+
+    fn current_photo_uri(&self) -> Option<MediaUri> {
+        let session = self.playback.session();
+        if session.kind() != Some(Kind::Photo)
+            || (self.playback.pending_path().is_none() && self.has_media_load_pending())
+        {
+            return None;
+        }
+        self.playback
+            .pending_path()
+            .map(|path| MediaUri::Local(path.to_path_buf()))
+            .or_else(|| session.current_media_uri())
+    }
+
+    pub fn can_step_photo(&self, delta: isize) -> bool {
+        let Some(current) = self.current_photo_uri() else {
+            return false;
+        };
+        if self.catalog.is_queue_active(Some(&current)) {
+            return delta != 0
+                && self
+                    .catalog
+                    .queue()
+                    .items()
+                    .iter()
+                    .any(|item| item.kind == Kind::Photo && item.uri != current);
+        }
+        if current.as_local_path().is_some() && self.playback.pending_path().is_none() {
+            return delta != 0 && self.photo_filmstrip_available();
+        }
+        self.catalog.photo_step_target(&current, delta).is_some()
+    }
+
+    pub fn photo_step_target(&self, delta: isize) -> Option<StepAction> {
         self.catalog
-            .prioritized_filmstrip_window(is_photo, self.workbench.settings.photo_filmstrip)
+            .photo_step_target(&self.current_photo_uri()?, delta)
     }
 }
 

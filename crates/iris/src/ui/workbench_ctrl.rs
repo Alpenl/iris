@@ -301,6 +301,7 @@ impl WindowShell {
     /// window also clears the system's recent documents when entering privacy.
     pub(super) fn apply_privacy_transition(&mut self, was_private: bool, cx: &mut Context<Self>) {
         if was_private != self.settings().privacy_mode {
+            self.stop_slideshow();
             self.clear_history_previews(cx);
         }
     }

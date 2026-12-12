@@ -32,6 +32,7 @@ impl WindowShell {
         if let Some((_, out)) = self.app.submit_directory_search(query, Instant::now()) {
             self.apply_plugin_outcome(out, None, cx);
         } else {
+            self.ensure_filmstrip_thumbnails(cx);
             self.notify_ui(cx);
         }
     }
@@ -44,6 +45,7 @@ impl WindowShell {
         if let Some((_, out)) = self.app.clear_directory_search(Instant::now()) {
             self.apply_plugin_outcome(out, None, cx);
         } else {
+            self.ensure_filmstrip_thumbnails(cx);
             self.notify_ui(cx);
         }
     }
@@ -80,6 +82,7 @@ impl WindowShell {
                 if this.app.finish_favorite_scan(completed) {
                     this.catalog_ui.favorite_scan = None;
                     if this.catalog().filter() == MediaFilter::FavoritesOnly {
+                        this.ensure_filmstrip_thumbnails(cx);
                         this.notify_ui(cx);
                     }
                 }
@@ -87,7 +90,7 @@ impl WindowShell {
         }));
     }
 
-    pub(in crate::ui) fn filter_directory_rows(&mut self) {
+    pub(in crate::ui) fn filter_directory_rows(&mut self, cx: &mut Context<Self>) {
         let query = if self.text_inputs.search_open {
             self.text_inputs.search_input.text().to_owned()
         } else {
@@ -96,7 +99,12 @@ impl WindowShell {
         let was_non_empty = !self.catalog().search_query().trim().is_empty();
         let now_empty = query.trim().is_empty();
         self.reset_directory_scroll();
-        self.app.set_search_query(query);
+        if self.catalog().search_query() != query {
+            self.app.set_search_query(query);
+            if self.settings().photo_filmstrip {
+                self.ensure_filmstrip_thumbnails(cx);
+            }
+        }
         if was_non_empty && now_empty && self.active_plugin_remote_search_active() {
             self.catalog_ui
                 .mark_pending_remote_search_clear(self.catalog().dir_generation());

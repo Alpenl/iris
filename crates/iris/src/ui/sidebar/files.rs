@@ -964,6 +964,7 @@ fn filter_chips(
                         .on_click(model_listener(model, move |this, _, _, cx| {
                             this.catalog_ui.dir_focus_index = None;
                             this.app.set_filter(f);
+                            this.ensure_filmstrip_thumbnails(cx);
                             this.reset_directory_scroll();
                             this.scan_visible_favorites(cx);
                             this.notify_ui(cx);
