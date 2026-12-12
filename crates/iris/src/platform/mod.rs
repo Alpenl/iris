@@ -3,6 +3,7 @@
 
 mod file_associations;
 mod photo;
+pub(crate) mod photo_transfer;
 pub(crate) use photo::{
     Charge as PhotoCharge, PhotoPixels, decode_photo, forecast_bytes as photo_forecast_bytes,
     photo_from_rgba,

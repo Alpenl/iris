@@ -573,7 +573,6 @@ impl WindowShell {
     }
 }
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
 impl WindowShell {
     pub(super) fn photo_ready(&self) -> bool {
         let session = self.playback_view();
@@ -589,6 +588,7 @@ impl WindowShell {
             }
     }
 
+    #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) fn photo_debug_fields(&self) -> String {
         let session = self.playback_view();
         let ready = self.photo_ready();

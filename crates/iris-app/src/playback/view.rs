@@ -20,6 +20,10 @@ pub struct PlaybackView<'a, S = Session> {
 }
 
 impl PlaybackView<'_> {
+    pub fn photo_version(&self) -> Option<&iris_core::photo::FileVersion> {
+        self.session.photo_version()
+    }
+
     pub fn native_photo_rotation(&self) -> Option<u16> {
         self.session.native_photo_rotation()
     }

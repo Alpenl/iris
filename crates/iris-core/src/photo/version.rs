@@ -15,7 +15,7 @@ pub struct FileVersion {
 }
 
 #[cfg(windows)]
-fn windows_version(file: &std::fs::File) -> Option<(u32, u32, u32, i64)> {
+pub(super) fn windows_version(file: &std::fs::File) -> Option<(u32, u32, u32, i64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,

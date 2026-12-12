@@ -2,6 +2,7 @@
 //! and debug synthetic mouse helpers.
 
 mod imageio;
+pub(super) mod photo_transfer;
 
 use std::ffi::{c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};

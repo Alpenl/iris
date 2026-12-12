@@ -520,6 +520,22 @@ impl WindowShell {
                     self.chrome.feedback.toast(),
                 );
             }
+            #[cfg(feature = "devtools")]
+            "photo-transfer" => {
+                use crate::platform::photo_transfer::Target;
+                if !matches!(Target::resolve(), Some(Target::Isolated { .. })) {
+                    eprintln!("[iris/control] photo-transfer null");
+                    return;
+                }
+                eprintln!(
+                    r#"[iris/control] photo-transfer {{"debug":{},"active":{},"focus":"{}","copy":{},"export":{}}}"#,
+                    cfg!(debug_assertions),
+                    window.is_window_active(),
+                    self.focused_transfer_action(window, cx),
+                    self.can_copy_photo(),
+                    self.can_export_photos()
+                );
+            }
             "photo-path-matches" => {
                 let path = Path::new(arg);
                 if !path.is_absolute() || self.settings().privacy_mode || !self.photo_ready() {

@@ -223,6 +223,11 @@ impl Session {
         matches!(self.machine.source, MediaSourceState::NativePhoto { .. })
     }
 
+    /// Identity captured at open, including local photos presented by mpv.
+    pub fn photo_version(&self) -> Option<&crate::photo::FileVersion> {
+        self.machine.photo_meta()?.version()
+    }
+
     /// Native decoders have already applied the file orientation.
     pub fn native_photo_rotation(&self) -> Option<u16> {
         self.is_native_photo().then_some(self.visual.extra_rotate)
