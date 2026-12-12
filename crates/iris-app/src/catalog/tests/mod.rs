@@ -550,9 +550,8 @@ fn local_directory_browsing_sorting_filtering_filmstrip_and_cached_parent_scan()
     );
 }
 
-#[test]
-fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local() {
-    let mut rig = CatalogRig::new("catalog-plugin-browse");
+fn open_cloud_root(label: &str) -> CatalogRig {
+    let mut rig = CatalogRig::new(label);
     let local_folder = rig.dir.0.join("LocalVideos");
     std::fs::create_dir_all(&local_folder).unwrap();
     let local_file = local_folder.join("local_ep.mkv");
@@ -861,6 +860,91 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
         rig.catalog.rows().last(),
         Some(DirRow::LoadMore { next_page, .. }) if next_page == "token_p2"
     ));
+    rig
+}
+
+#[test]
+fn photo_queue_filter_does_not_hide_plugin_entries_or_navigation() {
+    use crate::catalog::{PhotoColorFilter, PhotoFilter, PhotoRatingFilter, StepAction};
+    use iris_core::catalog::QueueItem;
+    use iris_core::library::Kind;
+    use iris_core::store::ColorLabel;
+
+    let mut rig = open_cloud_root("catalog-photo-queue-browse");
+    let [a, b] = ["a.jpg", "b.jpg"].map(|name| MediaUri::Local(rig.dir.0.join(name)));
+    for uri in [&a, &b] {
+        assert!(
+            rig.catalog
+                .push_queue_item(QueueItem::new(uri.clone(), "Photo", Kind::Photo))
+        );
+    }
+    rig.player.uri = Some(a.clone());
+    rig.player.local_path = a.as_local_path().map(ToOwned::to_owned);
+    let original = rig.catalog.rows().to_vec();
+    assert!(matches!(
+        original.as_slice(),
+        [DirRow::Item(folder), DirRow::Item(media), DirRow::LoadMore { .. }]
+            if folder.is_folder() && media.media_kind() == Some(Kind::Video)
+    ));
+    let unrated = PhotoFilter {
+        rating: PhotoRatingFilter::Unrated,
+        ..Default::default()
+    };
+    rig.catalog.set_photo_filter(unrated, Some(&a));
+    assert_eq!(rig.catalog.rows(), original);
+    assert!(matches!(
+        rig.catalog.photo_step_target(&a, 1),
+        Some(StepAction::OpenMediaUri { uri, .. }) if uri == b
+    ));
+
+    rig.catalog.set_filter(MediaFilter::Video, Some(&a));
+    assert_eq!(rig.catalog.photo_filter(), unrated);
+    let red = PhotoFilter {
+        color: PhotoColorFilter::Label(ColorLabel::Red),
+        ..unrated
+    };
+    rig.catalog.set_photo_filter(red, Some(&a));
+    assert_eq!(rig.catalog.filter(), MediaFilter::Video);
+    assert_eq!(rig.catalog.playable_count(), 1);
+    assert!(rig.catalog.photo_step_target(&a, 1).is_none());
+    rig.catalog.set_filter(MediaFilter::All, Some(&a));
+    assert_eq!(rig.catalog.rows(), original);
+
+    let (started, _) = rig.catalog.browse_plugin_source(
+        &mut rig.plugins,
+        "demo.cloud",
+        "drive",
+        Some("sub1".into()),
+        None,
+        None,
+        Instant::now(),
+    );
+    assert!(started);
+    wait_until("subfolder loaded while culling the queue", || {
+        let _ = rig.poll(Instant::now());
+        matches!(
+            rig.catalog.active_source(),
+            ActiveSource::Plugin(ps) if !ps.loading && ps.folder_id.as_deref() == Some("sub1")
+        )
+    });
+    assert!(matches!(
+        rig.catalog.rows(),
+        [DirRow::Up { parent_plugin: Some(_), .. }, DirRow::Item(item)] if item.name == "S01E01.mkv"
+    ));
+    assert_eq!(rig.catalog.photo_filter(), red);
+    assert_eq!(rig.catalog.matching_queue_photos(), 0);
+
+    rig.catalog.set_filter(MediaFilter::Video, Some(&a));
+    rig.catalog
+        .browse_local_source(&mut rig.plugins, Some(&a), a.as_local_path());
+    assert_eq!(rig.catalog.items().len(), 1);
+    assert_eq!(rig.catalog.items()[0].name, "local_ep.mkv");
+    assert_eq!(rig.catalog.matching_queue_photos(), 0);
+}
+
+#[test]
+fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local() {
+    let mut rig = open_cloud_root("catalog-plugin-browse");
 
     // Paginate across 3 consecutive next_page requests (`token_p2` -> `token_p3` -> `token_p4` -> None).
     let gen_before_page2 = rig.catalog.dir_generation();

@@ -252,7 +252,20 @@ impl CatalogController {
         }
     }
 
+    // A local queue can keep playing while the sidebar browses a plugin.
+    // Queue marks cannot classify plugin entries or their parent folders.
+    fn row_photo_filter(&self) -> PhotoFilter {
+        if self.active_source.is_local()
+            && !matches!(self.filter, MediaFilter::Video | MediaFilter::Audio)
+        {
+            self.photo_filter
+        } else {
+            PhotoFilter::default()
+        }
+    }
+
     fn current_rows_key(&self, source_key: BuiltSourceKey) -> BuiltRowsKey {
+        let photo_filter = self.row_photo_filter();
         let trimmed = self.search_query.trim();
         let remote_search_matched = self.filter != MediaFilter::FavoritesOnly
             && !trimmed.is_empty()
@@ -262,8 +275,7 @@ impl CatalogController {
                     if ps.remote_search_query.as_deref() == Some(trimmed)
             );
         let (has_up_row, up_parent) =
-            if trimmed.is_empty() && self.filter == MediaFilter::All && !self.photo_filter.active()
-            {
+            if trimmed.is_empty() && self.filter == MediaFilter::All && !photo_filter.active() {
                 match &self.active_source {
                     ActiveSource::Local => (
                         self.local_dir.folder().and_then(Path::parent).is_some(),
@@ -294,7 +306,7 @@ impl CatalogController {
         BuiltRowsKey {
             source_key,
             filter: self.filter,
-            photo_filter: self.photo_filter,
+            photo_filter,
             search_query: self.search_query.clone(),
             has_up_row,
             up_parent,
@@ -484,6 +496,7 @@ impl CatalogController {
         current_uri: Option<&MediaUri>,
         rows_key: Option<BuiltRowsKey>,
     ) {
+        let photo_filter = self.row_photo_filter();
         let query = self.search_query.as_str();
         let trimmed = query.trim();
         let remote_search_matched = self.filter != MediaFilter::FavoritesOnly
@@ -520,7 +533,7 @@ impl CatalogController {
         };
         let mut rows = Vec::with_capacity(est_cap + 2);
         let mut items = Vec::with_capacity(est_cap);
-        if trimmed.is_empty() && self.filter == MediaFilter::All && !self.photo_filter.active() {
+        if trimmed.is_empty() && self.filter == MediaFilter::All && !photo_filter.active() {
             match &self.active_source {
                 ActiveSource::Local => {
                     if let Some(parent) = self.local_dir.folder().and_then(Path::parent) {
@@ -568,9 +581,9 @@ impl CatalogController {
                 MediaFilter::FavoritesOnly => store.is_favorite(&item.uri),
             };
             if !type_ok
-                || (self.photo_filter.active()
+                || (photo_filter.active()
                     && (item.media_kind() != Some(Kind::Photo)
-                        || !self.photo_filter.matches(&item.uri, store)))
+                        || !photo_filter.matches(&item.uri, store)))
             {
                 continue;
             }
@@ -690,7 +703,9 @@ impl CatalogController {
             return;
         }
         self.filter = filter;
-        self.photo_filter = PhotoFilter::default();
+        if self.active_source.is_local() || !self.is_queue_active(current_uri) {
+            self.photo_filter = PhotoFilter::default();
+        }
         self.filter_rows(current_uri);
     }
 

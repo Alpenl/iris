@@ -73,7 +73,10 @@ impl CatalogController {
         if self.photo_filter == filter {
             return;
         }
-        if filter.active() && matches!(self.filter, MediaFilter::Audio | MediaFilter::Video) {
+        if filter.active()
+            && self.active_source.is_local()
+            && matches!(self.filter, MediaFilter::Audio | MediaFilter::Video)
+        {
             self.filter = MediaFilter::Photo;
         }
         self.photo_filter = filter;
