@@ -21,6 +21,9 @@ pub enum SortBy {
     Name,
     Modified,
     Size,
+    /// Local folders only. The app resolves EXIF in the background, using
+    /// natural name order here for ties and undated files in both directions.
+    DateTaken,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -518,6 +521,7 @@ pub fn sort_entries(entries: &mut [Entry], by: SortBy, order: SortOrder) {
     entries.sort_by(|a, b| {
         let ord = match by {
             SortBy::Name => natural_cmp(&a.name, &b.name),
+            SortBy::DateTaken => return natural_cmp(&a.name, &b.name),
             SortBy::Modified => a
                 .modified_secs
                 .cmp(&b.modified_secs)

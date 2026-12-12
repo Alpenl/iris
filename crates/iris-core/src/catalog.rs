@@ -162,6 +162,8 @@ pub fn sort_catalog_items(items: &mut [CatalogItem], by: SortBy, ascending: bool
         (false, false) => {
             let ord = match by {
                 SortBy::Name => natural_cmp(&a.name, &b.name),
+                // The asynchronous date pass starts from this deterministic tie order.
+                SortBy::DateTaken => return natural_cmp(&a.name, &b.name),
                 SortBy::Modified => a
                     .modified_secs
                     .cmp(&b.modified_secs)

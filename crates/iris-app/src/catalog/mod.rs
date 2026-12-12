@@ -12,6 +12,7 @@ mod photo_filter;
 mod photo_prefetch;
 mod playlist;
 mod sync;
+mod taken;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -50,6 +51,7 @@ pub use playlist::{
 pub use sync::{
     CompletedFavoriteScan, FavoriteScanJob, LocalRefreshTicket, fav_uri_to_catalog_item,
 };
+pub use taken::{CaptureSortJob, CompletedCaptureSort};
 
 use persistence::StoreFlushState;
 use sync::{BuiltRowsKey, BuiltSourceBase, BuiltSourceKey, CatalogItemSlot};
@@ -163,6 +165,7 @@ pub struct CatalogController {
     playable_count: usize,
     current_playable_number: Option<usize>,
     sorted_source_items: Vec<CatalogItem>,
+    capture_sort: taken::CaptureSort,
     local_source_rev: u64,
     built_source_base: Option<BuiltSourceBase>,
     built_source_key: Option<BuiltSourceKey>,
@@ -246,6 +249,7 @@ impl CatalogController {
             playable_count: 0,
             current_playable_number: None,
             sorted_source_items: Vec::new(),
+            capture_sort: Default::default(),
             local_source_rev: 0,
             built_source_base: None,
             built_source_key: None,

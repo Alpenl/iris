@@ -6,6 +6,8 @@ use crate::{
 use crate::{PhotoColorFilter as Color, PhotoFilter, PhotoRatingFilter as Rating};
 use iris_core::{catalog::LocalDirectory, library::entry_from_path, store::AnnotationSnapshot};
 
+mod capture_sort;
+
 type App = AppModel<MockAppSession>;
 
 fn album(dir: &TempAppDir) -> App {

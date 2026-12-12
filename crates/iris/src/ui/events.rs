@@ -698,6 +698,7 @@ impl WindowShell {
     }
 
     pub(super) fn ensure_filmstrip_thumbnails(&mut self, cx: &mut Context<Self>) {
+        self.scan_capture_times(cx);
         if self.gallery_open() {
             self.refresh_gallery(cx);
             return;

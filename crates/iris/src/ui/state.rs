@@ -293,6 +293,7 @@ pub(in crate::ui) struct CatalogUiState {
     pub(in crate::ui) slideshow: iris_app::SlideshowState,
     pub(in crate::ui) slideshow_task: Option<gpui::Task<()>>,
     pub(in crate::ui) favorite_scan: Option<gpui::Task<()>>,
+    pub(in crate::ui) capture_sort: Option<gpui::Task<()>>,
     pub(in crate::ui) directory_refresh: Option<gpui::Task<()>>,
     pub(in crate::ui) remote_load: Option<gpui::Task<()>>,
     pub(in crate::ui) store_flush: Option<gpui::Task<()>>,

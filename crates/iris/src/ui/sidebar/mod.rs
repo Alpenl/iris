@@ -169,17 +169,30 @@ fn files_action_bar(
                 SortBy::Name => loc.pick("名称", "Name"),
                 SortBy::Modified => loc.pick("修改时间", "Modified"),
                 SortBy::Size => loc.pick("文件大小", "Size"),
+                SortBy::DateTaken => loc.pick("拍摄时间", "Date taken"),
             };
             let sort_order_label = match order {
                 SortOrder::Asc => loc.pick("升序", "Asc"),
                 SortOrder::Desc => loc.pick("降序", "Desc"),
             };
+            let note = if by == SortBy::DateTaken {
+                if m.catalog_ui.capture_sort.is_some() {
+                    loc.pick(" · 正在读取本地照片", " · Reading local photos")
+                } else {
+                    loc.pick(
+                        " · 仅本地目录，缺失时间排末，队列不变",
+                        " · Local folders only, undated last, queue unchanged",
+                    )
+                }
+            } else {
+                ""
+            };
             match loc {
                 UiLocale::ZhHans => {
-                    format!("排序：按{sort_by_label} · {sort_order_label}（点击切换）")
+                    format!("排序：按{sort_by_label} · {sort_order_label}{note}（点击切换）")
                 }
                 UiLocale::En => {
-                    format!("Sort: {sort_by_label} · {sort_order_label} (click to cycle)")
+                    format!("Sort: {sort_by_label} · {sort_order_label}{note} (click to cycle)")
                 }
             }
         }

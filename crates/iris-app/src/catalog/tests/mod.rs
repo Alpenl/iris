@@ -455,7 +455,7 @@ fn local_directory_browsing_sorting_filtering_filmstrip_and_cached_parent_scan()
             .is_empty()
     );
 
-    // Cycle through all 6 workspace sort states; folders remain pinned first in every mode.
+    // Local photo folders add capture time to the six ordinary sort modes.
     let s1 = rig
         .catalog
         .cycle_sort(&rig.plugins, Some(&current_pic_uri), Some(&pic_m));
@@ -492,7 +492,27 @@ fn local_directory_browsing_sorting_filtering_filmstrip_and_cached_parent_scan()
     let s6 = rig
         .catalog
         .cycle_sort(&rig.plugins, Some(&current_pic_uri), Some(&pic_m));
-    assert_eq!(s6, Some((SortBy::Name, SortOrder::Asc)));
+    assert_eq!(s6, Some((SortBy::DateTaken, SortOrder::Desc)));
+    let job = rig.catalog.begin_capture_sort().unwrap();
+    assert!(
+        !rig.catalog
+            .finish_capture_sort(job.run(), Some(&current_pic_uri))
+    );
+    assert!(rig.catalog.begin_capture_sort().is_none());
+    assert_eq!(
+        &item_names(&rig.catalog)[..3],
+        &["SubA", "SubB", "a_song.mp3"]
+    );
+    assert_eq!(
+        rig.catalog
+            .cycle_sort(&rig.plugins, Some(&current_pic_uri), Some(&pic_m)),
+        Some((SortBy::DateTaken, SortOrder::Asc))
+    );
+    assert_eq!(
+        rig.catalog
+            .cycle_sort(&rig.plugins, Some(&current_pic_uri), Some(&pic_m)),
+        Some((SortBy::Name, SortOrder::Asc))
+    );
 
     rig.catalog
         .set_filter(MediaFilter::Photo, Some(&current_pic_uri));

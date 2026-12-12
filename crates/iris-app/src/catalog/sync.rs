@@ -213,7 +213,9 @@ fn next_sort_mode(by: SortBy, order: SortOrder) -> (SortBy, SortOrder) {
         (SortBy::Modified, SortOrder::Desc) => (SortBy::Modified, SortOrder::Asc),
         (SortBy::Modified, SortOrder::Asc) => (SortBy::Size, SortOrder::Desc),
         (SortBy::Size, SortOrder::Desc) => (SortBy::Size, SortOrder::Asc),
-        (SortBy::Size, SortOrder::Asc) => (SortBy::Name, SortOrder::Asc),
+        (SortBy::Size, SortOrder::Asc) => (SortBy::DateTaken, SortOrder::Desc),
+        (SortBy::DateTaken, SortOrder::Desc) => (SortBy::DateTaken, SortOrder::Asc),
+        (SortBy::DateTaken, SortOrder::Asc) => (SortBy::Name, SortOrder::Asc),
     }
 }
 
@@ -433,6 +435,7 @@ impl CatalogController {
         let source_unchanged = self.built_source_key.as_ref() == Some(&next_source_key);
 
         if !source_unchanged {
+            self.capture_sort = Default::default();
             let can_resort_in_place = self.built_source_base.as_ref()
                 == Some(&next_source_key.base)
                 && next_source_key.sort.is_some();
@@ -743,9 +746,8 @@ impl CatalogController {
 
     /// Cycles the active sort mode and rebuilds rows.
     ///
-    /// Local folders cycle through the 6 canonical `(SortBy, SortOrder)` modes and update
-    /// `(self.sort_by, self.sort_order)`. Remote plugin sources cycle `None` (native feed
-    /// order) through the 6 modes and back to `None` without mutating the local preference.
+    /// Local photo folders add capture date after size. Plugins cycle through
+    /// the six ordinary modes and back to native order without changing this preference.
     pub fn cycle_sort(
         &mut self,
         plugins: &PluginController,
@@ -753,7 +755,16 @@ impl CatalogController {
         current_local: Option<&Path>,
     ) -> Option<(SortBy, SortOrder)> {
         if self.active_source.is_local() {
-            let (next_by, next_ord) = next_sort_mode(self.sort_by, self.sort_order);
+            let next = next_sort_mode(self.sort_by, self.sort_order);
+            let (next_by, next_ord) = if next.0 == SortBy::DateTaken
+                && (self.counts.photo == 0
+                    || self.local_dir.folder().is_none()
+                    || !matches!(self.filter, MediaFilter::All | MediaFilter::Photo))
+            {
+                (SortBy::Name, SortOrder::Asc)
+            } else {
+                next
+            };
             self.set_sort(next_by, next_ord, plugins, current_uri, current_local);
             Some((next_by, next_ord))
         } else {
@@ -776,6 +787,7 @@ impl CatalogController {
         let unchanged = self.active_source.is_local() && self.local_dir == dir;
         self.active_source = ActiveSource::Local;
         if !unchanged {
+            self.capture_sort = Default::default();
             self.local_dir = dir;
             self.local_source_rev = self.local_source_rev.wrapping_add(1);
             self.built_rows_key = None;

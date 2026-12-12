@@ -15,8 +15,8 @@ use iris_core::player::{Prepared, RemoteMediaRequest, Session, UnreadablePhoto};
 
 use super::AppModel;
 use crate::catalog::{
-    BookmarkAction, CompletedFavoriteScan, FavoriteScanJob, LocalRefreshTicket,
-    PlaylistImportOutcome, StepAction, StoreFlushIntent, StoreFlushReceipt,
+    BookmarkAction, CaptureSortJob, CompletedCaptureSort, CompletedFavoriteScan, FavoriteScanJob,
+    LocalRefreshTicket, PlaylistImportOutcome, StepAction, StoreFlushIntent, StoreFlushReceipt,
     default_playlist_export_dir,
 };
 use crate::playback::{NowPlayingSnapshot, SessionPort, SlideshowState};
@@ -404,6 +404,21 @@ impl<S: SessionPort> AppModel<S> {
             cur_uri.as_ref(),
             cur_local,
         )
+    }
+
+    pub fn begin_capture_sort(&mut self) -> Option<CaptureSortJob> {
+        self.catalog.begin_capture_sort()
+    }
+
+    pub fn finish_capture_sort(&mut self, completed: CompletedCaptureSort) -> bool {
+        let current = self.playback.session().current_media_uri();
+        let changed = self
+            .catalog
+            .finish_capture_sort(completed, current.as_ref());
+        if changed && !self.is_queue_active_for_current() {
+            self.photo_edits.cancel_advance();
+        }
+        changed
     }
 
     pub fn begin_favorite_scan(&mut self) -> Option<FavoriteScanJob> {

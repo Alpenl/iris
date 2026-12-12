@@ -6,7 +6,7 @@
 use std::time::Instant;
 
 use gpui::{Context, ScrollStrategy, point, px};
-use iris_app::ActiveSource;
+use iris_app::{ActiveSource, DirRow};
 use iris_core::catalog::MediaFilter;
 
 use super::super::WindowShell;
@@ -69,6 +69,48 @@ impl WindowShell {
         if !self.catalog().is_favorite_scan_in_flight() {
             self.catalog_ui.favorite_scan = None;
         }
+    }
+
+    pub(in crate::ui) fn scan_capture_times(&mut self, cx: &mut Context<Self>) {
+        // Let a cancelled worker leave its current read before starting the
+        // latest request. Rapid sort clicks cannot queue multiple folder scans.
+        if self.catalog_ui.capture_sort.is_some() {
+            return;
+        }
+        let Some(job) = self.app.begin_capture_sort() else {
+            return;
+        };
+        let scan = cx.background_executor().spawn(async move { job.run() });
+        self.catalog_ui.capture_sort = Some(cx.spawn(async move |this, cx| {
+            let completed = scan.await;
+            let _ = this.update(cx, |this, cx| {
+                this.catalog_ui.capture_sort = None;
+                // Search and keyboard navigation stay live while reading headers.
+                let focused = this.catalog_ui.dir_focus_index.and_then(|i| {
+                    match this.catalog().rows().get(i)? {
+                        DirRow::Item(item) => Some(item.uri.clone()),
+                        _ => None,
+                    }
+                });
+                if this.app.finish_capture_sort(completed) {
+                    if let Some(uri) = focused {
+                        this.catalog_ui.dir_focus_index =
+                            this.catalog().current_row_index(Some(&uri));
+                        if let Some(i) = this.catalog_ui.dir_focus_index {
+                            this.catalog_ui
+                                .dir_scroll
+                                .scroll_to_item(i, ScrollStrategy::Center);
+                        }
+                    } else if this.catalog_ui.dir_focus_index.is_none() {
+                        this.scroll_directory_to_current();
+                    }
+                    this.ensure_filmstrip_thumbnails(cx);
+                } else {
+                    this.scan_capture_times(cx);
+                }
+                this.notify_ui(cx);
+            });
+        }));
     }
 
     pub(in crate::ui) fn scan_visible_favorites(&mut self, cx: &mut Context<Self>) {
