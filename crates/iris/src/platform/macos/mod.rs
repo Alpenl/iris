@@ -1237,6 +1237,11 @@ pub(crate) fn synth_mouse(
     x: f64,
     y: f64,
 ) -> Option<Box<dyn FnOnce() -> bool>> {
+    unsafe extern "C" {
+        fn CGEventCreateCopy(event: *mut c_void) -> *mut c_void;
+        fn CGEventSetType(event: *mut c_void, ty: u32);
+        fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
+    }
     let view = unsafe { objc::rc::StrongPtr::retain(ns_view(window)?) };
     let win = unsafe { objc::rc::StrongPtr::retain(ns_window(window)?) };
     Some(Box::new(move || unsafe {
@@ -1261,6 +1266,28 @@ pub(crate) fn synth_mouse(
         }
         match action {
             SyntheticMouse::Move => {}
+            SyntheticMouse::Wheel(ticks) => {
+                // Keep AppKit's window number and window-local location. Send
+                // the copy only to this view, never to the system event stream.
+                let mouse = make(5, 0);
+                let original: *mut c_void = msg_send![mouse, CGEvent];
+                if original.is_null() {
+                    return false;
+                }
+                let cg = CGEventCreateCopy(original);
+                if cg.is_null() {
+                    return false;
+                }
+                // kCGEventScrollWheel, kCGScrollWheelEventDeltaAxis1 (lines).
+                CGEventSetType(cg, 22);
+                CGEventSetIntegerValueField(cg, 11, i64::from(ticks) * 3);
+                let event: id = msg_send![class!(NSEvent), eventWithCGEvent: cg];
+                CFRelease(cg);
+                if event == nil {
+                    return false;
+                }
+                let _: () = msg_send![view, scrollWheel: event];
+            }
             SyntheticMouse::DragStart => {
                 let _: () = msg_send![view, mouseDown: make(1, 1)];
             }
@@ -1284,9 +1311,6 @@ pub(crate) fn synth_mouse(
             SyntheticMouse::RightClick => {
                 // AppKit's synthetic event initializer reports buttonNumber 0
                 // even for rightMouseDown. GPUI reads the field, not the type.
-                unsafe extern "C" {
-                    fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
-                }
                 let right = |ty| -> id {
                     let event = make(ty, 1);
                     let cg: *mut c_void = msg_send![event, CGEvent];

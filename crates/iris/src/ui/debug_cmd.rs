@@ -80,8 +80,17 @@ impl RenderProbe {
 pub(super) fn parse_mouse_command(line: &str) -> Option<(platform::SyntheticMouse, f32, f32)> {
     use platform::SyntheticMouse;
     let (cmd, arg) = line.split_once(' ')?;
+    let mut it = arg.split_whitespace();
     let action = match cmd {
         "move" => SyntheticMouse::Move,
+        "wheel" => {
+            let ticks = it.next_back()?.parse::<i16>().ok()?;
+            // WM_MOUSEWHEEL represents the delta in a signed 16-bit word.
+            if !matches!(ticks, -200..=-1 | 1..=200) {
+                return None;
+            }
+            SyntheticMouse::Wheel(ticks)
+        }
         "click" => SyntheticMouse::Click,
         "double-click" => SyntheticMouse::DoubleClick,
         "right-click" => SyntheticMouse::RightClick,
@@ -90,7 +99,6 @@ pub(super) fn parse_mouse_command(line: &str) -> Option<(platform::SyntheticMous
         "drag-end" => SyntheticMouse::DragEnd,
         _ => return None,
     };
-    let mut it = arg.split_whitespace();
     let x = it.next()?.parse::<f32>().ok()?;
     let y = it.next()?.parse::<f32>().ok()?;
     (x.is_finite() && y.is_finite() && it.next().is_none()).then_some((action, x, y))
@@ -938,7 +946,21 @@ mod tests {
             let input = format!("{name} 1.25 -2");
             assert_eq!(parse_mouse_command(&input), Some((action, 1.25, -2.)));
         }
+        for n in [-200, -1, 1, 200] {
+            let input = format!("wheel 150.5 280 {n}");
+            assert_eq!(
+                parse_mouse_command(&input),
+                Some((SyntheticMouse::Wheel(n), 150.5, 280.))
+            );
+        }
         for invalid in [
+            "wheel 12 20",
+            "wheel nan 20 1",
+            "wheel 12 20 1.5",
+            "wheel 12 20 -201",
+            "wheel 12 20 201",
+            "wheel 12 20 0",
+            "wheel 12 20 1 extra",
             "click NaN 1",
             "move 2 inf",
             "double-click 5",

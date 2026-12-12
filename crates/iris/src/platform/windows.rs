@@ -1050,6 +1050,29 @@ pub(crate) fn synth_mouse(
         }
         match action {
             SyntheticMouse::Move => true,
+            SyntheticMouse::Wheel(ticks) => {
+                // WM_MOUSEWHEEL alone takes screen coordinates. GPUI converts
+                // them back to client space before hit testing the viewport.
+                let mut p = POINT {
+                    x: (x * scale) as i32,
+                    y: (y * scale) as i32,
+                };
+                if !ClientToScreen(hwnd, &mut p).as_bool()
+                    || i16::try_from(p.x).is_err()
+                    || i16::try_from(p.y).is_err()
+                {
+                    return false;
+                }
+                let screen = LPARAM((((p.y & 0xffff) << 16) | (p.x & 0xffff)) as isize);
+                let delta = (i32::from(ticks) * WHEEL_DELTA as i32) as u16;
+                PostMessageW(
+                    Some(hwnd),
+                    WM_MOUSEWHEEL,
+                    WPARAM(usize::from(delta) << 16),
+                    screen,
+                )
+                .is_ok()
+            }
             SyntheticMouse::DragStart => post(WM_LBUTTONDOWN, 1),
             SyntheticMouse::DragMove => post(WM_MOUSEMOVE, 1), // MK_LBUTTON
             SyntheticMouse::DragEnd => post(WM_LBUTTONUP, 0),

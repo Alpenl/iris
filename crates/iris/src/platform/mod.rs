@@ -19,6 +19,8 @@ mod windows;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SyntheticMouse {
     Move,
+    /// Signed vertical wheel notches. Positive values scroll up.
+    Wheel(i16),
     Click,
     DoubleClick,
     RightClick,

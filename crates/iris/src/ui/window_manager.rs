@@ -1541,7 +1541,10 @@ impl WindowManager {
                     eprintln!("[iris/control] {cmd} failed");
                 } else if matches!(
                     action,
-                    SyntheticMouse::DragStart | SyntheticMouse::DragMove | SyntheticMouse::DragEnd
+                    SyntheticMouse::Wheel(_)
+                        | SyntheticMouse::DragStart
+                        | SyntheticMouse::DragMove
+                        | SyntheticMouse::DragEnd
                 ) {
                     eprintln!("[iris/control] {cmd} ok");
                 } else {
