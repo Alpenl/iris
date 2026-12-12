@@ -8,6 +8,13 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+### Photos
+
+- Browse photos with the arrow keys, filmstrip or slideshow without jumping into videos. Use Page Up and Page Down to include other media. A slideshow fits each photo to the window and waits while you zoom in.
+- Double-click a detail to see it at 1:1 under the pointer. Click the zoom percentage to pick a scale, or right-click it to fit the photo. The selected scale survives window and sidebar changes.
+- Zoom uses the original pixel dimensions, even for tiny icons and tall panoramas. Photo details flag a reduced preview when the image exceeds the texture limit.
+- Press I for dimensions, camera and exposure details where available. Set stars and a color label without changing the original file.
+
 ### Playback and backups
 
 - Set intro and outro lengths for local videos in the same folder under Settings → Playback → Video ([#250](https://github.com/Alpenl/iris/issues/250)). You can rewind into the intro or seek into the credits. The rules stay in your profile and are inactive in privacy mode.

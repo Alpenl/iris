@@ -65,8 +65,11 @@ Drop a file or folder onto the window, or press `⌘O` / `Ctrl+O`. These keys co
 
 | Key | Action |
 |---|---|
-| `Space` | Play or pause; 1:1 for photos |
-| `←` `→` | Seek; previous or next photo |
+| `Space` | Play or pause, or toggle 1:1 on a photo |
+| `←` `→` | Seek in a video or browse photos only |
+| `Page Up` `Page Down` | Previous or next item, including videos |
+| `0` | Fit a photo to the window |
+| `G` / `P` / `I` | Toggle the filmstrip, slideshow or photo details |
 | `Tab` | Sidebar |
 | `F` | Fullscreen |
 | `⌘P` / `Ctrl+P` | Command palette |
