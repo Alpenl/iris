@@ -30,6 +30,7 @@ mod dialogs;
 mod events;
 mod info;
 mod kit;
+mod native_photo;
 mod nav;
 mod palette;
 mod plugin_ctrl;
@@ -100,6 +101,7 @@ pub(in crate::ui) struct WindowShell {
     window_handle: AnyWindowHandle,
     focus: FocusHandle,
     viewport: Viewport,
+    photos: native_photo::NativePhotos,
     catalog_ui: CatalogUiState,
     overlays: OverlayState,
     text_inputs: TextInputHub,
@@ -159,6 +161,15 @@ impl WindowShell {
         if let Some(mut reset_rx) = video_reset_rx {
             cx.spawn(async move |this, cx| {
                 while let Some(reset) = reset_rx.next().await {
+                    if reset.photo_failed {
+                        if this
+                            .update(cx, |this, cx| this.sync_native_photo(cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
                     let Ok((is_photo, load_gen)) = this.update(cx, |this, _| {
                         (
                             this.playback_view().kind() == Some(Kind::Photo),
@@ -359,6 +370,7 @@ impl WindowShell {
             window_handle,
             focus,
             viewport: Viewport::new(video),
+            photos: native_photo::NativePhotos::default(),
             catalog_ui: CatalogUiState::default(),
             overlays: OverlayState::default(),
             text_inputs,
@@ -621,6 +633,7 @@ impl WindowShell {
             }
             self.apply_image_change(previous, cx);
         }
+        self.sync_native_photo(cx);
         let t = ThemeTokens::of(cx);
         let pres = self.shell_presentation();
         let inset = if pres.dock_floating && self.chrome.chrome_visible {
@@ -956,6 +969,7 @@ impl WindowShell {
             platform::clear_os_recent_documents();
         }
         self.catalog_ui.store_flush.take();
+        self.photos.clear_history();
         self.video_preview.shutdown();
         self.plugin_ui.inline_svgs.clear_all();
         let window_state_to_save =

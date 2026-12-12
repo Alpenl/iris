@@ -235,6 +235,10 @@ impl WindowShell {
     /// Synchronizes window-local chrome/thumbnail/annotation UI state after `AppModel` has
     /// already committed a media open.
     pub(super) fn on_media_opened_ui(&mut self, cx: &mut Context<Self>) {
+        if self.playback_view().native_photo_rotation().is_some() {
+            self.catalog_ui.slideshow.photo_ready(Instant::now());
+            self.schedule_sync_window_fit(cx);
+        }
         self.overlays.info_scroll.set_offset(Default::default());
         if self.playback_view().kind() != Some(Kind::Photo) {
             self.stop_slideshow();
@@ -456,6 +460,17 @@ impl WindowShell {
     }
 
     pub(crate) fn open_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let native =
+            super::native_photo::NativePhotos::enabled() && self.active().video.borrow().is_some();
+        self.open_path_with_backend(path, native, cx);
+    }
+
+    pub(super) fn open_path_with_backend(
+        &mut self,
+        path: &Path,
+        native: bool,
+        cx: &mut Context<Self>,
+    ) {
         let coalesce = self.playback().should_coalesce_photo_open(path);
         if self.settings().privacy_mode {
             platform::clear_os_recent_documents();
@@ -477,26 +492,57 @@ impl WindowShell {
             // A second loadfile during decode can block on mpv's core lock.
             // Give repeated keys one loading-indicator interval to settle.
             if coalesce {
-                cx.background_executor().timer(LOCAL_LOAD_DELAY).await;
+                let delay = if native {
+                    Duration::from_millis(32)
+                } else {
+                    LOCAL_LOAD_DELAY
+                };
+                cx.background_executor().timer(delay).await;
             }
             // Check before cloning the directory listing or probing the file.
             // Commit checks again in case navigation continued during prepare.
-            let Ok(Some((path, cached))) = this.update(cx, |this, cx| {
+            let Ok(Some((path, cached, request))) = this.update(cx, |this, cx| {
                 let path = this.playback().pending_path_for(generation)?;
                 this.schedule_loading_indicator(generation, cx);
-                Some((path.to_owned(), this.catalog().cached_parent_scan(path)))
+                Some((
+                    path.to_owned(),
+                    this.catalog().cached_parent_scan(path),
+                    native.then(|| this.photos.request(path)),
+                ))
             }) else {
                 return;
             };
-            let prepared = cx
+            let (mut prepared, decoded) = cx
                 .background_executor()
-                .spawn(async move { player::prepare(&path, cached) })
+                .spawn(async move {
+                    let prepared = player::prepare(&path, cached);
+                    let decoded = match (request, &prepared) {
+                        (Some(req), Ok(item)) => req.resolve(item).await,
+                        _ => None,
+                    };
+                    (prepared, decoded)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if this.playback().pending_path_for(generation).is_none() {
+                    return;
+                }
+                let decoded = decoded
+                    .filter(|(frame, _)| prepared.as_mut().is_ok_and(|item| frame.select(item)));
                 let commit =
                     this.app
                         .commit_prepared_local_open(generation, prepared, Instant::now());
+                if matches!(commit, MediaOpenCommit::Opened { .. })
+                    && let Some(frame) = decoded
+                {
+                    this.photos.install(frame, this.settings().privacy_mode);
+                }
                 this.finish_media_open_commit(commit, cx);
+                if this.playback_view().native_photo_rotation().is_some()
+                    && !this.media_load_pending()
+                {
+                    this.prefetch_photos(cx);
+                }
             });
         })
         .detach();

@@ -358,6 +358,7 @@ impl WindowShell {
     }
 
     pub(super) fn apply_image_view(&mut self, cx: &mut Context<Self>) {
+        self.sync_native_photo(cx);
         let (zoom, pan) = (self.active().image.zoom, self.active().image.pan);
         if let Err(e) = self.app.playback_mut().transform_view(zoom, pan) {
             log::warn!("image transform failed: {e:#}");

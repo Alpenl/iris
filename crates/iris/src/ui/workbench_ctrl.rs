@@ -307,6 +307,7 @@ impl WindowShell {
     }
 
     pub(super) fn clear_history_previews(&mut self, cx: &mut Context<Self>) {
+        self.photos.clear_history();
         self.catalog_ui.hovered_recent_row = None;
         self.video_preview.clear_caches();
         self.catalog_ui.thumbs.clear();

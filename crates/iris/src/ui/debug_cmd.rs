@@ -501,6 +501,14 @@ impl WindowShell {
                     self.chrome.feedback.toast(),
                 );
             }
+            "photo-path-matches" => {
+                let path = Path::new(arg);
+                let matches = path.is_absolute()
+                    && !self.settings().privacy_mode
+                    && self.photo_ready()
+                    && self.playback_view().current() == Some(path);
+                eprintln!("[iris/control] photo-path-matches {matches}");
+            }
             "interaction" => {
                 // Do not dump media paths, clipboard data or user-entered text.
                 let (epoch, buckets, thumbnails) = self.video_preview.debug_cache_state();
@@ -558,7 +566,7 @@ impl WindowShell {
                         "\"palette_open\":{},\"palette_focus\":{},\"query_chars\":{},",
                         "\"pause_dispatches\":{},\"privacy\":{},\"save_pending\":{},",
                         "\"write_blocked\":{},\"preview_epoch\":{},\"hover_buckets\":{:?},",
-                        "\"video_thumbnails\":{},\"photo_thumbnails\":{},\"media_ready\":{},",
+                        "\"video_thumbnails\":{},\"photo_thumbnails\":{},\"media_ready\":{},{}, ",
                         "\"photo_zoom\":{},\"photo_zoom_label\":{},\"filmstrip\":{},\"slideshow\":{},",
                         "\"directory_covers\":[{}],\"photo_culling\":{},\"retry_settings\":{},",
                         "\"painted_preview\":{},\"timeline\":{}}}"
@@ -579,6 +587,7 @@ impl WindowShell {
                     !self.media_load_pending()
                         && self.playback_view().state().loaded
                         && !self.playback_view().is_failed(),
+                    self.photo_debug_fields(),
                     json_bounds(self.chrome.probes.anchor_photo_zoom.get()),
                     zoom_label,
                     json_bounds(self.chrome.probes.filmstrip_bounds.get()),

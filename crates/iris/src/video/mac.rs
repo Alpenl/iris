@@ -11,10 +11,10 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, LazyLock, Mutex, Once};
 use std::thread::JoinHandle;
 
-use super::{VideoReset, VideoSurfaceBackend};
+use super::{PhotoPlane, VideoReset, VideoSurfaceBackend};
 use anyhow::{Context as _, Result, anyhow};
 use cocoa::base::{NO, YES, id, nil};
-use cocoa::foundation::NSRect;
+use cocoa::foundation::{NSPoint, NSRect, NSSize};
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use iris_core::player::VideoRecoveryHandle;
 use iris_mpv::render::{RenderContext, RenderHandle};
@@ -246,6 +246,7 @@ pub(super) struct MacVideoSurface {
     state: Arc<LayerState>,
     view: id,
     layer: id,
+    photos: Vec<PhotoLayer>,
     redraw_tx: Option<SyncSender<()>>,
     worker: Option<JoinHandle<()>>,
     scale: f64,
@@ -579,6 +580,7 @@ impl VideoSurfaceBackend for MacVideoSurface {
                     state,
                     view,
                     layer,
+                    photos: Vec::new(),
                     redraw_tx: Some(tx),
                     worker: Some(worker),
                     scale,
@@ -589,6 +591,72 @@ impl VideoSurfaceBackend for MacVideoSurface {
     }
 
     /// Re-renders the current frame even if mpv has no new one.
+    fn set_photos(&mut self, planes: &[PhotoPlane]) -> bool {
+        if planes.len() == self.photos.len()
+            && self
+                .photos
+                .iter()
+                .zip(planes)
+                .all(|(old, new)| old.plane == *new)
+        {
+            return true;
+        }
+        // SAFETY: all layer-tree mutations are on the main thread. The host
+        // retains each panel, which retains its content layer and CGImage.
+        unsafe {
+            let _: () = msg_send![class!(CATransaction), begin];
+            let _: () = msg_send![class!(CATransaction), setDisableActions: YES];
+            while self.photos.len() > planes.len() {
+                if let Some(old) = self.photos.pop() {
+                    let _: () = msg_send![old.panel, removeFromSuperlayer];
+                }
+            }
+            for (i, plane) in planes.iter().enumerate() {
+                if i == self.photos.len() {
+                    let panel: id = msg_send![class!(CALayer), layer];
+                    let image: id = msg_send![class!(CALayer), layer];
+                    let black: id = msg_send![class!(NSColor), blackColor];
+                    let color: id = msg_send![black, CGColor];
+                    let _: () = msg_send![panel, setBackgroundColor: color];
+                    let _: () = msg_send![panel, setMasksToBounds: YES];
+                    let _: () = msg_send![panel, addSublayer: image];
+                    let _: () = msg_send![self.layer, addSublayer: panel];
+                    self.photos.push(PhotoLayer {
+                        panel,
+                        image,
+                        plane: plane.clone(),
+                    });
+                }
+                let slot = &mut self.photos[i];
+                slot.plane = plane.clone();
+                let bounds: NSRect = msg_send![self.layer, bounds];
+                let clip = plane.clip;
+                let rect = plane.rect;
+                let frame = NSRect::new(
+                    NSPoint::new(clip.x, bounds.size.height - clip.y - clip.h),
+                    NSSize::new(clip.w, clip.h),
+                );
+                let _: () = msg_send![slot.panel, setFrame: frame];
+                let size = if plane.orientation.is_axis_swapped() {
+                    NSSize::new(rect.h, rect.w)
+                } else {
+                    NSSize::new(rect.w, rect.h)
+                };
+                let center = NSPoint::new(
+                    rect.x - clip.x + rect.w * 0.5,
+                    clip.h - (rect.y - clip.y + rect.h * 0.5),
+                );
+                let _: () =
+                    msg_send![slot.image, setBounds: NSRect::new(NSPoint::new(0., 0.), size)];
+                let _: () = msg_send![slot.image, setPosition: center];
+                let _: () = msg_send![slot.image, setTransform: photo_transform(plane.orientation)];
+                let _: () = msg_send![slot.image, setContents: plane.pixels.cg_image() as id];
+            }
+            let _: () = msg_send![class!(CATransaction), commit];
+        }
+        true
+    }
+
     fn request_redraw(&self) {
         self.state.force.store(true, Ordering::Release);
         if let Some(tx) = &self.redraw_tx {
@@ -685,6 +753,30 @@ impl VideoSurfaceBackend for MacVideoSurface {
     #[cfg(any(debug_assertions, feature = "devtools"))]
     fn debug_force_device_reset(&self) -> bool {
         false
+    }
+}
+
+struct PhotoLayer {
+    panel: id,
+    image: id,
+    plane: PhotoPlane,
+}
+
+fn photo_transform(
+    orientation: iris_core::geometry::OrientationTransform,
+) -> cocoa::quartzcore::CATransform3D {
+    use cocoa::quartzcore::CATransform3D;
+    // Conjugate the top-left image transform into Core Animation's y-up
+    // axes. The layer anchor is the center; no translation is necessary.
+    let [x, y] = orientation.map_source_norm(0., 0.);
+    let [xx, xy] = orientation.map_source_norm(1., 0.);
+    let [yx, yy] = orientation.map_source_norm(0., 1.);
+    CATransform3D {
+        m11: xx - x,
+        m12: y - xy,
+        m21: x - yx,
+        m22: yy - y,
+        ..CATransform3D::IDENTITY
     }
 }
 

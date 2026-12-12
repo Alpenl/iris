@@ -2,6 +2,8 @@
 //! isolated by operating system.
 
 mod file_associations;
+mod photo;
+pub(crate) use photo::{PhotoPixels, decode_photo};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]

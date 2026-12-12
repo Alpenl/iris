@@ -704,6 +704,7 @@ impl WindowShell {
         let Some(action) = self.app.photo_step_target(delta) else {
             return false;
         };
+        self.photos.direction = delta.signum();
         self.apply_step_action(action, true, cx);
         true
     }

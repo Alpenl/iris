@@ -24,6 +24,7 @@ use super::window_manager::WindowManager;
 impl WindowShell {
     /// Cancels in-flight remote/plugin media loads without interrupting directory browsing.
     pub(super) fn cancel_media_loads(&mut self) {
+        self.photos.cancel();
         if self.plugins().has_pending_resolve() {
             self.plugin_ui.resolve_timeout = None;
         }

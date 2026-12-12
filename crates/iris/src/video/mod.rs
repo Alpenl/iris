@@ -13,6 +13,26 @@ use iris_mpv::RenderHandle;
 pub(crate) struct VideoReset {
     /// True when the video worker captured the active video track and queued `restore_vid`.
     pub(crate) restored_vid: bool,
+    pub(crate) photo_failed: bool,
+}
+
+/// Rectangles use top-left logical viewport coordinates. The clip is also
+/// the black background, so alpha and letterboxing never reveal stale video.
+#[derive(Clone)]
+pub(crate) struct PhotoPlane {
+    pub pixels: std::sync::Arc<crate::platform::PhotoPixels>,
+    pub clip: iris_core::geometry::RectF64,
+    pub rect: iris_core::geometry::RectF64,
+    pub orientation: iris_core::geometry::OrientationTransform,
+}
+
+impl PartialEq for PhotoPlane {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.pixels, &other.pixels)
+            && self.clip == other.clip
+            && self.rect == other.rect
+            && self.orientation == other.orientation
+    }
 }
 
 /// Shared contract implemented by both the macOS (`CAOpenGLLayer`) and Windows
@@ -30,6 +50,8 @@ pub(super) trait VideoSurfaceBackend: Sized {
     fn set_frame(&self, x: f64, y: f64, w: f64, h: f64);
 
     fn set_scale(&mut self, scale: f64);
+
+    fn set_photos(&mut self, planes: &[PhotoPlane]) -> bool;
 
     #[cfg(any(debug_assertions, feature = "devtools"))]
     fn debug_force_device_reset(&self) -> bool;
@@ -56,6 +78,10 @@ impl<B: VideoSurfaceBackend> SurfaceAdapter<B> {
         self.0.set_scale(scale);
     }
 
+    fn set_photos(&mut self, planes: &[PhotoPlane]) -> bool {
+        self.0.set_photos(planes)
+    }
+
     #[cfg(any(debug_assertions, feature = "devtools"))]
     fn debug_force_device_reset(&self) -> bool {
         self.0.debug_force_device_reset()
@@ -65,6 +91,9 @@ impl<B: VideoSurfaceBackend> SurfaceAdapter<B> {
 pub(crate) struct VideoSurface(SurfaceAdapter<PlatformVideoSurface>);
 
 impl VideoSurface {
+    pub(crate) fn set_photos(&mut self, planes: &[PhotoPlane]) -> bool {
+        self.0.set_photos(planes)
+    }
     pub(crate) fn set_frame(&self, x: f64, y: f64, w: f64, h: f64) {
         self.0.set_frame(x, y, w, h);
     }
@@ -114,6 +143,10 @@ mod tests {
             _recovery: VideoRecoveryHandle,
         ) -> Result<(Self, UnboundedReceiver<VideoReset>)> {
             Ok((Self::default(), unbounded().1))
+        }
+
+        fn set_photos(&mut self, planes: &[super::PhotoPlane]) -> bool {
+            planes.is_empty()
         }
 
         fn request_redraw(&self) {
