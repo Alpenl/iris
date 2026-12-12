@@ -307,10 +307,17 @@ impl WindowShell {
     }
 
     pub(super) fn clear_history_previews(&mut self, cx: &mut Context<Self>) {
+        self.photo_transfer.clear();
+        // Invalidate the pending local open with its decode. Otherwise its
+        // prepared item can still commit through mpv and refill cleared history.
+        let playback = self.app.playback_mut();
+        playback.cancel_in_flight_load(false);
+        playback.dismiss_failed_photo();
         self.photos.clear_history();
         self.sync_native_photo(cx);
         self.catalog_ui.hovered_recent_row = None;
         self.video_preview.clear_caches();
+        self.catalog_ui.gallery.reset();
         self.catalog_ui.thumbs.clear();
         self.ensure_filmstrip_thumbnails(cx);
     }
@@ -432,6 +439,7 @@ impl WindowShell {
     pub(super) fn cycle_sort(&mut self, cx: &mut Context<Self>) {
         let loc = self.ui_locale();
         let (next_sort, wb) = self.app.cycle_sort();
+        self.catalog_ui.dir_focus_index = None;
         if !self.catalog().is_favorite_scan_in_flight() {
             self.catalog_ui.favorite_scan = None;
         }
@@ -451,6 +459,7 @@ impl WindowShell {
                     SortBy::Name => loc.pick("名称", "Name"),
                     SortBy::Modified => loc.pick("修改时间", "Modified"),
                     SortBy::Size => loc.pick("文件大小", "Size"),
+                    SortBy::DateTaken => loc.pick("拍摄时间", "Date taken"),
                 };
                 let ord_str = if next_ord == SortOrder::Asc {
                     loc.pick("升序", "Asc")

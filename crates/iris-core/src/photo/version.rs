@@ -15,7 +15,7 @@ pub struct FileVersion {
 }
 
 #[cfg(windows)]
-fn windows_version(file: &std::fs::File) -> Option<(u32, u32, u32, i64)> {
+pub(super) fn windows_version(file: &std::fs::File) -> Option<(u32, u32, u32, i64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
@@ -57,6 +57,16 @@ impl FileVersion {
             let file = std::fs::File::open(path).ok()?;
             Self::from_file(&file, &file.metadata().ok()?)
         }
+    }
+
+    /// Verify the open handle itself. Checking only the pathname before
+    /// and after a read would miss a temporary replacement during the open.
+    pub fn matches_file(&self, file: &std::fs::File) -> bool {
+        file.metadata()
+            .ok()
+            .and_then(|meta| Self::from_file(file, &meta))
+            .as_ref()
+            == Some(self)
     }
 
     /// Take identity from the same handle that supplies EXIF, not a second

@@ -22,8 +22,15 @@ All notable changes to Iris are documented in this file.
 - Press C to compare neighboring photos from the same folder with linked zoom and pan. Hold Z to inspect a detail or press K to keep the view across turns.
 - The zoom menu offers experimental native photo viewing with directional prefetch and larger decodes when zooming. Normal playback still uses mpv. The inspector shows lens and exposure information when present.
 - Reject empty files, plain text disguised as a photo and identifiable truncated JPEGs before replacing the displayed photo.
+- Open the gallery with Shift+G, then press Enter or double-click a photo. Esc returns to the same spot. Sort a local folder by date taken or use Shift+P to shuffle slides.
+- Mark a photo as rejected with Shift+X and hide rejects in the filter. Right-click to copy pixels or a file, or copy the filtered originals to a folder without overwriting names.
+- Local animated GIF, APNG and WebP files loop automatically. Press Space to pause or resume. Fit long images to the width of the window and choose a dark, light or checkered background for transparent images.
+- Browse supported local RAW and JPEG XL previews. When a photo cannot be opened, you can continue from the failed item without rating the previous picture by mistake.
+- Paging through a large local directory reuses the file listing and row index across photo and video opens.
 
 ### Playback and backups
+
+- Rapid timeline clicks, drags and the next keyboard seek use the most recent target on finite, seekable video. Timeline previews avoid repeated work at the same position and use a bounded decoder thread count.
 
 - Set intro and outro lengths for local videos in the same folder under Settings → Playback → Video ([#250](https://github.com/Alpenl/iris/issues/250)). You can rewind into the intro or seek into the credits. The rules stay in your profile and are inactive in privacy mode.
 - If Iris quits during a backup import, the next launch attempts to restore the original settings, shortcuts, bookmarks and presets before using them. If recovery cannot safely finish, Iris preserves the files and explains why startup stopped.
@@ -34,6 +41,7 @@ All notable changes to Iris are documented in this file.
 - Use `scripts/dev.py` to inspect prerequisites, run relevant checks, reproduce playback tests, compare performance runs and review which acceptance checks still lack evidence.
 - Run `scripts/dev.py test photo` for focused Rust tests. Use `report --require-photo` to check a desktop photo run against the current build.
 - Run `scripts/dev.py test photo --desktop` on an isolated desktop to check the active window, original-size detail and two-window culling. Add a generated image corpus with `--matrix`.
+- Add `--collection` to the desktop photo tests for animation, gallery scrolling, isolated clipboard transfers, RAW and JPEG XL previews, long images and failure recovery. Use `report --require-collection` to verify all five records.
 - Compare photo runs with `bench photo` and `compare --photo`. Export verified results with `report --bundle` and check archive integrity with `verify-bundle`.
 - Check available build space with `scripts/dev.py disk` and preview unused incremental caches with `scripts/dev.py clean`.
 

@@ -234,9 +234,7 @@ def exercise(s, root, source, display, shots):
         if error == "metadata-error":
             continue
         before = opened(s, path)
-        s.send(f"open {root / name}")
-        at(s, path, after=before["photo_generation"], native=True)
-        ensure(reply(s, f"photo-path-matches {root / name}") == "false", "bad input marked ready")
+        PIPELINE["rejected"](s, root / name, before)
         retained = observe(s, anchor, anchor["layout"], None, anchor["display_size"], display)
         recovery = inputs["valid/exif/o2.jpg"]
         opened(s, root / recovery["path"])

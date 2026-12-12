@@ -10,8 +10,9 @@ use windows::Win32::{
     Graphics::{
         Direct3D11::{D3D11_BOX, D3D11_TEXTURE2D_DESC, ID3D11Texture2D},
         DirectComposition::{
-            DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR, DCOMPOSITION_BORDER_MODE_HARD,
-            IDCompositionClip, IDCompositionSurface, IDCompositionTransform,
+            DCOMPOSITION_BITMAP_INTERPOLATION_MODE, DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
+            DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_BORDER_MODE_HARD,
+            IDCompositionClip, IDCompositionSurface, IDCompositionTransform, IDCompositionVisual,
         },
         Dxgi::{
             Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM},
@@ -32,11 +33,29 @@ use crate::video::PhotoPlane;
 #[derive(Default)]
 pub(super) struct Requests {
     planes: Arc<[PhotoPlane]>,
+    // An empty request after native content is a handoff, not proof that a
+    // fresh swapchain buffer is on screen. The Arc identifies this transition.
+    pub(super) awaiting_present: bool,
     // No ownership of a failed decode. A different image can immediately try again.
-    failed: Vec<Weak<PhotoPixels>>,
+    failed: Vec<Weak<()>>,
 }
 
 impl Requests {
+    // A slow upload or a delayed ICC failure still belongs to the current
+    // animation if only its pixels have advanced. New files and layout changes
+    // must continue to supersede stale work.
+    fn current(&self, request: &Arc<[PhotoPlane]>) -> bool {
+        Arc::ptr_eq(request, &self.planes)
+            || (request.len() == self.planes.len()
+                && request.iter().zip(self.planes.iter()).all(|(a, b)| {
+                    Arc::ptr_eq(&a.pixels.source_id, &b.pixels.source_id)
+                        && a.same_background(b)
+                        && a.clip == b.clip
+                        && a.rect == b.rect
+                        && a.orientation == b.orientation
+                }))
+    }
+
     pub(super) fn update(&mut self, requested: &[PhotoPlane]) -> (bool, bool) {
         let rejected = !requested.is_empty()
             && self.failed.len() == requested.len()
@@ -44,7 +63,7 @@ impl Requests {
                 .failed
                 .iter()
                 .zip(requested)
-                .all(|(old, plane)| old.as_ptr() == Arc::as_ptr(&plane.pixels));
+                .all(|(old, plane)| old.as_ptr() == Arc::as_ptr(&plane.pixels.source_id));
         let accepted = !rejected
             && requested.len() <= 2
             && requested
@@ -53,6 +72,7 @@ impl Requests {
         let next = if accepted { requested } else { &[] };
         let changed = self.planes.as_ref() != next;
         if changed {
+            self.awaiting_present = accepted && next.is_empty();
             self.planes = Arc::from(next);
             if !next.is_empty() {
                 self.failed.clear();
@@ -61,17 +81,31 @@ impl Requests {
         (accepted, changed)
     }
 
+    pub(super) fn presented(&mut self, request: &Arc<[PhotoPlane]>) {
+        // An empty request may be superseded by a whole native → mpv round trip.
+        if Arc::ptr_eq(request, &self.planes) {
+            self.awaiting_present = false;
+        }
+    }
+
     fn reject(&mut self, request: &Arc<[PhotoPlane]>) -> bool {
-        if !Arc::ptr_eq(request, &self.planes) {
+        if !self.current(request) {
             return false;
         }
         self.failed = request
             .iter()
-            .map(|plane| Arc::downgrade(&plane.pixels))
+            .map(|plane| Arc::downgrade(&plane.pixels.source_id))
             .collect();
         self.planes = Arc::default();
+        self.awaiting_present = false;
         true
     }
+}
+
+pub(super) enum Draw {
+    Native,
+    Video,
+    Handoff(Arc<[PhotoPlane]>),
 }
 
 /// The native layer has an sRGB output. Leave custom monitor conversions to mpv.
@@ -220,6 +254,43 @@ impl Renderer {
         }
     }
 
+    fn photo_visual(
+        &self,
+        pixels: &Arc<PhotoPixels>,
+        values: [[f32; 2]; 3],
+        interpolation: DCOMPOSITION_BITMAP_INTERPOLATION_MODE,
+        uploads: &mut Vec<(Weak<PhotoPixels>, IDCompositionSurface)>,
+    ) -> Result<IDCompositionVisual> {
+        // Reuse the same backing texture in both panes, and across animation
+        // frames via upload's previous-scene lookup.
+        let surface = if let Some((_, surface)) = uploads
+            .iter()
+            .find(|(old, _)| old.as_ptr() == Arc::as_ptr(pixels))
+        {
+            surface.clone()
+        } else {
+            let surface = self.upload(pixels)?;
+            uploads.push((Arc::downgrade(pixels), surface.clone()));
+            surface
+        };
+        // SAFETY: The render worker owns the visual, texture and transform on this device.
+        unsafe {
+            let transform = self.comp.CreateMatrixTransform()?;
+            for (row, pair) in values.into_iter().enumerate() {
+                for (column, value) in pair.into_iter().enumerate() {
+                    transform.SetMatrixElement2(row as i32, column as i32, value)?;
+                }
+            }
+            let visual = self.comp.CreateVisual()?;
+            visual.SetBitmapInterpolationMode(interpolation)?;
+            visual.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD)?;
+            let affine: &IDCompositionTransform = &transform;
+            visual.SetTransform(affine)?;
+            visual.SetContent(&surface)?;
+            Ok(visual)
+        }
+    }
+
     fn compose(
         &mut self,
         layout: Layout,
@@ -234,13 +305,21 @@ impl Renderer {
         }
         let (ox, oy, viewport) =
             physical_rect(layout.rect, layout.scale, client_pixel_size(self.hwnd));
-        let mut uploads = Vec::with_capacity(planes.len());
+        let mut uploads = Vec::with_capacity(planes.len() + 1);
         // SAFETY: Build a detached visual tree first. All resources belong to this DComp
         // device and stay on this thread. No partially built pane can obscure playback.
         unsafe {
             let group = self.comp.CreateVisual()?;
             for plane in planes.iter() {
-                let [left, top, right, bottom] = clip_bounds(plane.clip, viewport, layout.scale)
+                let background = plane
+                    .background_layout()
+                    .and_then(|(texture, visible, side)| {
+                        clip_bounds(visible, viewport, layout.scale)
+                            .map(|bounds| (texture, bounds, side))
+                    });
+                let [left, top, right, bottom] = background
+                    .map(|(_, bounds, _)| bounds)
+                    .or_else(|| clip_bounds(plane.clip, viewport, layout.scale))
                     .ok_or_else(|| anyhow!("empty photo clip"))?;
                 let values = matrix(
                     plane.pixels.storage_size(),
@@ -250,7 +329,6 @@ impl Renderer {
                     layout.scale,
                 )
                 .ok_or_else(|| anyhow!("invalid photo transform"))?;
-                let surface = self.upload(&plane.pixels)?;
                 let clip = self.comp.CreateRectangleClip()?;
                 clip.SetLeft2(left)?;
                 clip.SetTop2(top)?;
@@ -260,29 +338,35 @@ impl Renderer {
                 let bounds: &IDCompositionClip = &clip;
                 panel.SetClip(bounds)?;
                 panel.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD)?;
-                let transform = self.comp.CreateMatrixTransform()?;
-                for (row, pair) in values.into_iter().enumerate() {
-                    for (column, value) in pair.into_iter().enumerate() {
-                        transform.SetMatrixElement2(row as i32, column as i32, value)?;
-                    }
+                let image = self.photo_visual(
+                    &plane.pixels,
+                    values,
+                    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    &mut uploads,
+                )?;
+                if let Some((texture, _, side)) = background {
+                    let extent = ((side * layout.scale) as f32)
+                        .max(right - left)
+                        .max(bottom - top);
+                    let step = extent / texture.size.0 as f32;
+                    let backing = self.photo_visual(
+                        texture,
+                        [[step, 0.], [0., step], [left, top]],
+                        DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                        &mut uploads,
+                    )?;
+                    panel.AddVisual(&backing, false, None)?;
+                    panel.AddVisual(&image, true, &backing)?;
+                } else {
+                    panel.AddVisual(&image, false, None)?;
                 }
-                let image = self.comp.CreateVisual()?;
-                image.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)?;
-                image.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD)?;
-                let affine: &IDCompositionTransform = &transform;
-                image.SetTransform(affine)?;
-                image.SetContent(&surface)?;
-                panel.AddVisual(&image, false, None)?;
                 group.AddVisual(&panel, true, None)?;
-                uploads.push((Arc::downgrade(&plane.pixels), surface));
             }
-            if !Arc::ptr_eq(
-                &pending
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .planes,
-                planes,
-            ) {
+            if !pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .current(planes)
+            {
                 return Ok(());
             }
             // Keep the opaque black backdrop. Mark the visual as changed before any
@@ -309,23 +393,27 @@ impl Renderer {
         pending: &Mutex<Requests>,
         srgb: bool,
         reset: &UnboundedSender<VideoReset>,
-    ) -> Result<bool> {
-        let request = pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .planes
-            .clone();
+    ) -> Result<Draw> {
+        let (request, awaiting_present) = {
+            let r = pending.lock().unwrap_or_else(PoisonError::into_inner);
+            (r.planes.clone(), r.awaiting_present)
+        };
         if !request.is_empty() {
             self.layout = None;
             let result = if srgb {
-                // Keep draining mpv while the photo layer covers the swap chain.
+                // The previous mpv buffer predates this native scene and
+                // cannot satisfy its eventual return to playback. A frame
+                // drained under this scene can still be drawn after it.
+                if self.photos.is_none() {
+                    self.has_frame = false;
+                }
                 self.has_frame |= skip_render_update(&self.render)?;
                 self.compose(layout, pending, &request)
             } else {
                 Err(anyhow!("photo needs display ICC conversion"))
             };
             match result {
-                Ok(()) => return Ok(true),
+                Ok(()) => return Ok(Draw::Native),
                 Err(error) => {
                     if pending
                         .lock()
@@ -362,7 +450,11 @@ impl Renderer {
             self.photos = None;
             self.layout = None;
         }
-        Ok(false)
+        Ok(if awaiting_present {
+            Draw::Handoff(request)
+        } else {
+            Draw::Video
+        })
     }
 }
 
@@ -422,6 +514,7 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         let plane = PhotoPlane {
             pixels: first.unwrap(),
+            background: None,
             clip: RECT,
             rect: RECT,
             orientation: OrientationTransform::IDENTITY,
@@ -435,6 +528,15 @@ mod tests {
         assert_eq!(requests.update(single), (true, true));
         assert_eq!(requests.update(single), (true, false));
         let stale = requests.planes.clone();
+        let light = PhotoPlane {
+            background: crate::video::photo_background_pixels(
+                iris_core::photo::PhotoBackground::Light,
+            )
+            .unwrap(),
+            ..plane.clone()
+        };
+        assert_eq!(requests.update(&[light]), (true, true));
+        assert!(!requests.reject(&stale));
         let pair = [plane.clone(), next.clone()];
         assert_eq!(requests.update(&pair), (true, true));
         assert!(!requests.reject(&stale));
@@ -442,8 +544,32 @@ mod tests {
         assert!(requests.reject(&current));
         assert!(requests.planes.is_empty());
         assert_eq!(requests.update(&pair), (false, false));
-        assert_eq!(requests.update(&[next]), (true, true));
+        let mut next_frame = crate::platform::photo_from_rgba(image::RgbaImage::new(1, 1)).unwrap();
+        Arc::get_mut(&mut next_frame).unwrap().source_id = next.pixels.source_id.clone();
+        let later = PhotoPlane {
+            pixels: next_frame,
+            ..next.clone()
+        };
+        assert_eq!(requests.update(std::slice::from_ref(&next)), (true, true));
+        let pending = requests.planes.clone();
+        assert_eq!(requests.update(std::slice::from_ref(&later)), (true, true));
+        assert!(requests.reject(&pending));
+        assert_eq!(requests.update(&[later]), (false, false));
+        assert_eq!(requests.update(&[next]), (false, false));
+        assert_eq!(requests.update(single), (true, true));
         assert_eq!(requests.update(&[]), (true, true));
         assert!(requests.planes.is_empty());
+        let prior = requests.planes.clone();
+        assert!(requests.awaiting_present);
+        assert_eq!(requests.update(&[]), (true, false));
+        assert!(requests.awaiting_present);
+        assert_eq!(requests.update(single), (true, true));
+        assert!(!requests.awaiting_present);
+        assert_eq!(requests.update(&[]), (true, true));
+        requests.presented(&prior);
+        assert!(requests.awaiting_present);
+        let current = requests.planes.clone();
+        requests.presented(&current);
+        assert!(!requests.awaiting_present);
     }
 }

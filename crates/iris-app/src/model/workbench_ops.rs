@@ -401,6 +401,9 @@ impl<S: SessionPort> AppModel<S> {
             self.photo_edits = Default::default();
             self.set_photo_filter(Default::default());
             self.cancel_in_flight_media_loads();
+            if self.catalog.invalidate_capture_sort() {
+                self.rebuild_directory_rows();
+            }
             // A private video's folder stays private until another public open.
             self.playback.forget_folder_skip();
             if !self.is_queue_active_for_current() {

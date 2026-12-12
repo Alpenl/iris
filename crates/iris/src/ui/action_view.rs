@@ -254,12 +254,13 @@ impl WindowShell {
     ) {
         let session = self.playback_view();
         let loc = self.ui_locale();
-        if session.native_photo_rotation().is_some() {
+        if self.gallery_open()
+            || self.photos.comparing()
+            || self.photo_open_failed()
+            || self.photo_animated()
+        {
             self.show_toast(
-                loc.pick(
-                    "请先退出原生看图或并排比较，再截图",
-                    "Leave native photo view or comparison before taking a screenshot",
-                ),
+                loc.pick("请先打开一张静态照片", "Open a still photo first"),
                 cx,
             );
             return;
@@ -298,6 +299,12 @@ impl WindowShell {
             );
         }
         let stem = if stem.is_empty() { "iris" } else { &stem };
+        let ext = self.settings().screenshot_format.extension();
+        let filename = format!("Iris-{stem}-{}.{ext}", format_screenshot_stamp());
+        if session.native_photo_rotation().is_some() {
+            self.save_native_screenshot(PathBuf::from(filename), cx);
+            return;
+        }
         let custom_dir = self.settings().screenshot_dir.trim();
         let dir = if !custom_dir.is_empty() {
             let candidate = PathBuf::from(custom_dir);
@@ -312,8 +319,7 @@ impl WindowShell {
         } else {
             platform::default_screenshot_dir()
         };
-        let ext = self.settings().screenshot_format.extension();
-        let out = dir.join(format!("Iris-{stem}-{}.{ext}", format_screenshot_stamp()));
+        let out = dir.join(filename);
         let with_subs = self.settings().screenshot_subs;
         if let Some(e) = self
             .app
@@ -630,6 +636,8 @@ impl WindowShell {
             EscapeStep::ExitFullscreen | EscapeStep::Noop if self.photos.comparing() => {
                 self.toggle_photo_compare(cx);
             }
+            EscapeStep::ExitFullscreen | EscapeStep::Noop
+                if !self.sidebar_kb_nav_active() && self.dismiss_gallery_layer(cx) => {}
             EscapeStep::ExitFullscreen => {
                 self.catalog_ui.sidebar_kb_active = false;
                 self.chrome.geometry.prepare_manual_fullscreen_toggle(true);

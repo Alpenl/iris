@@ -693,6 +693,9 @@ impl Keymap {
                     entry.id,
                     "photo_undo"
                         | "photo_redo"
+                        | "photo_shuffle"
+                        | "photo_gallery"
+                        | "photo_reject"
                         | "photo_compare"
                         | "photo_keep_view"
                         | "photo_peek"
@@ -985,6 +988,9 @@ mod tests {
             ("plugin:demo:pick", "3", "rate_photo_3"),
             ("photo_prev", "secondary-z", "photo_undo"),
             ("photo_next", "secondary-shift-z", "photo_redo"),
+            ("photo_prev", "shift-p", "photo_shuffle"),
+            ("photo_prev", "shift-g", "photo_gallery"),
+            ("photo_prev", "shift-x", "photo_reject"),
             ("photo_prev", "c", "photo_compare"),
             ("photo_prev", "k", "photo_keep_view"),
             ("photo_prev", "z", "photo_peek"),
@@ -1025,7 +1031,7 @@ mod tests {
 
     #[test]
     fn builtin_schemes_have_zero_conflicts_and_lock_text_input_firewall() {
-        assert_eq!(ACTIONS.len(), 83);
+        assert_eq!(ACTIONS.len(), 86);
         for &scheme in KeymapScheme::ALL {
             let km = Keymap {
                 scheme,

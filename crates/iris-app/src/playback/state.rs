@@ -134,6 +134,8 @@ pub struct PlaybackOrchestrator<S = Session> {
     pub(super) surface_attached: bool,
     pub(super) load_generation: u64,
     pub(super) pending_path: Option<PathBuf>,
+    /// Failed preparation is a navigation anchor, never the playing identity.
+    pub(super) failed_photo: Option<PathBuf>,
     pub(super) pending_subtitles: PendingSubtitles,
     pub(super) loading_visible: bool,
     pub(super) pending_photo_actual: bool,
@@ -158,6 +160,13 @@ pub struct PlaybackOrchestrator<S = Session> {
 }
 
 impl PlaybackOrchestrator<Session> {
+    pub fn set_photo_background(
+        &mut self,
+        background: iris_core::photo::PhotoBackground,
+    ) -> Result<()> {
+        self.session.set_photo_background(background)
+    }
+
     /// Initializes a window-bound `PlaybackController` and extracts its single `SessionUpdate` stream.
     pub fn open_window(
         session: Session,
@@ -187,6 +196,7 @@ impl<S> PlaybackOrchestrator<S> {
             surface_attached: false,
             load_generation: 0,
             pending_path: None,
+            failed_photo: None,
             pending_subtitles: PendingSubtitles::default(),
             loading_visible: false,
             pending_photo_actual: false,
@@ -228,6 +238,18 @@ impl<S> PlaybackOrchestrator<S> {
 
     pub const fn load_generation(&self) -> u64 {
         self.load_generation
+    }
+
+    pub fn failed_photo(&self) -> Option<&Path> {
+        self.failed_photo.as_deref()
+    }
+
+    pub(crate) fn remember_failed_photo(&mut self, path: PathBuf) {
+        self.failed_photo = Some(path);
+    }
+
+    pub fn dismiss_failed_photo(&mut self) {
+        self.failed_photo = None;
     }
 
     pub fn pending_path(&self) -> Option<&Path> {

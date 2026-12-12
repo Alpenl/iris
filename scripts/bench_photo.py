@@ -38,7 +38,9 @@ HARNESSES = ("bench_photo.py", "photo_frames.py", "performance.py", "benchmark-p
              "test-window-interactions.py", "plugin-ui-harness.py", "control-client.py")
 DIRECTIONS = {"L": "left", "R": "right"}
 PASSES = ("response", "presentation")
+DIRECTORY_SIZES = (20, 8192)
 WINDOW_POLICY = "focus-and-pin"
+CAPTURES = ("own-window", "own-window-sck", "desktop-rectangle")
 WINDOW_STATES = ("visible", "occluded", "shown", "hidden", "minimized", "missing")
 DISPLAYABLE = ("visible", "shown")
 COUNTERS = ("photo_cache_bytes", "photo_cache_hits", "photo_cache_misses",
@@ -52,9 +54,19 @@ CAPTURE_ERRORS = (OSError, ValueError, KeyError, IndexError, TypeError, Attribut
                   ArithmeticError, AssertionError, subprocess.SubprocessError)
 
 
-def schedule(smoke):
+def schedule(smoke, directory_size=None):
     """Zero-based targets. The same-sized pair also returns us to the start of the burst."""
     yield "open", "", 0, 0
+    if directory_size:
+        # Exercise sustained paging before alternating two same-size pictures.
+        # Geometry alone cannot distinguish the previous surface from the new one.
+        for _ in range(5):
+            yield "burst", "R" * 10, 45, 10
+            yield "burst", "L" * 10, 45, 0
+        for _ in range(20):
+            yield "single", "R", 0, 1
+            yield "single", "L", 0, 0
+        return
     yield "single", "R", 0, 1
     yield "single", "L", 0, 0
     bursts = [(50, "RRR"), (50, "LLL"), (80, "RRL")] if smoke else [
@@ -67,8 +79,12 @@ def schedule(smoke):
         yield "burst", seq, delay, target
 
 
-def cards(ext, smoke):
+def cards(ext, smoke, directory_size=None):
     w, h, count = (1200, 900, 4) if smoke else (8064, 6048, 20)
+    if directory_size is not None:
+        if smoke or type(directory_size) is not int or directory_size not in DIRECTORY_SIZES:
+            raise ValueError("invalid directory workload")
+        w, h = 640, 480
     return [dict(file=f"card-{i:02d}.{ext}", width=w if i < 2 else w - 2 * i,
                  height=h, layout="".join(layout))
             for i, layout in zip(range(count), permutations("RGBY"))]
@@ -93,13 +109,23 @@ def encode_card(path, card):
         jpeg.unlink()
 
 
-def album(folder, ext, smoke, *, create=True):
+def album(folder, ext, smoke, *, create=True, directory_size=None):
     """Publish only a complete set. Reuse the exact same encoded bytes across revisions."""
-    specs = cards(ext, smoke)
+    specs = cards(ext, smoke, directory_size)
+    # Only the first 20 paths are viewed. The other names change the listing
+    # size without changing decode work, or duplicating hundreds of MB on disk.
+    links = {f"photo-{i:05d}.{ext}": specs[i % len(specs)]["file"]
+             for i in range(len(specs), directory_size or len(specs))}
 
     def manifest(directory):
-        if {p.name for p in directory.iterdir()} != {c["file"] for c in specs}:
+        if {p.name for p in directory.iterdir()} != {c["file"] for c in specs} | links.keys():
             raise ValueError(f"unexpected photo set in {directory}")
+        if any((directory / c["file"]).is_symlink() for c in specs):
+            raise ValueError("invalid photo fixture link")
+        for name, original in links.items():
+            path = directory / name
+            if path.is_symlink() or not path.samefile(directory / original):
+                raise ValueError("changed directory fixture link")
         return [dict(c, sha256=perf.digest(directory / c["file"])) for c in specs]
 
     if create and not folder.exists():
@@ -112,6 +138,8 @@ def album(folder, ext, smoke, *, create=True):
             photos.mkdir(parents=True)
             for card in specs:
                 encode_card(photos / card["file"], card)
+            for name, original in links.items():
+                os.link(photos / original, photos / name)
             (staged / "manifest.json").write_text(json.dumps(manifest(photos), indent=2),
                                                  encoding="utf-8")
             staged.rename(folder)
@@ -369,7 +397,13 @@ def prepare_window(session, sample):
         raise RuntimeError("test window is not pinned")
 
     def visibility():
-        sample["visibility_at_start"] = window_state(UI["reply"](session, "state"))
+        line = UI["reply"](session, "state")
+        capture = re.search(r"\bcapture=(\S+)", line)
+        if capture:
+            if capture[1] not in CAPTURES:
+                raise ValueError("unknown snapshot backend")
+            sample["capture"] = capture[1]
+        sample["visibility_at_start"] = window_state(line)
         return sample["visibility_at_start"]
 
     # Pinning alone does not prove a window is on the current desktop.
@@ -377,10 +411,10 @@ def prepare_window(session, sample):
                "visible photo window", interval=0.1)
 
 
-def exercise(session, folder, manifest, sample, smoke, native):
+def exercise(session, folder, manifest, sample, smoke, native, directory_size=None):
     prepare_window(session, sample)
     sample["baseline_rss_bytes"] = memory(session)
-    for kind, seq, interval, target in schedule(smoke):
+    for kind, seq, interval, target in schedule(smoke, directory_size):
         card = manifest[target]
         path = folder / card["file"]
         row = dict(kind=kind, seq=seq, interval_ms=interval, target=target, file=path.name,
@@ -397,18 +431,24 @@ def exercise(session, folder, manifest, sample, smoke, native):
         check_output(row, [card["width"], card["height"]], native)
         row["rss_bytes"] = memory(session)
         if kind == "open":
-            UI["wait"](session.query_ui_line, lambda s: f" rows={len(manifest) + 1} " in s,
-                       "photo folder scan", timeout=TIMEOUT)
+            count = directory_size or len(manifest)
+            line = UI["wait"](session.query_ui_line, lambda s: f" rows={count + 1} " in s,
+                              "photo folder scan", timeout=TIMEOUT)
+            if directory_size:
+                sample["catalog_rows"] = int(re.search(r"\brows=(\d+) ", line)[1])
 
 
-def measurements(sample, manifest, smoke, native):
+def measurements(sample, manifest, smoke, native, directory_size=None):
     """Derive metrics from actual replies and frames. Keep failed runs out of comparisons."""
     values = defaultdict(list)
     mode = sample["pass"]
     initial = sample.get("visibility_at_start")
     if initial is not None and initial not in DISPLAYABLE:
         raise ValueError("photo window unavailable before open")
-    for row, (kind, seq, delay, target) in zip(sample["rows"], schedule(smoke), strict=True):
+    if directory_size and (type(sample.get("catalog_rows")) is not int
+                           or sample["catalog_rows"] != directory_size + 1):
+        raise ValueError("missing or incorrect directory row count")
+    for row, (kind, seq, delay, target) in zip(sample["rows"], schedule(smoke, directory_size), strict=True):
         card = manifest[target]
         size = [card["width"], card["height"]]
         if (row["kind"], row["seq"], row["interval_ms"], row["target"], row["file"]) != (
@@ -499,7 +539,9 @@ def summaries(data):
         if "error" in sample:
             continue
         ext = sample["format"]
-        for name, values in measurements(sample, data["fixtures"][ext], data["smoke"], data["native"]).items():
+        observed = measurements(sample, data["fixtures"][ext], data["smoke"], data["native"],
+                                data.get("directory_size"))
+        for name, values in observed.items():
             all_values[ext + "." + name].extend(values)
     metrics = {}
     for name, values in all_values.items():
@@ -523,6 +565,19 @@ def cases(data):
                 yield i + 1, ext, mode
 
 
+def record_capture(data):
+    # Older binaries never reported this field and only supported the original
+    # own-window (macOS) or desktop-rectangle (Windows) screenshot path.
+    data["capture"] = next((s["capture"] for s in data["samples"] if "capture" in s),
+                           "desktop-rectangle" if os.name == "nt" else "own-window")
+
+
+def verify_capture(data):
+    method = data.get("capture")
+    if method not in CAPTURES or any(s.get("capture", method) != method for s in data["samples"]):
+        raise ValueError("inconsistent snapshot backend")
+
+
 def capture(args):
     source = perf.commit(args.commit or args.label)
     version = perf.version_at(source)
@@ -541,15 +596,19 @@ def capture(args):
                     "ffmpeg_sha256": perf.digest(Path(ffmpeg))},
         "native": args.native, "smoke": args.smoke, "formats": args.formats, "runs": args.runs,
         "fixtures": {}, "samples": [],
-        "capture": "desktop-rectangle" if os.name == "nt" else "own-window", "window_policy": WINDOW_POLICY,
+        "window_policy": WINDOW_POLICY,
         "unobserved": {"display_ms": "Window captures cannot measure scanout time.",
                        "full_resolution_present_ms": "Fitted pixels cannot prove native-resolution presentation."},
     }
-    root = (args.fixtures_dir or args.results_dir / "fixtures").resolve() / ("smoke" if args.smoke else "full")
+    group = "smoke" if args.smoke else "full"
+    if args.directory_size:
+        data["directory_size"] = args.directory_size
+        group = f"directory-{args.directory_size}"
+    root = (args.fixtures_dir or args.results_dir / "fixtures").resolve() / group
     photos = {}
     for ext in args.formats:
         print(f"Checking {ext} fixtures", flush=True)
-        photos[ext], data["fixtures"][ext] = album(root / ext, ext, args.smoke)
+        photos[ext], data["fixtures"][ext] = album(root / ext, ext, args.smoke, directory_size=args.directory_size)
     for run, ext, mode in cases(data):
         print(f"{ext} {mode} {run}/{args.runs}", flush=True)
         sample = {"format": ext, "pass": mode, "run": run, "rows": []}
@@ -558,17 +617,20 @@ def capture(args):
             with perf.ui_profile() as profile:
                 with UI["IrisHarnessSession"](binary, profile=profile, native_photos=args.native,
                                               timeout=TIMEOUT) as session:
-                    exercise(session, photos[ext], data["fixtures"][ext], sample, args.smoke, args.native)
-            measurements(sample, data["fixtures"][ext], args.smoke, args.native)
+                    exercise(session, photos[ext], data["fixtures"][ext], sample, args.smoke, args.native,
+                             args.directory_size)
+            measurements(sample, data["fixtures"][ext], args.smoke, args.native, args.directory_size)
         except CAPTURE_ERRORS as error:
             # Never copy stderr or uncontrolled paths to a shareable receipt.
             sample["error"] = f"{type(error).__name__} at step {len(sample['rows'])}"
             traceback.print_exc()
     for ext in args.formats:
-        if album(root / ext, ext, args.smoke, create=False)[1] != data["fixtures"][ext]:
+        if album(root / ext, ext, args.smoke, create=False,
+                 directory_size=args.directory_size)[1] != data["fixtures"][ext]:
             raise perf.IdentityMismatch("photo fixtures changed during capture")
     if perf.digest(binary) != data["binary"]["sha256"]:
         raise perf.IdentityMismatch("binary changed during capture")
+    record_capture(data)
     data["metrics"] = summaries(data)
     data["receipt_sha256"] = perf.receipt_digest(data)
     return data
@@ -582,6 +644,7 @@ def window_policy(data):
 def verify(data):
     if data["schema"] != SCHEMA or data["receipt_sha256"] != perf.receipt_digest(data):
         raise ValueError("invalid or damaged photo receipt")
+    verify_capture(data)
     binary = data["binary"]
     if (not re.fullmatch("[0-9a-f]{40}", binary["source_commit"])
             or not re.fullmatch("[0-9a-f]{64}", binary["sha256"])
@@ -594,7 +657,7 @@ def verify(data):
             or len(data["formats"]) != len(data["fixtures"]) or set(data["formats"]) - {"jpg", "heic"}):
         raise ValueError("unexpected workload")
     for ext, manifest in data["fixtures"].items():
-        for card, spec in zip(manifest, cards(ext, data["smoke"]), strict=True):
+        for card, spec in zip(manifest, cards(ext, data["smoke"], data.get("directory_size")), strict=True):
             if card != dict(spec, sha256=card["sha256"]) or not re.fullmatch("[0-9a-f]{64}", card["sha256"]):
                 raise ValueError("invalid photo fixture")
     policy = window_policy(data)
@@ -675,7 +738,7 @@ def compare(before, after):
         reason = "different build profile or binary architecture"
     elif any(before["harness"][k] != after["harness"][k] for k in ("sha256", "ffmpeg_sha256")):
         reason = "different measurement tools"
-    elif any(before[k] != after[k] for k in ("formats", "runs", "smoke", "fixtures")):
+    elif any(before.get(k) != after.get(k) for k in ("formats", "runs", "smoke", "directory_size", "fixtures")):
         reason = "different photo workload"
     elif [s.get("visibility_at_start") for s in before["samples"]] != [
             s.get("visibility_at_start") for s in after["samples"]]:
@@ -710,6 +773,8 @@ def markdown(before, after=None):
     for data in (before, after) if after else (before,):
         info = data["binary"]
         mode = "smoke" if data["smoke"] else "48 MP"
+        if data.get("directory_size"):
+            mode = f"640 × 480 directory control, {data['directory_size']} entries"
         backend = "native requested" if data["native"] else "mpv"
         lines.append(f"- **{data['label']}** · {mode} · {backend} · {data['runs']} run(s) · {data['capture']} · "
                      f"{window_policy(data)} · "
@@ -762,8 +827,11 @@ def main(argv=None):
     bench.add_argument("--runs", type=int, default=1, help="independent pairs of processes per format")
     bench.add_argument("--formats", type=formats, default="jpg", help="jpg, heic or jpg,heic")
     bench.add_argument("--fixtures-dir", type=Path, help="shared generated media, defaults to RESULTS_DIR/fixtures")
-    bench.add_argument("--native", action="store_true", help="opt into IRIS_NATIVE_PHOTOS=1 and record fallback")
-    bench.add_argument("--smoke", action="store_true", help="four smaller cards and a nine-key burst suite")
+    bench.add_argument("--native", action="store_true", help="request the native backend instead of the explicit mpv baseline and record fallback")
+    workload = bench.add_mutually_exclusive_group()
+    workload.add_argument("--smoke", action="store_true", help="four smaller cards and a nine-key burst suite")
+    workload.add_argument("--directory-size", type=int, choices=DIRECTORY_SIZES,
+                          help="compare folder sizes with small cards, rapid input and same-size turns")
     bench.add_argument("--allow-desktop-capture", action="store_true",
                        help="required on Windows where snap captures the on-screen window rectangle")
     cmp = commands.add_parser("compare", help="compare two saved LABEL.json receipts offline")

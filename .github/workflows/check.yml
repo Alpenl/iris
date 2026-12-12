@@ -400,6 +400,7 @@ jobs:
           IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}/verified-official-plugins
           IRIS_V2_PREBUILT_FIXTURES: ${{ runner.temp }}/v2-wasm-fixtures
           IRIS_V2_REUSE_WORKSPACE_TESTS: '1'
+          IRIS_PHOTO_DESKTOP: ${{ github.event_name == 'workflow_dispatch' && inputs.photo_desktop && '1' || '0' }}
           IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD: ${{ (matrix.runner == 'macos-15-intel' || needs.changes.outputs.official_plugins_changed != 'true') && '1' || '0' }}
       - name: Report acceptance coverage for this build
         if: ${{ !cancelled() && (steps.plugin_runtime.outcome == 'success' || steps.plugin_runtime.outcome == 'failure') }}
@@ -585,6 +586,7 @@ jobs:
           IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}\verified-official-plugins
           IRIS_V2_PREBUILT_FIXTURES: ${{ runner.temp }}\v2-wasm-fixtures
           IRIS_V2_REUSE_WORKSPACE_TESTS: '1'
+          IRIS_PHOTO_DESKTOP: ${{ github.event_name == 'workflow_dispatch' && inputs.photo_desktop && '1' || '0' }}
           IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD: ${{ needs.changes.outputs.official_plugins_changed != 'true' && '1' || '0' }}
       - name: Report acceptance coverage for this build
         if: ${{ !cancelled() && (steps.plugin_runtime.outcome == 'success' || steps.plugin_runtime.outcome == 'failure') }}

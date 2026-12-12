@@ -33,10 +33,17 @@ impl WindowShell {
         }
         if outcome.reset_image_view {
             self.app.playback_mut().take_pending_photo_actual();
-            self.active_mut().image.reset();
+            // A successful rotation changes the display axes. Restart a
+            // width-fitted photo at the top of its new oriented bounds.
+            let width_view = if self.active().image.fits_width() {
+                self.photo_view_at_width()
+            } else {
+                None
+            };
+            self.active_mut().image = width_view.unwrap_or_default();
             self.apply_image_view(cx);
         } else if let Some(axis) = outcome.flip_pan_axis {
-            self.active_mut().image.pan[axis] *= -1.;
+            self.active_mut().image.flip_pan(axis);
             self.apply_image_view(cx);
         }
         if let Some(osd) = outcome.osd {
@@ -68,6 +75,10 @@ impl WindowShell {
         #[cfg(any(debug_assertions, feature = "devtools"))]
         {
             self.pause_dispatches += 1;
+        }
+        if self.photo_animated() {
+            self.toggle_photo_animation(cx);
+            return;
         }
         let out = self.app.playback_mut().toggle_pause();
         self.apply_playback_action(out, cx);

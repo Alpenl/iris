@@ -6,6 +6,7 @@ mod exif;
 mod heif;
 pub mod icc;
 mod sparse;
+pub mod transfer;
 mod version;
 
 use std::fs::File;
@@ -13,15 +14,65 @@ use std::io::{BufRead, BufReader, Cursor, Read, Seek};
 use std::path::Path;
 
 use crate::geometry::OrientationTransform;
-pub use exif::ExifSummary;
+pub use exif::{CaptureTime, ExifSummary};
 pub use icc::Colour;
-pub use sparse::probe_remote;
+pub use sparse::{probe_capture_time, probe_remote};
 pub use version::FileVersion;
 
 use containers::{ColourTag, Header, PhotoFormat, detect_photo_format};
 
+/// These local formats require a verified image preview. Extension matching
+/// alone never authorizes a decoder or a native presentation.
+pub fn is_preview_format(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            crate::library::LOCAL_PREVIEW_EXT
+                .iter()
+                .any(|k| ext.eq_ignore_ascii_case(k))
+        })
+}
+
 /// Longest side handed to mpv's GPU renderer (leaves 48 MP 8064×6048 untouched).
 const MAX_SIDE: u32 = 8192;
+
+/// Window-local display choice. Never baked into a photo or a decoded frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PhotoBackground {
+    #[default]
+    Dark,
+    Light,
+    Checker,
+}
+
+impl PhotoBackground {
+    /// Neutral sRGB shades shared by native composition and libmpv.
+    pub const fn shades(self) -> [u8; 2] {
+        match self {
+            Self::Dark => [0, 0],
+            Self::Light => [255, 255],
+            Self::Checker => [128, 192],
+        }
+    }
+
+    pub(crate) fn mpv_options(self) -> Vec<(&'static str, String)> {
+        let gray = |v: u8| format!("#{v:02X}{v:02X}{v:02X}");
+        let [a, b] = self.shades();
+        if self == Self::Checker {
+            vec![
+                ("background-color", gray(0)),
+                ("background-tile-color-0", gray(a)),
+                ("background-tile-color-1", gray(b)),
+                ("background", "tiles".into()),
+            ]
+        } else {
+            vec![
+                ("background-color", gray(a)),
+                ("background", "color".into()),
+            ]
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mirror {
@@ -35,6 +86,8 @@ pub enum Mirror {
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Photo {
     pub colour: Option<Colour>,
+    pub(crate) version: Option<FileVersion>,
+    pub(crate) animation_candidate: bool,
     /// Stored pixel size, before any rotation.
     pub size: Option<(u32, u32)>,
     /// EXIF or HEIF mirror in source space, before clockwise rotation.
@@ -48,6 +101,12 @@ pub struct Photo {
 }
 
 impl Photo {
+    /// The identity read alongside this local open. Probes of remote data
+    /// and metadata-only queries do not carry a filesystem identity.
+    pub fn version(&self) -> Option<&FileVersion> {
+        self.version.as_ref()
+    }
+
     pub fn is_heif(&self) -> bool {
         self.heif
     }
@@ -152,10 +211,8 @@ impl Photo {
     }
 
     /// Structured per-file `loadfile_with_options` key-value pairs.
-    pub(crate) fn mpv_options(&self) -> Vec<(&'static str, String)> {
-        // mpv defaults to a checkerboard. Keep transparent fallback images on
-        // the same black canvas as native photos, without changing later videos.
-        let mut opts = vec![("background", "color".into())];
+    pub(crate) fn mpv_options(&self, background: PhotoBackground) -> Vec<(&'static str, String)> {
+        let mut opts = background.mpv_options();
         if let Some(chain) = self.vf_chain(0) {
             opts.push(("vf", chain));
         }
@@ -217,6 +274,8 @@ fn finish_header(mut h: Header, fmt: PhotoFormat) -> Photo {
     Photo {
         colour,
         size: h.size,
+        version: None,
+        animation_candidate: h.animation_candidate,
         mirror: h.mirror,
         rotate_cw: h.rotate_cw,
         exif_orientation: h.exif_orientation,
@@ -231,6 +290,7 @@ fn run_probe<R: Read + Seek>(r: &mut R, fmt: PhotoFormat) -> Header {
     match fmt {
         PhotoFormat::Jpeg => containers::jpeg(r, &mut h, false),
         PhotoFormat::Png => containers::png(r, &mut h, false),
+        PhotoFormat::Gif => containers::gif(r, &mut h),
         PhotoFormat::Webp => containers::webp(r, &mut h, false),
         PhotoFormat::Heif => heif::probe(r, &mut h, false),
         PhotoFormat::Tiff => exif::tiff(r, &mut h, exif::Mode::Image),
@@ -257,6 +317,7 @@ pub fn exif_orientation(path: &Path) -> u16 {
         PhotoFormat::Jpeg => {
             let _ = containers::jpeg(&mut r, &mut h, true);
         }
+        PhotoFormat::Gif => return 1,
         PhotoFormat::Png => {
             let _ = containers::png(&mut r, &mut h, true);
         }
@@ -279,16 +340,16 @@ pub fn exif_orientation(path: &Path) -> u16 {
 
 /// Probes a local photo's header using magic-byte sniffing first and extension fallback.
 pub fn probe(path: &Path) -> Photo {
-    probe_local(path, false).unwrap_or_default().0
+    probe_local(path, false).unwrap_or_default()
 }
 
 /// Reject conclusive damage before committing a local media open. Metadata
 /// queries and partial remote responses must still return all available fields.
-pub(crate) fn probe_for_open(path: &Path) -> anyhow::Result<(Photo, Option<FileVersion>)> {
+pub(crate) fn probe_for_open(path: &Path) -> anyhow::Result<Photo> {
     probe_local(path, true)
 }
 
-fn probe_local(path: &Path, opening: bool) -> anyhow::Result<(Photo, Option<FileVersion>)> {
+fn probe_local(path: &Path, opening: bool) -> anyhow::Result<Photo> {
     let file = File::open(path)?;
     let meta = file.metadata().ok();
     let file_len = meta.as_ref().map(std::fs::Metadata::len);
@@ -313,7 +374,10 @@ fn probe_local(path: &Path, opening: bool) -> anyhow::Result<(Photo, Option<File
     }
     let hint = path.file_name().and_then(|n| n.to_str());
     let Some(fmt) = signature.or_else(|| detect_photo_format(&[], hint)) else {
-        return Ok((Photo::default(), version));
+        return Ok(Photo {
+            version,
+            ..Photo::default()
+        });
     };
     let h = if fmt == PhotoFormat::Heif
         && let Some(len) = file_len
@@ -331,7 +395,10 @@ fn probe_local(path: &Path, opening: bool) -> anyhow::Result<(Photo, Option<File
     {
         anyhow::bail!("incomplete JPEG scan");
     }
-    Ok((finish_header(h, fmt), version))
+    Ok(Photo {
+        version,
+        ..finish_header(h, fmt)
+    })
 }
 
 /// Look only after the main SOS, never in an embedded thumbnail. Check
@@ -382,6 +449,28 @@ mod tests {
     fn media(rel: &str) -> Option<PathBuf> {
         let p = media_root().join(rel);
         p.exists().then_some(p)
+    }
+
+    #[test]
+    fn animation_probe_uses_container_flags_instead_of_the_filenames() {
+        let gif = probe_bytes(b"GIF89a\x10\0\x08\0", Some("renamed.png"));
+        assert_eq!(gif.size, Some((16, 8)));
+        assert!(gif.animation_candidate);
+        assert!(!probe_bytes(b"GIF87a\0\0\x08\0", None).animation_candidate);
+
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x10\0\0\0\x08\x08\x06\0\0\0\0\0\0\0";
+        assert!(!probe_bytes(png, Some("single.apng")).animation_candidate);
+        let control = b"\0\0\0\x08acTL\0\0\0\x02\0\0\0\0\0\0\0\0";
+        let animated = probe_bytes(&[&png[..], &control[..]].concat(), Some("animated.png"));
+        assert_eq!(animated.size, Some((16, 8)));
+        assert!(animated.animation_candidate);
+
+        let mut webp = *b"RIFF\x16\0\0\0WEBPVP8X\x0a\0\0\0\x10\0\0\0\x0f\0\0\x07\0\0";
+        assert!(!probe_bytes(&webp, Some("single.gif")).animation_candidate);
+        webp[20] |= 2;
+        let animated = probe_bytes(&webp, None);
+        assert!(animated.animation_candidate);
+        assert_eq!(animated.size, Some((16, 8)));
     }
 
     #[test]
@@ -453,10 +542,18 @@ mod tests {
 
     #[test]
     fn structured_mpv_options_and_mirror_math() {
+        use super::PhotoBackground;
         assert_eq!(
-            Photo::default().mpv_options(),
-            vec![("background", "color".into())]
+            Photo::default().mpv_options(PhotoBackground::default()),
+            vec![
+                ("background-color", "#000000".into()),
+                ("background", "color".into())
+            ]
         );
+        let tiles = Photo::default().mpv_options(PhotoBackground::Checker);
+        assert_eq!(tiles.last(), Some(&("background", "tiles".into())));
+        assert!(tiles.contains(&("background-tile-color-0", "#808080".into())));
+        assert!(tiles.contains(&("background-tile-color-1", "#C0C0C0".into())));
         let portrait = Photo {
             colour: Some(Colour {
                 primaries: "display-p3",
@@ -468,8 +565,9 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            portrait.mpv_options(),
+            portrait.mpv_options(PhotoBackground::Light),
             vec![
+                ("background-color", "#FFFFFF".into()),
                 ("background", "color".into()),
                 (
                     "vf",

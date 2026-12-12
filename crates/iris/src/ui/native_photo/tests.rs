@@ -127,6 +127,40 @@ fn cancel_while_a_reference_sharpens_allows_the_next_page_to_retry() {
 }
 
 #[test]
+fn animated_queue_starts_with_native_stills_disabled_and_never_reuses_a_frame() {
+    let album = Album::new("motion");
+    let animation = album.0.join("motion.gif");
+    {
+        let mut encoder =
+            image::codecs::gif::GifEncoder::new(File::create_new(&animation).unwrap());
+        for color in [[255, 0, 0, 255], [0, 255, 0, 255]] {
+            encoder
+                .encode_frame(image::Frame::new(image::RgbaImage::from_pixel(
+                    8,
+                    4,
+                    image::Rgba(color),
+                )))
+                .unwrap();
+        }
+    }
+    let still = album.add("still.png", 20);
+    let mut photos = NativePhotos::default();
+    let mut queue =
+        iris_core::player::prepare_queue(vec![animation.clone(), still.clone()]).unwrap();
+    let pending = photos.request(&animation);
+    let decoded = block_on(photos.request(&animation).decode_open(&queue, false)).unwrap();
+    assert!(decoded.frame.animated && decoded.frame.select(&mut queue));
+    photos.install((decoded.frame, false), true);
+    assert!(photos.request(&animation).cached.is_none());
+    photos.cancel();
+    assert!(block_on(pending.decode_open(&queue, true)).is_none());
+    photos.install(load(&photos, &still), true);
+    assert!(photos.cached.is_empty());
+    let prepared = iris_core::player::prepare(&still, None).unwrap();
+    assert!(block_on(photos.request(&still).decode_open(&prepared, false)).is_none());
+}
+
+#[test]
 fn a_hundred_superseded_requests_and_window_drop_fence_queued_decodes() {
     let album = Album::new("burst");
     let path = album.add("test.png", 7);
@@ -154,4 +188,34 @@ fn a_hundred_superseded_requests_and_window_drop_fence_queued_decodes() {
             assert!(job.await.is_none());
         }
     });
+}
+
+#[test]
+fn verified_previews_work_without_experimental_stills_but_never_accept_renamed_photos() {
+    let album = Album::new("previews");
+    let photos = NativePhotos::default();
+    for (name, source) in [("plain.jxl", (192, 128)), ("right.dng", (256, 384))] {
+        let path = album.0.join(name);
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/preview")
+            .join(name);
+        fs::copy(fixture, &path).unwrap();
+        let mut queue = iris_core::player::prepare_queue(vec![path.clone()]).unwrap();
+        let decoded = block_on(photos.request(&path).decode_open(&queue, false)).unwrap();
+        assert_eq!(decoded.frame.pixels.source, source);
+        assert!(!decoded.frame.animated);
+        assert!(decoded.frame.select(&mut queue));
+        assert!(!queue.select_preview((1, 1), 9, (1, 1)));
+        assert!(!queue.select_preview((2, 1), 6, (2, 1)));
+        assert!(decoded.frame.select(&mut queue));
+        fs::write(&path, b"damaged").unwrap();
+        assert!(block_on(photos.request(&path).decode_open(&queue, true)).is_none());
+    }
+    for name in ["fake.JXL", "fake.DNG", "fake.CR2", "fake.NEF", "fake.ARW"] {
+        let path = album.add(name, 100);
+        let mut item = iris_core::player::prepare(&path, None).unwrap();
+        assert!(block_on(photos.request(&path).decode_open(&item, true)).is_none());
+        assert!(platform::decode_thumbnail(&path, 64).is_none());
+        assert!(!item.select_native_photo((2, 1)));
+    }
 }

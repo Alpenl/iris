@@ -116,7 +116,7 @@ class Window:
 class VideoBenchmark(unittest.TestCase):
     def sample(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        data = dict(schema=b.SCHEMA, label="test", cases=["1080p60"], runs=1, hwdec="auto-safe",
+        data = dict(schema=b.SCHEMA, label="test", capture="own-window", cases=["1080p60"], runs=1, hwdec="auto-safe",
                     binary=dict(build="debug", arch="arm64", source_commit="a" * 40, sha256="b" * 64),
                     harness=dict.fromkeys(b.HARNESSES, "c" * 64), host={"test": True},
                     fixtures=dict.fromkeys(b.video.CASES, {"sha256": "d" * 64}), samples=[])

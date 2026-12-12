@@ -50,7 +50,7 @@ Root: HKCU; Subkey: "Software\Iris"; Flags: uninsdeletekeyifempty
 Root: HKCU; Subkey: "Software\Iris\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Iris"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Iris\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Iris media player"
 Root: HKCU; Subkey: "Software\Iris\Capabilities"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: "{app}\iris.exe,0"
-#define Extensions "mp4 m4v mkv mov webm avi ts m2ts flv wmv mpg mpeg jpg jpeg png webp gif heic heif avif tif tiff bmp mp3 flac wav m4a aac ogg opus alac aiff wma "
+#define Extensions "mp4 m4v mkv mov webm avi ts m2ts flv wmv mpg mpeg jpg jpeg png apng webp gif heic heif avif tif tiff bmp dng cr2 nef arw jxl mp3 flac wav m4a aac ogg opus alac aiff wma "
 #sub RegisterExtension
 Root: HKCU; Subkey: "Software\Classes\.{#Copy(Extensions, 1, Pos(" ", Extensions) - 1)}"; Flags: uninsdeletekeyifempty
 Root: HKCU; Subkey: "Software\Classes\.{#Copy(Extensions, 1, Pos(" ", Extensions) - 1)}\OpenWithProgids"; ValueType: string; ValueName: "Iris.Media"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty

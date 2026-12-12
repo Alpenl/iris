@@ -710,6 +710,83 @@ impl WindowShell {
     }
 }
 
+/// A preparation error does not replace the last good image. Keep its
+/// identity distinct from the selected file until a successful navigation.
+pub(super) fn photo_failure(
+    model: &Entity<WindowShell>,
+    t: ThemeTokens,
+    cx: &App,
+) -> Option<impl IntoElement> {
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let path = m.failed_photo_path()?;
+    let filename = path.file_name()?.to_string_lossy();
+    let position = m
+        .app
+        .selected_photo_index()
+        .map(|i| format!(" · {} / {}", i + 1, m.catalog().photo_paths().len()))
+        .unwrap_or_default();
+    let message = if m.playback().failed_photo().is_some()
+        && m.playback_view().kind() == Some(Kind::Photo)
+        && !m.playback_view().is_failed()
+    {
+        loc.pick(
+            "无法读取，仍显示上一张",
+            "Cannot read photo. Showing previous image",
+        )
+    } else {
+        loc.pick("无法读取照片", "Cannot read photo")
+    };
+    let retry = path.to_owned();
+    Some(
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(if m.show_minimal_top_bar() { 50. } else { 12. }))
+            .px(px(12.))
+            .flex()
+            .justify_center()
+            .child(
+                hstack(8.)
+                    .id("photo-open-error")
+                    .max_w_full()
+                    .min_w_0()
+                    .bg(t.card_bg)
+                    .rounded(t.radius_md)
+                    .border_1()
+                    .border_color(t.line)
+                    .px(px(12.))
+                    .py(px(8.))
+                    .text_color(t.text)
+                    .text_size(t.text_sm)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(ellipsis_text(format!("{message}{position}")))
+                            .child(ellipsis_text(filename.into_owned()).text_color(t.text_dim)),
+                    )
+                    .child(
+                        bordered_button("retry-photo", loc.pick("重试", "Retry"), false, t)
+                            .on_click(model_listener(model, move |this, _, _, cx| {
+                                this.open_path(&retry, cx)
+                            })),
+                    )
+                    .when(m.can_step_photo(1), |bar| {
+                        bar.child(
+                            bordered_button("skip-photo", loc.pick("下一张", "Next"), true, t)
+                                .on_click(model_listener(model, |this, _, _, cx| {
+                                    this.step_photo(1, cx);
+                                })),
+                        )
+                    }),
+            ),
+    )
+}
+
 pub(super) fn photo_filmstrip_window_len(avail_w: f32) -> usize {
     if !avail_w.is_finite() {
         return 0;
@@ -746,6 +823,9 @@ fn filmstrip_position(
         if mark.rating > 0 {
             hint.push_str(&format!(" · {}★", mark.rating));
         }
+        if mark.rejected {
+            hint.push_str(loc.pick(" · 已淘汰", " · Rejected"));
+        }
         if mark.color.is_some() {
             hint.push_str(" · ");
             hint.push_str(color_label_opt_name(loc, mark.color));
@@ -754,7 +834,7 @@ fn filmstrip_position(
     hint
 }
 
-fn filmstrip_mark(mark: &Annotations) -> gpui::Div {
+pub(super) fn filmstrip_mark(mark: &Annotations) -> gpui::Div {
     // Keep a single small, high-contrast corner over arbitrary image colours.
     hstack(2.)
         .absolute()
@@ -764,6 +844,9 @@ fn filmstrip_mark(mark: &Annotations) -> gpui::Div {
         .px(px(3.))
         .rounded(px(3.))
         .bg(gpui::rgba(0x0C0D11D9))
+        .when(mark.rejected, |badge| {
+            badge.child(icon_px(Icon::Close, px(10.), gpui::rgb(0xFF8578)))
+        })
         .when_some(mark.color, |badge, color| {
             badge.child(div().size(px(7.)).rounded_full().bg(label_swatch(color)))
         })
@@ -886,7 +969,7 @@ pub(super) fn render_photo_filmstrip(
                         let thumb = m.catalog_ui.thumbs.get(path);
                         let mark = marks
                             .and_then(|store| store.annotations(&MediaUri::from(path.as_path())))
-                            .filter(|a| a.rating != 0 || a.color.is_some());
+                            .filter(|a| a.rejected || a.rating != 0 || a.color.is_some());
                         let position = filmstrip_position(
                             start + offset + 1,
                             photos.len(),
@@ -920,7 +1003,7 @@ pub(super) fn render_photo_filmstrip(
                                     .playback()
                                     .pending_path()
                                     .or_else(|| this.playback_view().current());
-                                if selected != Some(p_open.as_path()) {
+                                if this.photo_open_failed() || selected != Some(p_open.as_path()) {
                                     this.open_path(&p_open, cx);
                                 }
                             }))
@@ -958,6 +1041,10 @@ mod filmstrip_tests {
         assert_eq!(hint(&mark, UiLocale::En), "3 / 15 · 4★ · Green");
         mark.rating = 0;
         assert_eq!(hint(&mark, UiLocale::ZhHans), "3 / 15 · 绿");
+        mark.color = None;
+        mark.rejected = true;
+        assert_eq!(hint(&mark, UiLocale::ZhHans), "3 / 15 · 已淘汰");
+        assert_eq!(hint(&mark, UiLocale::En), "3 / 15 · Rejected");
     }
 
     #[test]

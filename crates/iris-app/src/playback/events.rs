@@ -284,6 +284,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// Starts a direct remote HTTP/HTTPS load, immediately marking `loading_visible` true.
     pub fn begin_remote_load(&mut self) -> u64 {
         self.load_generation += 1;
+        self.failed_photo = None;
         self.pending_path = None;
         self.loading_visible = true;
         self.load_generation
@@ -292,6 +293,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// Starts an asynchronous plugin stream resolve, clearing `pending_path` and deferred subtitles.
     pub fn begin_plugin_resolve(&mut self) -> u64 {
         self.load_generation += 1;
+        self.failed_photo = None;
         self.pending_path = None;
         self.loading_visible = true;
         self.pending_subtitles.clear();
@@ -336,6 +338,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// Commits a synchronous media open (e.g. admitted plugin `ScopedPlayback`), advancing
     /// `load_generation` and carrying forward any matching `PendingSubtitles`.
     pub fn commit_media_open_generation(&mut self) -> u64 {
+        self.failed_photo = None;
         self.pending_path = None;
         let prev = self.load_generation;
         self.load_generation += 1;
@@ -348,6 +351,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// when a new media open succeeds.
     pub fn on_media_open_succeeded(&mut self, photo_default: PhotoDefault) {
         self.forget_folder_skip();
+        self.failed_photo = None;
         self.pending_photo_actual =
             self.session.kind() == Some(Kind::Photo) && photo_default == PhotoDefault::Actual;
         self.cached_stats = None;

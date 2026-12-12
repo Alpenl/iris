@@ -265,6 +265,7 @@ impl WindowShell {
             return true;
         }
         let handle = match drag.target {
+            ScrollbarTarget::Gallery => &self.catalog_ui.gallery.scroll,
             ScrollbarTarget::Files => &self.catalog_ui.dir_scroll,
             ScrollbarTarget::Queue => &self.catalog_ui.queue_scroll,
         };
@@ -360,7 +361,11 @@ impl WindowShell {
         let handled = match layer {
             RootNavLayer::Blocked | RootNavLayer::Palette => false,
             RootNavLayer::Workspace => {
-                self.sidebar_kb_nav_active() && self.handle_sidebar_workspace_key(key, window, cx)
+                if self.sidebar_kb_nav_active() {
+                    self.handle_sidebar_workspace_key(key, window, cx)
+                } else {
+                    self.gallery_key(key, cx)
+                }
             }
             RootNavLayer::HostConsent if key == "enter" => {
                 self.approve_host_consent(window, cx);

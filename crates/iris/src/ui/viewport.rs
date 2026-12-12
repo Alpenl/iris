@@ -320,9 +320,18 @@ impl WindowShell {
         !self.active().image.zoomed()
     }
 
+    pub(super) fn photo_view_at_width(&self) -> Option<ImageView> {
+        if self.gallery_open() || self.photo_open_failed() || !self.photo_ready() {
+            return None;
+        }
+        let (viewport, media) = self.image_geometry();
+        ImageView::fit_photo_width(viewport, media)
+    }
+
     pub(super) fn photo_at_actual_size(&self, scale_factor: f64) -> bool {
         let (viewport, media) = self.image_geometry();
         !self.photo_fits_window()
+            && !self.active().image.fits_width()
             && self
                 .active()
                 .image
@@ -522,6 +531,17 @@ impl WindowShell {
             },
             self.input_context(),
         ) {
+            // Only the plain photo wheel scrolls in width mode. Modified
+            // wheel bindings, pinch gestures and ordinary fit keep zooming.
+            Some(PointerCommand::Zoom(_))
+                if !ctrl && !shift && self.active().image.fits_width() =>
+            {
+                let (viewport, media) = self.image_geometry();
+                let previous = self.active().image;
+                self.active_mut().image.pan_by([0., raw_y], viewport, media);
+                self.apply_image_change(previous, cx);
+                cx.stop_propagation();
+            }
             Some(PointerCommand::Zoom(delta)) => {
                 let scale = if ev.delta.precise() { 0.45 } else { 1.0 };
                 self.zoom_at(delta * scale, Some(ev.position), cx);
@@ -927,6 +947,18 @@ pub(in crate::ui) fn render_viewport(
         && !media_failed
         && session.state().loaded
         && matches!(kind, Some(Kind::Video | Kind::Photo));
+    let handing_off = has_visual_surface
+        && kind == Some(Kind::Photo)
+        && session.native_photo_rotation().is_none()
+        && vp
+            .video
+            .borrow()
+            .as_ref()
+            .is_some_and(|video| video.awaiting_photo_present());
+    if handing_off {
+        window.request_animation_frame();
+    }
+    let has_visual_surface = has_visual_surface && !handing_off;
     #[cfg(any(debug_assertions, feature = "devtools"))]
     m.chrome
         .render
@@ -938,11 +970,37 @@ pub(in crate::ui) fn render_viewport(
         vp.video.borrow_mut().as_mut().is_some_and(|video| {
             video.set_loading_cover((!has_visual_surface).then_some(t.window_bg))
         });
+    // A same-size mpv still can finish under the previous CA transaction.
+    // After GPUI exposes this load, let the render worker present the retained
+    // frame once more. A later selection must not wake video or native photos.
+    if native_cover
+        && has_visual_surface
+        && kind == Some(Kind::Photo)
+        && session.native_photo_rotation().is_none()
+        && m.photo_ready()
+        && m.chrome.render.claim_still_redraw()
+    {
+        let generation = m.playback().load_generation();
+        let weak = model.downgrade();
+        window.on_next_frame(move |_, cx| {
+            let Some(model) = weak.upgrade() else { return };
+            let m = model.read(cx);
+            if generation == m.playback().load_generation()
+                && m.photo_ready()
+                && m.playback_view().native_photo_rotation().is_none()
+                && let Some(video) = m.active().video.borrow().as_ref()
+            {
+                video.request_redraw();
+            }
+        });
+    }
     let is_visual_zoomed =
         !media_failed && matches!(kind, Some(Kind::Photo | Kind::Video)) && m.image_can_pan();
     let panning = vp.drag_origin.is_some();
     let show_empty =
         !has_media && m.playback().pending_path().is_none() && !m.playback().loading_visible();
+    let failed_photo = m.photo_open_failed() && !m.media_load_pending();
+    let gallery = m.gallery_open();
     let show_filmstrip = m.photo_filmstrip_visible();
     let dir_side = m.settings().directory_side;
     let info_open = m.overlays.info_open;
@@ -952,15 +1010,22 @@ pub(in crate::ui) fn render_viewport(
     let bottom_drawer_open = sidebar_layout.is_bottom_drawer() && dir_popup_open;
     let focus = m.focus.clone();
 
-    let kc = build_viewport_key_context_with_sidebar_modes(
+    let mut kc = build_viewport_key_context_with_sidebar_modes(
         m.has_blocking_overlay(),
-        dir_popup_open,
+        dir_popup_open || gallery,
         m.sidebar_kb_nav_active(),
         m.sidebar_grid_nav_active(),
         m.text_inputs.is_any_focused(window),
-        kind,
+        if failed_photo {
+            Some(Kind::Photo)
+        } else {
+            kind
+        },
         vp.image.zoomed(),
     );
+    if gallery {
+        kc.add("PhotoGallery");
+    }
 
     let show_top_bar = m.show_minimal_top_bar();
     let fs_chip_data = m
@@ -1040,8 +1105,7 @@ pub(in crate::ui) fn render_viewport(
         .when(show_empty, |d| {
             d.child(super::viewport_cards::render_empty_state(model, t, cx))
         })
-        .when(m.photo_preview_only(), |d| {
-            let loc = m.ui_locale();
+        .when_some(m.photo_preview_label(), |d, label| {
             d.child(
                 div()
                     .absolute()
@@ -1053,7 +1117,7 @@ pub(in crate::ui) fn render_viewport(
                     .bg(t.overlay)
                     .text_color(t.text)
                     .text_size(t.text_sm)
-                    .child(loc.pick("预览分辨率", "Preview resolution")),
+                    .child(label),
             )
         })
         .when_some(m.photos.labels(), |d, names| {
@@ -1109,13 +1173,19 @@ pub(in crate::ui) fn render_viewport(
         .children(super::plugin_runtime::overlay::render_timed_overlay(
             model, window, cx,
         ))
+        .when(failed_photo && !gallery, |d| {
+            d.children(super::viewport_cards::photo_failure(model, t, cx))
+        })
+        .when(gallery, |d| {
+            d.child(super::photo_gallery::render(model, window, t, cx))
+        })
         .when(show_top_bar, |d| {
             d.child(super::titlebar::render_minimal_top_bar(model, window, cx))
         })
         .when_some(fs_chip_data, |d, (name, info)| {
             d.child(fullscreen_name_chip(name, info, dir_side, t, cx))
         })
-        .when(info_open && has_media, |d| {
+        .when(info_open && has_media && !gallery && !failed_photo, |d| {
             d.child(super::info::render_info_overlay(
                 model, fullscreen, window, cx,
             ))
@@ -1169,7 +1239,7 @@ pub(in crate::ui) fn render_viewport(
             },
         )
         .when(
-            floating_dock && chrome_visible && !bottom_drawer_open,
+            floating_dock && chrome_visible && !bottom_drawer_open && !gallery,
             |d| {
                 d.child(floating_dock_bar(
                     floating_geom,

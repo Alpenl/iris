@@ -12,6 +12,7 @@ mod photo_filter;
 mod photo_prefetch;
 mod playlist;
 mod sync;
+mod taken;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -24,7 +25,7 @@ pub use iris_core::catalog::QueueOrder;
 use iris_core::catalog::{
     CatalogItem, LocalDirectory, MediaFilter, PlayQueue, QueueItem, SidebarMode,
 };
-use iris_core::library::{ScanResult, SortBy, SortOrder};
+use iris_core::library::{SortBy, SortOrder};
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 use iris_core::store::{QueueStore, Store};
@@ -50,6 +51,7 @@ pub use playlist::{
 pub use sync::{
     CompletedFavoriteScan, FavoriteScanJob, LocalRefreshTicket, fav_uri_to_catalog_item,
 };
+pub use taken::{CaptureSortJob, CompletedCaptureSort};
 
 use persistence::StoreFlushState;
 use sync::{BuiltRowsKey, BuiltSourceBase, BuiltSourceKey, CatalogItemSlot};
@@ -144,7 +146,7 @@ pub struct CatalogController {
     sidebar_mode: SidebarMode,
     sidebar_mode_explicit: bool,
     active_source: ActiveSource,
-    local_dir: LocalDirectory,
+    local_dir: Arc<LocalDirectory>,
     filter: MediaFilter,
     photo_filter: PhotoFilter,
     sort_by: SortBy,
@@ -163,6 +165,7 @@ pub struct CatalogController {
     playable_count: usize,
     current_playable_number: Option<usize>,
     sorted_source_items: Vec<CatalogItem>,
+    capture_sort: taken::CaptureSort,
     local_source_rev: u64,
     built_source_base: Option<BuiltSourceBase>,
     built_source_key: Option<BuiltSourceKey>,
@@ -227,7 +230,7 @@ impl CatalogController {
             sidebar_mode,
             sidebar_mode_explicit: false,
             active_source: ActiveSource::Local,
-            local_dir: LocalDirectory::default(),
+            local_dir: Arc::default(),
             filter: MediaFilter::All,
             photo_filter: PhotoFilter::default(),
             sort_by,
@@ -246,6 +249,7 @@ impl CatalogController {
             playable_count: 0,
             current_playable_number: None,
             sorted_source_items: Vec::new(),
+            capture_sort: Default::default(),
             local_source_rev: 0,
             built_source_base: None,
             built_source_key: None,
@@ -458,21 +462,13 @@ impl CatalogController {
         self.dir_generation
     }
 
-    /// Re-Use cached `LocalDirectory` entries when opening another file in the same folder,
-    /// avoiding redundant directory `stat` storms on slow SMB/UNC network shares.
-    pub fn cached_parent_scan(&self, path: &Path) -> Option<(PathBuf, ScanResult)> {
+    /// Share the immutable listing across sibling opens. A refresh publishes a
+    /// new snapshot, so no UI-thread copying or network scan is needed here.
+    pub fn cached_parent_scan(&self, path: &Path) -> Option<Arc<LocalDirectory>> {
         self.local_dir
             .folder()
             .filter(|folder| path.parent() == Some(*folder))
-            .map(|folder| {
-                (
-                    folder.to_path_buf(),
-                    ScanResult {
-                        entries: self.local_dir.entries().to_vec(),
-                        subfolders: self.local_dir.subfolders().to_vec(),
-                    },
-                )
-            })
+            .map(|_| Arc::clone(&self.local_dir))
     }
 
     /// Reloads bookmarks (`locations.json`), `Store` (`records.tsv`/`recent.tsv`/annotations),

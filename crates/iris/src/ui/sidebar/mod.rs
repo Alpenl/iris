@@ -169,17 +169,30 @@ fn files_action_bar(
                 SortBy::Name => loc.pick("名称", "Name"),
                 SortBy::Modified => loc.pick("修改时间", "Modified"),
                 SortBy::Size => loc.pick("文件大小", "Size"),
+                SortBy::DateTaken => loc.pick("拍摄时间", "Date taken"),
             };
             let sort_order_label = match order {
                 SortOrder::Asc => loc.pick("升序", "Asc"),
                 SortOrder::Desc => loc.pick("降序", "Desc"),
             };
+            let note = if by == SortBy::DateTaken {
+                if m.catalog_ui.capture_sort.is_some() {
+                    loc.pick(" · 正在读取本地照片", " · Reading local photos")
+                } else {
+                    loc.pick(
+                        " · 仅本地目录，缺失时间排末，队列不变",
+                        " · Local folders only, undated last, queue unchanged",
+                    )
+                }
+            } else {
+                ""
+            };
             match loc {
                 UiLocale::ZhHans => {
-                    format!("排序：按{sort_by_label} · {sort_order_label}（点击切换）")
+                    format!("排序：按{sort_by_label} · {sort_order_label}{note}（点击切换）")
                 }
                 UiLocale::En => {
-                    format!("Sort: {sort_by_label} · {sort_order_label} (click to cycle)")
+                    format!("Sort: {sort_by_label} · {sort_order_label}{note} (click to cycle)")
                 }
             }
         }
@@ -190,6 +203,11 @@ fn files_action_bar(
             )
             .to_string(),
     };
+    let sort_button = compact_icon_button("sb-sort", Icon::Sort, sort_active, true, t)
+        .tooltip(tip(sort_tip, None))
+        .on_click(model_listener(model, |this, _, _, cx| this.cycle_sort(cx)));
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let sort_button = super::controls::anchor_wrap(m.chrome.probes.photo_sort.clone(), sort_button);
     let is_bookmarked = m.catalog().current_location_bookmark_id().is_some();
     let comfortable_rows = m.settings().sidebar_row_density.is_comfortable();
     let folder_menu_open = matches!(
@@ -275,11 +293,7 @@ fn files_action_bar(
                                 this.toggle_search(&super::actions::ToggleSearch, w, cx);
                             })),
                     )
-                    .child(
-                        compact_icon_button("sb-sort", Icon::Sort, sort_active, true, t)
-                            .tooltip(tip(sort_tip, None))
-                            .on_click(model_listener(model, |this, _, _, cx| this.cycle_sort(cx))),
-                    )
+                    .child(sort_button)
                     .child(
                         compact_icon_button(
                             ("sb-density", usize::from(comfortable_rows)),

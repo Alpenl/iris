@@ -3,7 +3,13 @@
 
 mod file_associations;
 mod photo;
-pub(crate) use photo::{PhotoPixels, decode_photo, forecast_bytes as photo_forecast_bytes};
+pub(crate) mod photo_transfer;
+mod preview;
+pub(crate) use photo::{
+    Charge as PhotoCharge, PhotoPixels, decode_photo, forecast_bytes as photo_forecast_bytes,
+    photo_from_rgba,
+};
+pub(crate) use preview::{PreviewInfo, decode_preview};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
@@ -13,6 +19,8 @@ mod windows;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SyntheticMouse {
     Move,
+    /// Signed vertical wheel notches. Positive values scroll up.
+    Wheel(i16),
     Click,
     DoubleClick,
     RightClick,
@@ -38,7 +46,7 @@ pub(crate) use macos::{
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{snapshot_window, synth_mouse, window_visibility};
+pub(crate) use macos::{snapshot_backend, snapshot_window, synth_mouse, window_visibility};
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{
     MediaKeyBridge, PinchMonitor, SleepPreventer, active_display_bounds, begin_window_drag,
@@ -50,7 +58,21 @@ pub(crate) use windows::{
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[cfg(target_os = "windows")]
-pub(crate) use windows::{snapshot_window, synth_mouse, window_visibility};
+pub(crate) use windows::{synth_mouse, window_visibility};
+
+#[cfg(all(target_os = "windows", any(debug_assertions, feature = "devtools")))]
+pub(crate) fn snapshot_backend() -> &'static str {
+    "desktop-rectangle"
+}
+
+#[cfg(all(target_os = "windows", any(debug_assertions, feature = "devtools")))]
+pub(crate) fn snapshot_window(
+    window: &gpui::Window,
+    path: &Path,
+    reply: fn(&Path, anyhow::Result<()>),
+) {
+    reply(path, windows::snapshot_window(window, path));
+}
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -347,6 +369,9 @@ pub(crate) fn default_screenshot_dir() -> PathBuf {
 /// Decodes a compact straight-BGRA `RenderImage` thumbnail entirely in memory.
 pub(crate) fn decode_thumbnail(path: &Path, max_dim: u32) -> Option<Arc<RenderImage>> {
     let max_dim = max_dim.clamp(1, 2048);
+    if iris_core::photo::is_preview_format(path) {
+        return preview::thumbnail(path, max_dim);
+    }
     #[cfg(target_os = "macos")]
     if let Some(img) = macos::decode_thumbnail_imageio(path, max_dim) {
         return Some(img);
@@ -419,17 +444,7 @@ pub(crate) fn decode_remote_thumbnail(bytes: &[u8]) -> Option<Arc<RenderImage>> 
     ) {
         return None;
     }
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(64 << 20);
-    limits.max_image_width = Some(4096);
-    limits.max_image_height = Some(4096);
-    reader.limits(limits.clone());
-    let mut decoder = reader.into_decoder().ok()?;
-    limits.reserve(decoder.total_bytes()).ok()?;
-    decoder.set_limits(limits).ok()?;
-    let orientation = decoder.orientation().ok()?;
-    let decoded = image::DynamicImage::from_decoder(decoder).ok()?;
+    let (decoded, orientation) = decode_image_bytes(bytes, format, 4096, 64 << 20)?;
     // Downscale into the square 160×160 box BEFORE rotating/flipping so EXIF-oriented
     // high-res images rotate at most 25.6K pixels instead of up to 16M pixels.
     let mut thumb = decoded.thumbnail(160, 160);
@@ -439,6 +454,92 @@ pub(crate) fn decode_remote_thumbnail(bytes: &[u8]) -> Option<Arc<RenderImage>> 
         pixel.swap(0, 2);
     }
     Some(Arc::new(RenderImage::new([image::Frame::new(rgba)])))
+}
+
+#[derive(Default)]
+struct WebpMetadata {
+    exif: std::ops::Range<usize>,
+    has_icc: bool,
+}
+
+/// image 0.25 does not pass allocation limits to image-webp's metadata
+/// readers. Inspect only top-level RIFF headers, without copying payloads or
+/// trusting VP8X flags. Use the same caps as iris-core's WebP header probe.
+fn webp_metadata(
+    mut input: impl std::io::Read + std::io::Seek,
+    length: u64,
+) -> Option<WebpMetadata> {
+    let mut header = [0; 12];
+    input.read_exact(&mut header).ok()?;
+    let end = 8 + u64::from(u32::from_le_bytes(header[4..8].try_into().ok()?));
+    if &header[..4] != b"RIFF" || &header[8..] != b"WEBP" || end != length {
+        return None;
+    }
+    let mut meta = WebpMetadata::default();
+    let mut pos = 12;
+    for _ in 0..4096 {
+        if pos + 8 > end {
+            break;
+        }
+        let mut chunk = [0; 8];
+        input.read_exact(&mut chunk).ok()?;
+        let n = u64::from(u32::from_le_bytes(chunk[4..].try_into().ok()?));
+        let start = pos + 8;
+        pos = start + n + (n & 1);
+        if pos > end {
+            return None;
+        }
+        match &chunk[..4] {
+            b"EXIF" if n > 1 << 20 => return None,
+            b"EXIF" if meta.exif.is_empty() => {
+                meta.exif = usize::try_from(start).ok()?..usize::try_from(start + n).ok()?;
+            }
+            b"ICCP" if n > 4 << 20 => return None,
+            b"ICCP" => meta.has_icc = true,
+            _ => {}
+        }
+        input.seek_relative((pos - start) as i64).ok()?;
+    }
+    (pos == end).then_some(meta)
+}
+
+fn decode_image_bytes(
+    bytes: &[u8],
+    format: image::ImageFormat,
+    max_dim: u32,
+    max_bytes: u64,
+) -> Option<(image::DynamicImage, image::metadata::Orientation)> {
+    use image::metadata::Orientation;
+    use std::io::Cursor;
+    let webp = if format == image::ImageFormat::WebP {
+        Some(webp_metadata(Cursor::new(bytes), bytes.len() as u64)?)
+    } else {
+        None
+    };
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(max_dim);
+    limits.max_image_height = Some(max_dim);
+    limits.max_alloc = Some(max_bytes);
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    if !valid_thumbnail_source(w.into(), h.into()) || u64::from(w) * u64::from(h) * 4 > max_bytes {
+        return None;
+    }
+    limits.reserve(decoder.total_bytes()).ok()?;
+    decoder.set_limits(limits).ok()?;
+    let orientation = if let Some(meta) = webp {
+        let data = bytes.get(meta.exif)?;
+        let tiff = data.strip_prefix(b"Exif\0\0").unwrap_or(data);
+        Orientation::from_exif_chunk(tiff).unwrap_or(Orientation::NoTransforms)
+    } else {
+        decoder.orientation().ok()?
+    };
+    Some((
+        image::DynamicImage::from_decoder(decoder).ok()?,
+        orientation,
+    ))
 }
 
 pub(crate) fn apply_exif_orientation(
@@ -595,6 +696,39 @@ mod tests {
                 assert!((got_cli_h - desired.3).abs() <= 1.0, "scale={scale} h");
             }
         }
+    }
+
+    #[test]
+    fn webp_metadata_bounds_declared_lengths_and_skips_payloads() {
+        use std::io::Cursor;
+
+        // Model sparse input with just the headers. Seeking over the payload
+        // succeeds, but any attempt to read its contents would hit EOF.
+        for (tag, limit) in [(b"EXIF", 1u32 << 20), (b"ICCP", 4u32 << 20)] {
+            let header = |size: u32| {
+                let mut data = *b"RIFF\0\0\0\0WEBP....\0\0\0\0";
+                let length = 20 + size + (size & 1);
+                data[4..8].copy_from_slice(&(length - 8).to_le_bytes());
+                data[12..16].copy_from_slice(tag);
+                data[16..20].copy_from_slice(&size.to_le_bytes());
+                (Cursor::new(data), u64::from(length))
+            };
+            let (source, length) = header(limit);
+            let meta = super::webp_metadata(source.clone(), length).unwrap();
+            assert_eq!(meta.has_icc, tag == b"ICCP");
+            assert_eq!(
+                meta.exif.len(),
+                if tag == b"EXIF" { limit as usize } else { 0 }
+            );
+            assert!(super::webp_metadata(source, length - 1).is_none());
+            let (source, length) = header(limit + 1);
+            assert!(super::webp_metadata(source, length).is_none());
+        }
+        let mut truncated = *b"RIFF\x0c\0\0\0WEBPEXIF\xff\xff\xff\xff";
+        assert!(super::webp_metadata(Cursor::new(truncated), 20).is_none());
+        truncated[16..].copy_from_slice(&1u32.to_le_bytes());
+        truncated[4] = 13;
+        assert!(super::webp_metadata(Cursor::new(truncated), 21).is_none()); // Missing pad.
     }
 
     #[test]

@@ -648,6 +648,7 @@ impl<S: SessionPort> AppModel<S> {
     pub fn can_access_photo_annotations(&self) -> bool {
         let player = self.playback.session();
         player.kind() == Some(Kind::Photo)
+            && self.playback.failed_photo().is_none()
             && !self.settings().privacy_mode
             && player.may_share_current_identity()
     }
@@ -657,9 +658,15 @@ impl<S: SessionPort> AppModel<S> {
         edit: Option<AnnotationEdit>,
     ) -> Result<Option<PendingHostAnnotation>, PluginBatchOutcome> {
         let player = self.playback.session();
-        if player.kind() == Some(Kind::Photo) {
+        let rejecting = matches!(edit, Some(AnnotationEdit::Rejected { .. }));
+        if player.kind() == Some(Kind::Photo) || rejecting {
             let loc = self.plugins.locale();
-            let unavailable = if !self.can_access_photo_annotations() {
+            let allowed = if rejecting {
+                self.can_cull_photos()
+            } else {
+                self.can_access_photo_annotations()
+            };
+            let unavailable = if !allowed {
                 if edit.is_none() {
                     return Ok(None);
                 }

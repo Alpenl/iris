@@ -2,6 +2,7 @@
 //! same-user named pipe helpers.
 
 mod photo;
+pub(super) mod photo_transfer;
 pub(crate) use photo::{PhotoPixels, decode_photo};
 
 use std::collections::HashMap;
@@ -1049,6 +1050,29 @@ pub(crate) fn synth_mouse(
         }
         match action {
             SyntheticMouse::Move => true,
+            SyntheticMouse::Wheel(ticks) => {
+                // WM_MOUSEWHEEL alone takes screen coordinates. GPUI converts
+                // them back to client space before hit testing the viewport.
+                let mut p = POINT {
+                    x: (x * scale) as i32,
+                    y: (y * scale) as i32,
+                };
+                if !ClientToScreen(hwnd, &mut p).as_bool()
+                    || i16::try_from(p.x).is_err()
+                    || i16::try_from(p.y).is_err()
+                {
+                    return false;
+                }
+                let screen = LPARAM((((p.y & 0xffff) << 16) | (p.x & 0xffff)) as isize);
+                let delta = (i32::from(ticks) * WHEEL_DELTA as i32) as u16;
+                PostMessageW(
+                    Some(hwnd),
+                    WM_MOUSEWHEEL,
+                    WPARAM(usize::from(delta) << 16),
+                    screen,
+                )
+                .is_ok()
+            }
             SyntheticMouse::DragStart => post(WM_LBUTTONDOWN, 1),
             SyntheticMouse::DragMove => post(WM_MOUSEMOVE, 1), // MK_LBUTTON
             SyntheticMouse::DragEnd => post(WM_LBUTTONUP, 0),
@@ -1447,7 +1471,23 @@ pub(crate) fn snapshot_window(window: &gpui::Window, path: &Path) -> anyhow::Res
             p.swap(0, 2);
             p[3] = 255;
         }
-        image::save_buffer(path, &pixels, w as u32, h as u32, image::ColorType::Rgba8)?;
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+        {
+            // A debug-build PNG filter pass can outlast an animation frame.
+            // The harness discards these files after sampling the pixels.
+            let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+            let mut encoder = png::Encoder::new(file, w as u32, h as u32);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::NoCompression);
+            let mut writer = encoder.write_header()?;
+            writer.write_image_data(&pixels)?;
+            writer.finish()?;
+        } else {
+            image::save_buffer(path, &pixels, w as u32, h as u32, image::ColorType::Rgba8)?;
+        }
     }
     Ok(())
 }

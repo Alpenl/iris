@@ -65,7 +65,9 @@ unsafe extern "C" {
 }
 
 #[link(name = "QuartzCore", kind = "framework")]
-unsafe extern "C" {}
+unsafe extern "C" {
+    static kCAFilterNearest: id;
+}
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -654,23 +656,27 @@ impl VideoSurfaceBackend for MacVideoSurface {
                 }
             }
             for (i, plane) in planes.iter().enumerate() {
-                if i == self.photos.len() {
+                let creating = i == self.photos.len();
+                if creating {
                     let panel: id = msg_send![class!(CALayer), layer];
+                    let background: id = msg_send![class!(CALayer), layer];
                     let image: id = msg_send![class!(CALayer), layer];
                     let black: id = msg_send![class!(NSColor), blackColor];
                     let color: id = msg_send![black, CGColor];
                     let _: () = msg_send![panel, setBackgroundColor: color];
                     let _: () = msg_send![panel, setMasksToBounds: YES];
+                    let _: () = msg_send![background, setMagnificationFilter: kCAFilterNearest];
+                    let _: () = msg_send![panel, addSublayer: background];
                     let _: () = msg_send![panel, addSublayer: image];
                     let _: () = msg_send![self.layer, addSublayer: panel];
                     self.photos.push(PhotoLayer {
                         panel,
+                        background,
                         image,
                         plane: plane.clone(),
                     });
                 }
                 let slot = &mut self.photos[i];
-                slot.plane = plane.clone();
                 let bounds: NSRect = msg_send![self.layer, bounds];
                 let clip = plane.clip;
                 let rect = plane.rect;
@@ -679,6 +685,33 @@ impl VideoSurfaceBackend for MacVideoSurface {
                     NSSize::new(clip.w, clip.h),
                 );
                 let _: () = msg_send![slot.panel, setFrame: frame];
+                if creating
+                    || slot.plane.clip != clip
+                    || slot.plane.rect != rect
+                    || !slot.plane.same_background(plane)
+                {
+                    if let Some((texture, visible, side)) = plane.background_layout() {
+                        let frame = NSRect::new(
+                            NSPoint::new(
+                                visible.x - clip.x,
+                                clip.h - (visible.y - clip.y) - visible.h,
+                            ),
+                            NSSize::new(visible.w, visible.h),
+                        );
+                        let crop_size = if texture.size == (1, 1) {
+                            NSSize::new(1., 1.)
+                        } else {
+                            NSSize::new(visible.w / side, visible.h / side)
+                        };
+                        let crop = NSRect::new(NSPoint::new(0., 0.), crop_size);
+                        let _: () = msg_send![slot.background, setFrame: frame];
+                        let _: () = msg_send![slot.background, setContentsRect: crop];
+                        let _: () =
+                            msg_send![slot.background, setContents: texture.cg_image() as id];
+                    } else {
+                        let _: () = msg_send![slot.background, setContents: nil];
+                    }
+                }
                 let size = if plane.orientation.is_axis_swapped() {
                     NSSize::new(rect.h, rect.w)
                 } else {
@@ -692,7 +725,10 @@ impl VideoSurfaceBackend for MacVideoSurface {
                     msg_send![slot.image, setBounds: NSRect::new(NSPoint::new(0., 0.), size)];
                 let _: () = msg_send![slot.image, setPosition: center];
                 let _: () = msg_send![slot.image, setTransform: photo_transform(plane.orientation)];
-                let _: () = msg_send![slot.image, setContents: plane.pixels.cg_image() as id];
+                if creating || !Arc::ptr_eq(&slot.plane.pixels, &plane.pixels) {
+                    let _: () = msg_send![slot.image, setContents: plane.pixels.cg_image() as id];
+                }
+                slot.plane = plane.clone();
             }
             let _: () = msg_send![class!(CATransaction), commit];
         }
@@ -800,6 +836,7 @@ impl VideoSurfaceBackend for MacVideoSurface {
 
 struct PhotoLayer {
     panel: id,
+    background: id,
     image: id,
     plane: PhotoPlane,
 }

@@ -1088,7 +1088,12 @@ mod tests {
             ScreenshotFormat::Jpg,
             ScreenshotFormat::Webp,
         ]);
-        written(&[SortBy::Name, SortBy::Modified, SortBy::Size]);
+        written(&[
+            SortBy::Name,
+            SortBy::Modified,
+            SortBy::Size,
+            SortBy::DateTaken,
+        ]);
         written(&[SortOrder::Asc, SortOrder::Desc]);
         written(&[
             AutoUpdateMode::AutoDownload,

@@ -92,6 +92,41 @@ fn thumb_cache_enforces_concurrency_and_lru_eviction() {
 }
 
 #[test]
+fn gallery_pins_a_large_viewport_and_reuses_overlap_before_shrinking_back() {
+    let mut cache = ThumbCache::default();
+    let screen = MAX_THUMB_CACHE + 32;
+    let paths: Vec<_> = (0..=screen)
+        .map(|i| PathBuf::from(format!("{i}.jpg")))
+        .collect();
+    cache.enqueue_window(paths[..screen].to_vec());
+    loop {
+        let batch = cache.pop_next_batch();
+        if batch.is_empty() {
+            break;
+        }
+        assert!(batch.len() <= MAX_THUMB_CONCURRENT);
+        for (job, path) in batch {
+            assert!(cache.finish(job, path, Some(dummy_img())));
+        }
+    }
+    assert!(paths[..screen].iter().all(|p| cache.get(p).is_some()));
+    cache.enqueue_window(paths[1..].to_vec());
+    let batch = cache.pop_next_batch();
+    assert_eq!(batch.len(), 1);
+    for (job, path) in batch {
+        assert!(cache.finish(job, path, Some(dummy_img())));
+    }
+    assert!(cache.get(&paths[0]).is_none());
+    assert!(paths[1..].iter().all(|p| cache.get(p).is_some()));
+    cache.enqueue_window(vec![paths[1].clone()]);
+    assert!(cache.get(&paths[1]).is_some());
+    assert_eq!(
+        paths.iter().filter(|p| cache.get(p).is_some()).count(),
+        MAX_THUMB_CACHE
+    );
+}
+
+#[test]
 fn thumb_cache_reuses_the_same_request_across_consecutive_windows() {
     let mut cache = ThumbCache::default();
     let path = PathBuf::from("/p/a.jpg");
@@ -106,7 +141,9 @@ fn thumb_cache_reuses_the_same_request_across_consecutive_windows() {
 
 #[test]
 fn photo_ratings_only_dispatch_in_an_unblocked_photo_viewport() {
-    use super::actions::{RatePhoto, RedoPhotoMark, UndoPhotoMark, runtime_bindings};
+    use super::actions::{
+        RatePhoto, RedoPhotoMark, TogglePhotoRejection, UndoPhotoMark, runtime_bindings,
+    };
     use super::viewport::build_viewport_key_context;
     use gpui::Action;
     use iris_core::keymap::{Keymap, KeymapScheme, PHOTO_RATING_ACTIONS};
@@ -138,6 +175,7 @@ fn photo_ratings_only_dispatch_in_an_unblocked_photo_viewport() {
         }
         verify(&UndoPhotoMark, "photo_undo");
         verify(&RedoPhotoMark, "photo_redo");
+        verify(&TogglePhotoRejection, "photo_reject");
     }
 }
 

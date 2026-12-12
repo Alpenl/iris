@@ -312,6 +312,8 @@ pub(super) struct LayoutProbes {
     pub(super) photo_buttons: PhotoButtonProbes,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) retry_settings: Rc<Cell<Option<Bounds<Pixels>>>>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) photo_sort: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) vol_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) dock_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) sidebar_bottom_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -361,6 +363,7 @@ impl LayoutProbes {
             self.directory_covers.borrow_mut().clear();
             self.photo_buttons.borrow_mut().clear();
             self.retry_settings.set(None);
+            self.photo_sort.set(None);
             self.toolbar_buttons.borrow_mut().clear();
             self.toolbar_overflow_buttons.borrow_mut().clear();
         }
@@ -470,10 +473,13 @@ pub(in crate::ui) struct RenderThrottleState {
     last_cache_tick: Instant,
     last_bar_tick: Instant,
     render_count: Cell<u64>,
+    still_scheduled: Cell<bool>,
     /// Last GPUI scene's generation and whether it left the media surface exposed.
     /// This records the scene decision, not a presentation acknowledgment.
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) viewport_scene: Cell<Option<(u64, bool)>>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) context_menu_scene: Cell<bool>,
 }
 
 impl RenderThrottleState {
@@ -485,8 +491,11 @@ impl RenderThrottleState {
             last_cache_tick: now,
             last_bar_tick: now,
             render_count: Cell::new(0),
+            still_scheduled: Cell::new(false),
             #[cfg(any(debug_assertions, feature = "devtools"))]
             viewport_scene: Cell::new(None),
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            context_menu_scene: Cell::new(false),
         }
     }
 
@@ -494,6 +503,11 @@ impl RenderThrottleState {
         self.last_render_sec = -1;
         self.last_render_bar_px = -1;
         self.last_render_cache_px = -1;
+        self.still_scheduled.set(false);
+    }
+
+    pub(in crate::ui) fn claim_still_redraw(&self) -> bool {
+        !self.still_scheduled.replace(true)
     }
 
     pub(in crate::ui) fn record_render(&self) {
@@ -853,7 +867,8 @@ impl WindowShell {
 
     /// True when the bottom photo thumbnail filmstrip is currently rendered inside `#video`.
     pub(in crate::ui) fn photo_filmstrip_visible(&self) -> bool {
-        self.settings().photo_filmstrip
+        !self.gallery_open()
+            && self.settings().photo_filmstrip
             && (!self.auto_hide_chrome_active() || self.chrome.chrome_visible)
             && self.photo_filmstrip_available()
     }
@@ -2031,6 +2046,17 @@ mod tests {
         );
         assert!(fb.clear_osd_if_seq(osd_seq));
         assert!(fb.active_banner().is_none());
+    }
+
+    #[test]
+    fn mpv_photo_requests_one_presentation_per_open_even_when_the_window_repaints() {
+        let mut render = RenderThrottleState::new(std::time::Instant::now());
+        assert!(render.claim_still_redraw());
+        render.record_render();
+        assert!(!render.claim_still_redraw());
+        render.reset();
+        assert!(render.claim_still_redraw());
+        assert!(!render.claim_still_redraw());
     }
 
     #[test]

@@ -80,8 +80,17 @@ impl RenderProbe {
 pub(super) fn parse_mouse_command(line: &str) -> Option<(platform::SyntheticMouse, f32, f32)> {
     use platform::SyntheticMouse;
     let (cmd, arg) = line.split_once(' ')?;
+    let mut it = arg.split_whitespace();
     let action = match cmd {
         "move" => SyntheticMouse::Move,
+        "wheel" => {
+            let ticks = it.next_back()?.parse::<i16>().ok()?;
+            // WM_MOUSEWHEEL represents the delta in a signed 16-bit word.
+            if !matches!(ticks, -200..=-1 | 1..=200) {
+                return None;
+            }
+            SyntheticMouse::Wheel(ticks)
+        }
         "click" => SyntheticMouse::Click,
         "double-click" => SyntheticMouse::DoubleClick,
         "right-click" => SyntheticMouse::RightClick,
@@ -90,7 +99,6 @@ pub(super) fn parse_mouse_command(line: &str) -> Option<(platform::SyntheticMous
         "drag-end" => SyntheticMouse::DragEnd,
         _ => return None,
     };
-    let mut it = arg.split_whitespace();
     let x = it.next()?.parse::<f32>().ok()?;
     let y = it.next()?.parse::<f32>().ok()?;
     (x.is_finite() && y.is_finite() && it.next().is_none()).then_some((action, x, y))
@@ -412,10 +420,12 @@ impl WindowShell {
                     platform::window_visibility(window)
                 );
             }
-            "snap" => match platform::snapshot_window(window, Path::new(arg)) {
-                Ok(()) => eprintln!("[iris/control] snap {arg} ok"),
-                Err(e) => eprintln!("[iris/control] snap failed: {e:#}"),
-            },
+            "snap" => {
+                platform::snapshot_window(window, Path::new(arg), |path, result| match result {
+                    Ok(()) => eprintln!("[iris/control] snap {} ok", path.display()),
+                    Err(e) => eprintln!("[iris/control] snap failed: {e:#}"),
+                })
+            }
             "resize" => {
                 let mut it = arg.split_whitespace().filter_map(|s| s.parse::<f32>().ok());
                 if let (Some(w), Some(h)) = (it.next(), it.next()) {
@@ -459,7 +469,7 @@ impl WindowShell {
                 let snap = self.app.debug_state_snapshot();
                 let vp_size = window.viewport_size();
                 eprintln!(
-                    "[iris/control] state pos={:.2} dur={:.2} paused={} vol={} muted={} speed={:.2} loop={} on_eof={} aspect={:?} sub_delay={:.1} video={:?} hwdec={} dir={} dir_w={:.0} side={:?} popup={} settings={} info={} popover={:?} chrome={} fullscreen={} video_rect={:?} dock={:?} filter={:?} favorite={} renders={} win=({:.1},{:.1}) visibility={}",
+                    "[iris/control] state pos={:.2} dur={:.2} paused={} vol={} muted={} speed={:.2} loop={} on_eof={} aspect={:?} sub_delay={:.1} video={:?} hwdec={} dir={} dir_w={:.0} side={:?} popup={} settings={} info={} popover={:?} chrome={} fullscreen={} video_rect={:?} dock={:?} filter={:?} favorite={} renders={} win=({:.1},{:.1}) capture={} visibility={}",
                     snap.time_pos,
                     snap.duration,
                     snap.paused,
@@ -493,8 +503,12 @@ impl WindowShell {
                     self.chrome.render.render_count(),
                     f32::from(vp_size.width),
                     f32::from(vp_size.height),
+                    platform::snapshot_backend(),
                     platform::window_visibility(window),
                 );
+            }
+            "gallery" => {
+                eprintln!("[iris/control] gallery {}", self.gallery_debug());
             }
             "ui" => {
                 let snap = self.app.debug_ui_snapshot();
@@ -529,6 +543,40 @@ impl WindowShell {
                     self.chrome.feedback.toast(),
                 );
             }
+            #[cfg(feature = "devtools")]
+            "photo-transfer" => {
+                use crate::platform::photo_transfer::Target;
+                if !matches!(Target::resolve(), Some(Target::Isolated { .. })) {
+                    eprintln!("[iris/control] photo-transfer null");
+                    return;
+                }
+                eprintln!(
+                    r#"[iris/control] photo-transfer {{"debug":{},"active":{},"focus":"{}","rendered_menu":{},"copy":{},"export":{}}}"#,
+                    cfg!(debug_assertions),
+                    window.is_window_active(),
+                    self.focused_transfer_action(window, cx),
+                    self.chrome.render.context_menu_scene.get(),
+                    self.can_copy_photo(),
+                    self.can_export_photos()
+                );
+            }
+            "photo-background" => {
+                use iris_core::photo::PhotoBackground;
+                let mode = match arg {
+                    "dark" => PhotoBackground::Dark,
+                    "light" => PhotoBackground::Light,
+                    "checker" => PhotoBackground::Checker,
+                    _ => {
+                        eprintln!("[iris/control] photo-background invalid");
+                        return;
+                    }
+                };
+                if self.set_photo_background(mode, cx) {
+                    eprintln!("[iris/control] photo-background ok");
+                } else {
+                    eprintln!("[iris/control] photo-background unavailable");
+                }
+            }
             "photo-path-matches" => {
                 let path = Path::new(arg);
                 if !path.is_absolute() || self.settings().privacy_mode || !self.photo_ready() {
@@ -557,6 +605,23 @@ impl WindowShell {
             "interaction" => {
                 // Do not dump media paths, clipboard data or user-entered text.
                 let (epoch, buckets, thumbnails) = self.video_preview.debug_cache_state();
+                let image = self.active().image;
+                let width_index = self
+                    .photo_width_menu_index()
+                    .map_or_else(|| "null".into(), |n| n.to_string());
+                let scroll_y = if image.fits_width()
+                    && self.photo_ready()
+                    && !self.settings().privacy_mode
+                    && self.playback_view().may_share_current_identity()
+                {
+                    let (viewport, media) = self.image_geometry();
+                    let height = image.displayed(viewport, media)[1];
+                    let extent = (height - viewport[1]).max(0.);
+                    let offset = (extent * 0.5 - image.pan[1] * height).clamp(0., extent);
+                    format!("[{offset:.3},{extent:.3}]")
+                } else {
+                    "null".into()
+                };
                 let zoom_label =
                     if self.playback_view().kind() == Some(iris_core::library::Kind::Photo) {
                         json_escape(&self.photo_zoom_label(f64::from(window.scale_factor())))
@@ -570,6 +635,10 @@ impl WindowShell {
                     .get()
                     .map(|(id, sec)| format!("{{\"bucket\":{sec},\"id\":{}}}", id.0));
                 let wb = self.app.workbench();
+                let sort = self
+                    .catalog()
+                    .active_sort()
+                    .map_or_else(String::new, |(by, order)| format!("{by:?}-{order:?}"));
                 let culling = if self.app.can_cull_photos() && !self.media_load_pending() {
                     let controls = self
                         .chrome
@@ -614,7 +683,9 @@ impl WindowShell {
                         "\"exact\":{},\"fast\":{},\"previews\":{}}},",
                         "\"write_blocked\":{},\"preview_epoch\":{},\"hover_buckets\":{:?},",
                         "\"video_thumbnails\":{},\"photo_thumbnails\":{},\"media_ready\":{},{}, ",
-                        "\"photo_zoom\":{},\"photo_zoom_label\":{},\"filmstrip\":{},\"slideshow\":{},",
+                        "\"photo_zoom\":{},\"photo_zoom_label\":{},\"filmstrip\":{},\"slideshow\":{},\"photo_shuffled\":{},",
+                        "\"photo_width_index\":{},\"photo_fit_width\":{},\"photo_scroll_y\":{},",
+                        "\"photo_sort_button\":{},\"photo_sort\":\"{}\",\"photo_sorting\":{},",
                         "\"directory_covers\":[{}],\"photo_culling\":{},\"retry_settings\":{},",
                         "\"painted_preview\":{},\"timeline\":{}}}"
                     ),
@@ -636,7 +707,9 @@ impl WindowShell {
                     buckets,
                     thumbnails,
                     self.catalog_ui.thumbs.len(),
-                    if self.playback_view().kind() == Some(iris_core::library::Kind::Photo) {
+                    if self.photo_open_failed() {
+                        false
+                    } else if self.playback_view().kind() == Some(iris_core::library::Kind::Photo) {
                         self.photo_ready()
                     } else {
                         !self.media_load_pending()
@@ -648,6 +721,13 @@ impl WindowShell {
                     zoom_label,
                     json_bounds(self.chrome.probes.filmstrip_bounds.get()),
                     self.catalog_ui.slideshow.is_active(),
+                    self.catalog_ui.slideshow.shuffled(),
+                    width_index,
+                    image.fits_width(),
+                    scroll_y,
+                    json_bounds(self.chrome.probes.photo_sort.get()),
+                    sort,
+                    self.catalog_ui.capture_sort.is_some(),
                     covers,
                     culling,
                     json_bounds(self.chrome.probes.retry_settings.get()),
@@ -878,7 +958,21 @@ mod tests {
             let input = format!("{name} 1.25 -2");
             assert_eq!(parse_mouse_command(&input), Some((action, 1.25, -2.)));
         }
+        for n in [-200, -1, 1, 200] {
+            let input = format!("wheel 150.5 280 {n}");
+            assert_eq!(
+                parse_mouse_command(&input),
+                Some((SyntheticMouse::Wheel(n), 150.5, 280.))
+            );
+        }
         for invalid in [
+            "wheel 12 20",
+            "wheel nan 20 1",
+            "wheel 12 20 1.5",
+            "wheel 12 20 -201",
+            "wheel 12 20 201",
+            "wheel 12 20 0",
+            "wheel 12 20 1 extra",
             "click NaN 1",
             "move 2 inf",
             "double-click 5",

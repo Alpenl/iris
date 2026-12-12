@@ -56,6 +56,18 @@ def at(s, path, *, after=-1, native=None):
         raise AssertionError(f"{exc} ({observed})") from exc
 
 
+def rejected(s, path, previous):
+    """An unreadable selection keeps the last picture but must not claim that it is ready."""
+    s.send(f"open {path}")
+    state = wait(lambda: interaction(s),
+                 lambda r: r["photo_generation"] > previous["photo_generation"] and r["photo_open_failed"]
+                 and not r["media_ready"] and not r["photo_upgrading"], "rejected photo")
+    check(state["photo_ready_index"] is None and state["photo_native"] is previous["photo_native"]
+          and state["photo_source_size"] == previous["photo_source_size"], "replaced the previous surface")
+    check(reply(s, f"photo-path-matches {path}") == "false", "bad input marked ready")
+    return state
+
+
 def opened(s, path, *, native=True):
     previous = interaction(s)["photo_generation"]
     s.send(f"open {path}")
@@ -208,9 +220,11 @@ def exercise(binary, album, replacement, output):
             key(s, "left")
             last = mark(b, "replacement")
             c.unlink()
-            s.send(f"open {c}")
-            at(s, b, after=last["photo_generation"], native=True)
-            mark(b, "disconnected")
+            failed = rejected(s, c, last)
+            check(failed["photo_target_index"] == 2, "removed photo lost its album position")
+            rendered["disconnected"] = visible(s, "disconnected", output)
+            opened(s, b)
+            mark(b)
 
             reply(s, f"new-window {a}")
             wait(lambda: interaction(s), lambda t: t["window_id"] != first, "independent window")

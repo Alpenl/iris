@@ -52,6 +52,8 @@ unsafe extern "C" {
         space: *mut c_void,
         bitmap_info: u32,
     ) -> *mut c_void;
+    fn CGBitmapContextGetData(ctx: *mut c_void) -> *mut c_void;
+    fn CGBitmapContextCreateImage(ctx: *mut c_void) -> *mut c_void;
     fn CGContextDrawImage(ctx: *mut c_void, rect: CGRect, image: *mut c_void);
     fn CGContextRelease(ctx: *mut c_void);
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -66,6 +68,7 @@ unsafe extern "C" {
 #[link(name = "ImageIO", kind = "framework")]
 unsafe extern "C" {
     fn CGImageSourceCreateWithURL(url: *const c_void, options: *const c_void) -> *mut c_void;
+    fn CGImageSourceCreateWithData(data: *const c_void, options: *const c_void) -> *mut c_void;
     fn CGImageSourceGetCount(src: *mut c_void) -> usize;
     fn CGImageSourceGetStatusAtIndex(src: *mut c_void, index: usize) -> i32;
     fn CGImageSourceCopyPropertiesAtIndex(
@@ -157,6 +160,45 @@ impl Drop for PhotoPixels {
     }
 }
 
+/// Snapshot an owned sRGB bitmap. CoreGraphics owns the storage, so an
+/// immutable image can safely outlive both the input slice and the context.
+pub(crate) fn photo_from_bgra(size: (u32, u32), data: &[u8]) -> Option<PhotoPixels> {
+    let (w, h) = (size.0 as usize, size.1 as usize);
+    if w == 0 || h == 0 || w.checked_mul(h)?.checked_mul(4)? != data.len() {
+        return None;
+    }
+    // SAFETY: The bitmap uses an explicit 4*w stride, BGRA8 premultiplied.
+    // Copy exactly the verified number of bytes into the context's own storage.
+    unsafe {
+        let cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if cs.is_null() {
+            return None;
+        }
+        let ctx = CGBitmapContextCreate(ptr::null_mut(), w, h, 8, w * 4, cs, (2 << 12) | 2);
+        CGColorSpaceRelease(cs);
+        if ctx.is_null() {
+            return None;
+        }
+        let dst = CGBitmapContextGetData(ctx).cast::<u8>();
+        if dst.is_null() {
+            CGContextRelease(ctx);
+            return None;
+        }
+        ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+        let image = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+        if image.is_null() {
+            return None;
+        }
+        Some(PhotoPixels {
+            source: size,
+            size,
+            bytes: CGImageGetBytesPerRow(image).saturating_mul(h) as u64,
+            image,
+        })
+    }
+}
+
 pub(crate) fn decode_photo(path: &Path, max_edge: u32) -> Option<PhotoPixels> {
     if !(1..=8192).contains(&max_edge) {
         return None;
@@ -180,6 +222,17 @@ fn imageio_pixels(path: &Path, max_dim: u32, viewport: bool) -> Option<PhotoPixe
         }
         let src = CGImageSourceCreateWithURL(url, ptr::null());
         CFRelease(url);
+        pixels_from_source(src, max_dim, viewport)
+    }
+}
+
+/// Consume one retained ImageIO source. The pointer may be null on failure.
+unsafe fn pixels_from_source(
+    src: *mut c_void,
+    max_dim: u32,
+    viewport: bool,
+) -> Option<PhotoPixels> {
+    unsafe {
         if src.is_null() {
             return None;
         }
@@ -258,6 +311,41 @@ pub(in crate::platform) fn decode_thumbnail_imageio(
     max_dim: u32,
 ) -> Option<Arc<RenderImage>> {
     let image = imageio_pixels(path, max_dim, false)?;
+    Some(Arc::new(RenderImage::new([image::Frame::new(
+        straight_bgra(&image)?,
+    )])))
+}
+
+/// Decode a verified file handle, never a second lookup of a mutable source
+/// path. ImageIO handles HEIF colour and container transforms here as in the
+/// viewport. Keep the borrowed bytes alive until every native object is gone.
+pub(super) fn transfer_bgra(bytes: &[u8]) -> Option<image::RgbaImage> {
+    use cocoa::base::{NO, id};
+    use objc::{class, msg_send, sel, sel_impl};
+    objc::rc::autoreleasepool(|| unsafe {
+        let data: id = msg_send![class!(NSData), dataWithBytesNoCopy: bytes.as_ptr().cast::<c_void>() length: bytes.len() freeWhenDone: NO];
+        if data.is_null() {
+            return None;
+        }
+        let src = CGImageSourceCreateWithData(data.cast(), ptr::null());
+        if src.is_null() {
+            return None;
+        }
+        let Some((w, h)) = oriented_dimensions(src)
+            .filter(|(w, h)| u64::from(*w) * u64::from(*h) * 4 <= 200 << 20)
+        else {
+            CFRelease(src);
+            return None;
+        };
+        let image = pixels_from_source(src, w.max(h), true)?;
+        if image.size != image.source {
+            return None;
+        }
+        straight_bgra(&image)
+    })
+}
+
+pub(super) fn straight_bgra(image: &PhotoPixels) -> Option<image::RgbaImage> {
     let cg_img = image.cg_image();
     let (w, h) = (image.size.0 as usize, image.size.1 as usize);
     unsafe {
@@ -314,32 +402,35 @@ pub(in crate::platform) fn decode_thumbnail_imageio(
                 }
             }
         }
-        let buf = image::RgbaImage::from_raw(w as u32, h as u32, pixels)?;
-        Some(Arc::new(RenderImage::new([image::Frame::new(buf)])))
+        image::RgbaImage::from_raw(w as u32, h as u32, pixels)
     }
 }
 
-/// Captures this app's own window to a PNG (debug tooling; own windows need
-/// no screen-recording permission).
+/// Older systems lack ScreenCaptureKit's current-process-only window list.
 #[cfg(any(debug_assertions, feature = "devtools"))]
-pub(crate) fn snapshot_window(window: &gpui::Window, path: &Path) -> anyhow::Result<()> {
-    use cocoa::base::id;
-    use objc::{msg_send, sel, sel_impl};
-
-    let view = super::ns_view(window).ok_or_else(|| anyhow::anyhow!("not an AppKit window"))?;
+pub(super) fn legacy_snapshot(number: u32, path: &Path) -> anyhow::Result<()> {
+    // SAFETY: The caller obtained the window number from its live AppKit view.
     unsafe {
-        let win: id = msg_send![view, window];
-        let number: isize = msg_send![win, windowNumber];
         let null_rect = CGRect {
             x: f64::INFINITY,
             y: f64::INFINITY,
             w: 0.,
             h: 0.,
         };
-        let image = CGWindowListCreateImage(null_rect, 1 << 3, number as u32, (1 << 0) | (1 << 3));
+        let image = CGWindowListCreateImage(null_rect, 1 << 3, number, (1 << 0) | (1 << 3));
         if image.is_null() {
             anyhow::bail!("CGWindowListCreateImage returned null");
         }
+        let result = write_snapshot(image, path);
+        CGImageRelease(image);
+        result
+    }
+}
+
+/// The caller keeps the CGImage alive until the PNG has been finalized.
+#[cfg(any(debug_assertions, feature = "devtools"))]
+pub(super) unsafe fn write_snapshot(image: *mut c_void, path: &Path) -> anyhow::Result<()> {
+    unsafe {
         let bytes = path.as_os_str().as_bytes();
         let url = CFURLCreateFromFileSystemRepresentation(
             ptr::null(),
@@ -355,7 +446,6 @@ pub(crate) fn snapshot_window(window: &gpui::Window, path: &Path) -> anyhow::Res
             if !ty.is_null() {
                 CFRelease(ty);
             }
-            CGImageRelease(image);
             anyhow::bail!("creating PNG destination failed");
         }
         let dest = CGImageDestinationCreateWithURL(url, ty, 1, ptr::null());
@@ -368,7 +458,6 @@ pub(crate) fn snapshot_window(window: &gpui::Window, path: &Path) -> anyhow::Res
         }
         CFRelease(ty);
         CFRelease(url);
-        CGImageRelease(image);
         if !ok {
             anyhow::bail!("writing PNG failed");
         }

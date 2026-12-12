@@ -28,17 +28,43 @@ class Workload(unittest.TestCase):
             self.assertEqual([s[3] for s in schedule[3:]], targets)
             self.assertEqual(set(schedule[-1][1]), {"L", "R"})
 
-    def test_native_opt_in_is_explicit_with_and_without_reusable_profile(self):
+    def test_directory_control_varies_listing_size_without_changing_the_inputs(self):
+        cards = bench.cards("jpg", False, 20)
+        self.assertEqual(cards, bench.cards("jpg", False, 8192))
+        self.assertEqual([(c["width"], c["height"]) for c in cards[:2]], [(640, 480)] * 2)
+        self.assertEqual(len({c["layout"] for c in cards}), 20)
+        steps = list(bench.schedule(False, 8192))
+        self.assertEqual(steps, list(bench.schedule(False, 20)))
+        self.assertEqual(steps[1:11], [("burst", "R" * 10, 45, 10), ("burst", "L" * 10, 45, 0)] * 5)
+        self.assertEqual(steps[11:], [("single", "R", 0, 1), ("single", "L", 0, 0)] * 20)
+        for smoke, size in ((True, 20), (False, 21), (False, True), (False, 20.0)):
+            with self.assertRaisesRegex(ValueError, "directory workload"):
+                bench.cards("jpg", smoke, size)
+
+    def test_directory_aliases_must_remain_links_to_the_original_cards(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "directory"
+        with patch.object(bench, "DIRECTORY_SIZES", (20, 24)), patch.object(
+                bench, "encode_card", side_effect=lambda p, c: p.write_text(c["layout"])):
+            folder, manifest = bench.album(root, "jpg", False, directory_size=24)
+            self.assertEqual(len(list(folder.iterdir())), 24)
+            alias = folder / "photo-00020.jpg"
+            self.assertTrue(alias.samefile(folder / manifest[0]["file"]))
+            alias.unlink()
+            alias.write_text(manifest[0]["layout"])
+            with self.assertRaisesRegex(ValueError, "fixture link"):
+                bench.album(root, "jpg", False, create=False, directory_size=24)
+
+    def test_backend_override_and_platform_default_ignore_inherited_flags(self):
         profile = tempfile.TemporaryDirectory()
         self.enterContext(profile)
         with patch.dict(os.environ, {"IRIS_NATIVE_PHOTOS": "stale"}), patch.object(
                 bench.subprocess, "Popen", side_effect=RuntimeError("probe")) as popen:
             for reusable in (profile, None):
-                for enabled in (False, True):
+                for enabled, expected in ((False, "0"), (True, "1"), (None, None)):
                     with self.assertRaisesRegex(RuntimeError, "probe"):
                         bench.UI["IrisHarnessSession"](Path("iris"), profile=reusable, native_photos=enabled)
                     env = popen.call_args.kwargs["env"]
-                    self.assertEqual(env.get("IRIS_NATIVE_PHOTOS"), "1" if enabled else None)
+                    self.assertEqual(env.get("IRIS_NATIVE_PHOTOS"), expected)
                     self.assertEqual(os.environ["IRIS_NATIVE_PHOTOS"], "stale")
 
     def test_windows_requires_explicit_on_screen_capture_before_launch(self):
@@ -81,7 +107,7 @@ class Clock:
 
 class FakeWindow:
     """Script the private devtools stream and one stale frame per transition."""
-    def __init__(self, binary, *, profile, timeout, native_photos, fault=None):
+    def __init__(self, binary, *, profile, timeout, native_photos, fault=None, directory_size=None):
         self.private_dir = Path(profile.name)
         self.queue = []
         self.fault = fault
@@ -93,7 +119,9 @@ class FakeWindow:
         self.toast = False
         self.toast_cleared = True
         self.visibility_checks = 0
-        self.cards = bench.cards("jpg", True)
+        self.cards = bench.cards("jpg", directory_size is None, directory_size)
+        self.count = directory_size or len(self.cards)
+        self.height = self.cards[0]["height"]
         self.current = 0
         self.frames = 0
         self.probes = 0
@@ -116,7 +144,7 @@ class FakeWindow:
         toast = "Some(pin)" if self.toast else "None"
         self.toast_cleared = not self.toast
         self.toast = False
-        return f"{top} rows=5 queue=0 toast={toast}"
+        return f"{top} rows={self.count + 1} queue=0 toast={toast}"
 
     def send_key(self, key):
         self.pin_keys.append(key)
@@ -152,7 +180,7 @@ class FakeWindow:
                 w = self.cards[self.current]["width"]
                 state.update(photo_native=self.fault != "fallback", photo_upgrading=self.probes < 4,
                              photo_stage="fallback" if self.fault == "fallback" else "fit",
-                             photo_source_size=[w, 900], photo_output_size=[w // 2, 450],
+                             photo_source_size=[w, self.height], photo_output_size=[w // 2, self.height // 2],
                              photo_committed_index=self.current)
             line = "interaction " + json.dumps(state)
         elif command == "window-visibility":
@@ -163,7 +191,7 @@ class FakeWindow:
             line = "photo-path-matches " + str(self.fault != "path" and command.endswith(str(expected))).lower()
         elif command == "state":
             width = self.cards[self.current]["width"]
-            line = (f"state video=({width}, 900) video_rect=Some([0, 0, 120, 90]) "
+            line = (f"state video=({width}, {self.height}) video_rect=Some([0, 0, 120, 90]) "
                     f"dock=None renders={self.probes} win=(120,90)")
             self.visibility_checks += 1
             hidden = ((self.fault == "initially_hidden" and self.visibility_checks == 1)
@@ -201,7 +229,7 @@ class FakeWindow:
             return str(self.folder / self.cards[1 if self.fault == "path" else self.current]["file"])
         if prop.endswith("w"):
             return "1" if self.fault == "width" else str(self.cards[self.current]["width"])
-        return "900"
+        return str(self.height)
 
 
 def frame(path):
@@ -216,12 +244,13 @@ class Receipts(unittest.TestCase):
         self.binary = self.folder / "iris"
         self.binary.write_bytes(b"devtools")
         self.windows = []
+        self.directory_size = None
         self.fault = None
         self.out = self.enterContext(redirect_stdout(io.StringIO()))
         self.enterContext(redirect_stderr(io.StringIO()))
 
         def session(*args, **kwargs):
-            self.windows.append(FakeWindow(*args, **kwargs, fault=self.fault))
+            self.windows.append(FakeWindow(*args, **kwargs, fault=self.fault, directory_size=self.directory_size))
             return self.windows[-1]
 
         for mock in (
@@ -240,11 +269,29 @@ class Receipts(unittest.TestCase):
             self.enterContext(mock)
 
     def capture(self, label, *, failed=False, native=False):
+        workload = ["--directory-size", str(self.directory_size)] if self.directory_size else ["--smoke"]
         status = bench.main(["bench", label, "--bin", str(self.binary), "--results-dir", str(self.folder),
-                             "--smoke", "--allow-desktop-capture", *(["--native"] if native else [])])
+                             *workload, "--allow-desktop-capture", *(["--native"] if native else [])])
         self.assertEqual(status, 1 if failed else 0)
         self.assertTrue((self.folder / f"{label}.md").is_file())
         return json.loads((self.folder / f"{label}.json").read_text(encoding="utf-8"))
+
+    def test_directory_receipts_recheck_the_catalog_and_reject_cross_size_deltas(self):
+        with patch.object(bench, "DIRECTORY_SIZES", (20, 24)):
+            self.directory_size = 20
+            small = self.capture("small")
+            self.directory_size = 24
+            large = self.capture("large")
+            self.assertEqual([s["catalog_rows"] for s in large["samples"]], [25, 25])
+            self.assertEqual(small["fixtures"], large["fixtures"])
+            metric = bench.compare(small, large)["metrics"]["jpg.burst.ack_ms"]
+            self.assertEqual(metric["reason"], "different photo workload")
+            self.assertNotIn("delta", metric)
+            for rows in (21, 25.0, None):
+                large["samples"][0]["catalog_rows"] = rows
+                large["receipt_sha256"] = bench.perf.receipt_digest(large)
+                with self.assertRaisesRegex(ValueError, "directory row count"):
+                    bench.verify(large)
 
     def test_raw_capture_separates_response_from_visible_upper_and_never_blocks_between_keys(self):
         data = self.capture("before")
@@ -330,6 +377,22 @@ class Receipts(unittest.TestCase):
             self.assertIn(f"renders(first ready → last)=3 → {8 if native else 7}", report)
             self.assertIn("renders(first ready → last)=3 → 5", report)
             self.assertIn("captures=5, size=[120, 90] → [120, 90]", report)
+
+    def test_snapshot_backend_is_bound_to_receipts_and_comparisons(self):
+        old = self.capture("legacy")
+        updated = copy.deepcopy(old)
+        for sample in updated["samples"]:
+            sample["capture"] = "own-window-sck"
+        bench.record_capture(updated)
+        self.assertEqual(updated["capture"], "own-window-sck")
+        updated["receipt_sha256"] = bench.perf.receipt_digest(updated)
+        result = bench.compare(old, updated)
+        self.assertEqual(result["reason"], "different host or capture mechanism")
+        self.assertFalse(any("delta" in metric for metric in result["metrics"].values()))
+        updated["samples"][0]["capture"] = "own-window"
+        updated["receipt_sha256"] = bench.perf.receipt_digest(updated)
+        with self.assertRaisesRegex(ValueError, "snapshot backend"):
+            bench.verify(updated)
 
     def test_legacy_receipts_remain_comparable_only_with_the_same_window_policy(self):
         current = self.capture("current")

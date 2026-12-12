@@ -34,6 +34,8 @@ mod native_photo;
 mod nav;
 mod palette;
 mod photo_controls;
+mod photo_gallery;
+mod photo_transfer;
 mod plugin_ctrl;
 mod plugin_runtime;
 mod plugin_ui;
@@ -105,6 +107,7 @@ pub(in crate::ui) struct WindowShell {
     focus: FocusHandle,
     viewport: Viewport,
     photos: native_photo::NativePhotos,
+    photo_transfer: photo_transfer::PhotoTransfer,
     catalog_ui: CatalogUiState,
     overlays: OverlayState,
     text_inputs: TextInputHub,
@@ -273,6 +276,7 @@ impl WindowShell {
                         this.chrome.titlebar_hover = false;
                     }
                     this.end_photo_peek(None, cx);
+                    this.photo_transfer.cancel_current();
                     this.app.playback_mut().reset_speed_shortcut_ramp();
                 }
                 this.sync_window_and_viewport(window, cx);
@@ -387,6 +391,7 @@ impl WindowShell {
             focus,
             viewport: Viewport::new(video),
             photos: native_photo::NativePhotos::default(),
+            photo_transfer: photo_transfer::PhotoTransfer::default(),
             catalog_ui: CatalogUiState::default(),
             overlays: OverlayState::default(),
             text_inputs,
@@ -989,7 +994,8 @@ impl WindowShell {
             platform::clear_os_recent_documents();
         }
         self.catalog_ui.store_flush.take();
-        self.photos.clear_history();
+        self.photos.clear_viewer();
+        self.photo_transfer.clear();
         self.video_preview.shutdown();
         self.plugin_ui.inline_svgs.clear_all();
         let window_state_to_save =
@@ -1371,7 +1377,8 @@ impl Render for IrisWindow {
 
         let fullscreen = m.is_fullscreen();
         let pres = m.shell_presentation();
-        let dock_bottom_docked = !fullscreen && pres.dock_visible && !pres.dock_floating;
+        let dock_bottom_docked =
+            !fullscreen && pres.dock_visible && !pres.dock_floating && !m.gallery_open();
         let recorder_focused = m.text_inputs.recorder_focus.is_focused(window);
         let recording = m.overlays.is_recording(recorder_focused);
         let probes_reset = m.chrome.probes.clone();
@@ -1434,6 +1441,13 @@ impl Render for IrisWindow {
         let dir_side = m.settings().directory_side;
         let popover = m.overlays.popover;
         let context_menu = m.overlays.context_menu.clone();
+        // The next pointer dispatch hit-tests the last rendered scene, which
+        // can briefly differ from the model after keyboard activation.
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        m.chrome
+            .render
+            .context_menu_scene
+            .set(context_menu.is_some());
         let settings_open = m.overlays.settings_open;
         let palette_open = m.overlays.palette_open;
 

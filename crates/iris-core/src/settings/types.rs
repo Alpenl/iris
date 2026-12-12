@@ -653,6 +653,7 @@ impl ConfEnum for SortBy {
         ("name", SortBy::Name),
         ("modified", SortBy::Modified),
         ("size", SortBy::Size),
+        ("date_taken", SortBy::DateTaken),
     ];
 }
 

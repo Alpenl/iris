@@ -119,9 +119,11 @@ python3 -B scripts/release/verify_upgrade.py replay --repo Alpenl/iris \
 
 ```bash
 cargo build --locked -p iris --features iris/devtools
-python3 -B scripts/dev.py test photo --desktop
-python3 -B scripts/dev.py report --require-pipeline --require-detail --require-culling
+python3 -B scripts/dev.py test photo --desktop --collection --mixed-media
+python3 -B scripts/dev.py report --require-pipeline --require-detail --require-culling --require-collection --require-photo
 ```
+
+以上命令适用于 macOS 和安装了 FFmpeg 的 GitHub 托管 Windows 隔离桌面，后者还需加 `--allow-desktop-capture`。普通 Windows 桌面不运行会改剪贴板的 `--collection` 组。只跑前三组时移除 `--collection --mixed-media` 和对应的 `--require-collection --require-photo`。`--mixed-media` 单独启用 `mode`，依赖 FFmpeg。
 
 即使某一组失败，命令也会继续运行后面的组，最后汇总失败项并返回非零。每组在 `target/v2-contracts/` 写入独立记录。`report` 会复核提交、二进制、素材摘要和观测值。
 
@@ -129,9 +131,27 @@ python3 -B scripts/dev.py report --require-pipeline --require-detail --require-c
 |---|---|
 | `pipeline` | 在默认 mpv 和实验性原生路径核对目标像素、快速反向翻页、同名替换、访问中断、隐私与多窗口行为。macOS 还检查隐藏期间换图和重新显示。 |
 | `detail` | 将 4096 × 3072 测试图从适应窗口切到 1:1。核对中心单像素交替条纹和四处定位色块，避免把预览放大当成原图。 |
-| `culling` | 核对筛选、自动前进、撤销与重做，包含另一窗口改写标记和隐私模式。 |
+| `culling` | 核对筛选、评分后自动前进、淘汰、撤销与重做。另一窗口取消淘汰后，原窗口不能撤销旧值。重启后再隐藏已淘汰并双向翻页，核对原图、评分、色标和时间标记，最后检查隐私模式。 |
+| `animation` | 用 GIF、APNG 和动态 WebP 确认实际帧、循环、暂停与恢复。切回静态 PNG 和 WebP 时保留过渡采样，要求加载后 1 秒内采到正确像素，保持一整段停留时间后再次核对。只允许原画面或已知加载遮罩出现在目标之前。 |
+| `gallery` | 用 2048 张测试卡核对解码任务数、重排、筛选和返回位置。首屏、滚轮移动、从大图返回、末页、翻页后返回、窗口变窄及回到开头时，逐张检查所有完整可见卡片的四个色块，连续两次正确才通过。`first_ms` 记录首屏缓存就绪时间，`first_pixels_ms` 包含两次窗口取样的开销。 |
+| `transfer` | 用独立原生接收进程核对复制的图片、文件和元数据。对筛选结果检查同名保护、撤销淘汰、部分失败和原件不变。详见下一节。 |
+| `previews` | 核对带方向和不同存储布局的 DNG、普通和透明 JPEG XL 的图像与尺寸，检查文件截断后能跳到下一张。 |
+| `reading` | 核对长图适应宽度、两条显示路径的透明度与背景、拍摄时间排序、随机幻灯片和坏图位置。 |
+| `mode` | 验证照片模式、幻灯片以及图片与视频混合的工作流。 |
 
-手动触发 GitHub Actions 的 `Checks` 时，勾选 `photo_desktop` 会在各宿主上先独立探测图形能力。已知缺少必要图形支持的机器在 `photo-desktop-environment.json` 中记为 `blocked`，不会获得实窗通过记录。具备条件时运行以上三组并严格复核。Windows 还会用固定版本和 SHA-256 的 Pillow 生成下节的可移植图册，逐项检查实窗像素，要求 `photo-matrix` 通过。该图册不含 HEIC 和带 ICC 的色块。检查工作流摘要和各架构的 `iris-photo-*` 附件，区分硬件阻塞、测试失败和实际通过。CI 不上传截图或原始日志。
+手动触发 GitHub Actions 的 `Checks` 时，勾选 `photo_desktop` 会在各宿主上先独立探测图形能力。已知缺少必要图形支持的机器在 `photo-desktop-environment.json` 中记为 `blocked`，不会获得实窗通过记录。具备条件时运行基础三组与 `--collection` 五组并严格复核。手动检查未启用 `--mixed-media`。Windows 还会用固定版本和 SHA-256 的 Pillow 生成下节的可移植图册，逐项检查实窗像素，要求 `photo-matrix` 通过。该图册不含 HEIC 和带 ICC 的色块。检查工作流摘要和各架构的 `iris-photo-*` 附件，区分硬件阻塞、测试失败和实际通过。CI 不上传截图或原始日志。大目录响应与持续翻页的测量方法见[性能基准](PERFORMANCE.md#目录规模与同尺寸翻页)。
+
+### 复制图片、文件及筛选结果
+
+离线执行 `python3 -B scripts/test_photo_transfer.py` 可检查透明度、元数据、像素格式和验收记录的负例。实窗版必须使用 `iris/devtools` 构建并显式允许打开桌面窗口。以下是 macOS 调试版的命令。
+
+```bash
+python3 -B scripts/test-photo-transfer.py --bin target/debug/iris --allow-desktop
+```
+
+macOS 仅使用本轮独享的 UUID 命名板，由系统 clang 编译的独立接收器分别以 `NSImage` 和文件 `NSURL` 接收，退出时释放命名板。Windows 会替换桌面剪贴板内容，所以只允许在专用的 GitHub 托管 Windows 运行器上启用。另一进程使用 Win32 API 核对剪贴板所有者、PNG、`CF_DIBV5` 和 `CF_HDROP`。运行 release 开发版时指定对应二进制并加 `--release`，脚本会核对应用报告的调试断言状态。
+
+测试用合成素材检查方向、透明度、隐私标签、原生截图、Unicode 文件名、筛选、同名改名、源替换及部分失败。先导出两张未评分照片，再淘汰当前照片并隐藏，确认第二次只导出另一张。撤销淘汰后两张都应再次导出。每次均核对目标文件名和字节内容。命令由真实右键菜单触发。测试配置把文件夹选择结果固定到临时目录，仍需手动确认系统文件夹选择器及取消交互。测试只输出摘要，验收文件位于 `target/v2-contracts/photo-transfer.json`。本地调试加 `--standalone` 可仅执行验证，不发布验收记录。
 
 ### 可复现的照片图册
 

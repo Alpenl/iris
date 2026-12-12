@@ -18,6 +18,7 @@ use iris_app::{
 };
 use iris_core::catalog::MediaFilter;
 use iris_core::library::Kind;
+use iris_core::photo::PhotoBackground;
 use iris_core::player::{AspectMode, format_time};
 use iris_core::settings::{DeinterlaceMode, VideoEqProfile};
 
@@ -49,6 +50,7 @@ pub(super) enum MoreStatic {
     OverflowHeader,
     OverflowDivider,
     VideoAspectAndDeinterlace,
+    Transparency,
     SlideshowHeader,
     SlideshowInterval,
     VideoEq,
@@ -174,6 +176,8 @@ pub(super) fn build_more_model(
 
     if layout.is_video {
         nodes.push(ScrollNode::Static(MoreStatic::VideoAspectAndDeinterlace));
+    } else if layout.is_photo && m.photo_ready() {
+        nodes.push(ScrollNode::Static(MoreStatic::Transparency));
     }
 
     if layout.is_photo && (m.catalog_ui.slideshow.is_active() || m.can_step_photo(1)) {
@@ -195,6 +199,19 @@ pub(super) fn build_more_model(
                 pad_x: 6.,
             }),
         });
+        if m.app.photo_selection_path().is_some() {
+            nodes.push(ScrollNode::Action {
+                label: loc.pick("随机播放照片", "Shuffle Photos").into(),
+                action: PopoverAction::ShuffleSlideshow,
+                row: MoreAction::Action(MoreActionRow {
+                    id: "more-slideshow-shuffle".into(),
+                    icon: Some(Icon::Shuffle),
+                    hint: m.key_hint("photo_shuffle"),
+                    active: m.catalog_ui.slideshow.shuffled(),
+                    pad_x: 6.,
+                }),
+            });
+        }
         nodes.push(ScrollNode::Static(MoreStatic::SlideshowInterval));
     }
 
@@ -396,11 +413,32 @@ impl WindowShell {
             || image.pan[1].abs() > 1e-4
             || self.active().drag_origin.is_some();
         SlideshowContext {
-            media_kind: self.playback_view().kind(),
-            zoomed_or_panned,
+            media_kind: if self.photo_open_failed() {
+                Some(Kind::Photo)
+            } else {
+                self.playback_view().kind()
+            },
+            zoomed_or_panned: zoomed_or_panned && !self.photo_open_failed(),
             overlay_open: self.has_blocking_overlay() || self.overlays.info_open,
             load_pending: self.media_load_pending() || self.playback_view().photo_decode_pending(),
         }
+    }
+
+    pub(in crate::ui) fn toggle_slideshow_shuffle(&mut self, cx: &mut Context<Self>) {
+        if self.app.photo_selection_path().is_none() || self.gallery_open() {
+            return;
+        }
+        self.catalog_ui.slideshow.toggle_shuffle();
+        let loc = self.ui_locale();
+        self.show_toast(
+            if self.catalog_ui.slideshow.shuffled() {
+                loc.pick("幻灯片 · 随机播放", "Slideshow · Shuffle")
+            } else {
+                loc.pick("幻灯片 · 顺序播放", "Slideshow · In order")
+            },
+            cx,
+        );
+        self.notify_ui(cx);
     }
 
     pub(in crate::ui) fn stop_slideshow(&mut self) {
@@ -416,7 +454,7 @@ impl WindowShell {
     ) {
         let loc = self.ui_locale();
         if !self.catalog_ui.slideshow.is_active() {
-            if self.playback_view().kind() != Some(Kind::Photo) {
+            if !self.photo_open_failed() && self.playback_view().kind() != Some(Kind::Photo) {
                 self.show_toast(
                     loc.pick(
                         "请先打开照片再开启幻灯片",
@@ -481,14 +519,12 @@ impl WindowShell {
             return;
         }
         let generation = self.catalog_ui.slideshow.generation();
-        let from_queue = self
-            .catalog()
-            .is_queue_active(self.playback_view().current_media_uri().as_ref());
+        let from_queue = self.app.photo_queue_active();
         let folder = if from_queue || self.catalog().filter() == MediaFilter::FavoritesOnly {
             None
         } else {
-            self.playback_view()
-                .current()
+            self.app
+                .photo_selection_path()
                 .and_then(|path| path.parent())
                 .map(|p| p.to_owned())
         };
@@ -507,14 +543,18 @@ impl WindowShell {
                         SlideshowTick::Advance => {
                             // Clearing the queue or opening another folder must not silently
                             // turn the running slideshow into one of the newly visible photos.
-                            let session = this.playback_view();
-                            let in_queue = this
-                                .catalog()
-                                .is_queue_active(session.current_media_uri().as_ref());
+                            let in_queue = this.app.photo_queue_active();
                             let same_folder = folder.as_ref().is_none_or(|folder| {
-                                session.current().and_then(|p| p.parent()) == Some(folder.as_path())
+                                this.app.photo_selection_path().and_then(|p| p.parent())
+                                    == Some(folder.as_path())
                             });
-                            if in_queue == from_queue && same_folder && this.step_photo(1, cx) {
+                            if in_queue == from_queue
+                                && same_folder
+                                && let Some(target) =
+                                    this.app.slideshow_target(&mut this.catalog_ui.slideshow)
+                            {
+                                this.photos.direction = 1;
+                                this.apply_step_action(target, true, cx);
                                 Some(interval)
                             } else {
                                 this.catalog_ui.slideshow.stop();
@@ -644,6 +684,33 @@ pub(super) fn render_more_popover(
                             },
                         )),
                 )
+                .into_any_element(),
+            RenderScrollNode::Static(MoreStatic::Transparency) => vstack(6.)
+                .w_full()
+                .flex_none()
+                .px(px(10.))
+                .py(px(8.))
+                .border_b_1()
+                .border_color(t.line)
+                .child(
+                    ellipsis_text(loc.pick("透明区域背景", "Transparency background"))
+                        .text_size(t.text_xs)
+                        .text_color(t.text_dim),
+                )
+                .child(segmented(
+                    "photo-background",
+                    &[
+                        (loc.pick("深色", "Dark"), PhotoBackground::Dark),
+                        (loc.pick("浅色", "Light"), PhotoBackground::Light),
+                        (loc.pick("棋盘格", "Checker"), PhotoBackground::Checker),
+                    ],
+                    m.playback_view().photo_background(),
+                    t,
+                    model,
+                    |this, mode, _, cx| {
+                        this.set_photo_background(mode, cx);
+                    },
+                ))
                 .into_any_element(),
             RenderScrollNode::Static(MoreStatic::SlideshowHeader) => hbetween(6.)
                 .w_full()
