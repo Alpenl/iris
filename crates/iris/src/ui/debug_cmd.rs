@@ -160,6 +160,7 @@ struct UiJsonInput<'a> {
     bounds_sidebar_toggle: Option<Bounds<Pixels>>,
     bounds_dock: Option<Bounds<Pixels>>,
     bounds_more_menu: Option<Bounds<Pixels>>,
+    bounds_info: Option<Bounds<Pixels>>,
     bounds_app_menu: Option<Bounds<Pixels>>,
     toolbar_total: usize,
     toolbar_visible: usize,
@@ -190,7 +191,7 @@ fn format_ui_json(input: &UiJsonInput<'_>) -> String {
     let s = input.shell;
     let frameless = s.frame == WindowFrame::Frameless;
     let mut json = format!(
-        "{{\"theme_id\":{},\"active_plugin_theme_loaded\":{},\"window_frame\":{},\"dock_style\":{},\"directory_open\":{},\"sidebar_tabs\":[{}],\"dock_visible\":{},\"chrome_visible\":{},\"consent_open\":{},\"installed_plugins\":[{}],\"renders\":{},\"window\":{{\"w\":{:.2},\"h\":{:.2}}},\"shell\":{{\"frameless\":{},\"titlebar_mode\":{},\"titlebar_hidden\":{},\"titlebar_visible\":{},\"dock_mode\":{},\"hide_dividers\":{},\"sidebar_entries_visible\":{},\"viewport_drag_window\":{},\"fit_window_to_video\":{},\"effective_sidebar_width\":{:.2},\"floating_dock_max_width\":{},\"dock_margin\":{}}},\"colors\":{{\"window_bg\":{},\"dock_bg\":{},\"text\":{},\"text_muted\":{},\"text_dim\":{},\"text_faint\":{},\"accent\":{},\"accent_text\":{},\"danger\":{},\"line\":{},\"line_strong\":{}}},\"bounds\":{{\"settings\":{},\"sidebar_toggle\":{},\"dock\":{},\"more_menu\":{},\"app_menu\":{}}},\"plugins\":{{\"toolbar_total\":{},\"toolbar_visible\":{},\"status_total\":{},\"overlay_nodes\":{},\"timed_cues\":{}}}}}",
+        "{{\"theme_id\":{},\"active_plugin_theme_loaded\":{},\"window_frame\":{},\"dock_style\":{},\"directory_open\":{},\"sidebar_tabs\":[{}],\"dock_visible\":{},\"chrome_visible\":{},\"consent_open\":{},\"installed_plugins\":[{}],\"renders\":{},\"window\":{{\"w\":{:.2},\"h\":{:.2}}},\"shell\":{{\"frameless\":{},\"titlebar_mode\":{},\"titlebar_hidden\":{},\"titlebar_visible\":{},\"dock_mode\":{},\"hide_dividers\":{},\"sidebar_entries_visible\":{},\"viewport_drag_window\":{},\"fit_window_to_video\":{},\"effective_sidebar_width\":{:.2},\"floating_dock_max_width\":{},\"dock_margin\":{}}},\"colors\":{{\"window_bg\":{},\"dock_bg\":{},\"text\":{},\"text_muted\":{},\"text_dim\":{},\"text_faint\":{},\"accent\":{},\"accent_text\":{},\"danger\":{},\"line\":{},\"line_strong\":{}}},\"bounds\":{{\"settings\":{},\"sidebar_toggle\":{},\"dock\":{},\"more_menu\":{},\"info\":{},\"app_menu\":{}}},\"plugins\":{{\"toolbar_total\":{},\"toolbar_visible\":{},\"status_total\":{},\"overlay_nodes\":{},\"timed_cues\":{}}}}}",
         json_escape(public_theme_id),
         input.active_plugin_theme_loaded,
         json_escape(window_frame_str(input.window_frame)),
@@ -231,6 +232,7 @@ fn format_ui_json(input: &UiJsonInput<'_>) -> String {
         json_bounds(input.bounds_sidebar_toggle),
         json_bounds(input.bounds_dock),
         json_bounds(input.bounds_more_menu),
+        json_bounds(input.bounds_info),
         json_bounds(input.bounds_app_menu),
         input.toolbar_total,
         input.toolbar_visible,
@@ -451,6 +453,7 @@ impl WindowShell {
                     bounds_sidebar_toggle: probes.anchor_sidebar_toggle.get(),
                     bounds_dock: probes.dock_bounds.get(),
                     bounds_more_menu: probes.anchor_more.get(),
+                    bounds_info: probes.info_bounds.get(),
                     bounds_app_menu,
                     toolbar_total,
                     toolbar_visible: visible_toolbar_count_for_width(
@@ -644,6 +647,7 @@ mod tests {
             )),
             bounds_dock: None,
             bounds_more_menu: None,
+            bounds_info: None,
             bounds_app_menu: None,
             toolbar_total: 6,
             toolbar_visible: 4,
@@ -696,6 +700,7 @@ mod tests {
             bounds_sidebar_toggle: None,
             bounds_dock: None,
             bounds_more_menu: None,
+            bounds_info: None,
             bounds_app_menu: Some(Bounds::new(point(px(6.), px(764.)), size(px(28.), px(28.)))),
             toolbar_total: 0,
             toolbar_visible: 0,

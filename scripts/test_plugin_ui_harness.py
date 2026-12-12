@@ -1092,6 +1092,9 @@ while True:
                     state["timed_cues"] = 0
                 state["renders"] += 1
                 emit("[iris/control] key secondary-alt-shift-r handled=true")
+            elif arg == "i":
+                state["info"] = not state.get("info", False)
+                emit("[iris/control] key i handled=true")
             elif arg == "tab":
                 state["dir_open"] = not state["dir_open"]
                 if not state["dir_open"]:
@@ -1215,7 +1218,9 @@ while True:
                     "dock_margin": sh["dock_margin"],
                 }},
                 "colors": colors,
+                "sizes": {{"titlebar_h": 36}},
                 "bounds": {{
+                    "info": [12, 48, 330, 240] if state.get("info") else None,
                     "settings": settings_b,
                     "sidebar_toggle": sidebar_b,
                     "dock": dock,

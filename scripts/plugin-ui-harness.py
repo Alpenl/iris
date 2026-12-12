@@ -1334,6 +1334,8 @@ def verify_visual_recovery(
 def normalized_media_path(path: str | os.PathLike[str]) -> str:
     """Normalize a media file path for cross-platform comparison with mpv ``path``."""
     text = os.path.normcase(os.path.normpath(os.fspath(path)))
+    if sys.platform == "darwin" and os.path.isabs(text):
+        return os.path.realpath(text)
     if os.name == "nt":
         if text.startswith("\\\\?\\unc\\"):
             text = "\\\\" + text[8:]
@@ -1981,8 +1983,9 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         _select_theme_with_retry(iris, "graphite", timeout=args.timeout, settle_s=settle_s)
         iris.set_window_frame("standard", settle_s=0.0)
         iris.set_dock_style("standard", settle_s=settle_s)
-        iris.resize(1440, 900, settle_s=resize_settle_s)
-        iris.move_mouse(720.0, 450.0)
+        actual = iris.resize(1440, 900, settle_s=resize_settle_s)
+        win_w, win_h = normalize_window_size(actual["window"])
+        iris.move_mouse(win_w / 2, win_h / 2)
         iris.wait_for_toast_clear(max_wait=2.0)
 
         baseline_img: ImageBuffer | None = None
@@ -2066,7 +2069,9 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         sweep_failures: list[dict[str, Any]] = []
 
         for width, height in WINDOW_SIZES:
-            iris.resize(width, height, settle_s=resize_settle_s)
+            # The window manager may clamp the requested size to the visible desktop.
+            actual = iris.resize(width, height, settle_s=resize_settle_s)
+            win_w, win_h = normalize_window_size(actual["window"])
             for theme_id, expect_translucent, expect_borderless in sweep_themes:
                 is_plugin_theme = theme_id not in BUILTIN_THEMES
                 expected_colors = example_theme_colors.get(theme_id)
@@ -2097,8 +2102,8 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     if not ok_dock:
                         cell_errors.append(f"set_dock_style {dock_style!r} rejected: {reply_dock}")
                     # Wake bottom-hover / floating dock inside the bottom reveal zone with >2px travel.
-                    cx = max(20.0, width / 2.0)
-                    cy_bot = max(20.0, height - 10.0)
+                    cx = max(20.0, win_w / 2.0)
+                    cy_bot = max(20.0, win_h - 10.0)
                     iris.move_mouse(max(20.0, cx - 12.0), cy_bot)
                     iris.move_mouse(cx, cy_bot)
                     if settle_s > 0:
@@ -2162,7 +2167,8 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         }
 
         # Stage 4b: Frameless / slate-minimal hidden-titlebar & sidebar fallback entry strip probe.
-        iris.resize(1440, 900, settle_s=resize_settle_s)
+        actual = iris.resize(1440, 900, settle_s=resize_settle_s)
+        win_w, win_h = normalize_window_size(actual["window"])
         slate_loaded = any(spec.plugin_id == "example.slate-minimal" for spec in loaded_example_themes)
         minimal_theme = "example.slate-minimal" if slate_loaded else "graphite"
         minimal_expected_colors = example_theme_colors.get(minimal_theme)
@@ -2177,8 +2183,8 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         )
         iris.set_window_frame("frameless", settle_s=0.0)
         iris.set_dock_style("standard", settle_s=settle_s)
-        iris.move_mouse(708.0, 890.0)
-        iris.move_mouse(720.0, 890.0)
+        iris.move_mouse(win_w / 2 - 12, win_h - 10)
+        iris.move_mouse(win_w / 2, win_h - 10)
         if settle_s > 0:
             time.sleep(settle_s)
         minimal_closed = iris.query_ui_json()
@@ -2186,8 +2192,8 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             iris.send_key("tab")
             if settle_s > 0:
                 time.sleep(settle_s)
-            iris.move_mouse(708.0, 890.0)
-            iris.move_mouse(720.0, 890.0)
+            iris.move_mouse(win_w / 2 - 12, win_h - 10)
+            iris.move_mouse(win_w / 2, win_h - 10)
             minimal_closed = iris.query_ui_json()
         minimal_contract = expected_shell_contract(minimal_theme, "frameless", "standard")
         minimal_errors.extend(
@@ -2217,8 +2223,8 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         if settle_s > 0:
             time.sleep(max(settle_s, 0.12))
         # Probe 1: hover video bottom reveal zone -> window bottom dock visible alongside open sidebar.
-        iris.move_mouse(708.0, 890.0)
-        iris.move_mouse(720.0, 890.0)
+        iris.move_mouse(win_w / 2 - 12, win_h - 10)
+        iris.move_mouse(win_w / 2, win_h - 10)
         if settle_s > 0:
             time.sleep(settle_s)
         minimal_open = iris.query_ui_json()
@@ -2255,8 +2261,8 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             else 256.0
         )
         sb_x = max(24.0, min(sb_w * 0.5, 120.0))
-        iris.move_mouse(max(10.0, sb_x - 12.0), 890.0)
-        iris.move_mouse(sb_x, 890.0)
+        iris.move_mouse(max(10.0, sb_x - 12.0), win_h - 10)
+        iris.move_mouse(sb_x, win_h - 10)
         if settle_s > 0:
             time.sleep(settle_s)
         minimal_open_sidebar = iris.query_ui_json()
@@ -2283,6 +2289,26 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 bounds_tolerance=bounds_tolerance,
             )
         )
+        # Issue #245: the top controls must never cover the inspector close button.
+        # Check the rendered geometry both before and after revealing the titlebar.
+        if iris.send_key("i"):
+            try:
+                inspector_y = []
+                for y in (win_h / 2, 8.0):
+                    iris.move_mouse(win_w / 2, y)
+                    time.sleep(settle_s)
+                    snap = iris.query_ui_json()
+                    rect = normalize_rect(snap["bounds"].get("info"))
+                    if rect is None or rect[1] < snap["sizes"]["titlebar_h"]:
+                        minimal_errors.append(f"inspector overlaps top controls or is missing: {rect}")
+                    else:
+                        inspector_y.append(rect[1])
+                if len(set(inspector_y)) > 1:
+                    minimal_errors.append(f"inspector moved during top hover: {inspector_y}")
+            finally:
+                iris.send_key("i")
+        else:
+            minimal_errors.append("could not open inspector in frameless mode")
         if minimal_open_sidebar.get("directory_open") is True:
             iris.send_key("tab")
             if settle_s > 0:
@@ -2295,7 +2321,8 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         report["failures"].extend(f"minimal_shell: {e}" for e in minimal_errors)
 
         # Stage 5: ResetAppearance, overlay-clear & visual pixel recovery verification.
-        iris.resize(1440, 900, settle_s=resize_settle_s)
+        actual = iris.resize(1440, 900, settle_s=resize_settle_s)
+        win_w, win_h = normalize_window_size(actual["window"])
         _select_theme_with_retry(iris, "daylight", timeout=args.timeout, settle_s=settle_s)
         iris.set_window_frame("frameless", settle_s=0.0)
         iris.set_dock_style("floating", settle_s=settle_s)
@@ -2305,8 +2332,8 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         handled_reset = iris.send_key("secondary-alt-shift-r")
         if resize_settle_s > 0:
             time.sleep(resize_settle_s)
-        iris.move_mouse(708.0, 890.0)
-        iris.move_mouse(720.0, 890.0)
+        iris.move_mouse(win_w / 2 - 12, win_h - 10)
+        iris.move_mouse(win_w / 2, win_h - 10)
         if settle_s > 0:
             time.sleep(settle_s)
         restored_snap = iris.query_ui_json()
@@ -2320,7 +2347,7 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             )
         )
         if not args.skip_snap:
-            iris.move_mouse(720.0, 450.0)
+            iris.move_mouse(win_w / 2, win_h / 2)
             iris.wait_for_toast_clear(max_wait=4.0)
             restored_path = snap_root / "restored-graphite.png"
             if baseline_img is None:
@@ -2347,16 +2374,16 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         # Stage 6: Plugin counts & hidden-panel redraw-storm check (2s idle renders delta == 0).
         iris.set_window_frame("standard", settle_s=0.0)
         iris.set_dock_style("standard", settle_s=settle_s)
-        iris.move_mouse(708.0, 890.0)
-        iris.move_mouse(720.0, 890.0)
+        iris.move_mouse(win_w / 2 - 12, win_h - 10)
+        iris.move_mouse(win_w / 2, win_h - 10)
         if settle_s > 0:
             time.sleep(settle_s)
         plugin_check_snap = iris.query_ui_json()
         if plugin_check_snap.get("directory_open") is True:
             iris.send_key("tab")
             time.sleep(0.25)
-            iris.move_mouse(708.0, 890.0)
-            iris.move_mouse(720.0, 890.0)
+            iris.move_mouse(win_w / 2 - 12, win_h - 10)
+            iris.move_mouse(win_w / 2, win_h - 10)
             if settle_s > 0:
                 time.sleep(settle_s)
             plugin_check_snap = iris.query_ui_json()
@@ -2369,7 +2396,7 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             min_status_total=1 if watch_stats_loaded else None,
             bounds_tolerance=bounds_tolerance,
         )
-        iris.move_mouse(720.0, 450.0)
+        iris.move_mouse(win_w / 2, win_h / 2)
         iris.wait_for_toast_clear(max_wait=3.0)
         if settle_s > 0:
             time.sleep(min(0.4, settle_s * 3.5))
