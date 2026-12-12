@@ -110,6 +110,7 @@
 | 6.4 | macOS 换屏由 Core Animation 处理；Windows 读取当前显示器 ICC，跨显示器时更新 mpv 配置。 | 已实现并完成 Windows 双屏跨显示器切换实测；广色域/HDR 多屏组合待后续扩展验证 |
 | 6.5 | HDR / EDR。 | 计划（后续版本） |
 | 6.6 | 长期照片主视图管线是原生图层（macOS：ImageIO + `CALayer` 的 `CGImage` 内容），不是 GPUI 纹理；目前 `ImageIO` 已率先用于底部 160px 内存缩略图预览。 | 主视图原生层计划于后续版本 |
+| 6.7 | 没有 HDR10/HLG 兼容层的杜比视界（如 Profile 5）颜色错误（[讨论 #236](https://github.com/Alpenl/iris/discussions/236)）：固定版本的 mpv 在 render API 下只有旧 `gpu` 渲染器，会丢弃杜比视界映射。等 mpv 首个包含 [mpv#18845](https://github.com/mpv-player/mpv/pull/18845) 的正式版发布后再升级，届时 render API 默认改用 `gpu-next`；不提前固定开发版提交，也不按片源切换渲染器。升级后仍输出 SDR，与 6.5 无关。 | 等待上游正式版（上游变更记录标为 0.43.0） |
 
 ## 7. 照片走 mpv 的修补
 
@@ -125,7 +126,7 @@
 
 | # | 讨论稿的说法 | 复核结论 |
 |---|---|---|
-| 8.1 | D3D11 渲染要设 `MPV_RENDER_PARAM_BACKEND = "gpu-next"`，且 libplacebo ≥ 7.387 | `render.h` 没有 BACKEND 参数，是编的。真正要注意的是不恢复设备状态、不能用 SINGLETHREADED。|
+| 8.1 | D3D11 渲染要设 `MPV_RENDER_PARAM_BACKEND = "gpu-next"`，且 libplacebo ≥ 7.387 | `render.h` 没有 BACKEND 参数，是编的。真正要注意的是不恢复设备状态、不能用 SINGLETHREADED。mpv 0.43 起会新增另一个参数 `MPV_RENDER_PARAM_RENDERER`（23）用来选渲染器，见 6.7。|
 | 8.2 | 用 GPUI 的 `window.start_window_move()` 拖窗口 | 0.2.2 在 macOS / Windows 上是空函数。|
 | 8.3 | GPUI 视口层自带双指捏合缩放 | GPUI 0.2.2 没有 magnify 事件；已在 `platform/macos.rs` 通过原生 `NSMagnificationGestureRecognizer` 自行桥接。|
 | 8.4 | 立刻从 cocoa / objc 迁到 objc2 | GPUI 0.2.2 自己用旧库，迁移后类型不互通；不是当前的事。|

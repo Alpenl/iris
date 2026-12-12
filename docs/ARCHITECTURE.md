@@ -159,7 +159,7 @@ NSWindow contentView
 
 ### mpv render API 的 D3D11 事实（mpv 0.42，`/opt/homebrew/include/mpv/render_d3d11.h`）
 
-- 后端是 `MPV_RENDER_API_TYPE_D3D11`，参数是 `MPV_RENDER_PARAM_D3D11_INIT_PARAMS`（21）和 `MPV_RENDER_PARAM_D3D11_FBO`（22）。**没有** BACKEND 之类选择 gpu-next 的参数。不需要 ANGLE。
+- 后端是 `MPV_RENDER_API_TYPE_D3D11`，参数是 `MPV_RENDER_PARAM_D3D11_INIT_PARAMS`（21）和 `MPV_RENDER_PARAM_D3D11_FBO`（22）。0.42 **没有**选择 gpu-next 的参数，OpenGL 和 D3D11 都只能用旧 `gpu` 渲染器，它不处理杜比视界映射（见 [DECISIONS.md](DECISIONS.md) 6.7）。不需要 ANGLE。
 - mpv 用设备的 immediate context 渲染，**不恢复**设备上下文状态。
 - 用 `D3D11_CREATE_DEVICE_SINGLETHREADED` 创建的设备不支持 d3d11va 直接硬解（只能 copy-back）。
 
