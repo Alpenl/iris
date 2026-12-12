@@ -190,8 +190,8 @@ mod tests {
         let dir = TestDir::new("native-switch");
         let path = dir.join("one.png");
         let other = dir.join("two.png");
-        std::fs::write(&path, b"P1\n1 1\n0\n").unwrap();
-        std::fs::write(&other, b"P1\n1 1\n1\n").unwrap();
+        std::fs::write(&path, tiny_jpeg()).unwrap();
+        std::fs::write(&other, tiny_jpeg()).unwrap();
         let item = |path: &std::path::Path, native: bool| {
             let mut p = prepare(path, None).unwrap();
             let photo = p.photo.as_mut().unwrap();
