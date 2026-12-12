@@ -374,6 +374,15 @@ def _run_buffered_command(
     return label, cmd, completed
 
 
+def iris_build_command(env: dict[str, str]) -> list[str]:
+    # Desktop transfer tests use an isolated clipboard and export directory.
+    # Build once so the plugin smoke test and desktop receipts identify the same binary.
+    args = ["cargo", "build", "--locked", "-p", "iris"]
+    if env.get("IRIS_PHOTO_DESKTOP") == "1":
+        args.extend(["--features", "iris/devtools"])
+    return args
+
+
 def run_workspace_v2_tests(
     base_env: dict[str, str],
     c_guest: Path,
@@ -415,7 +424,7 @@ def run_workspace_v2_tests(
     if build_iris_binary:
         # Overlap building the non-test `iris` binary with the 5 already-compiled
         # test binaries (which never invoke Cargo and use isolated PID dirs & :0 ports).
-        tasks.append(("cargo build -p iris", ["cargo", "build", "--locked", "-p", "iris"], ROOT, base_env))
+        tasks.append(("cargo build -p iris", iris_build_command(base_env), ROOT, base_env))
     environments = {
         "lib": contract_env,
         "plugin_v2_contracts": contract_env,
@@ -585,7 +594,7 @@ def run_checks(directory: Path, evidence: RunEvidence):
 
     if not iris_built:
         evidence.skip_inventory()
-        subprocess.run(["cargo", "build", "--locked", "-p", "iris"], cwd=ROOT, env=env, check=True)
+        subprocess.run(iris_build_command(env), cwd=ROOT, env=env, check=True)
     executable = cargo_target_dir(env) / "debug" / ("iris.exe" if os.name == "nt" else "iris")
     executable_digest = evidence.watch(executable)
     result = subprocess.run([str(executable), "--check-plugin-runtime"], cwd=ROOT, env=env, check=True, capture_output=True, text=True, timeout=180)

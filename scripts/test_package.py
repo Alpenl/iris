@@ -4101,6 +4101,13 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                     ])
                 smoke.assert_called_once_with(payload, False, dist_out)
 
+    def test_photo_desktop_build_enables_the_isolated_transfer_controls_only_on_request(self):
+        ordinary = ["cargo", "build", "--locked", "-p", "iris"]
+        self.assertEqual(run_plugin_v2_ci.iris_build_command({}), ordinary)
+        self.assertEqual(run_plugin_v2_ci.iris_build_command({"IRIS_PHOTO_DESKTOP": "0"}), ordinary)
+        self.assertEqual(run_plugin_v2_ci.iris_build_command({"IRIS_PHOTO_DESKTOP": "1"}),
+                         ordinary + ["--features", "iris/devtools"])
+
     def test_run_workspace_v2_tests_overlaps_iris_build_and_fails_closed(self):
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory).resolve()
