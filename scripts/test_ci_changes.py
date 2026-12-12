@@ -1,0 +1,217 @@
+"""Behavioral checks for the PR and local Checks selectors."""
+from importlib.util import module_from_spec, spec_from_file_location
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SCRIPT = Path(__file__).with_name("ci-changes.py")
+spec = spec_from_file_location("ci_changes", SCRIPT)
+changes = module_from_spec(spec)
+spec.loader.exec_module(changes)
+
+# docs_only, scripts_only, official_plugins_changed
+DOCS = (True, False, False)
+SCRIPTS = (False, True, False)
+PLATFORMS = (False, False, False)
+REBUILD = (False, False, True)
+
+
+class PathPolicyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.crates = changes.official_crates((changes.ROOT / changes.PLUGIN_BUILDER).read_bytes())
+
+    def test_only_root_and_docs_markdown_or_exact_script_paths_are_lightweight(self):
+        for paths, expected in [
+            ([], REBUILD),
+            (["README.zh-CN.md", "docs/sub dir/guide.md", "docs/.md"], DOCS),
+            (["scripts/check-project.py"], SCRIPTS),
+            (["README.md", "scripts/test_ci_changes.py", "scripts/test_New_v2.py"], SCRIPTS),
+            (["scripts/make-photo-test-media.sh", "scripts/release/build-delta.py",
+              "scripts/release/windows-installer.iss", "scripts/release/sign-windows.ps1",
+              ".github/workflows/release-policy.yml"], SCRIPTS),
+            (["docs/TESTING.md", "scripts/ci-deps-hash.py", "crates/iris/src/main.rs"], PLATFORMS),
+            (["unknown", "Cargo.lock"], REBUILD),
+        ]:
+            with self.subTest(paths=paths):
+                self.assertEqual(changes.classify(paths, self.crates)[:3], expected)
+
+        for path in [
+            ".md", "docs/picture.png", "docs.md.txt", "examples/plugins/README.md",
+            "fake\nREADME.md", "docs/multi\rline.md", "docs/a.md\n",
+            "scripts/test_.py", "scripts/test_near-miss.py", "scripts/tests/test_nested.py",
+            "scripts/test_foo.py\n", "scripts/test_测试.py",
+            ".github/pull_request_template.md", "scripts/new.py", "scripts/check-project.py.bak",
+            "scripts/release/build-media.py", ".github/workflows/media-sdk.yml",
+            "crates/iris-api-extra/src/lib.rs", "Resources/PluginsOld/index.json",
+        ]:
+            with self.subTest(path=path):
+                self.assertEqual(changes.classify([path], self.crates)[:3], PLATFORMS)
+
+    def test_every_official_source_and_published_readme_requires_rebuild(self):
+        builder = runpy.run_path(str(changes.ROOT / "scripts/build-official-plugins.py"))
+        self.assertEqual(self.crates, builder["OFFICIAL_SOURCE_CRATES"])
+        self.assertTrue({"iris-api", "iris-plugin-sdk", "iris-plugin-guides", "iris-plugin-webdav"} <= set(self.crates))
+        inputs = [
+            "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config", ".cargo/config.toml",
+            "Resources/Plugins/index.json", "Resources/Plugins/README.md",
+            "crates/iris-api/README.md", "crates/iris-plugin-sdk/README.md",
+            "scripts/build-official-plugins.py", "scripts/run-plugin-v2-ci.py", "scripts/rust_tests.py",
+            "scripts/ci-changes.py", ".github/workflows/check.yml",
+        ]
+        for name in self.crates:
+            inputs.extend(f"crates/{name}/{file}" for file in ("Cargo.toml", "src/lib.rs", "plugin.json"))
+        for path in inputs:
+            with self.subTest(path=path):
+                result = changes.classify(["README.md", "scripts/check-project.py", path], self.crates)
+                self.assertEqual(result[:3], REBUILD)
+
+    def test_incomplete_or_ambiguous_git_output_is_never_a_docs_only_change(self):
+        for raw in (b"README.md", b"README.md\0\0", b"\0"):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                changes.paths_z(raw)
+        paths = changes.paths_z(b"docs/a.md\0src/\xff.rs\0")
+        self.assertEqual(changes.classify(paths, self.crates)[:3], PLATFORMS)
+        self.assertEqual(changes.classify(changes.paths_z(b"docs/\xff.md\0"), self.crates)[:3], PLATFORMS)
+        with patch.object(changes, "git", side_effect=subprocess.CalledProcessError(1, "git diff")):
+            self.assertEqual(changes.select(None, None, None)[:3], REBUILD)
+
+
+class GitChangesTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name) / "repo"
+        self.root.mkdir()
+        self.output = Path(temp.name) / "github-output"
+        self.env = {key: val for key, val in os.environ.items() if not key.startswith("GIT_")}
+        self.env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                        GITHUB_OUTPUT=str(self.output))
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "fixture@example.invalid")
+        self.write(".gitignore", "target/\n")
+        self.write("scripts/build-official-plugins.py",
+                   'OFFICIAL_SOURCE_CRATES = ("iris-fixture",)\nraise RuntimeError("do not execute")\n')
+        shutil.copyfile(SCRIPT, self.root / "scripts/ci-changes.py")
+        self.write("README.md", "before\n")
+        self.write("crates/iris-fixture/src/lib.rs", "official\n")
+        self.commit()
+
+    def git(self, *args):
+        subprocess.run(["git", *args], cwd=self.root, env=self.env, check=True, capture_output=True)
+
+    def write(self, name, text):
+        path = self.root / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_text(text, encoding="utf-8")
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("commit", "-qm", "fixture")
+
+    def check(self, expected, *args):
+        before = "previous=keep\n"
+        self.output.write_text(before, encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, "-B", "scripts/ci-changes.py", *args],
+            env=self.env, cwd=self.root, text=True, capture_output=True, check=True,
+        )
+        keys = ("docs_only", "scripts_only", "official_plugins_changed")
+        outputs = "".join(f"{name}={str(value).lower()}\n" for name, value in zip(keys, expected))
+        reason, actual = result.stdout.split("\n", 1)
+        self.assertTrue(reason)
+        self.assertEqual(actual, outputs, reason)
+        extra = outputs if "--github-output" in args else ""
+        self.assertEqual(self.output.read_text(encoding="utf-8"), before + extra)
+        return reason
+
+    def test_pr_compares_merge_to_first_parent_and_all_other_events_rebuild(self):
+        self.git("switch", "-qc", "topic")
+        self.write("docs/topic.md", "notes\n")
+        self.commit()
+        self.git("switch", "-q", "main")
+        self.write("Cargo.lock", "main only\n")
+        self.commit()
+        self.git("merge", "--no-ff", "-m", "merge topic", "topic")
+        for event in ("pull_request", "push", "workflow_dispatch", "schedule", "pull_request_target"):
+            with self.subTest(event=event):
+                self.check(DOCS if event == "pull_request" else REBUILD,
+                           "--event", event, "--github-output", str(self.output))
+        self.check(REBUILD, "--base", "HEAD^2", "--head", "HEAD")
+
+    def test_single_parent_bad_revision_and_empty_diff_fail_closed(self):
+        self.check(REBUILD, "--event", "pull_request")
+        self.write("README.md", "after\n")
+        self.commit()
+        self.check(REBUILD, "--event", "pull_request")
+        self.check(REBUILD, "--base", "missing")
+        self.check(REBUILD, "--base", "HEAD")
+        self.check(DOCS, "--base", "HEAD^")
+        self.write("scripts/build-official-plugins.py", "OFFICIAL_SOURCE_CRATES = load()\n")
+        self.commit()
+        self.write("README.md", "docs-only change with invalid source list\n")
+        self.commit()
+        self.check(REBUILD, "--base", "HEAD^")
+        self.check(DOCS, "--base", "HEAD~3", "--head", "HEAD~2")
+
+    def test_pr_with_two_parents_still_needs_an_actual_change(self):
+        for topic, expected in [("empty", REBUILD), ("checks", SCRIPTS)]:
+            self.git("switch", "-qc", topic)
+            if topic == "empty":
+                self.git("commit", "--allow-empty", "-qm", "empty")
+            else:
+                self.write("scripts/test_new.py", "# test\n")
+                self.commit()
+            self.git("switch", "-q", "main")
+            self.git("merge", "--no-ff", "-m", "merge topic", topic)
+            self.check(expected, "--event", "pull_request", "--github-output", str(self.output))
+
+    def test_renames_include_both_old_and_new_paths(self):
+        source = "crates/iris-fixture/src/lib.rs"
+        for old, new in [(source, "moved.md"), ("moved.md", source)]:
+            self.git("mv", old, new)
+            self.commit()
+            self.assertIn(source, self.check(REBUILD, "--base", "HEAD^"))
+
+    def test_local_includes_index_worktree_and_untracked_but_respects_ignores(self):
+        self.write("README.md", "staged\n")
+        self.git("add", "README.md")
+        self.write("target/debug/generated.rs", "ignored\n")
+        self.check(DOCS, "--local")
+        self.write("scripts/check-project.py", "# new script\n")
+        self.check(SCRIPTS, "--local")
+        self.write("crates/new/src/main.rs", "new\n")
+        self.check(PLATFORMS, "--local")
+        self.write("crates/iris-fixture/src/lib.rs", "unstaged\n")
+        index = self.root / ".git/index"
+        before = index.read_bytes()
+        self.check(REBUILD, "--local")
+        self.assertEqual(index.read_bytes(), before)
+
+    def test_local_staged_build_input_is_still_visible_after_an_unstaged_undo(self):
+        source = "crates/iris-fixture/src/lib.rs"
+        self.write(source, "staged\n")
+        self.git("add", source)
+        self.write(source, "official\n")
+        self.write("README.md", "changed\n")
+        self.check(REBUILD, "--local")
+
+    @unittest.skipIf(os.name == "nt", "Windows excludes newline characters from filenames")
+    def test_git_paths_are_nul_delimited_and_cannot_inject_outputs(self):
+        self.write("docs/multi\nCargo.lock\nline.md", "notes\n")
+        self.commit()
+        self.check(PLATFORMS, "--base", "HEAD^")
+        self.write("README.md\ndocs_only=true", "new\n")
+        self.commit()
+        self.check(PLATFORMS, "--base", "HEAD^")
+
+
+if __name__ == "__main__":
+    unittest.main()

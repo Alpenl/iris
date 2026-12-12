@@ -38,60 +38,7 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
-        run: |
-          set -euo pipefail
-          emit_full() {
-            echo "docs_only=false" >> "$GITHUB_OUTPUT"
-            echo "scripts_only=false" >> "$GITHUB_OUTPUT"
-            echo "official_plugins_changed=true" >> "$GITHUB_OUTPUT"
-          }
-          if [[ "$EVENT_NAME" != "pull_request" ]]; then
-            echo "Event $EVENT_NAME: running full checks"
-            emit_full
-            exit 0
-          fi
-          if ! git rev-parse --verify HEAD^1 >/dev/null 2>&1 || ! git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
-            echo "Merge parents unavailable: failing closed to full checks"
-            emit_full
-            exit 0
-          fi
-          mapfile -d '' -t changed < <(git -c core.quotepath=false diff --name-only --no-renames -z HEAD^1 HEAD)
-          if ! wait $!; then
-            echo "git diff failed: failing closed to full checks"
-            emit_full
-            exit 0
-          fi
-          if [[ "${#changed[@]}" -eq 0 ]]; then
-            echo "No changed files detected: failing closed to full checks"
-            emit_full
-            exit 0
-          fi
-          docs_only=true
-          scripts_only=true
-          official_plugins_changed=false
-          for path in "${changed[@]}"; do
-            is_doc=false
-            if [[ "$path" =~ ^(docs/.*|[^/]+)\.md$ ]]; then
-              is_doc=true
-            else
-              docs_only=false
-            fi
-            if [[ "$is_doc" != "true" ]] && [[ ! "$path" =~ ^(scripts/(check-project|test_package|test_iris_plugin_cli|test_plugin_ui_harness|plugin-ui-harness|control-client|iris-plugin|ci-deps-hash|icc-report|photo-harness|benchmark-plugin-v2|make-webp-test-media|check-windows-installer)\.py|scripts/make-photo-test-media\.sh|scripts/release/(package|build-delta|build-latest-manifest|check-release-gate|sign-latest-manifest)\.py|scripts/release/(install-inno|sign-windows)\.ps1|scripts/release/windows-installer\.iss|\.github/workflows/(release-build|release-compile|release-package|release-policy|release-cache-warm|cleanup-pr-caches|media-sdk-release)\.yml)$ ]]; then
-              scripts_only=false
-            fi
-            if [[ "$path" =~ ^(crates/iris-api/|crates/iris-plugin-sdk/|crates/iris-plugin-guides/|crates/iris-plugin-webdav/|Resources/Plugins/|\.cargo/|scripts/build-official-plugins\.py$|scripts/run-plugin-v2-ci\.py$|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.github/workflows/check\.yml$) ]]; then
-              official_plugins_changed=true
-            fi
-          done
-          if [[ "$docs_only" == "true" ]]; then
-            scripts_only=false
-          fi
-          echo "Classified ${#changed[@]} changed file(s): docs_only=$docs_only scripts_only=$scripts_only official_plugins_changed=$official_plugins_changed"
-          {
-            echo "docs_only=$docs_only"
-            echo "scripts_only=$scripts_only"
-            echo "official_plugins_changed=$official_plugins_changed"
-          } >> "$GITHUB_OUTPUT"
+        run: python3 -B scripts/ci-changes.py --event "$EVENT_NAME" --github-output "$GITHUB_OUTPUT"
       - if: steps.detect.outputs.docs_only != 'true' && steps.detect.outputs.scripts_only != 'true'
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
