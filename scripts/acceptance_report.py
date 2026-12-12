@@ -173,7 +173,10 @@ def _verify(target: Path, meta: dict, raw) -> dict:
     if kind in COLLECTION:
         observed = raw["observations"]
         suite = runpy.run_path(str(ROOT / f"scripts/test-{kind}.py"))
-        suite["verify_observations"](observed)
+        if kind == "photo-transfer":
+            suite["verify_observations"](observed, meta["platform"])
+        else:
+            suite["verify_observations"](observed)
         return {"summary": COLLECTION[kind], "observations": observed}
     if kind == "photo-detail":
         observed = raw["observations"]

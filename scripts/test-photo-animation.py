@@ -14,7 +14,7 @@ import tempfile
 import time
 
 from photo_animation import HOLDS, MOTION, STILLS, write_samples
-from photo_frames import pixel, video_rect, window_width
+from photo_frames import capture_srgb, pixel, video_rect, window_width
 from run_evidence import record_run
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -122,7 +122,7 @@ def observe(s, path):
     # longer than a frame on a high-DPI display.
     samples = []
     for screenshot, (x, y, w, h), width, row in shots:
-        image = UI["ui"]["load_image_rgb"](screenshot)
+        image = capture_srgb(screenshot, UI["ui"])
         scale = image.width / width
         row["rgb"] = [list(pixel(image, (x + w / 2) * scale + dx, (y + h / 2) * scale))
                       for dx in (-24, 24)]

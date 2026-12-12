@@ -166,6 +166,29 @@ def window_width(state_line):
     return float(m.group(1)) if m else None
 
 
+def capture_srgb(path, ui):
+    """Compare source colours in sRGB, even on a wide-gamut display."""
+    if sys.platform != "darwin":
+        return ui["load_image_rgb"](path)  # The Windows capture is an untagged DIB.
+    try:
+        from PIL import Image, ImageCms
+    except ImportError:
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory(dir=path.parent) as work:
+            output = Path(work) / "srgb.png"
+            subprocess.run(["/usr/bin/sips", "-m", "/System/Library/ColorSync/Profiles/sRGB Profile.icc",
+                            path, "--out", output], capture_output=True, check=True)
+            return ui["load_image_rgb"](output)
+    import io
+    with Image.open(path) as capture:
+        image = capture.convert("RGB")
+        if profile := capture.info.get("icc_profile"):
+            source = ImageCms.getOpenProfile(io.BytesIO(profile))
+            image = ImageCms.profileToProfile(image, source, ImageCms.createProfile("sRGB"), outputMode="RGB")
+        return ui["ImageBuffer"](width=image.width, height=image.height, rgb=image.tobytes())
+
+
 def pixel(image, x, y):
     if not (0 <= x < image.width and 0 <= y < image.height):
         raise ValueError(f"Sample {(x, y)} outside {image.width}x{image.height} screenshot")
