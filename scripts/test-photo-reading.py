@@ -163,6 +163,7 @@ def backgrounds(s, path, native):
         wait(lambda: interaction(s), lambda r: r["photo_background"] == mode, "background choice")
         samples[mode] = wait(lambda: alpha_samples(s), lambda v: alpha_visible(v, mode),
                              f"{mode} pixels", timeout=10)
+        print(f"{'native' if native else 'mpv'} {mode} at 50% alpha: {samples[mode]['half']}", flush=True)
     check(reply(s, "photo-background dark") == "ok", "restore dark")
     return samples
 
@@ -279,8 +280,15 @@ def verify_observations(data, platform=None):
         for mode in ("dark", "light", "checker"):
             require(alpha_visible(modes[mode], mode))
         a, b, c = (modes[k]["half"] for k in ("dark", "light", "checker"))
-        require(match(a, [v / 2 for v in INK]) and match(b, [(v + 255) / 2 for v in INK])
-                and all(x < y < z for x, y, z in zip(a, c, b, strict=True)))
+        # Convert INK to the compositor's colour space, blend at 128/255
+        # over black, white, #808080 or #C0C0C0, then sample in sRGB.
+        # The same source maps to (87,177,104) in the Display P3 profile.
+        palettes = [((18, 90, 48), (145, 217, 175), (82, 154, 112), (114, 186, 144))]
+        if system == "macos":
+            palettes.append(((23, 90, 48), (158, 218, 176), (93, 155, 113), (126, 186, 145)))
+        require(any(match(a, dark, 6) and match(b, light, 6)
+                    and any(match(c, gray, 6) for gray in tiles)
+                    for dark, light, *tiles in palettes))
 
 
 def exercise(binary, root):

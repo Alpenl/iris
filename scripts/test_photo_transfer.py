@@ -3,12 +3,15 @@ import hashlib
 from pathlib import Path
 import runpy
 import struct
+import sys
 import unittest
+from unittest.mock import patch
 import zlib
 
-from photo_transfer_receivers import EXPECTED, SIGNATURE, authorized_desktop, verify_dib, verify_png
-
-SCRIPT = runpy.run_path(str(Path(__file__).with_name("test-photo-transfer.py")))
+SCRIPTS = Path(__file__).resolve().parent
+with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
+    SCRIPT = runpy.run_path(str(SCRIPTS / "test-photo-transfer.py"))
+    from photo_transfer_receivers import EXPECTED, SIGNATURE, authorized_desktop, verify_dib, verify_png
 
 
 def png(pixels=EXPECTED, mode=0, extra=b""):
