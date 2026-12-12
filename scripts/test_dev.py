@@ -420,6 +420,24 @@ class Reports(unittest.TestCase):
                 read(window, db, seed, "private-target", 4, "blue")
             self.assertNotIn("private-", str(failure.exception))
 
+    def test_culling_rejection_requires_a_boolean_and_preserves_all_previous_fields(self):
+        read = report.CULLING["read_saved_mark"]
+        mark = report.CULLING["marks"]
+        window, db = Mock(), Mock()
+        state = dict(media_ready=True, photo_culling=dict(busy=False))
+        window.wait_for.side_effect = lambda prefix: (0, prefix + json.dumps(state))
+        legacy = mark(2, "green")
+        rejected = dict(legacy, rejected=True)
+        for expected, saved in [(False, legacy), (True, rejected)]:
+            db.read_text.return_value = json.dumps({"a": saved})
+            self.assertEqual(read(window, db, {}, "a", 2, "green", rejected=expected), (saved, None))
+        for broken in [legacy, dict(rejected, rejected=1), dict(rejected, rejected="private-data"),
+                       dict(rejected, markers={}), dict(rejected, rating=0), dict(rejected, color=None)]:
+            db.read_text.return_value = json.dumps({"a": broken})
+            with self.assertRaises(AssertionError) as failure:
+                read(window, db, {}, "a", 2, "green", rejected=True)
+            self.assertNotIn("private-data", str(failure.exception))
+
     def test_photo_report_compares_toolbar_to_mpv_and_does_not_grant_plugin_credit(self):
         path = self.target / "v2-contracts/photo-mode.json"
         red, green, blue, yellow = [237, 38, 40], [40, 223, 76], [34, 59, 237], [237, 214, 40]
@@ -818,10 +836,13 @@ class CullingAndBundle(unittest.TestCase):
 
     def publish(self):
         observed = {
-            "counts": [4, 2, 1, 2, 1, 4, 3, 2, 1, 0, 1, 0, 4, 2, 1],
+            "counts": [4, 2, 1, 2, 1, 4, 3, 2, 1, 0, 1, 0, 4, 2, 1, 4, 4, 3, 4, 3, 4, 3, 4, 4, 3],
             "ratings": [4, 0, 4, 2, 2, 2],
             "labels": ["blue", "green", "blue", "green"],
             "opened": ["a.png", "b.png", "a.png"],
+            "rejections": [True, False, True, False, True],
+            "reopened": {"matches": 3, "next": "b.png", "previous": "d.png"},
+            "originals_unchanged": True,
             "private_controls": None, "windows": 2,
         }
         report.CULLING["verify_observations"](observed)
@@ -899,6 +920,9 @@ class CullingAndBundle(unittest.TestCase):
         original = self.path.read_bytes()
         meta = json.loads(self.sidecar.read_bytes())
         for changes in ({"windows": 2.0}, {"ratings": [4, False, 4, 2, 2, 2]},
+                        {"rejections": [1, False, True, False, True]}, {"originals_unchanged": 1},
+                        {"rejections": [True, False, True, True, True]}, {"originals_unchanged": False},
+                        {"reopened": {"matches": 3, "next": "b.png", "previous": "a.png"}},
                         {"private_controls": {}}, {"opened": ["b.png", "a.png", "b.png"]}):
             raw = json.loads(original)
             raw["observations"].update(changes)

@@ -695,6 +695,7 @@ impl Keymap {
                         | "photo_redo"
                         | "photo_shuffle"
                         | "photo_gallery"
+                        | "photo_reject"
                         | "photo_compare"
                         | "photo_keep_view"
                         | "photo_peek"
@@ -989,6 +990,7 @@ mod tests {
             ("photo_next", "secondary-shift-z", "photo_redo"),
             ("photo_prev", "shift-p", "photo_shuffle"),
             ("photo_prev", "shift-g", "photo_gallery"),
+            ("photo_prev", "shift-x", "photo_reject"),
             ("photo_prev", "c", "photo_compare"),
             ("photo_prev", "k", "photo_keep_view"),
             ("photo_prev", "z", "photo_peek"),

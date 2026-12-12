@@ -87,6 +87,7 @@ actions!(
         PeekPhoto,
         UndoPhotoMark,
         RedoPhotoMark,
+        TogglePhotoRejection,
         NewWindow,
         OpenFile,
         OpenFolder,
@@ -201,6 +202,7 @@ fn push_action_binding(out: &mut Vec<KeyBinding>, action_id: &str, key: &str, ct
         "photo_peek" => KeyBinding::new(key, PeekPhoto, Some(ctx)),
         "photo_undo" => KeyBinding::new(key, UndoPhotoMark, Some(ctx)),
         "photo_redo" => KeyBinding::new(key, RedoPhotoMark, Some(ctx)),
+        "photo_reject" => KeyBinding::new(key, TogglePhotoRejection, Some(ctx)),
         "open_prev" => KeyBinding::new(key, OpenPreviousMedia, Some(ctx)),
         "open_next" => KeyBinding::new(key, OpenNextMedia, Some(ctx)),
         "toggle_image_size" => KeyBinding::new(key, ToggleImageSize, Some(ctx)),
@@ -522,6 +524,7 @@ impl WindowShell {
             "photo_peek" => self.toggle_image_size(&ToggleImageSize, window, cx),
             "photo_undo" => self.replay_photo_edit(PhotoHistoryAction::Undo, cx),
             "photo_redo" => self.replay_photo_edit(PhotoHistoryAction::Redo, cx),
+            "photo_reject" => self.toggle_photo_rejection(None, cx),
             "open_prev" => self.prev_item(&OpenPreviousMedia, window, cx),
             "open_next" => self.next_item(&OpenNextMedia, window, cx),
             "open_file" => self.open_file(&OpenFile, window, cx),
@@ -670,6 +673,12 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, |this, _: &RedoPhotoMark, _, cx| {
             this.replay_photo_edit(PhotoHistoryAction::Redo, cx);
         }))
+        .on_action(model_listener(
+            model,
+            |this, _: &TogglePhotoRejection, _, cx| {
+                this.toggle_photo_rejection(None, cx);
+            },
+        ))
         .on_action(model_listener(model, WindowShell::new_window))
         .on_action(model_listener(model, WindowShell::open_file))
         .on_action(model_listener(model, WindowShell::open_folder))

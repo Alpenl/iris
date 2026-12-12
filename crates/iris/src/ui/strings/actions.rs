@@ -123,6 +123,7 @@ pub(crate) fn action_title(locale: UiLocale, id: &str) -> &'static str {
         "photo_peek" => locale.pick("按住临时查看原图或全图", "Hold for Actual Size or Fit"),
         "photo_undo" => locale.pick("撤销照片标记", "Undo Photo Mark"),
         "photo_redo" => locale.pick("重做照片标记", "Redo Photo Mark"),
+        "photo_reject" => locale.pick("切换照片淘汰标记", "Toggle Photo Rejection"),
         "clear_photo_rating" => locale.pick("清除照片评分", "Clear Photo Rating"),
         "rate_photo_1" => locale.pick("照片评为 1 星", "Rate Photo 1 Star"),
         "rate_photo_2" => locale.pick("照片评为 2 星", "Rate Photo 2 Stars"),
@@ -231,6 +232,7 @@ pub(in crate::ui) fn action_search_keywords(id: &str) -> &'static str {
         "photo_peek" => "photo hold peek preview 临时 原图 适应",
         "photo_undo" => "photo image mark rating undo chexiao",
         "photo_redo" => "photo image mark rating redo chongzuo",
+        "photo_reject" => "photo image mark reject restore taotai 淘汰 取消",
         id if iris_core::keymap::PHOTO_RATING_ACTIONS.contains(&id) => {
             "photo image rate rating stars 照片 图片 评分 星级 pingfen xingji"
         }

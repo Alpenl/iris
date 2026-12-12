@@ -513,6 +513,15 @@ pub const ACTIONS: &[ActionEntry] = &[
     rating(4, "4", "secondary-4"),
     rating(5, "5", "secondary-5"),
     act(
+        "photo_reject",
+        C_PHOTO,
+        CTX_IMG,
+        "shift-x",
+        "shift-x",
+        "shift-x",
+        "shift-x",
+    ),
+    act(
         "photo_undo",
         C_PHOTO,
         CTX_IMG,

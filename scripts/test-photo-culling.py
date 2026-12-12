@@ -7,7 +7,7 @@ from pathlib import Path
 import runpy
 import tempfile
 
-from run_evidence import record_run
+from run_evidence import file_sha256, record_run
 
 ROOT = Path(__file__).resolve().parents[1]
 UI = runpy.run_path(str(ROOT / "scripts/test-window-interactions.py"))
@@ -15,9 +15,12 @@ check, click, interaction, key, reply, wait = (UI[k] for k in ("check", "click",
 MOD = UI["MOD"]
 
 
-def marks(stars, color):
-    return {"rating": stars, "color": color,
-            "markers": {"seed": {"id": "seed", "position_ms": "0", "label": "keep", "color": "orange"}}}
+def marks(stars, color, *, rejected=False):
+    row = {"rating": stars, "color": color,
+           "markers": {"seed": {"id": "seed", "position_ms": "0", "label": "keep", "color": "orange"}}}
+    if rejected:
+        row["rejected"] = True
+    return row
 
 
 def mark_summary(records, expected, target):
@@ -33,13 +36,16 @@ def mark_summary(records, expected, target):
         if color not in (None, "red", "orange", "yellow", "green", "blue", "purple", "gray"):
             color = "invalid"
         same_markers = row.get("markers") == expected[target]["markers"]
+        rejected = row.get("rejected", False)
+        if type(rejected) is not bool:
+            rejected = "invalid"
         details = (f"rating={rating}, color={color}, markers_match={same_markers}, "
-                   f"fields_match={row.keys() == expected[target].keys()}")
+                   f"rejected={rejected}, fields_match={row.keys() == expected[target].keys()}")
     siblings = sum(records.get(k) != v for k, v in expected.items() if k != target)
     return f"{details}, changed_siblings={siblings}, extra_records={len(records.keys() - expected.keys())}"
 
 
-def read_saved_mark(s, db, seed, target, stars, color, *, after_click=None):
+def read_saved_mark(s, db, seed, target, stars, color, *, rejected=False, after_click=None):
     observed_count = None
     if after_click is not None:
         button, count = after_click
@@ -58,84 +64,92 @@ def read_saved_mark(s, db, seed, target, stars, color, *, after_click=None):
         observed_count = observed["matches"]
 
     records = UI["read_photo_marks"](s, db)
-    expected = {**seed, target: marks(stars, color)}
-    if records != expected or any(type(row["rating"]) is not int for row in records.values()):
+    expected = {**seed, target: marks(stars, color, rejected=rejected)}
+    if records != expected or any(type(row["rating"]) is not int or type(row.get("rejected", False)) is not bool
+                                  for row in records.values()):
         step = after_click[0] if after_click else "annotation check"
-        raise AssertionError(f"{step}: expected {stars} stars, {color} with unchanged markers and siblings, "
+        raise AssertionError(f"{step}: expected {stars} stars, {color}, rejected={bool(rejected)} "
+                             "with unchanged markers and siblings, "
                              f"observed {mark_summary(records, expected, target)}")
     return records[target], observed_count
 
 
 def verify_observations(observed):
     expected = {
-        "counts": [4, 2, 1, 2, 1, 4, 3, 2, 1, 0, 1, 0, 4, 2, 1],
+        "counts": [4, 2, 1, 2, 1, 4, 3, 2, 1, 0, 1, 0, 4, 2, 1, 4, 4, 3, 4, 3, 4, 3, 4, 4, 3],
         "ratings": [4, 0, 4, 2, 2, 2],
         "labels": ["blue", "green", "blue", "green"],
         "opened": ["a.png", "b.png", "a.png"],
+        "rejections": [True, False, True, False, True],
+        "reopened": {"matches": 3, "next": "b.png", "previous": "d.png"},
+        "originals_unchanged": True,
         "private_controls": None,
         "windows": 2,
     }
-    if observed != expected or any(type(n) is not int for n in observed["counts"] + observed["ratings"]):
+    if json.dumps(observed, sort_keys=True, allow_nan=False) != json.dumps(expected, sort_keys=True):
         raise ValueError("unexpected photo culling observations")
+
+
+def ready(s):
+    state = interaction(s)
+    ui = state["photo_culling"]
+    return ui if state["media_ready"] and ui and not ui["busy"] else None
+
+
+def press(s, name):
+    if not s.query_ui_json()["bounds"]["info"]:
+        key(s, "i")
+        wait(s.query_ui_json, lambda view: view["bounds"]["info"], "open details")
+    # Use the painted inspector bounds, including on short displays.
+    before = s.query_ui_json()["renders"]
+    check(reply(s, "scroll-info-end") == "true", "details did not open")
+    wait(s.query_ui_json, lambda view: view["renders"] > before, "inspector layout")
+    ui = wait(lambda: ready(s), lambda state: state and name in state["controls"], name)
+    click(s, ui["controls"][name])
+
+
+def at(s, path):
+    def current():
+        media = s.get_prop("path")
+        return Path(media).resolve() if media and ready(s) else None
+    return wait(current, lambda p: p == path, f"ready photo {path.name}").name
 
 
 def exercise(s, photos, db, seed):
     a, b = photos[:2]
-    counts, ratings, labels, opened = [], [], [], []
-
-    def ready():
-        state = interaction(s)
-        ui = state["photo_culling"]
-        return ui if state["media_ready"] and ui and not ui["busy"] else None
+    counts, ratings, labels, opened, rejections = [], [], [], [], []
 
     def expect(**values):
         def matches(state):
             return state and all(state[k] == v for k, v in values.items())
-        ui = wait(ready, matches, f"culling controls {values}")
+        ui = wait(lambda: ready(s), matches, f"culling controls {values}")
         if "matches" in values:
             counts.append(ui["matches"])
         return ui
 
-    def at(path):
-        def current():
-            media = s.get_prop("path")
-            return Path(media).resolve() if media and ready() else None
-        actual = wait(current, lambda p: p == path, f"ready photo {path.name}")
-        opened.append(actual.name)
-
-    def press(name):
-        if not s.query_ui_json()["bounds"]["info"]:
-            key(s, "i")
-            wait(s.query_ui_json, lambda view: view["bounds"]["info"], "open details")
-        # All actions below use painted button bounds and real clicks. Scroll the
-        # existing inspector to reveal controls on short displays.
-        before = s.query_ui_json()["renders"]
-        check(reply(s, "scroll-info-end") == "true", "details did not open")
-        wait(s.query_ui_json, lambda view: view["renders"] > before, "inspector layout")
-        ui = wait(ready, lambda state: state and name in state["controls"], name)
-        click(s, ui["controls"][name])
-
-    def saved(stars, color, *, record_rating=False, record_label=False, after_click=None):
-        row, count = read_saved_mark(s, db, seed, a.as_uri(), stars, color, after_click=after_click)
+    def saved(stars, color, *, record_rating=False, record_label=False, rejected=None, after_click=None):
+        row, count = read_saved_mark(s, db, seed, a.as_uri(), stars, color, rejected=rejected, after_click=after_click)
         if count is not None:
             counts.append(count)
         if record_rating:
             ratings.append(row["rating"])
         if record_label:
             labels.append(row["color"])
+        if rejected is not None:
+            rejections.append(row.get("rejected", False))
 
     s.open_and_wait(a)
     reply(s, "focus-window 0")
     s.resize(1100, 820)
-    at(a)
+    opened.append(at(s, a))
     first = interaction(s)["window_id"]
     expect(auto=False, filter=False, matches=4, undo=False, redo=False)
-    press("rating-filter-1")  # unrated
+    press(s, "rating-filter-1")  # unrated
     expect(filter=True, matches=2)
-    press("auto-0")
+    press(s, "auto-0")
     expect(auto=True)
     key(s, "4")
-    at(b)
+    opened.append(at(s, b))
     saved(4, "green", record_rating=True)
     expect(matches=1, undo=True)
 
@@ -164,25 +178,25 @@ def exercise(s, photos, db, seed):
     saved(4, "green", record_rating=True)
     expect(matches=1, undo=True, redo=False)
 
-    press("auto-0")
+    press(s, "auto-0")
     expect(auto=False)
-    press("clear-filter-0")
+    press(s, "clear-filter-0")
     expect(filter=False, matches=4)
-    press("rating-filter-10")  # at least four
+    press(s, "rating-filter-10")  # at least four
     expect(matches=3)
-    press("color-filter-4")  # green
+    press(s, "color-filter-4")  # green
     expect(matches=2)
-    press("rating-filter-5")  # exactly four
+    press(s, "rating-filter-5")  # exactly four
     expect(matches=1)
     key(s, "right")
-    at(a)
+    opened.append(at(s, a))
     for button, color, count in (("label-5", "blue", 0), ("photo_undo-0", "green", 1),
                                  ("photo_redo-0", "blue", 0)):
-        press(button)
+        press(s, button)
         saved(4, color, record_label=True, after_click=(button, count))
-    press("clear-filter-0")
+    press(s, "clear-filter-0")
     expect(filter=False, matches=4)
-    press("rating-filter-5")
+    press(s, "rating-filter-5")
     expect(matches=2)
 
     # Both windows share disk state, but only the initiating window owns undo.
@@ -201,7 +215,62 @@ def exercise(s, photos, db, seed):
     key(s, f"{MOD}-z")  # stale star value must be rejected
     wait(s.query_ui_line, lambda line: "Photo mark changed elsewhere" in line, "conflict toast")
     saved(2, "green", record_rating=True)
-    return {"counts": counts, "ratings": ratings, "labels": labels, "opened": opened, "windows": len(windows)}
+
+    # A rejection removes the current item from the visible set, without
+    # advancing or clearing its rating. Count changes acknowledge posted clicks.
+    press(s, "clear-filter-0")
+    expect(filter=False, matches=4)
+    press(s, "hide-rejected-0")
+    expect(filter=True, matches=4)
+    key(s, "shift-x")
+    expect(matches=3, undo=True, redo=False)
+    saved(2, "green", rejected=True)
+    press(s, "photo_undo-0")
+    expect(matches=4, redo=True)
+    saved(2, "green", rejected=False)
+    press(s, "photo_redo-0")
+    expect(matches=3, undo=True, redo=False)
+    saved(2, "green", rejected=True)
+
+    peer = next(w["id"] for w in windows if w["id"] != first)
+    UI["focus_window"](s, peer)
+    s.resize(1100, 820)
+    expect(filter=False, matches=4)
+    press(s, "hide-rejected-0")
+    expect(filter=True, matches=3)
+    press(s, "photo_reject-0")
+    expect(matches=4)
+    saved(2, "green", rejected=False)
+    UI["focus_window"](s, first)
+    expect(filter=True, matches=4)
+    key(s, f"{MOD}-z")
+    expect(undo=False, redo=False)
+    wait(s.query_ui_line, lambda line: "Photo mark changed elsewhere" in line, "stale rejection blocked")
+    press(s, "photo_reject-0")
+    expect(matches=3, undo=True)
+    saved(2, "green", rejected=True)
+    return {"counts": counts, "ratings": ratings, "labels": labels, "opened": opened,
+            "windows": len(windows), "rejections": rejections}
+
+
+def reopen(binary, profile, photos):
+    # Relaunch with the same disposable database and no cross-window snapshots.
+    # The filter belongs to the window. Only the rejected mark should survive.
+    a, b, _, d = photos
+    with UI["IrisHarnessSession"](binary, timeout=15, profile=profile) as s:
+        s.open_and_wait(a)
+        reply(s, "focus-window 0")
+        s.resize(1100, 820)
+        at(s, a)
+        wait(lambda: ready(s), lambda row: row and not row["filter"] and not row["undo"]
+             and not row["redo"] and row["matches"] == 4, "fresh window history")
+        press(s, "hide-rejected-0")
+        ui = wait(lambda: ready(s), lambda row: row and row["filter"] and row["matches"] == 3,
+                  "reloaded rejection filter")
+        key(s, "right")
+        after = at(s, b)
+        key(s, "left")
+        return {"matches": ui["matches"], "next": after, "previous": at(s, d)}
 
 
 def private_controls(binary, photo, seed):
@@ -219,7 +288,7 @@ def private_controls(binary, photo, seed):
             wait(lambda: interaction(s), lambda row: row["privacy"] and row["media_ready"], "private photo")
             key(s, "i")
             wait(s.query_ui_json, lambda view: view["bounds"]["info"], "private details")
-            for stroke in (f"{MOD}-z", f"{MOD}-shift-z", "5"):
+            for stroke in (f"{MOD}-z", f"{MOD}-shift-z", "shift-x", "5"):
                 key(s, stroke)
             wait(s.query_ui_line, lambda text: "Annotations are unavailable" in text, "private write denial")
             hidden = interaction(s)["photo_culling"]
@@ -250,10 +319,13 @@ def main():
             db.write_text(json.dumps(seed), encoding="utf-8")
             with UI["IrisHarnessSession"](binary, timeout=15, profile=profile) as session:
                 observed = exercise(session, photos, db, seed)
-            expected = {**seed, photos[0].as_uri(): marks(2, "green")}
+            expected = {**seed, photos[0].as_uri(): marks(2, "green", rejected=True)}
             check(json.loads(db.read_text(encoding="utf-8")) == expected, "marks changed at shutdown")
-        observed["private_controls"] = private_controls(binary, photos[0], seed)
-        check(set(album.iterdir()) == set(photos), "unexpected writes in photo folder")
+            observed["reopened"] = reopen(binary, profile, photos)
+            check(json.loads(db.read_text(encoding="utf-8")) == expected, "marks changed on reopen")
+        observed["private_controls"] = private_controls(binary, photos[0], expected)
+        observed["originals_unchanged"] = (set(album.iterdir()) == set(photos) and
+                                           all(file_sha256(p) == fixtures[p.name] for p in photos))
         verify_observations(observed)
         run.passed("photo-culling", {"observations": observed, "fixtures": fixtures,
                                       "executable_sha256": executable}, executable, fixtures)
