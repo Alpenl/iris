@@ -78,7 +78,7 @@ impl Requests {
 pub(super) fn supports_display(profile: Option<&str>) -> bool {
     let Some(path) = profile else { return false };
     if path.is_empty() {
-        return true;
+        return false;
     }
     let mut buffer = [0u16; 1024];
     let mut bytes = std::mem::size_of_val(&buffer) as u32;
@@ -316,10 +316,10 @@ impl Renderer {
             .planes
             .clone();
         if !request.is_empty() {
-            // Keep draining mpv to avoid starving its render context while photos are visible.
-            self.has_frame |= skip_render_update(&self.render)?;
             self.layout = None;
             let result = if srgb {
+                // Keep draining mpv while the photo layer covers the swap chain.
+                self.has_frame |= skip_render_update(&self.render)?;
                 self.compose(layout, pending, &request)
             } else {
                 Err(anyhow!("photo needs display ICC conversion"))
@@ -332,7 +332,11 @@ impl Renderer {
                         .unwrap_or_else(PoisonError::into_inner)
                         .reject(&request)
                     {
-                        log::warn!("native photo unavailable: {error:#}");
+                        // A custom monitor is a normal fallback. Profile errors
+                        // are reported once per outage by DisplayProfile.
+                        if srgb {
+                            log::warn!("native photo unavailable: {error:#}");
+                        }
                         let _ = reset.unbounded_send(VideoReset {
                             restored_vid: false,
                             photo_failed: true,
@@ -348,6 +352,11 @@ impl Renderer {
             // SAFETY: The next normal frame presents and commits swapchain plus offsets together.
             unsafe {
                 self.visual.RemoveAllVisuals()?;
+                if !srgb {
+                    // Reveal the black backdrop now. An mpv load or present may
+                    // fail and must not leave the unconverted photo on screen.
+                    self.comp.Commit()?;
+                }
                 self.visual.SetContent(&self.swap)?;
             }
             self.photos = None;
@@ -397,7 +406,7 @@ mod tests {
         );
         assert!(clip_bounds(RectF64::ZERO, (1002, 312), 1.25).is_none());
         assert!(!supports_display(None));
-        assert!(supports_display(Some("")));
+        assert!(!supports_display(Some("")));
         assert!(!supports_display(Some("private-display.icm")));
     }
 
