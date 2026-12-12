@@ -425,7 +425,19 @@ impl WindowShell {
 
     pub(super) fn sync_native_photo(&mut self, cx: &mut Context<Self>) {
         if self.playback_view().native_photo_rotation().is_none() {
-            if self.photos.current.is_some() {
+            if let Some(frame) = &self.photos.current {
+                // The first mpv still may not have populated its swapchain yet.
+                // Stop the stream immediately, but keep its final plane under the
+                // loading cover until the new still loads or fails. Animated
+                // frames never enter the still cache. Privacy clears immediately.
+                if frame.animated
+                    && self.photos.reusable
+                    && self.playback_view().photo_decode_pending()
+                    && !self.settings().privacy_mode
+                {
+                    self.photos.animation = None;
+                    return;
+                }
                 self.photos.clear_viewer();
                 if let Some(video) = self.active().video.borrow_mut().as_mut() {
                     video.set_photos(&[]);
