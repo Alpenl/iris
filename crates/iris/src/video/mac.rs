@@ -620,6 +620,12 @@ impl VideoSurfaceBackend for MacVideoSurface {
             }
             let _: () = msg_send![class!(CATransaction), commit];
         }
+        if color.is_none() && self.photos.is_empty() {
+            // The last GL draw may have completed underneath the cover. A
+            // still has no next frame to expose it. Re-present mpv's current
+            // frame once on the existing worker, without seeking or decoding.
+            self.request_redraw();
+        }
         true
     }
 
