@@ -2794,7 +2794,9 @@ class PrebuiltMediaSdkTests(unittest.TestCase):
         self.sources_lock.write_text('{"schema": 1}\n', encoding="utf-8", newline="\n")
         self.build_media.write_text("# media build recipe\n", encoding="utf-8", newline="\n")
 
-    def make_sdk_tarball(self, path: Path, *, include_import_lib: bool = True, extra_members=()) -> Path:
+    def make_sdk_tarball(
+        self, path: Path, *, include_import_lib: bool = True, include_manifest: bool = True, extra_members=()
+    ) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
         with tarfile.open(path, "w:gz") as tf:
             files = [
@@ -2804,6 +2806,8 @@ class PrebuiltMediaSdkTests(unittest.TestCase):
             ]
             if include_import_lib:
                 files.append(("media-sdk/prefix/lib/mpv.lib", b"import-lib"))
+            if include_manifest:
+                files.append(("media-sdk/compliance/build-manifest.json", b'{"files":{}}'))
             for name, payload in files:
                 info = tarfile.TarInfo(name=name)
                 info.size = len(payload)
@@ -3058,9 +3062,11 @@ class PrebuiltMediaSdkTests(unittest.TestCase):
         fetch_media_sdk.repack_test_runtime(full, slim)
         with tarfile.open(slim, "r:gz") as tf:
             names = sorted(tf.getnames())
+            self.assertEqual(tf.extractfile("media-sdk/compliance/build-manifest.json").read(), b'{"files":{}}')
         self.assertEqual(
             names,
             [
+                "media-sdk/compliance/build-manifest.json",
                 "media-sdk/prefix/bin/avcodec-61.dll",
                 "media-sdk/prefix/bin/libmpv-2.dll",
                 "media-sdk/prefix/lib/mpv.lib",
@@ -3072,6 +3078,19 @@ class PrebuiltMediaSdkTests(unittest.TestCase):
         out_missing = self.root / "out-missing.tar.gz"
         with self.assertRaisesRegex(RuntimeError, "missing expected Windows test runtime files"):
             fetch_media_sdk.repack_test_runtime(missing_lib, out_missing)
+        self.assertFalse(out_missing.exists())
+
+        missing_manifest = self.make_sdk_tarball(self.root / "no-manifest.tar.gz", include_manifest=False)
+        with self.assertRaisesRegex(RuntimeError, "missing expected Windows test runtime files.*build-manifest.json"):
+            fetch_media_sdk.repack_test_runtime(missing_manifest, out_missing)
+        self.assertFalse(out_missing.exists())
+
+        duplicate = self.make_sdk_tarball(
+            self.root / "duplicate.tar.gz",
+            extra_members=[("file", "./media-sdk/compliance/build-manifest.json", b"{}")],
+        )
+        with self.assertRaisesRegex(RuntimeError, "duplicate Windows runtime file"):
+            fetch_media_sdk.repack_test_runtime(duplicate, out_missing)
         self.assertFalse(out_missing.exists())
 
         # Path traversal member must be rejected.
