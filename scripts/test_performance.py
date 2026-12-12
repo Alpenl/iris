@@ -168,6 +168,17 @@ class CaptureTest(unittest.TestCase):
 
 
 class ProbeTest(unittest.TestCase):
+    def test_startup_profiles_request_a_fixed_window_and_still_reject_observed_drift(self):
+        with perf.ui_profile() as cold:
+            settings = Path(cold.name) / "settings.conf"
+            options = dict(line.split(" = ") for line in settings.read_text(encoding="utf-8").splitlines())
+            self.assertEqual((options["window_width"], options["window_height"]), ("1200", "660"))
+            self.assertEqual(options["auto_update"], "off")
+        data = {"fixtures": {}}
+        perf.fixture(data, "cold", {"window": {"w": 1200, "h": 660}, "sidebar": [False]})
+        with self.assertRaisesRegex(perf.IdentityMismatch, "cold fixture changed"):
+            perf.fixture(data, "cold", {"window": {"w": 1180, "h": 660}, "sidebar": [False]})
+
     def test_posix_cpu_time_is_cumulative_and_no_sample_stays_missing(self):
         parse = perf.JIT["parse_ps_sample"]
         self.assertEqual(parse("  2048  0:03.20\n"), (2097152, 2097152, 3.2))

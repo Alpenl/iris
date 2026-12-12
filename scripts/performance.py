@@ -26,6 +26,7 @@ ROOT = SCRIPTS.parent
 JIT = runpy.run_path(str(SCRIPTS / "benchmark-plugin-v2.py"))
 PLUGINS = ("iris.guides", "iris.webdav")
 PHASES = ("compile_ms", "cache_hit_ms", "instantiate_ms", "callback_ms")
+UI_SIZE = (1200, 660)
 IMAGE_COUNTS = ("live_images", "peak_images", "retired_images", "dropped_images", "drop_errors")
 METRICS = {
     "runtime": ("runtime.wall_ms", "runtime.peak_rss_bytes", "runtime.cpu_sample_ms",
@@ -277,14 +278,20 @@ def verify_streams(streams, preview=False):
 def ui_profile():
     profile = tempfile.TemporaryDirectory(prefix="iris-perf-ui-")
     with profile as folder:
-        (Path(folder) / "settings.conf").write_text("auto_update = off\n", encoding="utf-8")
+        # Request the workload size before the first render. The desktop can
+        # constrain a default-sized window differently on successive launches.
+        width, height = UI_SIZE
+        (Path(folder) / "settings.conf").write_text(
+            f"auto_update = off\nwindow_width = {width}\nwindow_height = {height}\n",
+            encoding="utf-8",
+        )
         yield profile
 
 
 def ui_workloads(data, ui, session, movie, photos, *, key_events):
     with observation(data, "render") as render:
         ui["reply"](session, "focus-window 0")
-        size = session.resize(1200, 660)["window"]
+        size = session.resize(*UI_SIZE)["window"]
         supported = key_events and ui["start_render_probe"](session)
         if movie is not None:
             with observation(data, "video") as row:
@@ -316,7 +323,7 @@ def preview(data, ui, session, folder, scope, count, row):
     ui["wait"](lambda: session.get_prop("pause"), lambda p: p == "yes", "initial pause")
     ui["reply"](session, "focus-window 0")
     ui["key"](session, "t")
-    size = session.resize(1200, 660)["window"]
+    size = session.resize(*UI_SIZE)["window"]
     fixture(data, scope, {"movie": identity, "passes": count, "window": size})
     try:
         ui["interaction"](session)

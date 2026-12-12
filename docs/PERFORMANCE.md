@@ -23,6 +23,7 @@ python3 -B scripts/performance.py compare v0.0.34 v0.0.35 --results-dir target/p
 
 - `--workload-bin "$BIN/$tag/performance"` 运行无界面目录、队列和插件发现基准。在每个对应的干净检出中放入本工具同一份 `crates/iris-app/examples/performance.rs`，使用 `IRIS_BENCH_COMMIT=$(git rev-parse HEAD) cargo build --locked --release -p iris-app --example performance`。保留 `target/release/examples/performance`。旧版本如无此文件，仅复制这个示例。构建按 [TESTING.md](TESTING.md) 准备 libmpv。
 - `--devtools-bin "$BIN/$tag/iris-devtools" --devtools-commit "$tag"` 使用同版本 `cargo build --locked --release --features devtools` 的程序。需要图形会话、PATH 中的 ffmpeg 和 ffprobe，编码器需支持 libx264 和 AAC。保持测试窗口可见，避免遮挡、睡眠或用户输入。控制命令经 Iris 私有测试端点发送。
+- 每对冷、热启动都从独立的临时配置开始，在首次渲染前请求 1200 × 660 的窗口。测量记录实际尺寸。若系统限制窗口大小，导致同组冷启动或同组热启动的尺寸不一致，采集会拒绝该组数据。保持屏幕可用区域稳定后，换空目录重新采集。
 - 对照 v0.0.34 的实窗数据时，**两侧都加 `--no-key-events`**。该版调试通道在派发按键时可能重复借用 GPUI 窗口，导致进程退出（后续修复见 `c49d3ae`）。此模式保留首次界面、视频、首张照片和可选的颜色取样，跳过按键交互、翻图、窗口循环、连续渲染与缓存淘汰。键盘模式不同的两次采集不给出实窗差值。需要完整交互测试时，为支持的版本另选目录单独采集。
 - `--cycles 5` 指定 macOS 新建窗口、打开视频和关闭窗口的次数，默认 5，0 关闭。`--sweep 2` 和 `--covers 2` 分别增加两轮时间轴、目录封面淘汰测试。两项默认关闭，旧版 devtools 缺少相应命令时标记缺测。
 - `--visible-frames` 仅用于 macOS 实窗。脚本生成红蓝两段的 H.264 视频，对独立测试窗口反复取样，分别记录打开后首次观察到红色、定位到第 12 秒后首次观察到蓝色的用时。耗时包含取样等待和截图，表示出现时间的上界。屏幕实际扫描时间仍然缺测。临时截图不会写入报告。
