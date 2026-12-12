@@ -3158,3 +3158,121 @@ fn write_blocked_configs_reports_corrupt_queue_records_recent_and_import_guards_
     app.shutdown_plugins();
     host.shutdown();
 }
+
+#[test]
+fn folder_skip_sibling_edits_are_scoped_and_private_opens_leave_no_trace() {
+    use iris_core::store::FolderSkip;
+    let dir = TempAppDir::new("folder-skip-private");
+    let (mut app, _, profile, media) = build_test_app_model(&dir, Default::default());
+    let folder = media.parent().unwrap();
+    let zero = FolderSkip::default();
+    let skip = FolderSkip {
+        intro_seconds: 30,
+        outro_seconds: 12,
+    };
+    let path = profile.join("folder-skips.json");
+    app.finish_local_media_open(0.);
+    assert_eq!(app.current_folder_skip(), Some((folder, Some(zero))));
+    assert!(!app.set_folder_skip(&folder.join("other"), zero, skip));
+    assert!(!path.exists());
+    assert!(app.set_folder_skip(folder, zero, skip));
+    let peer = Store::load_from_dir(&profile);
+    assert_eq!(peer.folder_skip(folder).unwrap(), skip);
+    peer.save_folder_skip(folder, skip, zero).unwrap();
+    assert!(app.refresh_folder_skip());
+    assert_eq!(app.current_folder_skip(), Some((folder, Some(zero))));
+    assert!(!app.set_folder_skip(folder, skip, zero));
+    assert!(app.set_folder_skip(folder, zero, skip));
+    let original = std::fs::read(&path).unwrap();
+
+    app.set_privacy_mode(true);
+    assert_eq!(app.current_folder_skip(), None);
+    app.finish_local_media_open(0.);
+    app.playback.session_mut().commands.clear();
+    app.process_session_updates(vec![SessionEvent::Position(0.)], false, Instant::now());
+    assert!(app.playback.session().commands.is_empty());
+    assert!(!app.set_folder_skip(folder, skip, zero));
+    assert!(!app.refresh_folder_skip());
+    app.set_privacy_mode(false);
+    assert_eq!(app.current_folder_skip(), None);
+    assert!(!app.set_folder_skip(folder, skip, zero));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    app.finish_local_media_open(0.);
+    assert_eq!(app.current_folder_skip(), Some((folder, Some(skip))));
+    std::fs::write(&path, b"malformed").unwrap();
+    assert!(!app.set_folder_skip(folder, skip, zero));
+    assert_eq!(app.current_folder_skip(), Some((folder, None)));
+    assert_eq!(std::fs::read(&path).unwrap(), b"malformed");
+    app.shutdown_plugins();
+}
+
+#[test]
+fn folder_skip_single_and_batch_preserve_resume_until_a_real_eof() {
+    use iris_core::store::FolderSkip;
+    let dir = TempAppDir::new("folder-skip-resume");
+    let (mut app, _, profile, media) = build_test_app_model(&dir, Default::default());
+    let folder = media.parent().unwrap();
+    let rule = FolderSkip {
+        intro_seconds: 35,
+        outro_seconds: 10,
+    };
+    app.catalog
+        .store()
+        .save_folder_skip(folder, FolderSkip::default(), rule)
+        .unwrap();
+    let now = Instant::now();
+    let (generation, _) = app.begin_local_path_open(&media);
+    assert!(app.playback.accept_prepared_load(generation));
+    app.finish_local_media_open(0.);
+    app.playback.session_mut().commands.clear();
+    app.process_session_updates(vec![SessionEvent::Position(0.)], false, now);
+    assert_eq!(app.playback.session().commands, ["SeekAbsolute(35.0)"]);
+    app.playback.session_mut().state.time_pos = 67.;
+    app.save_current_progress_sync(now);
+    let resume = app.catalog.resume_for_local(true, Some(&media));
+    assert_eq!(resume, 67.);
+
+    let generation = app.begin_local_batch_open(Some(media.clone()));
+    assert!(app.playback.accept_prepared_load(generation));
+    assert!(app.push_queue_item(QueueItem::new(
+        MediaUri::Local(media.clone()),
+        "01",
+        Kind::Video
+    )));
+    let next = dir.join("episode-02.mp4");
+    std::fs::write(&next, b"stub").unwrap();
+    assert!(app.push_queue_item(QueueItem::new(
+        MediaUri::Local(next.clone()),
+        "02",
+        Kind::Video
+    )));
+    app.finish_local_media_open(resume);
+    app.playback.session_mut().commands.clear();
+    for p in [0., 67., 229.8, 230.1] {
+        app.playback.session_mut().state.time_pos = p;
+        let report = app.process_session_updates(vec![SessionEvent::Position(p)], false, now);
+        assert_eq!(report.eof_outcome, EofOutcome::None);
+    }
+    assert_eq!(app.playback.session().commands, ["SeekAbsolute(240.0)"]);
+    assert_eq!(Store::load_from_dir(&profile).resume_path(&media), 67.);
+    let report = app.process_session_updates(vec![SessionEvent::Ended(true)], false, now);
+    assert_eq!(
+        report.eof_outcome,
+        EofOutcome::SaveAndStepNext {
+            wrap: false,
+            shuffle: false
+        }
+    );
+    app.save_current_progress_sync(now);
+    assert_eq!(Store::load_from_dir(&profile).resume_path(&media), 0.);
+    assert!(matches!(
+        app.step_media_with_mode(1, false, false, now),
+        StepAction::OpenMediaUri { uri: MediaUri::Local(path), .. } if path == next
+    ));
+    assert_eq!(
+        app.process_session_updates(vec![SessionEvent::Ended(true)], false, now)
+            .eof_outcome,
+        EofOutcome::None
+    );
+    app.shutdown_plugins();
+}

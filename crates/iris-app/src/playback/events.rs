@@ -59,11 +59,20 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             );
             match ev {
                 SessionEvent::Seek => {
+                    if let Some(active) = self.folder_playback.as_mut() {
+                        active.awaiting_seek = false;
+                    }
                     changes.seeked = true;
                     clock_changed = true;
                 }
                 SessionEvent::Position(t) => saw_position = Some(*t),
                 SessionEvent::Duration(_) => changes.duration_changed = true,
+                SessionEvent::Seekable(value) => {
+                    if let Some(active) = self.folder_playback.as_mut() {
+                        active.unseekable = !value;
+                    }
+                    changes.other_session_changed = true;
+                }
                 SessionEvent::Paused(p) => {
                     changes.pause_or_speed_changed = true;
                     if !*p {
@@ -139,6 +148,22 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             } else {
                 None
             };
+
+        self.apply_folder_skip(
+            saw_position,
+            media_load_pending
+                || scoped_released
+                || scrub_seeking
+                || self.scrub_seek_pending
+                || self.frame_step_pending
+                || was_paused
+                || was_ended
+                || saw_ended_now
+                || changes.seeked
+                || last_error.is_some()
+                || on_eof.is_loop_file(),
+            now,
+        );
 
         if saw_unpaused_now {
             self.frame_step_pending = false;
@@ -313,6 +338,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// Resets per-media cached stats, transient OSD/ramp state, and arms `pending_photo_actual`
     /// when a new media open succeeds.
     pub fn on_media_open_succeeded(&mut self, photo_default: PhotoDefault) {
+        self.forget_folder_skip();
         self.pending_photo_actual =
             self.session.kind() == Some(Kind::Photo) && photo_default == PhotoDefault::Actual;
         self.cached_stats = None;
@@ -326,6 +352,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// Clears deferred subtitles, transient OSD/ramp state, and forces a NowPlaying refresh
     /// after a failed media open.
     pub fn on_media_open_failed(&mut self, now: Instant) -> Option<Option<NowPlayingSnapshot>> {
+        self.forget_folder_skip();
         self.loading_visible = false;
         self.pending_subtitles.clear();
         self.announce_audio = false;

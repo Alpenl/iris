@@ -30,6 +30,58 @@ pub(in crate::ui) const fn video_playback_section(loc: UiLocale) -> &'static str
     loc.pick("播放行为", "Playback")
 }
 
+pub(in crate::ui) const fn folder_skip_title(loc: UiLocale) -> &'static str {
+    loc.pick("按文件夹跳过片头与片尾", "Skip Intro and Outro by Folder")
+}
+
+pub(in crate::ui) const fn folder_skip_unavailable(loc: UiLocale, private: bool) -> &'static str {
+    if private {
+        loc.pick("隐私模式下停用", "Disabled in private mode")
+    } else {
+        loc.pick(
+            "打开本地视频后，可为它所在的文件夹设置跳过秒数。",
+            "Open a local video to set skip times for its folder.",
+        )
+    }
+}
+
+pub(in crate::ui) const fn folder_skip_blocked(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "无法读取此设置，已保留原文件。",
+        "Could not read these settings. The original file is unchanged.",
+    )
+}
+
+pub(in crate::ui) const fn folder_skip_save_failed(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "未能保存，请检查当前文件夹和设置文件。",
+        "Could not save. Check the current folder and settings file.",
+    )
+}
+
+pub(in crate::ui) const fn folder_skip_copy(
+    loc: UiLocale,
+    intro: bool,
+) -> (&'static str, &'static str) {
+    if intro {
+        (
+            loc.pick("跳过片头", "Skip Intro"),
+            loc.pick(
+                "下次打开视频时生效，保留更靠后的续播进度。",
+                "On next open, a later resume point takes priority.",
+            ),
+        )
+    } else {
+        (
+            loc.pick("跳过片尾", "Skip Outro"),
+            loc.pick(
+                "正常播放到片尾时，按播放模式结束或连播。",
+                "When playback reaches the outro, follow the selected end mode.",
+            ),
+        )
+    }
+}
+
 pub(in crate::ui) const fn video_decoding_section(loc: UiLocale) -> &'static str {
     loc.pick("解码与画面", "Decoding")
 }

@@ -4,19 +4,21 @@
 
 use gpui::{
     AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, Window, prelude::FluentBuilder,
+    ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
 };
 use iris_app::WorkbenchDomainChanges;
 use iris_core::locale::UiLocale;
 use iris_core::settings::Settings;
+use iris_core::store::FolderSkip;
 
 use super::super::WindowShell;
 use super::super::actions::ToggleFilmstrip;
-use super::super::kit::form::{chip_button, segmented, setting_row, toggle};
+use super::super::kit::form::{chip_button, segmented, setting_row, stepper_box, toggle};
 use super::super::kit::{hstack, section_label, tab_strip_item, vstack};
 use super::super::state::PlaybackView;
 use super::super::strings::settings::{self as s_str, media as s_media};
 use super::super::views::model_listener;
+use super::super::window_manager::WindowManager;
 use crate::platform::IS_MACOS;
 use crate::theme::ThemeTokens;
 
@@ -74,11 +76,95 @@ fn render_view_tabs(
     }))
 }
 
+fn folder_skip_controls(
+    model: &Entity<WindowShell>,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+) -> Div {
+    let shell = model.read(cx);
+    let title = s_media::folder_skip_title(loc);
+    let Some((folder, rule)) = shell.app.current_folder_skip() else {
+        let hint = s_media::folder_skip_unavailable(loc, shell.settings().privacy_mode);
+        return setting_row(title, hint, div(), t);
+    };
+    let Some(rule) = rule else {
+        return setting_row(title, s_media::folder_skip_blocked(loc), div(), t);
+    };
+    let edit = |next| {
+        let folder = folder.to_path_buf();
+        model_listener(model, move |this, _, _, cx| {
+            if this.app.set_folder_skip(&folder, rule, next) {
+                WindowManager::broadcast_folder_skip(this.window_id, cx);
+            } else {
+                this.show_error_toast(s_media::folder_skip_save_failed(this.ui_locale()), cx);
+            }
+            this.notify_ui(cx);
+        })
+    };
+    let reset = hstack(6.).when(rule != FolderSkip::default(), |row| {
+        row.child(
+            chip_button("folder-skip-reset", s_str::reset_default(loc), false, t)
+                .on_click(edit(FolderSkip::default())),
+        )
+    });
+    vstack(12.)
+        .w_full()
+        .child(setting_row(
+            title,
+            folder.to_string_lossy().into_owned(),
+            reset,
+            t,
+        ))
+        .children([true, false].map(|intro| {
+            let (id, seconds) = if intro {
+                ("folder-intro", rule.intro_seconds)
+            } else {
+                ("folder-outro", rule.outro_seconds)
+            };
+            let step = |delta: i16| {
+                let value = seconds.saturating_add_signed(delta);
+                edit(if intro {
+                    FolderSkip {
+                        intro_seconds: value,
+                        ..rule
+                    }
+                } else {
+                    FolderSkip {
+                        outro_seconds: value,
+                        ..rule
+                    }
+                })
+            };
+            let display = if seconds == 0 {
+                loc.pick("关闭", "Off").to_owned()
+            } else {
+                format!("{seconds}{}", loc.pick(" 秒", "s"))
+            };
+            let (label, hint) = s_media::folder_skip_copy(loc, intro);
+            let control = hstack(6.)
+                .child(chip_button((id, 2usize), "−10s", false, t).on_click(step(-10)))
+                .child(stepper_box(
+                    (id, 0usize),
+                    (id, 1usize),
+                    display,
+                    t.window_bg,
+                    t,
+                    cx,
+                    step(-1),
+                    step(1),
+                ))
+                .child(chip_button((id, 3usize), "+10s", false, t).on_click(step(10)));
+            setting_row(label, hint, control, t)
+        }))
+}
+
 fn render_video_page(
     model: &Entity<WindowShell>,
     s: &Settings,
     loc: UiLocale,
     t: ThemeTokens,
+    cx: &App,
 ) -> AnyElement {
     let shot_dir_desc = s_media::screenshot_dir_desc(loc, &s.screenshot_dir, IS_MACOS);
     let has_custom_shot_dir = !s.screenshot_dir.is_empty();
@@ -156,6 +242,7 @@ fn render_video_page(
             ),
             t,
         ))
+        .child(folder_skip_controls(model, loc, t, cx))
         .child(section_label(s_media::video_decoding_section(loc), t))
         .child(setting_row(
             hw_t,
@@ -451,7 +538,7 @@ pub(super) fn settings_playback(
     let s = m.settings();
     let view = m.overlays.playback_view;
     let page = match view {
-        PlaybackView::Video => render_video_page(model, s, loc, t),
+        PlaybackView::Video => render_video_page(model, s, loc, t, cx),
         PlaybackView::Gestures => render_gestures_page(model, s, loc, t),
         PlaybackView::Photo => render_photo_page(model, s, loc, t),
     };

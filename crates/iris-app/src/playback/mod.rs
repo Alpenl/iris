@@ -7,6 +7,7 @@
 
 mod actions;
 mod events;
+mod folder_skip;
 mod ports;
 mod shutdown;
 mod slideshow;

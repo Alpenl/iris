@@ -987,6 +987,21 @@ impl WindowManager {
         }
     }
 
+    /// Apply just the committed folder preference, without rebroadcasting unrelated settings.
+    pub(super) fn broadcast_folder_skip(source_id: u64, cx: &mut App) {
+        for win in Self::live_windows(cx) {
+            if win.id != source_id
+                && let Some(shell) = win.shell.upgrade()
+            {
+                shell.update(cx, |shell, cx| {
+                    if shell.app.refresh_folder_skip() {
+                        shell.notify_ui(cx);
+                    }
+                });
+            }
+        }
+    }
+
     /// Reloads shared bookmarks and `Store` records/recent/favorites on sibling windows after
     /// `source_id` mutates shared persistence (favorites, bookmarks, recent, progress reset).
     pub(super) fn broadcast_store_sync(source_id: u64, cx: &mut App) {

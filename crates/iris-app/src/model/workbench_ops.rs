@@ -398,6 +398,8 @@ impl<S: SessionPort> AppModel<S> {
         {
             self.privacy_epoch = self.privacy_epoch.wrapping_add(1);
             self.cancel_in_flight_media_loads();
+            // A private video's folder stays private until another public open.
+            self.playback.forget_folder_skip();
             if !self.is_queue_active_for_current() {
                 self.queue_stop_after_current = false;
             }

@@ -154,6 +154,7 @@ pub struct PlaybackOrchestrator<S = Session> {
     pub(super) scrub_seek_pending: bool,
     /// Armed by forward `frame_step` so stepping onto the final frame never auto-advances.
     pub(super) frame_step_pending: bool,
+    pub(super) folder_playback: Option<super::folder_skip::FolderPlayback>,
 }
 
 impl PlaybackOrchestrator<Session> {
@@ -204,6 +205,7 @@ impl<S> PlaybackOrchestrator<S> {
             locale: UiLocale::default(),
             scrub_seek_pending: false,
             frame_step_pending: false,
+            folder_playback: None,
         }
     }
 

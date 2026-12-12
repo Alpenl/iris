@@ -112,6 +112,15 @@ impl<S: SessionPort> AppModel<S> {
             .on_media_open_succeeded(self.workbench.settings.photo_default);
     }
 
+    pub(super) fn finish_local_media_open(&mut self, resume: f64) {
+        self.finish_media_open();
+        if !self.settings().privacy_mode {
+            self.playback.bind_folder_skip(resume, |folder| {
+                self.catalog.store().folder_skip(folder).ok()
+            });
+        }
+    }
+
     pub fn begin_local_path_open(&mut self, path: &Path) -> (u64, Option<(PathBuf, ScanResult)>) {
         self.plugins.clear_active_stream_meta();
         let cached = self.catalog.cached_parent_scan(path);
@@ -611,11 +620,11 @@ impl AppModel<Session> {
                 .resume_for_local(self.workbench.settings.resume_playback, prepared.target());
             let dir = self.playback.session_mut().open(prepared, resume)?;
             self.catalog.install_local_directory(dir);
-            Ok(())
+            Ok(resume)
         });
         match result {
-            Ok(()) => {
-                self.finish_media_open();
+            Ok(resume) => {
+                self.finish_local_media_open(resume);
                 MediaOpenCommit::Opened {
                     queued_count: None,
                     flush_idle_subtitles: self.playback.session().kind().is_none(),
@@ -671,7 +680,7 @@ impl AppModel<Session> {
         {
             Ok(dir) => {
                 self.catalog.install_local_directory(dir);
-                self.finish_media_open();
+                self.finish_local_media_open(resume);
                 MediaOpenCommit::Opened {
                     queued_count: Some(count),
                     flush_idle_subtitles: false,

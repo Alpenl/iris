@@ -11,6 +11,7 @@ use crate::fs_util;
 use crate::media_uri::MediaUri;
 use iris_base::rt::CancelToken;
 mod annotations;
+mod folder_skip;
 mod queue;
 mod recent;
 mod tsv;
@@ -18,6 +19,7 @@ pub use annotations::{
     AnnotationEdit, AnnotationError, AnnotationPage, AnnotationSnapshot, AnnotationTarget,
     Annotations, ColorLabel, TimeMarker, format_markers_ffmetadata, format_markers_markdown,
 };
+pub use folder_skip::FolderSkip;
 pub use queue::{MAX_QUEUE_BYTES, MAX_QUEUE_ITEMS, QueueStore, QueueStoreError};
 use recent::read_recent;
 use tsv::{
