@@ -927,16 +927,17 @@ pub(in crate::ui) fn render_viewport(
         && !media_failed
         && session.state().loaded
         && matches!(kind, Some(Kind::Video | Kind::Photo));
-    let newly_exposed = m
-        .chrome
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    m.chrome
         .render
-        .record_viewport_scene(m.playback().load_generation(), has_visual_surface);
-    if platform::IS_MACOS && newly_exposed && kind == Some(Kind::Photo) && !m.media_load_pending() {
-        // The Metal overlay can retain its opaque loading background after the
-        // photo layer is ready. A still has no playback ticks to dislodge it.
-        // Refresh the current scene once, without replaying any old photo state.
-        window.on_next_frame(|window, _| window.refresh());
-    }
+        .viewport_scene
+        .set(Some((m.playback().load_generation(), has_visual_surface)));
+    // macOS owns its loading cover in the media layer tree. A stale Metal
+    // drawable must never hide an already committed still indefinitely.
+    let native_cover =
+        vp.video.borrow_mut().as_mut().is_some_and(|video| {
+            video.set_loading_cover((!has_visual_surface).then_some(t.window_bg))
+        });
     let is_visual_zoomed =
         !media_failed && matches!(kind, Some(Kind::Photo | Kind::Video)) && m.image_can_pan();
     let panning = vp.drag_origin.is_some();
@@ -991,7 +992,7 @@ pub(in crate::ui) fn render_viewport(
         .min_h(px(0.))
         .w_full()
         .overflow_hidden()
-        .when(!has_visual_surface, |d| d.bg(t.window_bg))
+        .when(!has_visual_surface && !native_cover, |d| d.bg(t.window_bg))
         .when(cursor_shown && is_visual_zoomed && panning, |d| {
             d.cursor(CursorStyle::ClosedHand)
         })

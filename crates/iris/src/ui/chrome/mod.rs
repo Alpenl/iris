@@ -472,6 +472,7 @@ pub(in crate::ui) struct RenderThrottleState {
     render_count: Cell<u64>,
     /// Last GPUI scene's generation and whether it left the media surface exposed.
     /// This records the scene decision, not a presentation acknowledgment.
+    #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) viewport_scene: Cell<Option<(u64, bool)>>,
 }
 
@@ -484,6 +485,7 @@ impl RenderThrottleState {
             last_cache_tick: now,
             last_bar_tick: now,
             render_count: Cell::new(0),
+            #[cfg(any(debug_assertions, feature = "devtools"))]
             viewport_scene: Cell::new(None),
         }
     }
@@ -495,13 +497,10 @@ impl RenderThrottleState {
     }
 
     pub(in crate::ui) fn record_render(&self) {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        self.viewport_scene.set(None);
         self.render_count
             .set(self.render_count.get().saturating_add(1));
-    }
-
-    pub(super) fn record_viewport_scene(&self, generation: u64, exposed: bool) -> bool {
-        let scene = Some((generation, exposed));
-        self.viewport_scene.replace(scene) != scene && exposed
     }
 
     pub(in crate::ui) fn render_count(&self) -> u64 {
@@ -2032,19 +2031,6 @@ mod tests {
         );
         assert!(fb.clear_osd_if_seq(osd_seq));
         assert!(fb.active_banner().is_none());
-    }
-
-    #[test]
-    fn photo_surface_refreshes_only_on_exposure_or_a_new_generation() {
-        let render = RenderThrottleState::new(std::time::Instant::now());
-        assert!(!render.record_viewport_scene(1, false));
-        assert!(render.record_viewport_scene(1, true));
-        render.record_render();
-        assert!(!render.record_viewport_scene(1, true));
-        assert!(render.record_viewport_scene(2, true));
-        assert!(!render.record_viewport_scene(2, false));
-        assert!(render.record_viewport_scene(2, true));
-        assert!(!render.record_viewport_scene(2, true));
     }
 
     #[test]

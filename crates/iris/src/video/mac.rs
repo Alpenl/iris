@@ -247,6 +247,7 @@ pub(super) struct MacVideoSurface {
     view: id,
     layer: id,
     photos: Vec<PhotoLayer>,
+    cover: Option<(id, gpui::Rgba)>,
     redraw_tx: Option<SyncSender<()>>,
     worker: Option<JoinHandle<()>>,
     scale: f64,
@@ -581,6 +582,7 @@ impl VideoSurfaceBackend for MacVideoSurface {
                     view,
                     layer,
                     photos: Vec::new(),
+                    cover: None,
                     redraw_tx: Some(tx),
                     worker: Some(worker),
                     scale,
@@ -590,7 +592,37 @@ impl VideoSurfaceBackend for MacVideoSurface {
         }
     }
 
-    /// Re-renders the current frame even if mpv has no new one.
+    fn set_loading_cover(&mut self, color: Option<gpui::Rgba>) -> bool {
+        if self.cover.map(|(_, c)| c) == color {
+            return true;
+        }
+        // SAFETY: GPUI calls this on the main thread. The media layer retains
+        // the cover until removal, independent of the Metal drawable queue.
+        unsafe {
+            let _: () = msg_send![class!(CATransaction), begin];
+            let _: () = msg_send![class!(CATransaction), setDisableActions: YES];
+            if let Some((old, _)) = self.cover.take() {
+                let _: () = msg_send![old, removeFromSuperlayer];
+            }
+            if let Some(c) = color {
+                let cover: id = msg_send![class!(CALayer), layer];
+                let fill: id = msg_send![class!(NSColor), colorWithSRGBRed: f64::from(c.r)
+                    green: f64::from(c.g) blue: f64::from(c.b) alpha: 1.0f64];
+                let cg: id = msg_send![fill, CGColor];
+                let bounds: NSRect = msg_send![self.layer, bounds];
+                // kCALayerWidthSizable | kCALayerHeightSizable
+                let _: () = msg_send![cover, setAutoresizingMask: (1u32 << 1) | (1u32 << 4)];
+                let _: () = msg_send![cover, setFrame: bounds];
+                let _: () = msg_send![cover, setBackgroundColor: cg];
+                let _: () = msg_send![cover, setZPosition: 1.0f64];
+                let _: () = msg_send![self.layer, addSublayer: cover];
+                self.cover = Some((cover, c));
+            }
+            let _: () = msg_send![class!(CATransaction), commit];
+        }
+        true
+    }
+
     fn set_photos(&mut self, planes: &[PhotoPlane]) -> bool {
         if planes.len() == self.photos.len()
             && self

@@ -53,6 +53,12 @@ pub(super) trait VideoSurfaceBackend: Sized {
 
     fn set_photos(&mut self, planes: &[PhotoPlane]) -> bool;
 
+    /// True when the backend owns the opaque cover over unloaded media.
+    /// Other surfaces use the regular GPUI viewport background.
+    fn set_loading_cover(&mut self, _color: Option<gpui::Rgba>) -> bool {
+        false
+    }
+
     #[cfg(any(debug_assertions, feature = "devtools"))]
     fn debug_force_device_reset(&self) -> bool;
 }
@@ -70,6 +76,10 @@ type PlatformVideoSurface = windows::WinVideoSurface;
 struct SurfaceAdapter<B: VideoSurfaceBackend>(B);
 
 impl<B: VideoSurfaceBackend> SurfaceAdapter<B> {
+    fn set_loading_cover(&mut self, color: Option<gpui::Rgba>) -> bool {
+        self.0.set_loading_cover(color)
+    }
+
     fn set_frame(&self, x: f64, y: f64, w: f64, h: f64) {
         self.0.set_frame(x, y, w, h);
     }
@@ -91,6 +101,10 @@ impl<B: VideoSurfaceBackend> SurfaceAdapter<B> {
 pub(crate) struct VideoSurface(SurfaceAdapter<PlatformVideoSurface>);
 
 impl VideoSurface {
+    pub(crate) fn set_loading_cover(&mut self, color: Option<gpui::Rgba>) -> bool {
+        self.0.set_loading_cover(color)
+    }
+
     pub(crate) fn set_photos(&mut self, planes: &[PhotoPlane]) -> bool {
         self.0.set_photos(planes)
     }

@@ -158,7 +158,7 @@ class Commands(unittest.TestCase):
              "ui::contract_tests::photo_ratings", "ui::viewport::tests::photo_zoom",
              "ui::viewport_cards::filmstrip_tests::label", "ui::info::tests::photo_format",
              "ui::context_menu::tests::photo_menu", "ui::native_photo::tests::cancel",
-             "ui::chrome::tests::photo_surface_refresh", "platform::photo::tests::photo_budget"],
+             "platform::photo::tests::photo_budget"],
         ]
         outputs = [libtest(*group) for group in groups]
         with patch.object(subprocess, "run", side_effect=outputs) as run:
