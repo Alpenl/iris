@@ -396,6 +396,47 @@ fn failed_restore_guards_survive_sibling_refresh_pending_edits_and_new_windows()
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn failed_restore_protects_a_new_keymap_symlink_from_edits_in_both_windows() {
+    use iris_core::backup::{BackupError, BackupSelection};
+    use iris_core::keymap::KeymapScheme;
+
+    let dir = TempAppDir::new("restore-link");
+    let (mut source, _, _, _) = build_test_app_model(&dir, Rc::default());
+    let peer_dir = TempAppDir::new("restore-link-peer");
+    let (mut peer, _, _, _) = build_test_app_model(&peer_dir, Rc::default());
+    peer.workbench = source.clone_workbench_for_secondary_window().workbench;
+    let selection = BackupSelection {
+        settings: false,
+        keymap: true,
+        bookmarks: false,
+        presets: false,
+    };
+    let bundle = source
+        .export_profile_bundle_json("1.0.0", selection)
+        .unwrap();
+    let keymap = dir.join("keymap.json");
+    let target = dir.join("independent.json");
+    std::fs::write(&target, "{}").unwrap();
+    std::os::unix::fs::symlink(&target, &keymap).unwrap();
+
+    let err = source
+        .import_profile_bundle_bytes(bundle.as_bytes(), selection, Instant::now())
+        .unwrap_err();
+    assert_eq!(err, BackupError::WriteBlocked(vec!["keymap.json"]));
+    assert!(
+        peer.apply_workbench_sync_snapshot(&source.export_workbench_sync_snapshot())
+            .changed
+    );
+    for window in [&mut source, &mut peer] {
+        assert_eq!(window.write_blocked_configs(), vec!["keymap.json"]);
+        window.workbench_mut().set_keymap_scheme(KeymapScheme::Iina);
+        assert_eq!(std::fs::read_link(&keymap).unwrap(), target);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{}");
+    }
+}
+
 #[test]
 fn sibling_settings_retry_redraws_without_resetting_session_overrides() {
     let dir = TempAppDir::new("sync-save-status");

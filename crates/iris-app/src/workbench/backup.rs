@@ -49,7 +49,15 @@ fn write_section(
     encode: impl FnOnce(Option<&str>) -> io::Result<String>,
 ) -> Result<(), BackupError> {
     let Some(path) = path else { return Ok(()) };
-    let original = read_section(&path).map_err(backup_io)?;
+    // An unreadable original may still be replaceable by rename. Protect it
+    // from later saves, including in siblings, even if the recheck failed.
+    let read_original = || {
+        read_section(&path).map_err(|err| {
+            log::warn!("cannot read {name} for backup restore: {:?}", err.kind());
+            BackupError::WriteBlocked(vec![name])
+        })
+    };
+    let original = read_original()?;
     let previous = original
         .as_deref()
         .map(std::str::from_utf8)
@@ -66,7 +74,7 @@ fn write_section(
             }
         })?
         .into_bytes();
-    if read_section(&path).map_err(backup_io)? != original {
+    if read_original()? != original {
         return Err(BackupError::WriteBlocked(vec![name]));
     }
     if original.as_deref() != Some(installed.as_slice()) {
@@ -459,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn backup_import_disk_write_failures_propagate_io_error_without_partial_memory_state() {
+    fn backup_import_blocks_unreadable_originals_without_partial_memory_state() {
         let src_dir = unique_dir("io-fail-src");
         let mut src = StartupWorkbench::from_paths(
             src_dir.join("settings.conf"),
@@ -479,7 +487,7 @@ mod tests {
             .export_profile_bundle_json("0.0.15", BackupSelection::all(), &incoming_bookmarks)
             .expect("export");
 
-        // 1. Keymap target becomes a directory after load -> BackupError::Io, settings/keymap/locations untouched.
+        // 1. The keymap becomes a directory after load. Only keymap writes are blocked.
         let km_fail_dir = unique_dir("io-fail-keymap");
         let km_fail_settings = km_fail_dir.join("settings.conf");
         let km_fail_keymap = km_fail_dir.join("keymap.json");
@@ -503,8 +511,10 @@ mod tests {
 
         let err = wb_km
             .import_profile_bundle_bytes(exported.as_bytes(), BackupSelection::all(), &mut loc_km)
-            .expect_err("keymap disk-write failure must return BackupError::Io");
-        assert!(matches!(err, BackupError::Io(_)));
+            .expect_err("cannot snapshot a keymap directory");
+        assert_eq!(err, BackupError::WriteBlocked(vec!["keymap.json"]));
+        assert_eq!(wb_km.write_blocked_configs(), vec!["keymap.json"]);
+        assert!(!loc_km.is_write_blocked());
         assert_eq!(wb_km.settings().theme_id, "nord");
         assert_eq!(wb_km.settings().window_frame, WindowFrame::Standard);
         assert_eq!(wb_km.keymap().scheme, KeymapScheme::MpvClassic);
@@ -515,7 +525,7 @@ mod tests {
             "nord"
         );
 
-        // 2. Locations target becomes a directory after load -> BackupError::Io, settings/keymap/locations untouched.
+        // 2. Locations become unreadable. Revert the earlier writes and protect locations.
         let loc_fail_dir = unique_dir("io-fail-locations");
         let loc_fail_settings = loc_fail_dir.join("settings.conf");
         let loc_fail_keymap = loc_fail_dir.join("keymap.json");
@@ -533,8 +543,10 @@ mod tests {
 
         let err = wb_loc
             .import_profile_bundle_bytes(exported.as_bytes(), BackupSelection::all(), &mut loc_fail)
-            .expect_err("locations disk-write failure must return BackupError::Io");
-        assert!(matches!(err, BackupError::Io(_)));
+            .expect_err("cannot snapshot a locations directory");
+        assert_eq!(err, BackupError::WriteBlocked(vec!["locations.json"]));
+        assert!(loc_fail.has_restore_conflict());
+        assert!(wb_loc.write_blocked_configs().is_empty());
         assert_eq!(wb_loc.settings().theme_id, "nord");
         assert_eq!(wb_loc.settings().window_frame, WindowFrame::Standard);
         assert_eq!(wb_loc.keymap().scheme, KeymapScheme::MpvClassic);
@@ -552,6 +564,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&src_dir);
         let _ = std::fs::remove_dir_all(&km_fail_dir);
         let _ = std::fs::remove_dir_all(&loc_fail_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_failure_allows_retry_after_fixing_the_destination() {
+        let dir = unique_dir("restore-retry");
+        let settings = dir.join("settings.conf");
+        let profile = dir.join("shortcuts");
+        let target = dir.join("unavailable");
+        let keymap = profile.join("keymap.json");
+        let mut wb = StartupWorkbench::from_paths(settings.clone(), keymap.clone()).workbench;
+        let mut loc = LocationStore::load_from(&dir.join("locations.json"));
+        let json = wb
+            .export_profile_bundle_json("1.0.0", BackupSelection::all(), &[])
+            .unwrap();
+
+        // No original keymap exists. The broken parent link prevents creating
+        // the destination directory during atomic_write, even as root.
+        std::os::unix::fs::symlink(&target, &profile).unwrap();
+        let result =
+            wb.import_profile_bundle_bytes(json.as_bytes(), BackupSelection::all(), &mut loc);
+        assert!(matches!(result, Err(BackupError::Io(_))));
+        assert!(wb.write_blocked_configs().is_empty());
+        assert!(!settings.exists());
+        assert!(!keymap.exists());
+
+        std::fs::create_dir(&target).unwrap();
+        wb.import_profile_bundle_bytes(json.as_bytes(), BackupSelection::all(), &mut loc)
+            .unwrap();
+        assert!(settings.is_file());
+        assert!(keymap.is_file());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -592,6 +636,20 @@ mod tests {
             Err(BackupError::WriteBlocked(vec!["settings.conf"]))
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), other);
+        assert_eq!(written.len(), 1);
+
+        // Failure to re-read the original is as unsafe as a byte mismatch.
+        let result =
+            super::write_section(&mut written, "settings.conf", Some(path.clone()), |_| {
+                std::fs::remove_file(&path)?;
+                std::fs::create_dir(&path)?;
+                Ok(original.to_owned())
+            });
+        assert_eq!(
+            result,
+            Err(BackupError::WriteBlocked(vec!["settings.conf"]))
+        );
+        assert!(path.is_dir());
         assert_eq!(written.len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -800,12 +858,13 @@ mod tests {
             .unwrap();
         let json = json.replace("privacy_mode = true", "privacy_mode = false");
         assert!(json.contains("privacy_mode = false"));
-        // The last atomic replace fails after all three earlier writes succeeded.
+        // The last original cannot be read after all three earlier writes succeeded.
         std::fs::create_dir(&presets).unwrap();
         let err = wb
             .import_profile_bundle_bytes(json.as_bytes(), BackupSelection::all(), &mut loc)
             .expect_err("cannot replace a directory with presets.json");
-        assert!(matches!(err, BackupError::Io(_)), "{err:?}");
+        assert_eq!(err, BackupError::WriteBlocked(vec!["presets.json"]));
+        assert_eq!(wb.write_blocked_configs(), vec!["presets.json"]);
         assert!(wb.settings().privacy_mode);
         assert!(wb.baseline_settings().privacy_mode);
         assert!(loc.bookmarks.is_empty());
