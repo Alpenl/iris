@@ -181,13 +181,17 @@ def _duplicates(binaries):
                 return
             budget -= size
             try:
-                if any(_link(p.lstat()) for p in (path, *path.parents)):
+                if any(_link(p.lstat()) for p in (path, *path.parents)) or _stamp(path.lstat()) != stamp:
                     raise ValueError
                 with path.open("rb") as stream:
-                    if _stamp(os.fstat(stream.fileno())) != stamp:
+                    # Path and handle stamps can differ on Windows. Compare
+                    # each with itself across the read, and keep the POSIX
+                    # inode match. This report never authorizes deletion.
+                    opened = _stamp(os.fstat(stream.fileno()))
+                    if opened[1] != size or (os.name != "nt" and opened != stamp):
                         raise ValueError
                     digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                    if _stamp(os.fstat(stream.fileno())) != stamp:
+                    if _stamp(os.fstat(stream.fileno())) != opened or _stamp(path.lstat()) != stamp:
                         raise ValueError
                 by_digest[digest].append(path)
             except (OSError, ValueError):

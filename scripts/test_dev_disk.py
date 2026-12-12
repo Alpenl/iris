@@ -106,6 +106,23 @@ class Disk(Fixture):
         self.assertNotIn(str(release), output)
         self.assertTrue(all(file.exists() for file in (first, current, alias, different, release)))
 
+    def test_changed_binary_path_is_never_reported_as_a_duplicate(self):
+        first = write(self.debug / "iris", b"abcd")
+        second = write(self.debug / "copy", b"abcd")
+        inventory = {4: [(p, disk._stamp(p.lstat())) for p in (first, second)]}
+        replacement = write(self.debug / "replacement", b"abcd")
+        real_digest = hashlib.file_digest
+
+        def change_during_hash(stream, algorithm):
+            if stream.name == str(first):
+                replacement.replace(second)
+            return real_digest(stream, algorithm)
+
+        with patch.object(hashlib, "file_digest", side_effect=change_during_hash):
+            disk._duplicates(inventory)
+        self.assertIn("Skipped changed", self.log.getvalue())
+        self.assertNotIn("Duplicate debug", self.log.getvalue())
+
     def test_no_apply_abbreviation_or_mixed_flags(self):
         for flags in (["--app"], ["--dry-run", "--apply"]):
             with self.assertRaises(SystemExit):
