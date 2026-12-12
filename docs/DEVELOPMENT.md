@@ -29,8 +29,11 @@ python3 -B scripts/dev.py report --format json --output target/acceptance.json
 ```sh
 IRIS_V2_REUSE_WORKSPACE_TESTS=1 python3 -B scripts/run-plugin-v2-ci.py
 python3 -B scripts/test-plugin-v2-playback.py --ffmpeg "$(command -v ffmpeg)"
+python3 -B scripts/test-ab-playback.py --ffmpeg "$(command -v ffmpeg)" --ffprobe "$(command -v ffprobe)"
 python3 -B scripts/test-plugin-v2-transport.py --ffmpeg "$(command -v ffmpeg)" --ffprobe "$(command -v ffprobe)"
 ```
+
+A-B 专项以 25 fps、4 秒 GOP 和 48 kHz 静音音轨生成 6 秒本地视频。分别记录三次回跳后首个位置事件相对 A（1375 ms）、回跳前末个位置事件相对 B（3125 ms）的有符号偏差。单帧 40 ms，轮询间隔 5 ms，报告另列实测事件间隔。四帧窗口只用于剔除无关跳转。该测量不提供音频采样点精度。第二个进程从同一临时 Store 读回标记，前后核对源文件哈希，运行后清理临时 Store。
 
 保留 `target/v2-ci`、`target/v2-contracts` 中的原始 JSON、同名 `.evidence.json`、夹具和构建产物。使用预编译夹具或自定义构建目录时，复核也需相同的 `IRIS_V2_PREBUILT_FIXTURES` 或 `CARGO_TARGET_DIR`。脚本核对提交、工作树、平台、架构、运行标识、文件 SHA-256 与测试输出。CI 还核对 GitHub 本次 SHA、run ID 和 attempt。校验能识别记录不匹配，不能认证任意重写的本地文件。
 

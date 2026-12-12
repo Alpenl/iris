@@ -16,10 +16,11 @@ from rust_tests import PLUGIN_SUITES
 ROOT = Path(__file__).resolve().parents[1]
 # Reuse the very same domain checks as the producers, without running their main functions.
 CI = runpy.run_path(str(ROOT / "scripts/run-plugin-v2-ci.py"))
+AB = runpy.run_path(str(ROOT / "scripts/test-ab-playback.py"))
 PLAYBACK = runpy.run_path(str(ROOT / "scripts/test-plugin-v2-playback.py"))
 TRANSPORT = runpy.run_path(str(ROOT / "scripts/test-plugin-v2-transport.py"))
 PLUGINS = ("jit-smoke", "ignored-tests")
-RECORDS = (*PLUGINS, "adaptive-receipt", "transport-receipt")
+RECORDS = (*PLUGINS, "adaptive-receipt", "transport-receipt", "ab-receipt")
 ARCHIVES = ("plugin-v2-windows-jit-2026-11-24.json", "plugin-v2-windows-4k-transport-2026-11-25.json")
 
 # These are the reviewed observations, not a baseline count. Manual inventory rows
@@ -54,6 +55,7 @@ CASES = {
 SCOPES = {
     "jit-smoke": "A15 L-03",
     "adaptive-receipt": "A08",
+    "ab-receipt": "A13 L-06",
     "transport-receipt": "A07 A15 L-04",
 }
 
@@ -169,11 +171,23 @@ def _verify(target: Path, meta: dict, raw) -> dict:
         return {"summary": f"Synthetic HLS decode and seek, null output, absolute A/V sync p95 {value}"}
 
     fixture = raw["fixture"]
+    machine = raw["machine"].lower()
+    if {"aarch64": "arm64", "amd64": "x86_64"}.get(machine, machine) != meta["arch"]:
+        raise ValueError("media architecture mismatch")
+    if kind == "ab-receipt":
+        observed = AB["verify_ab"](raw, meta["elapsed_seconds"])
+        if (observed != raw["measurements"]
+                or not _matches(folder / "ab-loop/reference.mp4", fixture["sha256"])):
+            raise ValueError("A-B evidence mismatch")
+        errors = ", ".join(f"{r['start_error_ms']:+d}/{r['end_error_ms']:+d}" for r in observed["loops"])
+        return {"summary": f"Native A/B event errors (ms) {errors}, 40 ms/frame, 5 ms polling, "
+                           f"max event gap {observed['max_event_gap_ms']} ms. "
+                           "Marker reopened in a new process, source unchanged. Audio cuts unmeasured.",
+                "measurements": observed, "timeline": fixture["timeline"]}
+
     reference = folder / "transport-4k/reference.mp4"
     rss = raw["peak_rss_bytes"]
-    machine = raw["machine"].lower()
-    if ({"aarch64": "arm64", "amd64": "x86_64"}.get(machine, machine) != meta["arch"]
-            or not _matches(reference, fixture["sha256"]) or reference.stat().st_size != fixture["bytes"]
+    if (not _matches(reference, fixture["sha256"]) or reference.stat().st_size != fixture["bytes"]
             or json.loads(reference.with_name("fixture.json").read_bytes()) != fixture
             or type(fixture["peak_one_second_bytes"]) is not int
             or max(fixture["packet_bytes_per_second"].values()) != fixture["peak_one_second_bytes"]

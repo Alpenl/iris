@@ -17,6 +17,7 @@ import time
 COMMANDS = {
     "jit-smoke": "iris --check-plugin-runtime",
     "ignored-tests": "IRIS_V2_REUSE_WORKSPACE_TESTS=1 python3 -B scripts/run-plugin-v2-ci.py",
+    "ab-receipt": "python3 -B scripts/test-ab-playback.py --ffmpeg <ffmpeg> --ffprobe <ffprobe>",
     "adaptive-receipt": "python3 -B scripts/test-plugin-v2-playback.py --ffmpeg <ffmpeg>",
     "transport-receipt": "python3 -B scripts/test-plugin-v2-transport.py --ffmpeg <ffmpeg> --ffprobe <ffprobe>",
     "folder-skips": "python3 -B scripts/test-folder-skips.py --bin <iris>",

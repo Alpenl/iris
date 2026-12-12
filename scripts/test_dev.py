@@ -178,7 +178,8 @@ class Reports(unittest.TestCase):
 
     def test_no_receipts_keeps_all_gaps_and_history_separate(self):
         data = report.collect(self.target)
-        self.assertEqual(set(data["records"]), {"jit-smoke", "ignored-tests", "adaptive-receipt", "transport-receipt"})
+        self.assertEqual(set(data["records"]),
+                         {"jit-smoke", "ignored-tests", "adaptive-receipt", "transport-receipt", "ab-receipt"})
         self.assertEqual(set(data["matrix"]), {f"A{i:02d}" for i in range(1, 16)} | {f"L-{i:02d}" for i in range(1, 10)})
         self.assertEqual({row["status"] for row in data["matrix"].values()}, {"not_run"})
         self.assertIn("1.25", data["matrix"]["L-04"]["title"])
@@ -196,6 +197,7 @@ class Reports(unittest.TestCase):
         self.assertEqual(data["records"]["ignored-tests"]["status"], "passed")
         self.assertEqual(data["matrix"]["A03"]["status"], "partial")
         self.assertEqual(data["matrix"]["L-04"]["status"], "not_run")
+        self.assertEqual(data["matrix"]["L-06"]["status"], "not_run")
         self.assertEqual(data["matrix"]["L-09"]["status"], "not_run")
         self.assertTrue(data["matrix"]["A02"]["observed_cases"])
         self.assertFalse(any(row["status"] == "passed" for row in data["matrix"].values()))
@@ -268,6 +270,72 @@ class Reports(unittest.TestCase):
         sha = evidence.write_json(path, {**json.loads(path.read_bytes()), "api_version": "99.0.0"})
         evidence.write_json(sidecar, {**json.loads(sidecar.read_bytes()), "result_sha256": sha})
         self.assertEqual(report.collect(self.target)["records"]["jit-smoke"]["status"], "invalid")
+
+    def test_ab_requires_three_native_wraps_new_reader_and_unchanged_media_and_marker(self):
+        driver = report.AB
+        self.harness("player_scoped_plugin")
+        executable = next((self.binary.parent / "deps").glob("player_scoped_plugin-*"))
+        path = self.target / "v2-contracts/ab-receipt.json"
+        directory = path.parent / "ab-loop"
+        directory.mkdir(parents=True)
+        samples = [[i * 40000, p / 25] for i, p in enumerate([*range(78), *range(35, 78), *range(35, 78), 35])]
+        timeline = {"fps": 25, "sample_rate": 48000, "frame_count": 150, "keyframes": [0, 100]}
+        calls = []
+
+        def generate(work, *_):
+            (Path(work) / "reference.mp4").write_bytes(b"synthetic")
+            return timeline
+
+        def launch(cmd, cwd, env, **options):
+            self.assertEqual(cmd[:3], [str(executable), driver["TEST"], "--exact"])
+            self.assertNotIn("--ignored", cmd)
+            phase = env["IRIS_AB_PROBE_PHASE"]
+            calls.append((phase, cwd))
+            if phase == "writer":
+                (Path(cwd) / "store").mkdir()
+                evidence.write_json(Path(cwd) / "store/annotations.json",
+                                    {"media": {"markers": {"ab-start": driver["MARKER"]}}})
+            result = dict(phase=phase, pid=len(calls), marker=driver["MARKER"], start=1.375, end=3.125,
+                          poll_ms=5, samples=samples if phase == "writer" else [])
+            log = (f"running 1 test\ntest {driver['TEST']} ... IRIS_AB_PROBE=" + json.dumps(result)
+                   + "\nok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 6.56s\n")
+            return subprocess.CompletedProcess(cmd, 0, log)
+
+        with (patch.dict(driver["run"].__globals__, generate=generate, build_media_test=lambda *_: executable),
+              patch.object(driver["platform"], "platform", return_value=evidence.host()[0] + "-test"),
+              patch.object(subprocess, "run", side_effect=launch),
+              driver["record_receipt"](SCRIPTS.parent, path, "ab-receipt") as (raw, run)):
+            run.started -= 7
+            driver["run"](self.binary, self.binary, directory, raw, run)
+        self.assertEqual([item[0] for item in calls], ["writer", "reader"])
+        self.assertEqual(calls[0][1], calls[1][1])
+        self.assertFalse(Path(calls[0][1]).exists())
+        data = report.collect(self.target)
+        self.assertEqual(data["records"]["ab-receipt"]["status"], "passed")
+        self.assertEqual(data["matrix"]["A13"]["status"], "partial")
+        self.assertEqual(data["matrix"]["L-06"]["status"], "partial")
+        self.assertEqual(data["matrix"]["L-04"]["status"], "not_run")
+        self.assertEqual(raw["measurements"]["loops"],
+                         [{"start_error_ms": 25, "end_error_ms": -45, "event_gap_ms": 40}] * 3)
+        self.assertNotIn(calls[0][1], json.dumps(data))
+
+        writer, reader = raw["writer"], raw["reader"]
+        for phase, forged in [
+            ("reader", dict(reader, output=reader["output"].replace('"pid": 2', '"pid": 1'))),
+            ("reader", dict(reader, output=reader["output"].replace("1375", "1376"))),
+            ("reader", dict(reader, source_sha256="1" * 64)),
+            ("reader", dict(reader, store_sha256="2" * 64)),
+            ("writer", dict(writer, output=writer["output"].replace(json.dumps(samples), json.dumps(samples[:-1])))),
+            ("writer", dict(writer, output=writer["output"].replace("[3120000, 1.4]", "[3120000, 0]"))),
+            ("writer", dict(writer, output=writer["output"].replace("1 passed", "0 passed"))),
+            ("fixture", dict(raw["fixture"], timeline=dict(timeline, keyframes=[0, 25, 50]))),
+        ]:
+            with self.subTest(phase=phase), self.assertRaises(ValueError):
+                driver["verify_ab"]({**raw, phase: forged}, 7)
+        with self.assertRaises(ValueError):
+            driver["verify_ab"](raw, 1)
+        (directory / "reference.mp4").write_bytes(b"changed")
+        self.assertEqual(report.collect(self.target)["matrix"]["L-06"]["status"], "invalid")
 
     def test_transport_replays_measurements_without_claiming_display_or_underflow(self):
         kind = "transport-receipt"
