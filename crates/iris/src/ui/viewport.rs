@@ -1049,8 +1049,7 @@ pub(in crate::ui) fn render_viewport(
         .when(show_empty, |d| {
             d.child(super::viewport_cards::render_empty_state(model, t, cx))
         })
-        .when(m.photo_preview_only(), |d| {
-            let loc = m.ui_locale();
+        .when_some(m.photo_preview_label(), |d, label| {
             d.child(
                 div()
                     .absolute()
@@ -1062,7 +1061,7 @@ pub(in crate::ui) fn render_viewport(
                     .bg(t.overlay)
                     .text_color(t.text)
                     .text_size(t.text_sm)
-                    .child(loc.pick("预览分辨率", "Preview resolution")),
+                    .child(label),
             )
         })
         .when_some(m.photos.labels(), |d, names| {

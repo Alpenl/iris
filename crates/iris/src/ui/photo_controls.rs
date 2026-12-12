@@ -41,7 +41,7 @@ impl WindowShell {
         if !enable {
             self.photos.reference = None;
         }
-        if !self.photo_animated()
+        if !self.native_photo_required()
             && enable != self.playback_view().native_photo_rotation().is_some()
         {
             self.switch_photo_backend(enable, cx);
@@ -74,7 +74,7 @@ impl WindowShell {
             if !self.photo_animated() {
                 self.photos.cancel();
             }
-            if !self.photo_animated() && !self.photos.enabled() {
+            if !self.native_photo_required() && !self.photos.enabled() {
                 if let Some(pending) = self.playback().pending_path().map(ToOwned::to_owned) {
                     self.open_path(&pending, cx);
                 } else if !self.media_load_pending()

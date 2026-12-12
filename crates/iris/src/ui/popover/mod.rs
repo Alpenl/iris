@@ -406,7 +406,7 @@ fn build_photo_zoom_model(m: &WindowShell) -> PopoverModel<NeverStatic, ValueRow
             loc.pick("原生显示（实验）", "Native (Experimental)"),
             PopoverAction::NativePhotos,
             m.photos.enabled(),
-            m.playback_view().current().is_some() && !m.photo_animated(),
+            m.playback_view().current().is_some() && !m.native_photo_required(),
         ),
     ] {
         if available {

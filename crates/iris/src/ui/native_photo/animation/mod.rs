@@ -49,7 +49,7 @@ impl Stream {
         if !version.matches_file(&file) {
             return None;
         }
-        let memory = PhotoCharge::animation(decode::workspace(size, meta.len())?)?;
+        let memory = PhotoCharge::workspace(decode::workspace(size, meta.len())?)?;
         let mut bytes = vec![0; meta.len() as usize];
         for chunk in bytes.chunks_mut(256 << 10) {
             if !scope.live() {
@@ -114,7 +114,10 @@ impl PhotoRequest {
         prepared: &Prepared,
         native_stills: bool,
     ) -> Option<Decoded> {
-        if let Some(photo) = prepared.animation_candidate() {
+        let preview = prepared
+            .target()
+            .is_some_and(iris_core::photo::is_preview_format);
+        if !preview && let Some(photo) = prepared.animation_candidate() {
             let _guard = self.scope.lock.lock().await;
             if let Some(next) = Stream::open(prepared, photo, &self.scope) {
                 return Some(Decoded {
@@ -129,7 +132,7 @@ impl PhotoRequest {
                 });
             }
         }
-        if !native_stills {
+        if !native_stills && !preview {
             return None;
         }
         let (frame, hit) = self.resolve(prepared).await?;

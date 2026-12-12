@@ -19,7 +19,7 @@ use super::WindowShell;
 use super::photo_controls::Reference;
 use crate::platform::{self, PhotoPixels};
 use crate::video::PhotoPlane;
-use iris_core::photo::FileVersion;
+use iris_core::photo::{FileVersion, is_preview_format};
 
 const PREVIEW: u32 = 1024;
 
@@ -35,7 +35,12 @@ impl Frame {
     pub(super) fn select(&self, item: &mut Prepared) -> bool {
         item.target() == Some(self.path.as_path())
             && item.photo_version() == Some(&self.version)
-            && item.select_native_photo(self.pixels.source)
+            && match self.pixels.preview {
+                Some(info) => {
+                    item.select_preview(info.stored, info.orientation, self.pixels.source)
+                }
+                None => item.select_native_photo(self.pixels.source),
+            }
     }
 
     fn edge(&self) -> u32 {
@@ -96,7 +101,11 @@ impl DecodeScope {
         if expected.is_some_and(|v| *v != version) || !self.live() {
             return None;
         }
-        let pixels = platform::decode_photo(&path, edge, source)?;
+        let pixels = if is_preview_format(&path) {
+            platform::decode_preview(&path, &version, &self.cancelled)?
+        } else {
+            platform::decode_photo(&path, edge, source)?
+        };
         if !self.live() || FileVersion::read(&path)? != version {
             return None;
         }
@@ -366,18 +375,32 @@ impl WindowShell {
         Some(pin.frame.plane(clip, view, pin.orientation))
     }
 
-    pub(super) fn photo_preview_only(&self) -> bool {
-        if self.photos.upgrading || self.media_load_pending() {
-            return false;
-        }
-        let Some(plane) = self.photo_plane() else {
-            return false;
-        };
-        let scale = self.photo_backing_scale();
-        !covers_view(&plane, scale)
+    pub(super) fn native_photo_required(&self) -> bool {
+        self.photo_animated()
             || self
-                .reference_plane(&plane)
-                .is_some_and(|p| !covers_view(&p, scale))
+                .playback_view()
+                .current()
+                .is_some_and(is_preview_format)
+    }
+
+    pub(super) fn photo_preview_label(&self) -> Option<&'static str> {
+        if self.media_load_pending() {
+            return None;
+        }
+        let plane = self.photo_plane()?;
+        let reference = self.reference_plane(&plane);
+        let loc = self.ui_locale();
+        if plane.pixels.embedded_preview()
+            || reference
+                .as_ref()
+                .is_some_and(|p| p.pixels.embedded_preview())
+        {
+            return Some(loc.pick("内嵌预览", "Embedded preview"));
+        }
+        let scale = self.photo_backing_scale();
+        (!self.photos.upgrading
+            && (!covers_view(&plane, scale) || reference.is_some_and(|p| !covers_view(&p, scale))))
+        .then_some(loc.pick("预览分辨率", "Preview resolution"))
     }
 
     pub(super) fn sync_native_photo(&mut self, cx: &mut Context<Self>) {
@@ -429,12 +452,15 @@ impl WindowShell {
         let Some(frame) = self.photos.current.as_ref() else {
             return;
         };
-        let (frame, edge, pinned) = if needs_upgrade(edge, frame.edge(), &mut self.photos.requested)
+        let (frame, edge, pinned) = if frame.pixels.preview.is_none()
+            && needs_upgrade(edge, frame.edge(), &mut self.photos.requested)
         {
             (frame, edge, false)
         } else if let (Some(pin), Some(left)) = (&mut self.photos.reference, &reference) {
             let edge = desired_edge(left, scale);
-            if !needs_upgrade(edge, pin.frame.edge(), &mut pin.requested) {
+            if pin.frame.pixels.preview.is_some()
+                || !needs_upgrade(edge, pin.frame.edge(), &mut pin.requested)
+            {
                 return;
             }
             (&pin.frame, edge, true)
@@ -521,6 +547,7 @@ impl WindowShell {
                     .as_ref()
                     .is_none_or(|pin| pin.frame.path != slot.path)
                     && slot.role != PhotoPrefetchRole::Current
+                    && !is_preview_format(&slot.path)
                     && !slot.already_cached
                     && !plan.evict.contains(&slot.path)
             })
@@ -611,7 +638,9 @@ impl WindowShell {
         } else if session.is_failed() {
             "failed"
         } else if let Some(frame) = frame {
-            if frame.pixels.size == frame.pixels.source {
+            if frame.pixels.embedded_preview() {
+                "preview"
+            } else if frame.pixels.size == frame.pixels.source {
                 "full"
             } else if self
                 .photo_plane()
@@ -651,6 +680,7 @@ impl WindowShell {
                 "\"photo_cache_bytes\":{},\"photo_cache_hits\":{},\"photo_cache_misses\":{},",
                 "\"photo_comparing\":{},\"photo_keep_view\":{},\"photo_peek\":{},",
                 "\"photo_view\":[{},{},{}],\"photo_reference_size\":{},",
+                "\"photo_embedded_preview\":{},",
                 "\"photo_animated\":{},\"photo_animation_paused\":{},\"photo_animation_frame\":{},",
                 "\"photo_cancelled\":{},\"photo_discarded\":{},\"photo_evicted\":{}"
             ),
@@ -683,6 +713,7 @@ impl WindowShell {
                     .as_ref()
                     .map(|pin| pin.frame.pixels.size)
             ),
+            frame.is_some_and(|f| f.pixels.embedded_preview()),
             self.photo_animated(),
             self.photo_animation_paused(),
             self.photos.animation.as_ref().map_or(0, |a| a.shown),

@@ -27,6 +27,11 @@ image = { workspace = true, features = ["png", "jpeg", "webp", "gif", "tiff"] }
 # Frame-level control for disposal, blending and bounded incremental playback.
 gif = "0.14"
 png = "0.18"
+jxl-oxide = { version = "0.12.6", default-features = false }
+jxl-bitstream = "1.1"
+jxl-oxide-common = "1"
+# The JPEG codec already used by image, with strict input checks enabled.
+zune-jpeg = "0.5"
 
 [dev-dependencies]
 url.workspace = true

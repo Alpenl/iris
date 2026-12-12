@@ -56,6 +56,7 @@ pub const VIDEO_EXT: &[&str] = &[
 ];
 pub const PHOTO_EXT: &[&str] = &[
     "jpg", "jpeg", "png", "apng", "webp", "gif", "heic", "heif", "avif", "tif", "tiff", "bmp",
+    "dng", "cr2", "nef", "arw", "jxl",
 ];
 pub const AUDIO_EXT: &[&str] = &[
     "mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "alac", "aiff", "wma",
