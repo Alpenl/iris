@@ -394,6 +394,13 @@ impl WindowShell {
                 Some(probe) => eprintln!("[iris/control] perf {}", probe.borrow().json()),
                 None => eprintln!("[iris/control] perf null"),
             },
+            #[cfg(target_os = "macos")]
+            "window-visibility" => {
+                eprintln!(
+                    "[iris/control] window-visibility {}",
+                    platform::window_visibility(window)
+                );
+            }
             "snap" => match platform::snapshot_window(window, Path::new(arg)) {
                 Ok(()) => eprintln!("[iris/control] snap {arg} ok"),
                 Err(e) => eprintln!("[iris/control] snap failed: {e:#}"),
