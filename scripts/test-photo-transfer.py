@@ -51,7 +51,7 @@ def verify_observations(data, platform=None):
     expected = {
         "receiver": data["receiver"] if platform is None else RECEIVERS.get(platform),
         "image_rgba": digest, "screenshot_rgba": digest, "file_references": 1,
-        "matched": 2, "copied": [2, 1], "renamed": [1, 0], "failed": [0, 1],
+        "matched": [2, 1, 2], "copied": [2, 1, 2, 1], "renamed": [1, 1, 2, 0], "failed": [0, 0, 0, 1],
         "originals_unchanged": True, "existing_preserved": True, "replacement_blocked": True,
         "private_controls": [False, False],
     }
@@ -97,21 +97,23 @@ def export(session):
     return wait(counts, bool, "committed export report", timeout=20)
 
 
-def filter_unrated(session):
+def matching_count(session, expected):
+    def matches():
+        ui = interaction(session)["photo_culling"]
+        return ui["matches"] if ui and ui["filter"] and not ui["busy"] else None
+
+    return wait(matches, lambda n: n == expected, f"{expected} matching local photo(s)")
+
+
+def filter_photos(session, name, expected):
     key(session, "i")
     wait(lambda: bool(session.query_ui_json()["bounds"]["info"]), bool, "open details")
     renders = session.query_ui_json()["renders"]
     check(reply(session, "scroll-info-end") == "true", "details did not open")
     wait(lambda: session.query_ui_json()["renders"], lambda value: value > renders, "details layout")
-    button = wait(lambda: interaction(session)["photo_culling"]["controls"].get("rating-filter-1"),
-                  bool, "unrated filter")
+    button = wait(lambda: interaction(session)["photo_culling"]["controls"].get(name), bool, name)
     click(session, button)
-
-    def matches():
-        ui = interaction(session)["photo_culling"]
-        return ui["matches"] if ui and ui["filter"] and not ui["busy"] else None
-
-    count = wait(matches, lambda n: n == 2, "two unrated local photos")
+    count = matching_count(session, expected)
     key(session, "i")
     wait(lambda: not session.query_ui_json()["bounds"]["info"], bool, "close details")
     return count
@@ -139,16 +141,31 @@ def exercise(session, board, root, inputs, release):
     check(len(shots) == 1 and shots[0].suffix == ".png", "unexpected screenshot files")
     data["screenshot_rgba"] = verify_png(shots[0].read_bytes())
 
-    data["matched"] = filter_unrated(session)
-    copied, renamed, failed = export(session)
     out = root / "Export"
-    duplicate = out / f"{target.stem} (2).png"
     second = inputs["second.png"]
-    expected = {inputs["existing.png"], duplicate, out / second.name}
-    check(set(out.iterdir()) == expected, "wrong export set or temporary output left behind")
-    for original, copy in [(target, duplicate), (second, out / second.name)]:
-        check(copy.read_bytes() == original.read_bytes() and not copy.samefile(original),
-              "export must be a byte-for-byte independent copy")
+    expected = {inputs["existing.png"]}
+    reports = []
+
+    def export_only(*copies):
+        reports.append(export(session))
+        expected.update(out / name for _, name in copies)
+        check(set(out.iterdir()) == expected, "wrong export set or temporary output left behind")
+        for original, name in copies:
+            copy = out / name
+            check(copy.read_bytes() == original.read_bytes() and not copy.samefile(original),
+                  "export must be a byte-for-byte independent copy")
+
+    data["matched"] = [filter_photos(session, "rating-filter-1", 2)]
+    export_only((target, f"{target.stem} (2).png"), (second, second.name))
+    # The hidden current photo remains visible in the viewer. Export must
+    # use the filtered selection, then include the photo again after undo.
+    key(session, "shift-x")
+    toast(session, "Rejected. Original kept")
+    data["matched"].append(filter_photos(session, "hide-rejected-0", 1))
+    export_only((second, "second (2).png"))
+    key(session, f"{UI['MOD']}-z")
+    data["matched"].append(matching_count(session, 2))
+    export_only((target, f"{target.stem} (3).png"), (second, "second (3).png"))
 
     # An equal-size, byte-identical replacement is nevertheless a new file.
     # Only the disposable duplicate is swapped; watched inputs are immutable.
@@ -165,10 +182,8 @@ def exercise(session, board, root, inputs, release):
     menu(session, "image")
     toast(session, "Copy failed")
     data["replacement_blocked"] = board.revision() == before
-    kept, suffixed, skipped = export(session)
-    data.update(copied=[copied, kept], renamed=[renamed, suffixed], failed=[failed, skipped])
-    check(set(out.iterdir()) == expected | {out / stable.name}
-          and (out / stable.name).read_bytes() == stable.read_bytes(), "wrong partial export set")
+    export_only((stable, stable.name))
+    data["copied"], data["renamed"], data["failed"] = map(list, zip(*reports, strict=True))
 
     key(session, f"{UI['MOD']}-shift-n")
     wait(lambda: interaction(session)["privacy"], bool, "private mode")

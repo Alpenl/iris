@@ -62,15 +62,17 @@ class PhotoTransferTests(unittest.TestCase):
     def test_receipt_binds_pixels_filter_and_private_state(self):
         digest = hashlib.sha256(EXPECTED).hexdigest()
         good = {"receiver": "NSImage+NSURL", "image_rgba": digest, "screenshot_rgba": digest,
-                "file_references": 1, "matched": 2, "copied": [2, 1], "renamed": [1, 0], "failed": [0, 1],
+                "file_references": 1, "matched": [2, 1, 2], "copied": [2, 1, 2, 1],
+                "renamed": [1, 1, 2, 0], "failed": [0, 0, 0, 1],
                 "originals_unchanged": True, "existing_preserved": True, "replacement_blocked": True,
                 "private_controls": [False, False]}
         verify = SCRIPT["verify_observations"]
         verify(good, "macos")
         with self.assertRaises(ValueError):
             verify(good, "windows")
-        for field, wrong in (("matched", 3), ("private_controls", [False, True]), ("file_references", True),
-                             ("failed", [0, 0]), ("image_rgba", "a" * 64), ("existing_preserved", 1)):
+        for field, wrong in (("matched", [2, 2, 2]), ("private_controls", [False, True]), ("file_references", True),
+                             ("copied", [2, 2, 2, 1]), ("renamed", [1, 1, 1, 0]), ("failed", [0, 0, 0, 0]),
+                             ("image_rgba", "a" * 64), ("existing_preserved", 1)):
             with self.assertRaises(ValueError):
                 verify({**good, field: wrong})
 
