@@ -1,19 +1,94 @@
 //! Headless portable configuration backup/restore orchestration on [`WorkbenchController`].
 //!
-//! Covers the 3 portable configuration sections (`settings`, `keymap`, `bookmarks`) with
+//! Covers settings, keymap, bookmarks and presets with
 //! full pre-validation and Fail-Closed `write_blocked` checks across ALL targeted stores
 //! BEFORE mutating any in-memory or on-disk configuration.
+
+use std::io;
+use std::path::{Path, PathBuf};
 
 use iris_core::backup::{
     BackupError, BackupSelection, BackupSummary, export_profile_bundle, inspect_backup_bundle,
     serialize_profile_bundle,
 };
 use iris_core::bookmarks::{LocationStore, PinnedBookmark};
+use iris_core::fs_util;
 use iris_core::keymap::{Keymap, KeymapImportError};
 
 use super::{WorkbenchController, WorkbenchDomainChanges};
 
-/// Result of atomically restoring a validated portable configuration backup bundle.
+/// Roll back only files actually installed by this restore. A parsed model loses
+/// comments, future fields, and the distinction between defaults and no file.
+struct SectionWrite {
+    name: &'static str,
+    path: PathBuf,
+    original: Option<Vec<u8>>,
+    installed: Vec<u8>,
+}
+
+fn backup_io(err: io::Error) -> BackupError {
+    BackupError::Io(err.to_string())
+}
+
+fn read_section(path: &Path) -> io::Result<Vec<u8>> {
+    fs_util::retry_sharing_violation(|| std::fs::read(path))
+}
+
+fn write_section<T>(
+    written: &mut Vec<SectionWrite>,
+    name: &'static str,
+    path: Option<PathBuf>,
+    save: impl FnOnce() -> Result<T, BackupError>,
+) -> Result<T, BackupError> {
+    let Some(path) = path else { return save() };
+    let original = match read_section(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(backup_io(e)),
+    };
+    let result = save()?;
+    let installed = read_section(&path).map_err(|_| BackupError::RollbackIncomplete(vec![name]))?;
+    written.push(SectionWrite {
+        name,
+        path,
+        original,
+        installed,
+    });
+    Ok(result)
+}
+
+fn rollback(written: Vec<SectionWrite>, cause: BackupError) -> BackupError {
+    let mut failed = match cause {
+        BackupError::RollbackIncomplete(ref files) => files.clone(),
+        _ => Vec::new(),
+    };
+    for file in written.into_iter().rev() {
+        // Do not erase a concurrent edit that arrived after our write.
+        let restored = read_section(&file.path).and_then(|current| {
+            if current != file.installed {
+                return Err(io::Error::other("file changed during restore"));
+            }
+            match file.original {
+                Some(bytes) => fs_util::atomic_write(&file.path, bytes),
+                None => fs_util::retry_sharing_violation(|| std::fs::remove_file(&file.path)),
+            }
+        });
+        if let Err(err) = restored {
+            log::error!(
+                "could not roll back {} after backup restore: {err}",
+                file.name
+            );
+            failed.push(file.name);
+        }
+    }
+    if failed.is_empty() {
+        cause
+    } else {
+        BackupError::RollbackIncomplete(failed)
+    }
+}
+
+/// Result of restoring a validated portable configuration backup bundle.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BackupImportOutcome {
     pub summary: BackupSummary,
@@ -43,7 +118,8 @@ impl WorkbenchController {
         serialize_profile_bundle(&bundle)
     }
 
-    /// Validates and atomically restores selected sections from a portable backup bundle.
+    /// Commits in-memory changes only after all selected writes succeed.
+    /// Files are replaced individually; report any incomplete rollback to the caller.
     ///
     /// Guarantees Fail-Closed refusal: if ANY store targeted by `selection` and present in the
     /// bundle is `write_blocked`, returns `Err` without modifying any in-memory or on-disk state.
@@ -90,89 +166,66 @@ impl WorkbenchController {
         let next_bookmarks = parsed.bookmarks.filter(|_| want_bookmarks);
         let next_presets = parsed.presets.filter(|_| want_presets);
 
-        // Persist ALL targeted stores BEFORE committing any in-memory mutation.
-        // If a later write fails, roll back earlier writes best-effort so neither
-        // in-memory nor on-disk state ends up partially applied.
-        let mut settings_written = false;
-        if let Some(ref s) = next_settings
-            && let Some(ref path) = self.settings_path
-        {
-            s.save_to(path)
-                .map_err(|e| BackupError::Io(e.to_string()))?;
-            settings_written = true;
-        }
-
-        let mut staged_keymap: Option<(Keymap, usize)> = None;
-        if let Some((scheme, overrides)) = next_keymap {
-            let mut candidate = self.keymap.clone();
-            match candidate.apply_validated(scheme, overrides) {
-                Ok(count) => staged_keymap = Some((candidate, count)),
-                Err(err) => {
-                    if settings_written
-                        && let Some(ref path) = self.settings_path
-                        && let Err(rb_err) = self.preset_rt.baseline().save_to(path)
-                    {
-                        log::warn!(
-                            "rolling back settings.conf after keymap write failure failed: {rb_err}"
-                        );
-                    }
-                    return Err(match err {
-                        KeymapImportError::WriteBlocked => {
-                            BackupError::WriteBlocked(vec!["keymap.json"])
-                        }
-                        KeymapImportError::Io(io_err) => BackupError::Io(io_err.to_string()),
-                        other => BackupError::InvalidKeymap(other.to_string()),
-                    });
-                }
+        let mut written = Vec::new();
+        let staged = (|| {
+            if let Some(ref s) = next_settings
+                && let Some(ref path) = self.settings_path
+            {
+                write_section(&mut written, "settings.conf", Some(path.clone()), || {
+                    s.save_to(path).map_err(backup_io)
+                })?;
             }
-        }
-
-        let mut staged_locations: Option<(LocationStore, usize)> = None;
-        if let Some(bms) = next_bookmarks {
-            let mut candidate = locations.clone();
-            match candidate.replace_bookmarks(bms) {
-                Ok(count) => staged_locations = Some((candidate, count)),
-                Err(io_err) => {
-                    if settings_written
-                        && let Some(ref path) = self.settings_path
-                        && let Err(rb_err) = self.preset_rt.baseline().save_to(path)
-                    {
-                        log::warn!(
-                            "rolling back settings.conf after bookmarks write failure failed: {rb_err}"
-                        );
-                    }
-                    if staged_keymap.is_some() {
-                        self.keymap.save();
-                    }
-                    return Err(BackupError::Io(io_err.to_string()));
-                }
-            }
-        }
-
-        let mut staged_presets: Option<(iris_core::preset::PresetManager, usize)> = None;
-        if let Some(incoming_presets) = next_presets {
-            let mut candidate = self.presets.clone();
-            match candidate.replace_custom_presets(incoming_presets) {
-                Ok(count) => staged_presets = Some((candidate, count)),
-                Err(err) => {
-                    if settings_written
-                        && let Some(ref path) = self.settings_path
-                        && let Err(rb_err) = self.preset_rt.baseline().save_to(path)
-                    {
-                        log::warn!(
-                            "rolling back settings.conf after presets write failure failed: {rb_err}"
-                        );
-                    }
-                    if staged_keymap.is_some() {
-                        self.keymap.save();
-                    }
-                    if staged_locations.is_some() {
-                        let _ = locations.replace_bookmarks(locations.bookmarks.clone());
-                    }
-                    return Err(BackupError::Io(err));
-                }
-            }
-        }
+            let keymap = next_keymap
+                .map(|(scheme, overrides)| {
+                    let mut candidate = self.keymap.clone();
+                    write_section(
+                        &mut written,
+                        "keymap.json",
+                        candidate.persistence_path(),
+                        || {
+                            let count =
+                                candidate
+                                    .apply_validated(scheme, overrides)
+                                    .map_err(|err| match err {
+                                        KeymapImportError::WriteBlocked => {
+                                            BackupError::WriteBlocked(vec!["keymap.json"])
+                                        }
+                                        KeymapImportError::Io(e) => backup_io(e),
+                                        other => BackupError::InvalidKeymap(other.to_string()),
+                                    })?;
+                            Ok((candidate, count))
+                        },
+                    )
+                })
+                .transpose()?;
+            let bookmarks = next_bookmarks
+                .map(|bms| {
+                    let mut candidate = locations.clone();
+                    write_section(
+                        &mut written,
+                        "locations.json",
+                        candidate.persistence_path(),
+                        || {
+                            let count = candidate.replace_bookmarks(bms).map_err(backup_io)?;
+                            Ok((candidate, count))
+                        },
+                    )
+                })
+                .transpose()?;
+            // Presets are last. Their atomic write is the final fallible operation.
+            let presets = next_presets
+                .map(|items| {
+                    let mut candidate = self.presets.clone();
+                    candidate
+                        .replace_custom_presets(items)
+                        .map(|count| (candidate, count))
+                        .map_err(BackupError::Io)
+                })
+                .transpose()?;
+            Ok((keymap, bookmarks, presets))
+        })();
+        let (staged_keymap, staged_locations, staged_presets) =
+            staged.map_err(|cause| rollback(written, cause))?;
 
         let prev_locale = self.settings.locale;
         let prev_on_top = self.settings.always_on_top;
@@ -453,6 +506,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&src_dir);
         let _ = std::fs::remove_dir_all(&km_fail_dir);
         let _ = std::fs::remove_dir_all(&loc_fail_dir);
+    }
+
+    #[test]
+    fn rollback_reports_every_unrecovered_file_and_keeps_other_edits() {
+        let dir = unique_dir("failed-rollback");
+        let mut written = Vec::new();
+        for name in ["settings.conf", "keymap.json", "locations.json"] {
+            let path = dir.join(name);
+            std::fs::write(&path, "before").unwrap();
+            super::write_section(&mut written, name, Some(path.clone()), || {
+                std::fs::write(&path, "installed").map_err(super::backup_io)
+            })
+            .unwrap();
+        }
+        // The last section failed. While prior writes were visible, another
+        // writer changed keymap and made locations impossible to replace.
+        let locations = dir.join("locations.json");
+        std::fs::remove_file(&locations).unwrap();
+        std::fs::create_dir(&locations).unwrap();
+        std::fs::write(dir.join("keymap.json"), "independent edit").unwrap();
+        let err = super::rollback(written, BackupError::Io("presets failed".into()));
+        assert_eq!(
+            err,
+            BackupError::RollbackIncomplete(vec!["locations.json", "keymap.json"])
+        );
+        assert_eq!(std::fs::read(dir.join("settings.conf")).unwrap(), b"before");
+        assert_eq!(
+            std::fs::read(dir.join("keymap.json")).unwrap(),
+            b"independent edit"
+        );
+        assert!(locations.is_dir());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_last_section_restores_exact_files_and_absence() {
+        let dir = unique_dir("rollback-presets");
+        let settings = dir.join("settings.conf");
+        let keymap = dir.join("keymap.json");
+        let locations = dir.join("locations.json");
+        let presets = dir.join("presets.json");
+        let original = "# user comment\r\nprivacy_mode = true\r\nfuture_key = 1\r\n";
+        std::fs::write(&settings, original).unwrap();
+        // Keymap is deliberately absent and locations has non-canonical whitespace.
+        let original_locations = "{ \"bookmarks\" : [] }\n";
+        std::fs::write(&locations, original_locations).unwrap();
+        let mut wb = StartupWorkbench::from_paths(settings.clone(), keymap.clone()).workbench;
+        let mut loc = LocationStore::load_from(&locations);
+        let json = wb
+            .export_profile_bundle_json(
+                "0.0.34",
+                BackupSelection::all(),
+                &[PinnedBookmark {
+                    id: "incoming".into(),
+                    name: "Incoming".into(),
+                    uri: MediaUri::Local(dir.join("movie.mkv")),
+                    folder_id: None,
+                }],
+            )
+            .unwrap();
+        let json = json.replace("privacy_mode = true", "privacy_mode = false");
+        assert!(json.contains("privacy_mode = false"));
+        // The last atomic replace fails after all three earlier writes succeeded.
+        std::fs::create_dir(&presets).unwrap();
+        let err = wb
+            .import_profile_bundle_bytes(json.as_bytes(), BackupSelection::all(), &mut loc)
+            .expect_err("cannot replace a directory with presets.json");
+        assert!(matches!(err, BackupError::Io(_)), "{err:?}");
+        assert!(wb.settings().privacy_mode);
+        assert!(wb.baseline_settings().privacy_mode);
+        assert!(loc.bookmarks.is_empty());
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), original);
+        assert!(!keymap.exists());
+        assert_eq!(
+            std::fs::read_to_string(&locations).unwrap(),
+            original_locations
+        );
+        assert!(presets.is_dir());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

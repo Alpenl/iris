@@ -624,12 +624,17 @@ impl Keymap {
         self.write_blocked
     }
 
+    /// Destination of both normal saves and portable backup restores.
+    pub fn persistence_path(&self) -> Option<PathBuf> {
+        self.backing_path.clone().or_else(keymap_path)
+    }
+
     pub fn save(&self) {
         if self.write_blocked {
             log::warn!("refusing to overwrite unreadable or corrupt keymap.json");
             return;
         }
-        let Some(p) = self.backing_path.clone().or_else(keymap_path) else {
+        let Some(p) = self.persistence_path() else {
             return;
         };
         if let Err(e) = self.save_to(&p) {
@@ -796,7 +801,7 @@ impl Keymap {
             backing_path: self.backing_path.clone(),
             write_blocked: false,
         };
-        if let Some(path) = next.backing_path.clone().or_else(keymap_path)
+        if let Some(path) = next.persistence_path()
             && let Err(err) = next.save_to(&path)
         {
             log::error!("saving keymap to {} failed: {err}", path.display());

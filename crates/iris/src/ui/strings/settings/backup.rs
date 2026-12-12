@@ -183,6 +183,17 @@ pub(in crate::ui) fn backup_error_message(loc: UiLocale, err: &BackupError) -> S
                 ),
             }
         }
+        BackupError::RollbackIncomplete(files) => {
+            let names = files.join(loc.pick("、", ", "));
+            match loc {
+                UiLocale::ZhHans => {
+                    format!("还原失败，未能恢复 {names} 的原件。当前设置未切换，请先检查磁盘文件。")
+                }
+                UiLocale::En => format!(
+                    "Restore failed. Could not revert {names}. Current settings are unchanged. Check the files on disk."
+                ),
+            }
+        }
         BackupError::Io(_) => loc
             .pick("备份文件读写失败", "Backup file I/O failed")
             .to_owned(),

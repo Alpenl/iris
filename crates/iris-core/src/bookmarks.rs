@@ -81,7 +81,7 @@ impl LocationStore {
     }
 
     pub fn reload(&mut self) {
-        let target = self.backing_path.clone().or_else(Self::file_path);
+        let target = self.persistence_path();
         let Some(path) = target else { return };
         match fs_util::retry_sharing_violation(|| std::fs::read_to_string(&path)) {
             Ok(text) => match serde_json::from_str::<Self>(&text) {
@@ -115,7 +115,7 @@ impl LocationStore {
     }
 
     fn sync_legacy_webdav(&mut self, incoming: Option<&mut MediaUri>) {
-        let target = self.backing_path.clone().or_else(Self::file_path);
+        let target = self.persistence_path();
         let Some(path) = target else { return };
         let Ok(text) = fs_util::retry_sharing_violation(|| std::fs::read_to_string(&path)) else {
             return;
@@ -158,6 +158,11 @@ impl LocationStore {
         self.write_blocked
     }
 
+    /// Destination of both normal saves and portable backup restores.
+    pub fn persistence_path(&self) -> Option<PathBuf> {
+        self.backing_path.clone().or_else(Self::file_path)
+    }
+
     /// Replaces all pinned bookmarks, persisting to `locations.json` BEFORE mutating
     /// in-memory state. Fails closed if the backing file is write-blocked or cannot be written.
     pub fn replace_bookmarks(&mut self, bookmarks: Vec<PinnedBookmark>) -> std::io::Result<usize> {
@@ -172,7 +177,7 @@ impl LocationStore {
             backing_path: self.backing_path.clone(),
             write_blocked: false,
         };
-        if let Some(path) = next.backing_path.clone().or_else(Self::file_path)
+        if let Some(path) = next.persistence_path()
             && let Err(err) = next.save_to(&path)
         {
             log::error!("saving locations to {} failed: {err}", path.display());
@@ -188,7 +193,7 @@ impl LocationStore {
             log::warn!("refusing to overwrite unreadable or corrupt locations.json");
             return;
         }
-        let target = self.backing_path.clone().or_else(Self::file_path);
+        let target = self.persistence_path();
         let Some(path) = target else { return };
         if let Err(e) = self.save_to(&path) {
             log::error!("saving locations to {} failed: {e}", path.display());
