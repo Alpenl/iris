@@ -34,8 +34,18 @@ pub fn lock(profile_file: &Path) -> io::Result<File> {
 }
 
 pub(crate) fn guard_save(path: &Path) -> io::Result<File> {
-    let guard = lock(path)?;
-    if pending(path)? {
+    // Explicit keymap/preset overrides may live outside the settings
+    // directory. They still belong to the profile that initiated the restore.
+    let overridden = ["IRIS_KEYMAP", "IRIS_PRESETS"]
+        .into_iter()
+        .any(|key| std::env::var_os(key).as_deref() == Some(path.as_os_str()));
+    let profile = overridden
+        .then(fs_util::data_dir)
+        .flatten()
+        .map(|dir| dir.join("settings.conf"));
+    let profile = profile.as_deref().unwrap_or(path);
+    let guard = lock(profile)?;
+    if pending(profile)? || (profile.parent() != path.parent() && pending(path)?) {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "profile restore has not completed",

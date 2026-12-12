@@ -59,6 +59,13 @@ impl LocationStore {
     }
 
     pub fn load_from(path: &Path) -> Self {
+        if matches!(crate::profile_restore::pending(path), Ok(true)) {
+            return Self {
+                backing_path: Some(path.to_owned()),
+                write_block: Some(WriteBlock::RestoreConflict),
+                ..Self::default()
+            };
+        }
         let mut store = match fs_util::retry_sharing_violation(|| std::fs::read_to_string(path)) {
             Ok(text) => match serde_json::from_str::<Self>(&text) {
                 Ok(parsed) => parsed,
@@ -89,14 +96,24 @@ impl LocationStore {
         store
     }
 
-    pub fn reload(&mut self) {
+    fn refresh_path(&mut self) -> Option<PathBuf> {
         // A valid file may be the partially installed backup. Only a new
         // session can adopt it, never a routine cross-window refresh.
         if self.has_restore_conflict() {
-            return;
+            return None;
         }
-        let target = self.persistence_path();
-        let Some(path) = target else { return };
+        let path = self.persistence_path()?;
+        if matches!(crate::profile_restore::pending(&path), Ok(true)) {
+            self.block_writes();
+            return None;
+        }
+        Some(path)
+    }
+
+    pub fn reload(&mut self) {
+        let Some(path) = self.refresh_path() else {
+            return;
+        };
         match fs_util::retry_sharing_violation(|| std::fs::read_to_string(&path)) {
             Ok(text) => match serde_json::from_str::<Self>(&text) {
                 Ok(disk) => {
@@ -126,11 +143,9 @@ impl LocationStore {
     }
 
     fn sync_legacy_webdav(&mut self, incoming: Option<&mut MediaUri>) {
-        if self.has_restore_conflict() {
+        let Some(path) = self.refresh_path() else {
             return;
-        }
-        let target = self.persistence_path();
-        let Some(path) = target else { return };
+        };
         let Ok(text) = fs_util::retry_sharing_violation(|| std::fs::read_to_string(&path)) else {
             return;
         };

@@ -1,6 +1,9 @@
 //! Write-ahead undo record. Its removal commits the restore. A process exit
 //! anywhere before that leaves a retryable rollback, including during recovery.
 //! No pathname from disk is ever opened: slots bind to the startup paths.
+//! The lock excludes cooperating saves. For external editors we check the
+//! observed bytes immediately before rename/unlink. An uncooperative writer
+//! can still race the final filesystem call.
 
 use std::fs;
 use std::io::{self, Read};
@@ -33,6 +36,7 @@ struct Journal {
 #[serde(deny_unknown_fields)]
 struct Entry {
     destination: [u8; 32],
+    #[serde(deserialize_with = "Option::deserialize")]
     original: Option<String>,
     installed: [u8; 32],
 }
@@ -106,13 +110,26 @@ fn read_journal(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 fn clear_journal(path: &Path, expected: &[u8]) -> io::Result<()> {
-    if read_journal(path)? != expected {
-        return Err(invalid());
+    fs_util::retry_sharing_violation(|| {
+        if read_journal(path)? != expected {
+            return Err(invalid());
+        }
+        fs::remove_file(path)
+    })
+}
+
+fn require_current(path: &Path, expected: Option<&[u8]>) -> io::Result<()> {
+    #[cfg(test)]
+    super::interruptions::checkpoint("replace", path)?;
+    match read_section(path) {
+        Ok(current) if current.as_deref() == expected => Ok(()),
+        _ => Err(invalid()),
     }
-    fs_util::retry_sharing_violation(|| fs::remove_file(path))
 }
 
 fn revert(path: &Path, original: Option<&[u8]>, installed: [u8; 32]) -> io::Result<()> {
+    #[cfg(test)]
+    super::interruptions::checkpoint("undo", path)?;
     let current = read_section(path)?;
     if current.as_deref() == original {
         return Ok(());
@@ -120,11 +137,14 @@ fn revert(path: &Path, original: Option<&[u8]>, installed: [u8; 32]) -> io::Resu
     if current.as_deref().map(checksum) != Some(installed) {
         return Err(invalid());
     }
-    #[cfg(test)]
-    super::interruptions::checkpoint("undo", path)?;
     match original {
-        Some(bytes) => fs_util::atomic_write_private(path, bytes),
-        None => fs_util::retry_sharing_violation(|| fs::remove_file(path)),
+        Some(bytes) => fs_util::atomic_write_private_checked(path, bytes, || {
+            require_current(path, current.as_deref())
+        }),
+        None => fs_util::retry_sharing_violation(|| {
+            require_current(path, current.as_deref())?;
+            fs::remove_file(path)
+        }),
     }
 }
 
@@ -166,17 +186,35 @@ pub(super) fn install(profile: Option<&Path>, files: &[SectionWrite]) -> Result<
     let bytes = encode(files).map_err(backup_io)?;
     #[cfg(test)]
     super::interruptions::checkpoint("journal", &path).map_err(backup_io)?;
-    fs_util::atomic_write_private(&path, &bytes).map_err(backup_io)?;
+    fs_util::atomic_write_private_checked(&path, &bytes, || {
+        if pending(profile)? {
+            return Err(invalid());
+        }
+        Ok(())
+    })
+    .map_err(|err| {
+        if pending(profile).unwrap_or(true) {
+            BackupError::WriteBlocked(NAMES.to_vec())
+        } else {
+            backup_io(err)
+        }
+    })?;
 
     let mut written = 0;
     let result = (|| {
         for file in files {
             #[cfg(test)]
             super::interruptions::checkpoint("install", &file.path).map_err(backup_io)?;
-            if !matches!(read_section(&file.path), Ok(current) if current == file.original) {
-                return Err(BackupError::WriteBlocked(vec![file.name]));
-            }
-            fs_util::atomic_write_private(&file.path, &file.installed).map_err(backup_io)?;
+            fs_util::atomic_write_private_checked(&file.path, &file.installed, || {
+                require_current(&file.path, file.original.as_deref())
+            })
+            .map_err(|err| {
+                if err.kind() == io::ErrorKind::InvalidData {
+                    BackupError::WriteBlocked(vec![file.name])
+                } else {
+                    backup_io(err)
+                }
+            })?;
             written += 1;
             #[cfg(test)]
             super::interruptions::checkpoint("installed", &file.path).map_err(backup_io)?;

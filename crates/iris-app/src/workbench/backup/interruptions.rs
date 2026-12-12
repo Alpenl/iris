@@ -91,11 +91,16 @@ fn child(dir: &Path, step: &str, expected: i32) {
     let (_, test) = concat!(module_path!(), "::restore_worker")
         .split_once("::")
         .unwrap();
+    let overrides = if step == "stale-overrides" {
+        dir.join("overrides")
+    } else {
+        dir.to_owned()
+    };
     let result = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env("IRIS_SETTINGS", dir.join("settings.conf"))
-        .env("IRIS_KEYMAP", dir.join("keymap.json"))
-        .env("IRIS_PRESETS", dir.join("presets.json"))
+        .env("IRIS_KEYMAP", overrides.join("keymap.json"))
+        .env("IRIS_PRESETS", overrides.join("presets.json"))
         .env("IRIS_TEST_RESTORE_DIR", dir)
         .env(STEP, step)
         .output()
@@ -123,6 +128,17 @@ fn restore_worker() {
             .starts_with("iris-app-backup-")
     );
     assert_eq!(iris_core::settings::path(), Some(dir.join("settings.conf")));
+    if step == "stale-overrides" {
+        let overrides = dir.join("overrides");
+        let keymap = overrides.join("keymap.json");
+        let presets = overrides.join("presets.json");
+        assert_eq!(iris_core::keymap::keymap_path().as_ref(), Some(&keymap));
+        assert_eq!(iris_core::preset::presets_path().as_ref(), Some(&presets));
+        assert!(iris_core::keymap::Keymap::load().save_to(&keymap).is_err());
+        assert!(iris_core::preset::PresetManager::load().save().is_err());
+        assert!(!keymap.exists() && !presets.exists());
+        return;
+    }
     assert_eq!(
         iris_core::keymap::keymap_path(),
         Some(dir.join("keymap.json"))
@@ -309,18 +325,24 @@ fn failed_rollback_blocks_saves_before_sibling_broadcast_and_retries_on_restart(
     let (mut peer, mut other_locations) = profile(&dir);
     hook(|phase, path| match phase {
         "install" if path.ends_with("presets.json") => Err(io::ErrorKind::StorageFull.into()),
-        "undo" if path.ends_with("keymap.json") => Err(io::ErrorKind::PermissionDenied.into()),
+        "undo" if path.ends_with("keymap.json") || path.ends_with("locations.json") => {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
         _ => Ok(()),
     });
     let result = source.import_profile_bundle_bytes(BUNDLE, BackupSelection::all(), &mut locations);
     HOOK.set(None);
     assert_eq!(
         result,
-        Err(BackupError::RollbackIncomplete(vec!["keymap.json"]))
+        Err(BackupError::RollbackIncomplete(vec![
+            "locations.json",
+            "keymap.json"
+        ]))
     );
     let pending = snapshot(&dir);
     assert_ne!(pending[1], before[1]);
-    for i in [0, 2, 3] {
+    assert_ne!(pending[2], before[2]);
+    for i in [0, 3] {
         assert_eq!(pending[i], before[i]);
     }
     assert_blocked(&mut source, &mut locations);
@@ -332,6 +354,11 @@ fn failed_rollback_blocks_saves_before_sibling_broadcast_and_retries_on_restart(
     assert!(peer.keymap().save_to(&dir.join("keymap.json")).is_err());
     assert!(peer.presets().save().is_err());
     assert!(other_locations.replace_bookmarks(Vec::new()).is_err());
+    other_locations.reload();
+    assert!(other_locations.has_restore_conflict());
+    assert_eq!(other_locations.bookmarks[0].id, "old");
+    assert!(LocationStore::load_from(&dir.join("locations.json")).has_restore_conflict());
+    child(&dir, "stale-overrides", 0);
     assert_eq!(snapshot(&dir), pending);
 
     child(&dir, "restart", 0);
@@ -347,7 +374,7 @@ fn foreign_edit_during_install_aborts_before_replacing_the_next_file() {
     let before = snapshot(&dir);
     let (mut wb, mut loc) = profile(&dir);
     hook(|phase, path| {
-        if phase == "install" && path.ends_with("keymap.json") {
+        if phase == "replace" && path.ends_with("keymap.json") {
             fs::write(path, b"{ }")?;
         }
         Ok(())
@@ -457,4 +484,77 @@ fn live_restore_lock_serializes_only_this_profile() {
     assert_eq!(snapshot(&dir)[1], snapshot(&other)[1]);
     fs::remove_dir_all(dir).unwrap();
     fs::remove_dir_all(other).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_never_follows_journal_or_section_links_even_with_matching_bytes() {
+    use std::os::unix::fs::symlink;
+    let dir = unique_dir("links");
+    seed(&dir);
+    child(&dir, "keymap.json", INTERRUPTED);
+    let installed = snapshot(&dir);
+    let marker = journal(&dir);
+    let keymap = dir.join("keymap.json");
+    for file in [&marker, &keymap] {
+        let target = dir.join("unrelated");
+        fs::rename(file, &target).unwrap();
+        let bytes = fs::read(&target).unwrap();
+        symlink(&target, file).unwrap();
+        child(&dir, "restart-blocked", 0);
+        assert_eq!(fs::read_link(file).unwrap(), target);
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+        fs::remove_file(file).unwrap();
+        fs::rename(target, file).unwrap();
+        if file == &marker {
+            assert_eq!(snapshot(&dir), installed);
+        }
+    }
+    child(&dir, "restart", 0);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn edit_while_undo_bytes_are_being_staged_is_not_overwritten() {
+    let dir = unique_dir("late-edit");
+    seed(&dir);
+    child(&dir, "settings.conf", INTERRUPTED);
+    let edit = "privacy_mode = true\nfuture_flag = independent\n";
+    hook(move |phase, path| {
+        if phase == "replace" && path.ends_with("settings.conf") {
+            fs::write(path, edit)?;
+        }
+        Ok(())
+    });
+    let (mut wb, mut locations) = profile(&dir);
+    HOOK.set(None);
+    assert_blocked(&mut wb, &mut locations);
+    assert_eq!(fs::read_to_string(dir.join("settings.conf")).unwrap(), edit);
+    assert!(journal(&dir).is_file());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_readable_but_delete_locked_last_section_rolls_back_prior_writes() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = unique_dir("sharing-violation");
+    seed(&dir);
+    let before = snapshot(&dir);
+    let (mut wb, mut loc) = profile(&dir);
+    // FILE_SHARE_READ lets validation and snapshot reads succeed, but denies
+    // the rename that would replace this file until the handle is closed.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(dir.join("presets.json"))
+        .unwrap();
+    let result = wb.import_profile_bundle_bytes(BUNDLE, BackupSelection::all(), &mut loc);
+    assert!(matches!(result, Err(BackupError::Io(_))));
+    assert_eq!(snapshot(&dir), before);
+    assert!(!journal(&dir).exists());
+    drop(held);
+    wb.import_profile_bundle_bytes(BUNDLE, BackupSelection::all(), &mut loc)
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
 }
