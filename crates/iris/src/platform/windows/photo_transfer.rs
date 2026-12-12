@@ -115,9 +115,10 @@ fn dibv5(dst: &mut [u8], image: &RgbaImage) {
     ] {
         dst[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
-    for (dest, pixel) in dst[HEADER..].chunks_exact_mut(4).zip(image.pixels()) {
+    let (pixels, _) = dst[HEADER..].as_chunks_mut::<4>();
+    for (dest, pixel) in pixels.iter_mut().zip(image.pixels()) {
         let [r, g, b, a] = pixel.0;
-        dest.copy_from_slice(&[b, g, r, a]);
+        *dest = [b, g, r, a];
     }
 }
 
