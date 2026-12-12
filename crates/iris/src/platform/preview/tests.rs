@@ -152,3 +152,20 @@ fn rejects_a_wrong_camera_signature_cycles_out_of_file_tags_and_false_sensor_siz
             .is_none()
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_equal_sized_alternate_ifd_prevents_ambiguous_imageio_sensor_output() {
+    let mut data = std::fs::read(fixture("right.dng")).unwrap();
+    let pointers = offset(&data, value(&data, 8, 330));
+    let sensor = offset(&data, pointers);
+    assert!(raw::inspect(Cursor::new(&data), "dng").unwrap().direct);
+    // Describe a smaller single strip whose geometry exactly matches the JPEG.
+    for (tag, n) in [(256, 192u32), (257, 128), (278, 128), (279, 192 * 128 * 2)] {
+        let pos = value(&data, sensor, tag);
+        data[pos..pos + 4].copy_from_slice(&n.to_le_bytes());
+    }
+    let result = raw::inspect(Cursor::new(&data), "dng").unwrap();
+    assert!(!result.direct);
+    assert_eq!(result.jpeg.unwrap().declared, Some(result.size));
+}
