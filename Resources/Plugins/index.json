@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "source_sha256": "636552c1042d7843d7e7deaf2d90612d477b08e27c12341908197931a9f21068",
+  "source_sha256": "a8df020031203b19338e235bf489ac521d5e146f54af97f83e65e714b1934c3a",
   "packages": [
     {
       "id": "iris.guides",
@@ -13,8 +13,8 @@
       "id": "iris.webdav",
       "version": "0.1.0",
       "file": "iris.webdav.irisplugin",
-      "sha256": "f3774dd66bd6df98f79d7241b3c8e73b2557d0e4f49b2ffff22283a842912f28",
-      "content_sha256": "7b0bff7d09be3f59c86a22569308a4da1d5c5b151f0934b2104529d5ed859400"
+      "sha256": "5bee6c588f469a588157f05ec14234dddff13b8a3b22c47efbd7bdadfa74ea8a",
+      "content_sha256": "b5790781dc92533f2f862e2a40820b289c28b0191374c79143e2dfedd8d5ec7b"
     }
   ]
 }
