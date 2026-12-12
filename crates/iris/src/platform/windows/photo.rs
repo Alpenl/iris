@@ -1,4 +1,4 @@
-//! A bounded WIC decode. No COM object or borrowed memory crosses to the render thread.
+//! Bounded WIC and transparent WebP decoding. No COM object or borrowed memory crosses to the render thread.
 
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -56,16 +56,16 @@ fn scaled_size((w, h): (u32, u32), max_edge: u32) -> Option<(u32, u32)> {
 
 /// WIC's PNG decoder can expose an APNG as just its first frame. Check the container
 /// before entering WIC, with the same bounded header reader used by the image crate.
-fn still_format(path: &Path) -> Option<windows::core::GUID> {
+fn still_format(path: &Path) -> Option<image::ImageFormat> {
     let mut file = File::open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > 256 << 20 {
         return None;
     }
-    let mut signature = [0; 8];
+    let mut signature = [0; 12];
     file.read_exact(&mut signature).ok()?;
     match image::guess_format(&signature).ok()? {
-        image::ImageFormat::Jpeg => Some(GUID_ContainerFormatJpeg),
+        format @ (image::ImageFormat::Jpeg | image::ImageFormat::WebP) => Some(format),
         image::ImageFormat::Png => {
             use std::io::Seek;
             file.rewind().ok()?;
@@ -83,7 +83,7 @@ fn still_format(path: &Path) -> Option<windows::core::GUID> {
             {
                 return None;
             }
-            Some(GUID_ContainerFormatPng)
+            Some(image::ImageFormat::Png)
         }
         _ => None,
     }
@@ -136,12 +136,62 @@ fn srgb(
     }
 }
 
+/// WIC's WebP extension is optional. The mpv YUVA fallback also darkens
+/// partially transparent colours. Use the bundled codec for bounded, untagged
+/// alpha stills and premultiply *before* scaling, just as WIC does for PNG.
+fn transparent_webp(
+    path: &Path,
+    original: (u32, u32),
+    size: (u32, u32),
+    exif: OrientationTransform,
+) -> Option<PhotoPixels> {
+    use image::{ColorType, ImageDecoder, RgbaImage, codecs::webp::WebPDecoder};
+    let mut decoder = WebPDecoder::new(BufReader::new(File::open(path).ok()?)).ok()?;
+    if decoder.has_animation()
+        || decoder.color_type() != ColorType::Rgba8
+        || decoder.dimensions() != original
+        // Unlike the WIC scaler, this decoder needs the full image first.
+        || decoder.total_bytes() > 32 << 20
+        || decoder.icc_profile().ok()?.is_some()
+    {
+        return None;
+    }
+    let mut bytes = vec![0; decoder.total_bytes() as usize];
+    decoder.read_image(&mut bytes).ok()?;
+    for pixel in bytes.as_chunks_mut::<4>().0 {
+        let alpha = u16::from(pixel[3]);
+        for channel in &mut pixel[..3] {
+            *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+        }
+        pixel.swap(0, 2);
+    }
+    if original != size {
+        let pixels = RgbaImage::from_raw(original.0, original.1, bytes)?;
+        bytes = image::imageops::thumbnail(&pixels, size.0, size.1).into_raw();
+    }
+    Some(PhotoPixels {
+        source: exif.transformed_dimensions(original.0, original.1),
+        size: exif.transformed_dimensions(size.0, size.1),
+        bytes: bytes.len() as u64,
+        exif,
+        bgra: bytes.into_boxed_slice(),
+    })
+}
+
 pub(crate) fn decode_photo(path: &Path, max_edge: u32) -> Option<PhotoPixels> {
-    let container = still_format(path)?;
+    let format = still_format(path)?;
     let header = iris_core::photo::probe(path);
     let original = header.size?;
     let (w, h) = scaled_size(original, max_edge)?;
     let exif = header.normalized_orientation();
+    let container = match format {
+        image::ImageFormat::Jpeg => GUID_ContainerFormatJpeg,
+        image::ImageFormat::Png => GUID_ContainerFormatPng,
+        image::ImageFormat::WebP if header.colour.is_none() => {
+            return transparent_webp(path, original, (w, h), exif);
+        }
+        _ => return None,
+    };
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     if wide.contains(&0) {
         return None;
@@ -274,6 +324,25 @@ mod tests {
         assert_eq!(frame.size, (2, 1));
         assert_eq!(frame.bytes, 8);
         assert_eq!(&*frame.bgra, &[0, 0, 255, 255, 128, 0, 0, 128]);
+    }
+
+    #[test]
+    fn photo_webp_scales_premultiplied_colours_without_bleeding_hidden_pixels() {
+        let mut data = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut data)
+            .write_image(
+                &[255, 0, 0, 0, 40, 100, 200, 128],
+                2,
+                1,
+                ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        let frame = decode(&data, 2).unwrap();
+        assert_eq!(&*frame.bgra, &[0, 0, 0, 0, 100, 50, 20, 128]);
+        let scaled = decode(&data, 1).unwrap();
+        assert_eq!(scaled.source, (2, 1));
+        assert_eq!(scaled.size, (1, 1));
+        assert_eq!(&*scaled.bgra, &[50, 25, 10, 64]);
     }
 
     #[test]
