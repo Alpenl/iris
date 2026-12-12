@@ -130,7 +130,7 @@ fn photo_export_cancel_short_read_and_source_change_leave_no_partial_files() {
             .is_err()
     );
     assert!(Selection::capture(vec![src.clone()], None, &cancel).is_err());
-    assert_eq!(entries(&dir), [src.clone()]);
+    assert_eq!(entries(&dir), std::slice::from_ref(&src));
     cancel.store(false, Ordering::Release);
     let mut replace = WhileReading(|| {
         fs::rename(&src, dir.join("old.png")).unwrap();
