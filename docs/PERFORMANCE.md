@@ -29,6 +29,31 @@ python3 -B scripts/performance.py compare v0.0.34 v0.0.35 --results-dir target/p
 - `--visible-frames` 仅用于 macOS 实窗。脚本生成红蓝两段的 H.264 视频，对独立测试窗口反复取样，分别记录打开后首次观察到红色、定位到第 12 秒后首次观察到蓝色的用时。耗时包含取样等待和截图，表示出现时间的上界。屏幕实际扫描时间仍然缺测。临时截图不会写入报告。
 - 三个程序默认使用 release。调试构建请分别指定 `--build debug`、`--workload-build debug`、`--devtools-build debug`。devtools 仅用于测量，不可作为发行包。
 
+## 照片翻页与原图细节
+
+`bench photo` 用两批独立进程分别测响应和可见画面。用同一工作树、同一程序和同一批合成图对照默认路径与实验性原生路径。准备 FFmpeg 和可见的空闲桌面。Windows 上请仅在隔离桌面为每次采集加 `--allow-desktop-capture`。下面的 HEIC 生成需要 macOS 的 `sips`。其他平台可先测 `--formats jpg`，也可通过 `--fixtures-dir` 复用同一份已生成的素材目录。
+
+```bash
+cargo build --locked -p iris --features iris/devtools
+python3 -B scripts/dev.py bench photo mpv-fit --commit HEAD --runs 3 --formats jpg,heic
+python3 -B scripts/dev.py bench photo native-fit --commit HEAD --runs 3 --formats jpg,heic --native
+python3 -B scripts/dev.py compare mpv-fit native-fit --photo
+```
+
+默认写入 `target/performance/photo/`。每次使用新标签，保留 JSON 原始观测和 Markdown 汇总。`--smoke` 每种格式仅用四张小图打通流程。完整组有 20 张带纹理和四角色块的约 48 MP 图片，前两张同尺寸但排列不同。每轮含首次打开、单步往返和连续换向，按键间隔 50、80 或 120 毫秒。每组独立启动应用，系统文件缓存和解码器可能已预热。要比较发布优化级别，用 `--release` 构建同样带开发工具的程序，采集时改用 `--build release`。
+
+| 观测量 | 如何解释 |
+|---|---|
+| `ack_ms`、`target_ms` | 从发送单个按键计时，分别到收到处理回执、观测到对应导航目标。连续输入不会等前一个回执。 |
+| `ready_ms`、`source_geometry_ms`、`settled_ms` | 从打开命令或该段最后一个按键计时，分别到就绪、源尺寸匹配、目标就绪且尺寸匹配并结束升级。维度和路径仍须与测试卡一致。 |
+| `visible_upper_ms`、`settled_visible_upper_ms` | 独立进程持续截图，分别计到首次匹配四角色块、稳定后匹配的截图完成。时间包含截图开销，无法测量显示器实际出光时刻。 |
+| `full_geometry_ms`、`outputs` | 只有解码输出尺寸完整时才报告前者。后者列出源尺寸、实际输出尺寸和回退情况。适应窗口的缩略图先到，不能证明原始细节已呈现。 |
+| `worst_ui_reply_ms`、`post_rss_bytes` | 每步最慢的状态查询回复和完成后的进程常驻内存。后者不代表峰值或 GPU 占用。 |
+
+`compare --photo --json` 复算统计。跨机器、截屏方式、窗口置顶策略、架构、构建模式、测量工具、图册、轮数或画面尺寸不一致时保留原因。存在失败样本时，整组对照不给差值，命令返回非零。单个指标任一侧少于两个观测或缺少原图尺寸等条件时，该指标单独保留缺失原因。等待画面失败后会单独查询窗口可见性和已就绪的媒体路径，旧版本不支持时标记未知。失败后的查询不参与计时，无法反推整个过程的可见性。区分单步与连续操作，读 p95 和最大值时同时看样本数。只有同等输出细节的数据才适合比较解码速度。
+
+要验证 1:1 时的真实细节，另跑[照片实窗测试](TESTING.md#照片实测脚本)中的 `detail`。它以模式切换后的实际单像素图案为准，耗时也包含观测开销。该记录来自独立测试图和缩放动作，不能与适应窗口的翻页样本合并。
+
 ## 如何读结果
 
 `runtime.cpu_sample_ms` 来自进程退出前最后一次成功的累计 CPU 读数，和进程墙钟分别列出。短进程可能在下一次取样前结束。取不到时保留缺测，窗口循环另存基线和每轮结束时的线程数、驻留内存与累计 CPU。

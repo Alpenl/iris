@@ -111,13 +111,46 @@ python3 -B scripts/release/verify_upgrade.py replay --repo Alpenl/iris \
 
 ## 照片实测脚本
 
-无桌面时先运行 `python3 -B scripts/dev.py test photo`。实窗验收需要可见桌面和 FFmpeg，从干净的同一提交构建并运行下列检查。Windows 使用 `target/debug/iris.exe`。
+### 分开验证状态与画面
+
+`python3 -B scripts/dev.py test photo` 测试无桌面的核心与应用逻辑。能编译 GPUI 时加 `--workspace`，一并运行窗口和平台模块的单元测试。PR 的照片专项在这一层运行。通过这些检查仍需实窗验证，特别是同尺寸翻图、色彩和缩放。
+
+实窗测试使用同一干净提交构建的开发版和独立配置。请在有 Pillow 的 Python 环境、可见且不受打扰的图形桌面运行。Windows 的截图会采集屏幕矩形，请仅在隔离桌面给 `test photo --desktop` 加 `--allow-desktop-capture`。不要在屏幕上放私人信息。要测 release 优化的开发版，构建和实窗命令都加 `--release`，保留 `iris/devtools`。
 
 ```bash
-cargo build --locked -p iris
-python3 -B scripts/test-photo-mode.py --bin target/debug/iris
-python3 -B scripts/dev.py report --require-photo
+cargo build --locked -p iris --features iris/devtools
+python3 -B scripts/dev.py test photo --desktop
+python3 -B scripts/dev.py report --require-pipeline --require-detail --require-culling
 ```
+
+即使某一组失败，命令也会继续运行后面的组，最后汇总失败项并返回非零。每组在 `target/v2-contracts/` 写入独立记录。`report` 会复核提交、二进制、素材摘要和观测值。
+
+| 组 | 实际检查 |
+|---|---|
+| `pipeline` | 在默认 mpv 和实验性原生路径核对目标像素、快速反向翻页、同名替换、访问中断、隐私与多窗口行为。macOS 还检查隐藏期间换图和重新显示。 |
+| `detail` | 将 4096 × 3072 测试图从适应窗口切到 1:1。核对中心单像素交替条纹和四处定位色块，避免把预览放大当成原图。 |
+| `culling` | 核对筛选、自动前进、撤销与重做，包含另一窗口改写标记和隐私模式。 |
+
+手动触发 GitHub Actions 的 `Checks` 时，勾选 `photo_desktop` 会在各宿主上先独立探测图形能力。已知缺少必要图形支持的机器在 `photo-desktop-environment.json` 中记为 `blocked`，不会获得实窗通过记录。具备条件时运行以上三组并严格复核。检查工作流摘要和各架构的 `iris-photo-*` 附件，区分硬件阻塞、测试失败和实际通过。CI 不上传截图或原始日志。
+
+### 可复现的照片图册
+
+完整图册需 macOS 的 Swift、ImageIO、Display P3 和 Adobe RGB 系统描述文件。Pillow 需支持 JPEG、TIFF、WebP、AVIF 和 LittleCMS。选择新的输出目录，生成器拒绝覆盖已有证据。
+
+```bash
+python3 -B scripts/photo_matrix.py generate target/photo-cases
+python3 -B scripts/photo_matrix.py verify target/photo-cases
+python3 -B scripts/dev.py test photo --desktop --matrix target/photo-cases
+python3 -B scripts/dev.py report --require-matrix
+```
+
+生成与复核会检查素材和清单的一致性。实窗再核对 EXIF 八种方向、旋转与镜像、ICC、透明和半透明合成、灰度与 CMYK、巨幅长图、48 MP、特殊文件名，以及打开损坏或不存在的文件之后的画面和恢复。报告分别计数原生展示和 mpv 回退。元数据损坏样本与无法解码的文件分开验证。若需要保留抽样截图，可直接运行 `scripts/test-photo-matrix.py --bin target/debug/iris --matrix target/photo-cases --screenshots target/photo-shots`。仅当截图无色彩标签且已确定显示器配置时，才为该脚本指定 `--display-profile`。
+
+在其他系统用 `generate --portable` 省略 HEIC 和带 ICC 的色块。区分大小写的卷会多测仅大小写不同的同名文件。报告标出实际图册范围，缺少的样本不算通过。翻页时间和细节时间见[测量方法](PERFORMANCE.md#照片翻页与原图细节)。
+
+### 混合媒体与幻灯片
+
+安装 FFmpeg 后给 `test photo --desktop` 加 `--mixed-media`，也可以与 `--matrix` 合用。用 `report --require-photo` 要求 `mode` 这组通过。
 
 脚本使用独立配置和临时图册，连续发出 `4` 和 `→`，等下一张打开后再查原图的评分。回到原图清除评分，原有色标和时间标记都要保留。用另一个隐私配置重新打开同一张照片，对照详情面板高度，确认评分被拒绝且标记文件逐字节不变。另测缩略图条、菜单、窗口大小、混合媒体翻页和幻灯片。
 

@@ -18,6 +18,10 @@ All notable changes to Iris are documented in this file.
 - You can move to the next photo immediately after rating a local file. Privacy mode hides personal photo marks and blocks edits.
 - When paging quickly through large local photos, the filmstrip follows your selection and skips intermediate loads. Each slideshow interval starts when the photo is ready, even after a manual turn.
 - Flipping a mirrored photo back to its original orientation now preserves all four corners through further rotations. Photo details no longer use file modification time as capture time.
+- Filter a local selection by rating and color, optionally advance after a saved rating, and undo or redo individual changes. An edit already observed in another window can no longer be overwritten by stale undo history.
+- Press C to compare neighboring photos from the same folder with linked zoom and pan. Hold Z to inspect a detail or press K to keep the view across turns.
+- The zoom menu offers experimental native photo viewing with directional prefetch and larger decodes when zooming. Normal playback still uses mpv. The inspector shows lens and exposure information when present.
+- Reject empty files, plain text disguised as a photo and identifiable truncated JPEGs before replacing the displayed photo.
 
 ### Playback and backups
 
@@ -29,6 +33,9 @@ All notable changes to Iris are documented in this file.
 - Compare the installed Windows and macOS payloads with their ZIPs. Before publishing, exercise the previous updater against the signed candidate. A retry checks existing assets before filling any verified gaps.
 - Use `scripts/dev.py` to inspect prerequisites, run relevant checks, reproduce playback tests, compare performance runs and review which acceptance checks still lack evidence.
 - Run `scripts/dev.py test photo` for focused Rust tests. Use `report --require-photo` to check a desktop photo run against the current build.
+- Run `scripts/dev.py test photo --desktop` on an isolated desktop to check the active window, original-size detail and two-window culling. Add a generated image corpus with `--matrix`.
+- Compare photo runs with `bench photo` and `compare --photo`. Export verified results with `report --bundle` and check archive integrity with `verify-bundle`.
+- Check available build space with `scripts/dev.py disk` and preview unused incremental caches with `scripts/dev.py clean`.
 
 ### Fixed
 

@@ -19,7 +19,7 @@
 
 ![Iris playing a video, with the playlist in the sidebar](docs/images/player-en.webp)
 
-Iris plays video and audio and shows photos on macOS and Windows. [libmpv](https://mpv.io) does the decoding, the interface is written in Rust with [GPUI](https://www.gpui.rs), and the picture is drawn in a native layer of its own. Sandboxed WebAssembly plugins add remote sources, themes and overlays.
+Iris plays video and audio and shows photos on macOS and Windows. [libmpv](https://mpv.io) handles playback and decodes photos by default, the interface is written in Rust with [GPUI](https://www.gpui.rs), and the picture is drawn in a native layer of its own. Sandboxed WebAssembly plugins add remote sources, themes and overlays.
 
 > [!NOTE]
 > Iris is in early development, and things may still change between versions.
@@ -71,12 +71,19 @@ Drop a file or folder onto the window, or press `⌘O` / `Ctrl+O`. These keys co
 | `0` | Fit a photo to the window |
 | `1`–`5` / `X` | Rate a photo / clear its rating. The filmstrip shows stars and color labels. |
 | `G` / `P` / `I` | Toggle the filmstrip, slideshow or photo details |
+| `C` / `Esc` | Compare two local photos or return to a single photo |
+| Hold `Z` / `K` | Hold Z for a temporary size change. Press K to keep zoom and pan across photos. |
+| `⌘Z` / `Ctrl+Z` | Undo a star or color change. Add Shift to redo. |
 | `Tab` | Sidebar |
 | `F` | Fullscreen |
 | `⌘P` / `Ctrl+P` | Command palette |
 | `⌘,` / `Ctrl+,` | Settings |
 
 In the mpv Classic scheme, use `⌘1`–`⌘5` on Mac or `Ctrl+1`–`Ctrl+5` on Windows to rate photos. `1` keeps its actual-size shortcut. Iris saves ratings in your profile and leaves the original file untouched. Privacy mode hides ratings and color labels and disables editing them.
+
+Open photo details with `I` to filter by rating or color and to turn on **Advance after rating**. Compare keeps the left photo fixed. Use the arrows to change the right photo. Zoom and pan affect both sides, and edits apply to the right photo. Comparison requires two supported photos from the same local folder with privacy mode off.
+
+Click the zoom percentage to try **Native (Experimental)** for this window. The viewer can show a smaller preview while it decodes more detail. Unsupported images return to mpv. For screenshots or LUT previews, exit comparison and turn off native viewing.
 
 See [all shortcuts](https://iris-plugins.github.io/iris-website/en/guide/shortcuts/), or continue with [Getting started](https://iris-plugins.github.io/iris-website/en/guide/getting-started/). Iris also opens files from the command line: `iris [PATH]`, or `iris -- -clip.mp4` for a path that starts with `-`.
 
