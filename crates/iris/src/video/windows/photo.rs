@@ -408,8 +408,8 @@ mod tests {
         PngEncoder::new(std::fs::File::create_new(&path).unwrap())
             .write_image(&[255, 0, 0], 1, 1, ExtendedColorType::Rgb8)
             .unwrap();
-        let first = crate::platform::decode_photo(&path, 1);
-        let next = crate::platform::decode_photo(&path, 1);
+        let first = crate::platform::decode_photo(&path, 1, None);
+        let next = crate::platform::decode_photo(&path, 1, None);
         std::fs::remove_file(path).unwrap();
         let plane = PhotoPlane {
             pixels: first.unwrap(),

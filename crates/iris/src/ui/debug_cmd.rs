@@ -376,6 +376,15 @@ impl WindowShell {
             parts.next().unwrap_or("").trim(),
         );
         match cmd {
+            // GPUI's public keystroke dispatch covers key-down only. Exercise
+            // our release handler directly, without synthesizing OS input.
+            "key-up" => match gpui::Keystroke::parse(arg) {
+                Ok(keystroke) => {
+                    self.handle_root_key_up(&gpui::KeyUpEvent { keystroke }, window, cx);
+                    eprintln!("[iris/control] key-up ok");
+                }
+                Err(_) => eprintln!("[iris/control] key-up invalid"),
+            },
             "perf-start" => {
                 self.render_probe = Some(Default::default());
                 cx.notify();
@@ -584,9 +593,13 @@ impl WindowShell {
                     buckets,
                     thumbnails,
                     self.catalog_ui.thumbs.len(),
-                    !self.media_load_pending()
-                        && self.playback_view().state().loaded
-                        && !self.playback_view().is_failed(),
+                    if self.playback_view().kind() == Some(iris_core::library::Kind::Photo) {
+                        self.photo_ready()
+                    } else {
+                        !self.media_load_pending()
+                            && self.playback_view().state().loaded
+                            && !self.playback_view().is_failed()
+                    },
                     self.photo_debug_fields(),
                     json_bounds(self.chrome.probes.anchor_photo_zoom.get()),
                     zoom_label,

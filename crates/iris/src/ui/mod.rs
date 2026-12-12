@@ -33,6 +33,7 @@ mod kit;
 mod native_photo;
 mod nav;
 mod palette;
+mod photo_controls;
 mod plugin_ctrl;
 mod plugin_runtime;
 mod plugin_ui;
@@ -121,6 +122,16 @@ pub(in crate::ui) struct WindowShell {
 }
 
 impl WindowShell {
+    fn handle_root_key_up(
+        &mut self,
+        event: &gpui::KeyUpEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.end_photo_peek(Some(&event.keystroke.key), cx);
+        self.app.playback_mut().reset_speed_shortcut_ramp();
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new_shared(
         window_id: u64,
@@ -259,6 +270,7 @@ impl WindowShell {
                     if platform::IS_MACOS {
                         this.chrome.titlebar_hover = false;
                     }
+                    this.end_photo_peek(None, cx);
                     this.app.playback_mut().reset_speed_shortcut_ramp();
                 }
                 this.sync_window_and_viewport(window, cx);
@@ -1383,12 +1395,7 @@ impl Render for IrisWindow {
                 &self.model,
                 WindowShell::handle_root_key_down,
             ))
-            .on_key_up(model_listener(
-                &self.model,
-                |this, _: &gpui::KeyUpEvent, _, _| {
-                    this.app.playback_mut().reset_speed_shortcut_ramp();
-                },
-            ))
+            .on_key_up(model_listener(&self.model, WindowShell::handle_root_key_up))
             .on_any_mouse_down(model_listener(
                 &self.model,
                 |this, ev: &gpui::MouseDownEvent, window, cx| {

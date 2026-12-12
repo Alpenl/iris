@@ -49,6 +49,9 @@ pub(super) enum PopoverAction {
     },
     SetSpeed(f64),
     SetPhotoScale(f64),
+    KeepPhotoView,
+    ComparePhotos,
+    NativePhotos,
     SetPlaybackMode(OnEof),
     SelectVariant {
         id: String,
@@ -377,6 +380,38 @@ fn build_photo_zoom_model(m: &WindowShell) -> PopoverModel<NeverStatic, ValueRow
                 active: !fit && current.is_some_and(|s| (s - scale).abs() < 1e-9),
             },
         });
+    }
+    let loc = m.ui_locale();
+    for (label, action, active, available) in [
+        (
+            loc.pick("保持缩放和位置", "Keep Zoom & Pan"),
+            PopoverAction::KeepPhotoView,
+            m.photos.keep_view,
+            true,
+        ),
+        (
+            loc.pick("并排比较", "Compare Photos"),
+            PopoverAction::ComparePhotos,
+            m.photos.comparing(),
+            m.photos.comparing() || m.can_compare_photos(),
+        ),
+        (
+            loc.pick("原生显示（实验）", "Native (Experimental)"),
+            PopoverAction::NativePhotos,
+            m.photos.enabled(),
+            m.playback_view().current().is_some(),
+        ),
+    ] {
+        if available {
+            nodes.push(ScrollNode::Action {
+                label: label.into(),
+                action,
+                row: ValueRow {
+                    index: nodes.len(),
+                    active,
+                },
+            });
+        }
     }
     PopoverModel::scroll_only(nodes)
 }
@@ -887,6 +922,18 @@ impl WindowShell {
                 self.dismiss_popover(cx);
                 self.apply_playback_action(out, cx);
                 self.notify_ui(cx);
+            }
+            PopoverAction::KeepPhotoView => {
+                self.dismiss_popover(cx);
+                self.toggle_keep_photo_view(cx);
+            }
+            PopoverAction::ComparePhotos => {
+                self.dismiss_popover(cx);
+                self.toggle_photo_compare(cx);
+            }
+            PopoverAction::NativePhotos => {
+                self.dismiss_popover(cx);
+                self.toggle_native_photos(cx);
             }
             PopoverAction::SetPhotoScale(scale) => {
                 self.dismiss_popover(cx);

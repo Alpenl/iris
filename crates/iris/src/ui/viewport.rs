@@ -28,6 +28,11 @@ use crate::video::VideoSurface;
 pub(super) struct VideoRect(pub(super) [f64; 4]);
 
 impl VideoRect {
+    pub(super) fn contains_point(self, point: Point<Pixels>) -> bool {
+        let [x, y] = self.local_position(point);
+        (0.0..self.0[2]).contains(&x) && (0.0..self.0[3]).contains(&y)
+    }
+
     fn local_position(self, point: Point<Pixels>) -> [f64; 2] {
         [
             f64::from(f32::from(point.x)) - self.0[0],
@@ -264,7 +269,12 @@ impl WindowShell {
     pub(super) fn image_geometry(&self) -> ([f64; 2], [f64; 2]) {
         let rect = self.active().rect.get().map(|r| r.0).unwrap_or([0.; 4]);
         let (w, h) = self.playback_view().display_size();
-        ([rect[2], rect[3]], [w as f64, h as f64])
+        let width = if self.photos.comparing() {
+            rect[2] * 0.5
+        } else {
+            rect[2]
+        };
+        ([width, rect[3]], [w as f64, h as f64])
     }
 
     pub(super) fn image_geometry_ready(&self) -> bool {
@@ -371,6 +381,15 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
+    fn photo_pointer(&self, point: Point<Pixels>) -> Option<[f64; 2]> {
+        let rect = self.active().rect.get()?;
+        let mut local = rect.local_position(point);
+        if self.photos.comparing() && local[0] >= rect.0[2] * 0.5 {
+            local[0] -= rect.0[2] * 0.5;
+        }
+        Some(local)
+    }
+
     pub(super) fn zoom_at(
         &mut self,
         delta: f64,
@@ -382,7 +401,7 @@ impl WindowShell {
         }
         let (viewport, media) = self.image_geometry();
         let pt = point
-            .and_then(|p| self.active().rect.get().map(|r| r.local_position(p)))
+            .and_then(|p| self.photo_pointer(p))
             .unwrap_or([viewport[0] / 2., viewport[1] / 2.]);
         let previous = self.active().image;
         if self.playback_view().kind() == Some(Kind::Photo) {
@@ -406,7 +425,7 @@ impl WindowShell {
             return;
         }
         let (viewport, media) = self.image_geometry();
-        let pointer = point.and_then(|p| self.active().rect.get().map(|r| r.local_position(p)));
+        let pointer = point.and_then(|p| self.photo_pointer(p));
         let previous = self.active().image;
         self.active_mut().image.toggle_actual_size_at(
             pointer,
@@ -1009,6 +1028,70 @@ pub(in crate::ui) fn render_viewport(
         })
         .when(show_empty, |d| {
             d.child(super::viewport_cards::render_empty_state(model, t, cx))
+        })
+        .when(m.photo_preview_only(), |d| {
+            let loc = m.ui_locale();
+            d.child(
+                div()
+                    .absolute()
+                    .left(px(12.))
+                    .top(px(if show_top_bar { 48. } else { 12. }))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(t.radius_md)
+                    .bg(t.overlay)
+                    .text_color(t.text)
+                    .text_size(t.text_sm)
+                    .child(loc.pick("预览分辨率", "Preview resolution")),
+            )
+        })
+        .when_some(m.photos.labels(), |d, names| {
+            let top = if show_top_bar { 48. } else { 12. };
+            d.child(
+                div()
+                    .absolute()
+                    .left(gpui::relative(0.5))
+                    .top_0()
+                    .h_full()
+                    .w(px(1.))
+                    .bg(t.overlay),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(top))
+                    .w_full()
+                    .flex()
+                    .children(names.into_iter().enumerate().map(|(i, name)| {
+                        let mark = if i == 0 { "A" } else { "B" };
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(12.))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .flex()
+                                    .max_w_full()
+                                    .min_w_0()
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .bg(t.overlay)
+                                    .rounded(t.radius_md)
+                                    .px(px(10.))
+                                    .h(t.control_h_md)
+                                    .child(
+                                        div()
+                                            .text_color(if i == 0 { t.text_dim } else { t.accent })
+                                            .text_size(t.text_sm)
+                                            .child(mark),
+                                    )
+                                    .child(ellipsis_text(name).text_size(t.text_sm)),
+                            )
+                    })),
+            )
         })
         // Layer 1: viewport overlays & floating chrome (media-normalized coords)
         .children(super::plugin_ui::overlay::render_plugin_overlay(model, cx))

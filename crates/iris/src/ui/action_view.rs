@@ -617,6 +617,9 @@ impl WindowShell {
                 self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
+            EscapeStep::ExitFullscreen | EscapeStep::Noop if self.photos.comparing() => {
+                self.toggle_photo_compare(cx);
+            }
             EscapeStep::ExitFullscreen => {
                 self.catalog_ui.sidebar_kb_active = false;
                 self.chrome.geometry.prepare_manual_fullscreen_toggle(true);

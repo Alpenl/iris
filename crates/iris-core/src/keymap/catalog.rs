@@ -484,6 +484,9 @@ pub const ACTIONS: &[ActionEntry] = &[
     act("zoom_out", C_PHOTO, CTX_IMG, "-", "-", "-", "-"),
     act("toggle_filmstrip", C_PHOTO, CTX_IMG, "g", "g", "g", "g"),
     act("toggle_slideshow", C_PHOTO, CTX_IMG, "p", "p", "p", "p"),
+    act("photo_compare", C_PHOTO, CTX_IMG, "c", "c", "c", "c"),
+    act("photo_keep_view", C_PHOTO, CTX_IMG, "k", "k", "k", "k"),
+    act("photo_peek", C_PHOTO, CTX_IMG, "z", "z", "z", "z"),
     // mpv Classic already uses 1 for actual size. Keep its five ratings together.
     rating(0, "x", "x"),
     rating(1, "1", "secondary-1"),

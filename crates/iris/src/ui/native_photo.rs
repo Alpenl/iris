@@ -2,58 +2,23 @@
 //! the background executor. Only the playback generation can commit an open.
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use futures::lock::Mutex;
 use gpui::Context;
 use iris_app::catalog::{CachedPhotoEntry, DEFAULT_PHOTO_CACHE_BYTES, PhotoPrefetchRole};
 use iris_core::geometry::{ImageView, OrientationTransform, PhotoViewportTransform, RectF64};
-use iris_core::library::{self, Kind};
+use iris_core::library::Kind;
 use iris_core::player::Prepared;
 
 use super::WindowShell;
-use crate::platform::{self, PhotoPixels};
+use super::photo_controls::Reference;
+use crate::platform::{self, FileVersion, PhotoPixels};
 use crate::video::PhotoPlane;
 
 const PREVIEW: u32 = 1024;
-
-/// A path alone is not a cache key. Check before and after a decode and
-/// before promoting a prefetched surface, including for a repeated filename.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FileVersion {
-    size: u64,
-    modified: SystemTime,
-    #[cfg(unix)]
-    unix: (u64, u64, i64, i64),
-    #[cfg(windows)]
-    created: u64,
-}
-
-impl FileVersion {
-    fn read(path: &Path) -> Option<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        #[cfg(windows)]
-        use std::os::windows::fs::MetadataExt;
-        if library::is_slow_network_path(path) || library::kind_of(path) != Some(Kind::Photo) {
-            return None;
-        }
-        let meta = std::fs::metadata(path).ok()?;
-        if !meta.is_file() || meta.len() == 0 {
-            return None;
-        }
-        Some(Self {
-            size: meta.len(),
-            modified: meta.modified().ok()?,
-            #[cfg(unix)]
-            unix: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
-            #[cfg(windows)]
-            created: meta.creation_time(),
-        })
-    }
-}
 
 #[derive(Clone)]
 pub(super) struct Frame {
@@ -100,7 +65,7 @@ pub(super) struct DecodeScope {
 }
 
 impl DecodeScope {
-    fn live(&self) -> bool {
+    pub(super) fn live(&self) -> bool {
         !self.cancelled.load(Ordering::Acquire)
     }
 
@@ -115,6 +80,7 @@ impl DecodeScope {
         path: PathBuf,
         edge: u32,
         expected: Option<&FileVersion>,
+        source: Option<(u32, u32)>,
     ) -> Option<Frame> {
         let _guard = self.lock.lock().await;
         if !self.live() {
@@ -124,7 +90,7 @@ impl DecodeScope {
         if expected.is_some_and(|v| *v != version) || !self.live() {
             return None;
         }
-        let pixels = platform::decode_photo(&path, edge)?;
+        let pixels = platform::decode_photo(&path, edge, source)?;
         if !self.live() || FileVersion::read(&path)? != version {
             return None;
         }
@@ -137,25 +103,37 @@ impl DecodeScope {
 }
 
 pub(super) struct PhotoRequest {
-    scope: DecodeScope,
+    pub(super) scope: DecodeScope,
     cached: Option<Frame>,
 }
 
 impl PhotoRequest {
-    pub(super) async fn resolve(self, prepared: &Prepared) -> Option<(Frame, bool)> {
+    // Stamp the target before reading its header. A replacement between
+    // prepare and decode must not mix the first file's EXIF with new pixels.
+    pub(super) fn before_prepare(&self, path: &Path) -> Option<FileVersion> {
+        self.scope.live().then(|| FileVersion::read(path)).flatten()
+    }
+
+    pub(super) async fn resolve(
+        self,
+        prepared: &Prepared,
+        original: Option<FileVersion>,
+    ) -> Option<(Frame, bool)> {
         if prepared.kind() != Some(Kind::Photo) || !self.scope.live() {
             return None;
         }
         let path = prepared.target()?;
-        let version = FileVersion::read(path)?;
+        let version = original?;
         if let Some(hit) = self.cached
             && hit.path == path
             && hit.version == version
+            && FileVersion::read(path)? == version
+            && self.scope.live()
         {
             return Some((hit, true));
         }
         self.scope
-            .decode(path.into(), PREVIEW, Some(&version))
+            .decode(path.into(), PREVIEW, Some(&version), None)
             .await
             .map(|f| (f, false))
     }
@@ -163,7 +141,16 @@ impl PhotoRequest {
 
 #[derive(Default)]
 pub(super) struct NativePhotos {
+    pub(super) keep_view: bool,
+    pub(super) prefer_native: Option<bool>,
+    pub(super) peek: Option<(String, ImageView)>,
+    pub(super) reference: Option<Reference>,
+    pub(super) compare_pending: Option<u64>,
     current: Option<Frame>,
+    // The displayed image survives clearing history, but must never become
+    // a cache entry or reference in a later privacy epoch.
+    pub(super) reusable: bool,
+    rejected: Option<Weak<PhotoPixels>>,
     cached: VecDeque<Frame>,
     scope: DecodeScope,
     pub(super) direction: isize,
@@ -183,11 +170,49 @@ impl Drop for NativePhotos {
 }
 
 impl NativePhotos {
-    pub(super) fn enabled() -> bool {
-        std::env::var_os("IRIS_NATIVE_PHOTOS").is_some_and(|v| v == "1")
+    pub(super) fn enabled(&self) -> bool {
+        self.comparing()
+            || self
+                .prefer_native
+                .unwrap_or_else(|| std::env::var_os("IRIS_NATIVE_PHOTOS").is_some_and(|v| v == "1"))
+    }
+
+    pub(super) fn pin(&self, orientation: Option<OrientationTransform>) -> Option<Reference> {
+        Some(Reference {
+            frame: self.current.clone()?,
+            orientation: orientation?,
+            requested: 0,
+        })
+    }
+
+    pub(super) fn comparing(&self) -> bool {
+        self.reference.is_some()
+    }
+
+    pub(super) fn output_size(&self) -> Option<(i64, i64)> {
+        self.current
+            .as_ref()
+            .map(|f| (f.pixels.size.0.into(), f.pixels.size.1.into()))
+    }
+
+    pub(super) fn labels(&self) -> Option<[String; 2]> {
+        let name = |frame: &Frame| {
+            frame
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().replace(['\r', '\n', '\t'], " "))
+        };
+        Some([
+            name(&self.reference.as_ref()?.frame)?,
+            name(self.current.as_ref()?)?,
+        ])
     }
 
     pub(super) fn cancel(&mut self) {
+        self.compare_pending = None;
+        if let Some(pin) = &mut self.reference {
+            pin.requested = 0;
+        }
         if self.scope.cancel() {
             self.cancelled += 1;
         }
@@ -196,6 +221,8 @@ impl NativePhotos {
     }
 
     pub(super) fn clear_history(&mut self) {
+        self.reference = None;
+        self.reusable = false;
         self.cancel();
         self.evicted += self.cached.len() as u64;
         self.cached.clear();
@@ -206,7 +233,8 @@ impl NativePhotos {
             .cached
             .iter()
             .chain(self.current.iter())
-            .find(|f| f.path == path)
+            .chain(self.reference.iter().map(|pin| &pin.frame))
+            .find(|f| self.reusable && f.path == path)
             .cloned();
         PhotoRequest {
             cached,
@@ -214,20 +242,34 @@ impl NativePhotos {
         }
     }
 
-    pub(super) fn install(&mut self, (frame, hit): (Frame, bool), private: bool) {
+    pub(super) fn install(&mut self, (frame, hit): (Frame, bool), reusable: bool) {
         if hit {
             self.hits += 1;
         } else {
             self.misses += 1;
         }
+        if self
+            .reference
+            .as_ref()
+            .is_some_and(|pin| pin.frame.path.parent() != frame.path.parent())
+        {
+            self.reference = None;
+        }
         self.cached.retain(|f| f.path != frame.path);
         if let Some(old) = self.current.take()
-            && !private
+            && reusable
+            && self.reusable
             && old.path != frame.path
+            && self
+                .reference
+                .as_ref()
+                .is_none_or(|pin| pin.frame.path != old.path)
         {
             self.cached.push_back(old);
         }
         self.current = Some(frame);
+        self.reusable = reusable;
+        self.rejected = None;
         self.requested = 0;
         self.upgrading = false;
     }
@@ -246,6 +288,27 @@ impl NativePhotos {
     }
 }
 
+// Only one attempt for a stable target. Zooming out or cancelling a
+// generation lets a later zoom retry after memory pressure subsides.
+fn needs_upgrade(edge: u32, available: u32, requested: &mut u32) -> bool {
+    if edge <= available {
+        *requested = 0;
+        return false;
+    }
+    if *requested == edge {
+        return false;
+    }
+    *requested = edge;
+    true
+}
+
+fn covers_view(plane: &PhotoPlane, backing: f64) -> bool {
+    let (w, h) = plane.pixels.size;
+    let (sw, sh) = plane.pixels.source;
+    let visible = (plane.rect.w.max(plane.rect.h) * backing).round() as u32;
+    w.max(h) >= visible.min(sw.max(sh))
+}
+
 fn desired_edge(plane: &PhotoPlane, backing: f64) -> u32 {
     let source = plane.pixels.source;
     let edge = (plane.rect.w.max(plane.rect.h) * backing).ceil() as u32;
@@ -253,7 +316,7 @@ fn desired_edge(plane: &PhotoPlane, backing: f64) -> u32 {
 }
 
 impl WindowShell {
-    fn photo_plane(&self) -> Option<PhotoPlane> {
+    pub(super) fn photo_plane(&self) -> Option<PhotoPlane> {
         let session = self.playback_view();
         let rotate_cw = session.native_photo_rotation()?;
         let frame = self.photos.current.as_ref()?;
@@ -269,8 +332,44 @@ impl WindowShell {
         }
         .normalized();
         let ([w, h], _) = self.image_geometry();
-        let clip = RectF64 { x: 0., y: 0., w, h };
+        let clip = RectF64 {
+            x: if self.photos.comparing() { w } else { 0. },
+            y: 0.,
+            w,
+            h,
+        };
         (!clip.is_empty()).then(|| frame.plane(clip, self.active().image, orientation))
+    }
+
+    fn reference_plane(&self, active: &PhotoPlane) -> Option<PhotoPlane> {
+        let pin = self.photos.reference.as_ref()?;
+        let clip = RectF64 {
+            x: 0.,
+            ..active.clip
+        };
+        let (w, h) = pin.frame.pixels.source;
+        let (w, h) = pin.orientation.transformed_dimensions(w, h);
+        let mut view = self.active().image;
+        view.sync_photo_viewport(
+            [clip.w, clip.h],
+            [f64::from(w), f64::from(h)],
+            self.photo_backing_scale(),
+        );
+        Some(pin.frame.plane(clip, view, pin.orientation))
+    }
+
+    pub(super) fn photo_preview_only(&self) -> bool {
+        if self.photos.upgrading || self.media_load_pending() {
+            return false;
+        }
+        let Some(plane) = self.photo_plane() else {
+            return false;
+        };
+        let scale = self.photo_backing_scale();
+        !covers_view(&plane, scale)
+            || self
+                .reference_plane(&plane)
+                .is_some_and(|p| !covers_view(&p, scale))
     }
 
     pub(super) fn sync_native_photo(&mut self, cx: &mut Context<Self>) {
@@ -286,38 +385,77 @@ impl WindowShell {
         let Some(plane) = self.photo_plane() else {
             return;
         };
-        let presented = self
-            .active()
-            .video
-            .borrow_mut()
-            .as_mut()
-            .is_some_and(|v| v.set_photos(std::slice::from_ref(&plane)));
+        let reference = self.reference_plane(&plane);
+        let presented =
+            self.active()
+                .video
+                .borrow_mut()
+                .as_mut()
+                .is_some_and(|v| match &reference {
+                    Some(pin) => v.set_photos(&[pin.clone(), plane.clone()]),
+                    None => v.set_photos(std::slice::from_ref(&plane)),
+                });
         if self.media_load_pending() {
             return;
         }
         if !presented {
-            if let Some(path) = self.playback_view().current().map(Path::to_owned) {
-                self.open_path_with_backend(&path, false, cx);
+            // Recovery can itself fail (for instance, the file was removed).
+            // Never let a failed open schedule itself again for the same pixels.
+            let rejected = Arc::downgrade(&plane.pixels);
+            if self
+                .photos
+                .rejected
+                .as_ref()
+                .is_none_or(|p| !Weak::ptr_eq(p, &rejected))
+            {
+                self.photos.rejected = Some(rejected);
+                self.switch_photo_backend(false, cx);
             }
             return;
         }
-        let edge = desired_edge(&plane, self.photo_backing_scale());
+        if self.photos.upgrading {
+            return;
+        }
+        let scale = self.photo_backing_scale();
+        let edge = desired_edge(&plane, scale);
         let Some(frame) = self.photos.current.as_ref() else {
             return;
         };
-        if edge <= frame.edge() || edge <= self.photos.requested || self.photos.upgrading {
+        let (frame, edge, pinned) = if needs_upgrade(edge, frame.edge(), &mut self.photos.requested)
+        {
+            (frame, edge, false)
+        } else if let (Some(pin), Some(left)) = (&mut self.photos.reference, &reference) {
+            let edge = desired_edge(left, scale);
+            if !needs_upgrade(edge, pin.frame.edge(), &mut pin.requested) {
+                return;
+            }
+            (&pin.frame, edge, true)
+        } else {
             return;
+        };
+        let (path, version, source) = (
+            frame.path.clone(),
+            frame.version.clone(),
+            frame.pixels.source,
+        );
+        if platform::photo_forecast_bytes(edge, Some(source)) >= DEFAULT_PHOTO_CACHE_BYTES {
+            // Neighbours must yield to a large foreground request, even before
+            // its new pixel allocation is reflected in the cache planner.
+            self.photos.evicted += self.photos.cached.len() as u64;
+            self.photos.cached.clear();
         }
-        let (path, version) = (frame.path.clone(), frame.version.clone());
         let generation = self.playback().load_generation();
         let scope = self.photos.scope.clone();
-        self.photos.requested = edge;
         self.photos.upgrading = true;
         cx.spawn(async move |this, cx| {
             let worker = scope.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { worker.decode(path, edge, Some(&version)).await })
+                .spawn(async move {
+                    worker
+                        .decode(path, edge, Some(&version), Some(source))
+                        .await
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if !scope.live() || generation != this.playback().load_generation() {
@@ -325,17 +463,20 @@ impl WindowShell {
                     return;
                 }
                 this.photos.upgrading = false;
-                if let Some(sharper) = result
-                    && this.photos.current.as_ref().is_some_and(|cur| {
-                        cur.path == sharper.path
-                            && cur.version == sharper.version
-                            && cur.edge() < sharper.edge()
-                    })
+                let slot = if pinned {
+                    this.photos.reference.as_mut().map(|pin| &mut pin.frame)
+                } else {
+                    this.photos.current.as_mut()
+                };
+                if let (Some(sharper), Some(cur)) = (result, slot)
+                    && cur.path == sharper.path
+                    && cur.version == sharper.version
+                    && cur.edge() < sharper.edge()
                 {
-                    this.photos.current = Some(sharper);
-                    this.sync_native_photo(cx);
-                    this.trim_photo_cache();
+                    *cur = sharper;
                 }
+                this.sync_native_photo(cx);
+                this.trim_photo_cache();
                 this.notify_ui(cx);
             });
         })
@@ -354,6 +495,7 @@ impl WindowShell {
         });
         self.photos.evicted += (old_len - self.photos.cached.len()) as u64;
         if self.settings().privacy_mode
+            || !self.photos.reusable
             || self.app.selected_photo_index().is_none()
             || self
                 .photos
@@ -366,7 +508,11 @@ impl WindowShell {
         plan.targets
             .into_iter()
             .filter(|slot| {
-                slot.role != PhotoPrefetchRole::Current
+                self.photos
+                    .reference
+                    .as_ref()
+                    .is_none_or(|pin| pin.frame.path != slot.path)
+                    && slot.role != PhotoPrefetchRole::Current
                     && !slot.already_cached
                     && !plan.evict.contains(&slot.path)
             })
@@ -394,7 +540,7 @@ impl WindowShell {
                 let worker = scope.clone();
                 let result = cx
                     .background_executor()
-                    .spawn(async move { worker.decode(path, PREVIEW, None).await })
+                    .spawn(async move { worker.decode(path, PREVIEW, None, None).await })
                     .await;
                 let Ok(true) = this.update(cx, |this, _| {
                     if !scope.live()
@@ -427,7 +573,12 @@ impl WindowShell {
             && !self.media_load_pending()
             && session.state().loaded
             && !session.is_failed()
-            && (session.native_photo_rotation().is_none() || self.photo_plane().is_some())
+            && if session.native_photo_rotation().is_some() {
+                self.photo_plane().is_some()
+            } else {
+                let (w, h) = session.state().video_size;
+                w > 0 && h > 0
+            }
     }
 
     pub(super) fn photo_debug_fields(&self) -> String {
@@ -456,7 +607,7 @@ impl WindowShell {
                 "full"
             } else if self
                 .photo_plane()
-                .is_some_and(|p| frame.edge() >= desired_edge(&p, self.photo_backing_scale()))
+                .is_some_and(|p| covers_view(&p, self.photo_backing_scale()))
             {
                 "fit"
             } else {
@@ -474,6 +625,13 @@ impl WindowShell {
             .cached
             .iter()
             .chain(frame)
+            .chain(
+                self.photos
+                    .reference
+                    .iter()
+                    .map(|r| &r.frame)
+                    .filter(|pin| frame.is_none_or(|cur| !Arc::ptr_eq(&pin.pixels, &cur.pixels))),
+            )
             .map(|f| f.pixels.bytes)
             .sum();
         format!(
@@ -482,6 +640,8 @@ impl WindowShell {
                 "\"photo_ready_index\":{},\"photo_native\":{},\"photo_stage\":\"{}\",",
                 "\"photo_upgrading\":{},\"photo_source_size\":{},\"photo_output_size\":{},",
                 "\"photo_cache_bytes\":{},\"photo_cache_hits\":{},\"photo_cache_misses\":{},",
+                "\"photo_comparing\":{},\"photo_keep_view\":{},\"photo_peek\":{},",
+                "\"photo_view\":[{},{},{}],\"photo_reference_size\":{},",
                 "\"photo_cancelled\":{},\"photo_discarded\":{},\"photo_evicted\":{}"
             ),
             self.playback().load_generation(),
@@ -496,9 +656,24 @@ impl WindowShell {
             bytes,
             self.photos.hits,
             self.photos.misses,
+            self.photos.comparing(),
+            self.photos.keep_view,
+            self.photos.peek.is_some(),
+            self.active().image.zoom,
+            self.active().image.pan[0],
+            self.active().image.pan[1],
+            dims(
+                self.photos
+                    .reference
+                    .as_ref()
+                    .map(|pin| pin.frame.pixels.size)
+            ),
             self.photos.cancelled,
             self.photos.discarded,
             self.photos.evicted
         )
     }
 }
+
+#[cfg(test)]
+mod tests;

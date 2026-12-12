@@ -689,7 +689,14 @@ impl Keymap {
     fn photo_default_shadowed(&self, entry: &ActionEntry, is_macos: bool) -> bool {
         if self.overrides.is_empty()
             || !(PHOTO_RATING_ACTIONS.contains(&entry.id)
-                || matches!(entry.id, "photo_undo" | "photo_redo"))
+                || matches!(
+                    entry.id,
+                    "photo_undo"
+                        | "photo_redo"
+                        | "photo_compare"
+                        | "photo_keep_view"
+                        | "photo_peek"
+                ))
             || self.is_overridden(entry.id)
         {
             return false;
@@ -978,6 +985,9 @@ mod tests {
             ("plugin:demo:pick", "3", "rate_photo_3"),
             ("photo_prev", "secondary-z", "photo_undo"),
             ("photo_next", "secondary-shift-z", "photo_redo"),
+            ("photo_prev", "c", "photo_compare"),
+            ("photo_prev", "k", "photo_keep_view"),
+            ("photo_prev", "z", "photo_peek"),
         ] {
             km.overrides.insert(owner.into(), key.into());
             assert!(km.effective_key(rating).is_empty());
@@ -1015,7 +1025,7 @@ mod tests {
 
     #[test]
     fn builtin_schemes_have_zero_conflicts_and_lock_text_input_firewall() {
-        assert_eq!(ACTIONS.len(), 80);
+        assert_eq!(ACTIONS.len(), 83);
         for &scheme in KeymapScheme::ALL {
             let km = Keymap {
                 scheme,

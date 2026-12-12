@@ -283,7 +283,12 @@ pub(super) fn render_info_overlay(
             }
         }
         Some(Kind::Photo) => {
-            if reduced_photo_preview((w, h), m.playback_view().state().video_size) {
+            if reduced_photo_preview(
+                (w, h),
+                m.photos
+                    .output_size()
+                    .unwrap_or(m.playback_view().state().video_size),
+            ) {
                 rows.push((
                     loc.pick("显示", "Display"),
                     loc.pick(

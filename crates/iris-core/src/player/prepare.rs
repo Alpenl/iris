@@ -181,6 +181,44 @@ mod tests {
     use crate::test_util::TestDir;
 
     #[test]
+    fn native_photo_switch_retains_user_rotation_and_private_identity_only_for_the_same_file() {
+        let dir = TestDir::new("native-switch");
+        let path = dir.join("one.png");
+        let other = dir.join("two.png");
+        std::fs::write(&path, b"P1\n1 1\n0\n").unwrap();
+        std::fs::write(&other, b"P1\n1 1\n1\n").unwrap();
+        let item = |path: &std::path::Path, native: bool| {
+            let mut p = prepare(path, None).unwrap();
+            let photo = p.photo.as_mut().unwrap();
+            photo.size = Some((48, 32));
+            photo.exif_orientation = Some(6);
+            if native {
+                assert!(p.select_native_photo((32, 48)));
+            }
+            p
+        };
+        let mut s = Session::new_headless(true).unwrap();
+        s.open(item(&path, true), 0.).unwrap();
+        s.set_private_identity(true);
+        s.execute(Command::RotateMedia(90)).unwrap();
+        s.execute(Command::ToggleHFlip).unwrap();
+        assert!(s.switch_photo_backend(item(&other, false)).is_err());
+        assert!(s.switch_photo_backend(item(&path, true)).is_err());
+        assert_eq!(s.native_photo_rotation(), Some(90));
+        for native in [false, true] {
+            s.switch_photo_backend(item(&path, native)).unwrap();
+            assert_eq!(s.is_native_photo(), native);
+            assert_eq!(s.display_rotation(), 180);
+            assert_eq!(s.display_flips(), (true, false));
+            assert!(!s.may_share_current_identity());
+        }
+        s.open(item(&other, true), 0.).unwrap();
+        assert_eq!(s.native_photo_rotation(), Some(0));
+        assert_eq!(s.display_flips(), (false, false));
+        assert!(s.may_share_current_identity());
+    }
+
+    #[test]
     fn native_photo_has_no_backend_entry_and_ignores_late_player_updates() {
         use crate::player::SessionUpdate;
         let dir = TestDir::new("native-photo");

@@ -299,6 +299,8 @@ impl Session {
                 file_name,
                 file_size,
                 resolution: Some(self.source_pixel_size()),
+                photo_colour: self.machine.state.photo_colour,
+                photo_exif: self.machine.state.photo_exif.clone(),
                 file_format: path
                     .and_then(Path::extension)
                     .and_then(|ext| ext.to_str())

@@ -37,7 +37,7 @@ use crate::workbench::{
     WorkbenchSyncSnapshot,
 };
 
-pub use catalog_ops::MediaOpenCommit;
+pub use catalog_ops::{LocalOpen, MediaOpenCommit};
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub use debug::{DebugStateSnapshot, DebugUiSnapshot, parse_debug_filter};
 pub use photo_edits::{HostAnnotationCompletion, PhotoHistoryAction};
