@@ -242,6 +242,19 @@ impl Viewport {
         }
     }
 
+    /// A rejected replacement may leave the current source playing. End its
+    /// gesture, but keep the view while that source can still be displayed.
+    pub(super) fn finish_failed_open(&mut self, keep_visual: bool) -> bool {
+        self.drag_origin = None;
+        self.pending_win_drag_origin = None;
+        self.pending_click_origin = None;
+        let had_transform = self.image.zoom != 0. || self.image.pan != [0., 0.];
+        if !keep_visual {
+            self.image.reset();
+        }
+        had_transform
+    }
+
     pub(super) fn take_video_surface(&self) -> Option<VideoSurface> {
         self.video.borrow_mut().take()
     }
@@ -1099,6 +1112,26 @@ pub(in crate::ui) fn render_viewport(
 #[cfg(test)]
 mod tests {
     use super::{SurfaceProbeState, VideoRect, probe_surface_delta};
+
+    #[test]
+    fn rejected_open_preserves_the_current_photo_but_clears_stale_drag_and_lost_source() {
+        let mut vp = super::Viewport::new(None);
+        let (bounds, media) = ([800., 600.], [3200., 2400.]);
+        vp.image.toggle_actual_size(bounds, media, 2.);
+        vp.image.pan_by([50., -75.], bounds, media);
+        let previous = vp.image;
+        vp.drag_origin = Some(gpui::point(gpui::px(230.), gpui::px(80.)));
+        assert!(vp.finish_failed_open(true));
+        assert_eq!(vp.image, previous);
+        assert!(vp.drag_origin.is_none());
+        vp.image.sync_photo_viewport([600., 600.], media, 2.);
+        assert!(vp.image.is_actual_size([600., 600.], media, 2.));
+        assert_eq!(vp.image.pan, previous.pan);
+
+        assert!(vp.finish_failed_open(false));
+        assert_eq!(vp.image, super::ImageView::default());
+        assert!(!vp.finish_failed_open(false));
+    }
 
     #[test]
     fn photo_zoom_never_rounds_a_visible_image_to_zero() {
