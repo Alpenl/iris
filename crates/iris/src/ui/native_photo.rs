@@ -218,8 +218,9 @@ impl NativePhotos {
         ])
     }
 
+    // Cancel pending opens, upgrades and prefetches. The foreground stream
+    // still owns the displayed frame until a replacement actually commits.
     pub(super) fn cancel(&mut self) {
-        self.animation = None;
         self.compare_pending = None;
         if let Some(pin) = &mut self.reference {
             pin.requested = 0;
@@ -229,6 +230,12 @@ impl NativePhotos {
         }
         self.upgrading = false;
         self.requested = 0;
+    }
+
+    pub(super) fn clear_viewer(&mut self) {
+        self.animation = None;
+        self.current = None;
+        self.clear_history();
     }
 
     pub(super) fn clear_history(&mut self) {
@@ -418,8 +425,8 @@ impl WindowShell {
 
     pub(super) fn sync_native_photo(&mut self, cx: &mut Context<Self>) {
         if self.playback_view().native_photo_rotation().is_none() {
-            if self.photos.current.take().is_some() {
-                self.photos.clear_history();
+            if self.photos.current.is_some() {
+                self.photos.clear_viewer();
                 if let Some(video) = self.active().video.borrow_mut().as_mut() {
                     video.set_photos(&[]);
                 }
@@ -439,10 +446,13 @@ impl WindowShell {
                     Some(pin) => v.set_photos(&[pin.clone(), plane.clone()]),
                     None => v.set_photos(std::slice::from_ref(&plane)),
                 });
-        if self.media_load_pending() {
+        if self.media_load_pending() || self.photo_open_failed() {
             return;
         }
         if !presented {
+            // Stop producing distinct frames for a rejected surface. Otherwise
+            // each could trigger another attempted fallback to mpv.
+            self.photos.animation = None;
             // Recovery can itself fail (for instance, the file was removed).
             // Never let a failed open schedule itself again for the same pixels.
             let rejected = Arc::downgrade(&plane.pixels);
@@ -457,6 +467,9 @@ impl WindowShell {
             }
             return;
         }
+        // A failed photo may have covered this stream until history was
+        // cleared. A parked frame resumes only when its viewer is visible.
+        self.schedule_next_frame(cx);
         if self.photos.upgrading {
             return;
         }

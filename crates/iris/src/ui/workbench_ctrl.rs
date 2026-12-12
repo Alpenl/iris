@@ -308,7 +308,11 @@ impl WindowShell {
 
     pub(super) fn clear_history_previews(&mut self, cx: &mut Context<Self>) {
         self.photo_transfer.clear();
-        self.app.playback_mut().dismiss_failed_photo();
+        // Invalidate the pending local open with its decode. Otherwise its
+        // prepared item can still commit through mpv and refill cleared history.
+        let playback = self.app.playback_mut();
+        playback.cancel_in_flight_load(false);
+        playback.dismiss_failed_photo();
         self.photos.clear_history();
         self.sync_native_photo(cx);
         self.catalog_ui.hovered_recent_row = None;

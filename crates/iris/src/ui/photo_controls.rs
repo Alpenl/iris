@@ -103,9 +103,7 @@ impl WindowShell {
 
     pub(super) fn toggle_photo_compare(&mut self, cx: &mut Context<Self>) {
         if self.photos.reference.take().is_some() {
-            if !self.photo_animated() {
-                self.photos.cancel();
-            }
+            self.photos.cancel();
             if !self.native_photo_required() && !self.photos.enabled() {
                 if let Some(pending) = self.playback().pending_path().map(ToOwned::to_owned) {
                     self.open_path(&pending, cx);

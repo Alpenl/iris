@@ -21,7 +21,17 @@ def observations():
             dict(frame=i, paused=i == 2, ms=ms, rgb=[list(CHECKS["COLORS"][key]) for key in layout])
             for (i, ms), layout in zip(playback, layouts, strict=True)
         ]
-    return {"samples": samples, "loop_file": ["no", "no"]}
+    foreground = {"pixels": [list(CHECKS["COLORS"]["G"])] * 2}
+    for phase, frame, generation, ms in [
+        ("pause", 4, 1, 10), ("private", 4, 1, 20), ("public", 4, 1, 1030), ("playing", 5, 1, 1530),
+        ("missing", 5, 3, 1550), ("continued", 6, 3, 2180), ("covered", 6, 5, 2210),
+        ("held", 6, 5, 3220), ("revealed", 7, 5, 3230), ("resumed", 8, 5, 3700), ("final", 8, 5, 3710),
+    ]:
+        foreground[phase] = dict(frame=frame, generation=generation, ms=ms,
+                                 paused=phase in ("pause", "private", "public", "final"),
+                                 private=phase in ("private", "revealed"), covered=phase in ("covered", "held"),
+                                 match=phase not in ("private", "covered", "held", "revealed"))
+    return {"samples": samples, "loop_file": ["no", "no"], "foreground": foreground}
 
 
 class Animation(unittest.TestCase):
@@ -35,6 +45,27 @@ class Animation(unittest.TestCase):
         self.assertEqual(data["motion.webp"].count(b"ANMF"), 3)
         self.assertNotIn(b"acTL", data["still.png"])
         self.assertNotIn(b"ANMF", data["still.webp"])
+
+    def test_foreground_retains_pause_privacy_and_frame_identity_across_failed_opens(self):
+        verify = CHECKS["verify_observations"]
+        for phase, key, value in [
+            ("private", "match", True), ("private", "paused", False), ("public", "generation", 2),
+            ("playing", "frame", 4), ("missing", "generation", 1), ("continued", "frame", 5),
+            ("covered", "covered", False), ("held", "frame", 7), ("held", "ms", 2300),
+            ("revealed", "frame", 6), ("resumed", "frame", 7), ("final", "frame", True),
+        ]:
+            with self.subTest(phase=phase, key=key):
+                bad = observations()
+                bad["foreground"][phase][key] = value
+                with self.assertRaises(ValueError):
+                    verify(bad)
+        bad = observations()
+        bad["foreground"]["pixels"] = [[255, 0, 0]] * 2
+        with self.assertRaises(ValueError):
+            verify(bad)
+        del bad["foreground"]
+        with self.assertRaises(ValueError):
+            verify(bad)
 
     def test_receipt_needs_pixels_pause_loop_and_fresh_stills(self):
         verify = CHECKS["verify_observations"]

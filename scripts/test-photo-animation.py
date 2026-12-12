@@ -36,9 +36,55 @@ LAYOUTS = {
 PAUSE_MS = max(HOLDS) + 200
 
 
+def verify_pixels(pixels, layout, name):
+    if not isinstance(pixels, list) or len(pixels) != 2:
+        raise ValueError(f"missing pixels for {name}")
+    for rgb, expected in zip(pixels, layout, strict=True):
+        if (not isinstance(rgb, list) or len(rgb) != 3
+                or not all(type(v) is int and 0 <= v <= 255 for v in rgb)
+                or math.dist(rgb, COLORS[expected]) > 72):
+            raise ValueError(f"wrong pixels for {name}, expected {layout}, got {pixels}")
+
+
+PHASES = ("pause", "private", "public", "playing", "missing", "continued",
+          "covered", "held", "revealed", "resumed", "final")
+
+
+def verify_foreground(rows):
+    if not isinstance(rows, dict) or set(rows) != {*PHASES, "pixels"}:
+        raise ValueError("incomplete foreground animation observations")
+    previous = None
+    for phase in PHASES:
+        row = rows[phase]
+        private = phase in ("private", "revealed")
+        covered = phase in ("covered", "held")
+        visible = not (private or covered)
+        if (not isinstance(row, dict)
+                or set(row) != {"frame", "generation", "ms", "paused", "private", "covered", "match"}
+                or not all(type(row[k]) is int for k in ("frame", "generation", "ms"))
+                or row["generation"] < 1 or row["frame"] < 4 or not 0 <= row["ms"] <= 60_000
+                or row["paused"] is not (phase in ("pause", "private", "public", "final"))
+                or row["private"] is not private or row["covered"] is not covered
+                or row["match"] is not visible):
+            raise ValueError(f"incorrect foreground state during {phase}")
+        if previous is not None:
+            advance = row["frame"] - previous["frame"]
+            changed = row["generation"] - previous["generation"]
+            if (row["ms"] < previous["ms"] or advance < 0 or changed < 0
+                    or (changed > 0) != (phase in ("missing", "covered"))
+                    or (phase in ("private", "public", "held") and advance)
+                    or (phase in ("playing", "continued", "revealed", "resumed") and not advance)
+                    or (phase in ("public", "held") and row["ms"] - previous["ms"] < PAUSE_MS)):
+                raise ValueError(f"incorrect foreground transition during {phase}")
+        previous = row
+    color = "RGB"[(rows["final"]["frame"] - 1) % 3]
+    verify_pixels(rows["pixels"], color * 2, "resumed GIF")
+
+
 def verify_observations(data):
-    if not isinstance(data, dict) or set(data) != {"samples", "loop_file"}:
+    if not isinstance(data, dict) or set(data) != {"samples", "loop_file", "foreground"}:
         raise ValueError("invalid animation receipt")
+    verify_foreground(data["foreground"])
     if data["loop_file"] != ["no", "no"]:
         raise ValueError("mpv loop setting changed")
     if not isinstance(data["samples"], dict) or data["samples"].keys() != LAYOUTS.keys():
@@ -56,13 +102,7 @@ def verify_observations(data):
                     or type(row["ms"]) is not int or not previous < row["ms"] <= 60_000):
                 raise ValueError(f"wrong playback state for {name}")
             previous = row["ms"]
-            if not isinstance(row["rgb"], list) or len(row["rgb"]) != 2:
-                raise ValueError(f"missing pixels for {name}")
-            for rgb, expected in zip(row["rgb"], layout, strict=True):
-                if (not isinstance(rgb, list) or len(rgb) != 3
-                        or not all(type(v) is int and 0 <= v <= 255 for v in rgb)
-                        or math.dist(rgb, COLORS[expected]) > 72):
-                    raise ValueError(f"wrong pixels for {name} frame {index}, expected {layout}, got {row['rgb']}")
+            verify_pixels(row["rgb"], layout, f"{name} frame {index}")
         start = 1 if name in MOTION else 0
         if rows[start + 1]["ms"] - rows[start]["ms"] < PAUSE_MS:
             raise ValueError(f"insufficient observation of stationary pixels for {name}")
@@ -70,7 +110,56 @@ def verify_observations(data):
             raise ValueError(f"did not observe the last frame's delay for {name}")
 
 
-def observe(s, path):
+def foreground_transitions(s, path, rows):
+    shortcut = f"{UI['MOD']}-shift-n"
+    start = time.monotonic()
+
+    def record(phase, reached):
+        state = wait(lambda: interaction(s), reached, f"foreground GIF {phase}")
+        check(state["photo_native"] and state["photo_animated"]
+              and state["media_ready"] != state["photo_open_failed"], f"lost GIF during {phase}")
+        match = reply(s, f"photo-path-matches {path}")
+        check(match in ("true", "false"), "missing path identity check")
+        rows[phase] = dict(frame=state["photo_animation_frame"], generation=state["photo_generation"],
+                           ms=round((time.monotonic() - start) * 1000), paused=state["photo_animation_paused"],
+                           private=state["privacy"], covered=state["photo_open_failed"],
+                           match=match == "true")
+
+    def advanced(phase):
+        return lambda row: row["photo_animation_frame"] > rows[phase]["frame"]
+
+    # Both privacy edges clear history previews. Neither may reopen the file,
+    # expose its name in private mode or reset a paused foreground decoder.
+    key(s, "space")
+    record("pause", lambda r: r["photo_animation_paused"])
+    key(s, shortcut)
+    record("private", lambda r: r["privacy"])
+    time.sleep(PAUSE_MS / 1000)
+    key(s, shortcut)
+    record("public", lambda r: not r["privacy"])
+    key(s, "space")
+    record("playing", advanced("public"))
+
+    # A missing movie advances the load generation but keeps the previous view.
+    s.send(f"open {path.with_name('missing.mp4')}")
+    record("missing", lambda r: r["photo_generation"] > rows["playing"]["generation"] and r["media_ready"])
+    record("continued", advanced("missing"))
+
+    # A failed photo covers the current GIF. Once dismissed the same
+    # animation should wake up, with no frame production while it was hidden.
+    s.send(f"open {path.with_name('missing.png')}")
+    record("covered", lambda r: r["photo_open_failed"])
+    time.sleep(PAUSE_MS / 1000)
+    record("held", lambda _: True)
+    key(s, shortcut)
+    record("revealed", advanced("held"))
+    key(s, shortcut)
+    record("resumed", advanced("revealed"))
+    key(s, "space")
+    record("final", lambda r: r["photo_animation_paused"])
+
+
+def observe(s, path, foreground):
     animated = path.name in MOTION
     first = PIPELINE["opened"](s, path, native=True if animated else None)
     generation = first["photo_generation"]
@@ -113,6 +202,10 @@ def observe(s, path):
         key(s, "space")
         capture(3)
         capture(4)
+        if path.name == "motion.gif":
+            foreground_transitions(s, path, foreground)
+            generation = foreground["final"]["generation"]
+            capture(foreground["final"]["frame"], True)
     else:
         capture(0)
         time.sleep(PAUSE_MS / 1000)
@@ -127,6 +220,8 @@ def observe(s, path):
         row["rgb"] = [list(pixel(image, (x + w / 2) * scale + dx, (y + h / 2) * scale))
                       for dx in (-24, 24)]
         samples.append(row)
+    if path.name == "motion.gif":
+        foreground["pixels"] = samples.pop()["rgb"]
     return samples
 
 
@@ -135,8 +230,9 @@ def exercise(binary, album):
     with profile, UI["IrisHarnessSession"](binary, timeout=30, native_photos=False, profile=profile) as s:
         reply(s, "focus-window 0")
         before = s.get_prop("loop-file")
-        samples = {name: observe(s, album / name) for name in (*MOTION, *STILLS)}
-        return {"samples": samples, "loop_file": [before, s.get_prop("loop-file")]}
+        foreground = {}
+        samples = {name: observe(s, album / name, foreground) for name in (*MOTION, *STILLS)}
+        return {"samples": samples, "loop_file": [before, s.get_prop("loop-file")], "foreground": foreground}
 
 
 def main():
@@ -158,7 +254,7 @@ def main():
         data = exercise(binary, album)
         verify_observations(data)
         run.passed("photo-animation", dict(executable_sha256=exe, fixtures=fixtures, observations=data), exe, fixtures)
-    print("Verified GIF, APNG, animated WebP, pause, resume, loop, stills and unchanged mpv loop mode.")
+    print("Verified GIF, APNG, animated WebP, privacy and failed opens, pause, resume, loop, stills and mpv mode.")
 
 
 if __name__ == "__main__":

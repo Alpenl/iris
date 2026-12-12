@@ -994,7 +994,7 @@ impl WindowShell {
             platform::clear_os_recent_documents();
         }
         self.catalog_ui.store_flush.take();
-        self.photos.clear_history();
+        self.photos.clear_viewer();
         self.photo_transfer.clear();
         self.video_preview.shutdown();
         self.plugin_ui.inline_svgs.clear_all();

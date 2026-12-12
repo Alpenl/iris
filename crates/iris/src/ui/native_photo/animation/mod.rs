@@ -167,11 +167,39 @@ impl Clock {
 }
 
 pub(super) struct Animation {
+    scope: DecodeScope,
     clock: Clock,
     ready: Option<Next>,
     task: Option<Task<()>>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) shown: u64,
+}
+
+impl Animation {
+    fn new(pending: &DecodeScope, hold: Duration) -> Self {
+        // A failed replacement still advances the load generation. Serialize
+        // with new decodes, but tie frame callbacks to this installed stream.
+        Self {
+            scope: DecodeScope {
+                lock: pending.lock.clone(),
+                cancelled: Default::default(),
+            },
+            clock: Clock {
+                deadline: Instant::now() + hold,
+                remaining: None,
+            },
+            ready: None,
+            task: None,
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            shown: 1,
+        }
+    }
+}
+
+impl Drop for Animation {
+    fn drop(&mut self) {
+        self.scope.cancel();
+    }
 }
 
 impl WindowShell {
@@ -194,16 +222,7 @@ impl WindowShell {
     ) {
         self.photos.install((decoded.frame, decoded.hit), reusable);
         if let Some((stream, hold)) = decoded.stream {
-            self.photos.animation = Some(Animation {
-                clock: Clock {
-                    deadline: Instant::now() + hold,
-                    remaining: None,
-                },
-                ready: None,
-                task: None,
-                #[cfg(any(debug_assertions, feature = "devtools"))]
-                shown: 1,
-            });
+            self.photos.animation = Some(Animation::new(&self.photos.scope, hold));
             self.decode_next_frame(stream, cx);
         }
     }
@@ -222,11 +241,10 @@ impl WindowShell {
     }
 
     fn decode_next_frame(&mut self, stream: Stream, cx: &mut Context<Self>) {
-        let generation = self.playback().load_generation();
         let Some(animation) = &mut self.photos.animation else {
             return;
         };
-        let scope = self.photos.scope.clone();
+        let scope = animation.scope.clone();
         animation.task = Some(cx.spawn(async move |this, cx| {
             let worker = scope.clone();
             let result = cx
@@ -237,7 +255,7 @@ impl WindowShell {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if !scope.live() || generation != this.playback().load_generation() {
+                if !scope.live() {
                     return;
                 }
                 let Some(animation) = &mut this.photos.animation else {
@@ -258,34 +276,39 @@ impl WindowShell {
                     return;
                 };
                 animation.ready = Some(next);
+                animation.task = None;
                 this.schedule_next_frame(cx);
             });
         }));
     }
 
-    fn schedule_next_frame(&mut self, cx: &mut Context<Self>) {
-        let generation = self.playback().load_generation();
+    pub(super) fn schedule_next_frame(&mut self, cx: &mut Context<Self>) {
         let Some(animation) = &mut self.photos.animation else {
             return;
         };
-        if animation.clock.remaining.is_some() || animation.ready.is_none() {
+        if animation.task.is_some()
+            || animation.clock.remaining.is_some()
+            || animation.ready.is_none()
+        {
             return;
         }
         let delay = animation
             .clock
             .deadline
             .saturating_duration_since(Instant::now());
-        let scope = self.photos.scope.clone();
+        let scope = animation.scope.clone();
         animation.task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |this, cx| {
-                if !scope.live() || generation != this.playback().load_generation() {
+                if !scope.live() {
                     return;
                 }
+                let covered = this.photo_open_failed();
                 let Some(animation) = &mut this.photos.animation else {
                     return;
                 };
-                if animation.clock.remaining.is_some() {
+                animation.task = None;
+                if covered || animation.clock.remaining.is_some() {
                     return;
                 }
                 let Some(next) = animation.ready.take() else {
@@ -310,6 +333,32 @@ impl WindowShell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_history_cancels_only_uncommitted_work() {
+        let mut photos = super::super::NativePhotos::default();
+        let pending = photos.scope.clone();
+        let mut animation = Animation::new(&pending, Duration::from_secs(1));
+        animation.clock.toggle(Instant::now());
+        let paused = animation.clock.remaining;
+        let foreground = animation.scope.clone();
+        assert!(Arc::ptr_eq(&pending.lock, &foreground.lock));
+        photos.animation = Some(animation);
+        photos.reusable = true;
+        photos.clear_history();
+        assert!(!pending.live());
+        assert!(!photos.reusable);
+        assert!(foreground.live());
+        assert_eq!(photos.animation.as_ref().unwrap().clock.remaining, paused);
+
+        let replacement = photos.scope.clone();
+        photos.cancel();
+        assert!(!replacement.live());
+        assert!(foreground.live());
+        photos.clear_viewer();
+        assert!(!foreground.live());
+        assert!(photos.animation.is_none());
+    }
 
     #[test]
     fn pause_preserves_the_remaining_frame_without_a_resume_burst() {
