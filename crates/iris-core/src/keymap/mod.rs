@@ -569,7 +569,10 @@ impl Keymap {
     pub fn load() -> Self {
         keymap_path()
             .map(|p| Self::load_from(&p))
-            .unwrap_or_default()
+            .unwrap_or_else(|| Self {
+                write_blocked: true,
+                ..Self::default()
+            })
     }
 
     pub fn load_from(path: &Path) -> Self {
@@ -629,9 +632,9 @@ impl Keymap {
         self.write_blocked = true;
     }
 
-    /// Destination of both normal saves and portable backup restores.
+    /// Only stores loaded from disk have a destination. A default keymap is in-memory.
     pub fn persistence_path(&self) -> Option<PathBuf> {
-        self.backing_path.clone().or_else(keymap_path)
+        self.backing_path.clone()
     }
 
     pub fn save(&self) {
@@ -654,13 +657,7 @@ impl Keymap {
                 "keymap.json is write-blocked",
             ));
         }
-        let payload = PersistedKeymap {
-            scheme: self.scheme,
-            overrides: self.overrides.clone(),
-        };
-        let json = serde_json::to_string_pretty(&payload)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs_util::atomic_write(path, json.as_bytes())
+        fs_util::atomic_write(path, self.export_json()?)
     }
 
     pub fn set_scheme(&mut self, scheme: KeymapScheme) {
@@ -750,6 +747,16 @@ impl Keymap {
     }
 
     pub fn export_json(&self) -> std::io::Result<String> {
+        self.to_persisted_json(None)
+    }
+
+    /// Validate the original with the on-disk parser. Import quotas apply
+    /// only to the incoming shortcut bundle.
+    pub fn to_persisted_json(&self, original: Option<&str>) -> std::io::Result<String> {
+        if let Some(text) = original {
+            serde_json::from_str::<PersistedKeymap>(text)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        }
         let payload = PersistedKeymap {
             scheme: self.scheme,
             overrides: self.overrides.clone(),

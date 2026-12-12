@@ -446,7 +446,10 @@ impl PresetManager {
     pub fn load() -> Self {
         match presets_path() {
             Some(path) => Self::load_from(&path),
-            None => Self::in_memory(),
+            None => Self {
+                write_blocked: true,
+                ..Self::in_memory()
+            },
         }
     }
 
@@ -590,6 +593,14 @@ impl PresetManager {
 
     pub fn is_write_blocked(&self) -> bool {
         self.write_blocked
+    }
+
+    pub fn block_writes(&mut self) {
+        self.write_blocked = true;
+    }
+
+    pub fn persistence_path(&self) -> Option<PathBuf> {
+        self.backing_path.clone()
     }
 
     pub fn list(&self) -> &[WorkspacePreset] {
@@ -855,23 +866,29 @@ impl PresetManager {
         Ok(true)
     }
 
-    /// Atomically replaces all custom presets (used by portable backup restore).
+    /// Prepare the replacement without changing the live manager or writing to disk.
+    pub fn with_custom_presets(&self, incoming: Vec<WorkspacePreset>) -> Result<Self, String> {
+        if self.write_blocked {
+            return Err("presets.json is write-blocked".into());
+        }
+        let mut presets = Self::builtin_presets();
+        presets.extend(validate_custom_presets_list(incoming)?);
+        Ok(Self {
+            presets,
+            backing_path: self.backing_path.clone(),
+            write_blocked: false,
+        })
+    }
+
+    /// Replace the custom presets after their individual save succeeds.
     pub fn replace_custom_presets(
         &mut self,
         incoming: Vec<WorkspacePreset>,
     ) -> Result<usize, String> {
-        if self.write_blocked {
-            return Err("presets.json is write-blocked".into());
-        }
-        let validated = validate_custom_presets_list(incoming)?;
-        let mut next = Self::builtin_presets();
-        let count = validated.len();
-        next.extend(validated);
-        let prev = std::mem::replace(&mut self.presets, next);
-        if let Err(err) = self.save() {
-            self.presets = prev;
-            return Err(err);
-        }
+        let count = incoming.len();
+        let candidate = self.with_custom_presets(incoming)?;
+        candidate.save()?;
+        *self = candidate;
         Ok(count)
     }
 
@@ -882,14 +899,24 @@ impl PresetManager {
         let Some(ref path) = self.backing_path else {
             return Ok(());
         };
-        let custom: Vec<&WorkspacePreset> = self.presets.iter().filter(|p| p.is_custom()).collect();
-        let json = serde_json::to_string_pretty(&custom).map_err(|e| e.to_string())?;
-        if json.len() > MAX_PRESETS_FILE_BYTES {
-            return Err(format!(
-                "presets.json exceeds {MAX_PRESETS_FILE_BYTES} bytes"
-            ));
+        let json = self.to_persisted_json(None).map_err(|e| e.to_string())?;
+        fs_util::atomic_write(path, json).map_err(|e| e.to_string())
+    }
+
+    /// Validate a restore's original file with the same parser used at startup.
+    pub fn to_persisted_json(&self, original: Option<&str>) -> std::io::Result<String> {
+        if let Some(text) = original {
+            parse_persisted_custom_presets(text.as_bytes())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         }
-        fs_util::atomic_write(path, &json).map_err(|e| e.to_string())
+        let custom: Vec<&WorkspacePreset> = self.presets.iter().filter(|p| p.is_custom()).collect();
+        let json = serde_json::to_string_pretty(&custom).map_err(std::io::Error::other)?;
+        if json.len() > MAX_PRESETS_FILE_BYTES {
+            return Err(std::io::Error::other(format!(
+                "presets.json exceeds {MAX_PRESETS_FILE_BYTES} bytes"
+            )));
+        }
+        Ok(json)
     }
 }
 

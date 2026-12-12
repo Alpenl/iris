@@ -263,8 +263,8 @@ impl Settings {
         path().map_or_else(
             || SettingsLoad {
                 settings: Self::default(),
-                write_blocked: false,
-                error: None,
+                write_blocked: true,
+                error: Some("无法确定配置目录".into()),
             },
             |p| Self::load_from_checked(&p),
         )
@@ -421,13 +421,19 @@ impl Settings {
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
         // Another window or version may have replaced the file since load.
         let existing = read_conf(path)?;
-        validate_conf_text(&existing).map_err(|_| {
+        fs_util::atomic_write(path, self.to_conf_text_preserving(&existing)?)
+    }
+
+    /// Render the exact bytes for either a regular save or a backup restore
+    /// while keeping unknown fields from the version being replaced.
+    pub fn to_conf_text_preserving(&self, existing: &str) -> std::io::Result<String> {
+        validate_conf_text(existing).map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "invalid settings.conf syntax",
             )
         })?;
-        let unknown = preserved_unknown_entries(&existing)
+        let unknown = preserved_unknown_entries(existing)
             .map_err(|reason| std::io::Error::new(std::io::ErrorKind::InvalidData, reason))?;
         let mut text = self.to_conf_text();
         for (key, value) in unknown {
@@ -436,7 +442,7 @@ impl Settings {
             text.push_str(value);
             text.push('\n');
         }
-        fs_util::atomic_write(path, &text)
+        Ok(text)
     }
 }
 

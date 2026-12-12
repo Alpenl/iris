@@ -346,6 +346,55 @@ fn build_test_app_model(
 }
 
 #[test]
+fn failed_restore_guards_survive_sibling_refresh_pending_edits_and_new_windows() {
+    let dir = TempAppDir::new("restore-source");
+    let (mut source, settings, _, _) = build_test_app_model(&dir, Rc::default());
+    let locations = dir.join("locations.json");
+    let old = source.export_workbench_sync_snapshot();
+    source.catalog.locations_mut().block_writes();
+    source.workbench.keymap.block_writes();
+    source.workbench.presets.block_writes();
+    source.workbench.preset_rt.block_settings_writes();
+    let guarded = source.export_workbench_sync_snapshot();
+    let independent = r#"{ "bookmarks" : [] }"#;
+    for pending in [false, true] {
+        let peer_dir = TempAppDir::new("restore-peer");
+        let (mut peer, _, _, _) = build_test_app_model(&peer_dir, Rc::default());
+        assert!(
+            !peer.inherit_workbench_write_blocks(&guarded),
+            "other profiles are independent"
+        );
+        peer.workbench =
+            StartupWorkbench::from_paths(settings.clone(), dir.join("keymap.json")).workbench;
+        *peer.catalog.locations_mut() = LocationStore::load_from(&locations);
+        std::fs::write(&locations, independent).unwrap();
+        if pending {
+            peer.workbench.settings.privacy_mode = true;
+            assert!(peer.inherit_workbench_write_blocks(&guarded));
+            assert!(peer.settings().privacy_mode);
+        } else {
+            assert!(peer.apply_workbench_sync_snapshot(&guarded).changed);
+        }
+        peer.apply_workbench_sync_snapshot(&old);
+        peer.refresh_shared_stores();
+        assert!(peer.workbench().is_settings_write_blocked());
+        assert!(peer.keymap().is_write_blocked());
+        assert!(peer.workbench().is_presets_write_blocked());
+        assert!(peer.catalog().locations().is_write_blocked());
+        let mut fresh = LocationStore::load_from(&locations);
+        assert!(!fresh.is_write_blocked());
+        let startup = peer.clone_workbench_for_secondary_window();
+        let workbench = startup.into_workbench(&mut fresh);
+        assert!(workbench.is_settings_write_blocked());
+        assert!(workbench.keymap().is_write_blocked());
+        assert!(workbench.is_presets_write_blocked());
+        fresh.reload();
+        assert!(fresh.replace_bookmarks(Vec::new()).is_err());
+        assert_eq!(std::fs::read_to_string(&locations).unwrap(), independent);
+    }
+}
+
+#[test]
 fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_shutdown() {
     let dir = TempAppDir::new("e2e");
     let trace = Rc::new(RefCell::new(Vec::new()));

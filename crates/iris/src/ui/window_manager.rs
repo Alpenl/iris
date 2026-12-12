@@ -934,12 +934,17 @@ impl WindowManager {
                 continue;
             }
             // A sibling with its own later edit queued must not be rolled back.
-            // It still needs to invalidate previews across a privacy boundary.
+            // It still needs write guards and preview invalidation.
             if win.pending_workbench_edits > 0 {
                 if let Some(shell) = win.shell.upgrade() {
                     shell.update(cx, |shell, cx| {
-                        if shell.settings().privacy_mode != snap.active_settings.privacy_mode {
+                        let blocked = shell.app.inherit_workbench_write_blocks(snap);
+                        let privacy_changed =
+                            shell.settings().privacy_mode != snap.active_settings.privacy_mode;
+                        if privacy_changed {
                             shell.clear_history_previews(cx);
+                        }
+                        if blocked || privacy_changed {
                             shell.notify_ui(cx);
                         }
                     });

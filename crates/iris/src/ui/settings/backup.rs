@@ -137,17 +137,12 @@ impl WindowShell {
                 .detach();
             }
             Err(err) => {
-                if let BackupError::RollbackIncomplete(files) = &err {
+                if matches!(
+                    err,
+                    BackupError::RollbackIncomplete(_) | BackupError::WriteBlocked(_)
+                ) {
                     // Propagate the write guards even though no imported values were applied.
                     super::super::window_manager::WindowManager::defer_workbench_sync(self, cx);
-                    if files.contains(&"locations.json") {
-                        let wid = self.window_id;
-                        cx.defer(move |cx| {
-                            super::super::window_manager::WindowManager::broadcast_store_sync(
-                                wid, cx,
-                            )
-                        });
-                    }
                     self.notify_ui(cx);
                 }
                 let loc = self.ui_locale();

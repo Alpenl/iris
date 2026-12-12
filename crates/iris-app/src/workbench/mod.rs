@@ -11,6 +11,7 @@ mod window_fit;
 
 use std::path::PathBuf;
 
+use iris_core::bookmarks::LocationStore;
 use iris_core::keymap::Keymap;
 use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::preset::{
@@ -125,6 +126,7 @@ pub struct WorkbenchSyncSnapshot {
     pub preset_rt: PresetRuntime,
     pub keymap: Keymap,
     pub presets: PresetManager,
+    pub(crate) blocked_locations_path: Option<PathBuf>,
 }
 
 /// Snapshot of the host window's normal geometry and presentation mode captured for shutdown persistence.
@@ -197,6 +199,8 @@ pub fn initial_window_size(settings: &Settings) -> (f32, f32) {
 /// Pre-window startup workbench bundle loaded before opening `PluginHost` and the GPUI window.
 pub struct StartupWorkbench {
     pub(crate) workbench: WorkbenchController,
+    /// Only populated when a sibling cannot safely reload its locations file.
+    pub(crate) blocked_locations: Option<LocationStore>,
 }
 
 impl StartupWorkbench {
@@ -208,6 +212,7 @@ impl StartupWorkbench {
         let settings_path = iris_core::settings::path();
         let presets = PresetManager::load();
         Self {
+            blocked_locations: None,
             workbench: WorkbenchController::from_loaded(
                 loaded_settings,
                 keymap,
@@ -236,6 +241,7 @@ impl StartupWorkbench {
         let loaded_settings = Settings::load_from_checked(&settings_path);
         let presets = PresetManager::load_from(&presets_path);
         Self {
+            blocked_locations: None,
             workbench: WorkbenchController::from_loaded(
                 loaded_settings,
                 keymap,
@@ -247,6 +253,13 @@ impl StartupWorkbench {
 
     pub fn settings(&self) -> &Settings {
         self.workbench.settings()
+    }
+
+    pub(crate) fn into_workbench(self, locations: &mut LocationStore) -> WorkbenchController {
+        if let Some(blocked) = self.blocked_locations {
+            *locations = blocked;
+        }
+        self.workbench
     }
 
     pub fn keymap(&self) -> &Keymap {
@@ -309,11 +322,10 @@ impl WorkbenchController {
         settings_path: Option<PathBuf>,
     ) -> Self {
         let mut settings = loaded.settings;
-        let mut preset_rt = PresetRuntime::new(
-            settings.clone(),
-            settings_path.clone(),
-            loaded.write_blocked,
-        );
+        // Only new() explicitly requests an in-memory workbench. A live
+        // profile without a resolvable destination cannot report a saved edit.
+        let blocked = loaded.write_blocked || settings_path.is_none();
+        let mut preset_rt = PresetRuntime::new(settings.clone(), settings_path.clone(), blocked);
         let mut pending_startup_preset = None;
         let mut startup_preset_transition = None;
         let mut pending_startup_open_source = None;
@@ -337,8 +349,7 @@ impl WorkbenchController {
                 // Preserve the user's frameless frame without keeping a dangling preset ID.
                 settings.active_preset = "default".into();
                 settings.window_frame = WindowFrame::Frameless;
-                preset_rt =
-                    PresetRuntime::new(settings.clone(), settings_path, loaded.write_blocked);
+                preset_rt = PresetRuntime::new(settings.clone(), settings_path, blocked);
             } else {
                 settings.active_preset = "default".into();
             }
@@ -453,6 +464,7 @@ impl WorkbenchController {
             preset_rt: self.preset_rt.clone(),
             keymap: self.keymap.clone(),
             presets: self.presets.clone(),
+            blocked_locations_path: None,
         }
     }
 
@@ -465,6 +477,7 @@ impl WorkbenchController {
         settings.window_fullscreen = false;
         settings.window_maximized = false;
         StartupWorkbench {
+            blocked_locations: None,
             workbench: Self {
                 settings,
                 presets: self.presets.clone(),
@@ -541,7 +554,11 @@ impl WorkbenchController {
             changes.changed = true;
         }
         if self.presets.list() != snap.presets.list() {
+            let blocked = self.presets.is_write_blocked();
             self.presets = snap.presets.clone();
+            if blocked {
+                self.presets.block_writes();
+            }
             changes.changed = true;
         }
         changes

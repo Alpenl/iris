@@ -19,6 +19,12 @@ pub struct PinnedBookmark {
     pub folder_id: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteBlock {
+    Unreadable,
+    RestoreConflict,
+}
+
 /// Persistent store for pinned bookmarks (`<data_dir>/locations.json`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LocationStore {
@@ -27,7 +33,7 @@ pub struct LocationStore {
     #[serde(skip)]
     backing_path: Option<PathBuf>,
     #[serde(skip)]
-    write_blocked: bool,
+    write_block: Option<WriteBlock>,
 }
 
 impl PartialEq for LocationStore {
@@ -46,7 +52,10 @@ impl LocationStore {
     pub fn load() -> Self {
         Self::file_path()
             .map(|p| Self::load_from(&p))
-            .unwrap_or_default()
+            .unwrap_or_else(|| Self {
+                write_block: Some(WriteBlock::Unreadable),
+                ..Self::default()
+            })
     }
 
     pub fn load_from(path: &Path) -> Self {
@@ -59,7 +68,7 @@ impl LocationStore {
                         path.display()
                     );
                     Self {
-                        write_blocked: true,
+                        write_block: Some(WriteBlock::Unreadable),
                         ..Self::default()
                     }
                 }
@@ -71,7 +80,7 @@ impl LocationStore {
                     path.display()
                 );
                 Self {
-                    write_blocked: true,
+                    write_block: Some(WriteBlock::Unreadable),
                     ..Self::default()
                 }
             }
@@ -81,40 +90,45 @@ impl LocationStore {
     }
 
     pub fn reload(&mut self) {
+        // A valid file may be the partially installed backup. Only a new
+        // session can adopt it, never a routine cross-window refresh.
+        if self.has_restore_conflict() {
+            return;
+        }
         let target = self.persistence_path();
         let Some(path) = target else { return };
         match fs_util::retry_sharing_violation(|| std::fs::read_to_string(&path)) {
             Ok(text) => match serde_json::from_str::<Self>(&text) {
                 Ok(disk) => {
                     self.bookmarks = disk.bookmarks;
-                    self.write_blocked = false;
+                    self.write_block = None;
                 }
                 Err(e) => {
                     log::warn!(
                         "reloading locations from {} failed ({e}); keeping file intact and blocking writes",
                         path.display()
                     );
-                    self.write_blocked = true;
+                    self.write_block = Some(WriteBlock::Unreadable);
                 }
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.bookmarks.clear();
-                self.write_blocked = false;
+                self.write_block = None;
             }
             Err(e) => {
                 log::warn!(
                     "reloading locations from {} failed ({e}); keeping file intact and blocking writes",
                     path.display()
                 );
-                self.write_blocked = true;
+                self.write_block = Some(WriteBlock::Unreadable);
             }
-        }
-        if self.backing_path.is_none() {
-            self.backing_path = Some(path);
         }
     }
 
     fn sync_legacy_webdav(&mut self, incoming: Option<&mut MediaUri>) {
+        if self.has_restore_conflict() {
+            return;
+        }
         let target = self.persistence_path();
         let Some(path) = target else { return };
         let Ok(text) = fs_util::retry_sharing_violation(|| std::fs::read_to_string(&path)) else {
@@ -155,23 +169,27 @@ impl LocationStore {
     }
 
     pub fn is_write_blocked(&self) -> bool {
-        self.write_blocked
+        self.write_block.is_some()
     }
 
-    /// Protect a disk file after an incomplete backup rollback.
+    /// Protect a disk file after a restore conflict or incomplete rollback.
     pub fn block_writes(&mut self) {
-        self.write_blocked = true;
+        self.write_block = Some(WriteBlock::RestoreConflict);
+    }
+
+    pub fn has_restore_conflict(&self) -> bool {
+        self.write_block == Some(WriteBlock::RestoreConflict)
     }
 
     /// Destination of both normal saves and portable backup restores.
     pub fn persistence_path(&self) -> Option<PathBuf> {
-        self.backing_path.clone().or_else(Self::file_path)
+        self.backing_path.clone()
     }
 
     /// Replaces all pinned bookmarks, persisting to `locations.json` BEFORE mutating
     /// in-memory state. Fails closed if the backing file is write-blocked or cannot be written.
     pub fn replace_bookmarks(&mut self, bookmarks: Vec<PinnedBookmark>) -> std::io::Result<usize> {
-        if self.write_blocked {
+        if self.is_write_blocked() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "locations.json is write-blocked",
@@ -180,7 +198,7 @@ impl LocationStore {
         let next = Self {
             bookmarks,
             backing_path: self.backing_path.clone(),
-            write_blocked: false,
+            write_block: None,
         };
         if let Some(path) = next.persistence_path()
             && let Err(err) = next.save_to(&path)
@@ -194,7 +212,7 @@ impl LocationStore {
     }
 
     pub fn save(&self) {
-        if self.write_blocked {
+        if self.is_write_blocked() {
             log::warn!("refusing to overwrite unreadable or corrupt locations.json");
             return;
         }
@@ -206,15 +224,23 @@ impl LocationStore {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if self.write_blocked {
+        if self.is_write_blocked() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "locations.json is write-blocked",
             ));
         }
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs_util::atomic_write(path, json.as_bytes())
+        fs_util::atomic_write(path, self.to_persisted_json(None)?)
+    }
+
+    /// Validate a restore's original file with the same parser used at startup.
+    pub fn to_persisted_json(&self, original: Option<&str>) -> std::io::Result<String> {
+        if let Some(text) = original {
+            serde_json::from_str::<Self>(text)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        }
+        serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
 
     pub fn add_bookmark(&mut self, mut bookmark: PinnedBookmark) {
@@ -433,6 +459,40 @@ mod tests {
             .expect_err("write-blocked store must reject direct save_to");
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), corrupt);
+    }
+
+    #[test]
+    fn rollback_failure_survives_reload_of_valid_and_absent_files() {
+        let dir = crate::test_util::TestDir::new("loc-store-rollback");
+        let path = dir.join("locations.json");
+        let mut store = LocationStore::load_from(&path);
+        store.add_bookmark(PinnedBookmark {
+            id: "keep".into(),
+            name: "Keep".into(),
+            uri: MediaUri::from(dir.join("local")),
+            folder_id: None,
+        });
+        store.block_writes();
+        let other = r#"{ "bookmarks": [] }"#;
+        std::fs::write(&path, other).unwrap();
+        store.reload();
+        assert!(store.is_write_blocked());
+        assert_eq!(store.bookmarks[0].id, "keep");
+        store.save();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), other);
+        std::fs::remove_file(&path).unwrap();
+        store.reload();
+        assert!(store.is_write_blocked());
+        assert!(store.replace_bookmarks(Vec::new()).is_err());
+        assert!(!path.exists());
+
+        // A routine read failure still clears after a successful reload.
+        std::fs::write(&path, "{").unwrap();
+        let mut repaired = LocationStore::load_from(&path);
+        assert!(repaired.is_write_blocked());
+        std::fs::write(&path, other).unwrap();
+        repaired.reload();
+        assert!(!repaired.is_write_blocked());
     }
 
     #[test]
