@@ -588,6 +588,22 @@ jobs:
           IRIS_V2_REUSE_WORKSPACE_TESTS: '1'
           IRIS_PHOTO_DESKTOP: ${{ github.event_name == 'workflow_dispatch' && inputs.photo_desktop && '1' || '0' }}
           IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD: ${{ needs.changes.outputs.official_plugins_changed != 'true' && '1' || '0' }}
+      - name: Check Windows DLL imports with the release packager
+        if: steps.plugin_runtime.outcome == 'success'
+        shell: bash
+        run: |
+          python -B - <<'PYTHON'
+          import json, os, tempfile
+          from pathlib import Path
+          from scripts.release.package import windows_dependencies
+
+          sdk = Path(os.environ["RUNNER_TEMP"]) / "media-sdk"
+          manifest = json.loads((sdk / "compliance/build-manifest.json").read_bytes())
+          exe = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug/iris.exe"
+          with tempfile.TemporaryDirectory() as stage:
+              graph = windows_dependencies(exe, sdk / "prefix", manifest, Path(stage))
+              print(f"Checked {len(graph)} Windows binaries against the release DLL policy.")
+          PYTHON
       - name: Report acceptance coverage for this build
         if: ${{ !cancelled() && (steps.plugin_runtime.outcome == 'success' || steps.plugin_runtime.outcome == 'failure') }}
         env:

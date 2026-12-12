@@ -946,6 +946,27 @@ class MacDependencyTests(unittest.TestCase):
 
 
 class PackagingSecurityAndComplianceTests(unittest.TestCase):
+    def test_windows_display_profile_uses_system_mscms_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            exe, prefix, stage = root / "iris.exe", root / "sdk", root / "stage"
+            prefix.mkdir()
+            stage.mkdir()
+            manifest = {"files": {}}
+            with patch.object(package, "imports_pe", return_value=["Mscms.DLL"]):
+                graph = package.windows_dependencies(exe, prefix, manifest, stage)
+                self.assertEqual(graph, {"iris.exe": ["Mscms.DLL"]})
+                self.assertEqual(list(stage.iterdir()), [])
+                # An unverified SDK copy must not fall through to the OS list.
+                (prefix / "mscms.dll").write_bytes(b"not a verified SDK file")
+                with self.assertRaisesRegex(RuntimeError, "Unverified media DLL"):
+                    package.windows_dependencies(exe, prefix, manifest, stage)
+            for name in ("mscms-extra.dll", r"subdir\mscms.dll"):
+                with self.subTest(name=name), patch.object(package, "imports_pe", return_value=[name]):
+                    with self.assertRaisesRegex(RuntimeError, "Unapproved external DLL"):
+                        package.windows_dependencies(exe, prefix, manifest, stage)
+            self.assertEqual(list(stage.iterdir()), [])
+
     def test_application_inputs_excludes_deleted_icon_concepts(self):
         self.assertFalse((package.ROOT / "Resources/IconConcepts").exists())
         inputs = package.application_inputs()
