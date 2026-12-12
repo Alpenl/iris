@@ -927,11 +927,16 @@ pub(in crate::ui) fn render_viewport(
         && !media_failed
         && session.state().loaded
         && matches!(kind, Some(Kind::Video | Kind::Photo));
-    #[cfg(any(debug_assertions, feature = "devtools"))]
-    m.chrome
+    let newly_exposed = m
+        .chrome
         .render
-        .viewport_scene
-        .set(Some((m.playback().load_generation(), has_visual_surface)));
+        .record_viewport_scene(m.playback().load_generation(), has_visual_surface);
+    if platform::IS_MACOS && newly_exposed && kind == Some(Kind::Photo) && !m.media_load_pending() {
+        // The Metal overlay can retain its opaque loading background after the
+        // photo layer is ready. A still has no playback ticks to dislodge it.
+        // Refresh the current scene once, without replaying any old photo state.
+        window.on_next_frame(|window, _| window.refresh());
+    }
     let is_visual_zoomed =
         !media_failed && matches!(kind, Some(Kind::Photo | Kind::Video)) && m.image_can_pan();
     let panning = vp.drag_origin.is_some();
