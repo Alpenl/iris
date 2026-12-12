@@ -608,12 +608,19 @@ fn startup_excludes_a_restore_even_before_its_journal_is_written() {
 
 #[cfg(unix)]
 #[test]
-fn startup_reads_a_read_only_profile_and_recovers_non_utf8_paths() {
-    use std::os::unix::ffi::OsStrExt;
+fn startup_reads_a_read_only_profile_and_recovers_unusual_paths() {
     use std::os::unix::fs::PermissionsExt;
     let base = unique_dir("opaque");
     let mut name = base.file_name().unwrap().to_owned();
-    name.push(std::ffi::OsStr::from_bytes(b"\xff"));
+    // APFS rejects invalid UTF-8 at rename. Exercise a decomposed Unicode
+    // component there and retain byte-opaque paths on other Unix systems.
+    #[cfg(target_os = "macos")]
+    name.push(" 资料 e\u{301}");
+    #[cfg(not(target_os = "macos"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        name.push(std::ffi::OsStr::from_bytes(b"\xff"));
+    }
     let dir = base.with_file_name(name);
     fs::rename(&base, &dir).unwrap();
     seed(&dir);
