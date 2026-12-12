@@ -68,13 +68,20 @@ impl RenderProbe {
     }
 }
 
-pub(super) fn parse_mouse_command(line: &str) -> Option<(&str, f32, f32)> {
+pub(super) fn parse_mouse_command(line: &str) -> Option<(platform::SyntheticMouse, f32, f32)> {
+    use platform::SyntheticMouse;
     let (cmd, arg) = line.split_once(' ')?;
-    if cmd != "move" && cmd != "click" {
-        return None;
-    }
-    let mut it = arg.split_whitespace().filter_map(|s| s.parse::<f32>().ok());
-    Some((cmd, it.next()?, it.next()?))
+    let action = match cmd {
+        "move" => SyntheticMouse::Move,
+        "click" => SyntheticMouse::Click,
+        "double-click" => SyntheticMouse::DoubleClick,
+        "right-click" => SyntheticMouse::RightClick,
+        _ => return None,
+    };
+    let mut it = arg.split_whitespace();
+    let x = it.next()?.parse::<f32>().ok()?;
+    let y = it.next()?.parse::<f32>().ok()?;
+    (x.is_finite() && y.is_finite() && it.next().is_none()).then_some((action, x, y))
 }
 
 fn parse_window_frame(raw: &str) -> Option<WindowFrame> {
@@ -489,6 +496,12 @@ impl WindowShell {
             "interaction" => {
                 // Do not dump media paths, clipboard data or user-entered text.
                 let (epoch, buckets, thumbnails) = self.video_preview.debug_cache_state();
+                let zoom_label =
+                    if self.playback_view().kind() == Some(iris_core::library::Kind::Photo) {
+                        json_escape(&self.photo_zoom_label(f64::from(window.scale_factor())))
+                    } else {
+                        "null".to_owned()
+                    };
                 let painted = self
                     .chrome
                     .probes
@@ -512,6 +525,7 @@ impl WindowShell {
                         "\"pause_dispatches\":{},\"privacy\":{},\"save_pending\":{},",
                         "\"write_blocked\":{},\"preview_epoch\":{},\"hover_buckets\":{:?},",
                         "\"video_thumbnails\":{},\"photo_thumbnails\":{},",
+                        "\"photo_zoom\":{},\"photo_zoom_label\":{},\"filmstrip\":{},\"slideshow\":{},",
                         "\"directory_covers\":[{}],\"retry_settings\":{},",
                         "\"painted_preview\":{},\"timeline\":{}}}"
                     ),
@@ -528,6 +542,10 @@ impl WindowShell {
                     buckets,
                     thumbnails,
                     self.catalog_ui.thumbs.len(),
+                    json_bounds(self.chrome.probes.anchor_photo_zoom.get()),
+                    zoom_label,
+                    json_bounds(self.chrome.probes.filmstrip_bounds.get()),
+                    self.catalog_ui.slideshow.is_active(),
                     covers,
                     json_bounds(self.chrome.probes.retry_settings.get()),
                     painted.as_deref().unwrap_or("null"),
@@ -730,6 +748,31 @@ impl WindowShell {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pointer_gestures_require_exactly_two_finite_coordinates() {
+        use super::parse_mouse_command;
+        use crate::platform::SyntheticMouse;
+        for (name, action) in [
+            ("move", SyntheticMouse::Move),
+            ("click", SyntheticMouse::Click),
+            ("double-click", SyntheticMouse::DoubleClick),
+            ("right-click", SyntheticMouse::RightClick),
+        ] {
+            let input = format!("{name} 1.25 -2");
+            assert_eq!(parse_mouse_command(&input), Some((action, 1.25, -2.)));
+        }
+        for invalid in [
+            "click NaN 1",
+            "move 2 inf",
+            "double-click 5",
+            "click x 1 2",
+            "right-click 1 2 3",
+            "bogus 0 1",
+        ] {
+            assert!(parse_mouse_command(invalid).is_none());
+        }
+    }
+
     use gpui::{Bounds, point, px, size};
     use iris_app::EffectiveShellConfig;
     use iris_core::catalog::SidebarMode;

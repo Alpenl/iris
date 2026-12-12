@@ -33,6 +33,7 @@ SCRIPT_INPUTS = {
     "scripts/benchmark-plugin-v2.py",
     "scripts/performance.py",
     "scripts/test-folder-skips.py",
+    "scripts/test-photo-mode.py",
     "scripts/check-project.py",
     "scripts/check-windows-installer.py",
     "scripts/ci-deps-hash.py",

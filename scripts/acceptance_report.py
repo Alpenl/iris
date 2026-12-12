@@ -18,11 +18,12 @@ ROOT = Path(__file__).resolve().parents[1]
 CI = runpy.run_path(str(ROOT / "scripts/run-plugin-v2-ci.py"))
 AB = runpy.run_path(str(ROOT / "scripts/test-ab-playback.py"))
 FOLDER = runpy.run_path(str(ROOT / "scripts/test-folder-skips.py"))
+PHOTOS = runpy.run_path(str(ROOT / "scripts/test-photo-mode.py"))
 PLAYBACK = runpy.run_path(str(ROOT / "scripts/test-plugin-v2-playback.py"))
 TRANSPORT = runpy.run_path(str(ROOT / "scripts/test-plugin-v2-transport.py"))
 PLUGINS = ("jit-smoke", "ignored-tests")
 MATRIX_RECORDS = (*PLUGINS, "adaptive-receipt", "transport-receipt", "ab-receipt")
-RECORDS = (*MATRIX_RECORDS, "folder-skips")
+RECORDS = (*MATRIX_RECORDS, "folder-skips", "photo-mode")
 ARCHIVES = ("plugin-v2-windows-jit-2026-11-24.json", "plugin-v2-windows-4k-transport-2026-11-25.json")
 
 # These are the reviewed observations, not a baseline count. Manual inventory rows
@@ -153,10 +154,17 @@ def _verify(target: Path, meta: dict, raw) -> dict:
     kind, fixtures = meta["kind"], meta["fixtures"]
     if kind == "ignored-tests":
         return _inventory(target, fixtures, raw)
-    if kind in ("jit-smoke", "folder-skips"):
+    if kind in ("jit-smoke", "folder-skips", "photo-mode"):
         binary = _profile(target, meta["build_mode"]) / ("iris.exe" if os.name == "nt" else "iris")
         if not _matches(binary, meta["executable_sha256"]):
             raise ValueError("host identity mismatch")
+    if kind == "photo-mode":
+        observed = raw["observations"]
+        PHOTOS["verify_observations"](observed)
+        return {"summary": f"Photo controls and mixed-media slideshow, {observed['thumbnails']} thumbnails, "
+                           f"double-click anchor error {observed['anchor_error_px']:.3f} px. "
+                           "Verified 1:1 on a 32 px icon and a downscaled 40000 px panorama.",
+                "observations": observed}
     if kind == "folder-skips":
         observed = raw["observations_seconds"]
         FOLDER["verify_observations"](observed)

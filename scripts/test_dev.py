@@ -211,11 +211,43 @@ class Reports(unittest.TestCase):
             run.passed("folder-skips", raw, binary, fixtures)
         self.assertEqual(report.collect(self.target)["records"]["folder-skips"]["status"], "invalid")
 
+    def test_photo_report_compares_toolbar_to_mpv_and_does_not_grant_plugin_credit(self):
+        path = self.target / "v2-contracts/photo-mode.json"
+        observed = dict(navigation=["03.png", "01.png", "02.mp4", "01.png", "03.png"],
+                        thumbnails=13, anchor_error_px=0.04, preview_height=8200)
+        for name, surface, zoom, label in [
+            ("menu", [1800, 1200], 2, "200%"),
+            ("resized", [900, 600], 3, "200%"),
+            ("double_click", [900, 600], 2, "100%"),
+            ("tiny", [1024, 1024], -5, "100%"),
+            ("panorama", [900, 625], 6, "100%"),
+        ]:
+            observed[name] = dict(surface=surface, zoom=zoom, label=label)
+        fixtures = {f"{i:02d}.png": "c" * 64 for i in range(1, 16) if i != 2}
+        fixtures.update({key: "d" * 64 for key in ("long.png", "02.mp4", "ffmpeg")})
+
+        def publish():
+            with evidence.record_run(SCRIPTS.parent, {"photo-mode": path}) as run:
+                binary = run.watch(self.binary)
+                raw = dict(observations=observed, fixtures=fixtures, executable_sha256=binary)
+                run.passed("photo-mode", raw, binary, fixtures)
+            return report.collect(self.target)
+
+        data = publish()
+        self.assertEqual(data["records"]["photo-mode"]["status"], "passed")
+        self.assertEqual({r["status"] for r in data["matrix"].values()}, {"not_run"})
+        for field, value in [("label", "98%"), ("zoom", 3.71), ("zoom", True), ("surface", [0, 0])]:
+            with self.subTest(field=field, value=value), patch.dict(observed["panorama"], {field: value}):
+                self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
+        self.assertEqual(publish()["records"]["photo-mode"]["status"], "passed")
+        self.binary.write_bytes(b"replaced")
+        self.assertEqual(report.collect(self.target)["records"]["photo-mode"]["status"], "invalid")
+
     def test_no_receipts_keeps_all_gaps_and_history_separate(self):
         data = report.collect(self.target)
         self.assertEqual(set(data["records"]),
                          {"jit-smoke", "ignored-tests", "adaptive-receipt", "transport-receipt",
-                          "ab-receipt", "folder-skips"})
+                          "ab-receipt", "folder-skips", "photo-mode"})
         self.assertEqual(set(data["matrix"]), {f"A{i:02d}" for i in range(1, 16)} | {f"L-{i:02d}" for i in range(1, 10)})
         self.assertEqual({row["status"] for row in data["matrix"].values()}, {"not_run"})
         self.assertIn("1.25", data["matrix"]["L-04"]["title"])
