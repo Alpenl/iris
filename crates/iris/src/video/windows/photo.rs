@@ -10,8 +10,9 @@ use windows::Win32::{
     Graphics::{
         Direct3D11::{D3D11_BOX, D3D11_TEXTURE2D_DESC, ID3D11Texture2D},
         DirectComposition::{
-            DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR, DCOMPOSITION_BORDER_MODE_HARD,
-            IDCompositionClip, IDCompositionSurface, IDCompositionTransform,
+            DCOMPOSITION_BITMAP_INTERPOLATION_MODE, DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
+            DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_BORDER_MODE_HARD,
+            IDCompositionClip, IDCompositionSurface, IDCompositionTransform, IDCompositionVisual,
         },
         Dxgi::{
             Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM},
@@ -45,6 +46,7 @@ impl Requests {
             || (request.len() == self.planes.len()
                 && request.iter().zip(self.planes.iter()).all(|(a, b)| {
                     Arc::ptr_eq(&a.pixels.source_id, &b.pixels.source_id)
+                        && a.same_background(b)
                         && a.clip == b.clip
                         && a.rect == b.rect
                         && a.orientation == b.orientation
@@ -234,6 +236,43 @@ impl Renderer {
         }
     }
 
+    fn photo_visual(
+        &self,
+        pixels: &Arc<PhotoPixels>,
+        values: [[f32; 2]; 3],
+        interpolation: DCOMPOSITION_BITMAP_INTERPOLATION_MODE,
+        uploads: &mut Vec<(Weak<PhotoPixels>, IDCompositionSurface)>,
+    ) -> Result<IDCompositionVisual> {
+        // Reuse the same backing texture in both panes, and across animation
+        // frames via upload's previous-scene lookup.
+        let surface = if let Some((_, surface)) = uploads
+            .iter()
+            .find(|(old, _)| old.as_ptr() == Arc::as_ptr(pixels))
+        {
+            surface.clone()
+        } else {
+            let surface = self.upload(pixels)?;
+            uploads.push((Arc::downgrade(pixels), surface.clone()));
+            surface
+        };
+        // SAFETY: The render worker owns the visual, texture and transform on this device.
+        unsafe {
+            let transform = self.comp.CreateMatrixTransform()?;
+            for (row, pair) in values.into_iter().enumerate() {
+                for (column, value) in pair.into_iter().enumerate() {
+                    transform.SetMatrixElement2(row as i32, column as i32, value)?;
+                }
+            }
+            let visual = self.comp.CreateVisual()?;
+            visual.SetBitmapInterpolationMode(interpolation)?;
+            visual.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD)?;
+            let affine: &IDCompositionTransform = &transform;
+            visual.SetTransform(affine)?;
+            visual.SetContent(&surface)?;
+            Ok(visual)
+        }
+    }
+
     fn compose(
         &mut self,
         layout: Layout,
@@ -248,13 +287,21 @@ impl Renderer {
         }
         let (ox, oy, viewport) =
             physical_rect(layout.rect, layout.scale, client_pixel_size(self.hwnd));
-        let mut uploads = Vec::with_capacity(planes.len());
+        let mut uploads = Vec::with_capacity(planes.len() + 1);
         // SAFETY: Build a detached visual tree first. All resources belong to this DComp
         // device and stay on this thread. No partially built pane can obscure playback.
         unsafe {
             let group = self.comp.CreateVisual()?;
             for plane in planes.iter() {
-                let [left, top, right, bottom] = clip_bounds(plane.clip, viewport, layout.scale)
+                let background = plane
+                    .background_layout()
+                    .and_then(|(texture, visible, side)| {
+                        clip_bounds(visible, viewport, layout.scale)
+                            .map(|bounds| (texture, bounds, side))
+                    });
+                let [left, top, right, bottom] = background
+                    .map(|(_, bounds, _)| bounds)
+                    .or_else(|| clip_bounds(plane.clip, viewport, layout.scale))
                     .ok_or_else(|| anyhow!("empty photo clip"))?;
                 let values = matrix(
                     plane.pixels.storage_size(),
@@ -264,7 +311,6 @@ impl Renderer {
                     layout.scale,
                 )
                 .ok_or_else(|| anyhow!("invalid photo transform"))?;
-                let surface = self.upload(&plane.pixels)?;
                 let clip = self.comp.CreateRectangleClip()?;
                 clip.SetLeft2(left)?;
                 clip.SetTop2(top)?;
@@ -274,21 +320,29 @@ impl Renderer {
                 let bounds: &IDCompositionClip = &clip;
                 panel.SetClip(bounds)?;
                 panel.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD)?;
-                let transform = self.comp.CreateMatrixTransform()?;
-                for (row, pair) in values.into_iter().enumerate() {
-                    for (column, value) in pair.into_iter().enumerate() {
-                        transform.SetMatrixElement2(row as i32, column as i32, value)?;
-                    }
+                let image = self.photo_visual(
+                    &plane.pixels,
+                    values,
+                    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    &mut uploads,
+                )?;
+                if let Some((texture, _, side)) = background {
+                    let extent = ((side * layout.scale) as f32)
+                        .max(right - left)
+                        .max(bottom - top);
+                    let step = extent / texture.size.0 as f32;
+                    let backing = self.photo_visual(
+                        texture,
+                        [[step, 0.], [0., step], [left, top]],
+                        DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                        &mut uploads,
+                    )?;
+                    panel.AddVisual(&backing, false, None)?;
+                    panel.AddVisual(&image, true, &backing)?;
+                } else {
+                    panel.AddVisual(&image, false, None)?;
                 }
-                let image = self.comp.CreateVisual()?;
-                image.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)?;
-                image.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD)?;
-                let affine: &IDCompositionTransform = &transform;
-                image.SetTransform(affine)?;
-                image.SetContent(&surface)?;
-                panel.AddVisual(&image, false, None)?;
                 group.AddVisual(&panel, true, None)?;
-                uploads.push((Arc::downgrade(&plane.pixels), surface));
             }
             if !pending
                 .lock()
@@ -434,6 +488,7 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         let plane = PhotoPlane {
             pixels: first.unwrap(),
+            background: None,
             clip: RECT,
             rect: RECT,
             orientation: OrientationTransform::IDENTITY,
@@ -447,6 +502,15 @@ mod tests {
         assert_eq!(requests.update(single), (true, true));
         assert_eq!(requests.update(single), (true, false));
         let stale = requests.planes.clone();
+        let light = PhotoPlane {
+            background: crate::video::photo_background_pixels(
+                iris_core::photo::PhotoBackground::Light,
+            )
+            .unwrap(),
+            ..plane.clone()
+        };
+        assert_eq!(requests.update(&[light]), (true, true));
+        assert!(!requests.reject(&stale));
         let pair = [plane.clone(), next.clone()];
         assert_eq!(requests.update(&pair), (true, true));
         assert!(!requests.reject(&stale));

@@ -5,8 +5,13 @@
 use anyhow::Result;
 use futures::channel::mpsc::UnboundedReceiver;
 use iris_app::VideoAttachSlot;
+use iris_core::geometry::RectF64;
+use iris_core::photo::PhotoBackground;
 use iris_core::player::VideoRecoveryHandle;
 use iris_mpv::RenderHandle;
+use std::sync::Arc;
+
+use crate::platform::PhotoPixels;
 
 /// Notification emitted after a GPU surface reset and rebuild completes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -16,19 +21,60 @@ pub(crate) struct VideoReset {
     pub(crate) photo_failed: bool,
 }
 
-/// Rectangles use top-left logical viewport coordinates. The clip is also
-/// the black background, so alpha and letterboxing never reveal stale video.
+/// Rectangles use top-left logical viewport coordinates. The opaque black
+/// clip covers stale video. A selected background only fills the image area.
 #[derive(Clone)]
 pub(crate) struct PhotoPlane {
-    pub pixels: std::sync::Arc<crate::platform::PhotoPixels>,
-    pub clip: iris_core::geometry::RectF64,
-    pub rect: iris_core::geometry::RectF64,
+    pub pixels: Arc<PhotoPixels>,
+    pub background: Option<Arc<PhotoPixels>>,
+    pub clip: RectF64,
+    pub rect: RectF64,
     pub orientation: iris_core::geometry::OrientationTransform,
+}
+
+/// One texel per square, magnified by the compositor using nearest sampling.
+/// Neither zoom nor animation changes this allocation (at most 64 KiB).
+pub(crate) fn photo_background_pixels(mode: PhotoBackground) -> Result<Option<Arc<PhotoPixels>>> {
+    let edge = match mode {
+        PhotoBackground::Dark => return Ok(None),
+        PhotoBackground::Light => 1,
+        PhotoBackground::Checker => 128,
+    };
+    let shades = mode.shades();
+    let grid = image::RgbaImage::from_fn(edge, edge, |x, y| {
+        let shade = shades[((x ^ y) & 1) as usize];
+        image::Rgba([shade, shade, shade, 255])
+    });
+    crate::platform::photo_from_rgba(grid)
+        .map(Some)
+        .ok_or_else(|| anyhow::anyhow!("unable to allocate photo background"))
+}
+
+impl PhotoPlane {
+    fn same_background(&self, other: &Self) -> bool {
+        match (&self.background, &other.background) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    /// Crop the square backing surface instead of stretching its cells or
+    /// allocating an image-sized bitmap for panoramas and extreme zoom.
+    fn background_layout(&self) -> Option<(&Arc<PhotoPixels>, RectF64, f64)> {
+        let texture = self.background.as_ref()?;
+        let visible = self.rect.intersect(self.clip);
+        let side = (f64::from(texture.size.0) * 16.)
+            .max(self.clip.w)
+            .max(self.clip.h);
+        (!visible.is_empty()).then_some((texture, visible, side))
+    }
 }
 
 impl PartialEq for PhotoPlane {
     fn eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.pixels, &other.pixels)
+        Arc::ptr_eq(&self.pixels, &other.pixels)
+            && self.same_background(other)
             && self.clip == other.clip
             && self.rect == other.rect
             && self.orientation == other.orientation
@@ -135,13 +181,77 @@ pub(crate) fn attach(
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::sync::Arc;
 
     use anyhow::Result;
     use futures::channel::mpsc::{UnboundedReceiver, unbounded};
+    use iris_core::geometry::{OrientationTransform, RectF64};
+    use iris_core::photo::PhotoBackground;
     use iris_core::player::VideoRecoveryHandle;
     use iris_mpv::RenderHandle;
 
-    use super::{SurfaceAdapter, VideoReset, VideoSurfaceBackend};
+    use super::{
+        PhotoPlane, SurfaceAdapter, VideoReset, VideoSurfaceBackend, photo_background_pixels,
+    };
+
+    #[test]
+    fn backgrounds_share_photo_pixels_and_never_fill_the_letterbox_or_other_pane() {
+        let clip = RectF64 {
+            x: 400.,
+            y: 0.,
+            w: 400.,
+            h: 300.,
+        };
+        let pixels = crate::platform::photo_from_rgba(image::RgbaImage::from_pixel(
+            2,
+            1,
+            image::Rgba([255, 0, 0, 128]),
+        ))
+        .unwrap();
+        let original = PhotoPlane {
+            pixels,
+            background: photo_background_pixels(PhotoBackground::Dark).unwrap(),
+            clip,
+            rect: RectF64 {
+                x: 300.,
+                y: 50.,
+                w: 600.,
+                h: 200.,
+            },
+            orientation: OrientationTransform::IDENTITY,
+        };
+        assert!(original.background_layout().is_none());
+        for (mode, edge) in [(PhotoBackground::Light, 1), (PhotoBackground::Checker, 128)] {
+            let plane = PhotoPlane {
+                background: photo_background_pixels(mode).unwrap(),
+                ..original.clone()
+            };
+            assert!(plane != original);
+            assert!(Arc::ptr_eq(&original.pixels, &plane.pixels));
+            let (texture, visible, side) = plane.background_layout().unwrap();
+            assert_eq!(texture.size, (edge, edge));
+            assert_eq!(
+                visible,
+                RectF64 {
+                    y: 50.,
+                    h: 200.,
+                    ..clip
+                }
+            );
+            let zoom = PhotoPlane {
+                rect: RectF64 {
+                    x: -4000.,
+                    y: -8000.,
+                    w: 16000.,
+                    h: 16000.,
+                },
+                ..plane.clone()
+            };
+            let (cached, full, same_side) = zoom.background_layout().unwrap();
+            assert_eq!((full, same_side), (clip, side));
+            assert!(Arc::ptr_eq(texture, cached));
+        }
+    }
 
     #[derive(Default)]
     struct MockBackend {
