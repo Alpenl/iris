@@ -114,6 +114,19 @@ pub(super) struct ActivatePreset {
     pub(super) id: String,
 }
 
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = iris, no_json)]
+pub(super) struct RatePhoto(pub(super) u8);
+
+impl RatePhoto {
+    fn from_id(id: &str) -> Option<Self> {
+        keymap::PHOTO_RATING_ACTIONS
+            .iter()
+            .position(|&action| action == id)
+            .map(|stars| Self(stars as u8))
+    }
+}
+
 fn push_action_binding(out: &mut Vec<KeyBinding>, action_id: &str, key: &str, ctx: &'static str) {
     if key.is_empty() {
         return;
@@ -197,7 +210,12 @@ fn push_action_binding(out: &mut Vec<KeyBinding>, action_id: &str, key: &str, ct
         "ui_size_down" => KeyBinding::new(key, UiSizeDown, Some(ctx)),
         "ui_size_reset" => KeyBinding::new(key, UiSizeReset, Some(ctx)),
         "reset_appearance" => KeyBinding::new(key, ResetAppearance, Some(ctx)),
-        _ => return,
+        _ => {
+            let Some(rating) = RatePhoto::from_id(action_id) else {
+                return;
+            };
+            KeyBinding::new(key, rating, Some(ctx))
+        }
     };
     out.push(b);
 }
@@ -467,6 +485,10 @@ impl WindowShell {
             "toggle_favorite" => self.toggle_favorite(&ToggleFavorite, window, cx),
             "quit" => cx.quit(),
             _ => {
+                if let Some(rating) = RatePhoto::from_id(action_id) {
+                    self.rate_photo(&rating, window, cx);
+                    return true;
+                }
                 if let Some(preset_id) = action_id.strip_prefix("preset:")
                     && !preset_id.is_empty()
                 {
@@ -567,6 +589,7 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::prev_item))
         .on_action(model_listener(model, WindowShell::next_photo))
         .on_action(model_listener(model, WindowShell::prev_photo))
+        .on_action(model_listener(model, WindowShell::rate_photo))
         .on_action(model_listener(model, WindowShell::new_window))
         .on_action(model_listener(model, WindowShell::open_file))
         .on_action(model_listener(model, WindowShell::open_folder))

@@ -105,6 +105,39 @@ fn thumb_cache_reuses_the_same_request_across_consecutive_windows() {
 }
 
 #[test]
+fn photo_ratings_only_dispatch_in_an_unblocked_photo_viewport() {
+    use super::actions::{RatePhoto, runtime_bindings};
+    use super::viewport::build_viewport_key_context;
+    use gpui::Action;
+    use iris_core::keymap::{Keymap, KeymapScheme, PHOTO_RATING_ACTIONS};
+    use iris_core::library::Kind;
+
+    for &scheme in KeymapScheme::ALL {
+        let mut keymap = Keymap::default();
+        keymap.scheme = scheme;
+        let bindings = runtime_bindings(&keymap);
+        for (rating, id) in PHOTO_RATING_ACTIONS.iter().enumerate() {
+            let action = RatePhoto(rating as u8);
+            let binding = bindings
+                .iter()
+                .find(|b| action.partial_eq(b.action()))
+                .unwrap();
+            let matches = |blocked, popup, text, kind| {
+                let viewport = build_viewport_key_context(blocked, popup, text, kind, true);
+                binding.predicate().unwrap().depth_of(&[viewport]).is_some()
+            };
+            assert!(matches(false, false, false, Some(Kind::Photo)), "{id}");
+            assert!(!matches(true, false, false, Some(Kind::Photo)));
+            assert!(!matches(false, true, false, Some(Kind::Photo)));
+            assert!(!matches(false, false, true, Some(Kind::Photo)));
+            for kind in [None, Some(Kind::Audio), Some(Kind::Video)] {
+                assert!(!matches(false, false, false, kind), "{id} {kind:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn text_input_context_firewall_tracks_focus() {
     let mut buf = TextInputBuffers::default();
 

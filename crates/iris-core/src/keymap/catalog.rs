@@ -192,6 +192,28 @@ const CTX_VP: &str = "Viewport";
 const CTX_WS: &str = "Workspace";
 const CTX_WS_SAFE: &str = "Workspace && !TextInput";
 
+/// Indexed by star count. Zero clears just the rating and leaves any colour label intact.
+pub const PHOTO_RATING_ACTIONS: [&str; 6] = [
+    "clear_photo_rating",
+    "rate_photo_1",
+    "rate_photo_2",
+    "rate_photo_3",
+    "rate_photo_4",
+    "rate_photo_5",
+];
+
+const fn rating(stars: usize, key: &'static str, mpv_key: &'static str) -> ActionEntry {
+    act(
+        PHOTO_RATING_ACTIONS[stars],
+        C_PHOTO,
+        CTX_IMG,
+        key,
+        mpv_key,
+        key,
+        key,
+    )
+}
+
 /// Complete catalog of bindable core player actions.
 pub const ACTIONS: &[ActionEntry] = &[
     // Playback & timeline
@@ -462,6 +484,13 @@ pub const ACTIONS: &[ActionEntry] = &[
     act("zoom_out", C_PHOTO, CTX_IMG, "-", "-", "-", "-"),
     act("toggle_filmstrip", C_PHOTO, CTX_IMG, "g", "g", "g", "g"),
     act("toggle_slideshow", C_PHOTO, CTX_IMG, "p", "p", "p", "p"),
+    // mpv Classic already uses 1 for actual size. Keep its five ratings together.
+    rating(0, "x", "x"),
+    rating(1, "1", "secondary-1"),
+    rating(2, "2", "secondary-2"),
+    rating(3, "3", "secondary-3"),
+    rating(4, "4", "secondary-4"),
+    rating(5, "5", "secondary-5"),
     // Files & list
     act(
         "open_prev",

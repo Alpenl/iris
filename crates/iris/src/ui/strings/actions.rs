@@ -116,6 +116,12 @@ pub(crate) fn action_title(locale: UiLocale, id: &str) -> &'static str {
         "toggle_vflip" => locale.pick("垂直镜像翻转", "Flip Vertically"),
         "photo_prev" => locale.pick("上一张照片", "Previous Photo"),
         "photo_next" => locale.pick("下一张照片", "Next Photo"),
+        "clear_photo_rating" => locale.pick("清除照片评分", "Clear Photo Rating"),
+        "rate_photo_1" => locale.pick("照片评为 1 星", "Rate Photo 1 Star"),
+        "rate_photo_2" => locale.pick("照片评为 2 星", "Rate Photo 2 Stars"),
+        "rate_photo_3" => locale.pick("照片评为 3 星", "Rate Photo 3 Stars"),
+        "rate_photo_4" => locale.pick("照片评为 4 星", "Rate Photo 4 Stars"),
+        "rate_photo_5" => locale.pick("照片评为 5 星", "Rate Photo 5 Stars"),
         "toggle_image_size" => locale.pick("切换 1:1 原始尺寸", "Toggle 1:1 Actual Size"),
         "fit_image" => locale.pick("适应窗口大小", "Fit to Window"),
         "zoom_in" => locale.pick("放大画面", "Zoom In"),
@@ -211,6 +217,9 @@ pub(in crate::ui) fn action_search_keywords(id: &str) -> &'static str {
         "toggle_vflip" => "flip vertical fz fanzhuan",
         "photo_prev" => "photo image prev syz shangyizhang",
         "photo_next" => "photo image next xyz xiayizhang",
+        id if iris_core::keymap::PHOTO_RATING_ACTIONS.contains(&id) => {
+            "photo image rate rating stars 照片 图片 评分 星级 pingfen xingji"
+        }
         "toggle_image_size" => {
             "photo image actual size 1:1 100% original pixels 照片 图片 原图 原始大小 实际尺寸 原尺寸 ys yuanshi"
         }
