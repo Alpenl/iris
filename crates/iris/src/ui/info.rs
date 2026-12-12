@@ -7,15 +7,59 @@ use gpui::{
 };
 use iris_core::library::{Kind, format_size};
 use iris_core::locale::UiLocale;
+use iris_core::photo::ExifSummary;
 use iris_core::settings::Side;
 
 use super::WindowShell;
-use super::kit::{ellipsis_text, icon_button, panel_header, tip};
+use super::kit::{ellipsis_text, icon_button, panel_header, tip, vstack};
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
 
 const MAX_PANEL_WIDTH: f32 = 330.;
+
+// EXIF uses colons for both the date and time. Leave nonstandard timestamps intact.
+fn photo_capture_date(date: String) -> String {
+    if let Some(prefix) = date.as_bytes().get(..10)
+        && prefix.iter().enumerate().all(|(i, b)| match i {
+            4 | 7 => *b == b':',
+            _ => b.is_ascii_digit(),
+        })
+    {
+        date.replacen(':', "-", 2)
+    } else {
+        date
+    }
+}
+
+fn photo_exif_rows(loc: UiLocale, exif: ExifSummary) -> Vec<(&'static str, String)> {
+    [
+        (
+            loc.pick("拍摄时间", "Date Taken"),
+            exif.date_taken.map(photo_capture_date),
+        ),
+        (loc.pick("相机", "Camera"), exif.camera),
+        (loc.pick("镜头", "Lens"), exif.lens),
+        (loc.pick("焦距", "Focal Length"), exif.focal_length),
+        (loc.pick("光圈", "Aperture"), exif.aperture),
+        (loc.pick("快门速度", "Shutter Speed"), exif.exposure),
+        ("ISO", exif.iso.map(|iso| iso.to_string())),
+    ]
+    .into_iter()
+    .filter_map(|(label, value)| value.filter(|v| !v.trim().is_empty()).map(|v| (label, v)))
+    .collect()
+}
+
+// Local media stats already contain just the basename. A remote title can instead
+// be a signed URL or provider path, so never expand it into the photo inspector.
+fn show_photo_filename(name: &str, local: bool) -> bool {
+    local || !name.contains(['/', '\\', '?', '#'])
+}
+
+// Leave room for the longest label and a numeric value after panel padding and border.
+fn stack_photo_details(panel_w: f32, font_size: f32) -> bool {
+    panel_w - 22. < 18. * font_size
+}
 
 fn panel_on_left(side: Side, fullscreen: bool) -> bool {
     (side == Side::Left) != fullscreen
@@ -52,13 +96,19 @@ pub(super) fn render_info_overlay(
     let loc = m.ui_locale();
     let t = ThemeTokens::of(cx);
     let mono_font = ThemeFonts::of(cx).mono;
-    let stats = m.playback().cached_stats().cloned().unwrap_or_default();
+    let cached = m.playback().cached_stats();
+    let stats = cached.cloned().unwrap_or_default();
     let kind = m.playback_view().kind();
+    let is_photo = kind == Some(Kind::Photo);
+    let mut exif_rows = Vec::new();
     let video_color = stats.video_color_summary_text();
     let video_hdr = kind == Some(Kind::Video) && stats.is_video_hdr();
     let mut rows: Vec<(&'static str, String)> = Vec::new();
 
-    if !stats.file_name.is_empty() {
+    if !stats.file_name.is_empty()
+        && (!is_photo
+            || show_photo_filename(&stats.file_name, m.playback_view().current().is_some()))
+    {
         rows.push((loc.pick("文件", "File"), stats.file_name));
     }
     if stats.file_size > 0 {
@@ -151,39 +201,17 @@ pub(super) fn render_info_overlay(
             }
         }
         Some(Kind::Photo) => {
-            rows.push((
-                loc.pick("色彩空间", "Color Space"),
-                stats
-                    .photo_colour
-                    .unwrap_or_else(|| loc.pick("sRGB (默认)", "sRGB (Default)"))
-                    .into(),
-            ));
+            if cached.is_some() {
+                rows.push((
+                    loc.pick("色彩空间", "Color Space"),
+                    stats
+                        .photo_colour
+                        .unwrap_or_else(|| loc.pick("sRGB (默认)", "sRGB (Default)"))
+                        .into(),
+                ));
+            }
             if let Some(exif) = stats.photo_exif {
-                if let Some(cam) = exif.camera {
-                    rows.push((loc.pick("相机", "Camera"), cam));
-                }
-                if let Some(lens) = exif.lens {
-                    rows.push((loc.pick("镜头", "Lens"), lens));
-                }
-                let mut shot = Vec::new();
-                if let Some(fl) = exif.focal_length {
-                    shot.push(fl);
-                }
-                if let Some(ap) = exif.aperture {
-                    shot.push(ap);
-                }
-                if let Some(ex) = exif.exposure {
-                    shot.push(ex);
-                }
-                if let Some(iso) = exif.iso {
-                    shot.push(format!("ISO {iso}"));
-                }
-                if !shot.is_empty() {
-                    rows.push((loc.pick("曝光参数", "Exposure"), shot.join(" · ")));
-                }
-                if let Some(date) = exif.date_taken {
-                    rows.push((loc.pick("拍摄时间", "Date Taken"), date));
-                }
+                exif_rows = photo_exif_rows(loc, exif);
             }
         }
         None => {}
@@ -224,6 +252,40 @@ pub(super) fn render_info_overlay(
         .min(video_w);
     let upper_h = (video_h - top - 4.).max(80.);
     let max_h = (video_h - top - bottom_reserve - 12.).clamp(80., upper_h);
+    let stacked = is_photo && stack_photo_details(panel_w, f32::from(t.text_sm));
+    let detail_row = |(key, value): (&'static str, String)| {
+        let value = if is_photo {
+            // Let GPUI wrap long filenames and metadata, including unbroken lens IDs.
+            div()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .child(value.replace(['\n', '\r', '\u{2028}', '\u{2029}'], " "))
+        } else {
+            ellipsis_text(value)
+        };
+        div()
+            .w_full()
+            .flex()
+            .when(stacked, |d| d.flex_col().gap(px(1.)))
+            .when(!stacked, |d| {
+                d.items_baseline().justify_between().gap(px(12.))
+            })
+            .text_size(t.text_sm)
+            .child(
+                div()
+                    .flex_none()
+                    .when(!stacked, |d| d.whitespace_nowrap())
+                    .text_color(t.text_dim)
+                    .child(key),
+            )
+            .child(
+                value
+                    .when(stacked, |d| d.w_full())
+                    .when(!stacked, |d| d.flex_1().text_right())
+                    .font_family(mono_font.clone())
+                    .text_color(t.text),
+            )
+    };
     let info_slot = m.chrome.probes.info_bounds.clone();
     let close_btn = icon_button("info-close", Icon::Close, false, t)
         .tooltip(tip(
@@ -256,7 +318,11 @@ pub(super) fn render_info_overlay(
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .child(panel_header(
             super::strings::chrome::media_info_label(loc),
-            video_hdr.then(|| SharedString::from("HDR")),
+            if is_photo && !stacked && m.image_geometry_ready() {
+                Some(m.photo_zoom_label(window.scale_factor() as f64).into())
+            } else {
+                video_hdr.then(|| SharedString::from("HDR"))
+            },
             Some(close_btn),
             t,
             cx,
@@ -270,37 +336,36 @@ pub(super) fn render_info_overlay(
                 .flex()
                 .flex_col()
                 .child(
-                    div()
+                    vstack(6.)
                         .w_full()
                         .flex_none()
                         .p(px(10.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .children(rows.into_iter().map(|(k, v)| {
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_baseline()
-                                .justify_between()
-                                .gap(px(12.))
-                                .text_size(t.text_sm)
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .whitespace_nowrap()
-                                        .text_color(t.text_dim)
-                                        .child(k),
-                                )
-                                .child(
-                                    ellipsis_text(v)
-                                        .flex_1()
-                                        .text_right()
-                                        .font_family(mono_font.clone())
-                                        .text_color(t.text),
-                                )
-                        })),
+                        .children(rows.into_iter().map(detail_row)),
                 )
+                .when(is_photo, |d| {
+                    let heading = if !exif_rows.is_empty() {
+                        "EXIF"
+                    } else if cached.is_none() && !m.playback_view().is_failed() {
+                        loc.pick("正在读取照片信息…", "Reading photo info…")
+                    } else {
+                        loc.pick("没有可用的 EXIF 信息", "No EXIF details available")
+                    };
+                    d.child(
+                        vstack(6.)
+                            .w_full()
+                            .flex_none()
+                            .p(px(10.))
+                            .border_t_1()
+                            .border_color(t.line)
+                            .child(
+                                div()
+                                    .text_color(t.text_dim)
+                                    .text_size(t.text_sm)
+                                    .child(heading),
+                            )
+                            .children(exif_rows.into_iter().map(detail_row)),
+                    )
+                })
                 .when_some(
                     super::plugin_runtime::annotations::render_personal_annotations(model, t, cx),
                     |view, annotations| view.child(annotations),
@@ -317,5 +382,62 @@ pub(super) fn render_info_overlay(
         panel_box.left(px(side_margin))
     } else {
         panel_box.right(px(side_margin))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{photo_exif_rows, show_photo_filename, stack_photo_details};
+    use iris_core::{locale::UiLocale, photo::ExifSummary};
+
+    #[test]
+    fn photo_exif_preserves_each_field_without_truncating_or_filling_missing_values() {
+        assert_eq!(super::photo_capture_date("待定: 午后".into()), "待定: 午后");
+        let lens = "長焦レンズ / 镜头 📷 ".repeat(8);
+        let exif = ExifSummary {
+            camera: Some("  ".into()),
+            lens: Some(lens.clone()),
+            focal_length: Some("1200mm".into()),
+            aperture: Some("f/11.0".into()),
+            exposure: Some("1/32000s".into()),
+            iso: Some(102400),
+            date_taken: Some("2026:12:12 15:01:02".into()),
+        };
+        for loc in [UiLocale::ZhHans, UiLocale::En] {
+            let rows = photo_exif_rows(loc, exif.clone());
+            assert_eq!(rows.len(), 6);
+            assert_eq!(rows[0].0, loc.pick("拍摄时间", "Date Taken"));
+            assert_eq!(rows[0].1, "2026-12-12 15:01:02");
+            assert_eq!(rows[1].1, lens);
+            assert_eq!(rows[2].1, "1200mm");
+            assert_eq!(rows[3].1, "f/11.0");
+            assert_eq!(rows[4].1, "1/32000s");
+            assert_eq!(rows[5], ("ISO", "102400".into()));
+            assert!(photo_exif_rows(loc, ExifSummary::default()).is_empty());
+        }
+    }
+
+    #[test]
+    fn photo_file_labels_keep_basenames_but_omit_remote_paths_and_queries() {
+        assert!(show_photo_filename("文件 #1?.jpg", true));
+        assert!(show_photo_filename("旅途📷.heic", false));
+        for title in [
+            "https://example.test/photo.jpg?secret=1",
+            "photo?secret=1",
+            "/share/photo.jpg",
+            r"folder\photo.jpg",
+        ] {
+            assert!(!show_photo_filename(title, false));
+        }
+    }
+
+    #[test]
+    fn photo_labels_stack_in_narrow_panels_and_follow_text_size() {
+        for size in [11., 12., 13., 15.] {
+            assert!(stack_photo_details(180., size));
+            assert!(!stack_photo_details(330., size));
+        }
+        assert!(!stack_photo_details(260., 12.));
+        assert!(stack_photo_details(260., 15.));
     }
 }
