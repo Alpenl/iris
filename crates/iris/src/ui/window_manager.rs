@@ -992,6 +992,29 @@ impl WindowManager {
         }
     }
 
+    /// Share the immutable committed view without re-reading files on the UI thread.
+    pub(super) fn broadcast_photo_annotations(
+        source_id: u64,
+        snapshot: iris_core::store::AnnotationSnapshot,
+        cx: &mut App,
+    ) {
+        for win in Self::live_windows(cx) {
+            if win.id != source_id
+                && let Some(shell) = win.shell.upgrade()
+            {
+                shell.update(cx, |shell, cx| {
+                    if shell.app.accept_shared_photo_annotations(snapshot.clone()) {
+                        shell.ensure_filmstrip_thumbnails(cx);
+                        if shell.catalog_ui.sidebar_kb_active {
+                            shell.sync_sidebar_kb_cursor();
+                        }
+                        shell.notify_ui(cx);
+                    }
+                });
+            }
+        }
+    }
+
     /// Apply just the committed folder preference, without rebroadcasting unrelated settings.
     pub(super) fn broadcast_folder_skip(source_id: u64, cx: &mut App) {
         for win in Self::live_windows(cx) {

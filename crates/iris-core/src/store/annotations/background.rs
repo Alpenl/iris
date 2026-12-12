@@ -14,6 +14,7 @@ use super::{
 /// clone the database. A late background completion cannot replace a newer one.
 #[derive(Clone)]
 pub struct AnnotationSnapshot {
+    pub(in crate::store) directory: PathBuf,
     revision: u64,
     records: Arc<Records>,
     lease: Arc<dyn Any + Send + Sync>,
@@ -96,6 +97,7 @@ impl AnnotationTarget {
             check()?;
         }
         Ok(AnnotationSnapshot {
+            directory: self.directory.clone(),
             revision,
             records: Arc::new(records),
             lease,

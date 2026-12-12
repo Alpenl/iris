@@ -42,6 +42,8 @@ use crate::plugins::{
 };
 use crate::workbench::{StartupWorkbench, WindowStateSnapshot};
 
+mod photo_edits;
+
 struct TempAppDir {
     path: PathBuf,
 }
@@ -417,6 +419,11 @@ fn photo_rating_and_colour_follow_the_original_file_across_navigation() {
         AnnotationEdit::Rating { rating: 0 },
     ] {
         app.playback.session_mut().local_path = Some(a.clone());
+        let expected = if let AnnotationEdit::Rating { rating } = &edit {
+            *rating
+        } else {
+            0
+        };
         let (target, uri, edit, cancel, job) =
             app.begin_host_annotation(Some(edit)).unwrap().unwrap();
         assert!(app.advance_plugin_media().0);
@@ -426,11 +433,6 @@ fn photo_rating_and_colour_follow_the_original_file_across_navigation() {
         assert!(result.is_ok(), "navigation cancelled a confirmed edit");
         app.finish_host_annotation(true, result);
         let disk = Store::load_from_dir(&store_dir);
-        let expected = if let Some(AnnotationEdit::Rating { rating }) = edit {
-            rating
-        } else {
-            0
-        };
         for store in [&disk, app.catalog.store()] {
             let saved = store.annotations(&MediaUri::Local(a.clone())).unwrap();
             assert_eq!(

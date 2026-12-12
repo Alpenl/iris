@@ -9,7 +9,7 @@ use std::time::Instant;
 use iris_api::v2::{ErrorCode, Id};
 use iris_api::{PluginModal, SourceManageAction};
 use iris_core::library::Kind;
-use iris_core::store::{AnnotationEdit, AnnotationSnapshot};
+use iris_core::store::AnnotationEdit;
 use iris_plugin_host::{Event as PluginEvent, PluginDiagnosticsSnapshot, RegistryKind};
 
 use super::AppModel;
@@ -678,24 +678,16 @@ impl<S: SessionPort> AppModel<S> {
             .catalog
             .begin_host_annotation(&mut self.plugins, player, edit)
         {
-            Ok(v) => Ok(v),
+            Ok(Some(mut job)) => {
+                self.guard_local_photo_edit(&mut job);
+                Ok(Some(job))
+            }
+            Ok(None) => Ok(None),
             Err(mut out) => {
                 self.reconcile_plugin_outcome(&mut out);
                 Err(out)
             }
         }
-    }
-
-    pub fn finish_host_annotation(
-        &mut self,
-        saving: bool,
-        result: Result<AnnotationSnapshot, ErrorCode>,
-    ) -> (bool, PluginBatchOutcome) {
-        let (refresh, mut out) =
-            self.catalog
-                .finish_host_annotation(&mut self.plugins, saving, result);
-        self.reconcile_plugin_outcome(&mut out);
-        (refresh, out)
     }
 }
 

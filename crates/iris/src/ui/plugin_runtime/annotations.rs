@@ -1,4 +1,7 @@
-use super::super::{WindowShell, actions::RatePhoto, state::BuiltinDialog, views::model_listener};
+use super::super::{
+    WindowShell, actions::RatePhoto, state::BuiltinDialog, views::model_listener,
+    window_manager::WindowManager,
+};
 use crate::{
     assets::Icon,
     theme::ThemeTokens,
@@ -8,6 +11,7 @@ use gpui::{
     App, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, MouseButton,
     ParentElement, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
+use iris_app::{PendingHostAnnotation, PhotoHistoryAction, PluginBatchOutcome};
 use iris_core::library::Kind;
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
@@ -121,8 +125,25 @@ impl WindowShell {
         edit: Option<StoreAnnotationEdit>,
         cx: &mut Context<Self>,
     ) {
-        let saving = edit.is_some();
-        let (target, uri, edit, cancel, host_job) = match self.app.begin_host_annotation(edit) {
+        let job = self.app.begin_host_annotation(edit);
+        self.run_host_annotation(job, cx);
+    }
+
+    pub(in crate::ui) fn replay_photo_edit(
+        &mut self,
+        action: PhotoHistoryAction,
+        cx: &mut Context<Self>,
+    ) {
+        let job = self.app.begin_photo_history(action);
+        self.run_host_annotation(job, cx);
+    }
+
+    fn run_host_annotation(
+        &mut self,
+        job: Result<Option<PendingHostAnnotation>, PluginBatchOutcome>,
+        cx: &mut Context<Self>,
+    ) {
+        let (target, uri, edit, cancel, host_job) = match job {
             Ok(Some(args)) => args,
             Ok(None) => return,
             Err(outcome) => {
@@ -130,15 +151,25 @@ impl WindowShell {
                 return;
             }
         };
+        let saving = edit.is_some();
         let job = cx
             .background_executor()
             .spawn(async move { host_job.run(&target, &uri, edit.as_ref(), &cancel) });
         cx.spawn(async move |this, cx| {
             let (result, _lease) = job.await;
             let _ = this.update(cx, |this, cx| {
-                let (refresh, outcome) = this.app.finish_host_annotation(saving, result);
-                this.apply_plugin_outcome(outcome, None, cx);
-                if refresh {
+                let completed = this.app.finish_host_annotation(saving, result);
+                this.apply_plugin_outcome(completed.outcome, None, cx);
+                if let Some(snapshot) = completed.shared {
+                    let id = this.window_id;
+                    cx.defer(move |cx| {
+                        WindowManager::broadcast_photo_annotations(id, snapshot, cx)
+                    });
+                }
+                if let Some(action) = completed.advance {
+                    this.stop_slideshow();
+                    this.apply_step_action(action, true, cx);
+                } else if completed.refresh {
                     this.refresh_annotations(cx);
                 }
             });
@@ -314,6 +345,53 @@ pub(in crate::ui) fn render_personal_annotations(
                     controls().children(ratings),
                 ))
                 .child(row(loc.pick("色标", "Color"), controls().children(colors)))
+                .when(m.app.can_cull_photos(), |panel| {
+                    let history = [
+                        (
+                            PhotoHistoryAction::Undo,
+                            "photo_undo",
+                            loc.pick("撤销", "Undo"),
+                        ),
+                        (
+                            PhotoHistoryAction::Redo,
+                            "photo_redo",
+                            loc.pick("重做", "Redo"),
+                        ),
+                    ]
+                    .map(|(action, id, label)| {
+                        let enabled = m.app.can_replay_photo_edit(action);
+                        chip_button(id, label, false, t)
+                            .tooltip(m.act_tip(label, id))
+                            .when(!enabled, |d| d.opacity(0.45).cursor_default())
+                            .when(enabled, |d| {
+                                d.on_click(model_listener(model, move |this, _, _, cx| {
+                                    if this.playback().load_generation() == generation {
+                                        this.replay_photo_edit(action, cx);
+                                    }
+                                }))
+                            })
+                    });
+                    let auto = m.app.photo_auto_advance();
+                    panel
+                        .child(row(
+                            loc.pick("标记历史", "Mark history"),
+                            hstack(4.).children(history),
+                        ))
+                        .child(row(
+                            loc.pick("评分后自动下一张", "Advance after rating"),
+                            controls().child(crate::ui::kit::form::toggle(
+                                "photo-auto-advance",
+                                auto,
+                                t,
+                                model_listener(model, move |this, _, _, cx| {
+                                    if this.playback().load_generation() == generation {
+                                        this.app.set_photo_auto_advance(!auto);
+                                        this.notify_ui(cx);
+                                    }
+                                }),
+                            )),
+                        ))
+                })
                 .into_any_element(),
         );
     }

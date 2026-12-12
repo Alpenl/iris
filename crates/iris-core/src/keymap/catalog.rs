@@ -491,6 +491,24 @@ pub const ACTIONS: &[ActionEntry] = &[
     rating(3, "3", "secondary-3"),
     rating(4, "4", "secondary-4"),
     rating(5, "5", "secondary-5"),
+    act(
+        "photo_undo",
+        C_PHOTO,
+        CTX_IMG,
+        "secondary-z",
+        "secondary-z",
+        "secondary-z",
+        "secondary-z",
+    ),
+    act(
+        "photo_redo",
+        C_PHOTO,
+        CTX_IMG,
+        "secondary-shift-z",
+        "secondary-shift-z",
+        "secondary-shift-z",
+        "secondary-shift-z",
+    ),
     // Files & list
     act(
         "open_prev",

@@ -253,6 +253,9 @@ impl Store {
         &mut self,
         snapshot: AnnotationSnapshot,
     ) -> Result<(), AnnotationError> {
+        if self.target_dir().as_ref() != Some(&snapshot.directory) {
+            return Err(AnnotationError::Denied);
+        }
         self.annotations.accept(snapshot);
         Ok(())
     }

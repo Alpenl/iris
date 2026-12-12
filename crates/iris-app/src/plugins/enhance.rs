@@ -114,6 +114,7 @@ impl AnnotationJobState {
                             Some(
                                 StoreAnnotationEdit::Rating { .. }
                                     | StoreAnnotationEdit::Color { .. }
+                                    | StoreAnnotationEdit::Photo(_)
                             )
                         ),
                 });
@@ -141,9 +142,18 @@ impl AnnotationJobState {
         result: Result<AnnotationSnapshot, ErrorCode>,
         locale: iris_core::locale::UiLocale,
     ) -> (bool, PluginBatchOutcome) {
-        self.active = None;
+        // A completed background write may have been published just before
+        // privacy changed. Never install a snapshot from that previous interval.
+        let cancelled = self
+            .active
+            .take()
+            .is_some_and(|job| job.cancel.is_cancelled());
         let mut out = PluginBatchOutcome::default();
         out.domain.annotations_changed = true;
+        let mut refresh = std::mem::take(&mut self.refresh_pending);
+        if cancelled {
+            return (refresh, out);
+        }
         match result {
             Ok(snapshot) => {
                 let _ = store.apply_annotation_snapshot(snapshot);
@@ -152,6 +162,16 @@ impl AnnotationJobState {
                 }
             }
             Err(ErrorCode::Cancelled) => {}
+            Err(ErrorCode::StaleHandle) => {
+                refresh = true;
+                out.push_toast(
+                    locale.pick(
+                        "照片标记已在别处更改，正在刷新",
+                        "Photo mark changed elsewhere. Refreshing…",
+                    ),
+                    false,
+                );
+            }
             Err(error) => {
                 let prefix = locale.pick("个人标记未更新", "Annotations not updated");
                 out.push_toast(
@@ -163,7 +183,6 @@ impl AnnotationJobState {
                 );
             }
         }
-        let refresh = std::mem::take(&mut self.refresh_pending);
         (refresh, out)
     }
 }
