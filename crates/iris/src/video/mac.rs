@@ -62,7 +62,6 @@ unsafe extern "C" {
     fn CGLLockContext(ctx: CGLContextObj) -> c_int;
     fn CGLUnlockContext(ctx: CGLContextObj) -> c_int;
     fn glGetIntegerv(pname: u32, data: *mut c_int);
-    fn glFlush();
 }
 
 #[link(name = "QuartzCore", kind = "framework")]
@@ -331,10 +330,10 @@ extern "C" fn can_draw(
 extern "C" fn draw(
     this: &Object,
     _: Sel,
-    _ctx: CGLContextObj,
-    _pf: CGLPixelFormatObj,
-    _t: f64,
-    _ts: *const c_void,
+    ctx: CGLContextObj,
+    pf: CGLPixelFormatObj,
+    t: f64,
+    ts: *const c_void,
 ) {
     ffi_callback((), || {
         let Some(state) = state_of(this) else { return };
@@ -364,7 +363,12 @@ extern "C" fn draw(
             );
             return;
         }
-        unsafe { glFlush() };
+        // SAFETY: CAOpenGLLayer owns this drawable and must finish the draw
+        // before mpv observes a swap. Forward CA's original arguments.
+        unsafe {
+            let _: () = msg_send![super(this, class!(CAOpenGLLayer)),
+                drawInCGLContext: ctx pixelFormat: pf forLayerTime: t displayTime: ts];
+        }
         state.pending.store(false, Ordering::Release);
         render.report_swap();
     });
