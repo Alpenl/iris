@@ -6,6 +6,18 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- Grouped the blue always-on-top button with the native macOS window controls in both standard and frameless windows. The four buttons reveal their symbols together.
+- Kept media details and the close button below the top controls during hover ([#245](https://github.com/Alpenl/iris/issues/245)). The frameless sidebar hint now appears only when the sidebar is hidden.
+- Restored the previous queue on leaving privacy mode. Pending imports, playback progress, and cached previews now respect privacy changes across windows.
+- Preserved queue edits from other windows when saving the shared queue for the next launch.
+- Added plugin setup and removal actions for unavailable recent items. Switching media clears stale playback errors and favorite notifications.
+- Corrected media dimensions in load events and recorded clean shutdowns before macOS exits.
+- Fixed reentrant input dispatch in devtools. The UI harness now checks inspector placement, uses actual window sizes, and handles macOS temporary path aliases.
+
 ## [v0.0.34] — 2026-12-12
 
 ### Added

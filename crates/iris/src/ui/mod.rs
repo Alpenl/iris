@@ -242,6 +242,9 @@ impl WindowShell {
                     let wid = this.window_id;
                     cx.defer(move |cx| WindowManager::on_window_activated(wid, cx));
                 } else {
+                    if platform::IS_MACOS {
+                        this.chrome.titlebar_hover = false;
+                    }
                     this.app.playback_mut().reset_speed_shortcut_ramp();
                 }
                 this.sync_window_and_viewport(window, cx);
@@ -974,6 +977,7 @@ pub(crate) struct IrisWindow {
     last_window_title: String,
     last_window_dark: Option<bool>,
     last_macos_traffic_lights: Option<(bool, bool, f32, u64)>,
+    light_hover: titlebar::LightHover,
     drag_exit_watch: Option<Task<()>>,
     _appearance_subscription: Subscription,
 }
@@ -1028,6 +1032,7 @@ impl IrisWindow {
             last_window_title: "Iris".to_string(),
             last_window_dark: None,
             last_macos_traffic_lights: None,
+            light_hover: Default::default(),
             drag_exit_watch: None,
             _appearance_subscription: appearance_subscription,
         }
@@ -1229,7 +1234,7 @@ impl Render for IrisWindow {
             platform::sync_window_appearance(window, is_dark);
             self.last_window_dark = Some(is_dark);
         }
-        if platform::IS_MACOS {
+        let pin_opacity = if platform::IS_MACOS {
             platform::sync_app_menus();
             let tb_h = f32::from(t.titlebar_h);
             let desired = (
@@ -1242,7 +1247,15 @@ impl Render for IrisWindow {
                 platform::sync_traffic_lights(window, show_traffic_lights, tb_h);
                 self.last_macos_traffic_lights = Some(desired);
             }
-        }
+            // The first move onto a hidden frameless titlebar mounts the controls.
+            // Sync after AppKit unhides its buttons, even without another mouse move.
+            let hoverable = show_traffic_lights
+                && !window.is_fullscreen()
+                && self.model.read(cx).chrome.titlebar_hover;
+            self.light_hover.update(window, hoverable)
+        } else {
+            0.
+        };
 
         let has_active_drag = cx.has_active_drag();
         if !has_active_drag {
@@ -1381,7 +1394,13 @@ impl Render for IrisWindow {
                 .size(px(0.)),
             )
             .when(pres.docked_titlebar, |d| {
-                d.child(titlebar::render_titlebar(&self.model, false, window, cx))
+                d.child(titlebar::render_titlebar(
+                    &self.model,
+                    false,
+                    pin_opacity,
+                    window,
+                    cx,
+                ))
             })
             .child({
                 let sidebar = (!fullscreen && dir_open).then(|| {
@@ -1409,19 +1428,14 @@ impl Render for IrisWindow {
             // Layer 1.5: frameless overlay titlebar or Minimal-mode corner window controls
             // (always below anchored overlays & modals)
             .when(show_overlay_tb, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .occlude()
-                        .child(titlebar::render_titlebar(&self.model, true, window, cx)),
-                )
+                d.child(div().absolute().top_0().left_0().right_0().occlude().child(
+                    titlebar::render_titlebar(&self.model, true, pin_opacity, window, cx),
+                ))
             })
             .when(self.model.read(cx).show_minimal_window_controls(), |d| {
                 d.child(titlebar::render_minimal_window_controls(
                     &self.model,
+                    pin_opacity,
                     window,
                     cx,
                 ))

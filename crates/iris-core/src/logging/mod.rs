@@ -162,13 +162,16 @@ pub fn init() {
 
 /// Records a clean process shutdown and flushes all active log & event sinks.
 pub fn shutdown() {
-    let uptime_ms = global_bus().uptime_ms();
-    event(
-        EventLevel::Info,
-        "app",
-        "session_end",
-        json!({ "uptime_ms": uptime_ms }),
-    );
+    static END: Once = Once::new();
+    END.call_once(|| {
+        let uptime_ms = global_bus().uptime_ms();
+        event(
+            EventLevel::Info,
+            "app",
+            "session_end",
+            json!({ "uptime_ms": uptime_ms }),
+        );
+    });
     flush();
 }
 

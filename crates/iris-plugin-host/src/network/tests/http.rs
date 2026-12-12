@@ -959,7 +959,21 @@ fn cross_origin_redirect_strips_credentials_respects_method_and_cancels_on_origi
     let origin_thread = std::thread::spawn(move || {
         let handle_one = |resp: String| {
             let (mut sock, _) = origin_listener.accept().unwrap();
-            origin_req_tx.send(headers(&mut sock)).unwrap();
+            let request = headers(&mut sock);
+            // The 303 case sends a real POST body. Closing with unread data can
+            // reset the socket on Windows before the client sees the redirect.
+            if resp.starts_with("HTTP/1.1 303 ") {
+                assert!(request.starts_with("POST /dav/file "));
+                assert!(
+                    request
+                        .lines()
+                        .any(|line| line.eq_ignore_ascii_case("Content-Length: 7"))
+                );
+                let mut body = [0; 7];
+                sock.read_exact(&mut body).unwrap();
+                assert_eq!(&body, b"payload");
+            }
+            origin_req_tx.send(request).unwrap();
             sock.write_all(resp.as_bytes()).unwrap();
         };
         // 1. Prime origin cookie jar with same-origin 200.

@@ -187,7 +187,7 @@ impl WindowShell {
                 iris_core::locale::UiLocale::ZhHans => format!("{msg}（错误 {code}）"),
                 iris_core::locale::UiLocale::En => format!("{msg} (code {code})"),
             };
-            self.show_error_toast(text, cx);
+            self.show_media_toast(text, true, cx);
         }
 
         if should_repaint_playback(
@@ -230,6 +230,7 @@ impl WindowShell {
     /// Synchronizes window-local chrome/thumbnail/annotation UI state after `AppModel` has
     /// already committed a media open.
     pub(super) fn on_media_opened_ui(&mut self, cx: &mut Context<Self>) {
+        self.chrome.feedback.dismiss_media_toast();
         self.refresh_annotations(cx);
         {
             let vp = self.active_mut();
@@ -308,11 +309,7 @@ impl WindowShell {
                 self.video_preview.clear_hover();
                 self.active_mut().image.reset();
                 self.sync_viewport_effects(cx);
-                if is_error_toast {
-                    self.show_error_toast(message, cx);
-                } else {
-                    self.show_toast(message, cx);
-                }
+                self.show_media_toast(message, is_error_toast, cx);
             }
         }
         if self.catalog_ui.sidebar_kb_active {

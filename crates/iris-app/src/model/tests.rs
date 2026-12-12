@@ -2644,6 +2644,152 @@ fn unified_playback_modes_cycle_toggle_loop_queue_stop_after_current_and_snapsho
 }
 
 #[test]
+fn missing_source_suggests_install_without_interrupting_playback() {
+    let dir = TempAppDir::new("recent-source");
+    let (mut app, _, _, media) = build_test_app_model(&dir, Default::default());
+    let pid = "example.uninstalled";
+    let action = app.plugins().source_setup_action(pid).unwrap();
+    assert!(matches!(action, "安装插件" | "Install plugin"));
+    let out = app.resolve_plugin_entry(pid, "videos", "a", None, None, Instant::now());
+    assert!(out.effects.iter().any(|effect| matches!(effect,
+        crate::plugins::PluginSideEffect::ShowToast { message, is_error: true } if message.contains(action) && message.contains(pid)
+    )));
+    assert!(!app.has_media_load_pending());
+    assert_eq!(
+        app.playback.session().current_media_uri(),
+        Some(MediaUri::Local(media))
+    );
+    app.shutdown_plugins();
+}
+
+#[test]
+fn privacy_round_trip_restores_queue_and_fences_late_work_and_progress() {
+    let dir = TempAppDir::new("privacy-round-trip");
+    let (mut app, _, store, media) = build_test_app_model(&dir, Default::default());
+    let path = store.join("queue.json");
+    let item = |name: &str| {
+        let file = dir.join(&format!("{name}.mp4"));
+        std::fs::write(&file, b"stub").unwrap();
+        QueueItem::new(MediaUri::Local(file), name, Kind::Video)
+    };
+    assert!(app.push_queue_item(item("before")));
+    let public = std::fs::read(&path).unwrap();
+    let epoch = app.privacy_epoch();
+    app.toggle_privacy_mode();
+    app.clear_queue();
+    assert!(app.push_queue_item(item("private")));
+    app.finish_media_open();
+    let generation = app.begin_local_batch_open(Some(media.clone()));
+    assert!(!app.catalog.save_queue().unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), public);
+    app.set_privacy_mode(false);
+    assert_ne!(app.privacy_epoch(), epoch);
+    assert!(!app.playback.accept_prepared_load(generation));
+    assert!(app.push_queue_item(item("after")));
+    app.persist_shutdown_state(None, Instant::now());
+    let saved = iris_core::store::QueueStore::load_from(&path);
+    assert_eq!(saved.items(), &[item("before"), item("after")]);
+    assert_eq!(Store::load_from_dir(&store).resume_path(&media), 0.);
+    app.finish_media_open();
+    app.save_current_progress_sync(Instant::now());
+    assert!(Store::load_from_dir(&store).resume_path(&media) > 60.);
+    app.shutdown_plugins();
+    drop(app);
+    let (reopened, _, _, _) = build_test_app_model(&dir, Default::default());
+    assert_eq!(reopened.queue_items_snapshot().len(), 2);
+    reopened.shutdown_plugins();
+}
+
+#[test]
+fn privacy_toggle_preserves_stop_after_current_on_the_same_queue_item() {
+    let dir = TempAppDir::new("privacy-queue-stop");
+    let (mut app, _, _, media) = build_test_app_model(&dir, Default::default());
+    app.push_queue_item(QueueItem::new(
+        MediaUri::Local(media),
+        "Current",
+        Kind::Video,
+    ));
+    app.set_playback_mode(OnEof::Pause);
+    for private in [true, false] {
+        app.set_privacy_mode(private);
+        assert_eq!(app.effective_playback_mode(), OnEof::Pause);
+    }
+    app.shutdown_plugins();
+}
+
+#[test]
+fn privacy_backup_switch_does_not_make_private_playback_a_public_return_target() {
+    use iris_core::backup::BackupSelection;
+    let dir = TempAppDir::new("privacy-backup");
+    let (mut app, _, store, _) = build_test_app_model(&dir, Default::default());
+    let public = QueueItem::new(
+        MediaUri::HttpUrl("https://example.com/public.mp4".into()),
+        "Public",
+        Kind::Video,
+    );
+    app.push_queue_item(public.clone());
+    let export = app
+        .export_profile_bundle_json("0.0.34", BackupSelection::default())
+        .unwrap();
+    app.set_privacy_mode(true);
+    app.finish_media_open();
+    app.begin_queue_cut_in();
+    assert!(app.catalog.queue_return_anchor().is_some());
+    app.clear_queue();
+    app.import_profile_bundle_bytes(
+        export.as_bytes(),
+        BackupSelection::default(),
+        Instant::now(),
+    )
+    .unwrap();
+    assert!(!app.settings().privacy_mode);
+    assert_eq!(app.queue_items_snapshot(), vec![public.clone()]);
+    app.begin_queue_cut_in();
+    assert!(app.catalog.queue_return_anchor().is_none());
+    assert!(
+        matches!(app.step_media(1, false, Instant::now()), StepAction::OpenMediaUri { uri, .. } if uri == public.uri)
+    );
+    assert!(app.catalog.queue_return_anchor().is_none());
+    app.persist_shutdown_state(None, Instant::now());
+    assert_eq!(
+        iris_core::store::QueueStore::load_from(&store.join("queue.json")).items(),
+        &[public]
+    );
+    app.shutdown_plugins();
+}
+
+#[test]
+fn privacy_startup_and_sibling_sync_restore_the_public_queue() {
+    let dir = TempAppDir::new("privacy-startup");
+    let (mut app, _, store, media) = build_test_app_model(&dir, Default::default());
+    app.push_queue_item(QueueItem::new(
+        MediaUri::Local(media),
+        "before",
+        Kind::Video,
+    ));
+    let normal = app.export_workbench_sync_snapshot();
+    app.set_privacy_mode(true);
+    let private = app.export_workbench_sync_snapshot();
+    app.shutdown_plugins();
+    drop(app);
+    let (mut app, _, _, _) = build_test_app_model(&dir, Default::default());
+    assert!(app.settings().privacy_mode);
+    for _ in 0..2 {
+        app.apply_workbench_sync_snapshot(&private);
+        app.clear_queue();
+        app.apply_workbench_sync_snapshot(&normal);
+        assert!(!app.settings().privacy_mode);
+        assert_eq!(app.queue_items_snapshot().len(), 1);
+    }
+    assert!(
+        std::fs::read_to_string(store.join("queue.json"))
+            .unwrap()
+            .contains("before")
+    );
+    app.shutdown_plugins();
+}
+
+#[test]
 fn privacy_mode_keeps_queue_json_memory_only_across_mutations_and_shutdown() {
     let dir = TempAppDir::new("privacy-queue");
     let trace = Rc::new(RefCell::new(Vec::new()));

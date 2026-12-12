@@ -170,7 +170,7 @@ pub(in crate::ui) fn should_show_macos_traffic_lights(
 }
 
 /// Returns whether `hide_check` needs to keep polling `platform::is_cursor_inside_window` while
-/// `titlebar_hover` is active in frameless / overlay titlebar modes (`Minimal` / `Floating`):
+/// `titlebar_hover` is active in an overlay or the macOS window control group:
 /// - macOS: GPUI 0.2.2 normal `NSWindow` has no `NSTrackingArea` for `mouseExited:`.
 /// - Windows: `WindowControlArea` caption buttons are Win32 non-client areas (`HTMINBUTTON` /
 ///   `HTMAXBUTTON` / `HTCLOSE`), and GPUI 0.2.2's single `hovered` flag flips on client↔NC
@@ -181,7 +181,9 @@ pub(super) fn should_poll_titlebar_hover(
     titlebar_hover: bool,
 ) -> bool {
     titlebar_hover
-        && (presentation.windowed_titlebar_hidden || presentation.overlay_titlebar_enabled)
+        && (presentation.windowed_titlebar_hidden
+            || presentation.overlay_titlebar_enabled
+            || (crate::platform::IS_MACOS && presentation.docked_titlebar))
 }
 
 /// Computes the usable horizontal width available to the dock controls row.
@@ -428,12 +430,22 @@ impl WindowShell {
         )
     }
 
+    // A windowed side drawer reserves the same header as a docked sidebar.
+    // Keep the macOS lights mounted when the pointer leaves that header.
+    fn sidebar_holds_window_controls(&self) -> bool {
+        if crate::platform::IS_MACOS {
+            self.sidebar_is_visible() && !self.sidebar_is_bottom_drawer()
+        } else {
+            self.docked_sidebar_open()
+        }
+    }
+
     pub(in crate::ui) fn show_minimal_window_controls(&self) -> bool {
         should_show_minimal_window_controls(
             self.shell_presentation(),
             self.is_fullscreen(),
             self.chrome.titlebar_hover && !self.has_blocking_overlay(),
-            self.docked_sidebar_open(),
+            self.sidebar_holds_window_controls(),
         )
     }
 
@@ -443,7 +455,7 @@ impl WindowShell {
             self.is_fullscreen(),
             self.show_overlay_titlebar(),
             self.chrome.titlebar_hover && !self.has_blocking_overlay(),
-            self.docked_sidebar_open(),
+            self.sidebar_holds_window_controls(),
         )
     }
 }
@@ -599,7 +611,10 @@ mod tests {
         assert!(should_show_macos_traffic_lights(
             std_pres, false, false, false, false
         ));
-        assert!(!should_poll_titlebar_hover(std_pres, true));
+        assert_eq!(
+            should_poll_titlebar_hover(std_pres, true),
+            crate::platform::IS_MACOS
+        );
 
         let dual_row = EffectiveShellConfig::preset(WindowFrame::Standard, DockStyle::DualRow);
         let dual_pres = resolve_shell_presentation(dual_row, false, true, false);
@@ -621,7 +636,10 @@ mod tests {
         let std_flt_pres = resolve_shell_presentation(std_floating, false, true, false);
         assert!(std_flt_pres.docked_titlebar);
         assert!(!std_flt_pres.windowed_titlebar_hidden);
-        assert!(!should_poll_titlebar_hover(std_flt_pres, true));
+        assert_eq!(
+            should_poll_titlebar_hover(std_flt_pres, true),
+            crate::platform::IS_MACOS
+        );
     }
 
     #[test]

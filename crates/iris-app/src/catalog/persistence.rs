@@ -231,8 +231,29 @@ impl CatalogController {
         );
     }
 
+    /// Keep the public queue intact even if a private import replaces every item.
+    pub(crate) fn sync_queue_privacy(&mut self, private: bool) -> bool {
+        if private == self.queue_before_privacy.is_some() {
+            return false;
+        }
+        if private {
+            self.queue_before_privacy = Some(self.queue.clone());
+            self.store.suppress_playback_progress(true);
+        } else if let Some(queue) = self.queue_before_privacy.take() {
+            self.queue = queue;
+            // Previous / Next must not reinsert a private cut-in or playlist.
+            self.queue_played.clear();
+            self.queue_return = None;
+            self.play_source = None;
+        }
+        true
+    }
+
     /// Atomically persists pending `PlayQueue` changes to `queue.json` (fail-closed if corrupt).
     pub fn save_queue(&mut self) -> Result<bool, QueueStoreError> {
+        if self.queue_before_privacy.is_some() {
+            return Ok(false);
+        }
         let res = self.queue_store.sync_from_queue(&self.queue);
         if let Err(err) = &res
             && *err != QueueStoreError::WriteBlocked
@@ -280,6 +301,7 @@ impl CatalogController {
         current_title: Option<&str>,
         privacy_mode: bool,
     ) {
+        self.store.suppress_playback_progress(privacy_mode);
         if privacy_mode {
             return;
         }

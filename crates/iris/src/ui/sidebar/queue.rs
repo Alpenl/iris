@@ -42,6 +42,7 @@ fn playlist_error_label(loc: UiLocale, err: &PlaylistError) -> &'static str {
 impl WindowShell {
     pub(super) fn prompt_append_queue(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let loc = self.ui_locale();
+        let epoch = self.app.privacy_epoch();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -60,6 +61,9 @@ impl WindowShell {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
+                if this.app.privacy_epoch() != epoch {
+                    return;
+                }
                 let loc = this.ui_locale();
                 let idle = this.playback_view().current_media_uri().is_none()
                     && !this.media_load_pending();
@@ -85,6 +89,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let loc = self.ui_locale();
+        let epoch = self.app.privacy_epoch();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -122,6 +127,9 @@ impl WindowShell {
                 .spawn(async move { load_playlist_from_path(&path) })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if this.app.privacy_epoch() != epoch {
+                    return;
+                }
                 let loc = this.ui_locale();
                 match parsed {
                     Ok((items, skipped)) if items.is_empty() => {

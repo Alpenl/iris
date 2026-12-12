@@ -320,12 +320,14 @@ pub(in crate::ui) struct FeedbackState {
     toast: Option<SharedString>,
     toast_is_error: bool,
     toast_seq: u64,
+    toast_for_media: bool,
     osd: Option<SharedString>,
     osd_seq: u64,
 }
 
 impl FeedbackState {
     pub(super) fn set_toast(&mut self, msg: SharedString, is_error: bool) -> u64 {
+        self.toast_for_media = false;
         self.toast = Some(msg);
         self.toast_is_error = is_error;
         self.toast_seq = self.toast_seq.wrapping_add(1);
@@ -342,7 +344,14 @@ impl FeedbackState {
         }
     }
 
+    pub(super) fn dismiss_media_toast(&mut self) {
+        if self.toast_for_media {
+            self.dismiss_toast();
+        }
+    }
+
     pub(super) fn dismiss_toast(&mut self) {
+        self.toast_for_media = false;
         self.toast = None;
         self.toast_is_error = false;
         self.toast_seq = self.toast_seq.wrapping_add(1);
@@ -1612,6 +1621,20 @@ impl WindowShell {
         self.push_toast(msg.into(), true, Duration::from_millis(3500), cx);
     }
 
+    pub(super) fn show_media_toast(
+        &mut self,
+        msg: impl Into<SharedString>,
+        is_error: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if is_error {
+            self.show_error_toast(msg, cx);
+        } else {
+            self.show_toast(msg, cx);
+        }
+        self.chrome.feedback.toast_for_media = true;
+    }
+
     fn push_toast(
         &mut self,
         msg: SharedString,
@@ -1904,6 +1927,17 @@ mod tests {
             fb.active_banner().map(|(m, t, e)| (m.to_string(), t, e)),
             Some(("Volume 80%".into(), false, false))
         );
+
+        let stale = fb.set_toast("Playback failed".into(), true);
+        fb.toast_for_media = true;
+        fb.dismiss_media_toast();
+        assert!(fb.toast.is_none());
+        assert!(!fb.clear_toast_if_seq(stale));
+        fb.set_toast("Added to favorites".into(), false);
+        fb.toast_for_media = true;
+        fb.set_toast("Settings saved".into(), false);
+        fb.dismiss_media_toast();
+        assert_eq!(fb.toast, Some("Settings saved".into()));
 
         // Toast supersedes OSD while active, and stale toast seq cannot clear newer toast.
         let t1 = fb.set_toast("Saved".into(), false);

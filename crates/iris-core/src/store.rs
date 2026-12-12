@@ -139,6 +139,7 @@ impl RecordEdit {
 
 #[derive(Default, Debug)]
 pub struct Store {
+    suppress_playback_progress: bool,
     annotations: annotations::AnnotationStore,
     records: BTreeMap<String, Record>,
     /// O(1) lookup mirror of `records` for zero-alloc `is_favorite` / `progress_ratio` / `resume`.
@@ -697,8 +698,19 @@ impl Store {
         self.resume(&MediaUri::from(path))
     }
 
+    /// This window's current media stays private through stop, shutdown and plugin
+    /// handoff, until another media open succeeds outside privacy mode.
+    pub fn suppress_playback_progress(&mut self, suppress: bool) {
+        self.suppress_playback_progress = suppress;
+    }
+
+    pub fn playback_progress_suppressed(&self) -> bool {
+        self.suppress_playback_progress
+    }
+
     pub fn remember(&mut self, uri: &MediaUri, position: f64, duration: f64, eof: bool) -> bool {
-        if !uri.may_share_identity()
+        if self.suppress_playback_progress
+            || !uri.may_share_identity()
             || !position.is_finite()
             || !duration.is_finite()
             || duration <= 0.

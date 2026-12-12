@@ -3,9 +3,9 @@
 //! layouts and media kinds.
 //!
 //! macOS (`IS_MACOS`):
-//! - Left: runtime-sized native `NSWindow` traffic-light spacer → (`SidebarToggle` when `Side::Left`)
+//! - Left: runtime-sized native `NSWindow` traffic lights + blue Pin light → (`SidebarToggle` when `Side::Left`)
 //! - Middle: pointer-threshold drag area with `IRIS` (responsive `vX.Y.Z`) + filename-prioritized breadcrumb
-//! - Right: `[UpdatePill?]` `[PresetPill]` `[Frameless]` `[Pin]` `[Settings]` (`[SidebarToggle]` when `Side::Right`)
+//! - Right: `[UpdatePill?]` `[PresetPill]` `[Frameless]` `[Settings]` (`[SidebarToggle]` when `Side::Right`)
 //!
 //! Windows (`!IS_MACOS`):
 //! - Left: compact `☰` in-window App Menu → (`SidebarToggle` when `Side::Left`)
@@ -53,9 +53,68 @@ const MACOS_FALLBACK_LIGHT_SLOT: NativeLightSlot = NativeLightSlot {
     // Default 36px titlebar center; overridden at runtime.
     center_y: 18.0,
     diameter: 14.0,
+    spacing: 23.0,
 };
 const MACOS_LIGHTS_TRAILING_PAD: f32 = 12.0;
 const MAC_LIGHTS_GROUP: &str = "mac-traffic-lights";
+
+/// The gap after green belongs to the extended hit area. Moving within the
+/// group must not restart the glyph animation or dismiss the native rollover.
+fn light_hit(slot: NativeLightSlot, x: f32, y: f32) -> (bool, bool) {
+    let right = slot.center_x + slot.diameter / 2.;
+    let top = slot.center_y - slot.diameter / 2.;
+    let left = right - 3. * slot.spacing - slot.diameter;
+    let group = (left..right).contains(&x) && (top..top + slot.diameter).contains(&y);
+    (group, group && x >= right - slot.spacing)
+}
+
+#[derive(Default)]
+pub(super) struct LightHover {
+    extension: bool,
+    hovered: bool,
+    transition: Option<(std::time::Instant, f32)>,
+}
+
+impl LightHover {
+    pub(super) fn update(&mut self, window: &mut Window, enabled: bool) -> f32 {
+        let pos = window.mouse_position();
+        let (hovered, extension) = enabled
+            .then(|| platform::next_traffic_light_slot(window))
+            .flatten()
+            .map(|slot| light_hit(slot, pos.x.into(), pos.y.into()))
+            .unwrap_or_default();
+        if std::mem::replace(&mut self.extension, extension) != extension && (extension || !hovered)
+        {
+            platform::sync_pin_hover(window, extension);
+        }
+        let now = std::time::Instant::now();
+        let opacity = self.opacity(now);
+        if hovered != self.hovered {
+            self.hovered = hovered;
+            self.transition = Some((now, opacity));
+        }
+        if self.transition.is_some() {
+            window.request_animation_frame();
+        }
+        opacity
+    }
+
+    fn opacity(&mut self, now: std::time::Instant) -> f32 {
+        let target = f32::from(self.hovered);
+        let Some((start, from)) = self.transition else {
+            return target;
+        };
+        // Match AppKit's brief hover delay and fast exponential fade measured
+        // on macOS 27. A rapid reversal starts from the currently visible alpha.
+        let ms = now.duration_since(start).as_secs_f32() * 1000.;
+        if ms >= 170. || from == target {
+            self.transition = None;
+            return target;
+        }
+        let delay = if self.hovered { 27. } else { 42. };
+        target + (from - target) * (-(ms - delay).max(0.) / 17.).exp2()
+    }
+}
 
 fn macos_light_slot(window: &Window, titlebar_h: f32) -> NativeLightSlot {
     platform::next_traffic_light_slot(window).unwrap_or(NativeLightSlot {
@@ -73,7 +132,6 @@ const WIN_CAPTION_BTN_W: f32 = 40.;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RightToolKind {
     Frameless,
-    Pin,
     Settings,
     SidebarToggle,
 }
@@ -126,19 +184,19 @@ fn resolve_minimal_controls_backdrop(
     }
 }
 
-fn titlebar_right_tool_order(is_macos: bool, directory_side: Side) -> &'static [RightToolKind] {
-    use RightToolKind::{Frameless, Pin, Settings, SidebarToggle};
-    match (is_macos, directory_side) {
-        (true, Side::Left) => &[Frameless, Pin, Settings],
-        (true, Side::Right) => &[Frameless, Pin, Settings, SidebarToggle],
-        (false, Side::Left) => &[Frameless, Settings],
-        (false, Side::Right) => &[Frameless, Settings, SidebarToggle],
+// Pin always belongs to the platform's window controls, never to this toolbar.
+fn titlebar_right_tool_order(directory_side: Side) -> &'static [RightToolKind] {
+    use RightToolKind::{Frameless, Settings, SidebarToggle};
+    match directory_side {
+        Side::Left => &[Frameless, Settings],
+        Side::Right => &[Frameless, Settings, SidebarToggle],
     }
 }
 
 pub(super) fn render_titlebar(
     model: &Entity<WindowShell>,
     overlay_mode: bool,
+    pin_opacity: f32,
     window: &Window,
     cx: &App,
 ) -> impl IntoElement {
@@ -157,7 +215,6 @@ pub(super) fn render_titlebar(
     let mut settings_btn = Some(render_settings_button(model, m, modal_open, t).into_any_element());
     let mut frameless_btn =
         Some(render_frameless_button(model, m, modal_open, t).into_any_element());
-    let mut pin_btn = Some(render_pin_button(model, m, modal_open, t).into_any_element());
     let update_pill = render_update_pill(model, m, modal_open, t);
     let compact_preset = win_w / t.ui_scale.max(1.0) < 680.;
     let preset_pill = render_preset_pill(model, m, modal_open, compact_preset, t);
@@ -177,16 +234,14 @@ pub(super) fn render_titlebar(
         })
         .when(!hide_dividers, |d| d.border_b_1().border_color(t.line));
 
-    let right_tool_elements: Vec<AnyElement> =
-        titlebar_right_tool_order(platform::IS_MACOS, dir_side)
-            .iter()
-            .filter_map(|tool| match tool {
-                RightToolKind::Frameless => frameless_btn.take(),
-                RightToolKind::Pin => pin_btn.take(),
-                RightToolKind::Settings => settings_btn.take(),
-                RightToolKind::SidebarToggle => sidebar_btn.take(),
-            })
-            .collect();
+    let right_tool_elements: Vec<AnyElement> = titlebar_right_tool_order(dir_side)
+        .iter()
+        .filter_map(|tool| match tool {
+            RightToolKind::Frameless => frameless_btn.take(),
+            RightToolKind::Settings => settings_btn.take(),
+            RightToolKind::SidebarToggle => sidebar_btn.take(),
+        })
+        .collect();
 
     if platform::IS_MACOS {
         let slot = macos_light_slot(window, f32::from(t.titlebar_h));
@@ -201,12 +256,14 @@ pub(super) fn render_titlebar(
             .child(preset_pill)
             .children(right_tool_elements);
 
-        bar.child(
-            div()
-                .w(px(slot.center_x - slot.diameter / 2.0))
-                .h_full()
-                .flex_none(),
-        )
+        bar.child(macos_window_controls(
+            model,
+            m,
+            slot,
+            pin_opacity,
+            window,
+            t,
+        ))
         .children(sidebar_btn)
         .child(
             mac_drag_region(model)
@@ -237,7 +294,7 @@ pub(super) fn render_titlebar(
             .flex()
             .items_center()
             .gap(px(2.))
-            .children(pin_btn.take())
+            .child(render_win_pin_button(model, m, modal_open, t))
             .child(win_controls(m, window, false, true, t));
 
         bar.child(
@@ -275,6 +332,7 @@ pub(super) fn render_titlebar(
 ///   seamless over an open right sidebar.
 pub(super) fn render_minimal_window_controls(
     model: &Entity<WindowShell>,
+    pin_opacity: f32,
     window: &Window,
     cx: &App,
 ) -> impl IntoElement {
@@ -295,14 +353,10 @@ pub(super) fn render_minimal_window_controls(
     if platform::IS_MACOS {
         let slot = macos_light_slot(window, f32::from(t.titlebar_h));
         let pill = floating_backdrop && !m.show_minimal_top_bar();
-        div()
-            .id("minimal-mac-controls")
-            .group(MAC_LIGHTS_GROUP)
+        macos_window_controls(model, m, slot, pin_opacity, window, t)
             .absolute()
             .top_0()
-            .h(t.titlebar_h)
             .left_0()
-            .w(px(macos_lights_cluster_width(slot)))
             .when(pill, |d| {
                 d.occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -315,15 +369,6 @@ pub(super) fn render_minimal_window_controls(
                         d.border_b_1().border_r_1().border_color(t.line)
                     })
             })
-            .child(render_pin_light(
-                model,
-                m,
-                slot,
-                modal_open,
-                blocking_overlay,
-                window,
-                t,
-            ))
     } else {
         div()
             .id("minimal-win-controls")
@@ -1068,17 +1113,54 @@ fn pin_light_shade(dark: bool) -> (Rgba, gpui::Background) {
     }
 }
 
-fn render_pin_light(
+/// Both window frames mount exactly the same cluster. Keep the trailing spacer and
+/// titlebar padding outside the hover rectangle, just like AppKit's three lights.
+fn macos_window_controls(
     model: &Entity<WindowShell>,
     m: &WindowShell,
     slot: NativeLightSlot,
-    modal_open: bool,
-    disabled: bool,
+    pin_opacity: f32,
+    window: &Window,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    let d = slot.diameter;
+    let span = 3. * slot.spacing;
+    let group = div()
+        .id(MAC_LIGHTS_GROUP)
+        .group(MAC_LIGHTS_GROUP)
+        .absolute()
+        .left(px(slot.center_x - span - d / 2.))
+        .top(px(slot.center_y - d / 2.))
+        .w(px(span + d))
+        .h(px(d));
+    // Also invalidate on transitions between green and the extended area,
+    // where the group itself stays hovered.
+    let extension = div()
+        .id("mac-pin-slot")
+        .absolute()
+        .right_0()
+        .h_full()
+        .w(px(slot.spacing))
+        .hover(|s| s);
+    div()
+        .id("mac-window-controls")
+        .relative()
+        .flex_none()
+        .h(t.titlebar_h)
+        .w(px(macos_lights_cluster_width(slot)))
+        .child(group.child(extension.child(render_pin_light(model, m, d, pin_opacity, window, t))))
+}
+
+fn render_pin_light(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    d: f32,
+    pin_opacity: f32,
     window: &Window,
     t: ThemeTokens,
 ) -> Stateful<Div> {
     let pinned = m.settings().always_on_top;
-    let colored = pinned || window.is_window_active();
+    let colored = window.is_window_active();
     let (blue_border, blue_fill) = pin_light_shade(t.is_dark());
     let (border, fill) = if colored {
         (blue_border, blue_fill)
@@ -1089,13 +1171,12 @@ fn render_pin_light(
         // Measured against native inactive traffic lights on the default light theme titlebar.
         (rgb(0xB5B6BA), rgb(0xE4E5E7).into())
     };
-    let d = slot.diameter;
     let loc = m.ui_locale();
     div()
         .id(("mac-pin-light", usize::from(pinned)))
         .absolute()
-        .left(px(slot.center_x - d / 2.))
-        .top(px(slot.center_y - d / 2.))
+        .right_0()
+        .top_0()
         .size(px(d))
         .rounded_full()
         .flex()
@@ -1106,8 +1187,7 @@ fn render_pin_light(
         // Do not occlude: blocking hit tests here prevents the parent group's hover state.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .when(modal_open, |d| d.opacity(0.45))
-        .when(!modal_open && !disabled, |d| {
+        .when(!m.has_blocking_overlay(), |d| {
             d.tooltip(tip(
                 if pinned {
                     loc.pick("取消窗口置顶", "Disable Always on Top")
@@ -1125,15 +1205,21 @@ fn render_pin_light(
                 .size(px(d - 1.))
                 .rounded_full()
                 .bg(fill)
+                .when(pinned, |s| {
+                    s.border_2()
+                        .border_color(if colored { rgb(0x0956cb) } else { border })
+                })
                 .group_hover(MAC_LIGHTS_GROUP, |s| s.bg(blue_fill))
                 .flex()
                 .items_center()
                 .justify_center()
                 .child(
-                    icon_px(Icon::Pin, px((d * 0.7).round()), rgb(0xFFFFFF)).when(!pinned, |ic| {
-                        ic.opacity(0.)
-                            .group_hover(MAC_LIGHTS_GROUP, |s| s.opacity(1.))
-                    }),
+                    icon_px(
+                        Icon::Pin,
+                        px((d * 0.7).round()),
+                        if pinned { rgb(0xffffff) } else { rgb(0x092f67) },
+                    )
+                    .opacity(pin_opacity),
                 ),
         )
 }
@@ -1277,7 +1363,7 @@ fn render_frameless_button(
         )
 }
 
-fn render_pin_button(
+fn render_win_pin_button(
     model: &Entity<WindowShell>,
     m: &WindowShell,
     modal_open: bool,
@@ -1293,11 +1379,7 @@ fn render_pin_button(
         loc.pick("窗口置顶", "Always on Top")
     };
     let interactive = !modal_open;
-    let btn_h = if platform::IS_MACOS {
-        t.control_h_md
-    } else {
-        t.control_h_sm
-    };
+    let btn_h = t.control_h_sm;
     div()
         .id((GROUP, usize::from(pinned)))
         .group(GROUP)
@@ -1843,24 +1925,46 @@ mod tests {
     };
 
     #[test]
+    fn pin_rollover_is_contiguous_and_excludes_padding() {
+        let hit = |x, y| super::light_hit(super::MACOS_FALLBACK_LIGHT_SLOT, x, y);
+        assert_eq!(hit(11., 18.), (false, false));
+        assert_eq!(hit(12., 18.), (true, false));
+        assert_eq!(hit(71., 18.), (true, false));
+        assert_eq!(hit(72., 18.), (true, true));
+        assert_eq!(hit(88., 11.), (true, true));
+        assert_eq!(hit(95., 18.), (false, false));
+        assert_eq!(hit(88., 25.), (false, false));
+    }
+
+    #[test]
+    fn pin_fade_starts_hidden_and_reverses_without_flashing() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut hover = super::LightHover::default();
+        assert_eq!(hover.opacity(start), 0.);
+        hover.hovered = true;
+        hover.transition = Some((start, 0.));
+        let mid = start + Duration::from_millis(75);
+        let opacity = hover.opacity(mid);
+        assert!(opacity > 0. && opacity < 1.);
+        hover.hovered = false;
+        hover.transition = Some((mid, opacity));
+        assert_eq!(hover.opacity(mid), opacity);
+        assert_eq!(hover.opacity(mid + Duration::from_millis(200)), 0.);
+        assert!(hover.transition.is_none());
+    }
+
+    #[test]
     fn sidebar_toggle_moves_to_right_tool_edge_when_directory_is_on_right() {
-        use RightToolKind::{Frameless, Pin, Settings, SidebarToggle};
+        use RightToolKind::{Frameless, Settings, SidebarToggle};
         assert_eq!(
-            titlebar_right_tool_order(true, Side::Left),
-            &[Frameless, Pin, Settings]
+            titlebar_right_tool_order(Side::Left),
+            &[Frameless, Settings]
         );
         assert_eq!(
-            titlebar_right_tool_order(true, Side::Right),
-            &[Frameless, Pin, Settings, SidebarToggle]
+            titlebar_right_tool_order(Side::Right),
+            &[Frameless, Settings, SidebarToggle]
         );
-        // On Windows, Pin lives inside the dedicated 4-control caption cluster so
-        // SidebarToggle or the divider never splits Pin from [Min, Max, Close].
-        let win_left = titlebar_right_tool_order(false, Side::Left);
-        let win_right = titlebar_right_tool_order(false, Side::Right);
-        assert_eq!(win_left, &[Frameless, Settings]);
-        assert_eq!(win_right, &[Frameless, Settings, SidebarToggle]);
-        assert!(!win_left.contains(&Pin));
-        assert!(!win_right.contains(&Pin));
     }
 
     #[test]

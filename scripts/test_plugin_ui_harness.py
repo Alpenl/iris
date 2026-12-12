@@ -946,7 +946,8 @@ THEMES = {{
 BUILTINS = {{"graphite", "oled", "studio", "glacier", "daylight", "paper"}}
 
 def write_png(path, rgb_tuple):
-    w, h = 16, 16
+    # Keep fixtures tiny but preserve the effect of a one-shot aspect fit.
+    w, h = round(state["w"] / 10), round(state["h"] / 10)
     row = bytes([0] + list(rgb_tuple) * w)
     idat = zlib.compress(row * h)
     def chunk(t, d):
@@ -1039,7 +1040,9 @@ while True:
             continue
         parts = line.split(" ", 1)
         cmd, arg = parts[0], (parts[1].strip() if len(parts) > 1 else "")
-        if cmd == "resize":
+        if cmd == "focus-window":
+            emit(f"[iris/control] focus-window {{arg}} ok")
+        elif cmd == "resize":
             w, h = [float(x) for x in arg.split()]
             state["w"], state["h"] = w, h
             state["renders"] += 1
@@ -1092,6 +1095,9 @@ while True:
                     state["timed_cues"] = 0
                 state["renders"] += 1
                 emit("[iris/control] key secondary-alt-shift-r handled=true")
+            elif arg == "i":
+                state["info"] = not state.get("info", False)
+                emit("[iris/control] key i handled=true")
             elif arg == "tab":
                 state["dir_open"] = not state["dir_open"]
                 if not state["dir_open"]:
@@ -1109,6 +1115,8 @@ while True:
             else:
                 emit(f"[iris/control] set_theme {{arg}} failed: denied")
         elif cmd == "set_window_frame":
+            if arg == "frameless" and state["window_frame"] != arg and state["media"]:
+                state["h"] = round(state["w"] * 9 / 16)
             state["window_frame"] = arg
             state["hovered"] = False
             state["bottom_hovered"] = False
@@ -1150,7 +1158,7 @@ while True:
             emit(f"[iris/control] snap {{arg}} ok")
         elif cmd == "ui":
             consent_str = "true" if state["pending_review"] else "false"
-            emit(f"[iris/control] ui theme={{state['theme_id']}} modal=false consent={{consent_str}} toast=None")
+            emit(f"[iris/control] ui theme={{state['theme_id']}} modal=false consent={{consent_str}} tb_hover={{str(state['hovered']).lower()}} toast=None")
         elif cmd == "ui_json":
             if state["storm"]:
                 state["renders"] += 1
@@ -1215,7 +1223,9 @@ while True:
                     "dock_margin": sh["dock_margin"],
                 }},
                 "colors": colors,
+                "sizes": {{"titlebar_h": 36}},
                 "bounds": {{
+                    "info": [12, 48, 330, 240] if state.get("info") else None,
                     "settings": settings_b,
                     "sidebar_toggle": sidebar_b,
                     "dock": dock,

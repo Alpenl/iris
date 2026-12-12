@@ -47,6 +47,8 @@ os.makedirs(OUT, exist_ok=True)
 
 def normalized_media_path(path):
     path = os.path.normcase(os.path.normpath(path))
+    if sys.platform == "darwin" and os.path.isabs(path):
+        return os.path.realpath(path)
     if os.name == "nt":
         if path.startswith("\\\\?\\unc\\"):
             path = "\\\\" + path[8:]

@@ -358,11 +358,13 @@ impl WindowManager {
         if let Some(mut control) = crate::debug::control_channel() {
             cx.spawn(async move |cx| {
                 while let Some(line) = control.next().await {
-                    if cx
-                        .update(|cx| Self::handle_debug_control_line(&line, cx))
-                        .is_err()
-                    {
+                    let Ok(mouse) = cx.update(|cx| Self::handle_debug_control_line(&line, cx))
+                    else {
                         break;
+                    };
+                    // Native mouse dispatch can synchronously re-enter GPUI. Release App first.
+                    if let Some(send) = mouse {
+                        send();
                     }
                 }
             })
@@ -1349,7 +1351,7 @@ impl WindowManager {
     // ---- App-level debug control pipe dispatch ----
 
     #[cfg(any(debug_assertions, feature = "devtools"))]
-    fn handle_debug_control_line(line: &str, cx: &mut App) {
+    fn handle_debug_control_line(line: &str, cx: &mut App) -> Option<Box<dyn FnOnce()>> {
         let trimmed = line.trim();
         if trimmed == "windows" {
             let windows = Self::live_windows(cx);
@@ -1365,24 +1367,24 @@ impl WindowManager {
                 }
             }
             eprintln!("[iris/control] windows [{}]", entries.join(","));
-            return;
+            return None;
         }
         if trimmed == "new-window" {
             Self::spawn_new_empty_window(None, cx);
             eprintln!("[iris/control] new-window ok");
-            return;
+            return None;
         }
         if let Some(arg) = trimmed.strip_prefix("new-window ") {
             let path = PathBuf::from(arg.trim());
             Self::spawn_window_with_action(None, WindowLaunchAction::Paths(vec![path]), cx);
             eprintln!("[iris/control] new-window ok");
-            return;
+            return None;
         }
         if let Some(arg) = trimmed.strip_prefix("open-external ") {
             let path = PathBuf::from(arg.trim());
             Self::route_external_open(vec![path], cx);
             eprintln!("[iris/control] open-external ok");
-            return;
+            return None;
         }
         if let Some(arg) = trimmed.strip_prefix("focus-window ")
             && let Ok(ix) = arg.trim().parse::<usize>()
@@ -1395,25 +1397,25 @@ impl WindowManager {
                 });
                 eprintln!("[iris/control] focus-window {ix} ok");
             }
-            return;
+            return None;
         }
 
         let windows = Self::live_windows(cx);
-        let Some(mru) = windows.first() else {
-            return;
-        };
+        let mru = windows.first()?;
         if let Some(arg) = trimmed.strip_prefix("key ") {
             let arg = arg.trim().to_string();
-            let _ = mru
-                .handle
-                .update(cx, |_, window, cx| match gpui::Keystroke::parse(&arg) {
+            // Dispatch may borrow IrisWindow again through its action handlers.
+            let _ = cx.update_window(
+                mru.handle.into(),
+                |_, window, cx| match gpui::Keystroke::parse(&arg) {
                     Ok(k) => {
                         let handled = window.dispatch_keystroke(k, cx);
                         eprintln!("[iris/control] key {arg} handled={handled}");
                     }
                     Err(e) => eprintln!("[iris/control] bad keystroke {arg}: {e:?}"),
-                });
-            return;
+                },
+            );
+            return None;
         }
         if let Some((c, x, y)) = super::debug_cmd::parse_mouse_command(trimmed) {
             let send = mru
@@ -1436,11 +1438,12 @@ impl WindowManager {
                 })
                 .ok()
                 .flatten();
-            if let Some(send) = send {
+            let send = send?;
+            let cmd = if c == "click" { "click" } else { "move" };
+            return Some(Box::new(move || {
                 send();
-                eprintln!("[iris/control] {c} {x} {y}");
-            }
-            return;
+                eprintln!("[iris/control] {cmd} {x} {y}");
+            }));
         }
         let line_owned = trimmed.to_owned();
         let _ = mru.handle.update(cx, |iris, window, cx| {
@@ -1448,6 +1451,7 @@ impl WindowManager {
                 this.debug_command(&line_owned, window, cx);
             });
         });
+        None
     }
 }
 

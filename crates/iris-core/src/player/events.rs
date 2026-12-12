@@ -9,6 +9,27 @@ use super::machine::{EnhancementView, LoadedTransport, MediaSourceState, MpvOp};
 use super::model::SessionEvent;
 use super::{Session, backend, scoped};
 
+// Property-change notifications can still describe the previous file at FILE_LOADED.
+// Read a complete pair from one property family or leave both dimensions unknown.
+fn loaded_dimensions(mut read: impl FnMut(&str) -> Option<f64>) -> (i64, i64) {
+    for (w, h) in [
+        ("video-params/w", "video-params/h"),
+        ("width", "height"),
+        ("video-out-params/dw", "video-out-params/dh"),
+        ("dwidth", "dheight"),
+    ] {
+        if let (Some(w), Some(h)) = (read(w), read(h))
+            && w.is_finite()
+            && h.is_finite()
+            && w >= 1.
+            && h >= 1.
+        {
+            return (w.round() as i64, h.round() as i64);
+        }
+    }
+    (0, 0)
+}
+
 impl Session {
     pub fn apply(&mut self, event: &SessionEvent) {
         let prev_hwdec =
@@ -180,28 +201,8 @@ impl Session {
                         .mpv
                         .get_property_string("audio-codec-name")
                         .unwrap_or_default();
-                    let query_dim = |props: &[&str]| -> i64 {
-                        props
-                            .iter()
-                            .find_map(|prop| {
-                                self.mpv
-                                    .get_property_f64(prop)
-                                    .ok()
-                                    .filter(|v| v.is_finite() && *v > 0.)
-                                    .map(|v| v.round() as i64)
-                            })
-                            .unwrap_or(0)
-                    };
-                    let width = if self.machine.state.video_size.0 > 0 {
-                        self.machine.state.video_size.0
-                    } else {
-                        query_dim(&["video-out-params/dw", "dwidth", "width"])
-                    };
-                    let height = if self.machine.state.video_size.1 > 0 {
-                        self.machine.state.video_size.1
-                    } else {
-                        query_dim(&["video-out-params/dh", "dheight", "height"])
-                    };
+                    let (width, height) =
+                        loaded_dimensions(|prop| self.mpv.get_property_f64(prop).ok());
                     logging::event(
                         logging::EventLevel::Info,
                         "player",
@@ -408,4 +409,27 @@ impl Session {
             dirty.chapters = true;
         }
     }
+}
+
+#[test]
+fn loaded_dimensions_never_mix_partial_or_invalid_properties() {
+    assert_eq!(
+        loaded_dimensions(|key| match key {
+            "width" => Some(960.),
+            "dheight" => Some(540.),
+            _ => None,
+        }),
+        (0, 0)
+    );
+    assert_eq!(
+        loaded_dimensions(|key| match key {
+            "video-params/w" => Some(f64::NAN),
+            "video-params/h" => Some(540.),
+            "width" => Some(540.),
+            "height" => Some(960.),
+            _ => None,
+        }),
+        (540, 960)
+    );
+    assert_eq!(loaded_dimensions(|_| None), (0, 0));
 }

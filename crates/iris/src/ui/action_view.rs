@@ -61,11 +61,12 @@ impl WindowShell {
         }
         let loc = self.ui_locale();
         if !self.playback_view().may_share_current_identity() {
-            self.show_toast(
+            self.show_media_toast(
                 loc.pick(
                     "此链接仅用于本次播放，无法收藏",
                     "This session-only link cannot be favorited",
                 ),
+                false,
                 cx,
             );
             return;
@@ -80,12 +81,13 @@ impl WindowShell {
         let wid = self.window_id;
         cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
         self.notify_ui(cx);
-        self.show_toast(
+        self.show_media_toast(
             if added {
                 loc.pick("已收藏", "Added to Favorites")
             } else {
                 loc.pick("已取消收藏", "Removed from Favorites")
             },
+            false,
             cx,
         );
     }
@@ -739,6 +741,7 @@ impl WindowShell {
         self.overlays.close_menus();
         let loc = self.ui_locale();
         let mixed = cx.can_select_mixed_files_and_dirs();
+        let epoch = self.app.privacy_epoch();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: mixed,
@@ -748,6 +751,9 @@ impl WindowShell {
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 let _ = this.update_in(cx, |this, _window, cx| {
+                    if this.app.privacy_epoch() != epoch {
+                        return;
+                    }
                     let wid = this.window_id;
                     cx.defer(move |cx| {
                         WindowManager::route_open_paths_from_window(
@@ -774,6 +780,7 @@ impl WindowShell {
         }
         self.overlays.close_menus();
         let loc = self.ui_locale();
+        let epoch = self.app.privacy_epoch();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -783,6 +790,9 @@ impl WindowShell {
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 let _ = this.update_in(cx, |this, _window, cx| {
+                    if this.app.privacy_epoch() != epoch {
+                        return;
+                    }
                     let wid = this.window_id;
                     cx.defer(move |cx| {
                         WindowManager::route_open_paths_from_window(

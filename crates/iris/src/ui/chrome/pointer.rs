@@ -66,7 +66,15 @@ pub(in crate::ui) fn render_top_pill(
     } else {
         12.
     };
-    let anchor = m.app.effective_osd_anchor();
+    let inspecting = m.overlays.info_open && m.playback_view().current_media_uri().is_some();
+    let insets = inspecting
+        .then(|| crate::ui::info::feedback_insets(m, fullscreen))
+        .flatten();
+    let anchor = if inspecting && insets.is_none() {
+        OsdAnchor::BottomCenter
+    } else {
+        m.app.effective_osd_anchor()
+    };
 
     if let Some((msg, is_toast, is_error)) = banner {
         let bottom_margin = if anchor == OsdAnchor::BottomCenter {
@@ -186,11 +194,18 @@ pub(in crate::ui) fn render_top_pill(
                 .flex()
                 .justify_center(),
         };
-        out.push(container.child(pill_wrap).into_any_element());
+        out.push(
+            container
+                .when_some(insets, |d, (left, right)| d.left(px(left)).right(px(right)))
+                .child(pill_wrap)
+                .into_any_element(),
+        );
     }
 
     if let Some(msg) = status_msg {
-        let status_top = if out.is_empty() || anchor != OsdAnchor::TopCenter {
+        let status_top = if inspecting && insets.is_none() {
+            top_margin + f32::from(t.titlebar_h) + 12.
+        } else if out.is_empty() || anchor != OsdAnchor::TopCenter {
             top_margin
         } else {
             top_margin + f32::from(t.control_h_md) + 8.
@@ -222,6 +237,7 @@ pub(in crate::ui) fn render_top_pill(
                 .top(px(status_top))
                 .left(px(12.))
                 .right(px(12.))
+                .when_some(insets, |d, (left, right)| d.left(px(left)).right(px(right)))
                 .flex()
                 .justify_center()
                 .child(pill)
