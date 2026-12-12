@@ -473,6 +473,8 @@ jobs:
           {
             echo "## Iris ${TAG}"
             echo ""
+            python3 -B scripts/release/release_notes.py "$IRIS_VERSION"
+            echo ""
             echo "### Multi-Platform Packages"
             echo "- **macOS Apple Silicon (ARM64)**: \`Iris-${IRIS_VERSION}-macos-arm64.dmg\` (Installer) / \`Iris-${IRIS_VERSION}-macos-arm64.zip\` (In-app updater)"
             echo "- **macOS Intel (x86_64)**: \`Iris-${IRIS_VERSION}-macos-x86_64.dmg\` (Installer) / \`Iris-${IRIS_VERSION}-macos-x86_64.zip\` (In-app updater)"

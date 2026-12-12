@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import types
 import unittest
 from unittest.mock import patch
@@ -25,6 +26,7 @@ sys.path.insert(0, str(RELEASE_DIR.parent))
 sys.path.insert(0, str(RELEASE_DIR))
 
 import package  # noqa: E402
+from release_notes import changes_for_version  # noqa: E402
 
 _verify_spec = spec_from_file_location("verify_media", RELEASE_DIR / "verify-media.py")
 verify_media = module_from_spec(_verify_spec)
@@ -2084,6 +2086,28 @@ class MediaFixtureScriptTests(unittest.TestCase):
 
 
 class LatestManifestScriptTests(unittest.TestCase):
+    def test_release_notes_include_only_the_requested_version(self):
+        text = (
+            "# Changelog\n\n## [Unreleased]\n\nPending\n"
+            "## [v0.0.110] — 2026-01-23\n\nAnother release\n"
+            "## [v0.0.11] — 2026-01-22\n\n### Fixed\n\n- Saved queues\n\n---\n\n"
+            "## [v0.0.10] — 2026-01-21\n\nOlder release\n"
+        )
+        self.assertEqual(changes_for_version(text, "0.0.11"), "### Fixed\n\n- Saved queues")
+        self.assertEqual(changes_for_version(text, "0.0.10"), "Older release")
+        for invalid in (text * 2, "## [v0.0.11]\n---\n", "## [Unreleased]\nPending"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                changes_for_version(invalid, "0.0.11")
+
+    def test_release_notes_cover_the_current_workspace_version(self):
+        root = RELEASE_DIR.parents[1]
+        with (root / "Cargo.toml").open("rb") as manifest:
+            version = tomllib.load(manifest)["workspace"]["package"]["version"]
+        self.assertTrue(changes_for_version((root / "CHANGELOG.md").read_text(encoding="utf-8"), version))
+        workflow = (root / ".github/workflows/release-build.yml").read_text(encoding="utf-8")
+        self.assertIn('scripts/release/release_notes.py "$IRIS_VERSION"', workflow)
+        self.assertEqual(workflow.count('--notes-file "$NOTES"'), 2)
+
     def test_build_latest_manifest_filters_binaries_and_verifies_sha256_on_disk(self):
         import importlib.util
         script_path = Path(__file__).resolve().parents[1] / "scripts/release/build-latest-manifest.py"

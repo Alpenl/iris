@@ -22,7 +22,8 @@ REBUILD_FILES = {
 }
 # Apart from discovered unit tests, only these exact paths qualify.
 SCRIPT_INPUTS = {
-    # test_package.py verifies source distribution promises in these documents.
+    # test_package.py checks distribution promises and the versioned release notes.
+    "CHANGELOG.md",
     "README.md",
     "README.zh-CN.md",
     "docs/DECISIONS.md",
@@ -42,6 +43,7 @@ SCRIPT_INPUTS = {
     "scripts/release/check-release-gate.py",
     "scripts/release/install-inno.ps1",
     "scripts/release/package.py",
+    "scripts/release/release_notes.py",
     "scripts/release/sign-latest-manifest.py",
     "scripts/release/sign-windows.ps1",
     "scripts/release/windows-installer.iss",

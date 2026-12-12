@@ -54,8 +54,9 @@ class PathPolicyTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(changes.classify([path], self.crates)[:3], PLATFORMS)
 
-    def test_source_distribution_documents_run_the_tests_that_read_them(self):
-        for path in ("README.md", "README.zh-CN.md", "docs/DECISIONS.md"):
+    def test_release_documents_run_the_tests_that_read_them(self):
+        for path in ("README.md", "README.zh-CN.md", "docs/DECISIONS.md", "CHANGELOG.md",
+                     "scripts/release/release_notes.py"):
             with self.subTest(path=path):
                 self.assertEqual(changes.classify([path], self.crates)[:3], SCRIPTS)
                 self.assertEqual(changes.classify(["docs/TESTING.md", path], self.crates)[:3], SCRIPTS)

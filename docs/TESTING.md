@@ -31,7 +31,7 @@ python3 -B scripts/check-project.py
 | 选测结果 | Checks 在 PR 上执行的工作 |
 |---|---|
 | `docs_only=true` | 普通根目录或 `docs/` Markdown，跳过平台构建与测试 |
-| `scripts_only=true` | 核对内嵌插件，在 macOS ARM 和 Windows 跑仓库检查与 Python 测试。两份 README 和 `docs/DECISIONS.md` 也走这条路径，打包测试会核对其中的源码分发说明 |
+| `scripts_only=true` | 核对内嵌插件，在 macOS ARM 和 Windows 跑仓库检查与 Python 测试。两份 README、`docs/DECISIONS.md` 和 `CHANGELOG.md` 也走这条路径，打包测试会核对源码分发说明和当前版本的更新内容 |
 | 两项均为 `false` | macOS ARM 和 Windows 跑工作区测试、插件专项及构建检查。Intel Mac 的原生运行时验证在主线和其他非 PR 运行中执行 |
 
 `official_plugins_changed=true` 表示需要重建官方包。非 PR 事件、空差异、缺少父提交或无法解析构建输入时，默认执行全量检查和官方重建。改选测规则时，在 [test_ci_changes.py](../scripts/test_ci_changes.py) 补上应触发和应跳过的场景。PR 预览不能替代发版所需的主线 Checks。
