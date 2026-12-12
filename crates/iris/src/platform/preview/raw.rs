@@ -241,6 +241,8 @@ pub(super) fn inspect(mut input: impl Read + Seek, ext: &str) -> Option<Raw> {
     let mut candidates = Vec::new();
     #[cfg(target_os = "macos")]
     let mut direct = false;
+    #[cfg(target_os = "macos")]
+    let mut other_pixels = 0;
     while let Some(pos) = todo.pop() {
         if seen.contains(&pos) || seen.len() >= IFD_LIMIT {
             return None;
@@ -267,7 +269,15 @@ pub(super) fn inspect(mut input: impl Read + Seek, ext: &str) -> Option<Raw> {
         };
         let reduced = t.scalar(&dir, 254).unwrap_or(0) & 1 != 0;
         let photo = t.scalar(&dir, 262);
-        if matches!(photo, Some(32803 | 34892)) {
+        let sensor_plane = matches!(photo, Some(32803 | 34892));
+        #[cfg(target_os = "macos")]
+        if !sensor_plane || reduced {
+            // Even with ImageAlways, ImageIO can open a DNG as ordinary
+            // TIFF and return the first IFD. Equal-sized previews would
+            // pass our dimension check and be mislabelled as sensor data.
+            other_pixels = other_pixels.max(size.map_or(u32::MAX, |(w, h)| w * h));
+        }
+        if sensor_plane {
             // CFA / LinearRaw. Never treat a compressed sensor as a JPEG.
             if !reduced {
                 if ext == "cr2" && t.long(&head[12..]) != pos {
@@ -336,6 +346,6 @@ pub(super) fn inspect(mut input: impl Read + Seek, ext: &str) -> Option<Raw> {
         orientation,
         jpeg,
         #[cfg(target_os = "macos")]
-        direct,
+        direct: direct && other_pixels < size.0 * size.1,
     })
 }
