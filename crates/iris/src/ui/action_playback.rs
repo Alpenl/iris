@@ -32,6 +32,7 @@ impl WindowShell {
             return;
         }
         if outcome.reset_image_view {
+            self.app.playback_mut().take_pending_photo_actual();
             self.active_mut().image.reset();
             self.apply_image_view(cx);
         } else if let Some(axis) = outcome.flip_pan_axis {

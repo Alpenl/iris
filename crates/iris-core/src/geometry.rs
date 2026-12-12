@@ -69,6 +69,29 @@ impl ImageView {
         zoom_limits(actual_zoom(viewport, media, backing_scale).unwrap_or_default())
     }
 
+    /// Exact magnification selected in the photo menu, preserving the image
+    /// point at the viewport center. Never offer a scale that would be clipped.
+    pub fn with_photo_scale(
+        mut self,
+        scale: f64,
+        viewport: [f64; 2],
+        media: [f64; 2],
+        backing_scale: f64,
+    ) -> Option<Self> {
+        let actual = actual_zoom(viewport, media, backing_scale)?;
+        let [min, max] = zoom_limits(actual);
+        let magnification = scale.log2();
+        let zoom = actual + magnification;
+        if !(min..=max).contains(&zoom) {
+            return None;
+        }
+        self.sanitize();
+        self.zoom = zoom;
+        self.photo_magnification = Some(magnification);
+        self.clamp(viewport, media);
+        Some(self)
+    }
+
     /// Keeps the media point beneath the pointer fixed while changing scale.
     pub fn zoom_at(&mut self, delta: f64, pointer: [f64; 2], viewport: [f64; 2], media: [f64; 2]) {
         if !delta.is_finite() || !finite_point(pointer) || fit(viewport, media) <= 0. {
@@ -577,6 +600,28 @@ impl PhotoViewportTransform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_photo_scale_locks_even_at_fit_and_preserves_the_center_when_possible() {
+        let vp = [800., 600.];
+        let media = [3200., 2400.];
+        let mut view = ImageView::default()
+            .with_photo_scale(0.5, vp, media, 2.)
+            .unwrap();
+        assert!(view.zoomed());
+        assert_eq!(view.zoom, 0.);
+        view.sync_photo_viewport([400., 300.], media, 2.);
+        assert_eq!(view.pixel_scale([400., 300.], media, 2.), 0.5);
+        view.pan_by([48., -32.], [400., 300.], media);
+        let closer = view.with_photo_scale(2., vp, media, 2.).unwrap();
+        assert_eq!(closer.pan, view.pan);
+        assert_eq!(closer.pixel_scale(vp, media, 2.), 2.);
+        for invalid in [0., -1., f64::NAN, f64::INFINITY, 1000.] {
+            assert!(view.with_photo_scale(invalid, vp, media, 2.).is_none());
+        }
+        assert!(view.with_photo_scale(0.5, vp, [16., 16.], 2.).is_none());
+        assert!(view.with_photo_scale(1., vp, [16., 16.], 2.).is_some());
+    }
 
     #[test]
     fn pixel_scale_reads_one_at_actual_size() {

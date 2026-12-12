@@ -99,6 +99,7 @@ pub(crate) enum PopoverKind {
     Subtitles,
     Audio,
     Speed,
+    PhotoZoom,
     PlaybackMode,
     More,
     PluginOverflow,

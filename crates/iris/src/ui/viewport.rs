@@ -296,6 +296,16 @@ impl WindowShell {
         format_photo_zoom(self.photo_pixel_scale(scale_factor))
     }
 
+    pub(super) fn photo_view_at_scale(&self, scale: f64) -> Option<ImageView> {
+        if self.playback_view().kind() != Some(Kind::Photo) {
+            return None;
+        }
+        let (viewport, media) = self.image_geometry();
+        self.active()
+            .image
+            .with_photo_scale(scale, viewport, media, self.photo_backing_scale())
+    }
+
     pub(super) fn photo_fits_window(&self) -> bool {
         !self.active().image.zoomed()
     }

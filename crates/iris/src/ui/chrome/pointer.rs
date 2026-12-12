@@ -591,8 +591,9 @@ impl WindowShell {
                     f32::from(ev.position.y - origin.y) as f64,
                 ];
                 let (viewport, media) = self.image_geometry();
+                let previous = self.active().image;
                 self.active_mut().image.pan_by(delta, viewport, media);
-                self.apply_image_view(cx);
+                self.apply_image_change(previous, cx);
             }
         } else {
             self.active_mut().pending_win_drag_origin = None;

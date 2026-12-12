@@ -218,6 +218,15 @@ pub(super) fn build_overflow_nodes(
                     );
                 }
             }
+            DockOverflowControl::PhotoZoom => push_menu(
+                &mut nodes,
+                "ov-photo-zoom".into(),
+                None,
+                loc.pick("缩放比例", "Photo Zoom").into(),
+                Some(m.photo_zoom_label(f64::from(window.scale_factor())).into()),
+                false,
+                PopoverAction::OpenPopover(PopoverKind::PhotoZoom),
+            ),
             DockOverflowControl::PhotoFit => push_menu(
                 &mut nodes,
                 "ov-fit".into(),

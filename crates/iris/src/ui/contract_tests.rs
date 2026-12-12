@@ -1163,6 +1163,7 @@ fn dock_visibility_and_more_menu_overflow_cover_all_controls_without_gaps_or_dup
         DockOverflowControl::PluginToolbar,
     ];
     let expected_photo = [
+        DockOverflowControl::PhotoZoom,
         DockOverflowControl::PhotoFit,
         DockOverflowControl::PhotoActualSize,
         DockOverflowControl::PhotoRotateCw,

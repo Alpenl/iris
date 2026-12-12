@@ -1,7 +1,7 @@
 //! Typed Video/Audio and Photo transport token builders for the bottom dock.
 
 use gpui::{
-    AnyElement, App, Entity, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_core::library::Kind;
@@ -11,7 +11,7 @@ use iris_core::settings::{DockStyle, Side};
 use super::super::super::WindowShell;
 use super::super::super::actions::{
     ClearAbLoop, CycleAbLoop, FitImage, FrameBack, FrameForward, RotateCw, ToggleFilmstrip,
-    ToggleHFlip, ToggleImageSize, TogglePause, ZoomIn, ZoomOut,
+    ToggleHFlip, ToggleImageSize, TogglePause, ToggleSlideshow, ZoomIn, ZoomOut,
 };
 use super::super::super::kit::{
     ghost, hstack, icon_button, icon_button_disabled, icon_on_ghost, text_button, tip,
@@ -376,6 +376,27 @@ pub(super) fn build_photo_tokens(
         step_button(model, "next", 1, t, cx).into_any_element(),
     ));
 
+    let playing = m.catalog_ui.slideshow.is_active();
+    if vis.show_photo_slideshow && (playing || m.can_step_photo(1)) {
+        let (glyph, label) = if playing {
+            (Icon::Pause, loc.pick("暂停幻灯片", "Pause Slideshow"))
+        } else {
+            (Icon::Play, loc.pick("播放幻灯片", "Start Slideshow"))
+        };
+        let interval = m.catalog_ui.slideshow.interval().label_for(loc);
+        toks.push(DockToken::Item(
+            icon_button(("photo-slideshow", usize::from(playing)), glyph, playing, t)
+                .tooltip(tip(
+                    format!("{label} · {interval}"),
+                    m.key_hint("toggle_slideshow"),
+                ))
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.toggle_slideshow(&ToggleSlideshow, w, cx);
+                }))
+                .into_any_element(),
+        ));
+    }
+
     toks.push(DockToken::Spacer);
 
     if vis.show_plugin_status
@@ -413,26 +434,43 @@ pub(super) fn build_photo_tokens(
                 this.zoom_in(&ZoomIn, w, cx);
             }))
     };
-    let mono_font = ThemeFonts::of(cx).mono;
     let zoom_pct_min_w = (f32::from(t.text_sm) * 3.8 + 4.).ceil().max(44.);
     toks.push(DockToken::Item(
         hstack(if vis.compact { 1. } else { 2. })
             .flex_none()
             .child(zoom_out_btn)
             .when(vis.show_photo_zoom_pct, |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .min_w(px(zoom_pct_min_w))
-                        .px(px(2.))
-                        .flex()
-                        .justify_center()
-                        .whitespace_nowrap()
-                        .font_family(mono_font)
-                        .text_size(t.text_sm)
-                        .text_color(t.text_dim)
-                        .child(pct_str),
-                )
+                let open = m.overlays.popover == Some(PopoverKind::PhotoZoom);
+                let button = text_button(("photo-zoom", usize::from(open)), pct_str, t, cx)
+                    .min_w(px(zoom_pct_min_w))
+                    .px(px(2.))
+                    .text_size(t.text_sm)
+                    .text_color(t.text_dim)
+                    .whitespace_nowrap()
+                    .when(open, |d| d.bg(t.selected).text_color(t.text))
+                    .tooltip(tip(
+                        loc.pick(
+                            "选择缩放比例 · 右键适应窗口",
+                            "Choose zoom · Right-click to fit",
+                        ),
+                        m.paired_key_hint("zoom_out", "zoom_in"),
+                    ))
+                    .on_click(model_listener(model, |this, _, w, cx| {
+                        this.toggle_popover(PopoverKind::PhotoZoom, w, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        model_listener(model, |this, _, w, cx| {
+                            this.dismiss_popover(cx);
+                            this.fit_image(&FitImage, w, cx);
+                            this.notify_ui(cx);
+                            cx.stop_propagation();
+                        }),
+                    );
+                d.child(anchor_wrap(
+                    m.chrome.probes.anchor_photo_zoom.clone(),
+                    button,
+                ))
             })
             .child(zoom_in_btn)
             .into_any_element(),

@@ -645,6 +645,7 @@ impl WindowShell {
     }
 
     pub(super) fn fit_image(&mut self, _: &FitImage, _: &mut Window, cx: &mut Context<Self>) {
+        self.app.playback_mut().take_pending_photo_actual();
         let previous = self.active().image;
         self.active_mut().image.reset();
         self.apply_image_change(previous, cx);

@@ -1,7 +1,7 @@
 //! Floating menus anchored directly to their trigger buttons (`t.radius_lg`),
 //! plus playback mode, playback speed, stream quality variant, workspace presets, and plugin toolbar overflow popovers.
 //!
-//! All eight popover kinds derive both rendered rows and keyboard navigation entries (including
+//! All popovers derive both rendered rows and keyboard navigation entries (including
 //! direct DOM `scroll_child` indices) from the same [`PopoverModel`] sequence so visual order,
 //! labels, actions, and scroll targets cannot drift.
 
@@ -48,6 +48,7 @@ pub(super) enum PopoverAction {
         osd_label: String,
     },
     SetSpeed(f64),
+    SetPhotoScale(f64),
     SetPlaybackMode(OnEof),
     SelectVariant {
         id: String,
@@ -251,7 +252,7 @@ impl<S, A> PopoverModel<S, A> {
 
 enum NeverStatic {}
 
-struct SpeedRow {
+struct ValueRow {
     index: usize,
     active: bool,
 }
@@ -329,7 +330,7 @@ pub(super) fn popover_header(
         })
 }
 
-fn build_speed_model(m: &WindowShell) -> PopoverModel<NeverStatic, SpeedRow> {
+fn build_speed_model(m: &WindowShell) -> PopoverModel<NeverStatic, ValueRow> {
     let current = m.playback_view().state().speed;
     let nodes = SPEED_STEPS
         .iter()
@@ -338,12 +339,45 @@ fn build_speed_model(m: &WindowShell) -> PopoverModel<NeverStatic, SpeedRow> {
         .map(|(index, speed)| ScrollNode::Action {
             label: format!("{speed:.2}×").into(),
             action: PopoverAction::SetSpeed(speed),
-            row: SpeedRow {
+            row: ValueRow {
                 index,
                 active: (current - speed).abs() < 0.02,
             },
         })
         .collect();
+    PopoverModel::scroll_only(nodes)
+}
+
+fn build_photo_zoom_model(m: &WindowShell) -> PopoverModel<NeverStatic, ValueRow> {
+    let fit = m.photo_fits_window();
+    let mut nodes = vec![ScrollNode::Action {
+        label: m.ui_locale().pick("适应窗口", "Fit to Window").into(),
+        action: PopoverAction::FitImage,
+        row: ValueRow {
+            index: 0,
+            active: fit,
+        },
+    }];
+    let current = m.photo_pixel_scale(m.photo_backing_scale());
+    for percent in [25, 50, 100, 200, 400, 800] {
+        let scale = f64::from(percent) / 100.;
+        if m.photo_view_at_scale(scale).is_none() {
+            continue;
+        }
+        let label = if percent == 100 {
+            "100% · 1:1".to_owned()
+        } else {
+            format!("{percent}%")
+        };
+        nodes.push(ScrollNode::Action {
+            label: label.into(),
+            action: PopoverAction::SetPhotoScale(scale),
+            row: ValueRow {
+                index: nodes.len(),
+                active: !fit && current.is_some_and(|s| (s - scale).abs() < 1e-9),
+            },
+        });
+    }
     PopoverModel::scroll_only(nodes)
 }
 
@@ -540,7 +574,7 @@ pub(super) fn render_popover(
     let pop_scale = t.ui_scale.max(1.0);
 
     let base_pop_w: f32 = (match kind {
-        PopoverKind::Speed => 172.,
+        PopoverKind::Speed | PopoverKind::PhotoZoom => 172.,
         PopoverKind::Variants => 204.,
         PopoverKind::PlaybackMode => 216.,
         PopoverKind::PluginOverflow => 236.,
@@ -647,13 +681,10 @@ pub(super) fn render_popover(
                 kb,
             )
         }
-        PopoverKind::Speed => {
-            let speed_model = build_speed_model(m);
-            (
-                render_speed_popover(model, speed_model, t, cx).into_any_element(),
-                None,
-            )
-        }
+        PopoverKind::Speed | PopoverKind::PhotoZoom => (
+            render_value_popover(model, kind, t, cx).into_any_element(),
+            None,
+        ),
         PopoverKind::PlaybackMode => {
             let mode_model = build_playback_mode_model(m);
             (
@@ -800,6 +831,7 @@ impl WindowShell {
             PopoverKind::Subtitles => tracks::build_sub_model(self).entries(),
             PopoverKind::Audio => tracks::build_audio_model(self).entries(),
             PopoverKind::Speed => build_speed_model(self).entries(),
+            PopoverKind::PhotoZoom => build_photo_zoom_model(self).entries(),
             PopoverKind::PlaybackMode => build_playback_mode_model(self).entries(),
             PopoverKind::Variants => build_variants_model(self).entries(),
             PopoverKind::PluginOverflow => build_plugin_overflow_model(self, window).1.entries(),
@@ -856,6 +888,15 @@ impl WindowShell {
                 self.apply_playback_action(out, cx);
                 self.notify_ui(cx);
             }
+            PopoverAction::SetPhotoScale(scale) => {
+                self.dismiss_popover(cx);
+                if let Some(view) = self.photo_view_at_scale(scale) {
+                    let previous = self.active().image;
+                    self.active_mut().image = view;
+                    self.apply_image_change(previous, cx);
+                }
+                self.notify_ui(cx);
+            }
             PopoverAction::SetPlaybackMode(mode) => {
                 self.dismiss_popover(cx);
                 self.apply_playback_mode_selection(mode, Some(window), cx);
@@ -881,7 +922,11 @@ impl WindowShell {
             }
             PopoverAction::ToggleMute => self.toggle_mute(&ToggleMute, window, cx),
             PopoverAction::ToggleFavorite => self.toggle_favorite(&ToggleFavorite, window, cx),
-            PopoverAction::FitImage => self.fit_image(&FitImage, window, cx),
+            PopoverAction::FitImage => {
+                self.dismiss_popover(cx);
+                self.fit_image(&FitImage, window, cx);
+                self.notify_ui(cx);
+            }
             PopoverAction::ToggleImageSize => {
                 self.toggle_image_size(&ToggleImageSize, window, cx);
             }
@@ -1001,22 +1046,38 @@ impl WindowShell {
     }
 }
 
-fn render_speed_popover(
+fn render_value_popover(
     model: &Entity<WindowShell>,
-    speed_model: PopoverModel<NeverStatic, SpeedRow>,
+    kind: PopoverKind,
     t: ThemeTokens,
     cx: &App,
 ) -> impl IntoElement {
     let m = model.read(cx);
     let loc = m.ui_locale();
     let focused_ix = m.overlays.popover_index;
-    let speed_hint = m.paired_key_hint("speed_down", "speed_up");
-    let scroll_nodes = speed_model.into_render_parts(focused_ix).scroll;
+    let (values, title, hint, list_id, row_id) = if kind == PopoverKind::PhotoZoom {
+        (
+            build_photo_zoom_model(m),
+            loc.pick("缩放比例", "Photo Zoom"),
+            m.paired_key_hint("zoom_out", "zoom_in"),
+            "photo-zoom-list",
+            "photo-zoom-option",
+        )
+    } else {
+        (
+            build_speed_model(m),
+            loc.pick("播放速度", "Playback Speed"),
+            m.paired_key_hint("speed_down", "speed_up"),
+            "speed-list",
+            "speed-opt",
+        )
+    };
+    let scroll_nodes = values.into_render_parts(focused_ix).scroll;
     let rows = scroll_nodes.into_iter().map(|node| match node {
         RenderScrollNode::Action(item) => {
             let action = item.action;
             select_row(
-                ("speed-opt", item.row.index),
+                (row_id, item.row.index),
                 item.label,
                 None,
                 item.row.active,
@@ -1038,15 +1099,10 @@ fn render_speed_popover(
         .min_h(px(0.))
         .flex()
         .flex_col()
-        .child(popover_header(
-            loc.pick("播放速度", "Playback Speed"),
-            speed_hint,
-            t,
-            cx,
-        ))
+        .child(popover_header(title, hint, t, cx))
         .child(
             div()
-                .id("speed-list")
+                .id(list_id)
                 .w_full()
                 .flex_1()
                 .min_h(px(0.))
