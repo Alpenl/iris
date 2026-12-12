@@ -750,7 +750,7 @@ fn photo_gallery_and_export_share_local_order_and_freeze_the_selected_paths() {
     let [a, b, c] = ["a.jpg", "b.jpg", "other/a.jpg"].map(|name| dir.join(name));
     app.set_search_query("B.JPG".into());
     let snapshot = app.filtered_local_photos();
-    assert_eq!(snapshot, [b.clone()]);
+    assert_eq!(snapshot, std::slice::from_ref(&b));
     app.set_search_query(String::new());
     rate(&mut app, 4);
     for (uri, kind) in [
