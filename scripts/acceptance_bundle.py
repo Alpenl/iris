@@ -346,6 +346,23 @@ def _metric(row):
     return result
 
 
+def _photo_failure(sample, window_states):
+    # Users may attach older or externally collected receipts. Never export
+    # free-form exceptions, filenames, raw control responses or image pixels.
+    rows = sample["rows"]
+    last = rows[-1] if rows else {}
+    matched = last.get("path_match_after_failure", last.get("path_match"))
+    visibility = last.get("visibility_after_failure")
+    error = sample["error"]
+    category = error.split(" ", 1)[0] if isinstance(error, str) else ""
+    return dict(format=sample["format"], run=sample["run"], phase=sample["pass"], step=len(rows),
+                checks=len(last.get("checks", [])), captures=len(last.get("frames", [])),
+                path_match=matched if type(matched) is bool else None,
+                visibility=visibility if visibility in window_states else None,
+                error=category if category in {"TimeoutError", "AssertionError", "ValueError",
+                                              "RuntimeError", "OSError", "TimeoutExpired"} else "other")
+
+
 def _attachment(data, runs):
     """Only original benchmark receipts get their observer's own verify/compare logic."""
     if data.get("schema") == "iris.photo-bench/1":
@@ -394,7 +411,9 @@ def _attachment(data, runs):
                     state = row["checks"][-1]["state"]
                     _require(type(state.get("photo_native", False)) is bool, "Invalid native photo state")
         # Timing alone cannot distinguish full detail from a reduced fit-sized frame.
-        item.update(native=data["native"], smoke=data["smoke"], outputs=observer.quality(data))
+        item.update(native=data["native"], smoke=data["smoke"], outputs=observer.quality(data),
+                    window_policy=observer.window_policy(data),
+                    failed_samples=[_photo_failure(s, observer.WINDOW_STATES) for s in data["samples"] if "error" in s])
     return item
 
 
@@ -415,6 +434,7 @@ def _comparisons(runs):
                 item["reason"] = reason if reason in PHOTO_MISSING | {
                     "single observation", "incomplete capture", "different host or capture mechanism",
                     "different build profile or binary architecture", "different measurement tools",
+                    "different window visibility policy",
                     "different photo workload", "different window or screenshot dimensions",
                     "different host or Python", "different build profile", "different binary architecture",
                     "different harness", "different keyboard input mode", "different fixture",
@@ -432,6 +452,9 @@ def _verify_comparisons(report):
     for item in report["attachments"]:
         if item["kind"] in ("photo", "performance"):
             _require(DIGEST.fullmatch(item["receipt_sha256"]))
+            if item["kind"] == "photo":
+                _require(item["window_policy"] in ("focus-only", "focus-and-pin")
+                         and len(item["failed_samples"]) == item["failures"])
             grouped[item["kind"]].append(item)
     pairs = [(kind, runs) for kind, runs in grouped.items() if len(runs) > 1]
     for (kind, (before, after)), comparison in zip(pairs, report["performance"], strict=True):
@@ -445,7 +468,8 @@ def _verify_comparisons(report):
                 stats = ("p50", "p90", "p95", "maximum") if kind == "photo" else ("p50", "p95")
                 _require("reason" not in pair and min(old["n"], new["n"]) >= 2
                          and not (old.get("status") or new.get("status"))
-                         and not (kind == "photo" and (before["failures"] or after["failures"]))
+                         and not (kind == "photo" and (before["failures"] or after["failures"]
+                                                      or before["window_policy"] != after["window_policy"]))
                          and pair["delta"] == {k: new[k] - old[k] for k in stats}, "Invalid benchmark delta")
 
 
@@ -523,7 +547,15 @@ table{width:100%;border-collapse:collapse;font-size:90%}th,td{text-align:left;pa
                 parts.append(f'测量脚本提交 <code>{h(item["harness_commit"])}</code> · {state}<br>')
             parts.append(f'{h(item["runs"])} 轮 · 失败 {h(item["failures"])} 项</p>')
             if kind == "photo":
-                parts.append(f'<p>请求原生显示 {h(item["native"])} · 冒烟测试 {h(item["smoke"])}</p>')
+                parts.append(f'<p>请求原生显示 {h(item["native"])} · 冒烟测试 {h(item["smoke"])}'
+                             f' · 窗口策略 {h(item["window_policy"])}</p>')
+                for failure in item["failed_samples"]:
+                    match = {True: "匹配", False: "不匹配", None: "未确认"}[failure["path_match"]]
+                    parts.append(f'<p>{h(failure["format"])} · {h(failure["phase"])} · '
+                                 f'第 {h(failure["run"])} 轮 · 已尝试 {h(failure["step"])} 步 · '
+                                 f'{h(failure["error"])} · 最后一步查询 {h(failure["checks"])} 次，'
+                                 f'截图 {h(failure["captures"])} 张，路径{match}，'
+                                 f'窗口 {h(failure["visibility"] or "未确认")}</p>')
                 parts.append('<details><summary>照片源尺寸 → 解码尺寸与次数</summary>')
                 for size, count in item["outputs"].items():
                     parts.append(f'{h(size)}　{h(count)} 次<br>')

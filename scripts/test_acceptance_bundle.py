@@ -209,6 +209,43 @@ class BundleTests(unittest.TestCase):
                     bundle.write_bundle(self.root / "invalid.zip", report(), [self.file("false.json", after)])
                 self.assertNotIn("private-home", str(err.exception))
 
+    def test_photo_failures_keep_steps_and_window_policy_but_drop_free_text(self):
+        if __package__:
+            from . import test_bench_photo as fixtures
+        else:
+            import test_bench_photo as fixtures
+        session = fixtures.Receipts()
+        self.addCleanup(session.doCleanups)
+        session.setUp()
+        session.fault = "stale"
+        failed = session.capture("timeout", failed=True)
+        failed["samples"][0]["error"] = "TimeoutError /private-home/secret"
+        failed["receipt_sha256"] = performance.receipt_digest(failed)
+        session.fault = None
+        current = session.capture("current")
+        bundle.write_bundle(self.output, report(), [self.file("failed.json", failed), self.file("cur.json", current)])
+        result = bundle.verify_bundle(self.output)
+        item = result["attachments"][0]
+        self.assertEqual(item["window_policy"], "focus-and-pin")
+        self.assertEqual(len(item["failed_samples"]), 2)
+        failure = item["failed_samples"][0]
+        self.assertEqual(failure, dict(format="jpg", run=1, phase="response", step=1,
+                                       checks=len(failed["samples"][0]["rows"][0]["checks"]),
+                                       captures=5, path_match=True, visibility="occluded", error="TimeoutError"))
+        self.assertNotIn("private-home", json.dumps(result))
+        self.assertTrue(all(m["reason"] == "incomplete capture" for m in result["performance"][0]["metrics"].values()))
+        old = session.capture("old")
+        del old["window_policy"]
+        for sample in old["samples"]:
+            del sample["top_before"], sample["top_at_start"]
+        old["receipt_sha256"] = performance.receipt_digest(old)
+        output = self.root / "mixed.zip"
+        bundle.write_bundle(output, report(), [self.file("old.json", old), self.file("cur.json", current)])
+        mixed = bundle.verify_bundle(output)
+        self.assertEqual(mixed["attachments"][0]["window_policy"], "focus-only")
+        self.assertTrue(all(m["reason"] == "different window visibility policy"
+                            for m in mixed["performance"][0]["metrics"].values()))
+
     def test_checksum_and_resealed_false_summary_are_both_rejected(self):
         tampered = capture("a", 22)
         tampered["metrics"]["runtime.wall_ms"]["p50"] = 44

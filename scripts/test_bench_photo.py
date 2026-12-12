@@ -154,6 +154,8 @@ class FakeWindow:
                              photo_source_size=[w, 900], photo_output_size=[w // 2, 450],
                              photo_committed_index=self.current)
             line = "interaction " + json.dumps(state)
+        elif command == "window-visibility":
+            line = "window-visibility " + ("occluded" if self.fault == "stale" else "private control detail")
         elif command.startswith("photo-path-matches "):
             self.path_timeouts.append(self.timeout)
             expected = self.folder / self.cards[self.current]["file"]
@@ -292,6 +294,7 @@ class Receipts(unittest.TestCase):
                 row, = sample["rows"]
                 self.assertNotIn("path_match", row)
                 self.assertNotIn("path_ms", row)
+                self.assertEqual(row["visibility_after_failure"], "occluded" if fault == "stale" else None)
                 self.assertIs(row["path_match_after_failure"], True if fault == "stale" else None)
                 self.assertEqual(window.path_timeouts, [1.0])
                 self.assertEqual(window.timeout, bench.TIMEOUT)

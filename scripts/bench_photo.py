@@ -42,7 +42,7 @@ WINDOW_POLICY = "focus-and-pin"
 COUNTERS = ("photo_cache_bytes", "photo_cache_hits", "photo_cache_misses",
             "photo_cancelled", "photo_discarded", "photo_evicted")
 STATE_KEYS = ("media_ready", "photo_target_index", "photo_committed_index", "photo_ready_index",
-              "photo_stage", "photo_generation", "photo_thumbnails", "photo_native",
+              "photo_stage", "photo_generation", "photo_viewport_scene", "photo_thumbnails", "photo_native",
               "photo_upgrading", "photo_source_size", "photo_output_size", *COUNTERS)
 TIMEOUT = 45
 PREFIX = "[iris/control] "
@@ -257,6 +257,23 @@ def path_matches(session, path, state):
     return frames.normalized_media_path(current) == frames.normalized_media_path(path) if current else None
 
 
+WINDOW_STATES = ("visible", "occluded", "shown", "hidden", "minimized", "missing")
+
+
+def failed_frame_visibility(session):
+    """Sample the failing window before any blocking player query, without bringing it to the front."""
+    timeout = session.timeout
+    try:
+        session.timeout = min(timeout, 1.0)
+        state = UI["reply"](session, "window-visibility")
+        return state if state in WINDOW_STATES else None
+    except CAPTURE_ERRORS:
+        # Older builds may not expose the window state.
+        return None
+    finally:
+        session.timeout = timeout
+
+
 def failed_frame_path(session, row, path):
     """One bounded observation after a failed wait, never a successful timing witness."""
     if not row["checks"] or not row["checks"][-1]["state"]["media_ready"]:
@@ -351,6 +368,7 @@ def exercise(session, folder, manifest, sample, smoke, native):
         try:
             wait_for_frame(session, row, card, start, sample["pass"])
         except CAPTURE_ERRORS:
+            row["visibility_after_failure"] = failed_frame_visibility(session)
             row["path_match_after_failure"] = failed_frame_path(session, row, path)
             raise
         witness(session, row, path, start)
@@ -580,7 +598,10 @@ def failure_details(sample):
     first_size = shots[0].get("size") if shots else None
     last_size = shots[-1].get("size") if shots else None
     path_key = "path_match_after_failure" if "path_match_after_failure" in row else "path_match"
-    return (f"{path_key}={row.get(path_key)}, video={last.get('size')}, "
+    state = last.get("state", {})
+    return (f"generation={state.get('photo_generation')}, viewport_scene={state.get('photo_viewport_scene')}, "
+            f"visibility={row.get('visibility_after_failure')}, {path_key}={row.get(path_key)}, "
+            f"video={last.get('size')}, "
             f"renders(first ready → last)={ready.get('renders')} → {last.get('renders')}, "
             f"captures={len(shots)}, size={first_size} → {last_size}")
 

@@ -470,6 +470,10 @@ pub(in crate::ui) struct RenderThrottleState {
     last_cache_tick: Instant,
     last_bar_tick: Instant,
     render_count: Cell<u64>,
+    /// Last GPUI scene's generation and whether it left the media surface exposed.
+    /// This records the scene decision, not a presentation acknowledgment.
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) viewport_scene: Cell<Option<(u64, bool)>>,
 }
 
 impl RenderThrottleState {
@@ -481,6 +485,8 @@ impl RenderThrottleState {
             last_cache_tick: now,
             last_bar_tick: now,
             render_count: Cell::new(0),
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            viewport_scene: Cell::new(None),
         }
     }
 
@@ -491,6 +497,8 @@ impl RenderThrottleState {
     }
 
     pub(in crate::ui) fn record_render(&self) {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        self.viewport_scene.set(None);
         self.render_count
             .set(self.render_count.get().saturating_add(1));
     }

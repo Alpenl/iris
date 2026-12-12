@@ -927,6 +927,11 @@ pub(in crate::ui) fn render_viewport(
         && !media_failed
         && session.state().loaded
         && matches!(kind, Some(Kind::Video | Kind::Photo));
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    m.chrome
+        .render
+        .viewport_scene
+        .set(Some((m.playback().load_generation(), has_visual_surface)));
     let is_visual_zoomed =
         !media_failed && matches!(kind, Some(Kind::Photo | Kind::Video)) && m.image_can_pan();
     let panning = vp.drag_origin.is_some();

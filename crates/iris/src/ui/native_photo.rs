@@ -643,13 +643,18 @@ impl WindowShell {
             .sum();
         format!(
             concat!(
-                "\"photo_generation\":{},\"photo_target_index\":{},\"photo_committed_index\":{},",
+                "\"photo_viewport_scene\":{},\"photo_generation\":{},",
+                "\"photo_target_index\":{},\"photo_committed_index\":{},",
                 "\"photo_ready_index\":{},\"photo_native\":{},\"photo_stage\":\"{}\",",
                 "\"photo_upgrading\":{},\"photo_source_size\":{},\"photo_output_size\":{},",
                 "\"photo_cache_bytes\":{},\"photo_cache_hits\":{},\"photo_cache_misses\":{},",
                 "\"photo_comparing\":{},\"photo_keep_view\":{},\"photo_peek\":{},",
                 "\"photo_view\":[{},{},{}],\"photo_reference_size\":{},",
                 "\"photo_cancelled\":{},\"photo_discarded\":{},\"photo_evicted\":{}"
+            ),
+            self.chrome.render.viewport_scene.get().map_or_else(
+                || "null".to_owned(),
+                |(generation, exposed)| format!("[{generation},{exposed}]"),
             ),
             self.playback().load_generation(),
             scalar(selection),
