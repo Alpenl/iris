@@ -29,6 +29,7 @@ def libtest(*names, code=0):
 
 class Commands(unittest.TestCase):
     def setUp(self):
+        self.space = self.enterContext(patch.object(dev.dev_disk, "check_build_space"))
         self.out = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.enterContext(contextlib.redirect_stderr(io.StringIO()))
 
@@ -69,7 +70,7 @@ class Commands(unittest.TestCase):
         git("config", "user.name", "Fixture")
         git("config", "user.email", "fixture@example.invalid")
         (root / "scripts").mkdir()
-        for name in ("dev.py", "ci-changes.py", "rust_tests.py", "run_evidence.py", "build-official-plugins.py"):
+        for name in ("dev.py", "dev_disk.py", "ci-changes.py", "rust_tests.py", "run_evidence.py", "build-official-plugins.py"):
             shutil.copyfile(SCRIPTS / name, root / "scripts" / name)
         git("add", ".")
         git("commit", "-qm", "base")
@@ -98,6 +99,21 @@ class Commands(unittest.TestCase):
             self.assertEqual(run.call_count, 2)
             self.assertIn("scripts/check-project.py", run.call_args.args[0])
 
+    def test_no_cargo_on_space_preflight_failure_and_previews_are_read_only(self):
+        self.space.side_effect = ValueError("low disk")
+        with patch.object(subprocess, "run") as run:
+            self.assertEqual(dev.main(["test", "photo", "--dry-run"]), 0)
+            self.space.assert_not_called()
+            self.assertEqual(dev.main(["test", "photo"]), 1)
+            self.space.assert_called_once_with(dev.ROOT)
+            run.assert_not_called()
+        with patch.object(dev.dev_disk, "execute", return_value=0) as execute:
+            for args in (["disk"], ["clean"], ["clean", "--dry-run"], ["clean", "--apply"]):
+                self.assertEqual(dev.main(args), 0)
+                options, root = execute.call_args.args
+                self.assertEqual(root, dev.ROOT)
+                self.assertEqual(getattr(options, "apply", False), "--apply" in args)
+
     def test_playback_rejects_empty_filters_partial_coverage_and_failing_processes(self):
         core = libtest("player::machine::tests::coalesce", "store::folder_skip::tests::folder_skip_roundtrip")
         model = "model::tests::folder_skip_isolated"
@@ -123,11 +139,13 @@ class Commands(unittest.TestCase):
     def test_photo_requires_every_group_and_only_runs_rust_harnesses(self):
         groups = [
             ["photo::exif::tests::orientation", "geometry::tests::zoom",
+             "player::prepare::tests::native_photo_identity",
              "player::machine::tests::photo_load", "player::tests::photo_restart",
              "keymap::tests::photo_rating_bindings", "keymap::tests::builtin_schemes_have_zero_conflicts_test"],
             ["catalog::tests::photo_navigation", "catalog::tests::filmstrip_edges",
              "catalog::photo_prefetch::tests::priority", "playback::slideshow::tests::toggle",
              "playback::tests::photo_transform", "model::tests::photo_navigation_preserves_rating",
+             "model::tests::photo_edits::photo_history",
              "plugins::tests::late_decode_cannot_claim_media_opened_during_the_next_prepare"],
             ["ui::state::tests::filmstrip_clear", "ui::contract_tests::thumb_cache_lru",
              "ui::contract_tests::photo_ratings", "ui::viewport::tests::photo_zoom",

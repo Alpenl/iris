@@ -14,6 +14,7 @@ import tomllib
 
 sys.dont_write_bytecode = True
 
+import dev_disk
 from run_evidence import host, source_state
 from rust_tests import LIBTEST_FORMAT, configure_mpv_env, passed_tests
 
@@ -28,11 +29,12 @@ TEST_GROUPS = {
     ],
     "photo": [
         ("iris-core", ["--lib"], ["photo::", "geometry::tests::", "player::machine::tests::photo_",
+                                  "player::prepare::tests::native_photo_",
                                   "player::tests::photo_", "keymap::tests::photo_rating_",
                                   "keymap::tests::builtin_schemes_have_zero_conflicts_"]),
         ("iris-app", ["--lib"], ["catalog::tests::photo_", "catalog::tests::filmstrip_",
                                  "catalog::photo_prefetch::tests::", "playback::slideshow::tests::",
-                                 "playback::tests::photo_", "model::tests::photo_",
+                                 "playback::tests::photo_", "model::tests::photo_", "model::tests::photo_edits::",
                                  "plugins::tests::late_decode_cannot_claim_media_opened_"]),
         ("iris", ["--bin", "iris"], ["ui::state::tests::filmstrip_", "ui::contract_tests::thumb_cache_",
                                      "ui::contract_tests::photo_", "ui::viewport::tests::",
@@ -136,6 +138,8 @@ def check(base: str | None, dry_run: bool) -> int:
     # check-project already verifies the checked-in official Wasm and runs every offline Python suite.
     commands = [[*PYTHON, "scripts/check-project.py"]]
     if full:
+        if not dry_run:
+            dev_disk.check_build_space(ROOT)
         commands.extend([
             ["cargo", "fmt", "--all", "--", "--check"],
             ["cargo", "test", "--locked", "--workspace"],
@@ -150,6 +154,8 @@ def check(base: str | None, dry_run: bool) -> int:
 
 
 def focused_tests(scope: str, dry_run: bool) -> int:
+    if not dry_run:
+        dev_disk.check_build_space(ROOT)
     for crate, target, filters in TEST_GROUPS[scope]:
         command = ["cargo", "test", "--locked", "-p", crate, *target, "--", *filters, "--test-threads=1", *LIBTEST_FORMAT]
         if "--test" in target:
@@ -169,8 +175,10 @@ def focused_tests(scope: str, dry_run: bool) -> int:
             if not policy:
                 raise ValueError("no passing folder skip playback policy tests")
             names -= policy  # Also require ordinary playback coverage.
+        # One nested suite cannot also satisfy its more general parent.
+        covered = {max((p for p in filters if name.startswith(p)), key=len, default=None) for name in names}
         for prefix in filters:
-            if not any(name.startswith(prefix) for name in names):
+            if prefix not in covered:
                 raise ValueError(f"no passing test for {crate} {prefix}")
     return 0
 
@@ -178,6 +186,7 @@ def focused_tests(scope: str, dry_run: bool) -> int:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="action", required=True)
+    dev_disk.register(commands)
     commands.add_parser("doctor", help="Check local prerequisites without building or installing")
     checks = commands.add_parser("check", help="Select local gates using the Checks path policy")
     checks.add_argument("--base", help="Include changes between the named local revision and HEAD")
@@ -197,6 +206,8 @@ def main(argv=None) -> int:
     compare.add_argument("options", nargs=argparse.REMAINDER, help="Additional performance.py options, e.g. --results-dir")
     args = parser.parse_args(argv)
     try:
+        if args.action in ("disk", "clean"):
+            return dev_disk.execute(args, ROOT)
         if args.action == "doctor":
             return doctor()
         if args.action == "check":

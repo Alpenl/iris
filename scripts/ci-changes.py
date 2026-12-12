@@ -32,6 +32,7 @@ SCRIPT_INPUTS = {
     "docs/TESTING.md",
     "scripts/benchmark-plugin-v2.py",
     "scripts/performance.py",
+    "scripts/dev_disk.py",
     "scripts/test-folder-skips.py",
     "scripts/test-photo-mode.py",
     "scripts/check-project.py",
