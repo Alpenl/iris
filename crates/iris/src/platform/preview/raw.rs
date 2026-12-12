@@ -114,7 +114,7 @@ impl<R: Read + Seek> Tiff<R> {
         }
         let body = self.read(pos.checked_add(2)?, 12 * count + 4)?;
         let mut dir = Directory::new();
-        for rec in body.chunks_exact(12) {
+        for rec in body.as_chunks::<12>().0 {
             let key = self.short(rec);
             let tag = Tag {
                 ty: self.short(&rec[2..]),
