@@ -10,6 +10,11 @@ All notable changes to Iris are documented in this file.
 
 ### Fixed
 
+- Saved large queues without truncation and preserved independent Play Next insertions across windows. Queue files and local playlists now allow 10,000 items and 8 MiB. Unsaved changes show a warning, and folder scans started before a privacy change cannot append into the new session.
+- Continued reading short HTTP 206 responses from plugin media sources when more data remains.
+- Added a confirmation step to recover supported sections of v0.0.11 backups while preserving current custom presets.
+- Restored the previous macOS app when the replacement cannot be installed or macOS rejects its launch.
+
 - Grouped the blue always-on-top button with the native macOS window controls in both standard and frameless windows. The four buttons reveal their symbols together.
 - Kept media details and the close button below the top controls during hover ([#245](https://github.com/Alpenl/iris/issues/245)). The frameless sidebar hint now appears only when the sidebar is hidden.
 - Restored the previous queue on leaving privacy mode. Pending imports, playback progress, and cached previews now respect privacy changes across windows.
