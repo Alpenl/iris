@@ -423,7 +423,8 @@ fn photo_comparison_cannot_leave_the_local_album_in_a_mixed_queue() {
             false,
         ),
     ] {
-        let (mut app, _, _, _) = build_test_app_model(&dir, Rc::default());
+        let profile = TempAppDir::new("photo-compare-profile");
+        let (mut app, _, _, _) = build_test_app_model(&profile, Rc::default());
         app.playback.session_mut().kind = Some(Kind::Photo);
         app.playback.session_mut().local_path = Some(path.clone());
         assert!(app.push_queue_item(QueueItem::new(current.clone(), "a", Kind::Photo)));
