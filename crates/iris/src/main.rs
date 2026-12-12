@@ -310,6 +310,8 @@ fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
         .detach();
         cx.on_app_quit(|cx| {
             ui::WindowManager::shutdown_all_for_quit(cx);
+            // AppKit may terminate without returning from Application::run.
+            logging::shutdown();
             async {}
         })
         .detach();
