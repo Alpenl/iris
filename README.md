@@ -16,7 +16,7 @@
 Iris is a desktop media player for macOS and Windows. Playback is handled by [libmpv](https://mpv.io), the UI is written in Rust with [GPUI](https://www.gpui.rs), and decoding and color management stay in a native video layer. A sandboxed WebAssembly plugin system adds remote storage, UI customization and viewport overlays without touching the core.
 
 > [!WARNING]
-> Iris is in early development (**v0.0.28** — see [CHANGELOG.md](CHANGELOG.md)). Expect breaking changes. No signed or notarized release builds are published yet.
+> Iris is in early development. Check the [changelog](CHANGELOG.md) for release history and unreleased changes. Expect breaking changes.
 
 ## Table of contents
 
@@ -52,20 +52,23 @@ Iris is a desktop media player for macOS and Windows. Playback is handled by [li
 
 ### Library and remote sources
 
-- One sidebar with four reorderable views: **Catalog**, **Sources**, **Queue** and **Plugins**.
-- The play queue is separate from browsing and persists fail-closed to `queue.json`; supports local `.m3u/.m3u8` playlist import/export and personal `TimeMarker` editing, Markdown/FFmetadata export, and Command Palette quick-jump.
+- Press `Tab` to open the sidebar. **Playlist** shows what’s playing and the queue. **Browse** shows recent items and locations, including plugin sources. Drag the edge to resize the sidebar or change its side in Settings.
+- Queue items across folders and remote sources, or import and export local `.m3u` and `.m3u8` playlists. Each window has its own live queue. Iris saves changes to a shared `queue.json` for the next launch.
+- Edit personal time markers, export them as Markdown or FFmetadata, and jump to them from the Command Palette.
 - Location bookmarks, plus a fast scanner for slow SMB/UNC shares that avoids `stat` storms.
 - Built-in WebDAV source (`iris.webdav`): multiple servers, no OS mount needed, external subtitles, and credentials kept in the system keychain.
 - HTTP(S) streams go through a host-side session forwarder that sends credentials only to the source they belong to.
 
 ### Customization
 
-- **Declarative Toolbar & Shell Layout (`layout.json`).** Reorder, add, group, or remove controls across the titlebar and media/fullscreen docks using built-in templates (**Iris**, **IINA Floating**, **PotPlayer Dual-Row**, **Minimal**) or the visual **Settings → Toolbar & Layout** editor, with responsive overflow priority and adaptive Popover anchoring.
-- **Theme v2 & Safe SVG Icon Packs.** Built-in light and dark palettes, custom UI/mono fonts, 85%–135% scaling, and zero-code theme packages with validated static SVG icon overrides — while keeping security dialogs on native high-contrast styling.
+- In **Settings → Appearance → Theme & Fonts**, pair a **Standard** or **Frameless** window with **Bottom Bar**, **Floating**, or **Dual Row** controls. In Frameless mode, drag the picture to move the window and move the pointer to the top edge to reveal window controls.
+- On macOS the blue button beside the three native window controls toggles always on top in both modes. Hover over the group to reveal the symbols. A dark inner ring marks a pinned window.
+- Choose a light or dark palette, custom fonts, and a UI size (**Small**, **Standard**, **Large**, or **Extra large**). Theme packages can also supply validated SVG icons.
 - **Bilingual UI (`简体中文` / `English`).** Follow OS locale or live-switch in Settings across UI chrome, settings, and native menus.
-- **Workspace presets.** Five built-in presets (Default, Cinema, Review, Listening, Mini Player) and user-defined ones. Switching presets never overwrites your personal baseline in `settings.conf`, and each switch reverts the previous preset's changes.
+- **Settings → Appearance → Presets** includes **Default**, **Cinema**, **Study**, and **Compact**. Save your own presets and switch between them with `Alt+W`. Choose **Default** to return to your personal settings.
 - **Keymaps & Mouse Mapping.** Four built-in schemes (Iris, mpv, PotPlayer, IINA), live search, per-action recording/unbinding, conflict override/locate, JSON import/export, and configurable mouse button / modifier-wheel gestures. Single-key shortcuts are suppressed while you type in text fields.
-- **Portable Config Backup & Restore.** Export or restore `settings.conf`, custom presets, `layout.json`, `keymap.json`, and optional bookmarks (`ProfileBundle`, `<= 2 MiB`) via file or clipboard — strictly excluding credentials, plugin secrets, watch history, and queue data, and refusing writes fail-closed if any target config file is write-blocked.
+- **Settings → General → Data & Backup** exports or restores settings, keyboard shortcuts, custom presets, and optional bookmarks via a file or the clipboard (up to 2 MiB). Backups exclude credentials, plugin secrets, history, annotations, and the queue. Iris stops the restore if any target is write-protected.
+  - Older backups containing `custom_presets` or `shell_layout` fail validation. Keep the original. If your older version supports selecting sections, export only settings, shortcuts, and bookmarks and recreate the presets in Iris.
 
 ## Platform support
 
@@ -121,7 +124,10 @@ The list below is the default Iris scheme. You can switch to the mpv or PotPlaye
 | `⌘U` / `Ctrl+U` | Open network stream |
 | `⌘F` / `Ctrl+F` | Search the current catalog |
 | `⌘R` / `Ctrl+R` | Refresh the current catalog or remote source |
-| `⌘,` / `Ctrl+,` | Settings |
+| `⌘,` / `Ctrl+,` | Settings (General, Appearance, Playback, Subtitles & Audio, Shortcuts, Plugins, About) |
+| `⌘⇧B` / `Ctrl+Shift+B` | Switch between Standard and Frameless |
+| `⌘` or `Ctrl` with `=`, `-`, or `0` | Increase, decrease, or reset UI size |
+| `⌘⇧N` / `Ctrl+Shift+N` | Toggle privacy mode |
 | `Alt+W` | Cycle workspace presets |
 | `Tab` | Toggle sidebar |
 | `F` / double-click | Toggle fullscreen |
@@ -149,7 +155,7 @@ The list below is the default Iris scheme. You can switch to the mpv or PotPlaye
 Plugins are WebAssembly modules that run in a [Wasmtime](https://wasmtime.dev) sandbox against the headless `iris-api` protocol (`protocol: 2`, `ABI: 2`, `PLUGIN_API_VERSION = "0.0.1"`). Within the permissions a user grants, a plugin can:
 
 - Add multi-instance data sources and remote search.
-- Restyle the UI (colors, corner radius, bar heights) or hide the title bar for a cinema-style window. The host always keeps recovery paths available.
+- Restyle the UI with themes or offer a workspace preset that changes the window frame and controls.
 - Mount declarative widgets in the sidebar or in dialogs.
 - Draw interactive vector HUDs over the viewport. There are 7 overlay node types.
 - Write structured logs, which the host rate-limits and redacts.
@@ -160,7 +166,9 @@ To write a plugin, start from the [plugin docs](https://iris-plugins.github.io/i
 
 ## Data and privacy
 
-Iris never writes to your local or remote media. All personal data lives in the platform's application data directory:
+Privacy mode (`⌘⇧N` / `Ctrl+Shift+N`) hides recent items and pauses history and progress recording. Leaving privacy mode restores the previous queue and discards temporary edits. Iris resumes recording progress when you open media again outside privacy mode.
+
+Iris reads your media without modifying it. It stores preferences, playback data, and logs in the following locations.
 
 | | Data | Credentials | Log |
 |---|---|---|---|
@@ -174,7 +182,6 @@ Iris never writes to your local or remote media. All personal data lives in the 
 |---|---|
 | `settings.conf` | Personal baseline preferences and the active preset ID (fail-closed) |
 | `presets.json` | User-defined workspace presets (fail-closed) |
-| `layout.json` | Custom declarative toolbar and shell slot layout overrides (fail-closed) |
 | `keymap.json` | Keymap scheme and custom bindings (fail-closed) |
 | `locations.json` | Location bookmarks (fail-closed) |
 | `queue.json` | Persistent play queue (fail-closed) |
@@ -223,7 +230,7 @@ Dependencies point one way: `iris` → `iris-app` → `iris-plugin-host` → `ir
 
 | Document | Description |
 |---|---|
-| [Changelog](CHANGELOG.md) | Release and continuous development history (`v0.0.7`–`v0.0.28`) |
+| [Changelog](CHANGELOG.md) | Release history and unreleased changes |
 | [Architecture](docs/ARCHITECTURE.md) | Crate boundaries, rendering stack, data flow |
 | [Plugin Development Guide](docs/PLUGINS.md) | Writing and packaging plugins |
 | [Plugin API 0.0.1 Migration](docs/PLUGIN_API_0_0_1_MIGRATION.md) | `api_version: "0.0.1"`, single-preset schema, version decoupling & `iris-plugins` org migration |
