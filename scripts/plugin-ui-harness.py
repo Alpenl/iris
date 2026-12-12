@@ -1953,8 +1953,19 @@ class IrisHarnessSession:
     def __enter__(self) -> IrisHarnessSession:
         return self
 
-    def __exit__(self, *_: object) -> None:
+    def __exit__(self, exc_type: object, *_: object) -> None:
         self.close()
+        # A surface initialization failure can quit GPUI with exit code zero
+        # before the next control reply. Never copy arbitrary stderr to CI.
+        if exc_type is not None:
+            for marker in (
+                "CGLChoosePixelFormat failed", "CGLCreateContext failed",
+                "could not activate the video CGL context", "creating mpv render context",
+                "video surface failed", "opening initial window",
+            ):
+                if any(marker in line for line in self.stderr_tail):
+                    print(f"Iris startup diagnostic: {marker}", file=sys.stderr)
+                    break
 
 
 # ---------------------------------------------------------------------------
