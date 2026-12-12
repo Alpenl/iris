@@ -4000,6 +4000,23 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                 cp_after = json.loads((dist_out / "package-checkpoint.json").read_text(encoding="utf-8"))
                 self.assertNotIn("official_plugins_deferred", cp_after)
 
+                # The resume checkpoint protects the payload, not a loose smoke receipt.
+                stage = dist_out / "stage"
+                payload = stage / "Iris.app"
+                payload.mkdir(parents=True)
+                (payload / "iris").write_bytes(b"staged")
+                cp_after.update(payload=package.tree_hashes(stage), manifest={})
+                package.save_checkpoint(dist_out / "package-checkpoint.json", cp_after)
+                (dist_out / "plugin-runtime-check.json").write_text('{"status":"ok"}', encoding="utf-8")
+                with (patch.dict(os.environ, {k: "fixture" for k in package.SIGNING_ENV[3:5]}),
+                      patch.object(package, "check_plugin_runtime", side_effect=RuntimeError("smoke failed")) as smoke,
+                      self.assertRaisesRegex(RuntimeError, "smoke failed")):
+                    invoke([
+                        "package.py", "--sdk", str(sdk_dir), "--output", str(dist_out),
+                        "--version", "0.0.14", "--mode", "release", "--resume", "--package-only",
+                    ])
+                smoke.assert_called_once_with(payload, False, dist_out)
+
     def test_run_workspace_v2_tests_overlaps_iris_build_and_fails_closed(self):
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory).resolve()
