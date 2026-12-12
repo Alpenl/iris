@@ -1,0 +1,440 @@
+//! The UI publishes the latest complete view. The existing D3D worker owns all GPU objects.
+
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+use anyhow::{Result, anyhow, ensure};
+use futures::channel::mpsc::UnboundedSender;
+use iris_core::geometry::{OrientationTransform, RectF64};
+use windows::Win32::{
+    Foundation::POINT,
+    Graphics::{
+        Direct3D11::{D3D11_BOX, D3D11_TEXTURE2D_DESC, ID3D11Texture2D},
+        DirectComposition::{
+            DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR, DCOMPOSITION_BORDER_MODE_HARD,
+            IDCompositionClip, IDCompositionSurface, IDCompositionTransform,
+        },
+        Dxgi::{
+            Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM},
+            IDXGISurface,
+        },
+    },
+    UI::ColorSystem::{GetStandardColorSpaceProfileW, LCS_sRGB},
+};
+use windows::core::{IUnknown, Interface, PCWSTR, PWSTR};
+
+use super::{
+    Layout, Renderer, VideoReset, client_pixel_size, is_device_lost, physical_rect,
+    skip_render_update,
+};
+use crate::platform::PhotoPixels;
+use crate::video::PhotoPlane;
+
+#[derive(Default)]
+pub(super) struct Requests {
+    planes: Arc<[PhotoPlane]>,
+    // No ownership of a failed decode. A different image can immediately try again.
+    failed: Vec<Weak<PhotoPixels>>,
+}
+
+impl Requests {
+    pub(super) fn update(&mut self, requested: &[PhotoPlane]) -> (bool, bool) {
+        let rejected = !requested.is_empty()
+            && self.failed.len() == requested.len()
+            && self
+                .failed
+                .iter()
+                .zip(requested)
+                .all(|(old, plane)| old.as_ptr() == Arc::as_ptr(&plane.pixels));
+        let accepted = !rejected
+            && requested.len() <= 2
+            && requested
+                .iter()
+                .all(|p| !p.rect.is_empty() && !p.clip.is_empty());
+        let next = if accepted { requested } else { &[] };
+        let changed = self.planes.as_ref() != next;
+        if changed {
+            self.planes = Arc::from(next);
+            if !next.is_empty() {
+                self.failed.clear();
+            }
+        }
+        (accepted, changed)
+    }
+
+    fn reject(&mut self, request: &Arc<[PhotoPlane]>) -> bool {
+        if !Arc::ptr_eq(request, &self.planes) {
+            return false;
+        }
+        self.failed = request
+            .iter()
+            .map(|plane| Arc::downgrade(&plane.pixels))
+            .collect();
+        self.planes = Arc::default();
+        true
+    }
+}
+
+/// The native layer has an sRGB output. Leave custom monitor conversions to mpv.
+pub(super) fn supports_display(profile: Option<&str>) -> bool {
+    let Some(path) = profile else { return false };
+    if path.is_empty() {
+        return true;
+    }
+    let mut buffer = [0u16; 1024];
+    let mut bytes = std::mem::size_of_val(&buffer) as u32;
+    // SAFETY: The destination is sized in bytes and lives through this synchronous call.
+    let ok = unsafe {
+        GetStandardColorSpaceProfileW(
+            PCWSTR::null(),
+            LCS_sRGB.0 as u32,
+            Some(PWSTR(buffer.as_mut_ptr())),
+            &mut bytes,
+        )
+    };
+    ok.as_bool()
+        && buffer.iter().position(|v| *v == 0).is_some_and(|n| {
+            String::from_utf16(&buffer[..n])
+                .is_ok_and(|standard| standard.eq_ignore_ascii_case(path))
+        })
+}
+
+pub(super) struct Scene {
+    request: Weak<[PhotoPlane]>,
+    rect: [f64; 4],
+    scale: f64,
+    uploads: Vec<(Weak<PhotoPixels>, IDCompositionSurface)>,
+}
+
+/// DComp multiplies a row vector by a 3×2 matrix. Map the origin and both basis
+/// vectors through EXIF first, then through the user transform in display space.
+fn matrix(
+    size: (u32, u32),
+    exif: OrientationTransform,
+    user: OrientationTransform,
+    rect: RectF64,
+    scale: f64,
+) -> Option<[[f32; 2]; 3]> {
+    if size.0 == 0 || size.1 == 0 || rect.is_empty() || !scale.is_finite() || scale <= 0. {
+        return None;
+    }
+    let map = |u, v| {
+        let [x, y] = exif.map_source_norm(u, v);
+        let [x, y] = user.map_source_norm(x, y);
+        [(rect.x + x * rect.w) * scale, (rect.y + y * rect.h) * scale]
+    };
+    let origin = map(0., 0.);
+    let axis =
+        |pt: [f64; 2], n: u32| std::array::from_fn(|i| ((pt[i] - origin[i]) / f64::from(n)) as f32);
+    let result = [
+        axis(map(1., 0.), size.0),
+        axis(map(0., 1.), size.1),
+        origin.map(|v| v as f32),
+    ];
+    result
+        .iter()
+        .flatten()
+        .all(|v| v.is_finite())
+        .then_some(result)
+}
+
+fn clip_bounds(clip: RectF64, size: (u32, u32), scale: f64) -> Option<[f32; 4]> {
+    // Adjacent panes must snap their shared edge to the same device pixel.
+    let snap = |value: f64, limit: u32| (value * scale).round().clamp(0., f64::from(limit)) as f32;
+    let bounds = [
+        snap(clip.x, size.0),
+        snap(clip.y, size.1),
+        snap(clip.x + clip.w, size.0),
+        snap(clip.y + clip.h, size.1),
+    ];
+    (bounds[0] < bounds[2] && bounds[1] < bounds[3]).then_some(bounds)
+}
+
+impl Renderer {
+    fn upload(&self, pixels: &Arc<PhotoPixels>) -> Result<IDCompositionSurface> {
+        if let Some(scene) = &self.photos
+            && let Some((_, surface)) = scene
+                .uploads
+                .iter()
+                .find(|(old, _)| old.as_ptr() == Arc::as_ptr(pixels))
+        {
+            return Ok(surface.clone());
+        }
+        let (w, h) = pixels.storage_size();
+        ensure!(
+            (1..=8192).contains(&w) && (1..=8192).contains(&h),
+            "invalid photo dimensions"
+        );
+        let pitch = w * 4;
+        ensure!(
+            pixels.bgra.len() == (pitch * h) as usize,
+            "invalid photo stride"
+        );
+        // SAFETY: The worker is the only user of the immediate context. BeginDraw may
+        // return an atlas offset rather than an origin-aligned texture. Validate both
+        // axes before passing D3D the tightly packed premultiplied BGRA allocation.
+        unsafe {
+            let surface = self.comp.CreateSurface(
+                w,
+                h,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_ALPHA_MODE_PREMULTIPLIED,
+            )?;
+            let mut offset = POINT::default();
+            let dest: IDXGISurface = surface.BeginDraw(None, &mut offset)?;
+            let write = (|| -> Result<()> {
+                let texture: ID3D11Texture2D = dest.cast()?;
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                texture.GetDesc(&mut desc);
+                let left = u32::try_from(offset.x)?;
+                let top = u32::try_from(offset.y)?;
+                ensure!(
+                    left + w <= desc.Width
+                        && top + h <= desc.Height
+                        && desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM,
+                    "invalid photo surface region"
+                );
+                let region = D3D11_BOX {
+                    left,
+                    top,
+                    front: 0,
+                    right: left + w,
+                    bottom: top + h,
+                    back: 1,
+                };
+                self._context.UpdateSubresource(
+                    &texture,
+                    0,
+                    Some(&region),
+                    pixels.bgra.as_ptr().cast(),
+                    pitch,
+                    0,
+                );
+                self._device.GetDeviceRemovedReason()?;
+                Ok(())
+            })();
+            drop(dest);
+            let end = surface.EndDraw();
+            write?;
+            end?;
+            Ok(surface)
+        }
+    }
+
+    fn compose(
+        &mut self,
+        layout: Layout,
+        pending: &Mutex<Requests>,
+        planes: &Arc<[PhotoPlane]>,
+    ) -> Result<()> {
+        let request = Arc::downgrade(planes);
+        if self.photos.as_ref().is_some_and(|s| {
+            s.request.ptr_eq(&request) && s.rect == layout.rect && s.scale == layout.scale
+        }) {
+            return Ok(());
+        }
+        let (ox, oy, viewport) =
+            physical_rect(layout.rect, layout.scale, client_pixel_size(self.hwnd));
+        let mut uploads = Vec::with_capacity(planes.len());
+        // SAFETY: Build a detached visual tree first. All resources belong to this DComp
+        // device and stay on this thread. No partially built pane can obscure playback.
+        unsafe {
+            let group = self.comp.CreateVisual()?;
+            for plane in planes.iter() {
+                let [left, top, right, bottom] = clip_bounds(plane.clip, viewport, layout.scale)
+                    .ok_or_else(|| anyhow!("empty photo clip"))?;
+                let values = matrix(
+                    plane.pixels.storage_size(),
+                    plane.pixels.exif,
+                    plane.orientation,
+                    plane.rect,
+                    layout.scale,
+                )
+                .ok_or_else(|| anyhow!("invalid photo transform"))?;
+                let surface = self.upload(&plane.pixels)?;
+                let clip = self.comp.CreateRectangleClip()?;
+                clip.SetLeft2(left)?;
+                clip.SetTop2(top)?;
+                clip.SetRight2(right)?;
+                clip.SetBottom2(bottom)?;
+                let panel = self.comp.CreateVisual()?;
+                let bounds: &IDCompositionClip = &clip;
+                panel.SetClip(bounds)?;
+                panel.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD)?;
+                let transform = self.comp.CreateMatrixTransform()?;
+                for (row, pair) in values.into_iter().enumerate() {
+                    for (column, value) in pair.into_iter().enumerate() {
+                        transform.SetMatrixElement2(row as i32, column as i32, value)?;
+                    }
+                }
+                let image = self.comp.CreateVisual()?;
+                image.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)?;
+                image.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD)?;
+                let affine: &IDCompositionTransform = &transform;
+                image.SetTransform(affine)?;
+                image.SetContent(&surface)?;
+                panel.AddVisual(&image, false, None)?;
+                group.AddVisual(&panel, true, None)?;
+                uploads.push((Arc::downgrade(&plane.pixels), surface));
+            }
+            if !Arc::ptr_eq(
+                &pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .planes,
+                planes,
+            ) {
+                return Ok(());
+            }
+            // Keep the opaque black backdrop. Mark the visual as changed before any
+            // fallible swap so the normal draw path can always restore mpv's content.
+            self.photos = Some(Scene {
+                request,
+                rect: layout.rect,
+                scale: layout.scale,
+                uploads,
+            });
+            self.visual.SetContent(None::<&IUnknown>)?;
+            self.visual.RemoveAllVisuals()?;
+            self.visual.SetOffsetX2(ox)?;
+            self.visual.SetOffsetY2(oy)?;
+            self.visual.AddVisual(&group, false, None)?;
+            self.comp.Commit()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn draw_photos(
+        &mut self,
+        layout: Layout,
+        pending: &Mutex<Requests>,
+        srgb: bool,
+        reset: &UnboundedSender<VideoReset>,
+    ) -> Result<bool> {
+        let request = pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .planes
+            .clone();
+        if !request.is_empty() {
+            // Keep draining mpv to avoid starving its render context while photos are visible.
+            self.has_frame |= skip_render_update(&self.render)?;
+            self.layout = None;
+            let result = if srgb {
+                self.compose(layout, pending, &request)
+            } else {
+                Err(anyhow!("photo needs display ICC conversion"))
+            };
+            match result {
+                Ok(()) => return Ok(true),
+                Err(error) => {
+                    if pending
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .reject(&request)
+                    {
+                        log::warn!("native photo unavailable: {error:#}");
+                        let _ = reset.unbounded_send(VideoReset {
+                            restored_vid: false,
+                            photo_failed: true,
+                        });
+                    }
+                    if is_device_lost(&error, &self._device) {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        if self.photos.is_some() {
+            // SAFETY: The next normal frame presents and commits swapchain plus offsets together.
+            unsafe {
+                self.visual.RemoveAllVisuals()?;
+                self.visual.SetContent(&self.swap)?;
+            }
+            self.photos = None;
+            self.layout = None;
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RECT: RectF64 = RectF64 {
+        x: -25.,
+        y: 10.,
+        w: 200.,
+        h: 150.,
+    };
+
+    #[test]
+    fn photo_matrix_applies_exif_then_display_flip_at_fractional_dpi() {
+        let exif = OrientationTransform::from_exif_orientation(6);
+        let flip = OrientationTransform::from_exif_orientation(2);
+        let result = matrix((4, 2), exif, flip, RECT, 1.5).unwrap();
+        assert_eq!(result, [[0., 56.25], [150., 0.], [-37.5, 15.]]);
+        assert!(matrix((0, 2), exif, flip, RECT, 1.).is_none());
+        assert!(matrix((2, 2), exif, flip, RECT, f64::INFINITY).is_none());
+    }
+
+    #[test]
+    fn photo_compare_clips_share_the_exact_edge_without_exceeding_the_viewport() {
+        let left = RectF64 {
+            x: 0.,
+            y: 0.,
+            w: 401.,
+            h: 250.,
+        };
+        let right = RectF64 { x: 401., ..left };
+        assert_eq!(
+            clip_bounds(left, (1002, 312), 1.25),
+            Some([0., 0., 501., 312.])
+        );
+        assert_eq!(
+            clip_bounds(right, (1002, 312), 1.25),
+            Some([501., 0., 1002., 312.])
+        );
+        assert!(clip_bounds(RectF64::ZERO, (1002, 312), 1.25).is_none());
+        assert!(!supports_display(None));
+        assert!(supports_display(Some("")));
+        assert!(!supports_display(Some("private-display.icm")));
+    }
+
+    #[test]
+    fn photo_failure_only_rejects_the_current_request_and_preserves_video_fallback() {
+        use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+        let path = std::env::temp_dir().join(format!("iris-dcomp-{}.png", std::process::id()));
+        PngEncoder::new(std::fs::File::create_new(&path).unwrap())
+            .write_image(&[255, 0, 0], 1, 1, ExtendedColorType::Rgb8)
+            .unwrap();
+        let first = crate::platform::decode_photo(&path, 1);
+        let next = crate::platform::decode_photo(&path, 1);
+        std::fs::remove_file(path).unwrap();
+        let plane = PhotoPlane {
+            pixels: first.unwrap(),
+            clip: RECT,
+            rect: RECT,
+            orientation: OrientationTransform::IDENTITY,
+        };
+        let next = PhotoPlane {
+            pixels: next.unwrap(),
+            ..plane.clone()
+        };
+        let mut requests = Requests::default();
+        let single = std::slice::from_ref(&plane);
+        assert_eq!(requests.update(single), (true, true));
+        assert_eq!(requests.update(single), (true, false));
+        let stale = requests.planes.clone();
+        let pair = [plane.clone(), next.clone()];
+        assert_eq!(requests.update(&pair), (true, true));
+        assert!(!requests.reject(&stale));
+        let current = requests.planes.clone();
+        assert!(requests.reject(&current));
+        assert!(requests.planes.is_empty());
+        assert_eq!(requests.update(&pair), (false, false));
+        assert_eq!(requests.update(&[next]), (true, true));
+        assert_eq!(requests.update(&[]), (true, true));
+        assert!(requests.planes.is_empty());
+    }
+}

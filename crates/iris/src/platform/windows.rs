@@ -1,6 +1,9 @@
 //! Windows native window, sleep prevention, WIC thumbnail, GDI capture, and
 //! same-user named pipe helpers.
 
+mod photo;
+pub(crate) use photo::{PhotoPixels, decode_photo};
+
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};

@@ -1,6 +1,8 @@
 //! Independent D3D11 device, composed below GPUI on the same HWND.
 //! Only the render worker touches its immediate context and mpv render API.
 
+mod photo;
+
 use std::cell::Cell;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
@@ -8,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::{VideoReset, VideoSurfaceBackend};
 use anyhow::{Context, Result, anyhow};
-use futures::channel::mpsc::{UnboundedReceiver, unbounded};
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use iris_core::logging::{self, EventLevel};
 use iris_core::player::{ActiveVideoTrack, VideoRecoveryHandle};
 use iris_mpv::render::{RenderContext, RenderHandle};
@@ -54,6 +56,7 @@ struct Layout {
 
 pub(super) struct WinVideoSurface {
     layout: Arc<Mutex<Layout>>,
+    photos: Arc<Mutex<photo::Requests>>,
     wake: mpsc::SyncSender<()>,
     worker: Option<JoinHandle<()>>,
     scale: Cell<f64>,
@@ -98,6 +101,8 @@ impl VideoSurfaceBackend for WinVideoSurface {
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (reset_tx, reset_rx) = unbounded();
         let shared = layout.clone();
+        let photos = Arc::new(Mutex::new(photo::Requests::default()));
+        let pending = photos.clone();
         let callback_wake = wake.clone();
         let worker =
             iris_base::rt::spawn_thread(iris_base::rt::ThreadRole::VideoSurface, move || {
@@ -112,6 +117,7 @@ impl VideoSurfaceBackend for WinVideoSurface {
                         let mut renderer = initial_renderer;
                         let mut current_monitor = initial_monitor;
                         let mut applied_icc = initial_icc;
+                        let mut srgb = photo::supports_display(applied_icc.as_deref());
                         let mut last_check_gen = 0u64;
                         let mut retry_frame = false;
                         let mut minimized = false;
@@ -152,6 +158,7 @@ impl VideoSurfaceBackend for WinVideoSurface {
                                 if m != current_monitor {
                                     current_monitor = m;
                                     update_display_profile(m, &render_mpv, &mut applied_icc);
+                                    srgb = photo::supports_display(applied_icc.as_deref());
                                 }
                             }
                             let draw_res = {
@@ -160,11 +167,13 @@ impl VideoSurfaceBackend for WinVideoSurface {
                                     Err(windows::core::Error::from(DXGI_ERROR_DEVICE_REMOVED)
                                         .into())
                                 } else {
-                                    unsafe { renderer.draw(layout, minimized) }
+                                    unsafe {
+                                        renderer.draw(layout, minimized, &pending, srgb, &reset_tx)
+                                    }
                                 }
                                 #[cfg(not(any(debug_assertions, feature = "devtools")))]
                                 unsafe {
-                                    renderer.draw(layout, minimized)
+                                    renderer.draw(layout, minimized, &pending, srgb, &reset_tx)
                                 }
                             };
                             match draw_res {
@@ -218,6 +227,7 @@ impl VideoSurfaceBackend for WinVideoSurface {
                                         &render_mpv,
                                         &mut applied_icc,
                                     );
+                                    srgb = photo::supports_display(applied_icc.as_deref());
                                     let restored_vid = match saved_vid {
                                         Some(track) => match recovery.restore_vid(track) {
                                             Ok(restored) => restored,
@@ -234,7 +244,10 @@ impl VideoSurfaceBackend for WinVideoSurface {
                                         "surface_rebuilt",
                                         &[("backend", "d3d11")],
                                     );
-                                    let _ = reset_tx.unbounded_send(VideoReset { restored_vid });
+                                    let _ = reset_tx.unbounded_send(VideoReset {
+                                        restored_vid,
+                                        photo_failed: false,
+                                    });
                                     renderer = rebuilt;
                                     retry_frame = false;
                                     logged_frame_error = false;
@@ -275,6 +288,7 @@ impl VideoSurfaceBackend for WinVideoSurface {
             Ok(()) => Ok((
                 Self {
                     layout,
+                    photos,
                     wake,
                     worker: Some(worker),
                     scale: Cell::new(scale),
@@ -287,6 +301,27 @@ impl VideoSurfaceBackend for WinVideoSurface {
                 Err(e)
             }
         }
+    }
+
+    fn set_photos(&mut self, planes: &[super::PhotoPlane]) -> bool {
+        let (accepted, changed) = self
+            .photos
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .update(planes);
+        if changed
+            && matches!(
+                self.wake.try_send(()),
+                Err(mpsc::TrySendError::Disconnected(()))
+            )
+        {
+            return false;
+        }
+        accepted
+            && self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| !worker.is_finished())
     }
 
     fn request_redraw(&self) {
@@ -486,6 +521,7 @@ struct Renderer {
     _device: ID3D11Device,
     _context: ID3D11DeviceContext,
     layout: Option<Layout>,
+    photos: Option<photo::Scene>,
     size: (u32, u32),
     has_frame: bool,
 }
@@ -584,12 +620,20 @@ impl Renderer {
             _device: device,
             _context: context,
             layout: None,
+            photos: None,
             size: (1, 1),
             has_frame: false,
         })
     }
 
-    unsafe fn draw(&mut self, layout: Layout, minimized: bool) -> Result<()> {
+    unsafe fn draw(
+        &mut self,
+        layout: Layout,
+        minimized: bool,
+        pending: &Mutex<photo::Requests>,
+        srgb: bool,
+        reset: &UnboundedSender<VideoReset>,
+    ) -> Result<()> {
         let valid_geometry = layout.rect.iter().all(|v| v.is_finite())
             && layout.scale.is_finite()
             && layout.scale > 0.
@@ -600,6 +644,9 @@ impl Renderer {
             // the restored geometry even if no new frame arrives.
             self.layout = None;
             self.has_frame |= skip_render_update(&self.render)?;
+            return Ok(());
+        }
+        if self.draw_photos(layout, pending, srgb, reset)? {
             return Ok(());
         }
         let geometry_changed = self
