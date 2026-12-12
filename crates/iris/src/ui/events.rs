@@ -503,23 +503,20 @@ impl WindowShell {
 
     pub(super) fn ensure_filmstrip_thumbnails(&mut self, cx: &mut Context<Self>) {
         let prioritized = self.app.prioritized_filmstrip_window();
-        let has_work = !prioritized.is_empty();
         self.catalog_ui.thumbs.enqueue_window(prioritized);
-        if has_work {
-            self.pump_thumbnail_queue(cx);
-        }
+        self.pump_thumbnail_queue(cx);
     }
 
     fn pump_thumbnail_queue(&mut self, cx: &mut Context<Self>) {
-        for (batch_gen, path) in self.catalog_ui.thumbs.pop_next_batch() {
-            let p_decode = path.clone();
-            let task = cx
-                .background_executor()
-                .spawn(async move { platform::decode_thumbnail(&p_decode, 160) });
+        for (job_id, path) in self.catalog_ui.thumbs.pop_next_batch() {
+            let task = cx.background_executor().spawn(async move {
+                let decoded = platform::decode_thumbnail(&path, 160);
+                (path, decoded)
+            });
             cx.spawn(async move |this, cx| {
-                let decoded = task.await;
+                let (path, decoded) = task.await;
                 let _ = this.update(cx, |this, cx| {
-                    let changed = this.catalog_ui.thumbs.finish(batch_gen, path, decoded);
+                    let changed = this.catalog_ui.thumbs.finish(job_id, path, decoded);
                     this.pump_thumbnail_queue(cx);
                     if changed && this.chrome_shown() && this.settings().photo_filmstrip {
                         this.notify_ui(cx);

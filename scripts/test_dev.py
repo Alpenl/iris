@@ -126,7 +126,8 @@ class Commands(unittest.TestCase):
             ["catalog::tests::photo_navigation", "catalog::tests::filmstrip_edges",
              "catalog::photo_prefetch::tests::priority", "playback::slideshow::tests::toggle",
              "playback::tests::photo_transform"],
-            ["ui::state::tests::filmstrip_clear", "ui::viewport::tests::photo_zoom",
+            ["ui::state::tests::filmstrip_clear", "ui::contract_tests::thumb_cache_lru",
+             "ui::viewport::tests::photo_zoom",
              "ui::viewport_cards::filmstrip_tests::label", "ui::info::tests::photo_format",
              "ui::context_menu::tests::photo_menu"],
         ]
