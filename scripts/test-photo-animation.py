@@ -34,6 +34,10 @@ LAYOUTS = {
     "still.webp": ("YY", "YY"),
 }
 PAUSE_MS = max(HOLDS) + 200
+# The mpv load event precedes presentation. Track any outgoing surface until
+# the first new pixels, then require another matching still after a full hold.
+OUTGOING = {"still.png": "RR", "still.webp": "MM"}
+PRESENTATION_LIMIT_MS = 1000
 
 
 def verify_pixels(pixels, layout, name):
@@ -91,9 +95,13 @@ def verify_observations(data):
         raise ValueError("missing or unexpected media")
     for name, layouts in LAYOUTS.items():
         rows = data["samples"][name]
-        sequence = (1, 2, 2, 3, 4) if name in MOTION else (0, 0)
-        if not isinstance(rows, list) or len(rows) != len(sequence):
-            raise ValueError(f"missing captures for {name}")
+        if not isinstance(rows, list) or not 2 <= len(rows) <= 64:
+            raise ValueError(f"missing or excessive captures for {name}")
+        if name in MOTION:
+            sequence = (1, 2, 2, 3, 4)
+        else:
+            sequence = (0,) * len(rows)
+            layouts = (OUTGOING[name],) * (len(rows) - 2) + layouts
         previous = -1
         for row, index, layout in zip(rows, sequence, layouts, strict=True):
             if (not isinstance(row, dict) or set(row) != {"frame", "paused", "ms", "rgb"}
@@ -103,7 +111,9 @@ def verify_observations(data):
                 raise ValueError(f"wrong playback state for {name}")
             previous = row["ms"]
             verify_pixels(row["rgb"], layout, f"{name} frame {index}")
-        start = 1 if name in MOTION else 0
+        start = 1 if name in MOTION else len(rows) - 2
+        if name in STILLS and rows[start]["ms"] > PRESENTATION_LIMIT_MS:
+            raise ValueError(f"late still after media load for {name}")
         if rows[start + 1]["ms"] - rows[start]["ms"] < PAUSE_MS:
             raise ValueError(f"insufficient observation of stationary pixels for {name}")
         if name in MOTION and rows[-1]["ms"] - rows[-2]["ms"] < HOLDS[-1] // 2:
@@ -180,17 +190,26 @@ def observe(s, path, foreground):
         reach(ordinal, paused)
         # The DComp and Core Animation commits are asynchronous. Anchor the
         # screenshot between two observations of the same displayed frame.
-        time.sleep(0.08)
+        if animated:
+            time.sleep(0.08)
         line = reply(s, "state")
         rect, width = video_rect(line), window_width(line)
         check(rect and min(rect[2:]) > 0 and width and width > 0, "missing video viewport")
         frame, frozen = state()
         check((frame, frozen) == (ordinal, paused), "missed animation frame before capture")
         destination = s.private_dir / f"{path.name}-{len(shots)}.png"
-        elapsed = round((time.monotonic() - start) * 1000)
         check(s.snap(destination), "could not capture animation window")
+        elapsed = round((time.monotonic() - start) * 1000)
         check(state() == (frame, frozen), "animation advanced during capture")
         shots.append((destination, rect, width, dict(frame=frame, paused=frozen, ms=elapsed)))
+
+    def read_pixels(shot):
+        screenshot, (x, y, w, h), width, row = shot
+        image = capture_srgb(screenshot, UI["ui"])
+        scale = image.width / width
+        row["rgb"] = [list(pixel(image, (x + w / 2) * scale + dx, (y + h / 2) * scale))
+                      for dx in (-24, 24)]
+        return row
 
     if animated:
         capture(1)
@@ -207,19 +226,28 @@ def observe(s, path, foreground):
             generation = foreground["final"]["generation"]
             capture(foreground["final"]["frame"], True)
     else:
-        capture(0)
+        samples = []
+
+        def presented():
+            capture(0)
+            row = read_pixels(shots[-1])
+            samples.append(row)
+            print(f"{path.name} at +{row['ms']} ms after load, pixels {row['rgb']}", flush=True)
+            try:
+                verify_pixels(row["rgb"], LAYOUTS[path.name][0], path.name)
+            except ValueError:
+                verify_pixels(row["rgb"], OUTGOING[path.name], "outgoing surface")
+                return False
+            return True
+
+        wait(presented, bool, f"visible {path.name}", timeout=PRESENTATION_LIMIT_MS / 1000)
         time.sleep(PAUSE_MS / 1000)
         capture(0)
+        return [*samples, read_pixels(shots[-1])]
 
-    # Decode after timing. The standard-library screenshot reader may take
-    # longer than a frame on a high-DPI display.
-    samples = []
-    for screenshot, (x, y, w, h), width, row in shots:
-        image = capture_srgb(screenshot, UI["ui"])
-        scale = image.width / width
-        row["rgb"] = [list(pixel(image, (x + w / 2) * scale + dx, (y + h / 2) * scale))
-                      for dx in (-24, 24)]
-        samples.append(row)
+    # Decode animation screenshots after timing. The standard-library reader
+    # may take longer than a frame on a high-DPI display.
+    samples = [read_pixels(shot) for shot in shots]
     if path.name == "motion.gif":
         foreground["pixels"] = samples.pop()["rgb"]
     return samples

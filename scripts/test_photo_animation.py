@@ -67,6 +67,22 @@ class Animation(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify(bad)
 
+    def test_still_transition_keeps_outgoing_pixels_and_bounds_actual_presentation(self):
+        verify = CHECKS["verify_observations"]
+        data = observations()
+        rows = data["samples"]["still.png"]
+        rows.insert(0, dict(frame=0, paused=False, ms=20, rgb=[[255, 0, 0]] * 2))
+        verify(data)
+        for index, pixels in ((0, [[0, 255, 0]] * 2), (1, [[255, 0, 0]] * 2)):
+            bad = deepcopy(data)
+            bad["samples"]["still.png"][index]["rgb"] = pixels
+            with self.assertRaises(ValueError):
+                verify(bad)
+        rows[1]["ms"] += CHECKS["PRESENTATION_LIMIT_MS"]
+        rows[2]["ms"] += CHECKS["PRESENTATION_LIMIT_MS"]
+        with self.assertRaises(ValueError):
+            verify(data)
+
     def test_receipt_needs_pixels_pause_loop_and_fresh_stills(self):
         verify = CHECKS["verify_observations"]
         original = observations()
