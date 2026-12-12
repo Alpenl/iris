@@ -541,7 +541,9 @@ impl WindowShell {
                 Some((
                     path.to_owned(),
                     this.catalog().cached_parent_scan(path),
-                    native.then(|| this.photos.request(path)),
+                    ((native || intent == LocalOpen::Select)
+                        && this.active().video.borrow().is_some())
+                    .then(|| this.photos.request(path)),
                 ))
             }) else {
                 return;
@@ -552,7 +554,7 @@ impl WindowShell {
                 .spawn(async move {
                     let prepared = player::prepare(&path, cached);
                     let decoded = match (request, &prepared) {
-                        (Some(req), Ok(item)) => req.resolve(item).await,
+                        (Some(req), Ok(item)) => req.decode_open(item, native).await,
                         _ => None,
                     };
                     (prepared, decoded)
@@ -564,7 +566,11 @@ impl WindowShell {
                 }
                 let decoded = decoded
                     .filter(|_| decode_scope.as_ref().is_some_and(|scope| scope.live()))
-                    .filter(|(frame, _)| prepared.as_mut().is_ok_and(|item| frame.select(item)));
+                    .filter(|result| {
+                        prepared
+                            .as_mut()
+                            .is_ok_and(|item| result.frame.select(item))
+                    });
                 let view = if intent == LocalOpen::SwitchPhotoBackend {
                     Some(this.active().image)
                 } else {
@@ -585,7 +591,7 @@ impl WindowShell {
                 let reusable = !this.settings().privacy_mode
                     && (intent == LocalOpen::Select || this.photos.reusable);
                 if opened && let Some(frame) = decoded {
-                    this.photos.install(frame, reusable);
+                    this.install_native_photo(frame, reusable, cx);
                 }
                 this.finish_open_with_view(commit, view, cx);
                 if opened && intent == LocalOpen::SwitchPhotoBackend {
@@ -636,17 +642,40 @@ impl WindowShell {
         }
         self.overlays.close_menus();
         let generation = self.app.begin_local_open(paths.first().cloned());
-        let task = cx
-            .background_executor()
-            .spawn(async move { player::prepare_queue(paths) });
+        let native = self.photos.enabled();
+        let request = paths
+            .first()
+            .filter(|_| self.active().video.borrow().is_some())
+            .map(|path| self.photos.request(path));
+        let scope = request.as_ref().map(|req| req.scope.clone());
+        let task = cx.background_executor().spawn(async move {
+            let prepared = player::prepare_queue(paths);
+            let decoded = match (request, prepared.as_ref()) {
+                (Some(req), Some(item)) => req.decode_open(item, native).await,
+                _ => None,
+            };
+            (prepared, decoded)
+        });
         self.schedule_loading_indicator(generation, cx);
 
         cx.spawn(async move |this, cx| {
-            let prepared = task.await;
+            let (mut prepared, decoded) = task.await;
             let _ = this.update(cx, |this, cx| {
+                let decoded = decoded
+                    .filter(|_| scope.as_ref().is_some_and(|scope| scope.live()))
+                    .filter(|result| {
+                        prepared
+                            .as_mut()
+                            .is_some_and(|item| result.frame.select(item))
+                    });
                 let commit =
                     this.app
                         .commit_prepared_batch_open(generation, prepared, Instant::now());
+                if matches!(commit, MediaOpenCommit::Opened { .. })
+                    && let Some(frame) = decoded
+                {
+                    this.install_native_photo(frame, !this.settings().privacy_mode, cx);
+                }
                 this.finish_media_open_commit(commit, cx);
             });
         })

@@ -127,6 +127,40 @@ fn cancel_while_a_reference_sharpens_allows_the_next_page_to_retry() {
 }
 
 #[test]
+fn animated_queue_starts_with_native_stills_disabled_and_never_reuses_a_frame() {
+    let album = Album::new("motion");
+    let animation = album.0.join("motion.gif");
+    {
+        let mut encoder =
+            image::codecs::gif::GifEncoder::new(File::create_new(&animation).unwrap());
+        for color in [[255, 0, 0, 255], [0, 255, 0, 255]] {
+            encoder
+                .encode_frame(image::Frame::new(image::RgbaImage::from_pixel(
+                    8,
+                    4,
+                    image::Rgba(color),
+                )))
+                .unwrap();
+        }
+    }
+    let still = album.add("still.png", 20);
+    let mut photos = NativePhotos::default();
+    let mut queue =
+        iris_core::player::prepare_queue(vec![animation.clone(), still.clone()]).unwrap();
+    let pending = photos.request(&animation);
+    let decoded = block_on(photos.request(&animation).decode_open(&queue, false)).unwrap();
+    assert!(decoded.frame.animated && decoded.frame.select(&mut queue));
+    photos.install((decoded.frame, false), true);
+    assert!(photos.request(&animation).cached.is_none());
+    photos.cancel();
+    assert!(block_on(pending.decode_open(&queue, true)).is_none());
+    photos.install(load(&photos, &still), true);
+    assert!(photos.cached.is_empty());
+    let prepared = iris_core::player::prepare(&still, None).unwrap();
+    assert!(block_on(photos.request(&still).decode_open(&prepared, false)).is_none());
+}
+
+#[test]
 fn a_hundred_superseded_requests_and_window_drop_fence_queued_decodes() {
     let album = Album::new("burst");
     let path = album.add("test.png", 7);

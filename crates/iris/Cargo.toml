@@ -24,6 +24,10 @@ raw-window-handle = "0.6"
 log.workspace = true
 image = { workspace = true, features = ["png", "jpeg", "webp", "gif", "tiff"] }
 
+# Frame-level control for disposal, blending and bounded incremental playback.
+gif = "0.14"
+png = "0.18"
+
 [dev-dependencies]
 url.workspace = true
 

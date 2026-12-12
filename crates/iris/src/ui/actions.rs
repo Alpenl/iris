@@ -365,10 +365,39 @@ pub(super) fn runtime_bindings(keymap: &Keymap) -> Vec<KeyBinding> {
 impl WindowShell {
     /// Returns the live formatted shortcut label for `action_id` under the active `Keymap`.
     pub(in crate::ui) fn key_hint(&self, action_id: &str) -> Option<SharedString> {
+        let action_id = match action_id {
+            "toggle_image_size" if self.space_controls_animation() => return None,
+            "toggle_pause" if self.photo_animated() => {
+                if !self.space_controls_animation() {
+                    return None;
+                }
+                "toggle_image_size"
+            }
+            _ => action_id,
+        };
         self.app
             .workbench()
             .key_hint_string(action_id, platform::IS_MACOS)
             .map(SharedString::from)
+    }
+
+    fn space_controls_animation(&self) -> bool {
+        self.photo_animated() && self.keymap().effective_key("toggle_image_size") == "space"
+    }
+
+    // Only the image context's Space binding changes with animated media.
+    // Explicit 1:1 controls and remapped size shortcuts keep their meaning.
+    fn photo_size_key(
+        &mut self,
+        action: &ToggleImageSize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.space_controls_animation() {
+            self.toggle_photo_animation(cx);
+        } else {
+            self.toggle_image_size(action, window, cx);
+        }
     }
 
     fn ui_size_up(&mut self, _: &UiSizeUp, _: &mut Window, cx: &mut Context<Self>) {
@@ -593,7 +622,7 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::add_time_marker))
         .on_action(model_listener(model, WindowShell::prev_time_marker))
         .on_action(model_listener(model, WindowShell::next_time_marker))
-        .on_action(model_listener(model, WindowShell::toggle_image_size))
+        .on_action(model_listener(model, WindowShell::photo_size_key))
         .on_action(model_listener(model, WindowShell::fit_image))
         .on_action(model_listener(model, WindowShell::zoom_in))
         .on_action(model_listener(model, WindowShell::zoom_out))

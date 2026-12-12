@@ -16,7 +16,6 @@ pub struct Prepared {
     pub(super) kind: Option<Kind>,
     pub(super) photo: Option<Photo>,
     pub(super) native_photo: bool,
-    photo_version: Option<photo::FileVersion>,
 }
 
 impl Prepared {
@@ -43,7 +42,15 @@ impl Prepared {
 
     /// Version of the actual photo chosen by the scan, including folder opens.
     pub fn photo_version(&self) -> Option<&photo::FileVersion> {
-        self.photo_version.as_ref()
+        self.photo.as_ref()?.version()
+    }
+
+    /// A GIF or a PNG/WebP advertising animation. Decode must still confirm
+    /// a second frame before showing playback controls.
+    pub fn animation_candidate(&self) -> Option<&Photo> {
+        self.photo
+            .as_ref()
+            .filter(|photo| photo.animation_candidate)
     }
 
     /// Only a successfully decoded still with the same oriented source
@@ -95,16 +102,12 @@ pub fn prepare(path: &Path, cached: Option<(PathBuf, ScanResult)>) -> Result<Pre
     {
         anyhow::bail!("media path is not a regular file");
     }
-    let (photo, photo_version) = match target.as_deref() {
-        Some(path) if kind == Some(Kind::Photo) => {
-            let (photo, version) = photo::probe_for_open(path)?;
-            (Some(photo), version)
-        }
-        _ => (None, None),
+    let photo = match target.as_deref() {
+        Some(path) if kind == Some(Kind::Photo) => Some(photo::probe_for_open(path)?),
+        _ => None,
     };
     Ok(Prepared {
         native_photo: false,
-        photo_version,
         folder,
         entries,
         subfolders,
@@ -114,25 +117,8 @@ pub fn prepare(path: &Path, cached: Option<(PathBuf, ScanResult)>) -> Result<Pre
     })
 }
 
-/// A multi-file drop queue prepared off the UI thread, ready to load.
-pub struct PreparedQueue {
-    pub(super) folder: PathBuf,
-    pub(super) entries: Vec<Entry>,
-    pub(super) photo: Option<Photo>,
-}
-
-impl PreparedQueue {
-    pub fn target(&self) -> Option<&Path> {
-        self.entries.first().map(|e| e.path.as_path())
-    }
-
-    pub fn entries(&self) -> &[Entry] {
-        &self.entries
-    }
-}
-
 /// Expands selected folders in place and preserves the first occurrence of each media file.
-pub fn prepare_queue(paths: Vec<PathBuf>) -> Option<PreparedQueue> {
+pub fn prepare_queue(paths: Vec<PathBuf>) -> Option<Prepared> {
     let mut entries = Vec::new();
     for path in paths {
         let path = library::safe_resolve_path(&path);
@@ -167,10 +153,14 @@ pub fn prepare_queue(paths: Vec<PathBuf>) -> Option<PreparedQueue> {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     let photo = (first.kind == Kind::Photo)
-        .then(|| photo::probe_for_open(&first.path).map(|(photo, _)| photo))
+        .then(|| photo::probe_for_open(&first.path))
         .transpose()
         .ok()?;
-    Some(PreparedQueue {
+    Some(Prepared {
+        target: Some(first.path.clone()),
+        kind: Some(first.kind),
+        native_photo: false,
+        subfolders: Vec::new(),
         folder,
         entries,
         photo,
@@ -412,6 +402,22 @@ mod tests {
             assert_eq!(item.photo.unwrap().size, Some((2, 1)));
             assert!(prepare_queue(vec![path.clone()]).is_some());
         }
+    }
+
+    #[test]
+    fn a_queue_can_commit_its_first_photo_with_the_probed_version() {
+        let dir = TestDir::new("native-queue");
+        let path = dir.join("still.jpg");
+        std::fs::write(&path, tiny_jpeg()).unwrap();
+        let mut queue = prepare_queue(vec![path.clone()]).unwrap();
+        let version = crate::photo::FileVersion::read(&path).unwrap();
+        assert_eq!(queue.photo_version(), Some(&version));
+        assert!(queue.animation_candidate().is_none());
+        assert!(queue.select_native_photo((2, 1)));
+        let mut session = Session::new_headless(true).unwrap();
+        session.open(queue, 0.).unwrap();
+        assert!(session.is_native_photo());
+        assert_eq!(session.display_size(), (2, 1));
     }
 
     #[test]

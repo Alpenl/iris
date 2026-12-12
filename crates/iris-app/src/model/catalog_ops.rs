@@ -11,7 +11,7 @@ use iris_core::bookmarks::PinnedBookmark;
 use iris_core::catalog::{MediaFilter, QueueItem, QueueOrder};
 use iris_core::library::{Kind, ScanResult, SortBy, SortOrder};
 use iris_core::media_uri::MediaUri;
-use iris_core::player::{Prepared, PreparedQueue, RemoteMediaRequest, Session};
+use iris_core::player::{Prepared, RemoteMediaRequest, Session};
 
 use super::AppModel;
 use crate::catalog::{
@@ -759,7 +759,7 @@ impl AppModel<Session> {
     pub fn commit_prepared_batch_open(
         &mut self,
         generation: u64,
-        prepared: Option<PreparedQueue>,
+        prepared: Option<Prepared>,
         now: Instant,
     ) -> MediaOpenCommit {
         if !self.playback.accept_prepared_load(generation) {
@@ -786,11 +786,7 @@ impl AppModel<Session> {
         let resume = self
             .catalog
             .resume_for_local(self.workbench.settings.resume_playback, prepared.target());
-        match self
-            .playback
-            .session_mut()
-            .open_prepared_queue(prepared, resume)
-        {
+        match self.playback.session_mut().open(prepared, resume) {
             Ok(dir) => {
                 self.catalog.install_local_directory(dir);
                 self.finish_local_media_open(resume);

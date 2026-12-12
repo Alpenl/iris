@@ -52,6 +52,8 @@ unsafe extern "C" {
         space: *mut c_void,
         bitmap_info: u32,
     ) -> *mut c_void;
+    fn CGBitmapContextGetData(ctx: *mut c_void) -> *mut c_void;
+    fn CGBitmapContextCreateImage(ctx: *mut c_void) -> *mut c_void;
     fn CGContextDrawImage(ctx: *mut c_void, rect: CGRect, image: *mut c_void);
     fn CGContextRelease(ctx: *mut c_void);
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -154,6 +156,45 @@ impl PhotoPixels {
 impl Drop for PhotoPixels {
     fn drop(&mut self) {
         unsafe { CGImageRelease(self.image) };
+    }
+}
+
+/// Snapshot an owned sRGB bitmap. CoreGraphics owns the storage, so an
+/// immutable image can safely outlive both the input slice and the context.
+pub(crate) fn photo_from_bgra(size: (u32, u32), data: &[u8]) -> Option<PhotoPixels> {
+    let (w, h) = (size.0 as usize, size.1 as usize);
+    if w == 0 || h == 0 || w.checked_mul(h)?.checked_mul(4)? != data.len() {
+        return None;
+    }
+    // SAFETY: The bitmap uses an explicit 4*w stride, BGRA8 premultiplied.
+    // Copy exactly the verified number of bytes into the context's own storage.
+    unsafe {
+        let cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if cs.is_null() {
+            return None;
+        }
+        let ctx = CGBitmapContextCreate(ptr::null_mut(), w, h, 8, w * 4, cs, (2 << 12) | 2);
+        CGColorSpaceRelease(cs);
+        if ctx.is_null() {
+            return None;
+        }
+        let dst = CGBitmapContextGetData(ctx).cast::<u8>();
+        if dst.is_null() {
+            CGContextRelease(ctx);
+            return None;
+        }
+        ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+        let image = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+        if image.is_null() {
+            return None;
+        }
+        Some(PhotoPixels {
+            source: size,
+            size,
+            bytes: CGImageGetBytesPerRow(image).saturating_mul(h) as u64,
+            image,
+        })
     }
 }
 

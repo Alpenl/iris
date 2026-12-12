@@ -1,4 +1,4 @@
-//! Image container header parsers (JPEG, PNG, WebP, HEIF/AVIF, TIFF) with
+//! Image container header parsers (JPEG, GIF, PNG, WebP, HEIF/AVIF, TIFF) with
 //! magic-byte-first format sniffing.
 
 use std::io::{Read, Seek, SeekFrom};
@@ -16,6 +16,7 @@ const MAX_JPEG_FILL_BYTES: usize = 1 << 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PhotoFormat {
     Jpeg,
+    Gif,
     Png,
     Webp,
     Heif,
@@ -25,6 +26,9 @@ pub(super) enum PhotoFormat {
 pub(super) fn detect_photo_format(magic: &[u8], hint: Option<&str>) -> Option<PhotoFormat> {
     if magic.starts_with(&[0xFF, 0xD8]) {
         return Some(PhotoFormat::Jpeg);
+    }
+    if matches!(magic.get(..6), Some(b"GIF87a" | b"GIF89a")) {
+        return Some(PhotoFormat::Gif);
     }
     if magic.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
         return Some(PhotoFormat::Png);
@@ -48,7 +52,7 @@ pub(super) fn detect_photo_format(magic: &[u8], hint: Option<&str>) -> Option<Ph
         .unwrap_or_else(|| t.trim_start_matches('.'));
     if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
         Some(PhotoFormat::Jpeg)
-    } else if ext.eq_ignore_ascii_case("png") {
+    } else if ext.eq_ignore_ascii_case("png") || ext.eq_ignore_ascii_case("apng") {
         Some(PhotoFormat::Png)
     } else if ext.eq_ignore_ascii_case("webp") {
         Some(PhotoFormat::Webp)
@@ -73,6 +77,7 @@ pub(super) struct Header {
     pub exif_orientation: Option<u16>,
     /// The JPEG reader stopped just after the first main-image SOS marker.
     pub jpeg_scan: bool,
+    pub animation_candidate: bool,
     pub exif: Option<ExifSummary>,
 }
 
@@ -208,6 +213,19 @@ pub(super) fn jpeg<R: Read + Seek>(
     Some(())
 }
 
+pub(super) fn gif<R: Read>(r: &mut R, h: &mut Header) -> Option<()> {
+    let bytes = read_exact_array::<10, _>(r)?;
+    let w = u16::from_le_bytes([bytes[6], bytes[7]]);
+    let hgt = u16::from_le_bytes([bytes[8], bytes[9]]);
+    if w > 0 && hgt > 0 {
+        h.size = Some((w.into(), hgt.into()));
+        // GIF has no frame count in its header. Only the decoder can
+        // distinguish a single frame from a sequence.
+        h.animation_candidate = true;
+    }
+    Some(())
+}
+
 pub(super) fn png<R: Read + Seek>(r: &mut R, h: &mut Header, orientation_only: bool) -> Option<()> {
     if &read_exact_array::<8, _>(r)? != b"\x89PNG\r\n\x1a\n" {
         return None;
@@ -223,6 +241,10 @@ pub(super) fn png<R: Read + Seek>(r: &mut R, h: &mut Header, orientation_only: b
                 let d = read_exact_array::<8, _>(r)?;
                 h.size = Some((be32(&d), be32(&d[4..])));
                 r.seek(SeekFrom::Current((len - 8 + 4) as i64)).ok()?;
+            }
+            b"acTL" if !orientation_only && len == 8 => {
+                h.animation_candidate = be32(&read_exact_array::<8, _>(r)?) > 1;
+                r.seek(SeekFrom::Current(4)).ok()?;
             }
             b"iCCP" if !orientation_only && !saw_icc => {
                 // PNG permits a single profile. A failed decode must not give
@@ -292,6 +314,7 @@ pub(super) fn webp<R: Read + Seek>(
                 let d = read_exact_array::<10, _>(r)?;
                 consumed = 10;
                 h.size = Some((le24(&d[4..]) + 1, le24(&d[7..]) + 1));
+                h.animation_candidate = d[0] & 2 != 0;
             }
             b"ICCP" if !orientation_only && len <= MAX_ICC && h.colour.is_none() => {
                 h.colour = Some(ColourTag::Icc(read_n(r, len)?));
