@@ -184,6 +184,8 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(parse("  2048  0:03.20\n"), (2097152, 2097152, 3.2))
         self.assertEqual(parse("20 1-01:02:03")[2], 90123)
         self.assertEqual(parse("20 -")[2], None)
+        self.assertEqual(parse("20 0:00.00"), (20480, 20480, 0.0))
+        self.assertEqual(parse("0 0:00.00"), (None, None, None))
         self.assertEqual(parse(""), (None, None, None))
 
     def test_visible_frames_require_a_new_matching_color_and_the_right_file(self):

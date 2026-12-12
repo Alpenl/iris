@@ -30,6 +30,10 @@ def parse_ps_sample(text):
             cpu = seconds + int(days or 0) * 86400
         except ValueError:
             pass
+    # On macOS the process can exit between poll() and ps, which may still
+    # emit a zeroed row. It must not reset an earlier cumulative CPU sample.
+    if rss == 0 and cpu == 0:
+        return None, None, None
     return rss, rss, cpu
 
 
