@@ -89,6 +89,11 @@ wasmtime-internal-versioned-export-macros winapi-i686-pc-windows-gnu winapi-x86_
 zune-inflate
 """.split())
 
+# alloc-stdlib 0.2.4 omits the workspace license from its published subdirectory.
+# Its locked sibling ships this exact file from the repository root:
+# https://github.com/dropbox/rust-alloc-no-stdlib/blob/ae42d22078b98549e987d2f03d12df7b984fde47/LICENSE
+ALLOC_STDLIB_LICENSE_SHA256 = "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae"
+
 
 def resolve_metadata_licenses(lock_path=None):
     lock = ROOT / "Cargo.lock" if lock_path is None else Path(lock_path)
@@ -498,9 +503,20 @@ def rust_notices(destination, env, checkpoint, state):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(original, target)
                 files.append(custom_posix)
+        crate = f"{package['name']}@{package['version']}"
+        if not files and crate == "alloc-stdlib@0.2.4" and package["license"] == "BSD-3-Clause":
+            shared = vendor / "alloc-no-stdlib-2.0.4" / "LICENSE"
+            if shared.is_symlink() or not shared.is_file():
+                raise RuntimeError(f"Missing shared upstream license for {crate}")
+            notice = shared.read_bytes()
+            if hashlib.sha256(notice).hexdigest() != ALLOC_STDLIB_LICENSE_SHA256:
+                raise RuntimeError(f"Shared upstream license checksum mismatch for {crate}")
+            target = notices / directory.name / "LICENSE"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(notice)
+            files.append(target.name)
         upstream_notice = bool(files)
         if not files:
-            crate = f"{package['name']}@{package['version']}"
             if (
                 crate not in allowed_metadata_licenses
                 or not package["license"]

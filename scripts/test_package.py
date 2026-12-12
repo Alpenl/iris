@@ -1050,6 +1050,44 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "SDK path outside pinned prefix"):
                         package.verify_sdk_files(prefix, {bad_path: package.sha(outside)})
 
+    def test_alloc_stdlib_requires_the_verified_workspace_license(self):
+        with tempfile.TemporaryDirectory() as temp:
+            dest = Path(temp)
+            (dest / "cargo-vendor-config.toml").touch()
+            vendor = dest / "rust-vendor"
+            shared = vendor / "alloc-no-stdlib-2.0.4" / "LICENSE"
+            shared.parent.mkdir(parents=True)
+            notice = b"workspace license\n"
+
+            def collect(version="0.2.4", license_id="BSD-3-Clause"):
+                crate = vendor / f"alloc-stdlib-{version}"
+                crate.mkdir(exist_ok=True)
+                manifest = crate / "Cargo.toml"
+                manifest.write_bytes(f'[package]\nname = "alloc-stdlib"\nlicense = "{license_id}"\n'.encode())
+                (crate / ".cargo-checksum.json").write_text(
+                    json.dumps({"files": {"Cargo.toml": package.sha(manifest)}}), encoding="utf-8")
+                row = dict(name="alloc-stdlib", version=version, license=license_id, license_file=None,
+                           source="registry+https://github.com/rust-lang/crates.io-index")
+                metadata = subprocess.CompletedProcess([], 0, json.dumps({"packages": [row]}))
+                with patch.object(package.subprocess, "run", return_value=metadata):
+                    package.rust_notices(dest, {}, dest / "checkpoint.json", {"vendor": True})
+
+            with self.assertRaisesRegex(RuntimeError, "Missing shared upstream license"):
+                collect()
+            shared.write_bytes(notice)
+            with self.assertRaisesRegex(RuntimeError, "license checksum mismatch"):
+                collect()
+            with patch.object(package, "ALLOC_STDLIB_LICENSE_SHA256", hashlib.sha256(notice).hexdigest()):
+                with self.assertRaisesRegex(RuntimeError, "No upstream license notice"):
+                    collect(version="0.2.5")
+                with self.assertRaisesRegex(RuntimeError, "No upstream license notice"):
+                    collect(license_id="MIT")
+                collect()
+            self.assertEqual((dest / "rust-licenses/alloc-stdlib-0.2.4/LICENSE").read_bytes(), notice)
+            entry, = json.loads((dest / "rust-license-manifest.json").read_bytes())
+            self.assertEqual(entry["notices"], ["LICENSE"])
+            self.assertEqual(entry["notice_basis"], "upstream-files")
+
     def test_metadata_licenses_match_crate_names_across_version_bumps(self):
         resolved = package.resolve_metadata_licenses()
         self.assertTrue(resolved)
