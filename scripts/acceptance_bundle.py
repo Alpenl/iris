@@ -414,6 +414,8 @@ def _attachment(data, runs):
                     state = row["checks"][-1]["state"]
                     _require(type(state.get("photo_native", False)) is bool, "Invalid native photo state")
         # Timing alone cannot distinguish full detail from a reduced fit-sized frame.
+        if data.get("directory_size") is not None:
+            item["directory_size"] = data["directory_size"]
         item.update(native=data["native"], smoke=data["smoke"], outputs=observer.quality(data),
                     window_policy=observer.window_policy(data),
                     failed_samples=[_photo_failure(s, observer.WINDOW_STATES) for s in data["samples"] if "error" in s])
@@ -456,6 +458,10 @@ def _verify_comparisons(report):
         if item["kind"] in ("photo", "performance"):
             _require(DIGEST.fullmatch(item["receipt_sha256"]))
             if item["kind"] == "photo":
+                if "directory_size" in item:
+                    size = item["directory_size"]
+                    _require(type(size) is int and size in (20, 8192) and item["smoke"] is False,
+                             "Invalid photo directory workload")
                 _require(item["window_policy"] in ("focus-only", "focus-and-pin")
                          and len(item["failed_samples"]) == item["failures"])
             grouped[item["kind"]].append(item)
@@ -468,6 +474,9 @@ def _verify_comparisons(report):
             old, new = before["metrics"].get(key, {}), after["metrics"].get(key, {})
             _require(pair["before"] == old and pair["after"] == new, "Mismatched metric")
             if "delta" in pair:
+                if kind == "photo":
+                    _require(before.get("directory_size") == after.get("directory_size")
+                             and before["smoke"] == after["smoke"], "Mismatched photo workload")
                 stats = ("p50", "p90", "p95", "maximum") if kind == "photo" else ("p50", "p95")
                 _require("reason" not in pair and min(old["n"], new["n"]) >= 2
                          and not (old.get("status") or new.get("status"))
@@ -552,6 +561,8 @@ table{width:100%;border-collapse:collapse;font-size:90%}th,td{text-align:left;pa
             if kind == "photo":
                 parts.append(f'<p>请求原生显示 {h(item["native"])} · 冒烟测试 {h(item["smoke"])}'
                              f' · 窗口策略 {h(item["window_policy"])}</p>')
+                if "directory_size" in item:
+                    parts.append(f'<p>目录翻页测试 · {h(item["directory_size"])} 项</p>')
                 for failure in item["failed_samples"]:
                     match = {True: "匹配", False: "不匹配", None: "未确认"}[failure["path_match"]]
                     parts.append(f'<p>{h(failure["format"])} · {h(failure["phase"])} · '

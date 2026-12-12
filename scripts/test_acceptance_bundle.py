@@ -209,6 +209,30 @@ class BundleTests(unittest.TestCase):
                     bundle.write_bundle(self.root / "invalid.zip", report(), [self.file("false.json", after)])
                 self.assertNotIn("private-home", str(err.exception))
 
+    def test_directory_size_survives_redaction_and_limits_comparisons(self):
+        if __package__:
+            from . import test_bench_photo as fixtures
+        else:
+            import test_bench_photo as fixtures
+        session = fixtures.Receipts()
+        self.addCleanup(session.doCleanups)
+        session.setUp()
+        session.directory_size = 20
+        runs = [self.file(f"{name}.json", session.capture(name)) for name in ("before", "after")]
+        bundle.write_bundle(self.output, report(), runs)
+        result = bundle.verify_bundle(self.output)
+        first, second = result["attachments"]
+        self.assertEqual(first["directory_size"], 20)
+        with zipfile.ZipFile(self.output) as archive:
+            page = archive.read("index.html").decode()
+            self.assertIn("目录翻页测试 · 20 项", page)
+            self.assertNotIn("card-00.jpg", page)
+        with patch.dict(second, directory_size=8192), self.assertRaisesRegex(ValueError, "Mismatched photo workload"):
+            bundle._verify_comparisons(result)
+        for size in (20.0, 32, "private-home"):
+            with patch.dict(first, directory_size=size), self.assertRaisesRegex(ValueError, "directory workload"):
+                bundle._verify_comparisons(result)
+
     def test_photo_failures_keep_steps_and_window_policy_but_drop_free_text(self):
         if __package__:
             from . import test_bench_photo as fixtures
