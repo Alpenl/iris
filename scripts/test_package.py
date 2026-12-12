@@ -2385,7 +2385,9 @@ class DeltaUpdateScriptTests(unittest.TestCase):
                 self.assertFalse(dmg.exists(), "partial DMG must be removed before retry")
                 dmg.write_bytes(b"valid-dmg")
 
-            pkg_mod.create_macos_dmg(stage, dmg, runner=flaky_runner, sleeper=sleeps.append)
+            with contextlib.redirect_stderr(io.StringIO()) as retries:
+                pkg_mod.create_macos_dmg(stage, dmg, runner=flaky_runner, sleeper=sleeps.append)
+            self.assertEqual(len(retries.getvalue().splitlines()), len(sleeps))
             self.assertEqual(attempts, 3)
             self.assertEqual(sleeps, [2.0, 5.0])
             self.assertEqual(dmg.read_bytes(), b"valid-dmg")
@@ -2419,10 +2421,11 @@ class DeltaUpdateScriptTests(unittest.TestCase):
                     1, cmd, output="hdiutil: create failed - Resource busy\n"
                 )
 
-            with self.assertRaises(subprocess.CalledProcessError):
+            with contextlib.redirect_stderr(io.StringIO()) as retries, self.assertRaises(subprocess.CalledProcessError):
                 pkg_mod.create_macos_dmg(
                     stage, dmg, runner=always_busy_runner, sleeper=exhaust_sleeps.append
                 )
+            self.assertEqual(len(retries.getvalue().splitlines()), len(exhaust_sleeps))
             self.assertEqual(exhaust_calls, len(pkg_mod.DMG_CREATE_RETRY_DELAYS) + 1)
             self.assertEqual(exhaust_sleeps, list(pkg_mod.DMG_CREATE_RETRY_DELAYS))
 

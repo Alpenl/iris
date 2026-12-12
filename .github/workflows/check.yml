@@ -38,7 +38,10 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
-        run: python3 -B scripts/ci-changes.py --event "$EVENT_NAME" --github-output "$GITHUB_OUTPUT"
+        run: |
+          echo '### Checks selected for this change' >> "$GITHUB_STEP_SUMMARY"
+          python3 -B scripts/ci-changes.py --event "$EVENT_NAME" --github-output "$GITHUB_OUTPUT" |
+            sed 's/^/    /' | tee -a "$GITHUB_STEP_SUMMARY"
       - if: steps.detect.outputs.docs_only != 'true' && steps.detect.outputs.scripts_only != 'true'
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:

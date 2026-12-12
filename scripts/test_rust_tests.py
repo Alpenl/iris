@@ -113,6 +113,13 @@ class IgnoredCoverageTests(unittest.TestCase):
         row, = ci.audit_ignored({("iris-app", "player_scoped_plugin"): {name}}, {})
         self.assertIn("test-plugin-v2-transport.py", row["manual"])
         self.assertNotIn("suite", row)
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary.md"
+            with patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary)), contextlib.redirect_stdout(io.StringIO()):
+                ci.print_inventory([row, {"suite": "lib"}])
+            text = summary.read_text(encoding="utf-8")
+            self.assertIn("1 passed in plugin suites, 1 manual (not run)", text)
+            self.assertIn(name, text)
         with self.assertRaisesRegex(RuntimeError, name):
             ci.audit_ignored({("iris-app", "lib"): {name}}, {})
 

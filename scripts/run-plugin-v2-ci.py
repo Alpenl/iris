@@ -401,10 +401,16 @@ def audit_ignored(
 
 def print_inventory(records: list[dict[str, str]]) -> None:
     n = sum("suite" in row for row in records)
-    print(f"Workspace #[ignore]: {n} passed in plugin suites, {len(records) - n} manual (not run).")
-    for row in records:
-        if "manual" in row:
-            print(f"  Manual: {row['crate']}/{row['target']} {row['test']} ({row['manual']})")
+    counts = f"{n} passed in plugin suites, {len(records) - n} manual (not run)."
+    print(f"Workspace #[ignore]: {counts}")
+    manual = [f"{r['crate']}/{r['target']} {r['test']} ({r['manual']})" for r in records if "manual" in r]
+    for line in manual:
+        print(f"  Manual: {line}")
+    if path := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(path, "a", encoding="utf-8", newline="\n") as summary:
+            summary.write(f"### Workspace tests marked `#[ignore]`\n\n{counts}\n\n")
+            for line in manual:
+                summary.write(f"    {line}\n")
 
 
 def _run_buffered_command(
