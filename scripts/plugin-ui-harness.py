@@ -1915,6 +1915,11 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         snap_root = snapshots_dir or (iris.private_dir / "snaps")
         snap_root.mkdir(parents=True, exist_ok=True)
 
+        # An occluded macOS window can stop presenting frames. Its settings
+        # still change via IPC while the layout probes retain the previous frame.
+        if sys.platform == "darwin":
+            iris.send("focus-window 0")
+            iris.wait_for("[iris/control] focus-window 0 ok")
         # Wait briefly for initial window paint.
         if settle_s > 0:
             time.sleep(min(0.6, settle_s * 5.0))
@@ -1984,15 +1989,28 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         iris.set_window_frame("standard", settle_s=0.0)
         iris.set_dock_style("standard", settle_s=settle_s)
         actual = iris.resize(1440, 900, settle_s=resize_settle_s)
-        win_w, win_h = normalize_window_size(actual["window"])
-        iris.move_mouse(win_w / 2, win_h / 2)
-        iris.wait_for_toast_clear(max_wait=2.0)
+        baseline_w, baseline_h = normalize_window_size(actual["window"])
+
+        def snap_with_dock(path: Path) -> bool:
+            # Frameless refits video. Keep all three captures at the desktop-
+            # clamped baseline size and show the same chrome after toasts expire.
+            iris.resize(round(baseline_w), round(baseline_h), settle_s=resize_settle_s)
+            iris.wait_for_toast_clear(max_wait=4.0)
+            iris.move_mouse(baseline_w / 2 - 12, baseline_h - 10)
+            iris.move_mouse(baseline_w / 2, baseline_h - 10)
+            deadline = time.perf_counter() + args.timeout
+            while time.perf_counter() < deadline:
+                snap = iris.query_ui_json()
+                if snap["dock_visible"] and snap["bounds"]["dock"] is not None:
+                    return iris.snap(path)
+                time.sleep(0.05)
+            return False
 
         baseline_img: ImageBuffer | None = None
         changed_img: ImageBuffer | None = None
         if not args.skip_snap:
             baseline_path = snap_root / "baseline-graphite.png"
-            if iris.snap(baseline_path):
+            if snap_with_dock(baseline_path):
                 baseline_img = load_image_rgb(baseline_path)
             else:
                 report["failures"].append("visual_recovery: failed to capture baseline graphite snapshot")
@@ -2140,8 +2158,10 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                         and dock_style == "standard"
                     ):
                         changed_path = snap_root / "changed-daylight.png"
-                        if iris.snap(changed_path):
+                        if snap_with_dock(changed_path):
                             changed_img = load_image_rgb(changed_path)
+                        else:
+                            cell_errors.append("failed to capture daylight snapshot with dock")
                     if cell_errors:
                         sweep_failures.append(
                             {
@@ -2352,12 +2372,10 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             )
         )
         if not args.skip_snap:
-            iris.move_mouse(win_w / 2, win_h / 2)
-            iris.wait_for_toast_clear(max_wait=4.0)
             restored_path = snap_root / "restored-graphite.png"
             if baseline_img is None:
                 reset_errors.append("cannot verify pixel recovery because baseline snapshot was missing")
-            elif not iris.snap(restored_path):
+            elif not snap_with_dock(restored_path):
                 reset_errors.append("failed to capture post-reset graphite snapshot")
             else:
                 restored_img = load_image_rgb(restored_path)

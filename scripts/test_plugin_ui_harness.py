@@ -946,7 +946,8 @@ THEMES = {{
 BUILTINS = {{"graphite", "oled", "studio", "glacier", "daylight", "paper"}}
 
 def write_png(path, rgb_tuple):
-    w, h = 16, 16
+    # Keep fixtures tiny but preserve the effect of a one-shot aspect fit.
+    w, h = round(state["w"] / 10), round(state["h"] / 10)
     row = bytes([0] + list(rgb_tuple) * w)
     idat = zlib.compress(row * h)
     def chunk(t, d):
@@ -1039,7 +1040,9 @@ while True:
             continue
         parts = line.split(" ", 1)
         cmd, arg = parts[0], (parts[1].strip() if len(parts) > 1 else "")
-        if cmd == "resize":
+        if cmd == "focus-window":
+            emit(f"[iris/control] focus-window {{arg}} ok")
+        elif cmd == "resize":
             w, h = [float(x) for x in arg.split()]
             state["w"], state["h"] = w, h
             state["renders"] += 1
@@ -1112,6 +1115,8 @@ while True:
             else:
                 emit(f"[iris/control] set_theme {{arg}} failed: denied")
         elif cmd == "set_window_frame":
+            if arg == "frameless" and state["window_frame"] != arg and state["media"]:
+                state["h"] = round(state["w"] * 9 / 16)
             state["window_frame"] = arg
             state["hovered"] = False
             state["bottom_hovered"] = False
