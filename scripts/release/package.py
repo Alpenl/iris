@@ -300,7 +300,7 @@ def imports_pe(path):
     return names
 
 
-def windows_dependencies(executable, prefix, manifest, destination):
+def windows_dependencies(executable, prefix, manifest, destination, *, debug_executable=False):
     available = {p.name.lower(): p for p in prefix.rglob("*.dll")}
     # OS components only. Third party runtimes must come from our checksum manifest.
     system = set("advapi32 avrt bcrypt cabinet cfgmgr32 comctl32 comdlg32 crypt32 cryptbase cryptnet d2d1 d3d11 d3d12 d3dcompiler_47 dcomp dbghelp dnsapi dwrite dwmapi dxgi dxva2 gdi32 hid imm32 iphlpapi kernel32 kernelbase mf mfplat mfreadwrite mfuuid mmdevapi mpr msimg32 msvcrt ncrypt netapi32 normaliz ntdll ole32 oleacc oleaut32 opengl32 powrprof propsys psapi rpcrt4 secur32 setupapi shell32 shcore shlwapi synchronization ucrtbase user32 userenv usp10 uxtheme version windowscodecs winhttp wininet winmm winscard winspool wintrust ws2_32 wtsapi32".split())
@@ -327,6 +327,9 @@ def windows_dependencies(executable, prefix, manifest, destination):
                 if not target.exists():
                     shutil.copy2(source, target)
                 queue.append(target)
+            elif debug_executable and binary == executable and key == "vcruntime140.dll":
+                # Only the CI debug host links the dynamic CRT. Packages use +crt-static.
+                continue
             elif key.removesuffix(".dll") not in system and not key.startswith(("api-ms-win-", "ext-ms-win-")):
                 raise RuntimeError(f"Unapproved external DLL {dep} imported by {binary}; refusing host fallback")
     return graph

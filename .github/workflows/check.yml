@@ -595,14 +595,18 @@ jobs:
           python -B - <<'PYTHON'
           import json, os, tempfile
           from pathlib import Path
-          from scripts.release.package import windows_dependencies
+          from scripts.release.package import imports_pe, windows_dependencies
 
           sdk = Path(os.environ["RUNNER_TEMP"]) / "media-sdk"
           manifest = json.loads((sdk / "compliance/build-manifest.json").read_bytes())
           exe = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug/iris.exe"
           with tempfile.TemporaryDirectory() as stage:
-              graph = windows_dependencies(exe, sdk / "prefix", manifest, Path(stage))
-              print(f"Checked {len(graph)} Windows binaries against the release DLL policy.")
+              try:
+                  graph = windows_dependencies(exe, sdk / "prefix", manifest, Path(stage), debug_executable=True)
+              except RuntimeError:
+                  print("Debug executable imports:", sorted(set(imports_pe(exe))))
+                  raise
+              print(f"Checked {len(graph)} Windows binaries, including the dynamically linked debug host.")
           PYTHON
       - name: Report acceptance coverage for this build
         if: ${{ !cancelled() && (steps.plugin_runtime.outcome == 'success' || steps.plugin_runtime.outcome == 'failure') }}

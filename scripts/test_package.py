@@ -946,6 +946,29 @@ class MacDependencyTests(unittest.TestCase):
 
 
 class PackagingSecurityAndComplianceTests(unittest.TestCase):
+    def test_dynamic_msvc_runtime_is_only_expected_on_the_debug_executable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            exe, prefix, stage = root / "iris.exe", root / "sdk", root / "stage"
+            prefix.mkdir()
+            stage.mkdir()
+            media = prefix / "mpv.dll"
+            media.write_bytes(b"verified")
+            args = exe, prefix, {"files": {"mpv.dll": package.sha(media)}}, stage
+            with patch.object(package, "imports_pe", return_value=["VCRUNTIME140.dll"]):
+                with self.assertRaisesRegex(RuntimeError, "Unapproved external DLL VCRUNTIME140"):
+                    package.windows_dependencies(*args)
+                self.assertEqual(
+                    package.windows_dependencies(*args, debug_executable=True),
+                    {"iris.exe": ["VCRUNTIME140.dll"]},
+                )
+            with patch.object(package, "imports_pe", side_effect=[["mpv.dll"], ["VCRUNTIME140.dll"]]):
+                with self.assertRaisesRegex(RuntimeError, "Unapproved external DLL VCRUNTIME140"):
+                    package.windows_dependencies(*args, debug_executable=True)
+            with patch.object(package, "imports_pe", return_value=["other.dll"]):
+                with self.assertRaisesRegex(RuntimeError, "Unapproved external DLL other"):
+                    package.windows_dependencies(*args, debug_executable=True)
+
     def test_windows_display_profile_uses_system_mscms_only(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
