@@ -4,7 +4,7 @@
 //! full pre-validation and Fail-Closed `write_blocked` checks across ALL targeted stores
 //! BEFORE mutating any in-memory or on-disk configuration.
 
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use iris_core::backup::{
@@ -19,6 +19,8 @@ use super::{WorkbenchController, WorkbenchDomainChanges};
 mod recovery;
 pub(super) use recovery::recover_before_load;
 
+const MAX_RESTORE_BYTES: usize = 16 << 20;
+
 /// Roll back only files actually installed by this restore. A parsed model loses
 /// comments, future fields, and the distinction between defaults and no file.
 struct SectionWrite {
@@ -26,6 +28,12 @@ struct SectionWrite {
     path: PathBuf,
     original: Option<Vec<u8>>,
     installed: Vec<u8>,
+}
+
+impl SectionWrite {
+    fn changed(&self) -> bool {
+        self.original.as_deref() != Some(self.installed.as_slice())
+    }
 }
 
 fn backup_io(err: io::Error) -> BackupError {
@@ -37,11 +45,23 @@ fn read_section(path: &Path) -> io::Result<Option<Vec<u8>>> {
         // Following a symlink would capture its target, then replace the link
         // itself on rollback. Only regular files can be restored byte-for-byte.
         match std::fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_file() => std::fs::read(path).map(Some),
-            Ok(_) => Err(io::Error::other("backup section is not a regular file")),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+            Ok(meta) if !meta.is_file() || meta.len() > MAX_RESTORE_BYTES as u64 => {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+            Ok(_) => {}
         }
+        // Bound both the undo record and any section encountered on restart,
+        // including a replacement that grew after the metadata check.
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(MAX_RESTORE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_RESTORE_BYTES {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Some(bytes))
     })
 }
 
@@ -80,14 +100,14 @@ fn prepare_section(
     if read_original()? != original {
         return Err(BackupError::WriteBlocked(vec![name]));
     }
-    if original.as_deref() != Some(installed.as_slice()) {
-        staged.push(SectionWrite {
-            name,
-            path,
-            original,
-            installed,
-        });
-    }
+    // Even if the bytes already match, the model is about to adopt this
+    // section. Verify it again at commit without rewriting or rolling it back.
+    staged.push(SectionWrite {
+        name,
+        path,
+        original,
+        installed,
+    });
     Ok(())
 }
 
@@ -603,7 +623,8 @@ mod tests {
             Ok(installed.to_owned())
         })
         .unwrap();
-        assert_eq!(written.len(), 1, "an unchanged file needs no rollback");
+        let unchanged = written.pop().unwrap();
+        assert!(!unchanged.changed(), "an unchanged file needs no rollback");
 
         let other = "privacy_mode = false\nfuture_key = independent\n";
         let result =

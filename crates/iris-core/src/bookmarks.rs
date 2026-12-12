@@ -59,7 +59,7 @@ impl LocationStore {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        if matches!(crate::profile_restore::pending(path), Ok(true)) {
+        if !matches!(crate::profile_restore::pending(path), Ok(false)) {
             return Self {
                 backing_path: Some(path.to_owned()),
                 write_block: Some(WriteBlock::RestoreConflict),
@@ -103,7 +103,7 @@ impl LocationStore {
             return None;
         }
         let path = self.persistence_path()?;
-        if matches!(crate::profile_restore::pending(&path), Ok(true)) {
+        if !matches!(crate::profile_restore::pending(&path), Ok(false)) {
             self.block_writes();
             return None;
         }

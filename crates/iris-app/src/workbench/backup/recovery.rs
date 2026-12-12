@@ -6,7 +6,7 @@
 //! can still race the final filesystem call.
 
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::path::Path;
 
 use iris_core::backup::BackupError;
@@ -14,7 +14,7 @@ use iris_core::profile_restore::{checksum, journal_path, lock, pending};
 use iris_core::{bounded_json, fs_util};
 use serde::{Deserialize, Serialize};
 
-use super::{SectionWrite, backup_io, read_section};
+use super::{MAX_RESTORE_BYTES, SectionWrite, backup_io, read_section};
 
 pub(super) const NAMES: [&str; 4] = [
     "settings.conf",
@@ -22,7 +22,6 @@ pub(super) const NAMES: [&str; 4] = [
     "locations.json",
     "presets.json",
 ];
-const MAX_JOURNAL: usize = 16 << 20;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -60,7 +59,10 @@ fn encode(files: &[SectionWrite]) -> io::Result<Vec<u8>> {
         version: 1,
         sections: [const { None }; 4],
     };
-    for file in files {
+    for file in files.iter().filter(|file| file.changed()) {
+        if file.installed.len() > MAX_RESTORE_BYTES {
+            return Err(invalid());
+        }
         fs_util::create_parent(&file.path)?;
         let slot = NAMES
             .iter()
@@ -87,26 +89,14 @@ fn encode(files: &[SectionWrite]) -> io::Result<Vec<u8>> {
             installed: checksum(&file.installed),
         });
     }
-    let mut bytes = bounded_json::encode(&journal, MAX_JOURNAL - 32).map_err(|_| invalid())?;
+    let mut bytes =
+        bounded_json::encode(&journal, MAX_RESTORE_BYTES - 32).map_err(|_| invalid())?;
     bytes.extend(checksum(&bytes));
     Ok(bytes)
 }
 
 fn read_journal(path: &Path) -> io::Result<Vec<u8>> {
-    fs_util::retry_sharing_violation(|| {
-        let meta = fs::symlink_metadata(path)?;
-        if !meta.is_file() || meta.len() > MAX_JOURNAL as u64 {
-            return Err(invalid());
-        }
-        let mut bytes = Vec::new();
-        fs::File::open(path)?
-            .take(MAX_JOURNAL as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_JOURNAL {
-            return Err(invalid());
-        }
-        Ok(bytes)
-    })
+    read_section(path)?.ok_or_else(invalid)
 }
 
 fn clear_journal(path: &Path, expected: &[u8]) -> io::Result<()> {
@@ -150,7 +140,7 @@ fn revert(path: &Path, original: Option<&[u8]>, installed: [u8; 32]) -> io::Resu
 
 pub(super) fn rollback(written: &[SectionWrite]) -> Vec<&'static str> {
     let mut failed = Vec::new();
-    for file in written.iter().rev() {
+    for file in written.iter().rev().filter(|file| file.changed()) {
         if let Err(err) = revert(
             &file.path,
             file.original.as_deref(),
@@ -167,6 +157,15 @@ pub(super) fn rollback(written: &[SectionWrite]) -> Vec<&'static str> {
     failed
 }
 
+fn verify_installed(files: &[SectionWrite]) -> Result<(), BackupError> {
+    for file in files {
+        if !matches!(read_section(&file.path), Ok(Some(current)) if current == file.installed) {
+            return Err(BackupError::WriteBlocked(vec![file.name]));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn install(profile: Option<&Path>, files: &[SectionWrite]) -> Result<(), BackupError> {
     let Some(profile) = profile.or_else(|| files.first().map(|file| file.path.as_path())) else {
         return Ok(());
@@ -181,6 +180,9 @@ pub(super) fn install(profile: Option<&Path>, files: &[SectionWrite]) -> Result<
     let _guard = lock(profile).map_err(backup_io)?;
     if pending(profile).map_err(backup_io)? {
         return Err(BackupError::WriteBlocked(NAMES.to_vec()));
+    }
+    if !files.iter().any(SectionWrite::changed) {
+        return verify_installed(files);
     }
     let path = journal_path(profile);
     let bytes = encode(files).map_err(backup_io)?;
@@ -202,7 +204,10 @@ pub(super) fn install(profile: Option<&Path>, files: &[SectionWrite]) -> Result<
 
     let mut written = 0;
     let result = (|| {
-        for file in files {
+        for (i, file) in files.iter().enumerate() {
+            if !file.changed() {
+                continue;
+            }
             #[cfg(test)]
             super::interruptions::checkpoint("install", &file.path).map_err(backup_io)?;
             fs_util::atomic_write_private_checked(&file.path, &file.installed, || {
@@ -215,16 +220,12 @@ pub(super) fn install(profile: Option<&Path>, files: &[SectionWrite]) -> Result<
                     backup_io(err)
                 }
             })?;
-            written += 1;
+            written = i + 1;
             #[cfg(test)]
             super::interruptions::checkpoint("installed", &file.path).map_err(backup_io)?;
         }
         // An earlier file may have been edited while the later ones were installed.
-        for file in files {
-            if !matches!(read_section(&file.path), Ok(Some(current)) if current == file.installed) {
-                return Err(BackupError::WriteBlocked(vec![file.name]));
-            }
-        }
+        verify_installed(files)?;
         clear_journal(&path, &bytes).map_err(backup_io)
     })();
     if let Err(cause) = result {
@@ -246,13 +247,23 @@ pub(in crate::workbench) fn recover_before_load(
     settings: &Path,
     keymap: &Path,
     presets: &Path,
-) -> io::Result<()> {
+) -> io::Result<Option<fs::File>> {
+    // Keep the guard alive through all startup reads. Checking for a journal
+    // alone would miss an entire restore between two section reads.
+    let guard = match lock(settings) {
+        Ok(guard) => guard,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+            ) && !pending(settings)? =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
     if !pending(settings)? {
-        return Ok(());
-    }
-    let _guard = lock(settings)?;
-    if !pending(settings)? {
-        return Ok(());
+        return Ok(Some(guard));
     }
     let path = journal_path(settings);
     let bytes = read_journal(&path)?;
@@ -260,7 +271,7 @@ pub(in crate::workbench) fn recover_before_load(
     if checksum(data) != digest {
         return Err(invalid());
     }
-    let journal: Journal = bounded_json::decode(data, MAX_JOURNAL).map_err(|_| invalid())?;
+    let journal: Journal = bounded_json::decode(data, MAX_RESTORE_BYTES).map_err(|_| invalid())?;
     if journal.version != 1 || journal.sections.iter().all(Option::is_none) {
         return Err(invalid());
     }
@@ -291,5 +302,6 @@ pub(in crate::workbench) fn recover_before_load(
     if failed {
         return Err(invalid());
     }
-    clear_journal(&path, &bytes)
+    clear_journal(&path, &bytes)?;
+    Ok(Some(guard))
 }

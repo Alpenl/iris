@@ -383,10 +383,9 @@ fn failed_restore_guards_survive_sibling_refresh_pending_edits_and_new_windows()
         assert!(peer.keymap().is_write_blocked());
         assert!(peer.workbench().is_presets_write_blocked());
         assert!(peer.catalog().locations().is_write_blocked());
-        let mut fresh = LocationStore::load_from(&locations);
-        assert!(!fresh.is_write_blocked());
+        assert!(!LocationStore::load_from(&locations).is_write_blocked());
         let startup = peer.clone_workbench_for_secondary_window();
-        let workbench = startup.into_workbench(&mut fresh);
+        let (workbench, mut fresh) = startup.into_parts();
         assert!(workbench.is_settings_write_blocked());
         assert!(workbench.keymap().is_write_blocked());
         assert!(workbench.is_presets_write_blocked());

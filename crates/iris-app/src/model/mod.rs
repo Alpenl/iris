@@ -20,6 +20,7 @@ use iris_core::keymap::Keymap;
 use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::player::{Command, Session, SessionUpdate};
 use iris_core::settings::{OnEof, Settings};
+use iris_core::store::Store;
 use iris_plugin_host::{PluginHost, PluginUpdaterHandle};
 use iris_updater::{UpdaterEvent, UpdaterState};
 
@@ -73,7 +74,7 @@ impl AppModel<Session> {
         UnboundedReceiver<()>,
     )> {
         let (playback, session_rx) = PlaybackOrchestrator::open_window(session, now)?;
-        let workbench = &startup.workbench;
+        let (workbench, locations) = startup.into_parts();
         let (plugins, plugin_wake_rx) = PluginController::open_window(
             plugin_host,
             &workbench.settings.disabled_plugins,
@@ -85,7 +86,9 @@ impl AppModel<Session> {
             .startup_preset_transition
             .as_ref()
             .and_then(|t| t.sidebar_mode);
-        let mut catalog = CatalogController::load(
+        let mut catalog = CatalogController::with_stores(
+            locations,
+            Store::load(),
             preset_sidebar_mode.unwrap_or(SidebarMode::Browse),
             workbench.settings.sort_by,
             workbench.settings.sort_order,
@@ -94,7 +97,6 @@ impl AppModel<Session> {
         if let Some(mode) = preset_sidebar_mode {
             catalog.set_sidebar_mode(mode);
         }
-        let workbench = startup.into_workbench(catalog.locations_mut());
         let mut model = Self::from_parts(playback, catalog, plugins, workbench);
         model.updater = UpdaterController::live();
         model.plugins.enable_github_updater();
@@ -117,7 +119,7 @@ impl AppModel<Session> {
         UnboundedReceiver<()>,
     )> {
         let (playback, session_rx) = PlaybackOrchestrator::open_window(session, now)?;
-        let workbench = &startup.workbench;
+        let (workbench, locations) = startup.into_parts();
         let (plugins, plugin_wake_rx) = PluginController::open_shared_window(
             plugin_host,
             github_updater,
@@ -130,7 +132,9 @@ impl AppModel<Session> {
             .startup_preset_transition
             .as_ref()
             .and_then(|t| t.sidebar_mode);
-        let mut catalog = CatalogController::load(
+        let mut catalog = CatalogController::with_stores(
+            locations,
+            Store::load(),
             preset_sidebar_mode.unwrap_or(SidebarMode::Browse),
             workbench.settings.sort_by,
             workbench.settings.sort_order,
@@ -139,7 +143,6 @@ impl AppModel<Session> {
         if let Some(mode) = preset_sidebar_mode {
             catalog.set_sidebar_mode(mode);
         }
-        let workbench = startup.into_workbench(catalog.locations_mut());
         let mut model = Self::from_parts(playback, catalog, plugins, workbench);
         model.apply_startup_session_settings();
         Ok((model, session_rx, plugin_wake_rx))
@@ -260,7 +263,7 @@ impl<S> AppModel<S> {
         let mut startup = self.workbench.clone_for_secondary_window();
         let locations = self.catalog.locations();
         if locations.has_restore_conflict() {
-            startup.blocked_locations = Some(locations.clone());
+            startup.locations = Some(locations.clone());
         }
         startup
     }

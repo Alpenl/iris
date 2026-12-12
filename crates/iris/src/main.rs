@@ -195,7 +195,7 @@ fn attach_parent_console(stderr: bool) {
 #[cfg(not(target_os = "windows"))]
 fn attach_parent_console(_: bool) {}
 
-fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
+fn run(initial: Vec<PathBuf>, cli_locale: UiLocale) -> ExitCode {
     // This variable makes GPUI draw into an opaque swap chain, which hides
     // the video layer underneath (docs/ARCHITECTURE.md).
     #[cfg(target_os = "windows")]
@@ -211,7 +211,7 @@ fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
             instance::Claim::Forwarded => return ExitCode::SUCCESS,
             instance::Claim::Rejected => {
                 attach_parent_console(true);
-                let msg = _cli_locale.pick(
+                let msg = cli_locale.pick(
                     "无法将打开请求交给正在运行的实例",
                     "Failed to forward open request to running instance",
                 );
@@ -221,6 +221,22 @@ fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
         }
     };
     logging::init();
+    let startup = match StartupWorkbench::load() {
+        Ok(startup) => startup,
+        Err(e) => {
+            // A partially restored profile is unsafe even for key bindings,
+            // plugins, automatic updates and the OS recent-document policy.
+            log::error!("profile unavailable before startup: {:?}", e.kind());
+            attach_parent_console(true);
+            let message = cli_locale.pick(
+                "无法安全读取配置，已停止启动。请关闭其他 Iris 实例后重试。若仍失败，请保留配置目录和恢复记录。",
+                "Iris could not safely load your profile. Close other Iris instances and try again. If the problem persists, keep the profile directory and recovery record intact.",
+            );
+            let _ = writeln!(io::stderr(), "Iris: {message}");
+            logging::shutdown();
+            return ExitCode::FAILURE;
+        }
+    };
     // Native file URLs delivered by the application backend (e.g. Finder).
     let (open_tx, mut open_rx) = futures::channel::mpsc::unbounded::<Vec<PathBuf>>();
     let app = Application::new().with_assets(assets::Assets);
@@ -250,7 +266,6 @@ fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
         ]) {
             log::error!("fonts: {e:#}");
         }
-        let startup = StartupWorkbench::load();
         let ui_locale = resolve_locale(
             startup.settings().locale,
             platform::system_locale_tag().as_deref(),

@@ -66,9 +66,7 @@ fn hook(f: impl Fn(&str, &Path) -> io::Result<()> + 'static) {
 }
 
 fn profile(dir: &Path) -> (WorkbenchController, LocationStore) {
-    let startup = StartupWorkbench::from_paths(dir.join("settings.conf"), dir.join("keymap.json"));
-    let mut locations = LocationStore::load_from(&dir.join("locations.json"));
-    (startup.into_workbench(&mut locations), locations)
+    StartupWorkbench::from_paths(dir.join("settings.conf"), dir.join("keymap.json")).into_parts()
 }
 
 fn snapshot(dir: &Path) -> [Option<Vec<u8>>; 4] {
@@ -159,8 +157,16 @@ fn restore_worker() {
         Ok(())
     });
     let startup = StartupWorkbench::load();
-    let mut locations = LocationStore::load();
-    let mut wb = startup.into_workbench(&mut locations);
+    if step == "restart-blocked" {
+        assert!(
+            startup.is_err(),
+            "unsafe startup must not produce a workbench"
+        );
+        let (mut wb, mut locations) = profile(&dir);
+        assert_blocked(&mut wb, &mut locations);
+        return;
+    }
+    let (mut wb, mut locations) = startup.unwrap().into_parts();
     if step == "restart" {
         assert!(wb.write_blocked_configs().is_empty());
         assert!(wb.settings().privacy_mode);
@@ -186,10 +192,6 @@ fn restore_worker() {
                 .dock_style,
             Some(DockStyle::Floating)
         );
-        return;
-    }
-    if step == "restart-blocked" {
-        assert_blocked(&mut wb, &mut locations);
         return;
     }
     assert_ne!(step, "recovering", "failed to reach the undo checkpoint");
@@ -250,6 +252,11 @@ fn interrupted_preparation_undo_and_commit_each_have_one_restart_outcome() {
     for stop in ["prepared", "recovering", "committed"] {
         let dir = unique_dir("boundaries");
         seed(&dir);
+        // Local path preferences are not portable backup sections.
+        let rules = dir.join("folder-skips.json");
+        let local_only =
+            br#"{"version":1,"folders":{"/local-only":{"intro_seconds":5,"outro_seconds":3}}}"#;
+        fs::write(&rules, local_only).unwrap();
         let before = snapshot(&dir);
         if stop == "recovering" {
             child(&dir, "presets.json", INTERRUPTED);
@@ -263,7 +270,8 @@ fn interrupted_preparation_undo_and_commit_each_have_one_restart_outcome() {
             let conf = fs::read_to_string(dir.join("settings.conf")).unwrap();
             assert!(conf.contains("future_flag = keep"));
         } else {
-            assert!(journal(&dir).is_file());
+            let marker = fs::read(journal(&dir)).unwrap();
+            assert!(!String::from_utf8_lossy(&marker).contains("local-only"));
             if stop == "prepared" {
                 assert_eq!(after, before);
             } else {
@@ -274,6 +282,7 @@ fn interrupted_preparation_undo_and_commit_each_have_one_restart_outcome() {
             assert_eq!(snapshot(&dir), before);
         }
         assert!(!journal(&dir).exists());
+        assert_eq!(fs::read(&rules).unwrap(), local_only);
         fs::remove_dir_all(dir).unwrap();
     }
 }
@@ -450,9 +459,8 @@ fn corrupt_future_or_misbound_journals_never_authorize_a_write() {
     // are insufficient evidence of ownership after a profile override changes.
     let other = dir.join("other.json");
     fs::copy(dir.join("keymap.json"), &other).unwrap();
-    let mut locations = LocationStore::load_from(&dir.join("locations.json"));
-    let mut wb = StartupWorkbench::from_paths(dir.join("settings.conf"), other.clone())
-        .into_workbench(&mut locations);
+    let (mut wb, mut locations) =
+        StartupWorkbench::from_paths(dir.join("settings.conf"), other.clone()).into_parts();
     assert_blocked(&mut wb, &mut locations);
     assert_eq!(snapshot(&dir), pending);
     assert_eq!(Some(fs::read(other).unwrap()), pending[1]);
@@ -556,5 +564,113 @@ fn windows_readable_but_delete_locked_last_section_rolls_back_prior_writes() {
     drop(held);
     wb.import_profile_bundle_bytes(BUNDLE, BackupSelection::all(), &mut loc)
         .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn startup_rejects_a_partial_profile_before_loading_any_policy() {
+    let dir = unique_dir("startup-policy");
+    seed(&dir);
+    child(&dir, "presets.json", INTERRUPTED);
+    fs::write(journal(&dir), b"damaged").unwrap();
+    let pending = snapshot(&dir);
+    child(&dir, "restart-blocked", 0);
+    let (wb, locations) = profile(&dir);
+    assert_ne!(wb.settings().theme_id, "nord");
+    assert_eq!(
+        wb.settings().auto_update,
+        iris_core::settings::AutoUpdateMode::Off
+    );
+    assert_ne!(wb.keymap().scheme, KeymapScheme::Iina);
+    assert!(wb.presets().get("new-desk").is_none());
+    assert!(locations.bookmarks.is_empty());
+    assert_eq!(snapshot(&dir), pending);
+    assert_eq!(fs::read(journal(&dir)).unwrap(), b"damaged");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn startup_excludes_a_restore_even_before_its_journal_is_written() {
+    let dir = unique_dir("startup-lock");
+    seed(&dir);
+    let settings = dir.join("settings.conf");
+    let guard = lock(&settings).unwrap();
+    assert!(!journal(&dir).exists());
+    child(&dir, "restart-blocked", 0);
+    drop(guard);
+    let startup = StartupWorkbench::from_paths(settings, dir.join("keymap.json"));
+    fs::write(dir.join("locations.json"), b"{}").unwrap();
+    let (wb, locations) = startup.into_parts();
+    assert!(wb.write_blocked_configs().is_empty());
+    assert_eq!(locations.bookmarks[0].id, "old");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_reads_a_read_only_profile_and_recovers_non_utf8_paths() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let base = unique_dir("opaque");
+    let mut name = base.file_name().unwrap().to_owned();
+    name.push(std::ffi::OsStr::from_bytes(b"\xff"));
+    let dir = base.with_file_name(name);
+    fs::rename(&base, &dir).unwrap();
+    seed(&dir);
+    let before = snapshot(&dir);
+    let mode = fs::metadata(&dir).unwrap().permissions();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    child(&dir, "restart", 0);
+    fs::set_permissions(&dir, mode).unwrap();
+    child(&dir, "locations.json", INTERRUPTED);
+    child(&dir, "restart", 0);
+    assert_eq!(snapshot(&dir), before);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restore_checks_unchanged_selected_sections_without_replacing_them() {
+    let dir = unique_dir("unchanged");
+    seed(&dir);
+    let keymap = dir.join("keymap.json");
+    let mut exact = iris_core::keymap::Keymap::default();
+    exact.set_scheme(KeymapScheme::Iina);
+    fs::write(&keymap, exact.export_json().unwrap()).unwrap();
+    let mut expected = snapshot(&dir);
+    let (mut wb, mut loc) = profile(&dir);
+    let edit = br#"{"scheme":"mpv","overrides":{}}"#;
+    hook(move |phase, path| {
+        if phase == "installed" && path.ends_with("settings.conf") {
+            fs::write(&keymap, edit)?;
+        }
+        assert!(
+            !path.ends_with("keymap.json"),
+            "no install or undo for this file"
+        );
+        Ok(())
+    });
+    let result = wb.import_profile_bundle_bytes(BUNDLE, BackupSelection::all(), &mut loc);
+    HOOK.set(None);
+    assert_eq!(result, Err(BackupError::WriteBlocked(vec!["keymap.json"])));
+    assert!(wb.keymap().is_write_blocked());
+    assert!(wb.settings().privacy_mode);
+    expected[1] = Some(edit.to_vec());
+    assert_eq!(snapshot(&dir), expected);
+    assert!(!journal(&dir).exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn recovery_protects_an_oversized_replacement_without_loading_it() {
+    let dir = unique_dir("oversized");
+    seed(&dir);
+    child(&dir, "keymap.json", INTERRUPTED);
+    let keymap = dir.join("keymap.json");
+    let len = super::MAX_RESTORE_BYTES as u64 + 1;
+    fs::File::create(&keymap).unwrap().set_len(len).unwrap();
+    let record = fs::read(journal(&dir)).unwrap();
+    child(&dir, "restart-blocked", 0);
+    assert_eq!(fs::metadata(&keymap).unwrap().len(), len);
+    assert_eq!(fs::read(journal(&dir)).unwrap(), record);
     fs::remove_dir_all(dir).unwrap();
 }
