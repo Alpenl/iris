@@ -54,6 +54,11 @@ pub(super) fn dock_uses_floating_timeline(style: DockStyle, dock_floating: bool)
     dock_floating || style == DockStyle::Floating
 }
 
+// The container and its non-shrinking ruler must reserve the same height.
+fn floating_timeline_height(scale: f32) -> f32 {
+    (20. * scale).round().max(20.)
+}
+
 pub(super) fn dock_sep(compact: bool, hide_dividers: bool, t: ThemeTokens) -> Div {
     if hide_dividers {
         let (h, mx) = if compact { (14., 3.) } else { (16., 6.) };
@@ -113,7 +118,7 @@ impl WindowShell {
         let shell = self.effective_shell_config();
         let style = shell.dock_style;
         if dock_uses_floating_timeline(style, pres.dock_floating) {
-            base + 20.
+            base + floating_timeline_height(t.ui_scale)
         } else if shell.dock_is_dual_row() {
             base + 18.
         } else {
@@ -430,6 +435,19 @@ mod tests {
     use iris_core::settings::DockStyle;
 
     use super::{dock_row_pad_x, dock_uses_floating_timeline};
+
+    #[test]
+    fn floating_timeline_reserves_its_scaled_height_above_the_controls() {
+        use iris_core::settings::UiSize;
+        for (size, height) in [
+            (UiSize::Small, 20.),
+            (UiSize::Standard, 22.),
+            (UiSize::Large, 25.),
+            (UiSize::XLarge, 28.),
+        ] {
+            assert_eq!(super::floating_timeline_height(size.layout_scale()), height);
+        }
+    }
 
     #[test]
     fn hover_overlay_av_docks_unify_on_integrated_floating_timeline_and_symmetric_padding() {

@@ -454,7 +454,7 @@ pub(super) fn render_floating_timeline_row(
     let state = m.playback_view().state();
     let mono_font = ThemeFonts::of(cx).mono;
     let pad_x = dock_row_pad_x(compact);
-    let row_h = (20. * t.ui_scale).round().max(20.);
+    let row_h = super::floating_timeline_height(t.ui_scale);
     if state.is_live {
         return div()
             .flex_none()
