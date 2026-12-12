@@ -517,7 +517,7 @@ impl<S: SessionPort> AppModel<S> {
         }
     }
 
-    /// Atomically validates and restores selected configuration sections from a portable backup
+    /// Validates all selected configuration sections before restoring them from a portable backup
     /// bundle, reconciling playback settings, locale, catalog sort order, plugin enablement,
     /// auto-update policy, plugin themes, and active workspace preset state.
     pub fn import_profile_bundle_bytes(

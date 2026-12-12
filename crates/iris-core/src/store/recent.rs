@@ -351,7 +351,7 @@ impl Store {
         }
         let outcome = match sync_recent_files(
             dir,
-            self.clear_all_recent,
+            false,
             &self.recent_removals,
             &self.recent_pushes,
             &self.recent_title_updates,
@@ -382,7 +382,6 @@ impl Store {
                 self.recent_pushes.clear();
                 self.recent_removals.clear();
                 self.recent_title_updates.clear();
-                self.clear_all_recent = false;
                 self.refresh_recent = false;
                 Ok(())
             }
@@ -457,13 +456,37 @@ impl Store {
         changed
     }
 
-    pub fn clear_recent(&mut self) {
+    /// Commit an explicit clear under the same lock as normal recent edits.
+    /// Never leave a failed clear queued for a later save: it would erase items
+    /// opened after the user was told the operation failed.
+    pub fn clear_recent(&mut self) -> io::Result<()> {
+        if self.recent_write_blocked {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let dir = self.target_dir().ok_or(io::ErrorKind::NotFound)?;
+        let _lock = fs_util::lock_file(&dir.join("records.lock"))?;
+        match sync_recent_files(&dir, true, &HashSet::new(), &[], &BTreeMap::new())? {
+            RecentSyncOutcome::WriteBlocked(..) => {
+                self.recent_write_blocked = true;
+                Err(io::ErrorKind::InvalidData.into())
+            }
+            RecentSyncOutcome::Synced(..) => {
+                self.observe_recent_clear();
+                Ok(())
+            }
+        }
+    }
+
+    /// Mirror a completed clear before processing another open in this window.
+    /// There is no second disk clear, so newer records remain intact.
+    pub fn observe_recent_clear(&mut self) {
         self.recent.clear();
         self.recent_titles.clear();
         self.recent_pushes.clear();
         self.recent_removals.clear();
         self.recent_title_updates.clear();
-        self.clear_all_recent = true;
-        self.save();
+        // A sibling could clear a file repaired after this window's read failed.
+        // Recheck both files under the lock before accepting new edits on disk.
+        self.refresh_recent = self.recent_write_blocked;
     }
 }

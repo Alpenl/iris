@@ -569,7 +569,10 @@ impl Keymap {
     pub fn load() -> Self {
         keymap_path()
             .map(|p| Self::load_from(&p))
-            .unwrap_or_default()
+            .unwrap_or_else(|| Self {
+                write_blocked: true,
+                ..Self::default()
+            })
     }
 
     pub fn load_from(path: &Path) -> Self {
@@ -624,12 +627,22 @@ impl Keymap {
         self.write_blocked
     }
 
+    /// Protect a disk file after an incomplete backup rollback.
+    pub fn block_writes(&mut self) {
+        self.write_blocked = true;
+    }
+
+    /// Only stores loaded from disk have a destination. A default keymap is in-memory.
+    pub fn persistence_path(&self) -> Option<PathBuf> {
+        self.backing_path.clone()
+    }
+
     pub fn save(&self) {
         if self.write_blocked {
             log::warn!("refusing to overwrite unreadable or corrupt keymap.json");
             return;
         }
-        let Some(p) = self.backing_path.clone().or_else(keymap_path) else {
+        let Some(p) = self.persistence_path() else {
             return;
         };
         if let Err(e) = self.save_to(&p) {
@@ -644,13 +657,7 @@ impl Keymap {
                 "keymap.json is write-blocked",
             ));
         }
-        let payload = PersistedKeymap {
-            scheme: self.scheme,
-            overrides: self.overrides.clone(),
-        };
-        let json = serde_json::to_string_pretty(&payload)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs_util::atomic_write(path, json.as_bytes())
+        fs_util::atomic_write(path, self.export_json()?)
     }
 
     pub fn set_scheme(&mut self, scheme: KeymapScheme) {
@@ -740,6 +747,16 @@ impl Keymap {
     }
 
     pub fn export_json(&self) -> std::io::Result<String> {
+        self.to_persisted_json(None)
+    }
+
+    /// Validate the original with the on-disk parser. Import quotas apply
+    /// only to the incoming shortcut bundle.
+    pub fn to_persisted_json(&self, original: Option<&str>) -> std::io::Result<String> {
+        if let Some(text) = original {
+            serde_json::from_str::<PersistedKeymap>(text)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        }
         let payload = PersistedKeymap {
             scheme: self.scheme,
             overrides: self.overrides.clone(),
@@ -796,7 +813,7 @@ impl Keymap {
             backing_path: self.backing_path.clone(),
             write_blocked: false,
         };
-        if let Some(path) = next.backing_path.clone().or_else(keymap_path)
+        if let Some(path) = next.persistence_path()
             && let Err(err) = next.save_to(&path)
         {
             log::error!("saving keymap to {} failed: {err}", path.display());

@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 pub use event::{EVENT_SCHEMA_VERSION, EventLevel, TelemetryEvent, TelemetrySink};
 pub(crate) use redact::record_secret_value;
 pub use redact::{redact_json, redact_text, register_sensitive_keys, url_host};
+pub use writer::LogWriteStatus;
 
 use event::global_bus;
 use writer::{DEFAULT_MAX_BACKUPS, DEFAULT_MAX_FILE_BYTES, RotatingFile};
@@ -76,6 +77,16 @@ pub fn events_log_path() -> Option<PathBuf> {
     log_path().map(|p| p.with_file_name("events.jsonl"))
 }
 
+/// Current text log health, or `None` if the file was never opened.
+pub fn log_write_status() -> Option<LogWriteStatus> {
+    TEXT_LOG.get().map(|file| file.status())
+}
+
+/// Current JSONL file health, independent of delivery to extra sinks.
+pub fn events_log_write_status() -> Option<LogWriteStatus> {
+    global_bus().file_status()
+}
+
 /// Initializes rotating text logs, structured JSONL event sink, and global panic hook.
 pub fn init() {
     static INIT: Once = Once::new();
@@ -89,7 +100,7 @@ pub fn init() {
                 Ok(rotating) => {
                     let rotating = Arc::new(rotating);
                     let marker = format!("--- session_start {} ---\n", session_id());
-                    let _ = rotating.write_bytes(marker.as_bytes(), true);
+                    rotating.write_bytes(marker.as_bytes(), true);
                     let _ = TEXT_LOG.set(rotating.clone());
                     Some(rotating)
                 }
@@ -104,7 +115,9 @@ pub fn init() {
         } else {
             None
         };
-        let text_log_ready = text_file.is_some();
+        let text_log_ready = text_file
+            .as_ref()
+            .is_some_and(|file| !file.status().last_write_failed);
 
         builder.format(move |buf, record| {
             let line = format_log_line(
@@ -114,7 +127,7 @@ pub fn init() {
                 *record.args(),
             );
             if let Some(file) = &text_file {
-                let _ = file.write_bytes(line.as_bytes(), should_flush_level(record.level()));
+                file.write_bytes(line.as_bytes(), should_flush_level(record.level()));
             }
             buf.write_all(line.as_bytes())
         });
@@ -254,7 +267,7 @@ fn install_panic_hook() {
             emitted.ts_ms
         );
         if let Some(text) = TEXT_LOG.get() {
-            let _ = text.write_bytes(line.as_bytes(), true);
+            text.write_bytes(line.as_bytes(), true);
         }
         eprint!("{line}");
         flush();

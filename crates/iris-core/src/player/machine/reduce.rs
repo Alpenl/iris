@@ -318,7 +318,9 @@ pub fn coalesce_updates(mut batch: Vec<SessionUpdate>) -> Vec<SessionUpdate> {
     }
     // Mark surviving indices using a reverse pass per barrier-delimited segment:
     // keeping the last occurrence of each `(playlist_entry_id, slot)` preserves exact
-    // order-of-last-occurrence semantics in O(N) time without shifting elements.
+    // order of last occurrence without shifting elements. Linear for a bounded
+    // number of entry IDs per segment. The extra_seen scan is O(N * distinct IDs)
+    // when a single segment spans many playlist entries.
     let mut stack_keep = [0u64; 16];
     let mut heap_keep: Vec<u64> = Vec::new();
     let keep_words: &mut [u64] = if len <= stack_keep.len() * 64 {

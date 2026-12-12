@@ -621,7 +621,7 @@ mod tests {
     use crate::library::Kind;
     use crate::media_uri::MediaUri;
 
-    use super::machine::{LoadedTransport, MediaIdentity, OpeningTransport};
+    use super::machine::{LoadedTransport, MediaIdentity, MpvOp, OpeningTransport};
     use super::{
         MediaSourceState, PlaybackRelay, RemoteMediaRequest, Session, SessionEvent, SessionUpdate,
     };
@@ -658,7 +658,27 @@ mod tests {
             },
             false,
         );
+        // The visual transform is maintained by Session before the pure reducer.
+        // A stale update must be fenced before *either* state is changed.
+        for update in [
+            SessionUpdate {
+                playlist_entry_id: Some(2),
+                event: SessionEvent::Position(8.),
+            },
+            SessionUpdate {
+                playlist_entry_id: Some(2),
+                event: SessionEvent::SourceRotation(-90),
+            },
+            SessionUpdate {
+                playlist_entry_id: None,
+                event: SessionEvent::Volume(43.),
+            },
+        ] {
+            assert_eq!(session.apply_update(&update), Some(&update.event));
+        }
         for event in [
+            SessionEvent::Position(99.),
+            SessionEvent::SourceRotation(90),
             SessionEvent::Ended(true),
             SessionEvent::Loaded,
             SessionEvent::Error(-13),
@@ -674,6 +694,9 @@ mod tests {
         }
         assert!(!session.state().ended);
         assert!(!session.state().loaded);
+        assert_eq!(session.state().time_pos, 8.);
+        assert_eq!(session.visual.source_rotation, 270);
+        assert_eq!(session.state().volume, 43.);
         assert!(matches!(
             &session.machine.source,
             MediaSourceState::Opening {
@@ -789,49 +812,83 @@ mod tests {
         );
         // Load directly into mpv so mpv still has a live `active_playlist_entry_id`,
         // while `session.machine.source` remains `Idle` (`entry_id() == None`).
-        session
+        let active_id = session
             .mpv
             .loadfile_with_options(&clip, "replace", &[("pause", "yes")])
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while session.mpv.get_property_f64("duration").is_err() {
+        let duration = loop {
+            if let Ok(duration) = session.mpv.get_property_f64("duration")
+                && duration.is_finite()
+                && duration > 0.
+                && super::backend::active_playlist_entry_id(&session.mpv) == Some(active_id)
+            {
+                break duration;
+            }
             assert!(Instant::now() < deadline, "mpv clip never loaded");
             std::thread::sleep(Duration::from_millis(10));
-        }
+        };
+        // The pump emits overflow without an ID. The adapter must compare the
+        // current backend entry against the machine before copying properties.
+        let overflow = SessionUpdate {
+            playlist_entry_id: None,
+            event: SessionEvent::QueueOverflow,
+        };
+        let begin = |session: &mut Session, id| {
+            session.machine.begin_load(
+                id,
+                MediaIdentity {
+                    local_path: None,
+                    uri: "memory://clip".into(),
+                    title: None,
+                    private_identity: false,
+                    kind: Kind::Video,
+                    photo: None,
+                },
+                false,
+                OpeningTransport::Local,
+                false,
+            );
+        };
 
         assert!(matches!(
             session.machine.source,
             MediaSourceState::Idle { .. }
         ));
-        session.apply(&SessionEvent::QueueOverflow);
+        assert_eq!(session.apply_update(&overflow), Some(&overflow.event));
+        assert_eq!(session.state().duration, 0.);
         assert!(
             !session.state().loaded,
             "QueueOverflow in Idle must not mark session loaded"
         );
 
-        // Repeat in Failed state.
-        session.machine.begin_load(
-            99,
-            MediaIdentity {
-                local_path: None,
-                uri: "memory://failed".into(),
-                title: None,
-                private_identity: false,
-                kind: Kind::Video,
-                photo: None,
-            },
-            false,
-            OpeningTransport::Local,
-            false,
-        );
+        begin(&mut session, active_id + 1);
+        assert_eq!(session.apply_update(&overflow), Some(&overflow.event));
+        assert_eq!(session.machine.source.entry_id(), Some(active_id + 1));
+        assert_eq!(session.state().duration, 0.);
+        assert!(!session.state().loaded);
+
         session.machine.transition_to_failed(Default::default());
         assert!(session.is_failed());
-        session.apply(&SessionEvent::QueueOverflow);
+        assert_eq!(session.apply_update(&overflow), Some(&overflow.event));
         assert!(
             !session.state().loaded,
             "QueueOverflow in Failed must not mark session loaded"
         );
         assert!(session.is_failed());
+
+        // Lost FILE_LOADED: a matching entry must promote the opening session.
+        begin(&mut session, active_id);
+        assert_eq!(session.apply_update(&overflow), Some(&overflow.event));
+        assert!(session.state().loaded);
+        assert_eq!(session.state().duration, duration);
+        let refresh = [MpvOp::RefreshTracks, MpvOp::RefreshChapters];
+        assert_eq!(session.machine.take_deferred_refresh_ops(), refresh);
+        assert!(session.machine.take_deferred_refresh_ops().is_empty());
+        // A later overflow while loaded must refresh tracks and chapters too.
+        assert_eq!(session.apply_update(&overflow), Some(&overflow.event));
+        assert_eq!(session.machine.take_deferred_refresh_ops(), refresh);
+        assert!(session.machine.take_deferred_refresh_ops().is_empty());
         session.shutdown();
     }
 }

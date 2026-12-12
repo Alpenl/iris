@@ -176,10 +176,23 @@ pub(in crate::ui) fn backup_error_message(loc: UiLocale, err: &BackupError) -> S
             let names = files.join(loc.pick("、", ", "));
             match loc {
                 UiLocale::ZhHans => {
-                    format!("已中止还原：{names} 处于损坏保护锁定状态，未改动任何配置")
+                    format!(
+                        "已中止还原。{names} 受写保护或在还原过程中发生了变化。请检查原件后重启 Iris。"
+                    )
                 }
                 UiLocale::En => format!(
-                    "Restore aborted: {names} are write-protected; no configuration was modified"
+                    "Restore stopped. Check {names} for write protection or changes made during the restore, then restart Iris."
+                ),
+            }
+        }
+        BackupError::RollbackIncomplete(files) => {
+            let names = files.join(loc.pick("、", ", "));
+            match loc {
+                UiLocale::ZhHans => {
+                    format!("还原失败，未能恢复 {names} 的原件。当前设置未切换，请先检查磁盘文件。")
+                }
+                UiLocale::En => format!(
+                    "Restore failed. Could not revert {names}. Current settings are unchanged. Check the files on disk."
                 ),
             }
         }

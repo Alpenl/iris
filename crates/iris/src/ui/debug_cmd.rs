@@ -11,6 +11,7 @@ use iris_core::catalog::SidebarMode;
 use iris_core::settings::{DockStyle, WindowFrame, legacy_chrome_style};
 
 use super::WindowShell;
+use super::chrome::ToolbarButtonProbe;
 use super::controls::visible_toolbar_count_for_width;
 use crate::platform;
 use crate::theme::{BUILTIN_THEMES, ThemeTokens, rgba_to_hex};
@@ -123,16 +124,31 @@ fn json_escape(input: &str) -> String {
 }
 
 fn json_bounds(rect: Option<Bounds<Pixels>>) -> String {
-    match rect {
-        Some(b) => format!(
-            "{{\"x\":{:.2},\"y\":{:.2},\"w\":{:.2},\"h\":{:.2}}}",
-            f32::from(b.origin.x),
-            f32::from(b.origin.y),
-            f32::from(b.size.width),
-            f32::from(b.size.height),
-        ),
-        None => "null".to_owned(),
+    let Some(b) = rect else {
+        return "null".to_owned();
+    };
+    let [x, y, w, h] = [b.origin.x, b.origin.y, b.size.width, b.size.height].map(f32::from);
+    if ![x, y, w, h].into_iter().all(f32::is_finite) {
+        return "null".to_owned();
     }
+    // Keep the exact f32 width: rounding can move a dock across a toolbar breakpoint.
+    format!(r#"{{"x":{x:.2},"y":{y:.2},"w":{w},"h":{h:.2}}}"#)
+}
+
+fn json_toolbar_buttons(buttons: &[ToolbarButtonProbe]) -> String {
+    buttons
+        .iter()
+        .map(|button| {
+            format!(
+                r#"{{"plugin_id":{},"id":{},"action_id":{},"bounds":{}}}"#,
+                json_escape(&button.plugin_id),
+                json_escape(&button.id),
+                json_escape(&button.action_id),
+                json_bounds(Some(button.bounds)),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 struct UiJsonInput<'a> {
@@ -160,10 +176,14 @@ struct UiJsonInput<'a> {
     bounds_sidebar_toggle: Option<Bounds<Pixels>>,
     bounds_dock: Option<Bounds<Pixels>>,
     bounds_more_menu: Option<Bounds<Pixels>>,
+    bounds_plugin_overflow: Option<Bounds<Pixels>>,
     bounds_info: Option<Bounds<Pixels>>,
     bounds_app_menu: Option<Bounds<Pixels>>,
     toolbar_total: usize,
     toolbar_visible: usize,
+    toolbar_inline: bool,
+    toolbar_buttons: &'a [ToolbarButtonProbe],
+    toolbar_overflow_buttons: &'a [ToolbarButtonProbe],
     status_total: usize,
     overlay_nodes: usize,
     timed_cues: usize,
@@ -191,7 +211,20 @@ fn format_ui_json(input: &UiJsonInput<'_>) -> String {
     let s = input.shell;
     let frameless = s.frame == WindowFrame::Frameless;
     let mut json = format!(
-        "{{\"theme_id\":{},\"active_plugin_theme_loaded\":{},\"window_frame\":{},\"dock_style\":{},\"directory_open\":{},\"sidebar_tabs\":[{}],\"dock_visible\":{},\"chrome_visible\":{},\"consent_open\":{},\"installed_plugins\":[{}],\"renders\":{},\"window\":{{\"w\":{:.2},\"h\":{:.2}}},\"shell\":{{\"frameless\":{},\"titlebar_mode\":{},\"titlebar_hidden\":{},\"titlebar_visible\":{},\"dock_mode\":{},\"hide_dividers\":{},\"sidebar_entries_visible\":{},\"viewport_drag_window\":{},\"fit_window_to_video\":{},\"effective_sidebar_width\":{:.2},\"floating_dock_max_width\":{},\"dock_margin\":{}}},\"colors\":{{\"window_bg\":{},\"dock_bg\":{},\"text\":{},\"text_muted\":{},\"text_dim\":{},\"text_faint\":{},\"accent\":{},\"accent_text\":{},\"danger\":{},\"line\":{},\"line_strong\":{}}},\"bounds\":{{\"settings\":{},\"sidebar_toggle\":{},\"dock\":{},\"more_menu\":{},\"info\":{},\"app_menu\":{}}},\"plugins\":{{\"toolbar_total\":{},\"toolbar_visible\":{},\"status_total\":{},\"overlay_nodes\":{},\"timed_cues\":{}}}}}",
+        concat!(
+            r#"{{"theme_id":{},"active_plugin_theme_loaded":{},"window_frame":{},"dock_style":{},"#,
+            r#""directory_open":{},"sidebar_tabs":[{}],"dock_visible":{},"chrome_visible":{},"#,
+            r#""consent_open":{},"installed_plugins":[{}],"renders":{},"window":{{"w":{:.2},"h":{:.2}}},"#,
+            r#""shell":{{"frameless":{},"titlebar_mode":{},"titlebar_hidden":{},"titlebar_visible":{},"#,
+            r#""dock_mode":{},"hide_dividers":{},"sidebar_entries_visible":{},"viewport_drag_window":{},"#,
+            r#""fit_window_to_video":{},"effective_sidebar_width":{:.2},"floating_dock_max_width":{},"dock_margin":{}}},"#,
+            r#""colors":{{"window_bg":{},"dock_bg":{},"text":{},"text_muted":{},"text_dim":{},"text_faint":{},"#,
+            r#""accent":{},"accent_text":{},"danger":{},"line":{},"line_strong":{}}},"#,
+            r#""bounds":{{"settings":{},"sidebar_toggle":{},"dock":{},"more_menu":{},"plugin_overflow":{},"info":{},"app_menu":{}}},"#,
+            r#""plugins":{{"toolbar_total":{},"toolbar_visible":{},"toolbar_inline":{},"#,
+            r#""toolbar_buttons":[{}],"toolbar_overflow_buttons":[{}],"status_total":{},"overlay_nodes":{},"timed_cues":{}}},"#,
+            r#""ui_size":{},"layout_scale":{},"sizes":{{"#,
+        ),
         json_escape(public_theme_id),
         input.active_plugin_theme_loaded,
         json_escape(window_frame_str(input.window_frame)),
@@ -232,19 +265,20 @@ fn format_ui_json(input: &UiJsonInput<'_>) -> String {
         json_bounds(input.bounds_sidebar_toggle),
         json_bounds(input.bounds_dock),
         json_bounds(input.bounds_more_menu),
+        json_bounds(input.bounds_plugin_overflow),
         json_bounds(input.bounds_info),
         json_bounds(input.bounds_app_menu),
         input.toolbar_total,
         input.toolbar_visible,
+        input.toolbar_inline,
+        json_toolbar_buttons(input.toolbar_buttons),
+        json_toolbar_buttons(input.toolbar_overflow_buttons),
         input.status_total,
         input.overlay_nodes,
         input.timed_cues,
+        json_escape(input.ui_size.as_str()),
+        input.ui_size.layout_scale(),
     );
-    json.pop();
-    json.push_str(&format!(
-        ",\"ui_size\":{},\"sizes\":{{",
-        json_escape(input.ui_size.as_str())
-    ));
     let sizes = [
         ("text_xs", t.text_xs),
         ("text_sm", t.text_sm),
@@ -391,6 +425,54 @@ impl WindowShell {
                     self.chrome.feedback.toast(),
                 );
             }
+            "interaction" => {
+                // Do not dump media paths, clipboard data or user-entered text.
+                let (epoch, buckets, thumbnails) = self.video_preview.debug_cache_state();
+                let painted = self
+                    .chrome
+                    .probes
+                    .preview_painted
+                    .get()
+                    .map(|(id, sec)| format!("{{\"bucket\":{sec},\"id\":{}}}", id.0));
+                let wb = self.app.workbench();
+                let covers = self
+                    .chrome
+                    .probes
+                    .directory_covers
+                    .borrow()
+                    .iter()
+                    .map(|(row, id)| format!("[{row},{id}]"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                eprintln!(
+                    concat!(
+                        "[iris/control] interaction {{\"window_id\":{},\"viewport_focus\":{},",
+                        "\"palette_open\":{},\"palette_focus\":{},\"query_chars\":{},",
+                        "\"pause_dispatches\":{},\"privacy\":{},\"save_pending\":{},",
+                        "\"write_blocked\":{},\"preview_epoch\":{},\"hover_buckets\":{:?},",
+                        "\"video_thumbnails\":{},\"photo_thumbnails\":{},",
+                        "\"directory_covers\":[{}],\"retry_settings\":{},",
+                        "\"painted_preview\":{},\"timeline\":{}}}"
+                    ),
+                    self.window_id,
+                    self.focus.is_focused(window),
+                    self.overlays.palette_open,
+                    self.text_inputs.palette_focus.is_focused(window),
+                    self.text_inputs.palette_input.text().chars().count(),
+                    self.pause_dispatches,
+                    self.settings().privacy_mode,
+                    wb.settings_save_pending(),
+                    wb.is_settings_write_blocked(),
+                    epoch,
+                    buckets,
+                    thumbnails,
+                    self.catalog_ui.thumbs.len(),
+                    covers,
+                    json_bounds(self.chrome.probes.retry_settings.get()),
+                    painted.as_deref().unwrap_or("null"),
+                    json_bounds(self.chrome.probes.progress_bounds.get()),
+                );
+            }
             "ui_json" => {
                 let snap = self.app.debug_ui_snapshot();
                 let shell = self.effective_shell_config();
@@ -404,6 +486,10 @@ impl WindowShell {
                 let timed_cues = self.plugins().overlay_frame().map_or(0, |f| f.cues.len());
                 let dock_visible =
                     self.dock_is_visible() && (!self.floating_dock_active() || self.chrome_shown());
+                let toolbar_inline = dock_visible
+                    && self
+                        .current_dock_visibility(window)
+                        .is_some_and(|v| v.show_plugin_toolbar);
                 let titlebar_visible = pres.docked_titlebar || self.show_overlay_titlebar();
                 let titlebar_hidden = !titlebar_visible;
                 let has_bottom_entries =
@@ -453,13 +539,21 @@ impl WindowShell {
                     bounds_sidebar_toggle: probes.anchor_sidebar_toggle.get(),
                     bounds_dock: probes.dock_bounds.get(),
                     bounds_more_menu: probes.anchor_more.get(),
+                    bounds_plugin_overflow: probes.anchor_plugin_overflow.get(),
                     bounds_info: probes.info_bounds.get(),
                     bounds_app_menu,
                     toolbar_total,
-                    toolbar_visible: visible_toolbar_count_for_width(
-                        toolbar_total,
-                        self.plugin_slot_norm_width(Some(window)),
-                    ),
+                    toolbar_inline,
+                    toolbar_visible: if toolbar_inline {
+                        visible_toolbar_count_for_width(
+                            toolbar_total,
+                            self.plugin_slot_norm_width(Some(window)),
+                        )
+                    } else {
+                        0
+                    },
+                    toolbar_buttons: &probes.toolbar_buttons.borrow(),
+                    toolbar_overflow_buttons: &probes.toolbar_overflow_buttons.borrow(),
                     status_total,
                     overlay_nodes,
                     timed_cues,
@@ -556,7 +650,7 @@ impl WindowShell {
                 if plugin_id.is_empty() {
                     eprintln!("[iris/control] plugin_reload failed: missing plugin_id");
                 } else {
-                    self.evict_plugin_inline_svgs(plugin_id, Some(window), cx);
+                    self.plugin_ui.inline_svgs.evict_owner(plugin_id);
                     let (res, out) = self.app.plugin_dev_reload(plugin_id, path);
                     self.apply_plugin_outcome(out, Some(window), cx);
                     match res {
@@ -615,6 +709,33 @@ mod tests {
     }
 
     #[test]
+    fn toolbar_probes_keep_exact_width_and_expire_before_the_next_frame() {
+        use super::super::chrome::{LayoutProbes, ToolbarButtonProbe};
+
+        let probes = LayoutProbes::default();
+        let bounds = Bounds::new(point(px(20.), px(32.)), size(px(1119.9999), px(28.)));
+        assert!(super::json_bounds(Some(bounds)).contains("\"w\":1119.9999"));
+        let invalid = Bounds::new(point(px(0.), px(0.)), size(px(f32::NAN), px(1.)));
+        assert_eq!(super::json_bounds(Some(invalid)), "null");
+        probes.anchor_plugin_overflow.set(Some(bounds));
+        for group in [&probes.toolbar_buttons, &probes.toolbar_overflow_buttons] {
+            group.borrow_mut().push(ToolbarButtonProbe {
+                plugin_id: "example.test".into(),
+                id: "button\"1".into(),
+                action_id: "action\n1".into(),
+                bounds,
+            });
+            let item = super::json_toolbar_buttons(&group.borrow());
+            assert!(item.contains(r#""id":"button\"1","action_id":"action\n1""#));
+            assert!(!item.contains('\n'));
+        }
+        probes.reset_frame_anchors();
+        assert!(probes.anchor_plugin_overflow.get().is_none());
+        assert!(probes.toolbar_buttons.borrow().is_empty());
+        assert!(probes.toolbar_overflow_buttons.borrow().is_empty());
+    }
+
+    #[test]
     fn format_ui_json_emits_single_line_contract_payload_including_shell_state() {
         let json = format_ui_json(&UiJsonInput {
             theme_id: "plugin:example.cinema-ui",
@@ -647,10 +768,14 @@ mod tests {
             )),
             bounds_dock: None,
             bounds_more_menu: None,
+            bounds_plugin_overflow: None,
             bounds_info: None,
             bounds_app_menu: None,
             toolbar_total: 6,
-            toolbar_visible: 4,
+            toolbar_visible: 0,
+            toolbar_inline: false,
+            toolbar_buttons: &[],
+            toolbar_overflow_buttons: &[],
             status_total: 2,
             overlay_nodes: 3,
             timed_cues: 1,
@@ -667,7 +792,11 @@ mod tests {
         assert!(json.contains("\"consent_open\":true"));
         assert!(json.contains("\"installed_plugins\":[\"example.cinema-ui\",\"iris.guides\"]"));
         assert!(json.contains("\"dock\":null"));
-        assert!(json.contains("\"toolbar_total\":6,\"toolbar_visible\":4"));
+        assert!(
+            json.contains("\"toolbar_total\":6,\"toolbar_visible\":0,\"toolbar_inline\":false")
+        );
+        assert!(json.contains("\"toolbar_buttons\":[],\"toolbar_overflow_buttons\":[]"));
+        assert!(json.contains("\"layout_scale\":1.08333"));
         assert!(json.contains("\"frameless\":false"));
         assert!(json.contains("\"titlebar_mode\":\"docked\""));
         assert!(json.contains("\"dock_mode\":\"floating_auto_hide\""));
@@ -700,10 +829,14 @@ mod tests {
             bounds_sidebar_toggle: None,
             bounds_dock: None,
             bounds_more_menu: None,
+            bounds_plugin_overflow: None,
             bounds_info: None,
             bounds_app_menu: Some(Bounds::new(point(px(6.), px(764.)), size(px(28.), px(28.)))),
             toolbar_total: 0,
             toolbar_visible: 0,
+            toolbar_inline: false,
+            toolbar_buttons: &[],
+            toolbar_overflow_buttons: &[],
             status_total: 0,
             overlay_nodes: 0,
             timed_cues: 0,

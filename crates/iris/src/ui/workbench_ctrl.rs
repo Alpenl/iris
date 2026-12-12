@@ -19,7 +19,7 @@ use super::WindowShell;
 use super::actions::{app_menus, rebind_keys};
 use super::chrome::DirectoryPopup;
 use super::state::{AppearanceView, BuiltinDialog, SettingsTab, settings_keys};
-use super::strings::presets as p_str;
+use super::strings::{presets as p_str, settings as s_str};
 use super::window_manager::{PluginLifecycleBroadcast, WindowManager};
 use crate::platform;
 use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
@@ -145,8 +145,7 @@ impl WindowShell {
             self.broadcast_workspace_changed_now(window, cx);
         }
         if changes.changed {
-            let wid = self.window_id;
-            cx.defer(move |cx| WindowManager::broadcast_workbench_sync(wid, cx));
+            WindowManager::defer_workbench_sync(self, cx);
             self.notify_ui(cx);
         }
     }
@@ -162,9 +161,7 @@ impl WindowShell {
     ) {
         let was_private = self.settings().privacy_mode;
         let changes = self.app.apply_workbench_sync_snapshot(snap);
-        if was_private != self.settings().privacy_mode {
-            self.video_preview.clear_caches();
-        }
+        self.apply_privacy_transition(was_private, cx);
         if changes.theme_changed {
             self.sync_theme_tokens(cx);
             if self.auto_hide_chrome_active() && self.dock_is_visible() {
@@ -197,9 +194,6 @@ impl WindowShell {
             self.broadcast_workspace_changed_now(window, cx);
         }
         if changes.changed {
-            if self.settings().privacy_mode {
-                self.catalog_ui.hovered_recent_row = None;
-            }
             self.notify_ui(cx);
         }
     }
@@ -303,6 +297,21 @@ impl WindowShell {
         self.apply_workbench_changes(wb, window, cx);
     }
 
+    /// Both edges invalidate the local preview generation. Only the initiating
+    /// window also clears the system's recent documents when entering privacy.
+    pub(super) fn apply_privacy_transition(&mut self, was_private: bool, cx: &mut Context<Self>) {
+        if was_private != self.settings().privacy_mode {
+            self.clear_history_previews(cx);
+        }
+    }
+
+    pub(super) fn clear_history_previews(&mut self, cx: &mut Context<Self>) {
+        self.catalog_ui.hovered_recent_row = None;
+        self.video_preview.clear_caches();
+        self.catalog_ui.thumbs.clear();
+        self.ensure_filmstrip_thumbnails(cx);
+    }
+
     pub(in crate::ui) fn set_privacy_mode(
         &mut self,
         enabled: bool,
@@ -310,23 +319,39 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.overlays.close_app_menu();
+        let was_private = self.settings().privacy_mode;
         let wb = self.app.set_privacy_mode(enabled);
         let changed = wb.changed;
-        if changed {
-            self.video_preview.clear_caches();
-        }
-        if enabled {
-            self.catalog_ui.hovered_recent_row = None;
+        self.apply_privacy_transition(was_private, cx);
+        if changed && enabled {
             platform::clear_os_recent_documents();
         }
         self.apply_workbench_changes(wb, window, cx);
         if changed {
             let loc = self.ui_locale();
+            let wb = self.app.workbench();
+            if wb.settings_save_pending() || wb.is_settings_write_blocked() {
+                self.show_error_toast(
+                    if enabled {
+                        loc.pick(
+                            "隐私模式已开启，但设置未保存。重启后请检查隐私模式。",
+                            "Privacy mode is on but could not be saved. Check it after restarting.",
+                        )
+                    } else {
+                        loc.pick(
+                            "隐私模式已关闭，但设置未保存。重启后请检查隐私模式。",
+                            "Privacy mode is off but could not be saved. Check it after restarting.",
+                        )
+                    },
+                    cx,
+                );
+                return;
+            }
             self.show_toast(
                 if enabled {
                     loc.pick(
-                        "已开启隐私模式（不记录历史并已清理任务栏记录）",
-                        "Privacy Mode Enabled (history hidden & taskbar cleared)",
+                        "隐私模式已开启，已暂停记录播放历史",
+                        "Privacy mode is on. Playback history is paused.",
                     )
                 } else {
                     loc.pick("已关闭隐私模式", "Privacy Mode Disabled")
@@ -337,12 +362,21 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn clear_recent_and_os_history(&mut self, cx: &mut Context<Self>) {
-        self.app.clear_recent();
-        self.catalog_ui.hovered_recent_row = None;
-        self.video_preview.clear_caches();
+        let result = self.app.clear_recent();
+        if result.is_ok() {
+            WindowManager::broadcast_history_cleared(self.window_id, cx);
+            self.clear_history_previews(cx);
+        }
+        // System recent documents are a separate best-effort request.
         platform::clear_os_recent_documents();
-        let wid = self.window_id;
-        cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
+        let loc = self.ui_locale();
+        match result {
+            Ok(()) => self.show_toast(s_str::recent_history_cleared(loc), cx),
+            Err(err) => {
+                log::warn!("failed to clear recent media history: {:?}", err.kind());
+                self.show_error_toast(s_str::recent_history_clear_error(loc, err.kind()), cx);
+            }
+        }
         self.notify_ui(cx);
     }
 
@@ -356,7 +390,7 @@ impl WindowShell {
         self.focus.focus(window);
         let outcome = self.app.reset_appearance(Instant::now());
         for pid in &outcome.cleared_sidebar_plugins {
-            self.clear_plugin_sidebar_runtime(pid, Some(window), cx);
+            self.clear_plugin_sidebar_runtime(pid);
         }
         let cleared_ids = outcome.cleared_sidebar_plugins.clone();
         self.apply_plugin_outcome(outcome.plugin_outcome, Some(window), cx);
@@ -462,7 +496,7 @@ impl WindowShell {
     ) {
         self.overlays.close_menus();
         for pid in &outcome.cleared_sidebar_plugins {
-            self.clear_plugin_sidebar_runtime(pid, window.as_deref_mut(), cx);
+            self.clear_plugin_sidebar_runtime(pid);
         }
         let _ = settings_keys::clear_font_drafts(&mut self.text_inputs);
         for err in &outcome.command_errors {

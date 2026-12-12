@@ -139,6 +139,8 @@ pub enum BackupError {
     InvalidBookmarks(String),
     InvalidPresets(String),
     WriteBlocked(Vec<&'static str>),
+    /// Only fixed logical names. Never include paths or imported values in the UI.
+    RollbackIncomplete(Vec<&'static str>),
     Io(String),
 }
 
@@ -157,6 +159,13 @@ impl fmt::Display for BackupError {
             Self::InvalidPresets(msg) => write!(f, "invalid presets section: {msg}"),
             Self::WriteBlocked(files) => {
                 write!(f, "config files are write-blocked: {}", files.join(", "))
+            }
+            Self::RollbackIncomplete(files) => {
+                write!(
+                    f,
+                    "backup restore failed and could not revert {}",
+                    files.join(", ")
+                )
             }
             Self::Io(msg) => write!(f, "backup I/O error: {msg}"),
         }
@@ -471,7 +480,8 @@ pub fn inspect_backup_bundle(bytes: &[u8]) -> Result<ValidatedBundle, BackupErro
                     "settings_conf contains disallowed control or bidi characters".into(),
                 ));
             }
-            let parsed = Settings::parse_conf_text(conf).map_err(BackupError::InvalidSettings)?;
+            let parsed =
+                Settings::parse_backup_conf_text(conf).map_err(BackupError::InvalidSettings)?;
             Some(parsed)
         }
         None => None,
@@ -609,6 +619,24 @@ mod tests {
         assert_eq!(full_parsed.summary.preset_count, Some(0));
         assert_eq!(full_parsed.summary.section_count(), 4);
         assert_eq!(full_parsed.bookmarks.as_ref().unwrap()[0].id, "bm-1");
+    }
+
+    #[test]
+    fn reject_settings_that_cannot_survive_a_backup_import() {
+        for conf in ["ui_size = huge", "future_hdr_profile = custom"] {
+            let input = serde_json::json!({
+                "schema_version": 1,
+                "app_version":"0.0.99",
+                "sections": {"settings_conf":conf}
+            });
+            assert!(
+                matches!(
+                    inspect_backup_bundle(input.to_string().as_bytes()),
+                    Err(BackupError::InvalidSettings(_))
+                ),
+                "{conf}"
+            );
+        }
     }
 
     #[test]

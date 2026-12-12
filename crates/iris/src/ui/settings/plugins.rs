@@ -1355,7 +1355,7 @@ fn dev_reload_chip(
             t,
         )
         .on_click(model_listener(model, move |this, _, w, cx| {
-            this.evict_plugin_inline_svgs(&pid_dev, Some(w), cx);
+            this.plugin_ui.inline_svgs.evict_owner(&pid_dev);
             let (_, out) = this.app.plugin_dev_reload(&pid_dev, None);
             this.apply_plugin_outcome(out, Some(w), cx);
         }))

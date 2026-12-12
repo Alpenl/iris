@@ -675,6 +675,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn rotate_media(&mut self, degrees: i64, label: &'static str) -> PlaybackActionOutcome {
+        if !self.view().can_rotate_or_flip() {
+            return PlaybackActionOutcome::default();
+        }
         match self.session.execute(Command::RotateMedia(degrees)) {
             Ok(()) => PlaybackActionOutcome {
                 osd: Some(label.into()),
@@ -689,6 +692,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn flip_display_axis(&mut self, horizontal: bool) -> PlaybackActionOutcome {
+        if !self.view().can_rotate_or_flip() {
+            return PlaybackActionOutcome::default();
+        }
         let command = if horizontal {
             Command::ToggleHFlip
         } else {
@@ -700,13 +706,8 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 ..Default::default()
             };
         }
-        let source_horizontal = horizontal ^ (self.session.display_rotation() % 180 == 90);
-        let state = self.session.state();
-        let on = if source_horizontal {
-            state.hflip
-        } else {
-            state.vflip
-        };
+        let (hflip, vflip) = self.session.display_flips();
+        let on = if horizontal { hflip } else { vflip };
         let label = match (horizontal, on) {
             (true, true) => self.locale.pick("水平镜像", "Flip Horizontal"),
             (true, false) => self.locale.pick("还原水平镜像", "Unflip Horizontal"),

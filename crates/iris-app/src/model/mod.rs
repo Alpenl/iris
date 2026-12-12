@@ -73,7 +73,7 @@ impl AppModel<Session> {
         UnboundedReceiver<()>,
     )> {
         let (playback, session_rx) = PlaybackOrchestrator::open_window(session, now)?;
-        let StartupWorkbench { workbench } = startup;
+        let workbench = &startup.workbench;
         let (plugins, plugin_wake_rx) = PluginController::open_window(
             plugin_host,
             &workbench.settings.disabled_plugins,
@@ -94,6 +94,7 @@ impl AppModel<Session> {
         if let Some(mode) = preset_sidebar_mode {
             catalog.set_sidebar_mode(mode);
         }
+        let workbench = startup.into_workbench(catalog.locations_mut());
         let mut model = Self::from_parts(playback, catalog, plugins, workbench);
         model.updater = UpdaterController::live();
         model.plugins.enable_github_updater();
@@ -116,7 +117,7 @@ impl AppModel<Session> {
         UnboundedReceiver<()>,
     )> {
         let (playback, session_rx) = PlaybackOrchestrator::open_window(session, now)?;
-        let StartupWorkbench { workbench } = startup;
+        let workbench = &startup.workbench;
         let (plugins, plugin_wake_rx) = PluginController::open_shared_window(
             plugin_host,
             github_updater,
@@ -138,6 +139,7 @@ impl AppModel<Session> {
         if let Some(mode) = preset_sidebar_mode {
             catalog.set_sidebar_mode(mode);
         }
+        let workbench = startup.into_workbench(catalog.locations_mut());
         let mut model = Self::from_parts(playback, catalog, plugins, workbench);
         model.apply_startup_session_settings();
         Ok((model, session_rx, plugin_wake_rx))
@@ -255,11 +257,57 @@ impl<S> AppModel<S> {
     }
 
     pub fn clone_workbench_for_secondary_window(&self) -> StartupWorkbench {
-        self.workbench.clone_for_secondary_window()
+        let mut startup = self.workbench.clone_for_secondary_window();
+        let locations = self.catalog.locations();
+        if locations.has_restore_conflict() {
+            startup.blocked_locations = Some(locations.clone());
+        }
+        startup
     }
 
     pub fn export_workbench_sync_snapshot(&self) -> WorkbenchSyncSnapshot {
-        self.workbench.export_sync_snapshot()
+        let mut snap = self.workbench.export_sync_snapshot();
+        let locations = self.catalog.locations();
+        if locations.has_restore_conflict() {
+            snap.blocked_locations_path = locations.persistence_path();
+        }
+        snap
+    }
+
+    /// A sibling can have a newer edit queued. Adopt the source's file protections
+    /// independently of whether the rest of this snapshot can be applied.
+    pub fn inherit_workbench_write_blocks(&mut self, snap: &WorkbenchSyncSnapshot) -> bool {
+        let mut changed = false;
+        let locations = self.catalog.locations();
+        if snap.blocked_locations_path.is_some()
+            && !locations.has_restore_conflict()
+            && locations.persistence_path() == snap.blocked_locations_path
+        {
+            self.catalog.locations_mut().block_writes();
+            changed = true;
+        }
+        if snap.preset_rt.is_settings_write_blocked()
+            && !self.workbench.is_settings_write_blocked()
+            && self.workbench.preset_rt.settings_path() == snap.preset_rt.settings_path()
+        {
+            self.workbench.preset_rt.block_settings_writes();
+            changed = true;
+        }
+        if snap.keymap.is_write_blocked()
+            && !self.workbench.keymap.is_write_blocked()
+            && self.workbench.keymap.persistence_path() == snap.keymap.persistence_path()
+        {
+            self.workbench.keymap.block_writes();
+            changed = true;
+        }
+        if snap.presets.is_write_blocked()
+            && !self.workbench.presets.is_write_blocked()
+            && self.workbench.presets.persistence_path() == snap.presets.persistence_path()
+        {
+            self.workbench.presets.block_writes();
+            changed = true;
+        }
+        changed
     }
 
     pub fn playback(&self) -> &PlaybackOrchestrator<S> {
@@ -401,7 +449,9 @@ impl<S: SessionPort> AppModel<S> {
         &mut self,
         snap: &WorkbenchSyncSnapshot,
     ) -> WorkbenchDomainChanges {
-        let changes = self.workbench.apply_sync_snapshot(snap);
+        let previous_settings = self.workbench.settings.clone();
+        let mut changes = self.workbench.apply_sync_snapshot(snap);
+        changes.changed |= self.inherit_workbench_write_blocks(snap);
         self.sync_privacy();
         if changes.locale_changed {
             let loc = self.ui_locale(self.system_locale_tag.as_deref());
@@ -413,7 +463,9 @@ impl<S: SessionPort> AppModel<S> {
                 let _ = self.plugins.select_theme("graphite");
             }
         }
-        if changes.changed {
+        // Write guards and save retries also redraw the UI. Replaying unchanged
+        // settings would reset session-only choices such as a plugin's loop mode.
+        if self.workbench.settings != previous_settings {
             self.playback
                 .session_mut()
                 .apply_settings(&self.workbench.settings);

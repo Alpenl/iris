@@ -92,6 +92,8 @@ use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
 /// non-`pub`) with window-local focus handles, `VideoSurface`, overlays, and async executor tasks.
 pub(in crate::ui) struct WindowShell {
     pub(in crate::ui) window_id: u64,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pause_dispatches: u64,
     pub(in crate::ui) app: AppModel,
     window_handle: AnyWindowHandle,
     focus: FocusHandle,
@@ -226,7 +228,6 @@ impl WindowShell {
         window.on_window_should_close(cx, move |window, cx| {
             let _ = weak_for_close.update(cx, |this, cx| {
                 this.snapshot_window_state(window, cx);
-                this.clear_all_inline_svgs(Some(window), cx);
                 this.shutdown_with_persist(true);
             });
             WindowManager::on_window_closed(window_id, cx);
@@ -343,6 +344,8 @@ impl WindowShell {
 
         Self {
             window_id,
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            pause_dispatches: 0,
             app,
             window_handle,
             focus,
@@ -795,15 +798,38 @@ impl WindowShell {
         self.sync_viewport_effects(cx);
     }
 
-    /// Captures final window geometry/mode, drops per-window SVG textures, runs graceful
+    /// Captures final window geometry/mode, runs graceful
     /// shutdown, unregisters from `WindowManager`, and closes only this window.
     pub(super) fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.snapshot_window_state(window, cx);
-        self.clear_all_inline_svgs(Some(window), cx);
         self.shutdown_with_persist(true);
         let wid = self.window_id;
         cx.defer(move |cx| WindowManager::on_window_closed(wid, cx));
         window.remove_window();
+    }
+
+    fn install_preview_wake_task(
+        &mut self,
+        wake_rx: Option<futures::channel::mpsc::Receiver<()>>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(mut rx) = wake_rx {
+            let task = cx.spawn(async move |this, cx| {
+                while rx.next().await.is_some() {
+                    if this
+                        .update(cx, |this, cx| {
+                            if this.video_preview.drain_ready_events() {
+                                this.notify_ui(cx);
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            self.video_preview.set_wake_task(task);
+        }
     }
 
     pub(in crate::ui) fn cached_timeline_preview(
@@ -851,23 +877,7 @@ impl WindowShell {
             return;
         };
         let immediate = svc.request_hover(path, bucket);
-        if let Some(mut rx) = wake_rx {
-            let task = cx.spawn(async move |this, cx| {
-                while rx.next().await.is_some() {
-                    if this
-                        .update(cx, |this, cx| {
-                            if this.video_preview.drain_ready_events() {
-                                this.notify_ui(cx);
-                            }
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            });
-            self.video_preview.set_wake_task(task);
-        }
+        self.install_preview_wake_task(wake_rx, cx);
         if let Some(frame) = immediate
             && let Some(img) = state::preview_frame_to_render_image(frame)
         {
@@ -906,23 +916,7 @@ impl WindowShell {
                 svc.request_thumbnail(path);
             }
         }
-        if let Some(mut rx) = wake_rx {
-            let task = cx.spawn(async move |this, cx| {
-                while rx.next().await.is_some() {
-                    if this
-                        .update(cx, |this, cx| {
-                            if this.video_preview.drain_ready_events() {
-                                this.notify_ui(cx);
-                            }
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            });
-            self.video_preview.set_wake_task(task);
-        }
+        self.install_preview_wake_task(wake_rx, cx);
         let mut updated = false;
         for (path, frame) in ready_now {
             if let Some(img) = state::preview_frame_to_render_image(frame) {
@@ -947,6 +941,7 @@ impl WindowShell {
         }
         self.catalog_ui.store_flush.take();
         self.video_preview.shutdown();
+        self.plugin_ui.inline_svgs.clear_all();
         let window_state_to_save =
             persist_settings.then(|| self.chrome.geometry.shutdown_snapshot());
         let sleep_preventer = &mut self.sleep_preventer;
@@ -974,6 +969,7 @@ impl Drop for WindowShell {
 
 pub(crate) struct IrisWindow {
     model: Entity<WindowShell>,
+    presented_images: state::PresentedImages,
     last_window_title: String,
     last_window_dark: Option<bool>,
     last_macos_traffic_lights: Option<(bool, bool, f32, u64)>,
@@ -1029,6 +1025,7 @@ impl IrisWindow {
         });
         Self {
             model,
+            presented_images: state::PresentedImages::default(),
             last_window_title: "Iris".to_string(),
             last_window_dark: None,
             last_macos_traffic_lights: None,
@@ -1155,6 +1152,23 @@ pub(super) fn fields_match_query_tokens(tokens: &[String], fields: &[&str]) -> b
 
 impl Render for IrisWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let shell = self.model.read(cx);
+        let retired = self.presented_images.take_retired(
+            &shell.video_preview,
+            &shell.catalog_ui.thumbs,
+            &shell.plugin_ui.inline_svgs,
+        );
+        if !retired.is_empty() {
+            // Schedule from the replacement render. An eviction callback can
+            // run before GPUI has stopped replaying the previous scene.
+            window.on_next_frame(move |window, _| {
+                for image in retired {
+                    if let Err(err) = window.drop_image(image) {
+                        log::warn!("could not retire image texture: {err:#}");
+                    }
+                }
+            });
+        }
         let live_vp = window.viewport_size();
         let live_vw = f32::from(live_vp.width);
         let live_vh = f32::from(live_vp.height);

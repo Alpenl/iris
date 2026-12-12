@@ -231,6 +231,9 @@ pub(in crate::ui) fn action_search_keywords(id: &str) -> &'static str {
         "new_window" => "new window multi open xjck xinjian chuangkou",
         "toggle_directory" => "sidebar directory panel cl celan mulu",
         "toggle_fullscreen" => "fullscreen qp quanping",
+        "ui_size_up" => "ui scale zoom in larger 界面 缩放 放大 字号 jiemian fangda",
+        "ui_size_down" => "ui scale zoom out smaller 界面 缩放 缩小 字号 jiemian suoxiao",
+        "ui_size_reset" => "ui scale zoom reset default 界面 缩放 重置 恢复 标准 jiemian huifu",
         "cycle_window_size" => {
             "window size cycle default custom fullscreen enter ck chuangkou daxiao quanping huiche"
         }

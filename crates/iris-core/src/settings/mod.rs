@@ -13,7 +13,7 @@ pub use crate::locale::AppLocale;
 
 use parse::{
     WINDOW_HEIGHT, WINDOW_POS, WINDOW_WIDTH, join_id_list, list_id, parse_bool, parse_finite,
-    preserved_unknown_entries, sanitize_line_value, validate_conf_text,
+    preserved_unknown_entries, read_conf, sanitize_line_value, validate_conf_text,
 };
 use types::{ConfEnum, DEFAULT_AUDIO_DEVICE, DEFAULT_THEME_ID};
 
@@ -263,8 +263,8 @@ impl Settings {
         path().map_or_else(
             || SettingsLoad {
                 settings: Self::default(),
-                write_blocked: false,
-                error: None,
+                write_blocked: true,
+                error: Some("无法确定配置目录".into()),
             },
             |p| Self::load_from_checked(&p),
         )
@@ -276,15 +276,8 @@ impl Settings {
 
     pub fn load_from_checked(path: &Path) -> SettingsLoad {
         let s = Self::default();
-        let text = match fs_util::retry_sharing_violation(|| std::fs::read_to_string(path)) {
+        let text = match read_conf(path) {
             Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return SettingsLoad {
-                    settings: s,
-                    write_blocked: false,
-                    error: None,
-                };
-            }
             Err(e) => {
                 log::warn!(
                     "reading settings from {} failed ({e}); keeping file intact and blocking writes",
@@ -311,11 +304,26 @@ impl Settings {
                 };
             }
         };
+        // A newer file may be readable but impossible to rewrite losslessly.
+        // Keep all understood settings (notably privacy mode) active in this case.
+        let error = preserved_unknown_entries(&text).err();
+        if let Some(reason) = error {
+            log::warn!("blocking writes to settings.conf: {reason}");
+        }
         SettingsLoad {
             settings: s,
-            write_blocked: false,
-            error: None,
+            write_blocked: error.is_some(),
+            error: error.map(str::to_owned),
         }
+    }
+
+    /// A backup has no local file from which to carry unknown entries forward.
+    pub(crate) fn parse_backup_conf_text(text: &str) -> Result<Self, String> {
+        let parsed = Self::parse_conf_text(text)?;
+        if !preserved_unknown_entries(text)?.is_empty() {
+            return Err("backup contains unsupported settings".into());
+        }
+        Ok(parsed)
     }
 
     /// Validates and parses raw `settings.conf` text into a [`Settings`] value.
@@ -411,15 +419,30 @@ impl Settings {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        let unknown = preserved_unknown_entries(path, |key| FIELDS.iter().any(|f| f.key == key))?;
+        // Another window or version may have replaced the file since load.
+        let existing = read_conf(path)?;
+        fs_util::atomic_write(path, self.to_conf_text_preserving(&existing)?)
+    }
+
+    /// Render the exact bytes for either a regular save or a backup restore
+    /// while keeping unknown fields from the version being replaced.
+    pub fn to_conf_text_preserving(&self, existing: &str) -> std::io::Result<String> {
+        validate_conf_text(existing).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid settings.conf syntax",
+            )
+        })?;
+        let unknown = preserved_unknown_entries(existing)
+            .map_err(|reason| std::io::Error::new(std::io::ErrorKind::InvalidData, reason))?;
         let mut text = self.to_conf_text();
         for (key, value) in unknown {
-            text.push_str(&key);
+            text.push_str(key);
             text.push_str(" = ");
-            text.push_str(&value);
+            text.push_str(value);
             text.push('\n');
         }
-        fs_util::atomic_write(path, &text)
+        Ok(text)
     }
 }
 
@@ -1186,6 +1209,116 @@ mod tests {
             assert!(
                 !saved.contains(retired),
                 "retired key `{retired}` must be stripped on save"
+            );
+        }
+    }
+
+    #[test]
+    fn save_preserves_last_unknown_value_at_entry_and_byte_limits() {
+        let dir = crate::test_util::TestDir::new("settings-preserve-limits");
+        let file = dir.join("settings.conf");
+        // A file arriving after startup must still be preserved on the next save.
+        let mut settings = Settings::load_from(&file);
+        settings.privacy_mode = true;
+        let key = "k".repeat(128);
+        let value = format!("{}x", "界".repeat(1365));
+        assert_eq!(value.len(), 4096);
+        let mut raw = format!("{key} = before\nempty =\n");
+        for i in 2..256 {
+            raw.push_str(&format!("future_{i} = keep={i}\n"));
+        }
+        let expected = raw
+            .replace("before", &value)
+            .replace("empty =\n", "empty = \n");
+        raw.push_str(&format!("proxy_mode = manual\n{key} = {value}\n"));
+        std::fs::write(&file, raw).unwrap();
+        assert!(!Settings::load_from_checked(&file).write_blocked);
+        settings.save_to(&file).unwrap();
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(saved, settings.to_conf_text() + &expected);
+        let loaded = Settings::load_from_checked(&file);
+        assert!(!loaded.write_blocked);
+        assert!(loaded.settings.privacy_mode);
+        loaded.settings.save_to(&file).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+    }
+
+    #[test]
+    fn incompatible_settings_keep_known_preferences_and_refuse_even_late_overwrites() {
+        let dir = crate::test_util::TestDir::new("settings-refuse-lossy-save");
+        let file = dir.join("settings.conf");
+        std::fs::write(&file, "volume = 90\n").unwrap();
+        let earlier = Settings::load_from_checked(&file);
+        assert!(!earlier.write_blocked);
+
+        let too_many = (0..257)
+            .map(|i| format!("future_{i} = ok\n"))
+            .collect::<String>();
+        for extra in [
+            too_many,
+            format!("secret_key = {}xx\n", "界".repeat(1365)),
+            format!("{} = secret_value\n", "k".repeat(129)),
+            "bad key = secret_value\n".into(),
+            "secret_key = secret_value\0tail\n".into(),
+            "secret_key = a\tb\n".into(),
+            "ui_size = large\nui_size = huge\nui_font_scale = 0.9\n".into(),
+            "ui_font_scale = 1.25\nui_size = huge\n".into(),
+        ] {
+            let original =
+                format!("# keep verbatim\r\nprivacy_mode = true\r\nvolume = 42\n{extra}");
+            std::fs::write(&file, &original).unwrap();
+            let loaded = Settings::load_from_checked(&file);
+            assert!(loaded.write_blocked);
+            assert!(loaded.settings.privacy_mode);
+            assert_eq!(loaded.settings.volume, Some(42.));
+            assert_eq!(loaded.settings.ui_size, UiSize::Standard);
+            assert!(!loaded.error.unwrap().contains("secret"));
+            for settings in [&earlier.settings, &loaded.settings] {
+                let error = settings.save_to(&file).unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+                assert!(!error.to_string().contains("secret"));
+                assert_eq!(std::fs::read(&file).unwrap(), original.as_bytes());
+            }
+        }
+
+        for broken in [
+            b"missing separator\n".as_slice(),
+            b"= empty key\n",
+            b"k = \xff\n",
+        ] {
+            std::fs::write(&file, broken).unwrap();
+            let error = earlier.settings.save_to(&file).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(std::fs::read(&file).unwrap(), broken);
+        }
+    }
+
+    #[test]
+    fn writable_settings_and_backups_still_migrate_legacy_values() {
+        let dir = crate::test_util::TestDir::new("settings-migrate");
+        let file = dir.join("settings.conf");
+        for (raw, expected) in [
+            ("ui_font_scale = 0.9\n", UiSize::Small),
+            (
+                "ui_size = huge\nui_size = large\nui_font_scale = 0.9\n",
+                UiSize::Large,
+            ),
+            ("ui_font_scale = 0.9\nui_size = xlarge\n", UiSize::XLarge),
+        ] {
+            let text = format!("chrome_style = floating\n{raw}");
+            std::fs::write(&file, &text).unwrap();
+            let loaded = Settings::load_from_checked(&file);
+            assert!(!loaded.write_blocked);
+            assert_eq!(loaded.settings.dock_style, DockStyle::Floating);
+            assert_eq!(loaded.settings.ui_size, expected);
+            assert_eq!(
+                Settings::parse_backup_conf_text(&text).unwrap(),
+                loaded.settings
+            );
+            loaded.settings.save_to(&file).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                loaded.settings.to_conf_text()
             );
         }
     }

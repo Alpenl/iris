@@ -23,15 +23,7 @@ use super::anchor_wrap;
 use crate::assets::Icon;
 use crate::theme::ThemeTokens;
 
-/// Minimum baseline plugin toolbar buttons rendered inline on narrow docks before `+N`.
-pub(in crate::ui) const MAX_VISIBLE_TOOLBAR_BUTTONS: usize = 4;
-
-#[cfg(test)]
-pub(in crate::ui) fn visible_toolbar_count(total: usize) -> usize {
-    total.min(MAX_VISIBLE_TOOLBAR_BUTTONS)
-}
-
-/// Width-responsive visible plugin toolbar button count (`4` / `8` / `12`) matching the dock.
+/// Inline count before `+N` when the dock has room for the toolbar slot.
 pub(in crate::ui) fn visible_toolbar_count_for_width(total: usize, norm_width: f32) -> usize {
     total.min(visible_toolbar_limit(norm_width))
 }
@@ -67,6 +59,12 @@ pub(super) fn render_plugin_toolbar_slot(
             .unwrap_or(&btn.label)
             .to_string();
         let stable_id = SharedString::from(format!("plugin-tb:{pid}:{}", btn.id));
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        let probe = super::super::chrome::toolbar_button_probe(
+            &m.chrome.probes.toolbar_buttons,
+            &pid,
+            &btn,
+        );
         let act = btn.action_id;
         let icon_path = btn
             .icon
@@ -81,6 +79,8 @@ pub(super) fn render_plugin_toolbar_slot(
             .on_click(model_listener(model, move |this, _, w, cx| {
                 this.invoke_plugin_action(&pid, &act, w, cx);
             }));
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        let base = base.relative().child(probe);
         if let Some(path) = icon_path {
             let svg_icon = if let Some(col) = custom_col {
                 plugin_icon_svg(path, t.icon_md, col)

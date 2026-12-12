@@ -57,7 +57,7 @@ python3 scripts/icc-report.py out/
 
 - **主题对比度与示例主题无损回归**（`crates/iris/src/theme/{mod,contrast}.rs`）：直接解析 5 套示例主题（`examples/plugins/{cinema-ui,daylight-studio,nordic-glass,pot-studio,slate-minimal}/plugin.json`）喂入 `ThemeTokens::resolve_scaled()`，断言 `danger` 保持红相（`r > g && r > b`）、`accent` 保色相不被洗成灰白/纯黑、前景亮度单调保序、`cinema-ui` / `nordic-glass` / `slate-minimal` 保留半透明 `dock_bg`（`0.78..0.99`），以及 `slate-minimal` 的无边框透明线 `#00000000`、零圆角、`preferred_chrome_style: Minimal` 与 `UiShellSpec` 字段完整生效；并断言空 `UiThemeSpec::default()` 覆写默认 `"graphite"` 时 `accent` / `danger` / `text_dim` / `text_faint` 100% 无损。
 - **插件宿主主题与槽位契约**（`crates/iris-plugin-host/src/ui/tests.rs`、`tests/plugin_v2_examples.rs`）：断言非选中插件 `SetTheme` 产生 `dirty.theme == false`；选中插件 `SetTheme { theme: None }` 进入 `Cleared` 返回 `None`（不回滚至 `manifest.theme`）；未授 `Capability::UiTheme` 调用 `select_theme` 返回 `Err(ErrorCode::Denied)`；多插件并发（2 主题 + 3 工具栏共 6 钮 + 2 状态 + 2 叠层）槽位与含 `plugin_id` 稳定元素 ID 一致。
-- **壳层布局、叠层与配置兼容契约**（`crates/iris/src/ui/contract_tests.rs`、`controls/fields/tests.rs`、`plugin_ui/mod.rs`、`assets.rs`、`crates/iris-app/src/plugins/tests/`、`crates/iris-core/src/settings/{mod,parse}.rs`）：覆盖分隔线首尾/连续自动折叠、`DockVisibility::for_width` + `MoreMenu` 窄窗溢出完备性（`480/600/960/1440` × `Video/Audio/Photo` × 4 风格）、宽度响应式插件槽位上限（`UiStatus` `2..=6`、`UiToolbar` `4/8/12`）、`ResetAppearance` 清空全部静/动态叠层并自动禁用大面积不透明视口遮罩（`w * h > 0.65 && fill && opacity > 0.75`）的非主题插件、大小写不敏感 `<SVG>...</SVG>` 图标解析，以及含 6 个退役键的旧 `settings.conf` 无报错读盘、保存剥离退役键且保留真正未知未来键。
+- **壳层布局、叠层与配置兼容契约**（`crates/iris/src/ui/contract_tests.rs`、`controls/fields/tests.rs`、`plugin_ui/mod.rs`、`assets.rs`、`crates/iris-app/src/plugins/tests/`、`crates/iris-core/src/settings/{mod,parse}.rs`）：覆盖分隔线首尾/连续自动折叠、`DockVisibility::for_width` + `MoreMenu` 窄窗溢出完备性（`480/600/960/1440` × `Video/Audio/Photo` × 4 风格）、宽度响应式插件槽位上限（`UiStatus` `2..=6`、`UiToolbar` `2/4/8/12`）、`ResetAppearance` 清空全部静/动态叠层并自动禁用大面积不透明视口遮罩（`w * h > 0.65 && fill && opacity > 0.75`）的非主题插件、大小写不敏感 `<SVG>...</SVG>` 图标解析，以及含 6 个退役键的旧 `settings.conf` 无报错读盘、保存剥离退役键且保留真正未知未来键。
 
 ### Layer 2 · 实窗几何与视觉回归（`debug_cmd.rs` + `scripts/plugin-ui-harness.py`）
 
@@ -72,8 +72,43 @@ cargo build --release --features devtools
 python3 -B scripts/plugin-ui-harness.py --bin target/release/iris
 ```
 
-- **`ui_json` 契约**：输出单行 JSON，包含 `theme_id`、`active_plugin_theme_loaded`、`chrome_style_pref`、`effective_chrome_style`、`directory_open`、`sidebar_tabs`、`dock_visible`、`chrome_visible`、`consent_open`、`installed_plugins`、`renders`、`window`、`shell`（`minimal`/`titlebar_mode`/`titlebar_hidden`/`titlebar_visible`/`dock_mode`/`hide_dividers`/`sidebar_entries`/`sidebar_entries_visible`/`viewport_drag_window`/`effective_sidebar_width`/`floating_dock_max_width`/`dock_margin`）、`colors`（`window_bg`/`dock_bg`/`text`/`text_muted`/`text_dim`/`text_faint`/`accent`/`accent_text`/`danger`/`line`/`line_strong`）、`bounds`（`settings`/`sidebar_toggle`/`dock`/`more_menu`/`app_menu`）与 `plugins`（`toolbar_total`/`toolbar_visible`/`status_total`/`overlay_nodes`/`timed_cues`）。
+- **`ui_json` 契约**：输出单行 JSON，包含 `theme_id`、`active_plugin_theme_loaded`、`chrome_style_pref`、`effective_chrome_style`、`directory_open`、`sidebar_tabs`、`dock_visible`、`chrome_visible`、`consent_open`、`installed_plugins`、`renders`、`window`、`shell`（`minimal`/`titlebar_mode`/`titlebar_hidden`/`titlebar_visible`/`dock_mode`/`hide_dividers`/`sidebar_entries`/`sidebar_entries_visible`/`viewport_drag_window`/`effective_sidebar_width`/`floating_dock_max_width`/`dock_margin`）、`colors`（`window_bg`/`dock_bg`/`text`/`text_muted`/`text_dim`/`text_faint`/`accent`/`accent_text`/`danger`/`line`/`line_strong`）、`bounds`（`settings`/`sidebar_toggle`/`dock`/`more_menu`/`app_menu`）与 `plugins`（`toolbar_total`/`toolbar_visible`/`toolbar_inline`/`toolbar_buttons`/`toolbar_overflow_buttons`/`status_total`/`overlay_nodes`/`timed_cues`）。
 - **回归矩阵**：在 `1440×900`、`960×640`、`560×320` 下遍历空态、6 套内置主题 + 5 个示例主题（`cinema-ui`、`daylight-studio`、`nordic-glass`、`pot-studio`、`slate-minimal`）、`ChromeStyle`（`auto`/`standard`/`floating`/`dual_row`/`minimal`）及 `iris.guides` / `watch-stats`，断言 `bounds.settings` 与 `bounds.sidebar_toggle` 始终在窗口内可见且互不重叠、`slate-minimal` 下 `ui_json.shell.*` 与无边框 `#00000000` `line` 符合契约、空态 `dock_visible == false` 且 `bounds.dock == null`、`colors.danger` 保持红相且亮度单调、`ResetAppearance` 前后 `snap` 色块恢复一致且清空全部叠层与时间轴 cue，以及隐藏插件侧栏后 2 秒内 `renders` 增量为 `0`。
+
+### 键盘、工具栏和跨窗口预览
+
+使用可显示窗口的桌面会话、`ffmpeg`（含 `libx264`）和 Rust 的 `wasm32-unknown-unknown` 目标。实窗测试创建临时配置、独立控制端点、本地测试插件和无声视频。把窗口留在屏幕上，依次运行，避免其他窗口遮挡或抢焦点。无头 CI 可以测试快照和规则，实际点击、切换窗口及截图仍需要桌面。
+
+```bash
+cargo build --locked -p iris --features devtools
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --output-report target/windows.json
+# macOS 上交换关闭顺序，确认剩下的窗口仍能使用原图并生成新预览
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --close-first --output-report target/windows-first.json
+```
+
+- 在命令面板输入 `p a`。核对焦点、缓冲区和暂停命令计数。退出面板后按两次空格，播放器应各收到一次切换，实际暂停状态先关再开。
+- `scripts/tests/toolbar_fixture.py` 编译只有工具栏权限的测试插件。底栏实宽 1440 时，四档字号应分别容纳 8、4、4、2 个按钮。宽 960、标准字号时应为 2 个。逐组点击最后一个内联按钮和第一个溢出项，核对插件回传的动作编号。独立的快照反例见 `scripts/test_plugin_ui_harness.py`。`TOOLBAR_BASELINE_BUTTONS` 只用于估算可收回的宽度。
+- 两个窗口各自保留音量、暂停状态和预览。把临时保存目标改成目录，开启隐私模式，确认两窗运行时生效且显示待保存。打开设置，点击「重试保存」，验证写入仍失败时保留提示。恢复原路径后再次点击，核对文件已保存隐私选择，两窗都解除待保存状态。关掉隐私模式再读一次文件。每次切换都应使各窗的旧预览失效一次，当前视频仍可生成新帧。另用 `iris-app` 的双窗测试导入两份隐私选项相反的备份，重复投递同一快照，核对旧任务不会回填或改写公共队列。
+- `interaction` 仅在调试或 `devtools` 构建可用。观察实际绘制的悬停图像 ID 和时间桶、滚动区域内已绘制的目录封面以及缓存项数。只有命中目标桶的画面才算通过。相邻桶占位、请求已发出、仅仅进入缓存都不够。
+
+### 对比预览资源
+
+```bash
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --sweep 5 --output-report target/timeline.json
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --covers 4 --output-report target/covers.json
+```
+
+时间轴先反复访问 8 个桶，再逐轮访问 72 个桶，超过 64 张的上限。目录测试创建 112 个本地硬链接，使用键盘逐行滚动，超过 96 张的上限。每轮核对实际绘制的 ID 和缓存容量。macOS 上可用 `vmmap` 时还采集进程物理占用和 `IOAccelerator (graphics)` 的驻留量。比较同一台机器、相同构建模式、相同工作集的多轮趋势。它们无法直接给出图集键数、显存总量或像素擦除保证。报告旁的 `.log` 包含调试命令和临时路径，分享前应检查内容。
+
+### 确定性故障回归
+
+```bash
+cargo test --locked -p iris-core --lib -- player::machine::tests::coalescing player::preview:: settings:: logging:: store::tests::
+cargo test --locked -p iris-app --lib -- workbench:: model::tests::
+cargo test --locked -p iris --bin iris -- ui::state:: ui::plugin_ui::
+```
+
+事件合并测试用正向参考模型对照生产实现。短序列穷举并检查幂等性，长批次固定种子覆盖位图边界及堆分配。重现时保留批次和种子。三个独立用例分别阻止将 `Paused` 当作可合并属性、忽略条目 ID 和复用第一个位图字。真实会话、队列溢出和过期回调另有测试。图片测试按“取出任务、切换、交付旧结果、完成新请求”的顺序驱动队列，无需用延时猜测线程进度。
 
 ### Layer 3 · 提交前全量门禁与 macOS / Windows 实机点验清单
 
@@ -94,7 +129,7 @@ python3 -B scripts/build-official-plugins.py --check --output Resources/Plugins
 | `Floating` 避让侧栏与自动隐藏 | `Floating` 下收起侧栏支持顶缘悬浮唤醒与底栏静置自动隐藏（字幕安全区同步）；展开侧栏自动切换顶部常规停靠，窗控与侧栏无遮挡 | 未执行（以 CI 为准） | 通过（v0.0.29 实窗 harness） |
 | 窄窗溢出与分隔线折叠 | 缩窄窗口至 `560×320` / `480px`，验证底栏无 `\| \|` 冗余分隔线、隐藏控件完整收纳进 `MoreMenu` 顶部且弹窗坐标不偏移 | 未执行（以 CI 为准） | 通过（v0.0.29 实窗 harness 560×320） |
 | 主题对比度、字体与叠层护栏 | 5 套示例主题下 `danger` 保持红相、`cinema-ui`/`nordic-glass`/`slate-minimal` 保留半透明底栏、全局字体受 `ThemeFonts` 控制、`iris.guides` 斜线参考线正常，且 `ResetAppearance` 清空全部静/动态叠层并自动禁用大面积不透明遮罩循环插件 | 未执行（以 CI 为准） | 部分通过（v0.0.29 色彩/对比度/极简壳层通过；本机桌面会话 `snap` 返回 `0x80070005`，未执行像素差对拍） |
-| 多插件槽位封顶与零空转 | 并发挂载多插件时 `UiStatus` 宽度响应式 `2..=6`、`UiToolbar` 宽度响应式 `4/8/12` + `+N` 溢出浮层正常；隐藏插件侧栏静置 2s `renders` 增量为 `0` | 未执行（以 CI 为准） | 部分通过（v0.0.29 隐藏侧栏静置 2.0s `renders` 增量为 `0`；未构建 `watch-stats` Wasm 槽位压测） |
+| 多插件槽位封顶与零空转 | 并发挂载多插件时 `UiStatus` 宽度响应式 `2..=6`、`UiToolbar` 宽度响应式 `2/4/8/12` + `+N` 溢出浮层正常；隐藏插件侧栏静置 2s `renders` 增量为 `0` | 未执行（以 CI 为准） | 部分通过（v0.0.29 隐藏侧栏静置 2.0s `renders` 增量为 `0`；未构建 `watch-stats` Wasm 槽位压测） |
 | 旧配置兼容与 `ResetAppearance` | 载入含 6 个退役旧键的 `settings.conf` 无报错且保留未知键；`⌘⌥⇧R` / `Ctrl+Alt+Shift+R` 一键恢复默认外观，便携备份仅含 3 段配置 | 未执行（以 CI 为准） | 通过（v0.0.29 `Ctrl+Alt+Shift+R` 恢复 + 损坏 `settings.conf` Fail-Closed 字节零改写） |
 
 ## 解析器语料回放与回环 Relay 合成吞吐基线（R-01）

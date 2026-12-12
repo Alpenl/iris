@@ -1127,3 +1127,146 @@ fn multi_window_sync_preserves_preset_runtime_and_prevents_baking_overrides_into
     assert_eq!(disk_after_revert.dock_style, DockStyle::Standard);
     assert_eq!(disk_after_revert.seek_step, 7.0);
 }
+
+#[test]
+fn pending_settings_save_survives_sync_and_retries_only_the_baseline() {
+    use iris_core::preset::PresetLayout;
+    let dir = TempWorkbenchDir::new("pending-save");
+    let path = dir.join("settings.conf");
+    let mut first = StartupWorkbench::from_paths(path.clone(), dir.join("keymap.json")).workbench;
+    let mut second = first.clone_for_secondary_window().workbench;
+    let preset = first.presets().get("cinema").cloned();
+    first.switch_to_resolved_preset("cinema", preset.as_ref(), PresetLayout::default());
+    let expected_base = first.baseline_settings().clone();
+    assert_ne!(first.settings().theme_id, expected_base.theme_id);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(first.set_privacy_mode(true).changed);
+    assert!(first.settings().privacy_mode);
+    assert!(first.settings_save_pending());
+    assert!(!first.is_settings_write_blocked());
+    assert!(!first.retry_settings_save());
+    assert!(
+        second
+            .apply_sync_snapshot(&first.export_sync_snapshot())
+            .changed
+    );
+    assert!(second.settings_save_pending());
+    assert!(second.settings().privacy_mode);
+
+    std::fs::remove_dir(&path).unwrap();
+    assert!(second.retry_settings_save());
+    assert!(!second.settings_save_pending());
+    let disk = Settings::load_from_checked(&path);
+    assert!(!disk.write_blocked);
+    assert!(disk.settings.privacy_mode);
+    assert_eq!(disk.settings.theme_id, expected_base.theme_id);
+    assert_eq!(disk.settings.active_preset, "cinema");
+
+    // Only the failure status changed. The originating window should redraw
+    // without writing or re-broadcasting the now-clean baseline.
+    std::fs::write(&path, "# already persisted elsewhere\n").unwrap();
+    let delta = first.apply_sync_snapshot(&second.export_sync_snapshot());
+    assert!(delta.changed);
+    assert!(!delta.theme_changed && !delta.layout_changed);
+    assert!(!first.settings_save_pending());
+    assert!(!first.retry_settings_save());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "# already persisted elsewhere\n"
+    );
+}
+
+#[test]
+fn shutdown_retries_unsaved_changes_but_never_overwrites_incompatible_data() {
+    let dir = TempWorkbenchDir::new("shutdown-save");
+    let path = dir.join("settings.conf");
+    let mut wb = StartupWorkbench::from_paths(path.clone(), dir.join("keymap.json")).workbench;
+    std::fs::create_dir(&path).unwrap();
+    wb.set_privacy_mode(true);
+    assert!(wb.settings_save_pending());
+    std::fs::remove_dir(&path).unwrap();
+    wb.preset_rt.commit_shutdown_fields(|_| {});
+    assert!(Settings::load_from(&path).privacy_mode);
+    assert!(!wb.settings_save_pending());
+
+    let mut peer = wb.clone_for_secondary_window().workbench;
+    let unsupported = "privacy_mode = true\nui_size = future\n";
+    std::fs::write(&path, unsupported).unwrap();
+    wb.set_privacy_mode(false);
+    assert!(wb.is_settings_write_blocked());
+    assert!(!wb.settings_save_pending());
+    assert!(!wb.retry_settings_save());
+    peer.apply_sync_snapshot(&wb.export_sync_snapshot());
+    assert!(peer.is_settings_write_blocked());
+    peer.persist_shutdown_baseline(48., 1.0, None);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), unsupported);
+}
+
+#[test]
+fn ui_size_edits_preserve_window_local_state_and_the_replayed_preset() {
+    use iris_core::preset::PresetLayout;
+    let dir = TempWorkbenchDir::new("ui-size-preset");
+    let presets = dir.join("presets.json");
+    let original = r#"[{"id":"ui-scale-probe","name":"Study","layout":{"ui_size":"large","theme_id":"studio"}}]"#;
+    std::fs::write(&presets, original).unwrap();
+    for (requested, expected_base) in [
+        (UiSize::Large, UiSize::Standard),
+        (UiSize::Standard, UiSize::Standard),
+        (UiSize::XLarge, UiSize::XLarge),
+    ] {
+        let path = dir.join(&format!("{requested:?}.conf"));
+        let open = || StartupWorkbench::from_paths(path.clone(), dir.join("keymap.json")).workbench;
+        let mut first = open();
+        let mut second = first.clone_for_secondary_window().workbench;
+        second.settings.window_width = Some(990.);
+        second.settings.volume = Some(31.);
+        let preset = first.presets().get("ui-scale-probe").unwrap().clone();
+        assert!(preset.is_custom());
+        first.switch_to_resolved_preset("ui-scale-probe", Some(&preset), PresetLayout::default());
+        assert_eq!(first.settings().ui_size, UiSize::Large);
+        assert!(
+            second
+                .apply_sync_snapshot(&first.export_sync_snapshot())
+                .theme_changed
+        );
+        let marker = format!("{}# before edit\n", std::fs::read_to_string(&path).unwrap());
+        std::fs::write(&path, &marker).unwrap();
+        let change = match requested {
+            UiSize::Large => first.set_ui_size(UiSize::Large),
+            UiSize::Standard => first.reset_ui_size(),
+            UiSize::XLarge => first.step_ui_size(1),
+            UiSize::Small => unreachable!(),
+        };
+        assert_eq!(change.changed, requested != UiSize::Large);
+        assert_eq!(change.theme_changed, change.changed);
+        assert_eq!(change.layout_changed, change.changed);
+        let before_sync = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(before_sync != marker, requested == UiSize::XLarge);
+        let received = second.apply_sync_snapshot(&first.export_sync_snapshot());
+        assert_eq!(received.theme_changed, change.theme_changed);
+        assert_eq!(received.layout_changed, change.layout_changed);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before_sync);
+        assert_eq!(second.settings().window_width, Some(990.));
+        assert_eq!(second.settings().volume, Some(31.));
+        assert_eq!(second.settings().ui_size, requested);
+        assert_eq!(second.settings().theme_id, "studio");
+        assert_eq!(second.baseline_settings().ui_size, expected_base);
+        second.set_privacy_mode(true);
+        let disk = Settings::load_from_checked(&path);
+        assert!(!disk.write_blocked && disk.settings.privacy_mode);
+        assert_eq!(disk.settings.ui_size, expected_base);
+        assert_eq!(disk.settings.theme_id, Settings::default().theme_id);
+
+        let before_reopen = std::fs::read(&path).unwrap();
+        let mut replay = open();
+        assert_eq!(replay.settings().ui_size, UiSize::Large);
+        assert_eq!(replay.settings().theme_id, "studio");
+        assert_eq!(replay.baseline_settings().ui_size, expected_base);
+        assert_eq!(std::fs::read(&path).unwrap(), before_reopen);
+        replay.switch_to_resolved_preset("default", None, PresetLayout::default());
+        assert_eq!(replay.settings().ui_size, expected_base);
+        assert_eq!(Settings::load_from(&path).ui_size, expected_base);
+        assert_eq!(std::fs::read_to_string(&presets).unwrap(), original);
+    }
+}

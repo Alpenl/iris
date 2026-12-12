@@ -302,12 +302,8 @@ impl CatalogController {
     }
 
     pub fn cycle_sidebar_mode(&mut self) -> SidebarMode {
-        let next = match self.sidebar_mode {
-            SidebarMode::Playlist => SidebarMode::Browse,
-            SidebarMode::Browse => SidebarMode::Playlist,
-        };
-        self.sidebar_mode = next;
-        self.sidebar_mode_explicit = true;
+        let next = self.sidebar_mode.cycled();
+        self.set_sidebar_mode(next);
         next
     }
 

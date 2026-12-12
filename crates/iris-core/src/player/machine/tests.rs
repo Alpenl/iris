@@ -1,3 +1,5 @@
+mod coalescing;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -69,6 +71,57 @@ fn scoped_playback(
         chapters: None,
         stream,
     })
+}
+
+#[test]
+fn reduce_update_fences_scoped_properties_and_effects_but_keeps_session_events() {
+    let mut machine = PlayerMachine::new(CommandReceipts::new());
+    let deliver = |machine: &mut PlayerMachine, playlist_entry_id, event| {
+        machine.reduce_update(
+            &SessionUpdate {
+                playlist_entry_id,
+                event,
+            },
+            EnhancementView::default(),
+        )
+    };
+    assert!(deliver(&mut machine, Some(4), SessionEvent::Loaded).is_none());
+    assert!(deliver(&mut machine, None, SessionEvent::Muted(true)).is_some());
+    assert!(machine.state.muted);
+
+    machine.begin_load(
+        5,
+        identity("file:///new.mp4", Kind::Video),
+        false,
+        OpeningTransport::Local,
+        false,
+    );
+    assert!(deliver(&mut machine, Some(5), SessionEvent::Loaded).is_some());
+    assert_eq!(
+        machine.take_deferred_refresh_ops(),
+        [MpvOp::RefreshTracks, MpvOp::RefreshChapters]
+    );
+    assert!(deliver(&mut machine, Some(5), SessionEvent::Position(8.)).is_some());
+    for stale in [
+        SessionEvent::Position(99.),
+        SessionEvent::ChaptersChanged,
+        SessionEvent::TracksChanged,
+        SessionEvent::Reconfigured,
+        SessionEvent::Error(-1),
+    ] {
+        assert!(deliver(&mut machine, Some(4), stale).is_none());
+    }
+    assert_eq!(machine.source.entry_id(), Some(5));
+    assert!(machine.state.loaded);
+    assert_eq!(machine.state.time_pos, 8.);
+    assert!(machine.take_deferred_refresh_ops().is_empty());
+    assert!(deliver(&mut machine, None, SessionEvent::Muted(false)).is_some());
+    assert!(!machine.state.muted);
+    let (ops, _) = deliver(&mut machine, Some(5), SessionEvent::Reconfigured).unwrap();
+    assert_eq!(ops, [MpvOp::SyncVideoParams]);
+    assert!(deliver(&mut machine, Some(5), SessionEvent::TracksChanged).is_some());
+    assert_eq!(machine.take_deferred_refresh_ops(), [MpvOp::RefreshTracks]);
+    assert!(machine.take_deferred_refresh_ops().is_empty());
 }
 
 #[test]

@@ -328,15 +328,30 @@ pub(in crate::ui) const fn import_json_btn(loc: UiLocale) -> &'static str {
 
 pub(in crate::ui) fn write_blocked_title(loc: UiLocale, names: &str) -> String {
     match loc {
-        UiLocale::ZhHans => format!("配置保护已触发：{names} 解析失败"),
-        UiLocale::En => format!("Config protection active: failed to parse {names}"),
+        UiLocale::ZhHans => format!("已暂停写入 {names}"),
+        UiLocale::En => format!("Writes paused for {names}"),
     }
 }
 
 pub(in crate::ui) const fn write_blocked_desc(loc: UiLocale) -> &'static str {
     loc.pick(
-        "为防止覆盖原有配置，本会话已阻止写回该文件；请先修复或备份磁盘文件后重启 Iris。",
-        "Writes to this file are blocked for this session to avoid overwriting your config. Fix or back up the file on disk and restart Iris.",
+        "无法安全读取或恢复这些配置。请先备份并检查原件，修复后重启 Iris。",
+        "Iris could not safely read or restore this configuration. Back up and check the files, then restart Iris after correcting the problem.",
+    )
+}
+
+pub(in crate::ui) const fn retry_settings_save(loc: UiLocale) -> &'static str {
+    loc.pick("重试保存", "Retry Save")
+}
+
+pub(in crate::ui) const fn settings_saved(loc: UiLocale) -> &'static str {
+    loc.pick("设置已保存", "Settings saved")
+}
+
+pub(in crate::ui) const fn settings_not_saved(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "设置已在本次使用中生效，但未能保存到 settings.conf。请检查可用空间和写入权限。",
+        "Changes are active for this session. Iris could not save settings.conf. Check free space and write permissions.",
     )
 }
 
@@ -607,11 +622,31 @@ pub(in crate::ui) const fn clear_recent_and_taskbar_btn(loc: UiLocale) -> &'stat
     loc.pick("清除最近播放与任务栏记录", "Clear Recent & Taskbar History")
 }
 
-pub(in crate::ui) const fn cleared_recent_and_taskbar_toast(loc: UiLocale) -> &'static str {
+pub(in crate::ui) const fn recent_history_cleared(loc: UiLocale) -> &'static str {
     loc.pick(
-        "已清除最近播放与系统任务栏记录",
-        "Cleared recent & OS taskbar history",
+        "已清空最近播放记录，并已请求系统清理最近项目。",
+        "Cleared recent items in Iris and asked the system to clear its list.",
     )
+}
+
+pub(in crate::ui) const fn recent_history_clear_error(
+    loc: UiLocale,
+    kind: std::io::ErrorKind,
+) -> &'static str {
+    match kind {
+        std::io::ErrorKind::InvalidData => loc.pick(
+            "未清空最近播放记录。记录文件受保护，请检查 recent.tsv 和 recent_uris.tsv。",
+            "Iris could not clear protected history. Check recent.tsv and recent_uris.tsv.",
+        ),
+        std::io::ErrorKind::WouldBlock => loc.pick(
+            "最近播放记录正忙，未能清空。请稍后重试。",
+            "Recent history is busy. Try clearing it again shortly.",
+        ),
+        _ => loc.pick(
+            "未能清空最近播放记录，请检查磁盘空间和文件权限。",
+            "Could not clear recent history. Check disk space and file permissions.",
+        ),
+    }
 }
 
 pub(in crate::ui) const fn fit_window_to_video_title(loc: UiLocale) -> &'static str {
@@ -728,6 +763,40 @@ pub(in crate::ui) const fn events_log_title(loc: UiLocale) -> &'static str {
         "结构化诊断事件（JSONL）",
         "Structured Diagnostic Events (JSONL)",
     )
+}
+
+pub(in crate::ui) fn log_write_notice(
+    loc: UiLocale,
+    status: Option<iris_core::logging::LogWriteStatus>,
+) -> Option<String> {
+    let Some(status) = status else {
+        return Some(
+            loc.pick(
+                "未能打开日志文件，请检查目录权限并重启 Iris。",
+                "Could not open the log file. Check folder permissions and restart Iris.",
+            )
+            .to_owned(),
+        );
+    };
+    let count = status.failures;
+    if count == 0 {
+        return None;
+    }
+    Some(match loc {
+        UiLocale::ZhHans if status.last_write_failed => {
+            format!("本次运行写入失败 {count} 次，请检查磁盘空间和目录权限。")
+        }
+        UiLocale::ZhHans => format!("写入已恢复。本次运行有 {count} 次写入失败。"),
+        UiLocale::En => {
+            let writes = if count == 1 { "write" } else { "writes" };
+            let summary = format!("{count} {writes} failed this session.");
+            if status.last_write_failed {
+                format!("{summary} Check free disk space and folder permissions.")
+            } else {
+                format!("Writing resumed. {summary}")
+            }
+        }
+    })
 }
 
 pub(in crate::ui) const fn recent_history_title(loc: UiLocale) -> &'static str {

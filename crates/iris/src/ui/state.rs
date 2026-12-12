@@ -801,6 +801,13 @@ impl ThumbCache {
         }
     }
 
+    pub(super) fn clear(&mut self) {
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.clear();
+        // Already executing decodes still occupy their slots until finish().
+        self.enqueue_window(Vec::new());
+    }
+
     pub(super) fn pop_next_batch(&mut self) -> Vec<(u64, PathBuf)> {
         let mut out = Vec::new();
         while self.active_tasks < MAX_THUMB_CONCURRENT {
@@ -859,6 +866,7 @@ impl ThumbCache {
 pub(in crate::ui) struct VideoPreviewUiState {
     service: Option<VideoPreviewService>,
     wake_task: Option<Task<()>>,
+    clear_epoch: u64,
     hover_path: Option<PathBuf>,
     hover_images: HashMap<u32, (u64, Arc<RenderImage>)>,
     hover_latest: Option<Arc<RenderImage>>,
@@ -866,7 +874,45 @@ pub(in crate::ui) struct VideoPreviewUiState {
     tick: u64,
 }
 
+/// Paths found while rendering can cross a history clear before the next frame,
+/// even before the window has started its decoder.
+pub(in crate::ui) struct PendingVideoThumbnails {
+    paths: Vec<PathBuf>,
+    epoch: u64,
+}
+
+impl PendingVideoThumbnails {
+    pub(in crate::ui) fn into_current_paths(
+        self,
+        state: &VideoPreviewUiState,
+    ) -> Option<Vec<PathBuf>> {
+        (self.epoch == state.clear_epoch && !self.paths.is_empty()).then_some(self.paths)
+    }
+}
+
 impl VideoPreviewUiState {
+    /// Snapshot without touching recency or retaining decoded images.
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) fn debug_cache_state(&self) -> (u64, Vec<u32>, usize) {
+        let mut buckets: Vec<_> = self.hover_images.keys().copied().collect();
+        buckets.sort_unstable();
+        (self.clear_epoch, buckets, self.thumb_images.len())
+    }
+
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) fn debug_hover_bucket(&self, id: gpui::ImageId) -> Option<u32> {
+        self.hover_images
+            .iter()
+            .find_map(|(bucket, (_, img))| (img.id == id).then_some(*bucket))
+    }
+
+    pub(in crate::ui) fn defer_thumbnails(&self, paths: Vec<PathBuf>) -> PendingVideoThumbnails {
+        PendingVideoThumbnails {
+            paths,
+            epoch: self.clear_epoch,
+        }
+    }
+
     pub(in crate::ui) fn ensure_service(
         &mut self,
     ) -> Option<(
@@ -914,6 +960,7 @@ impl VideoPreviewUiState {
         bucket_sec: u32,
     ) -> Option<Arc<RenderImage>> {
         if self.hover_path.as_deref() != Some(path) {
+            self.tick = self.tick.wrapping_add(1);
             self.hover_path = Some(path.to_path_buf());
             self.hover_images.clear();
             self.hover_latest = None;
@@ -929,6 +976,7 @@ impl VideoPreviewUiState {
     }
 
     pub(in crate::ui) fn clear_hover(&mut self) {
+        self.tick = self.tick.wrapping_add(1);
         self.hover_path = None;
         self.hover_images.clear();
         self.hover_latest = None;
@@ -939,6 +987,8 @@ impl VideoPreviewUiState {
 
     /// Evicts all UI-held hover preview and video thumbnail images (e.g. Privacy Mode or history clear).
     pub(in crate::ui) fn clear_caches(&mut self) {
+        self.tick = self.tick.wrapping_add(1);
+        self.clear_epoch = self.clear_epoch.wrapping_add(1);
         self.hover_path = None;
         self.hover_images.clear();
         self.hover_latest = None;
@@ -1031,13 +1081,53 @@ impl VideoPreviewUiState {
 
     pub(in crate::ui) fn shutdown(&mut self) {
         self.wake_task.take();
-        self.hover_path = None;
-        self.hover_images.clear();
-        self.hover_latest = None;
-        self.thumb_images.clear();
         if let Some(svc) = self.service.take() {
             svc.shutdown();
         }
+        self.clear_caches();
+    }
+}
+
+/// The renderer needs an image handle for the last frame even after the decoder
+/// caches evict it. Keep one per ID in this window, including shared fallback
+/// images. Replaying a retired ID or dropping it twice is unsafe on GPUI 0.2.2.
+#[derive(Default)]
+pub(super) struct PresentedImages {
+    ticks: (u64, u64, u64),
+    images: HashMap<gpui::ImageId, Arc<RenderImage>>,
+}
+
+impl PresentedImages {
+    pub(super) fn take_retired(
+        &mut self,
+        video: &VideoPreviewUiState,
+        photos: &ThumbCache,
+        svgs: &super::plugin_ui::InlineSvgCache,
+    ) -> Vec<Arc<RenderImage>> {
+        let ticks = (video.tick, photos.tick, svgs.image_revision());
+        if self.ticks == ticks {
+            return Vec::new();
+        }
+        self.ticks = ticks;
+        let live = video
+            .hover_images
+            .values()
+            .chain(video.thumb_images.values())
+            .chain(photos.entries.values())
+            .map(|(_, img)| img)
+            .chain(video.hover_latest.iter())
+            .chain(svgs.images());
+        let mut next = HashMap::with_capacity(self.images.len());
+        for image in live {
+            next.entry(image.id).or_insert_with(|| {
+                self.images
+                    .remove(&image.id)
+                    .unwrap_or_else(|| Arc::clone(image))
+            });
+        }
+        std::mem::replace(&mut self.images, next)
+            .into_values()
+            .collect()
     }
 }
 
@@ -1055,8 +1145,140 @@ pub(in crate::ui) fn preview_frame_to_render_image(
 
 #[cfg(test)]
 mod tests {
-    use super::OverlayState;
+    use super::{MAX_THUMB_CONCURRENT, OverlayState, ThumbCache, VideoPreviewUiState};
+    use std::path::PathBuf;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn preview_retirement_is_once_per_window_and_waits_for_all_cache_owners() {
+        let make = || crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
+        let mut photos = ThumbCache::default();
+        let mut video = VideoPreviewUiState::default();
+        let svgs = Default::default();
+        let mut first = super::PresentedImages::default();
+        let mut second = super::PresentedImages::default();
+        let path = PathBuf::from("clip.mp4");
+        let image = make();
+        let shared = image.id;
+        video.prepare_hover_request(&path, 4);
+        video.insert_hover_image(4, Arc::clone(&image));
+        video.insert_thumb_image(path.clone(), Arc::clone(&image));
+        photos.enqueue_window(vec![path.clone()]);
+        let (generation, job) = photos.pop_next_batch().pop().unwrap();
+        photos.finish(generation, job, Some(image));
+        assert!(first.take_retired(&video, &photos, &svgs).is_empty());
+        assert!(second.take_retired(&video, &photos, &svgs).is_empty());
+        assert_eq!(first.images.len(), 1);
+
+        let replacement = make();
+        let replaced_id = replacement.id;
+        video.insert_hover_image(4, replacement);
+        assert!(first.take_retired(&video, &photos, &svgs).is_empty());
+        video.prepare_hover_request(&PathBuf::from("new.mp4"), 0);
+        let retired = first.take_retired(&video, &photos, &svgs);
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].id, replaced_id);
+        video.clear_caches();
+        assert!(first.take_retired(&video, &photos, &svgs).is_empty());
+        photos.clear();
+        for window in [&mut first, &mut second] {
+            let retired = window.take_retired(&video, &photos, &svgs);
+            assert_eq!(retired.len(), 1);
+            assert_eq!(retired[0].id, shared);
+            assert!(window.take_retired(&video, &photos, &svgs).is_empty());
+        }
+    }
+
+    #[test]
+    fn preview_lru_eviction_retires_the_oldest_unreferenced_image() {
+        let make = || crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
+        let svgs = Default::default();
+        let mut window = super::PresentedImages::default();
+        let mut video = VideoPreviewUiState::default();
+        let photos = ThumbCache::default();
+        let path = PathBuf::from("movie.mp4");
+        video.prepare_hover_request(&path, 0);
+        for n in 0..super::MAX_HOVER_CACHE as u32 {
+            video.insert_hover_image(n, make());
+        }
+        let oldest = video.cached_hover(&path, 0).unwrap();
+        let next = video.cached_hover(&path, 1).unwrap();
+        assert!(window.take_retired(&video, &photos, &svgs).is_empty());
+        video.prepare_hover_request(&path, 0);
+        assert_eq!(video.cached_hover(&path, 999).unwrap().id, oldest.id);
+        video.insert_hover_image(999, make());
+        let retired = window.take_retired(&video, &photos, &svgs);
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].id, next.id);
+        assert!(window.images.contains_key(&oldest.id));
+        video.clear_hover();
+        assert_eq!(
+            window.take_retired(&video, &photos, &svgs).len(),
+            super::MAX_HOVER_CACHE
+        );
+        assert!(window.images.is_empty());
+    }
+
+    #[test]
+    fn filmstrip_clear_releases_images_and_old_jobs_cannot_repopulate_them() {
+        let mut cache = ThumbCache::default();
+        let paths: Vec<_> = (0..=MAX_THUMB_CONCURRENT)
+            .map(|i| PathBuf::from(format!("{i}.jpg")))
+            .collect();
+        cache.enqueue_window(paths);
+        let mut batch = cache.pop_next_batch();
+        let (generation, cached) = batch.pop().unwrap();
+        let image = crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
+        let old = Arc::downgrade(&image);
+        assert!(cache.finish(generation, cached.clone(), Some(image)));
+        assert!(cache.get(&cached).is_some());
+        cache.clear();
+        assert!(old.upgrade().is_none());
+        assert!(cache.pop_next_batch().is_empty());
+        let (generation, path) = batch.pop().unwrap();
+        let stale = crate::platform::render_image_from_bgra(1, 1, vec![1; 4]).unwrap();
+        assert!(!cache.finish(generation, path, Some(stale)));
+        let retry = batch[0].1.clone();
+        cache.enqueue_window(vec![retry.clone()]);
+        assert!(cache.pop_next_batch().is_empty());
+        for (generation, path) in batch {
+            let stale = crate::platform::render_image_from_bgra(1, 1, vec![1; 4]).unwrap();
+            assert!(!cache.finish(generation, path, Some(stale)));
+        }
+        assert!(cache.get(&retry).is_none());
+        let (generation, path) = cache.pop_next_batch().pop().unwrap();
+        assert_eq!(path, retry);
+        let fresh = crate::platform::render_image_from_bgra(1, 1, vec![2; 4]).unwrap();
+        assert!(cache.finish(generation, path, Some(Arc::clone(&fresh))));
+        assert!(Arc::ptr_eq(&cache.get(&retry).unwrap(), &fresh));
+    }
+
+    #[test]
+    fn preview_clear_drops_old_images_and_invalidates_only_pre_clear_thumbnail_batches() {
+        let mut preview = VideoPreviewUiState::default();
+        let path = PathBuf::from("clip.mp4");
+        let pending = preview.defer_thumbnails(vec![path.clone()]);
+        let image = crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
+        let old = Arc::downgrade(&image);
+        preview.prepare_hover_request(&path, 4);
+        preview.insert_hover_image(4, Arc::clone(&image));
+        preview.insert_thumb_image(path.clone(), image);
+        assert!(preview.cached_hover(&path, 5).is_some());
+        assert!(preview.cached_thumbnail(&path).is_some());
+
+        preview.clear_caches();
+        let retry = preview.defer_thumbnails(vec![path.clone()]);
+        assert!(old.upgrade().is_none());
+        assert!(pending.into_current_paths(&preview).is_none());
+        assert_eq!(retry.into_current_paths(&preview), Some(vec![path.clone()]));
+        let fresh = crate::platform::render_image_from_bgra(1, 1, vec![1; 4]).unwrap();
+        preview.insert_thumb_image(path.clone(), Arc::clone(&fresh));
+        assert!(Arc::ptr_eq(
+            &preview.cached_thumbnail(&path).unwrap(),
+            &fresh
+        ));
+    }
 
     #[test]
     fn is_confirming_parts_matches_joined_key_without_formatting() {

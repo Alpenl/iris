@@ -346,6 +346,136 @@ fn build_test_app_model(
 }
 
 #[test]
+fn failed_restore_guards_survive_sibling_refresh_pending_edits_and_new_windows() {
+    let dir = TempAppDir::new("restore-source");
+    let (mut source, settings, _, _) = build_test_app_model(&dir, Rc::default());
+    let locations = dir.join("locations.json");
+    let old = source.export_workbench_sync_snapshot();
+    source.catalog.locations_mut().block_writes();
+    source.workbench.keymap.block_writes();
+    source.workbench.presets.block_writes();
+    source.workbench.preset_rt.block_settings_writes();
+    let guarded = source.export_workbench_sync_snapshot();
+    let independent = r#"{ "bookmarks" : [] }"#;
+    for pending in [false, true] {
+        let peer_dir = TempAppDir::new("restore-peer");
+        let (mut peer, _, _, _) = build_test_app_model(&peer_dir, Rc::default());
+        assert!(
+            !peer.inherit_workbench_write_blocks(&guarded),
+            "other profiles are independent"
+        );
+        peer.workbench =
+            StartupWorkbench::from_paths(settings.clone(), dir.join("keymap.json")).workbench;
+        *peer.catalog.locations_mut() = LocationStore::load_from(&locations);
+        std::fs::write(&locations, independent).unwrap();
+        peer.playback.session_mut().commands.clear();
+        if pending {
+            peer.workbench.settings.privacy_mode = true;
+            assert!(peer.inherit_workbench_write_blocks(&guarded));
+            assert!(peer.settings().privacy_mode);
+        } else {
+            assert!(peer.apply_workbench_sync_snapshot(&guarded).changed);
+        }
+        assert!(peer.playback.session().commands.is_empty());
+        peer.apply_workbench_sync_snapshot(&old);
+        peer.refresh_shared_stores();
+        assert!(peer.workbench().is_settings_write_blocked());
+        assert!(peer.keymap().is_write_blocked());
+        assert!(peer.workbench().is_presets_write_blocked());
+        assert!(peer.catalog().locations().is_write_blocked());
+        let mut fresh = LocationStore::load_from(&locations);
+        assert!(!fresh.is_write_blocked());
+        let startup = peer.clone_workbench_for_secondary_window();
+        let workbench = startup.into_workbench(&mut fresh);
+        assert!(workbench.is_settings_write_blocked());
+        assert!(workbench.keymap().is_write_blocked());
+        assert!(workbench.is_presets_write_blocked());
+        fresh.reload();
+        assert!(fresh.replace_bookmarks(Vec::new()).is_err());
+        assert_eq!(std::fs::read_to_string(&locations).unwrap(), independent);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_restore_protects_a_new_keymap_symlink_from_edits_in_both_windows() {
+    use iris_core::backup::{BackupError, BackupSelection};
+    use iris_core::keymap::KeymapScheme;
+
+    let dir = TempAppDir::new("restore-link");
+    let (mut source, _, _, _) = build_test_app_model(&dir, Rc::default());
+    let peer_dir = TempAppDir::new("restore-link-peer");
+    let (mut peer, _, _, _) = build_test_app_model(&peer_dir, Rc::default());
+    peer.workbench = source.clone_workbench_for_secondary_window().workbench;
+    let selection = BackupSelection {
+        settings: false,
+        keymap: true,
+        bookmarks: false,
+        presets: false,
+    };
+    let bundle = source
+        .export_profile_bundle_json("1.0.0", selection)
+        .unwrap();
+    let keymap = dir.join("keymap.json");
+    let target = dir.join("independent.json");
+    std::fs::write(&target, "{}").unwrap();
+    std::os::unix::fs::symlink(&target, &keymap).unwrap();
+
+    let err = source
+        .import_profile_bundle_bytes(bundle.as_bytes(), selection, Instant::now())
+        .unwrap_err();
+    assert_eq!(err, BackupError::WriteBlocked(vec!["keymap.json"]));
+    assert!(
+        peer.apply_workbench_sync_snapshot(&source.export_workbench_sync_snapshot())
+            .changed
+    );
+    for window in [&mut source, &mut peer] {
+        assert_eq!(window.write_blocked_configs(), vec!["keymap.json"]);
+        window.workbench_mut().set_keymap_scheme(KeymapScheme::Iina);
+        assert_eq!(std::fs::read_link(&keymap).unwrap(), target);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{}");
+    }
+}
+
+#[test]
+fn sibling_settings_retry_redraws_without_resetting_session_overrides() {
+    let dir = TempAppDir::new("sync-save-status");
+    let (mut peer, settings, _, _) = build_test_app_model(&dir, Rc::default());
+    let mut source = peer.clone_workbench_for_secondary_window().workbench;
+    peer.workbench.settings.volume = Some(37.);
+    peer.playback.session_mut().commands.clear();
+
+    // A changed setting still reaches the player even when saving failed.
+    std::fs::create_dir(&settings).unwrap();
+    source.set_on_eof(OnEof::Next);
+    assert!(source.settings_save_pending());
+    assert!(
+        peer.apply_workbench_sync_snapshot(&source.export_sync_snapshot())
+            .changed
+    );
+    assert_eq!(peer.settings().on_eof, OnEof::Next);
+    assert_eq!(peer.playback.session().commands, ["apply_settings"]);
+    assert!(peer.workbench().settings_save_pending());
+
+    // A plugin may override loop-file without changing the user's preference.
+    peer.playback
+        .session_mut()
+        .execute(Command::SetLoop(true))
+        .unwrap();
+    peer.playback.session_mut().commands.clear();
+    std::fs::remove_dir(&settings).unwrap();
+    assert!(source.retry_settings_save());
+    assert!(
+        peer.apply_workbench_sync_snapshot(&source.export_sync_snapshot())
+            .changed
+    );
+    assert!(!peer.workbench().settings_save_pending());
+    assert_eq!(peer.settings().volume, Some(37.));
+    assert!(peer.playback.session().commands.is_empty());
+    assert!(peer.playback.session().state.loop_file);
+}
+
+#[test]
 fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_shutdown() {
     let dir = TempAppDir::new("e2e");
     let trace = Rc::new(RefCell::new(Vec::new()));
@@ -2756,6 +2886,77 @@ fn privacy_backup_switch_does_not_make_private_playback_a_public_return_target()
         &[public]
     );
     app.shutdown_plugins();
+}
+
+#[test]
+fn importing_privacy_settings_fences_both_windows_once_and_preserves_the_public_queue() {
+    use iris_core::backup::BackupSelection;
+    let dir = TempAppDir::new("privacy-import-sync");
+    let (mut source, settings, store, media) = build_test_app_model(&dir, Default::default());
+    let selection = BackupSelection::default();
+    let public = source
+        .export_profile_bundle_json("0.0.34", selection)
+        .unwrap();
+    source.set_privacy_mode(true);
+    let private = source
+        .export_profile_bundle_json("0.0.34", selection)
+        .unwrap();
+    source.set_privacy_mode(false);
+
+    let item = QueueItem::new(MediaUri::Local(media.clone()), "public", Kind::Video);
+    assert!(source.push_queue_item(item.clone()));
+    let queue = store.join("queue.json");
+    let original = std::fs::read(&queue).unwrap();
+    let now = Instant::now();
+    let wb = source.clone_workbench_for_secondary_window().workbench;
+    let (plugins, _wake) = PluginController::open_shared_window(
+        source.plugins().shared_host(),
+        Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled()),
+        &wb.settings().disabled_plugins,
+        &wb.settings().theme_id,
+        Vec::new(),
+        now,
+    );
+    let mut peer = AppModel::from_parts(
+        PlaybackOrchestrator::new(MockAppSession::new(media.clone(), Default::default()), now),
+        CatalogController::with_stores(
+            LocationStore::load_from(&dir.join("locations.json")),
+            Store::load_from_dir(&store),
+            SidebarMode::Browse,
+            SortBy::Name,
+            SortOrder::Asc,
+            now,
+        ),
+        plugins,
+        wb,
+    );
+    peer.workbench.settings.volume = Some(37.);
+    for (bundle, enabled) in [(private, true), (public, false)] {
+        let before = (source.privacy_epoch(), peer.privacy_epoch());
+        let stale = peer.begin_local_batch_open(Some(media.clone()));
+        source
+            .import_profile_bundle_bytes(bundle.as_bytes(), selection, Instant::now())
+            .unwrap();
+        let written = std::fs::read(&settings).unwrap();
+        let snap = source.export_workbench_sync_snapshot();
+        peer.apply_workbench_sync_snapshot(&snap);
+        peer.apply_workbench_sync_snapshot(&snap);
+        assert_eq!(source.privacy_epoch(), before.0 + 1);
+        assert_eq!(peer.privacy_epoch(), before.1 + 1);
+        assert_eq!(peer.settings().privacy_mode, enabled);
+        assert_eq!(peer.settings().volume, Some(37.));
+        assert!(!peer.playback.accept_prepared_load(stale));
+        assert_eq!(std::fs::read(&settings).unwrap(), written);
+        if enabled {
+            peer.clear_queue();
+            assert!(peer.queue_items_snapshot().is_empty());
+        } else {
+            assert_eq!(peer.queue_items_snapshot(), vec![item.clone()]);
+        }
+        assert_eq!(std::fs::read(&queue).unwrap(), original);
+    }
+    peer.shutdown_plugins();
+    source.shutdown_plugins();
 }
 
 #[test]

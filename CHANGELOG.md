@@ -10,6 +10,11 @@ All notable changes to Iris are documented in this file.
 
 ### Fixed
 
+- Protected settings that this version cannot safely rewrite. Failed saves now show a retry action in Settings, and privacy changes warn when they only apply to the current session.
+- Restored the original files after a failed backup import and identified any sections that could not be recovered.
+- Cleared pending recent-history edits across windows and prevented old preview jobs from restoring discarded images. Released evicted preview textures when browsing long videos and large folders. Fixed duplicate cleanup of plugin SVG images after reload.
+- Kept the bottom controls within the window at larger interface sizes. Corrected sidebar commands and interface size search in the command palette. Rotation and mirroring now skip audio and empty windows and retain the previous orientation if the player rejects a command.
+- Made log write failures and subsequent recovery visible alongside the log paths in Settings.
 - Saved large queues without truncation and preserved independent Play Next insertions across windows. Queue files and local playlists now allow 10,000 items and 8 MiB. Unsaved changes show a warning, and folder scans started before a privacy change cannot append into the new session.
 - Continued reading short HTTP 206 responses from plugin media sources when more data remains.
 - Added a confirmation step to recover supported sections of v0.0.11 backups while preserving current custom presets.
