@@ -61,6 +61,7 @@ impl StoreFlushReceipt {
 
 #[derive(Default, Debug)]
 pub(super) struct StoreFlushState {
+    queue_error: Option<QueueStoreError>,
     next_id: u64,
     in_flight_id: Option<u64>,
     mutated_during_flush: bool,
@@ -249,6 +250,17 @@ impl CatalogController {
         true
     }
 
+    /// Keep unsaved edits visible until a successful save or a return to the saved queue.
+    pub fn queue_save_error(&self) -> Option<QueueStoreError> {
+        if self.queue_before_privacy.is_some() {
+            None
+        } else if self.queue_store.is_write_blocked() {
+            Some(QueueStoreError::WriteBlocked)
+        } else {
+            self.flush_state.queue_error
+        }
+    }
+
     /// Atomically persists pending `PlayQueue` changes to `queue.json` (fail-closed if corrupt).
     pub fn save_queue(&mut self) -> Result<bool, QueueStoreError> {
         if self.queue_before_privacy.is_some() {
@@ -256,10 +268,12 @@ impl CatalogController {
         }
         let res = self.queue_store.sync_from_queue(&self.queue);
         if let Err(err) = &res
+            && Some(*err) != self.flush_state.queue_error
             && *err != QueueStoreError::WriteBlocked
         {
             log::warn!("saving persistent queue failed: {err}");
         }
+        self.flush_state.queue_error = res.err();
         res
     }
 

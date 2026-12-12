@@ -350,16 +350,15 @@ fn serve(
     }
     if !head
         && range.len != Some(0)
-        && let Some(mut stream) =
-            access
-                .reader
-                .open_stream(range.offset, range.len, &access.cancel)?
+        && let Some(stream) = access
+            .reader
+            .open_stream(range.offset, range.len, &access.cancel)?
     {
         if !access.is_probed() {
             if super::prepare::adaptive(&stream.first) {
                 return Err(ErrorCode::Unsupported);
             }
-            let resource_eof = (stream.eof && range.len.is_none())
+            let resource_eof = (stream.eof && range.len.is_none() && stream.remaining.is_none())
                 || size.or(stream.total) == Some(stream.first.len() as u64);
             if !resource_eof && super::prepare::adaptive_undecided(&stream.first) {
                 super::prepare::ensure_non_adaptive_prefix(&access.reader, &access.cancel)?;
@@ -368,24 +367,35 @@ fn serve(
         }
         if size.is_none() {
             if let Some(total) = stream.total {
+                // HEAD was inconclusive. Clamp the client range to the resource,
+                // not to the length of a single upstream 206 response.
+                let available = total
+                    .checked_sub(range.offset)
+                    .ok_or(ErrorCode::RangeInvalid)?;
                 range.total = Some(total);
-            }
-            if let Some(rem) = stream.remaining {
-                if range.partial && rem == 0 {
-                    return Err(ErrorCode::RangeInvalid);
+                range.len = Some(range.len.map_or(available, |len| len.min(available)));
+            } else if let Some(rem) = stream.remaining {
+                // With an unknown total we can promise only the returned span
+                // for a bounded range. A full GET stays chunked until actual EOF.
+                if range.partial {
+                    range.len = Some(rem);
                 }
-                range.len = Some(rem);
             } else if stream.eof {
                 let total = range
                     .offset
                     .checked_add(stream.first.len() as u64)
                     .ok_or(ErrorCode::RangeInvalid)?;
-                if range.partial && stream.first.is_empty() {
-                    return Err(ErrorCode::RangeInvalid);
-                }
                 range.total = Some(total);
                 range.len = Some(stream.first.len() as u64);
             }
+        }
+        if (range.partial && range.len == Some(0))
+            || stream
+                .remaining
+                .zip(range.len)
+                .is_some_and(|(part, len)| part > len)
+        {
+            return Err(ErrorCode::RangeInvalid);
         }
         if access.cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
@@ -401,7 +411,7 @@ fn serve(
             &access.cancel,
             service.pre_body_timeout,
         )?;
-        return write_stream_body(socket, &access, range, &mut stream, &mut watch);
+        return write_stream_body(socket, access, range, stream, &mut watch);
     }
     let first = if !head && range.len != Some(0) {
         let len = range
@@ -506,14 +516,14 @@ fn write_chunk(
 }
 fn write_stream_body(
     socket: &mut TcpStream,
-    access: &Access,
-    range: Range,
-    stream: &mut super::reader::OpenedStream,
+    access: Access,
+    mut range: Range,
+    mut stream: super::reader::OpenedStream,
     watch: &mut ClientWatch,
 ) -> Result<(), ErrorCode> {
     debug_assert_eq!(socket.write_timeout().ok().flatten(), None);
     let chunked = range.len.is_none();
-    let mut left = range.len;
+    let mut left = stream.remaining.or(range.len);
     if !stream.first.is_empty() {
         let take = left.map_or(stream.first.len(), |n| stream.first.len().min(n as usize));
         write_chunk(
@@ -537,14 +547,30 @@ fn write_stream_body(
                 return Err(ErrorCode::Cancelled);
             }
             if n == 0 {
-                if left.is_some_and(|n| n != 0) {
-                    return Err(ErrorCode::IoError);
-                }
                 break;
             }
             write_chunk(socket, &buf[..n], chunked, watch, &access.cancel)?;
             left = left.map(|rem| rem - n as u64);
         }
+    }
+    if left.is_some_and(|n| n != 0) {
+        return Err(ErrorCode::IoError);
+    }
+    if let Some(part) = stream.remaining
+        && range.len.is_none_or(|len| part < len)
+    {
+        // A complete 206 segment can still be short of the requested end.
+        // Release its HTTP lease before continuing via validated read_at calls.
+        if part == 0 {
+            return Err(ErrorCode::IoError);
+        }
+        drop(stream);
+        range.offset = range
+            .offset
+            .checked_add(part)
+            .ok_or(ErrorCode::RangeInvalid)?;
+        range.len = range.len.map(|len| len - part);
+        return write_body(socket, access, range, None, watch);
     }
     if chunked {
         write_all_cancellable(socket, b"0\r\n\r\n", watch, &access.cancel)

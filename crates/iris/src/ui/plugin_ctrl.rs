@@ -499,6 +499,9 @@ impl WindowShell {
         }
         if queue_dirty {
             self.broadcast_queue_changed_now(window.as_deref_mut(), cx);
+            if let Some(warning) = self.queue_save_warning() {
+                self.show_error_toast(warning, cx);
+            }
         }
         if state_dirty {
             let state_out = self.app.broadcast_plugin_state_changed(now);

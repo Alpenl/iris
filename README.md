@@ -54,6 +54,7 @@ Iris is a desktop media player for macOS and Windows. Playback is handled by [li
 
 - Press `Tab` to open the sidebar. **Playlist** shows what’s playing and the queue. **Browse** shows recent items and locations, including plugin sources. Drag the edge to resize the sidebar or change its side in Settings.
 - Queue items across folders and remote sources, or import and export local `.m3u` and `.m3u8` playlists. Each window has its own live queue. Iris saves changes to a shared `queue.json` for the next launch.
+  - The saved queue and local playlists each support up to 10,000 items and 8 MiB. Encoded paths count toward this limit. If saving fails, edits remain in the window and the previous file stays intact. Reduce the queue or resolve the write error and click Retry at the bottom of the playlist. Check that the warning clears before quitting.
 - Edit personal time markers, export them as Markdown or FFmetadata, and jump to them from the Command Palette.
 - Location bookmarks, plus a fast scanner for slow SMB/UNC shares that avoids `stat` storms.
 - Built-in WebDAV source (`iris.webdav`): multiple servers, no OS mount needed, external subtitles, and credentials kept in the system keychain.
@@ -68,7 +69,7 @@ Iris is a desktop media player for macOS and Windows. Playback is handled by [li
 - **Settings → Appearance → Presets** includes **Default**, **Cinema**, **Study**, and **Compact**. Save your own presets and switch between them with `Alt+W`. Choose **Default** to return to your personal settings.
 - **Keymaps & Mouse Mapping.** Four built-in schemes (Iris, mpv, PotPlayer, IINA), live search, per-action recording/unbinding, conflict override/locate, JSON import/export, and configurable mouse button / modifier-wheel gestures. Single-key shortcuts are suppressed while you type in text fields.
 - **Settings → General → Data & Backup** exports or restores settings, keyboard shortcuts, custom presets, and optional bookmarks via a file or the clipboard (up to 2 MiB). Backups exclude credentials, plugin secrets, history, annotations, and the queue. Iris stops the restore if any target is write-protected.
-  - Older backups containing `custom_presets` or `shell_layout` fail validation. Keep the original. If your older version supports selecting sections, export only settings, shortcuts, and bookmarks and recreate the presets in Iris.
+  - For v0.0.11 backups, Iris asks for confirmation before restoring compatible settings, shortcuts and selected bookmarks. It skips retired presets and layouts, preserves current custom presets and leaves the original backup untouched. Cancelling writes nothing.
 
 ## Platform support
 

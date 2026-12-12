@@ -2097,6 +2097,119 @@ fn macos_swap_helper_bumps_replaced_bundle_mtime() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn macos_swap_preserves_recoverable_bundles_on_replacement_relaunch_and_rollback_failures() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let executable = |path: &std::path::Path, body: &str| {
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    // Only the child sees the test tools. Production keeps the absolute path to open.
+    let script = super::apply::MACOS_SWAP_SCRIPT
+        .replace("/usr/bin/open -n ", "open -n ")
+        .replace("if [ -x \"$LSREGISTER\" ]; then", "if false; then");
+    assert!(!script.contains("/usr/bin/open"));
+    for case in [
+        "replace",
+        "launch",
+        "restore",
+        "aside",
+        "no-backup",
+        "no-relaunch",
+        "success",
+    ] {
+        let dir = TestDir::new("swap-recovery");
+        let target = dir.join("Iris Test.app");
+        let stage = dir.join("updates/v1");
+        let payload = stage.join("extracted/Iris Test.app");
+        for (app, version) in [(&target, "old"), (&payload, "new")] {
+            if case == "no-backup" && version == "old" {
+                continue;
+            }
+            std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+            executable(&app.join("Contents/MacOS/iris"), "#!/bin/sh\nexit 0\n");
+            std::fs::write(app.join("version"), version).unwrap();
+        }
+        let marker = dir.join("launch");
+        executable(
+            &dir.join("open"),
+            r#"#!/bin/sh
+[ "$1" = "-n" ] && [ "$2" = "$TEST_TARGET" ] || exit 5
+echo launch > "$TEST_MARKER"
+[ "$TEST_CASE" = success ] || exit 6
+"#,
+        );
+        executable(
+            &dir.join("mv"),
+            r#"#!/bin/sh
+case "$TEST_CASE:$1" in
+  replace:*.new.*|restore:*.old.*) if [ "$2" = "$TEST_TARGET" ]; then exit 3; fi ;;
+  aside:*) if [ "$1" = "$TEST_TARGET" ] && [ -e "$TEST_MARKER" ]; then exit 4; fi ;;
+esac
+exec /bin/mv "$@"
+"#,
+        );
+        let relaunch = !matches!(case, "replace" | "no-relaunch");
+        let output = Command::new("/bin/sh")
+            .args(["-c", &script, "iris-swap-test", "999999999"])
+            .arg(&target)
+            .arg(&payload)
+            .arg(&stage)
+            .args([if relaunch { "open" } else { "none" }, "3"])
+            .env(
+                "PATH",
+                std::env::join_paths([&*dir, std::path::Path::new("/bin")]).unwrap(),
+            )
+            .env("TEST_TARGET", &target)
+            .env("TEST_MARKER", &marker)
+            .env("TEST_CASE", case)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let success = matches!(case, "no-relaunch" | "success");
+        assert_eq!(
+            output.status.code(),
+            Some(if success { 0 } else { 1 }),
+            "{case}: {stderr}"
+        );
+        assert_eq!(marker.exists(), relaunch, "{case}: {stderr}");
+        let version =
+            |path: &std::path::Path| std::fs::read_to_string(path.join("version")).unwrap();
+        let backups: Vec<_> = std::fs::read_dir(&*dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().contains(".old."))
+            .collect();
+        if matches!(case, "restore" | "aside") {
+            assert_eq!(backups.len(), 1);
+            assert_eq!(version(&backups[0]), "old");
+            assert!(
+                stderr.contains("Rollback incomplete")
+                    && stderr.contains(&*backups[0].to_string_lossy())
+            );
+        } else {
+            assert!(backups.is_empty());
+        }
+        if matches!(case, "replace" | "launch") {
+            assert_eq!(version(&target), "old");
+            assert_eq!(version(&payload), "new");
+            assert!(stderr.contains("Rollback restored"));
+        } else if case == "restore" {
+            assert_eq!(version(&payload), "new");
+        } else {
+            assert_eq!(version(&target), "new");
+        }
+        if success {
+            assert!(!stage.exists());
+        } else if relaunch {
+            assert!(stderr.contains("Update relaunch failed"));
+        }
+    }
+}
+
 #[test]
 fn macos_and_windows_swap_scripts_enforce_safety_invariants() {
     let mac = super::apply::MACOS_SWAP_SCRIPT;
@@ -2130,8 +2243,9 @@ fn macos_and_windows_swap_scripts_enforce_safety_invariants() {
         .find("if mv \"$STAGE_LOCAL\" \"$TARGET_APP\"")
         .expect("macOS swap script must move STAGE_LOCAL into TARGET_APP");
     assert!(
-        mac[backup_move_pos..swap_move_pos].contains("rm -rf \"$STAGE_LOCAL\""),
-        "failed TARGET_APP backup must clean up STAGE_LOCAL"
+        mac[backup_move_pos..swap_move_pos].contains("rollback")
+            && mac.contains("mv \"$STAGE_LOCAL\" \"$STAGED_APP\""),
+        "failed TARGET_APP backup must return the replacement to staging"
     );
 
     let win = super::apply::WINDOWS_SWAP_PS1;

@@ -456,6 +456,55 @@ mod tests {
     }
 
     #[test]
+    fn v011_backup_needs_explicit_partial_restore_and_preserves_current_presets() {
+        // Same sections as v0.0.11's exporter, including its empty custom preset
+        // array and the optional shell_layout example from its core backup test.
+        let raw = br#"{
+            "schema_version":1,"app_version":"0.0.11",
+            "sections":{
+                "settings_conf":"theme_id = daylight\nactive_preset = cinema\nlayout_template = default\n",
+                "keymap_json":"{\"scheme\":\"iina\",\"overrides\":{}}",
+                "bookmarks":[{"id":"clips","name":"Clips","uri":"file:///clips"}],
+                "custom_presets":[],
+                "shell_layout":{"osd_anchor":"top_center"}
+            }
+        }"#;
+        let dir = unique_dir("v011");
+        let settings = dir.join("settings.conf");
+        let keymap = dir.join("keymap.json");
+        let presets = dir.join("presets.json");
+        let locations = dir.join("locations.json");
+        let baseline = b"theme_id = oled\n";
+        std::fs::write(&settings, baseline).unwrap();
+        let mut wb = StartupWorkbench::from_paths_with_presets(
+            settings.clone(),
+            keymap.clone(),
+            presets.clone(),
+        )
+        .workbench;
+        let mut loc = LocationStore::load_from(&locations);
+        assert_eq!(
+            wb.import_profile_bundle_bytes(raw, BackupSelection::all(), &mut loc)
+                .unwrap_err(),
+            BackupError::InvalidJson
+        );
+        let converted = iris_core::backup::prepare_v011_restore(raw).unwrap();
+        assert_eq!(std::fs::read(&settings).unwrap(), baseline);
+        assert!(!keymap.exists() && !presets.exists() && !locations.exists());
+        assert_eq!(wb.settings().theme_id, "oled");
+
+        let restored = wb
+            .import_profile_bundle_bytes(converted.as_bytes(), BackupSelection::all(), &mut loc)
+            .unwrap();
+        assert_eq!(wb.settings().theme_id, "daylight");
+        assert_eq!(wb.settings().active_preset, "default");
+        assert_eq!(wb.keymap.scheme, KeymapScheme::Iina);
+        assert_eq!(loc.bookmarks[0].id, "clips");
+        assert!(!restored.presets_changed && !presets.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn frozen_pre_v0_0_31_backup_bundle_migrates_legacy_chrome_style_and_custom_presets() {
         use iris_core::settings::{DockStyle, FitWindowToVideoPreference};
 

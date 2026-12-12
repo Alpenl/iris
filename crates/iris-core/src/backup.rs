@@ -339,6 +339,110 @@ struct RawBackupSections {
     presets: Option<Vec<serde_json::Value>>,
 }
 
+/// Builds a separate, validated candidate for a *confirmed* partial restore. Only
+/// v0.0.11 shipped these retired sections. Never alias them to modern presets or
+/// let their presence relax the normal importer’s schema.
+pub fn prepare_v011_restore(bytes: &[u8]) -> Result<String, BackupError> {
+    let mut doc: serde_json::Value =
+        bounded_json::decode(bytes, MAX_BACKUP_BYTES).map_err(|err| match err {
+            BoundedJsonError::QuotaExceeded => BackupError::TooLarge,
+            BoundedJsonError::Invalid => BackupError::InvalidJson,
+        })?;
+    if doc["app_version"] != "0.0.11" || doc["schema_version"] != BACKUP_SCHEMA_VERSION {
+        return Err(BackupError::InvalidJson);
+    }
+    let sections = doc
+        .get_mut("sections")
+        .and_then(|v| v.as_object_mut())
+        .ok_or(BackupError::InvalidJson)?;
+    let old_presets = sections.remove("custom_presets");
+    let old_layout = sections.remove("shell_layout");
+    if (old_presets.is_none() && old_layout.is_none())
+        || old_presets.is_some_and(|v| !v.is_array())
+        || old_layout.is_some_and(|v| !v.is_object())
+        || sections.contains_key("presets")
+    {
+        return Err(BackupError::InvalidJson);
+    }
+
+    if let Some(conf) = sections.get_mut("settings_conf") {
+        let raw = conf.as_str().ok_or(BackupError::InvalidJson)?;
+        *conf = serde_json::Value::String(v011_settings(raw)?);
+    }
+    let json = serde_json::to_string(&doc).map_err(|_| BackupError::InvalidJson)?;
+    // Reject extra keys inside retained objects, including individual bookmarks.
+    let _: ProfileBundle = bounded_json::decode_exact(json.as_bytes(), MAX_BACKUP_BYTES)
+        .map_err(|_| BackupError::InvalidJson)?;
+    let candidate = inspect_backup_bundle(json.as_bytes())?;
+    if let Some(km) = candidate.bundle.sections.keymap_json {
+        let map: serde_json::Value = bounded_json::decode(km.as_bytes(), MAX_BACKUP_BYTES)
+            .map_err(|_| BackupError::InvalidKeymap("invalid keymap".into()))?;
+        if !map
+            .as_object()
+            .is_some_and(|m| m.len() == 2 && m.contains_key("scheme"))
+            || map["overrides"].as_object().map(|m| m.len())
+                != candidate.summary.keymap_override_count
+        {
+            return Err(BackupError::InvalidKeymap(
+                "unsupported legacy keymap".into(),
+            ));
+        }
+    }
+    Ok(json)
+}
+
+// Frozen v0.0.11 settings::FIELDS. Reject misspelled or newer keys rather than
+// importing defaults for a configuration the compatibility path cannot interpret.
+fn v011_settings(raw: &str) -> Result<String, BackupError> {
+    const KEYS: &str = "
+    directory_side directory_width directory_open remember_window_size window_width
+    window_height volume speed remember_speed on_eof seek_step hwdec resume_playback
+    sub_lang sub_scale sub_pos sub_font sub_border_size sub_shadow_offset sub_back_opacity
+    sub_ass_override deinterlace audio_channels audio_eq_preset video_wheel ctrl_wheel
+    shift_wheel middle_click video_double_click side_buttons single_click_pause
+    photo_double_click_actual fullscreen_hide_ms photo_default sort_by sort_order
+    screenshot_subs screenshot_format screenshot_dir always_on_top photo_filmstrip
+    disabled_plugins theme_id active_preset floating_dock hide_titlebar show_titlebar_meta
+    compact_controls layout_template osd_anchor audio_device volume_boost
+    audio_pitch_correction ui_font_scale ui_font mono_font auto_update locale
+    ";
+    let mut seen = BTreeSet::new();
+    let mut result = String::new();
+    if has_conf_forbidden_chars(raw) {
+        return Err(BackupError::InvalidSettings("invalid characters".into()));
+    }
+    for line in raw.lines().filter(|line| !line.trim().is_empty()) {
+        let key = line
+            .split_once('=')
+            .map(|(key, _)| key.trim())
+            .unwrap_or_default();
+        if !KEYS.split_ascii_whitespace().any(|k| k == key) || !seen.insert(key) {
+            return Err(BackupError::InvalidSettings(
+                "unknown or duplicate legacy key".into(),
+            ));
+        }
+        // A retired id can collide with an unrelated current preset.
+        if !matches!(
+            key,
+            "active_preset"
+                | "floating_dock"
+                | "hide_titlebar"
+                | "show_titlebar_meta"
+                | "compact_controls"
+                | "layout_template"
+        ) {
+            result.push_str(line);
+            result.push('\n');
+        }
+    }
+    if result.is_empty() {
+        return Err(BackupError::InvalidSettings(
+            "no compatible settings".into(),
+        ));
+    }
+    Ok(result)
+}
+
 /// Decodes and validates a [`ProfileBundle`] from raw UTF-8 JSON bytes without mutating disk or stores.
 pub fn inspect_backup_bundle(bytes: &[u8]) -> Result<ValidatedBundle, BackupError> {
     let raw: RawProfileBundle =
@@ -556,6 +660,33 @@ mod tests {
             inspect_backup_bundle(priv_bm),
             Err(BackupError::InvalidBookmarks(_))
         ));
+    }
+
+    #[test]
+    fn v011_compatibility_never_accepts_ambiguous_or_unknown_sections() {
+        for sections in [
+            r#"{"custom_presets":[],"presets":[],"settings_conf":"speed = 1.5"}"#,
+            r#"{"custom_presets":[],"future":{},"settings_conf":"speed = 1.5"}"#,
+            r#"{"shell_layout":{},"custom_presets":[]}"#,
+            r#"{"custom_presets":null,"settings_conf":"speed = 1.5"}"#,
+            r#"{"custom_presets":[],"custom_presets":[],"settings_conf":"speed = 1.5"}"#,
+            r#"{"custom_presets":[],"settings_conf":"future = yes"}"#,
+            r#"{"custom_presets":[],"settings_conf":"speed = 1.5\nspeed = 2.0"}"#,
+            r#"{"custom_presets":[],"keymap_json":"{\"scheme\":\"iina\",\"overrides\":{},\"extra\":1}"}"#,
+            r#"{"shell_layout":{},"bookmarks":[{"id":"one","name":"A","uri":"file:///clips","extra":1}]}"#,
+        ] {
+            let raw =
+                format!(r#"{{"schema_version":1,"app_version":"0.0.11","sections":{sections}}}"#);
+            assert!(
+                super::prepare_v011_restore(raw.as_bytes()).is_err(),
+                "{sections}"
+            );
+        }
+        let modern = br#"{"schema_version":1,"app_version":"0.0.34","sections":{"custom_presets":[],"settings_conf":"speed = 1.5"}}"#;
+        assert_eq!(
+            super::prepare_v011_restore(modern),
+            Err(BackupError::InvalidJson)
+        );
     }
 
     #[test]

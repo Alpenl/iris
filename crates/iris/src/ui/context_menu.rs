@@ -1120,9 +1120,10 @@ impl WindowShell {
                     UiLocale::ZhHans => format!("已加入 {added} 个目录条目"),
                     UiLocale::En => format!("Added {added} folder item(s)"),
                 };
-                self.show_toast(msg, cx);
+                self.show_queue_update(msg, cx);
             }
             ContextAction::QueueLocalFolder(dir_path) => {
+                let epoch = self.app.privacy_epoch();
                 cx.spawn(async move |this, cx| {
                     let items: Vec<QueueItem> = cx
                         .background_executor()
@@ -1136,6 +1137,9 @@ impl WindowShell {
                         })
                         .await;
                     let _ = this.update(cx, |this, cx| {
+                        if this.app.privacy_epoch() != epoch {
+                            return;
+                        }
                         let loc = this.ui_locale();
                         if items.is_empty() {
                             this.show_toast(
@@ -1169,7 +1173,7 @@ impl WindowShell {
                                 UiLocale::En => format!("Added {added} folder item(s) to queue"),
                             }
                         };
-                        this.show_toast(msg, cx);
+                        this.show_queue_update(msg, cx);
                     });
                 })
                 .detach();
@@ -1333,10 +1337,10 @@ impl WindowShell {
                 if in_queue {
                     self.app.remove_queue_uri(&uri);
                     self.catalog_ui.hovered_queue_row = None;
-                    self.show_toast(loc.pick("已从播放队列移除", "Removed from queue"), cx);
+                    self.show_queue_update(loc.pick("已从播放队列移除", "Removed from queue"), cx);
                 } else {
                     self.app.push_queue_item(QueueItem::new(uri, title, kind));
-                    self.show_toast(loc.pick("已加入播放队列", "Added to queue"), cx);
+                    self.show_queue_update(loc.pick("已加入播放队列", "Added to queue"), cx);
                 }
                 self.broadcast_queue_changed_now(Some(w), cx);
                 self.notify_ui(cx);

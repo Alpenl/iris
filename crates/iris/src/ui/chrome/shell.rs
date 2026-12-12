@@ -40,6 +40,24 @@ pub(in crate::ui) struct ShellPresentation {
     pub(in crate::ui) hide_dividers: bool,
 }
 
+impl ShellPresentation {
+    /// Relative to the video. A docked titlebar has already moved the video down.
+    /// Reserve the entire hover area so the inspector never moves under the pointer.
+    pub(in crate::ui) fn inspector_top(
+        self,
+        fullscreen: bool,
+        t: &crate::theme::ThemeTokens,
+    ) -> f32 {
+        if fullscreen {
+            crate::theme::FLOAT_GAP + (f32::from(t.control_h_md) + 8.).max(36.)
+        } else if self.windowed_titlebar_hidden || self.overlay_titlebar_enabled {
+            f32::from(t.titlebar_h) + 12.
+        } else {
+            12.
+        }
+    }
+}
+
 /// Vertical anchor edge for the Windows in-window App Menu popup.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::ui) enum AppMenuVerticalAnchor {
@@ -476,6 +494,36 @@ mod tests {
         should_show_minimal_window_controls,
     };
     use crate::ui::controls::FLOATING_DOCK_MAX_W;
+
+    #[test]
+    fn inspector_clears_the_caption_strip_at_double_display_scale() {
+        use crate::theme::ThemeTokens;
+        use iris_core::settings::UiSize;
+
+        // #245: Windows 200% scale, Daylight, floating dock. The right-hand
+        // caption strip is anchored at y=0, even with a docked sidebar.
+        for size in UiSize::ALL {
+            let tokens = ThemeTokens::resolve_scaled("daylight", None, size);
+            let caption_bottom = f32::from(tokens.titlebar_h) * 2.;
+            for open in [false, true] {
+                for frame in [WindowFrame::Frameless, WindowFrame::Standard] {
+                    let config = EffectiveShellConfig::preset(frame, DockStyle::Floating);
+                    let pres = resolve_shell_presentation(config, false, true, open);
+                    let video_y = if pres.docked_titlebar {
+                        caption_bottom
+                    } else {
+                        0.
+                    };
+                    let top = video_y + pres.inspector_top(false, &tokens) * 2.;
+                    assert_eq!(
+                        top,
+                        caption_bottom + 24.,
+                        "{size:?} {frame:?} sidebar={open}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn minimal_top_bar_requires_windowed_hidden_hover_and_title() {

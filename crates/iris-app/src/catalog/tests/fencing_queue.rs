@@ -1006,6 +1006,49 @@ fn catalog_queue_step_honors_repeat_all_shuffle_reorder_and_insert_next() {
 }
 
 #[test]
+fn queue_import_reports_unsaved_changes_and_recovers_after_removal() {
+    let mut rig = CatalogRig::new("catalog-queue-quota");
+    let path = rig.data_dir().join("queue.json");
+    let entry = |n| {
+        QueueItem::new(
+            MediaUri::Local(PathBuf::from(format!("/media/clip-{n}.mp4"))),
+            format!("clip-{n}"),
+            Kind::Video,
+        )
+    };
+    let batch = rig
+        .catalog
+        .import_playlist_items((0..2001).map(entry).collect(), 0, false);
+    assert_eq!(batch.added, 2001);
+    assert_eq!(rig.catalog.queue_save_error(), None);
+    let original = std::fs::read(&path).unwrap();
+    let limit = iris_core::store::MAX_QUEUE_ITEMS;
+    rig.catalog
+        .import_playlist_items((2001..=limit).map(entry).collect(), 0, false);
+    assert_eq!(rig.catalog.queue().len(), limit + 1);
+    assert_eq!(
+        rig.catalog.queue_save_error(),
+        Some(QueueStoreError::QuotaExceeded)
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(!rig.catalog.is_queue_write_blocked());
+    assert!(rig.catalog.sync_queue_privacy(true));
+    assert_eq!(rig.catalog.queue_save_error(), None);
+    assert!(rig.catalog.sync_queue_privacy(false));
+    assert_eq!(
+        rig.catalog.queue_save_error(),
+        Some(QueueStoreError::QuotaExceeded)
+    );
+    rig.catalog.remove_queue_at(limit);
+    assert_eq!(rig.catalog.save_queue(), Ok(true));
+    assert_eq!(rig.catalog.queue_save_error(), None);
+    assert_eq!(
+        iris_core::store::QueueStore::load_from(&path).items().len(),
+        limit
+    );
+}
+
+#[test]
 fn persistent_queue_survives_restart_preserves_corrupt_files_and_imports_m3u8() {
     let mut rig = CatalogRig::new("catalog-queue-persist");
     let media_dir = rig.dir.0.join("Library");
@@ -1127,6 +1170,10 @@ fn persistent_queue_survives_restart_preserves_corrupt_files_and_imports_m3u8() 
         Instant::now(),
     );
     assert!(blocked.is_queue_write_blocked());
+    assert_eq!(
+        blocked.queue_save_error(),
+        Some(QueueStoreError::WriteBlocked)
+    );
     assert!(blocked.queue().is_empty());
     blocked.push_queue_item(QueueItem::new(
         MediaUri::Local(clip_a),

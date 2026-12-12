@@ -252,6 +252,163 @@ fn prepare_skips_failing_default_audio_and_promotes_working_fallback_audio() {
 }
 
 #[test]
+fn continuous_stream_joins_short_206_segments_for_full_and_ranged_gets() {
+    use crate::stream::relay::BoundRelay;
+    let (factory, grant, ledger) = factory();
+    let total = 1024;
+    let body: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nETag: \"a\"\r\nConnection: close\r\n\r\n"
+    );
+    let mut replies = vec![head.into_bytes()];
+    let cases = [("", 0, total), ("Range: bytes=257-638\r\n", 257, 639)];
+    for (_, start, end) in cases {
+        for pos in (start..end).step_by(128) {
+            replies.push(partial(pos, total, &body[pos..(pos + 128).min(end)], "a"));
+        }
+    }
+    let (url, requests, thread) = server(replies);
+    let reader: Arc<dyn Reader> = factory.reader(&resource(&grant, &url), None).unwrap();
+    assert_eq!(
+        reader.size(&HttpCancel::default()).unwrap(),
+        Some(total as u64)
+    );
+    assert!(requests.recv().unwrap().starts_with("HEAD "));
+    let bound = BoundRelay::bind().unwrap();
+    let sess = session(factory, bound.authority().unwrap());
+    sess.commit(sess.prepare_reader(reader).unwrap()).unwrap();
+    let relay = bound.start(sess.clone()).unwrap();
+    let root = sess.root_url().unwrap();
+    for (extra, start, end) in cases {
+        let got = request(&root, "GET", extra);
+        let split = got.windows(4).position(|p| p == b"\r\n\r\n").unwrap() + 4;
+        let header = std::str::from_utf8(&got[..split]).unwrap();
+        if extra.is_empty() {
+            assert!(header.starts_with("HTTP/1.1 200"));
+            assert!(!header.contains("Content-Range:"));
+        } else {
+            assert!(header.starts_with("HTTP/1.1 206"));
+            assert!(header.contains("Content-Range: bytes 257-638/1024\r\n"));
+        }
+        assert!(header.contains(&format!("Content-Length: {}\r\n", end - start)));
+        assert_eq!(got.len() - split, end - start);
+        assert_eq!(&got[split..], &body[start..end]);
+        for pos in (start..end).step_by(128) {
+            let sent = requests.recv().unwrap();
+            assert!(
+                sent.contains(&format!("Range: bytes={pos}-{}\r\n", end - 1)),
+                "{sent}"
+            );
+        }
+    }
+    relay.stop();
+    until(|| relay.is_quiescent());
+    thread.join().unwrap();
+    drop((relay, sess, grant));
+    assert_eq!(ledger.used(None, Resource::HostBytes), 0);
+    assert_eq!(ledger.used(None, Resource::Http), 0);
+}
+
+#[test]
+fn continuous_stream_joins_short_206_segments_when_head_is_unavailable() {
+    use crate::stream::relay::BoundRelay;
+    for (extra, total) in [("", "8"), ("Range: bytes=0-99\r\n", "8"), ("", "*")] {
+        let (factory, grant, ledger) = factory();
+        let mut responses = vec![
+            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        ];
+        for (span, bytes) in [("0-3", "abcd"), ("4-7", "efgh")] {
+            responses.push(format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes {span}/{total}\r\nConnection: close\r\n\r\n{bytes}"
+            ).into_bytes());
+        }
+        if total == "*" {
+            responses.push(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
+        }
+        let (url, requests, thread) = server(responses);
+        let reader = factory.reader(&resource(&grant, &url), None).unwrap();
+        let bound = BoundRelay::bind().unwrap();
+        let sess = session(factory, bound.authority().unwrap());
+        sess.commit(sess.prepare_reader(reader).unwrap()).unwrap();
+        let relay = bound.start(sess.clone()).unwrap();
+        let got = request(&sess.root_url().unwrap(), "GET", extra);
+        let split = got.windows(4).position(|p| p == b"\r\n\r\n").unwrap() + 4;
+        let header = std::str::from_utf8(&got[..split]).unwrap();
+        if extra.is_empty() {
+            assert!(header.starts_with("HTTP/1.1 200"), "{header}");
+        } else {
+            assert!(header.starts_with("HTTP/1.1 206"), "{header}");
+            assert!(
+                header.contains("Content-Range: bytes 0-7/8\r\n"),
+                "{header}"
+            );
+        }
+        if total == "*" {
+            assert!(
+                header.contains("Transfer-Encoding: chunked\r\n"),
+                "{header}"
+            );
+            assert!(!header.contains("Content-Length:"));
+            assert_eq!(&got[split..], b"4\r\nabcd\r\n4\r\nefgh\r\n0\r\n\r\n");
+        } else {
+            assert!(header.contains("Content-Length: 8\r\n"), "{header}");
+            assert_eq!(&got[split..], b"abcdefgh");
+        }
+        assert!(requests.recv().unwrap().starts_with("HEAD "));
+        assert!(requests.recv().unwrap().starts_with("GET "));
+        assert!(requests.recv().unwrap().contains("Range: bytes=4-"));
+        if total == "*" {
+            assert!(requests.recv().unwrap().contains("Range: bytes=8-"));
+        }
+        relay.stop();
+        until(|| relay.is_quiescent());
+        thread.join().unwrap();
+        drop((relay, sess, grant));
+        assert_eq!(ledger.used(None, Resource::HostBytes), 0);
+        assert_eq!(ledger.used(None, Resource::Http), 0);
+    }
+}
+
+#[test]
+fn continuous_stream_rejects_short_200_and_inconsistent_resumes() {
+    let (factory, grant, ledger) = factory();
+    let cancel = HttpCancel::default();
+    let (url, requests, thread) = server(vec![
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nabcd\r\n0\r\n\r\n".to_vec(),
+    ]);
+    let reader = factory.reader(&resource(&grant, &url), Some(8)).unwrap();
+    assert_eq!(
+        reader.open_stream(0, None, &cancel).err(),
+        Some(ErrorCode::StaleHandle)
+    );
+    requests.recv().unwrap();
+    thread.join().unwrap();
+    drop(reader);
+
+    // A broken response promised all 128 bytes. Its replacement must cover
+    // exactly the missing suffix and must keep the original total.
+    for (replacement, error) in [
+        (partial(64, 128, &[2; 32], "a"), ErrorCode::RangeInvalid),
+        (partial(64, 129, &[2; 64], "a"), ErrorCode::StaleHandle),
+    ] {
+        let mut broken = partial(0, 128, &[1; 128], "a");
+        broken.truncate(broken.len() - 64);
+        let (url, rx, th) = server(vec![broken, replacement]);
+        let reader = factory.reader(&resource(&grant, &url), None).unwrap();
+        let mut stream = reader.open_stream(0, None, &cancel).unwrap().unwrap();
+        assert_eq!(stream.first, [1; 64]);
+        assert_eq!(stream.rest.read_chunk(&mut [0; 64]), Err(error));
+        rx.recv().unwrap();
+        assert!(rx.recv().unwrap().contains("Range: bytes=64-127\r\n"));
+        th.join().unwrap();
+    }
+    drop((factory, grant));
+    assert_eq!(ledger.used(None, Resource::HostBytes), 0);
+    assert_eq!(ledger.used(None, Resource::Http), 0);
+}
+
+#[test]
 fn continuous_stream_transparently_resumes_after_mid_stream_upstream_drop() {
     use crate::stream::{prepare::probe_prefix, relay::BoundRelay};
     let (factory, grant, ledger) = factory();

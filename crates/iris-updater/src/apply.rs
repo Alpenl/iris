@@ -54,7 +54,11 @@ fi
 
 BACKUP_APP="${TARGET_APP}.old.$$"
 STAGE_LOCAL="${TARGET_APP}.new.$$"
-rm -rf "$STAGE_LOCAL" "$BACKUP_APP"
+# A previous failed rollback may have left the only good copy under a reused PID.
+if [ -e "$BACKUP_APP" ] || [ -L "$BACKUP_APP" ] || [ -e "$STAGE_LOCAL" ] || [ -L "$STAGE_LOCAL" ]; then
+  echo "Update aborted: existing recovery paths $BACKUP_APP or $STAGE_LOCAL" >&2
+  exit 1
+fi
 
 COPIED_CROSS_FS=0
 if mv "$STAGED_APP" "$STAGE_LOCAL" 2>/dev/null; then
@@ -76,15 +80,28 @@ if ! [ -x "$STAGE_LOCAL/Contents/MacOS/iris" ]; then
   exit 1
 fi
 
+rollback() {
+  if [ -e "$BACKUP_APP" ]; then
+    if [ -e "$TARGET_APP" ] || [ -L "$TARGET_APP" ] || ! mv "$BACKUP_APP" "$TARGET_APP"; then
+      echo "Rollback incomplete; original backup preserved at: $BACKUP_APP" >&2
+    else
+      echo "Rollback restored original application at: $TARGET_APP" >&2
+    fi
+  fi
+  if [ -e "$STAGE_LOCAL" ]; then
+    if [ "$COPIED_CROSS_FS" = "1" ] && [ -e "$STAGED_APP" ]; then
+      rm -rf "$STAGE_LOCAL"
+    elif [ -e "$STAGED_APP" ] || ! mv "$STAGE_LOCAL" "$STAGED_APP"; then
+      echo "Replacement preserved at: $STAGE_LOCAL" >&2
+    fi
+  fi
+  exit 1
+}
+
 if [ -e "$TARGET_APP" ]; then
   if ! mv "$TARGET_APP" "$BACKUP_APP"; then
     echo "Update aborted: failed to back up $TARGET_APP to $BACKUP_APP" >&2
-    if [ "$COPIED_CROSS_FS" = "0" ] && [ ! -e "$STAGED_APP" ]; then
-      mv "$STAGE_LOCAL" "$STAGED_APP" 2>/dev/null || rm -rf "$STAGE_LOCAL"
-    else
-      rm -rf "$STAGE_LOCAL"
-    fi
-    exit 1
+    rollback
   fi
 fi
 
@@ -99,8 +116,22 @@ if mv "$STAGE_LOCAL" "$TARGET_APP"; then
   if ! mv "$STAGE_DIR" "$CLEANUP_STAGE" 2>/dev/null; then
     CLEANUP_STAGE="$STAGE_DIR"
   fi
-  if [ "$RELAUNCH_MODE" = "open" ] && [ -x /usr/bin/open ]; then
-    /usr/bin/open -n "$TARGET_APP" >/dev/null 2>&1 || true
+  if [ "$RELAUNCH_MODE" = "open" ] && ! /usr/bin/open -n "$TARGET_APP" >/dev/null; then
+    echo "Update relaunch failed: open rejected $TARGET_APP" >&2
+    if [ "$CLEANUP_STAGE" != "$STAGE_DIR" ]; then
+      if [ -e "$STAGE_DIR" ] || ! mv "$CLEANUP_STAGE" "$STAGE_DIR"; then
+        echo "Staging directory preserved at: $CLEANUP_STAGE" >&2
+      fi
+    fi
+    if [ ! -e "$BACKUP_APP" ]; then
+      echo "No original backup; replacement preserved at: $TARGET_APP" >&2
+      exit 1
+    fi
+    if [ -e "$TARGET_APP" ] && ! mv "$TARGET_APP" "$STAGE_LOCAL"; then
+      echo "Rollback incomplete; original backup preserved at: $BACKUP_APP" >&2
+      exit 1
+    fi
+    rollback
   fi
   rm -rf "$BACKUP_APP" "$CLEANUP_STAGE"
   LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
@@ -108,12 +139,8 @@ if mv "$STAGE_LOCAL" "$TARGET_APP"; then
     "$LSREGISTER" -f "$TARGET_APP" >/dev/null 2>&1 || true
   fi
 else
-  echo "Update replacement failed; restoring $BACKUP_APP to $TARGET_APP" >&2
-  if [ -e "$BACKUP_APP" ] && [ ! -e "$TARGET_APP" ]; then
-    mv "$BACKUP_APP" "$TARGET_APP" || true
-  fi
-  rm -rf "$STAGE_LOCAL"
-  exit 1
+  echo "Update replacement failed at: $TARGET_APP" >&2
+  rollback
 fi
 "#;
 

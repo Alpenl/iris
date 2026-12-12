@@ -218,14 +218,7 @@ pub(super) fn render_info_overlay(
     if m.photo_filmstrip_visible() {
         bottom_reserve += 52.;
     }
-    // Reserve the whole reveal region even before hover, so the close button stays put.
-    let top = if fullscreen {
-        FLOAT_GAP + (f32::from(t.control_h_md) + 8.).max(36.)
-    } else if pres.windowed_titlebar_hidden || pres.overlay_titlebar_enabled {
-        f32::from(t.titlebar_h) + 12.
-    } else {
-        12.
-    };
+    let top = pres.inspector_top(fullscreen, &t);
     let panel_w = (video_w - side_margin * 2.)
         .clamp(140., MAX_PANEL_WIDTH)
         .min(video_w);
