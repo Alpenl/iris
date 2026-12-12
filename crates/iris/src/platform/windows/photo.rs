@@ -1,7 +1,7 @@
 //! Bounded WIC and transparent WebP decoding. No COM object or borrowed memory crosses to the render thread.
 
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
@@ -67,7 +67,6 @@ fn still_format(path: &Path) -> Option<image::ImageFormat> {
     match image::guess_format(&signature).ok()? {
         format @ (image::ImageFormat::Jpeg | image::ImageFormat::WebP) => Some(format),
         image::ImageFormat::Png => {
-            use std::io::Seek;
             file.rewind().ok()?;
             let mut limits = image::Limits::default();
             limits.max_alloc = Some(8 << 20);
@@ -146,13 +145,21 @@ fn transparent_webp(
     exif: OrientationTransform,
 ) -> Option<PhotoPixels> {
     use image::{ColorType, ImageDecoder, RgbaImage, codecs::webp::WebPDecoder};
-    let mut decoder = WebPDecoder::new(BufReader::new(File::open(path).ok()?)).ok()?;
+    let file = File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    let mut input = BufReader::new(file);
+    // Reject even unrecognized profiles. No need to allocate an ICC payload
+    // just to discover that a colour-managed fallback is required.
+    if length > 256 << 20 || crate::platform::webp_metadata(&mut input, length)?.has_icc {
+        return None;
+    }
+    input.rewind().ok()?;
+    let decoder = WebPDecoder::new(input).ok()?;
     if decoder.has_animation()
         || decoder.color_type() != ColorType::Rgba8
         || decoder.dimensions() != original
         // Unlike the WIC scaler, this decoder needs the full image first.
         || decoder.total_bytes() > 32 << 20
-        || decoder.icc_profile().ok()?.is_some()
     {
         return None;
     }
@@ -337,6 +344,19 @@ mod tests {
         assert_eq!(scaled.source, (2, 1));
         assert_eq!(scaled.size, (1, 1));
         assert_eq!(&*scaled.bgra, &[50, 25, 10, 64]);
+    }
+
+    #[test]
+    fn photo_webp_rejects_unrecognized_icc_even_without_the_vp8x_flag() {
+        let mut data = Vec::new();
+        let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut data);
+        encoder.set_icc_profile(vec![1, 2, 3]).unwrap();
+        encoder
+            .write_image(&[40, 100, 200, 128], 1, 1, ExtendedColorType::Rgba8)
+            .unwrap();
+        assert_eq!(&data[12..16], b"VP8X");
+        data[20] &= !0x20;
+        assert!(decode(&data, 1).is_none());
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use image::{DynamicImage, ImageDecoder as _, ImageEncoder as _, RgbaImage};
+use image::{DynamicImage, ImageEncoder as _, RgbaImage};
 use iris_core::geometry::OrientationTransform;
 use iris_core::photo::transfer::LocalPhoto;
 use iris_core::settings::ScreenshotFormat;
@@ -159,23 +159,8 @@ pub(crate) fn pixels(
 }
 
 fn decode_rgba(bytes: &[u8], format: image::ImageFormat) -> Option<DynamicImage> {
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(super::MAX_SOURCE_DIM);
-    limits.max_image_height = Some(super::MAX_SOURCE_DIM);
-    limits.max_alloc = Some(200 << 20);
-    reader.limits(limits.clone());
-    let mut decoder = reader.into_decoder().ok()?;
-    let (w, h) = decoder.dimensions();
-    if !super::valid_thumbnail_source(w.into(), h.into())
-        || u64::from(w) * u64::from(h) * 4 > 200 << 20
-    {
-        return None;
-    }
-    limits.reserve(decoder.total_bytes()).ok()?;
-    decoder.set_limits(limits).ok()?;
-    let orientation = decoder.orientation().ok()?;
-    let mut image = DynamicImage::from_decoder(decoder).ok()?;
+    let (mut image, orientation) =
+        super::decode_image_bytes(bytes, format, super::MAX_SOURCE_DIM, 200 << 20)?;
     image.apply_orientation(orientation);
     Some(image)
 }

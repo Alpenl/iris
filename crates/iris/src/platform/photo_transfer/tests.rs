@@ -20,6 +20,32 @@ fn photo_transfer_profile_accepts_only_a_disposable_nonce() {
 }
 
 #[test]
+fn photo_transfer_and_remote_thumbnail_apply_webp_orientation_after_odd_icc_chunk() {
+    let tiff = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+    for prefix in [&b""[..], &b"Exif\0\0"[..]] {
+        let mut webp = Vec::new();
+        let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut webp);
+        encoder.set_icc_profile(vec![1, 2, 3]).unwrap();
+        encoder.set_exif_metadata([prefix, tiff].concat()).unwrap();
+        encoder
+            .write_image(
+                &[255, 0, 0, 255, 0, 0, 255, 255],
+                2,
+                1,
+                ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        let pixels = decode_rgba(&webp, ImageFormat::WebP).unwrap().into_rgba8();
+        assert_eq!(pixels.dimensions(), (1, 2));
+        assert_eq!(pixels[(0, 0)], Rgba([255, 0, 0, 255]));
+        assert_eq!(pixels[(0, 1)], Rgba([0, 0, 255, 255]));
+        let thumb = crate::platform::decode_remote_thumbnail(&webp).unwrap();
+        let size = thumb.size(0);
+        assert_eq!(i32::from(size.height), 2 * i32::from(size.width));
+    }
+}
+
+#[test]
 fn photo_transfer_reencodes_pixels_with_exif_applied_once_and_no_private_tags() {
     let sentinel = b"synthetic private artist";
     let mut exif =
