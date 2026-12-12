@@ -25,6 +25,8 @@ def macos():
     status = gl.CGLChoosePixelFormat(attrs, ffi.byref(fmt), ffi.byref(count))
     if fmt:
         gl.CGLReleasePixelFormat(fmt)
+    if status == 10002 and not fmt:  # kCGLBadPixelFormat
+        return "no-accelerated-opengl-3.2"
     if status:
         raise RuntimeError(f"CGLChoosePixelFormat returned {status}")
     if not fmt or not count.value:
@@ -41,7 +43,9 @@ def windows():
     status = create(None, 1, None, 0x20, None, 0, 7, None, ffi.byref(feature), None)
     if status == 0x887A0004:  # DXGI_ERROR_UNSUPPORTED
         return "no-d3d11-hardware"
-    if status:
+    # No COM device requested: a supported configuration can return
+    # S_FALSE (1) and still write the selected feature level.
+    if status not in (0, 1) or not feature.value:
         raise RuntimeError(f"D3D11CreateDevice returned 0x{status:08x}")
     if feature.value < 0xB000:
         return "no-d3d11-feature-level-11"
