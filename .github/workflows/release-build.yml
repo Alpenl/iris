@@ -521,13 +521,14 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B scripts/release/check-release-gate.py tag --repo "$GITHUB_REPOSITORY" --tag "v$IRIS_VERSION" --sha "$RELEASE_SHA"
-      - name: Publish GitHub release
+      - name: Publish GitHub release and verify public downloads
         shell: bash
+        env:
+          RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
         run: |
           set -euo pipefail
           ASSETS="$RUNNER_TEMP/release-assets"
           NOTES="$RUNNER_TEMP/release-notes.md"
-          TAG="v${IRIS_VERSION}"
           EXPECTED_ASSETS=(
             "Iris-${IRIS_VERSION}-macos-arm64.dmg"
             "Iris-${IRIS_VERSION}-macos-arm64.zip"
@@ -557,11 +558,6 @@ jobs:
             echo "$ACTUAL_ASSETS" >&2
             exit 1
           fi
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$ASSETS"/* --clobber --repo "$GITHUB_REPOSITORY"
-          else
-            gh release create "$TAG" "$ASSETS"/* --verify-tag \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "Iris ${TAG}" \
-              --notes-file "$NOTES"
-          fi
+          python3 -B scripts/release/publish_release.py publish \
+            --repo "$GITHUB_REPOSITORY" --version "$IRIS_VERSION" --sha "$RELEASE_SHA" \
+            --assets-dir "$ASSETS" --notes-file "$NOTES" --sums-file "$RUNNER_TEMP/SHA256SUMS.txt"
