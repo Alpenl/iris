@@ -52,6 +52,34 @@ pub(in crate::ui) const fn confirm_restore_warning(
     }
 }
 
+pub(in crate::ui) const fn legacy_restore_title(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "仅还原 Iris 0.0.11 备份中的兼容项？",
+        "Restore compatible items from Iris 0.0.11?",
+    )
+}
+
+pub(in crate::ui) const fn legacy_restore_detail(loc: UiLocale, bookmarks: bool) -> &'static str {
+    if bookmarks {
+        loc.pick(
+            "旧版预设和工具栏布局已停用，将跳过这两项并保留现有自定义预设。备份中的设置、快捷键和书签会覆盖对应的当前配置。",
+            "Legacy presets and toolbar layouts are no longer supported. Iris will skip them and keep your custom presets. Settings, shortcuts, and bookmarks in the backup will replace their current values.",
+        )
+    } else {
+        loc.pick(
+            "旧版预设和工具栏布局已停用，将跳过这两项并保留现有自定义预设和书签。备份中的设置和快捷键会覆盖对应的当前配置。",
+            "Legacy presets and toolbar layouts are no longer supported. Iris will skip them and keep your custom presets and bookmarks. Settings and shortcuts in the backup will replace their current values.",
+        )
+    }
+}
+
+pub(in crate::ui) const fn legacy_restore_button(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "跳过旧预设与布局并还原",
+        "Skip Legacy Presets and Layouts and Restore",
+    )
+}
+
 pub(in crate::ui) const fn import_dialog_prompt(loc: UiLocale) -> &'static str {
     loc.pick(
         "选择 Iris 配置备份文件 (.json)",
