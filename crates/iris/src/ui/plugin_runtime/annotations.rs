@@ -51,7 +51,7 @@ const fn color_label_name(locale: UiLocale, color: ColorLabel) -> &'static str {
 }
 
 // These colors identify stored labels, independently of the active theme.
-fn label_swatch(color: ColorLabel) -> gpui::Rgba {
+pub(in crate::ui) fn label_swatch(color: ColorLabel) -> gpui::Rgba {
     gpui::rgb(match color {
         ColorLabel::Red => 0xE75654,
         ColorLabel::Orange => 0xEF913A,

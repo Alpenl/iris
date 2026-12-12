@@ -10,13 +10,16 @@ use gpui::{
 };
 use iris_core::catalog::SidebarMode;
 use iris_core::library::{self, Kind};
+use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 use iris_core::player::format_time;
+use iris_core::store::Annotations;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::WindowShell;
 use super::actions::{OpenCommandPalette, OpenFile, OpenFolder};
 use super::kit::{badge_pill, bordered_button, ellipsis_text, hstack, icon, tip};
+use super::plugin_runtime::annotations::{color_label_opt_name, label_swatch};
 use super::state::{BrowsePage, BuiltinDialog};
 use super::views::model_listener;
 use crate::assets::Icon;
@@ -731,6 +734,48 @@ fn filmstrip_file_label(name: &str, budget: usize) -> String {
     )
 }
 
+fn filmstrip_position(
+    index: usize,
+    total: usize,
+    mark: Option<&Annotations>,
+    loc: UiLocale,
+) -> String {
+    let mut hint = format!("{index} / {total}");
+    if let Some(mark) = mark {
+        if mark.rating > 0 {
+            hint.push_str(&format!(" · {}★", mark.rating));
+        }
+        if mark.color.is_some() {
+            hint.push_str(" · ");
+            hint.push_str(color_label_opt_name(loc, mark.color));
+        }
+    }
+    hint
+}
+
+fn filmstrip_mark(mark: &Annotations) -> gpui::Div {
+    // Keep a single small, high-contrast corner over arbitrary image colours.
+    hstack(2.)
+        .absolute()
+        .bottom(px(1.))
+        .left(px(1.))
+        .h(px(13.))
+        .px(px(3.))
+        .rounded(px(3.))
+        .bg(gpui::rgba(0x0C0D11D9))
+        .when_some(mark.color, |badge, color| {
+            badge.child(div().size(px(7.)).rounded_full().bg(label_swatch(color)))
+        })
+        .when(mark.rating > 0, |badge| {
+            badge
+                .text_size(px(10.))
+                .line_height(px(12.))
+                .text_color(gpui::white())
+                .child(icon_px(Icon::StarFill, px(9.), gpui::rgb(0xFFCF67)))
+                .child(mark.rating.to_string())
+        })
+}
+
 pub(super) fn render_photo_filmstrip(
     model: &Entity<WindowShell>,
     window: &Window,
@@ -770,6 +815,10 @@ pub(super) fn render_photo_filmstrip(
         10.
     };
     let strip_slot = m.chrome.probes.filmstrip_bounds.clone();
+    // Look up only the visible files in the existing in-memory snapshot.
+    // A photo opened privately can remain private after leaving privacy mode.
+    let marks = (!m.settings().privacy_mode && m.playback_view().may_share_current_identity())
+        .then(|| m.catalog().store());
     Some(
         div()
             .absolute()
@@ -834,13 +883,23 @@ pub(super) fn render_photo_filmstrip(
                         let is_cur = Some(path.as_path()) == current;
                         let p_open = path.clone();
                         let thumb = m.catalog_ui.thumbs.get(path);
-                        let position = format!("{} / {}", start + offset + 1, photos.len());
-                        let name_w = vp_w - 56. - position.len() as f32 * f32::from(t.text_sm);
+                        let mark = marks
+                            .and_then(|store| store.annotations(&MediaUri::from(path.as_path())))
+                            .filter(|a| a.rating != 0 || a.color.is_some());
+                        let position = filmstrip_position(
+                            start + offset + 1,
+                            photos.len(),
+                            mark,
+                            m.ui_locale(),
+                        );
+                        let name_w =
+                            vp_w - 56. - position.chars().count() as f32 * f32::from(t.text_sm);
                         let budget = (name_w / f32::from(t.text_md)).clamp(4., 64.) as usize;
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
                         let label = filmstrip_file_label(&name, budget);
                         div()
                             .id(("thumb", start + offset))
+                            .relative()
                             .w(px(56.))
                             .h(px(38.))
                             .flex_none()
@@ -870,6 +929,7 @@ pub(super) fn render_photo_filmstrip(
                             .when(thumb.is_none(), |d| {
                                 d.child(icon(Icon::Photo, IconSize::Sm, t.text_faint, t))
                             })
+                            .children(mark.map(filmstrip_mark))
                     })),
             ),
     )
@@ -882,7 +942,22 @@ fn button_title(loc: iris_core::locale::UiLocale, id: &str) -> &'static str {
 
 #[cfg(test)]
 mod filmstrip_tests {
-    use super::filmstrip_file_label;
+    use super::{Annotations, UiLocale, filmstrip_file_label, filmstrip_position};
+    use iris_core::store::ColorLabel;
+
+    #[test]
+    fn filmstrip_position_includes_only_saved_marks_and_names_the_colour() {
+        let mut mark = Annotations::default();
+        let hint = |a: &Annotations, loc| filmstrip_position(3, 15, Some(a), loc);
+        assert_eq!(filmstrip_position(3, 15, None, UiLocale::En), "3 / 15");
+        assert_eq!(hint(&mark, UiLocale::ZhHans), "3 / 15");
+        mark.rating = 4;
+        assert_eq!(hint(&mark, UiLocale::En), "3 / 15 · 4★");
+        mark.color = Some(ColorLabel::Green);
+        assert_eq!(hint(&mark, UiLocale::En), "3 / 15 · 4★ · Green");
+        mark.rating = 0;
+        assert_eq!(hint(&mark, UiLocale::ZhHans), "3 / 15 · 绿");
+    }
 
     #[test]
     fn filmstrip_label_keeps_graphemes_and_extension_on_one_line() {
