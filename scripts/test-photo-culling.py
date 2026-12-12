@@ -20,6 +20,52 @@ def marks(stars, color):
             "markers": {"seed": {"id": "seed", "position_ms": "0", "label": "keep", "color": "orange"}}}
 
 
+def mark_summary(records, expected, target):
+    """Report an unexpected write without logging paths, marker text or arbitrary JSON."""
+    if not isinstance(records, dict):
+        return "invalid annotation root"
+    row = records.get(target)
+    details = "missing or invalid target"
+    if isinstance(row, dict):
+        rating, color = row.get("rating"), row.get("color", "invalid")
+        if type(rating) is not int or not 0 <= rating <= 5:
+            rating = "invalid"
+        if color not in (None, "red", "orange", "yellow", "green", "blue", "purple", "gray"):
+            color = "invalid"
+        same_markers = row.get("markers") == expected[target]["markers"]
+        details = (f"rating={rating}, color={color}, markers_match={same_markers}, "
+                   f"fields_match={row.keys() == expected[target].keys()}")
+    siblings = sum(records.get(k) != v for k, v in expected.items() if k != target)
+    return f"{details}, changed_siblings={siblings}, extra_records={len(records.keys() - expected.keys())}"
+
+
+def read_saved_mark(s, db, seed, target, stars, color, *, after_click=None):
+    observed_count = None
+    if after_click is not None:
+        button, count = after_click
+        # Windows acknowledges PostMessageW before GPUI handles the mouse-up.
+        # Idle alone also describes the state before dispatch. Each click in
+        # this filtered sequence changes membership (1 -> 0 -> 1 -> 0).
+        def progress():
+            state = interaction(s)
+            ui = state["photo_culling"]
+            if state["media_ready"] and ui:
+                return {k: ui[k] for k in ("busy", "filter", "matches", "undo", "redo")}
+            return None
+
+        expected_ui = dict(busy=False, filter=True, matches=count, undo=True, redo=button == "photo_undo-0")
+        observed = wait(progress, lambda ui: ui == expected_ui, f"{button} to commit {expected_ui}")
+        observed_count = observed["matches"]
+
+    records = UI["read_photo_marks"](s, db)
+    expected = {**seed, target: marks(stars, color)}
+    if records != expected or any(type(row["rating"]) is not int for row in records.values()):
+        step = after_click[0] if after_click else "annotation check"
+        raise AssertionError(f"{step}: expected {stars} stars, {color} with unchanged markers and siblings, "
+                             f"observed {mark_summary(records, expected, target)}")
+    return records[target], observed_count
+
+
 def verify_observations(observed):
     expected = {
         "counts": [4, 2, 1, 2, 1, 4, 3, 2, 1, 0, 1, 0, 4, 2, 1],
@@ -69,11 +115,10 @@ def exercise(s, photos, db, seed):
         ui = wait(ready, lambda state: state and name in state["controls"], name)
         click(s, ui["controls"][name])
 
-    def saved(stars, color, *, record_rating=False, record_label=False):
-        expected = {**seed, a.as_uri(): marks(stars, color)}
-        records = UI["read_photo_marks"](s, db)
-        check(records == expected, f"expected unchanged markers and siblings at {stars} stars, {color}")
-        row = records[a.as_uri()]
+    def saved(stars, color, *, record_rating=False, record_label=False, after_click=None):
+        row, count = read_saved_mark(s, db, seed, a.as_uri(), stars, color, after_click=after_click)
+        if count is not None:
+            counts.append(count)
         if record_rating:
             ratings.append(row["rating"])
         if record_label:
@@ -125,8 +170,7 @@ def exercise(s, photos, db, seed):
     for button, color, count in (("label-5", "blue", 0), ("photo_undo-0", "green", 1),
                                  ("photo_redo-0", "blue", 0)):
         press(button)
-        saved(4, color, record_label=True)
-        expect(matches=count)
+        saved(4, color, record_label=True, after_click=(button, count))
     press("clear-filter-0")
     expect(filter=False, matches=4)
     press("rating-filter-5")

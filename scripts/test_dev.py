@@ -360,6 +360,58 @@ class Reports(unittest.TestCase):
             read(window, db)
         self.assertEqual(db.read_text.call_count, 2)
 
+    def test_culling_posted_click_must_change_membership_before_one_disk_read(self):
+        read = report.CULLING["read_saved_mark"]
+        mark = report.CULLING["marks"]
+        for button, color, count in (("label-5", "blue", 0), ("photo_undo-0", "green", 1),
+                                     ("photo_redo-0", "blue", 0)):
+            with self.subTest(button=button):
+                window, db = Mock(), Mock()
+                # A posted Windows click may still be idle. A fast commit may
+                # also finish between two samples, with no observable busy pulse.
+                before = dict(busy=False, filter=True, matches=1 - count, undo=True, redo=button == "photo_redo-0")
+                after = dict(before, matches=count, redo=button == "photo_undo-0")
+                states = [before, after]
+                if button == "label-5":
+                    states.insert(1, dict(after, busy=True))
+
+                def reply(prefix):
+                    ui = states.pop(0) if states else after
+                    return 0, prefix + json.dumps(dict(media_ready=True, photo_culling=ui))
+
+                window.wait_for.side_effect = reply
+                old_color = "green" if count == 0 else "blue"
+                db.read_text.side_effect = lambda encoding: json.dumps({"a": mark(4, old_color if states else color)})
+                result = read(window, db, {}, "a", 4, color, after_click=(button, count))
+                self.assertEqual(result, (mark(4, color), count))
+                self.assertFalse(states)
+                db.read_text.assert_called_once_with(encoding="utf-8")
+
+    def test_culling_failure_diagnoses_actual_marks_without_paths_or_marker_contents(self):
+        read = report.CULLING["read_saved_mark"]
+        mark = report.CULLING["marks"]
+        seed = {"private-sibling": mark(4, "red")}
+        row = mark(4, "green")
+        row["markers"]["seed"]["label"] = "private-text"
+        records = {"private-target": row, "private-extra": mark(2, "red")}
+        window, db = Mock(), Mock()
+        state = dict(media_ready=True, photo_culling=dict(busy=False, filter=True, matches=0, undo=True, redo=False))
+        window.wait_for.side_effect = lambda prefix: (0, prefix + json.dumps(state))
+        db.read_text.return_value = json.dumps(records)
+        with self.assertRaises(AssertionError) as failure:
+            read(window, db, seed, "private-target", 4, "blue", after_click=("label-5", 0))
+        message = str(failure.exception)
+        self.assertIn("label-5", message)
+        self.assertIn("rating=4, color=green, markers_match=False", message)
+        self.assertIn("changed_siblings=1, extra_records=1", message)
+        self.assertNotIn("private-", message)
+        db.read_text.assert_called_once_with(encoding="utf-8")
+        for change in ({"private-field": "private-data"}, {"rating": 4.0}, {"color": "private-data"}):
+            db.read_text.return_value = json.dumps({**seed, "private-target": dict(mark(4, "blue"), **change)})
+            with self.assertRaises(AssertionError) as failure:
+                read(window, db, seed, "private-target", 4, "blue")
+            self.assertNotIn("private-", str(failure.exception))
+
     def test_photo_report_compares_toolbar_to_mpv_and_does_not_grant_plugin_credit(self):
         path = self.target / "v2-contracts/photo-mode.json"
         red, green, blue, yellow = [237, 38, 40], [40, 223, 76], [34, 59, 237], [237, 214, 40]
