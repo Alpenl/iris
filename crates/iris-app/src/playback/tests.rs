@@ -134,7 +134,11 @@ impl SessionPort for FakeSession {
     }
 
     fn display_flips(&self) -> (bool, bool) {
-        (self.state.hflip, self.state.vflip)
+        if self.display_rotation % 180 == 90 {
+            (self.state.vflip, self.state.hflip)
+        } else {
+            (self.state.hflip, self.state.vflip)
+        }
     }
 
     fn tracks_of(&self, kind: TrackKind) -> Vec<&Track> {
@@ -471,6 +475,76 @@ fn speed_ab_loop_seek_sub_delay_and_transform_actions_cover_success_and_failure_
     ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
     assert!(ctrl.adjust_volume_by(5.0, t0).is_err());
     assert!(ctrl.announce_volume.is_none());
+}
+
+#[test]
+fn visual_actions_recheck_the_source_before_sending_or_announcing_any_command() {
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+    // A valid selection in an open palette can outlive the source it was built for.
+    assert!(ctrl.view().can_rotate_or_flip());
+    ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
+    for (kind, failed) in [
+        (None, false),
+        (Some(Kind::Audio), false),
+        (Some(Kind::Video), true),
+    ] {
+        ctrl.session_mut().kind = kind;
+        ctrl.session_mut().failed = failed;
+        assert!(!ctrl.view().can_rotate_or_flip());
+        for outcome in [
+            ctrl.rotate_media(90, "Rotate"),
+            ctrl.rotate_media(-90, "Rotate"),
+            ctrl.flip_display_axis(true),
+            ctrl.flip_display_axis(false),
+        ] {
+            assert!(outcome.error.is_none());
+            assert!(outcome.osd.is_none());
+            assert!(!outcome.reset_image_view);
+            assert_eq!(outcome.flip_pan_axis, None);
+        }
+        assert!(ctrl.session().commands.is_empty());
+        assert!(ctrl.session().fail_next.is_some());
+    }
+}
+
+#[test]
+fn photo_and_video_transforms_follow_display_axes_and_only_announce_success() {
+    for kind in [Kind::Photo, Kind::Video] {
+        let session = FakeSession {
+            kind: Some(kind),
+            ..Default::default()
+        };
+        let mut ctrl = PlaybackOrchestrator::new(session, Instant::now());
+        assert!(ctrl.view().can_rotate_or_flip());
+        let rotation = ctrl.rotate_media(-90, "逆时针旋转 90°");
+        assert_eq!(rotation.osd.as_deref(), Some("逆时针旋转 90°"));
+        assert!(rotation.reset_image_view);
+        assert_eq!(rotation.flip_pan_axis, None);
+        assert_eq!(ctrl.view().display_rotation(), 270);
+        let vertical = ctrl.flip_display_axis(false);
+        assert_eq!(vertical.osd.as_deref(), Some("垂直镜像"));
+        assert_eq!(vertical.flip_pan_axis, Some(1));
+        assert!(!vertical.reset_image_view);
+        assert!(ctrl.view().state().hflip);
+        assert!(!ctrl.view().state().vflip);
+        assert_eq!(ctrl.view().display_flips(), (false, true));
+        assert_eq!(ctrl.session().commands, ["RotateMedia(-90)", "ToggleVFlip"]);
+
+        for rotate in [true, false] {
+            ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
+            let rejected = if rotate {
+                ctrl.rotate_media(90, "Rotate")
+            } else {
+                ctrl.flip_display_axis(false)
+            };
+            assert!(rejected.error.is_some());
+            assert!(rejected.osd.is_none());
+            assert!(!rejected.reset_image_view);
+            assert_eq!(rejected.flip_pan_axis, None);
+            assert_eq!(ctrl.view().display_rotation(), 270);
+            assert_eq!(ctrl.view().display_flips(), (false, true));
+        }
+    }
 }
 
 #[test]

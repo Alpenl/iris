@@ -5,6 +5,7 @@ use gpui::{
     Action, App, Context, Div, Entity, InteractiveElement, KeyBinding, Menu, MenuItem, OsAction,
     SharedString, Stateful, SystemMenuType, Window, actions,
 };
+use iris_app::WorkbenchDomainChanges;
 use iris_core::keymap::{self, Keymap};
 use iris_core::locale::UiLocale;
 
@@ -337,23 +338,21 @@ impl WindowShell {
     }
 
     fn ui_size_up(&mut self, _: &UiSizeUp, _: &mut Window, cx: &mut Context<Self>) {
-        self.change_ui_size(1, cx);
+        let changes = self.app.workbench_mut().step_ui_size(1);
+        self.finish_ui_size_change(changes, cx);
     }
 
     fn ui_size_down(&mut self, _: &UiSizeDown, _: &mut Window, cx: &mut Context<Self>) {
-        self.change_ui_size(-1, cx);
+        let changes = self.app.workbench_mut().step_ui_size(-1);
+        self.finish_ui_size_change(changes, cx);
     }
 
     fn ui_size_reset(&mut self, _: &UiSizeReset, _: &mut Window, cx: &mut Context<Self>) {
-        self.change_ui_size(0, cx);
+        let changes = self.app.workbench_mut().reset_ui_size();
+        self.finish_ui_size_change(changes, cx);
     }
 
-    fn change_ui_size(&mut self, delta: i32, cx: &mut Context<Self>) {
-        let changes = if delta == 0 {
-            self.app.workbench_mut().reset_ui_size()
-        } else {
-            self.app.workbench_mut().step_ui_size(delta)
-        };
+    fn finish_ui_size_change(&mut self, changes: WorkbenchDomainChanges, cx: &mut Context<Self>) {
         self.apply_workbench_changes(changes, None, cx);
         let loc = self.ui_locale();
         let mut message = super::strings::presets::ui_size_label(self.settings().ui_size, loc);
@@ -738,4 +737,37 @@ pub(crate) fn app_menus(locale: UiLocale) -> Vec<Menu> {
     }
 
     menus
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::strings::actions::{action_search_keywords, action_title};
+    use super::*;
+
+    #[test]
+    fn catalog_actions_bind_and_supply_localized_titles_and_search_terms() {
+        for action in keymap::actions() {
+            let id = action.id;
+            let mut bindings = Vec::new();
+            push_action_binding(&mut bindings, id, "a", "Workspace");
+            assert_eq!(bindings.len(), 1, "{id}");
+            assert!(!action_search_keywords(id).is_empty(), "{id}");
+            for loc in [UiLocale::ZhHans, UiLocale::En] {
+                assert_ne!(action_title(loc, id), action_title(loc, ""), "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn size_bindings_select_the_corresponding_actions() {
+        for (id, expected) in [
+            ("ui_size_up", &UiSizeUp as &dyn Action),
+            ("ui_size_down", &UiSizeDown),
+            ("ui_size_reset", &UiSizeReset),
+        ] {
+            let mut bindings = Vec::new();
+            push_action_binding(&mut bindings, id, "a", "Workspace");
+            assert!(expected.partial_eq(bindings[0].action()), "{id}");
+        }
+    }
 }

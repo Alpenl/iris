@@ -44,6 +44,11 @@ impl<'a, S: SessionPort> PlaybackView<'a, S> {
         self.session.is_failed()
     }
 
+    /// A failed source retains its media kind but no longer accepts transforms.
+    pub fn can_rotate_or_flip(&self) -> bool {
+        matches!(self.kind(), Some(Kind::Photo | Kind::Video)) && !self.is_failed()
+    }
+
     pub fn current(&self) -> Option<&'a Path> {
         self.session.current()
     }

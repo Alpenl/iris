@@ -8,6 +8,7 @@ use gpui::{
 };
 use iris_app::UpdaterState;
 use iris_core::bookmarks::PinnedBookmark;
+use iris_core::catalog::SidebarMode;
 use iris_core::keymap;
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
@@ -18,6 +19,8 @@ use super::kit::list_row::with_kb_focus_ring;
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::kit::{badge_pill, ellipsis_text, hstack};
 use super::state::{BuiltinDialog, SettingsTab};
+use super::strings::actions::{action_category_label, action_search_keywords, action_title};
+use super::strings::chrome;
 use super::strings::presets as p_str;
 use super::views::model_listener;
 use crate::assets::Icon;
@@ -46,6 +49,7 @@ enum PaletteTarget {
     ResetAppearance,
     Theme(String),
     UiSize(iris_core::settings::UiSize),
+    SidebarMode(SidebarMode),
     ActivatePreset(String),
     SavePreset,
     OpenUrl,
@@ -123,6 +127,45 @@ fn palette_matches_query(entry: &PaletteEntry, tokens: &[String]) -> bool {
     super::fields_match_query_tokens(tokens, &fields)
 }
 
+fn sidebar_mode_entry(loc: UiLocale, current: SidebarMode) -> PaletteEntry {
+    let next = current.cycled();
+    PaletteEntry::new(
+        loc.pick("切换侧栏视图", "Cycle Sidebar View"),
+        loc.pick("工作区", "Workspace"),
+        PaletteTarget::SidebarMode(next),
+    )
+    .sub(format!(
+        "{} → {}",
+        chrome::sidebar_mode_label(loc, current),
+        chrome::sidebar_mode_label(loc, next)
+    ))
+    .kw("sidebar mode browse playlist files library sources queue plugins 浏览 播放列表 文件 媒体库 队列 插件 cl meitiku sjy")
+}
+
+fn palette_action_entry(
+    loc: UiLocale,
+    action: &keymap::ActionEntry,
+    can_rotate_or_flip: bool,
+) -> Option<PaletteEntry> {
+    let id = action.id;
+    if !can_rotate_or_flip
+        && matches!(
+            id,
+            "rotate_cw" | "rotate_ccw" | "toggle_hflip" | "toggle_vflip"
+        )
+    {
+        return None;
+    }
+    Some(
+        PaletteEntry::new(
+            action_title(loc, id),
+            action_category_label(loc, action.category),
+            PaletteTarget::Action(id.into()),
+        )
+        .kw(format!("{id} {}", action_search_keywords(id))),
+    )
+}
+
 impl WindowShell {
     fn live_key(&self, id: &str) -> Option<String> {
         self.key_hint(id).map(|s| s.to_string())
@@ -131,10 +174,6 @@ impl WindowShell {
     /// High-frequency daily actions plus bindable core actions, followed by low-frequency
     /// maintenance & emergency recovery entries (which still match immediately when searching).
     fn builtin_palette_entries(&self) -> (Vec<PaletteEntry>, Vec<PaletteEntry>) {
-        use super::strings::actions::{
-            action_category_label, action_search_keywords, action_title,
-        };
-        use super::strings::chrome;
         use PaletteTarget::Host;
 
         let loc = self.ui_locale();
@@ -158,30 +197,19 @@ impl WindowShell {
                 env!("CARGO_PKG_VERSION")
             ),
         };
-        let sb_cur = super::strings::chrome::sidebar_mode_label(loc, self.app.sidebar_mode());
-        let sb_sub = match loc {
-            UiLocale::ZhHans => format!("当前侧栏视图：{sb_cur}"),
-            UiLocale::En => format!("Current sidebar view: {sb_cur}"),
+        let can_rotate_or_flip = self.playback_view().can_rotate_or_flip();
+        let action_entry = |action: &keymap::ActionEntry| {
+            palette_action_entry(loc, action, can_rotate_or_flip)
+                .map(|entry| entry.keys(self.live_key(action.id)))
         };
 
         let mut primary = Vec::with_capacity(72);
-        for priority_id in ["open_file", "open_folder"] {
-            if let Some(action) = keymap::find_action(priority_id) {
-                primary.push(
-                    PaletteEntry::new(
-                        action_title(loc, action.id),
-                        action_category_label(loc, action.category),
-                        PaletteTarget::Action(action.id.to_string()),
-                    )
-                    .keys(self.live_key(action.id))
-                    .kw(format!(
-                        "{} {}",
-                        action.id,
-                        action_search_keywords(action.id)
-                    )),
-                );
-            }
-        }
+        primary.extend(
+            ["open_file", "open_folder"]
+                .into_iter()
+                .filter_map(keymap::find_action)
+                .filter_map(action_entry),
+        );
         primary.extend([
             PaletteEntry::new(
                 chrome::open_stream_label(loc),
@@ -194,16 +222,7 @@ impl WindowShell {
             ))
             .keys(self.live_key("open_url"))
             .kw(format!("open_url {}", action_search_keywords("open_url"))),
-            PaletteEntry::new(
-                loc.pick(
-                    "切换侧栏视图（文件 / 媒体库 / 队列 / 插件）",
-                    "Cycle Sidebar View (Files / Library / Queue / Plugins)",
-                ),
-                loc.pick("工作区", "Workspace"),
-                Host("toggle_sidebar_mode"),
-            )
-            .sub(sb_sub)
-            .kw("sidebar mode files library sources queue plugins cl meitiku sjy"),
+            sidebar_mode_entry(loc, self.app.sidebar_mode()),
             PaletteEntry::new(
                 loc.pick(
                     "书签：固定当前目录到常驻书签",
@@ -222,27 +241,17 @@ impl WindowShell {
             .kw("preset save workspace mode ys yushe baocun"),
         ]);
 
-        for action in keymap::actions() {
-            if matches!(
-                action.id,
-                "open_file" | "open_folder" | "open_url" | "open_palette"
-            ) {
-                continue;
-            }
-            primary.push(
-                PaletteEntry::new(
-                    action_title(loc, action.id),
-                    action_category_label(loc, action.category),
-                    PaletteTarget::Action(action.id.to_string()),
-                )
-                .keys(self.live_key(action.id))
-                .kw(format!(
-                    "{} {}",
-                    action.id,
-                    action_search_keywords(action.id)
-                )),
-            );
-        }
+        primary.extend(
+            keymap::actions()
+                .iter()
+                .filter(|action| {
+                    !matches!(
+                        action.id,
+                        "open_file" | "open_folder" | "open_url" | "open_palette"
+                    )
+                })
+                .filter_map(action_entry),
+        );
 
         for (id, badge, sub) in [
             (
@@ -731,11 +740,8 @@ impl WindowShell {
             PaletteTarget::Action(action_id) => {
                 self.dispatch_action_id(&action_id, window, cx);
             }
+            PaletteTarget::SidebarMode(mode) => self.set_sidebar_mode(mode, cx),
             PaletteTarget::Host(id) => match id {
-                "toggle_sidebar_mode" => {
-                    let next = self.app.cycle_sidebar_mode();
-                    self.set_sidebar_mode(next, cx);
-                }
                 "shortcuts" => {
                     self.open_settings_tab(Some(SettingsTab::Shortcuts), Some(window), cx);
                     self.notify_ui(cx);
@@ -1012,7 +1018,55 @@ pub(super) fn render_command_palette(
 
 #[cfg(test)]
 mod tests {
-    use super::palette_selected_index;
+    use super::*;
+
+    #[test]
+    fn sidebar_entry_shows_the_selected_destination_and_keeps_legacy_aliases() {
+        use SidebarMode::{Browse, Playlist};
+
+        for (loc, current, target, transition) in [
+            (UiLocale::ZhHans, Browse, Playlist, "浏览 → 播放列表"),
+            (UiLocale::ZhHans, Playlist, Browse, "播放列表 → 浏览"),
+            (UiLocale::En, Browse, Playlist, "Browse → Playlist"),
+            (UiLocale::En, Playlist, Browse, "Playlist → Browse"),
+        ] {
+            let entry = sidebar_mode_entry(loc, current);
+            assert_eq!(entry.title, loc.pick("切换侧栏视图", "Cycle Sidebar View"));
+            assert_eq!(entry.subtitle.as_deref(), Some(transition));
+            assert!(matches!(entry.target, PaletteTarget::SidebarMode(mode) if mode == target));
+            for alias in ["files", "library", "queue", "plugins", "媒体库", "队列"] {
+                assert!(palette_matches_query(&entry, &[alias.into()]));
+            }
+        }
+    }
+
+    #[test]
+    fn palette_offers_transforms_only_for_visual_media_and_ui_size_for_all_media() {
+        for loc in [UiLocale::ZhHans, UiLocale::En] {
+            for id in ["rotate_cw", "rotate_ccw", "toggle_hflip", "toggle_vflip"] {
+                let action = keymap::find_action(id).unwrap();
+                assert!(palette_action_entry(loc, action, false).is_none());
+                let entry = palette_action_entry(loc, action, true).unwrap();
+                assert!(matches!(entry.target, PaletteTarget::Action(target) if target == id));
+            }
+            for (id, zh, en) in [
+                ("ui_size_up", "界面 放大", "ui zoom larger"),
+                ("ui_size_down", "界面 缩小", "ui zoom smaller"),
+                ("ui_size_reset", "界面 重置", "ui zoom default"),
+            ] {
+                let action = keymap::find_action(id).unwrap();
+                let entry = palette_action_entry(loc, action, false).unwrap();
+                for query in [zh, en] {
+                    let tokens = query
+                        .split_whitespace()
+                        .map(str::to_lowercase)
+                        .collect::<Vec<_>>();
+                    assert!(palette_matches_query(&entry, &tokens), "{id} {query}");
+                }
+                assert!(matches!(entry.target, PaletteTarget::Action(target) if target == id));
+            }
+        }
+    }
 
     #[test]
     fn palette_executes_highlighted_clamped_entry_when_list_shrinks() {

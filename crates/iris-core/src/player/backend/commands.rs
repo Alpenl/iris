@@ -58,33 +58,115 @@ impl Session {
                 )?;
                 self.run_ops(ops)?;
             }
+            // Plugin commands can reach Session directly without the UI action checks.
+            Command::RotateMedia(_) | Command::ToggleHFlip | Command::ToggleVFlip
+                if !matches!(self.kind(), Some(Kind::Photo | Kind::Video)) || self.is_failed() =>
+            {
+                return Ok(());
+            }
             Command::RotateMedia(delta_deg) => {
-                if !matches!(self.kind(), Some(Kind::Photo | Kind::Video)) {
-                    return Ok(());
-                }
-                self.visual.extra_rotate =
-                    ((self.visual.extra_rotate as i64 + delta_deg).rem_euclid(360)) as u16;
+                let next = (self.visual.extra_rotate + delta_deg.rem_euclid(360) as u16) % 360;
                 if self.uses_filter_orientation() {
-                    self.apply_vf_filters()?;
+                    let previous = std::mem::replace(&mut self.visual.extra_rotate, next);
+                    if let Err(error) = self.apply_vf_filters() {
+                        self.visual.extra_rotate = previous;
+                        return Err(error);
+                    }
                 } else {
-                    self.mpv.command_async(&[
-                        "set",
-                        "video-rotate",
-                        &self.visual.extra_rotate.to_string(),
-                    ])?;
+                    self.mpv
+                        .command_async(&["set", "video-rotate", &next.to_string()])?;
+                    self.visual.extra_rotate = next;
                 }
             }
             command @ (Command::ToggleHFlip | Command::ToggleVFlip) => {
                 let horizontal = matches!(command, Command::ToggleHFlip);
+                let previous = (self.machine.state.hflip, self.machine.state.vflip);
                 if horizontal != self.display_axes_swapped() {
                     self.machine.state.hflip = !self.machine.state.hflip;
                 } else {
                     self.machine.state.vflip = !self.machine.state.vflip;
                 }
-                self.apply_vf_filters()?;
+                if let Err(error) = self.apply_vf_filters() {
+                    (self.machine.state.hflip, self.machine.state.vflip) = previous;
+                    // Filter submission may already have changed the hardware decoder.
+                    let _ = self.apply_vf_filters();
+                    return Err(error);
+                }
             }
             _ => unreachable!("handled by PlayerMachine::reduce_pure_command"),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{Command, Kind, Session};
+    use crate::photo::Photo;
+    use crate::player::MonitorLutFilter;
+    use crate::player::machine::{MediaIdentity, OpeningTransport};
+
+    struct RejectedFilter;
+
+    impl MonitorLutFilter for RejectedFilter {
+        fn filter_spec(&self) -> anyhow::Result<String> {
+            anyhow::bail!("filter unavailable")
+        }
+    }
+
+    #[test]
+    fn direct_commands_skip_nonvisual_sources_and_preserve_orientation_on_filter_error() {
+        let mut session = Session::new_headless(true).unwrap();
+        let transforms = || {
+            [
+                Command::RotateMedia(90),
+                Command::ToggleHFlip,
+                Command::ToggleVFlip,
+            ]
+        };
+        for command in transforms() {
+            session.execute(command).unwrap();
+        }
+        assert_eq!(session.display_rotation(), 0);
+        assert_eq!(session.display_flips(), (false, false));
+        for kind in [Kind::Audio, Kind::Photo] {
+            session.machine.begin_load(
+                1,
+                MediaIdentity {
+                    local_path: None,
+                    uri: "memory://transform-test".into(),
+                    title: None,
+                    private_identity: false,
+                    kind,
+                    photo: (kind == Kind::Photo).then_some(Photo {
+                        filter_orientation: true,
+                        ..Default::default()
+                    }),
+                },
+                false,
+                OpeningTransport::Local,
+                false,
+            );
+            session.enhancements.monitor_lut = Some(Arc::new(RejectedFilter));
+            if kind == Kind::Photo {
+                session.visual.extra_rotate = 180;
+                session.machine.state.hflip = true;
+            }
+            let rotation = session.display_rotation();
+            let flips = session.display_flips();
+            for command in transforms() {
+                let result = session.execute(command);
+                if kind == Kind::Photo {
+                    assert_eq!(result.unwrap_err().to_string(), "filter unavailable");
+                } else {
+                    result.unwrap();
+                }
+                assert_eq!(session.display_rotation(), rotation);
+                assert_eq!(session.display_flips(), flips);
+            }
+        }
+        session.shutdown();
     }
 }

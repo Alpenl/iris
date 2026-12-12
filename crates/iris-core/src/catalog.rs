@@ -24,6 +24,15 @@ pub enum SidebarMode {
     Browse,
 }
 
+impl SidebarMode {
+    pub const fn cycled(self) -> Self {
+        match self {
+            Self::Playlist => Self::Browse,
+            Self::Browse => Self::Playlist,
+        }
+    }
+}
+
 /// Playable quality/variant descriptor independent of plugin transport schemas.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogVariant {
