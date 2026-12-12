@@ -69,11 +69,14 @@ Drop a file or folder onto the window, or press `⌘O` / `Ctrl+O`. These keys co
 | `←` `→` | Seek in a video or browse photos only |
 | `Page Up` `Page Down` | Previous or next item, including videos |
 | `0` | Fit a photo to the window |
+| `1`–`5` / `X` | Rate a photo / clear its rating. The filmstrip shows stars and color labels. |
 | `G` / `P` / `I` | Toggle the filmstrip, slideshow or photo details |
 | `Tab` | Sidebar |
 | `F` | Fullscreen |
 | `⌘P` / `Ctrl+P` | Command palette |
 | `⌘,` / `Ctrl+,` | Settings |
+
+In the mpv Classic scheme, use `⌘1`–`⌘5` on Mac or `Ctrl+1`–`Ctrl+5` on Windows to rate photos. `1` keeps its actual-size shortcut. Iris saves ratings in your profile and leaves the original file untouched. Privacy mode hides ratings and color labels and disables editing them.
 
 See [all shortcuts](https://iris-plugins.github.io/iris-website/en/guide/shortcuts/), or continue with [Getting started](https://iris-plugins.github.io/iris-website/en/guide/getting-started/). Iris also opens files from the command line: `iris [PATH]`, or `iris -- -clip.mp4` for a path that starts with `-`.
 

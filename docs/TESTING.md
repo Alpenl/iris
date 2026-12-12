@@ -111,15 +111,17 @@ python3 -B scripts/release/verify_upgrade.py replay --repo Alpenl/iris \
 
 ## 照片实测脚本
 
-在有可见桌面和 FFmpeg 的环境里，从干净的同一提交构建并运行下列检查。Windows 使用 `target/debug/iris.exe`。
+无桌面时先运行 `python3 -B scripts/dev.py test photo`。实窗验收需要可见桌面和 FFmpeg，从干净的同一提交构建并运行下列检查。Windows 使用 `target/debug/iris.exe`。
 
 ```bash
 cargo build --locked -p iris
 python3 -B scripts/test-photo-mode.py --bin target/debug/iris
-python3 -B scripts/dev.py report
+python3 -B scripts/dev.py report --require-photo
 ```
 
-脚本在独立配置和临时媒体目录里，实际点击缩放菜单、调整窗口、双击画面、切换缩略图条，在图片与视频混排时检查方向键、Page Up / Page Down 和幻灯片的去向。用 mpv 输出表面尺寸、原图尺寸与缩放值反算像素比例，核对工具栏读数及双击落点。32 × 32 图标和 400 × 40000 长图都要达到 1:1。长图还会核对解码输出是否缩小，1:1 只描述原图到屏幕的比例，预览可能已经降采样。
+脚本使用独立配置和临时图册，连续发出 `4` 和 `→`，等下一张打开后再查原图的评分。回到原图清除评分，原有色标和时间标记都要保留。用另一个隐私配置重新打开同一张照片，对照详情面板高度，确认评分被拒绝且标记文件逐字节不变。另测缩略图条、菜单、窗口大小、混合媒体翻页和幻灯片。
+
+报告由 mpv 输出表面、原图尺寸和缩放值反算像素比例。双击点偏离两个中心轴，记录视口、点击坐标及平移量，逐轴复算双击前后指针下的源像素，误差不得超过 1 个源像素。32 × 32 图标和 400 × 40000 长图都要达到 1:1。长图会额外检查降采样后的输出宽高，避免误读上一张图的尺寸。
 
 `target/v2-contracts/photo-mode.json` 记录观测值。同名 `.evidence.json` 记录提交、宿主与素材摘要。用 `report` 查看该项是否有效。需要验证 EXIF 方向、HEIC、色彩和翻页延迟时再运行下面的专项脚本。
 
@@ -132,12 +134,14 @@ python3 scripts/photo-harness.py out/ exif heic icc huge flip
 python3 scripts/icc-report.py out/
 ```
 
-- 测试项：`probe`（冒烟）、`exif`、`heic`、`icc`、`huge`、`flip`，可任选几个。
+- 测试项可以单独运行。使用 `probe` 核对首张照片的尺寸、方向和画面色块，保存截图与媒体属性。
+- `python3 -B scripts/photo-harness.py --bin target/debug/iris out/ transforms` 只需启用 WebP 的 Pillow 和可截图的桌面，跳过上面的素材生成步骤。它为 JPEG、PNG、WebP、TIFF 各生成 8 种 EXIF 方向，逐次核对开图、翻转、旋转后的四个角及输出角度。只看一个角无法区分部分旋转和镜像。
 - `exif` 校验 JPEG 方向 1、3、6、8 和 HEIC 方向 6。等待滤镜输出角度和截图的四个象限同时符合测试图案，黑屏、上一张残影或错误方向会使检查失败。安装 Pillow 可加快截图解码。
 - `heic` 用小图和 48 MP 分块图核对窗口尺寸与画面色块。切换到大图时，上一张残留的色块读数不能作为成功证据。
 - 输出：`out/results.json`（每次运行追加一行 JSON）、`out/<测试>-<文件>.png` 截图、`out/iris-stderr.log`。
 - `--bin PATH` 可以换一个二进制，用来对比改动前后（例如先把旧版复制出来）。
-- 翻页延迟的计时截止到 mpv 报出新文件的 `video-params` 为止，不含大纹理上传和上屏，真实延迟只会更长。
+- `huge` 按图像在留黑边视口内的位置采样，核对灰底、网格及右下角红块。`icc` 在同色样本间插入不同色块，避免把旧画面当作新结果。精确对色前还会核对源图及截图的 SHA-256。
+- `flip` 要求每种格式的 20 个文件齐全。首帧、19 次单步、回退和连按 10 次后的路径及尺寸都要匹配。翻页计时截止到 mpv 报出目标文件的 `video-params`，不含纹理上传和上屏。
 - `scripts/icc-report.py out/` 使用 Pillow / LittleCMS（`python3 -m pip install Pillow`）将源配置文件转换到显示器色域，与截图内视频区中心最多 100×100 像素的平均值比较。默认允许 3 个色阶误差。脚本优先使用截图内嵌的 ICC，未标记截图需传 `--display-profile 路径`，确认显示器以 sRGB 输出时可传 `--assume-srgb`。
 - Windows 的 `snap` 截取可见桌面矩形。确保窗口置顶且无遮挡，并在校验未标记截图时指定采集所用的显示器配置文件。
 

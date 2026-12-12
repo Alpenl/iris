@@ -14,6 +14,9 @@ All notable changes to Iris are documented in this file.
 - Double-click a detail to see it at 1:1 under the pointer. Click the zoom percentage to pick a scale, or right-click it to fit the photo. The selected scale survives window and sidebar changes.
 - Zoom uses the original pixel dimensions, even for tiny icons and tall panoramas. Photo details flag a reduced preview when the image exceeds the texture limit.
 - Press I for dimensions, camera and exposure details where available. Set stars and a color label without changing the original file.
+- Rate photos with 1–5 or clear the rating with X. The filmstrip shows saved ratings and color labels. In mpv Classic, use Cmd or Ctrl with the number keys.
+- You can move to the next photo immediately after rating a local file. Privacy mode hides personal photo marks and blocks edits.
+- Flipping a mirrored photo back to its original orientation now preserves all four corners through further rotations. Photo details no longer use file modification time as capture time.
 
 ### Playback and backups
 
@@ -24,6 +27,7 @@ All notable changes to Iris are documented in this file.
 
 - Compare the installed Windows and macOS payloads with their ZIPs. Before publishing, exercise the previous updater against the signed candidate. A retry checks existing assets before filling any verified gaps.
 - Use `scripts/dev.py` to inspect prerequisites, run relevant checks, reproduce playback tests, compare performance runs and review which acceptance checks still lack evidence.
+- Run `scripts/dev.py test photo` for focused Rust tests. Use `report --require-photo` to check a desktop photo run against the current build.
 
 ### Fixed
 

@@ -162,9 +162,14 @@ NSWindow contentView
 | 换屏 | 无需额外处理（当前方案） | 显示器转换由 Core Animation 按窗口所在屏幕完成。如果以后改成把显示器 ICC 交给 mpv（`MPV_RENDER_PARAM_ICC_PROFILE = 6`，`sys.rs` 里尚未声明），就必须在窗口换屏时重新读取。|
 | HDR / EDR | 未开始 | 需要换到支持 EDR 的图层（如 `CAMetalLayer`）和 mpv 的对应输出，属于后续版本。|
 
-### 长期：照片管线
+### 照片显示与标记
 
-照片主视图走 mpv 时，内嵌 ICC、HEIC 方向和超大图都由 `photo.rs` 读文件头后用单文件选项补上：HEIF 的 `irot` / `imir` 写进 `format=rotate=…`（GPU 旋转；`video-rotate` 对分块 HEIC 无效）和 `hflip` / `vflip`；长边超过 8192 的图先经 `vf=scale` 在 CPU 上缩小。底部可选的缩略图底条仅用于小图预览导航（160px 内存缓存），不替代主视口的色彩准确管线。长期方案仍是独立的原生照片主视图层：macOS 上用 ImageIO 解码，把 `CGImage` 设为一个 `CALayer` 的内容，系统自动做色彩管理；看图时隐藏 mpv 视频层。**不要**用 GPUI 的图片元素替代主视口照片显示：它是 8 位 sRGB、没有色彩管理，会丢掉 P3 色域。Windows 上对应 WIC + 原生层，尚未调研。
+- 主视口由 mpv 绘制。`iris-core/src/photo/` 从文件头提取方向、颜色和尺寸。`hflip` / `vflip` 和 `format=rotate=…` 组合文件方向与用户操作。用户翻转恰好抵消源文件镜像时，先移除解码器遗留的显示矩阵，再恢复旋转和颜色参数。分块 HEIC 不能只靠 `video-rotate` 处理。
+- 长边超过 8192 像素时，`scale` 先生成缩小的预览。缩放百分比和双击锚点按原图尺寸计算，详情面板标明预览已缩小。拍摄时间只取有效的 `DateTimeOriginal`。
+- 胶片条只做导航。每个窗口最多缓存 80 张 160 px 缩略图，同时解码不超过 3 张。翻页时沿用仍在可见范围内的任务。清空后，旧任务占用的名额在回调时释放，旧图不会重新进入缓存。
+- 胶片条和详情面板共用 `AppModel::can_access_photo_annotations`。隐私模式或不可共享的媒体身份会隐藏照片标记，并拒绝读取和写入。加载过程中不接受新标记。已经接收的本地照片评分和色标绑定原文件 URI，普通翻页保留这次保存，切换隐私模式和关闭窗口会请求取消在途任务。
+
+若以后改用原生照片主视图，macOS 可用 ImageIO 解码并交给 `CALayer`，看图时隐藏 mpv 视频层。GPUI 图片元素只支持 8 位 sRGB，不能替代主视口的广色域显示。Windows 的 WIC 与原生图层方案尚未调研。
 
 ## 4. Windows 原生视频层
 
