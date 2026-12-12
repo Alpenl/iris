@@ -636,6 +636,20 @@ impl<S: SessionPort> AppModel<S> {
             .or(Some(playing))
     }
 
+    /// Snapshot for opening the gallery or exporting a selection. Keep the
+    /// queue's visible order even when playback is shuffled. Directory rows
+    /// already reflect search, category, sort order and photo marks.
+    pub fn filtered_local_photos(&self) -> Vec<PathBuf> {
+        if self.is_queue_active_for_current() {
+            self.catalog
+                .local_queue_photos()
+                .map(Path::to_owned)
+                .collect()
+        } else {
+            self.catalog.photo_paths().to_vec()
+        }
+    }
+
     pub fn photo_filmstrip_available(&self) -> bool {
         self.catalog.photo_paths().len() >= 2 && self.selected_photo_index().is_some()
     }

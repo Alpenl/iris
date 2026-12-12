@@ -549,6 +549,40 @@ fn photo_filter_reacts_to_save_history_peer_edits_and_privacy() {
 }
 
 #[test]
+fn photo_gallery_and_export_share_local_order_and_freeze_the_selected_paths() {
+    let dir = TempAppDir::new("photo-selection");
+    let mut app = album(&dir);
+    let [a, b, c] = ["a.jpg", "b.jpg", "other/a.jpg"].map(|name| dir.join(name));
+    app.set_search_query("B.JPG".into());
+    let snapshot = app.filtered_local_photos();
+    assert_eq!(snapshot, [b.clone()]);
+    app.set_search_query(String::new());
+    rate(&mut app, 4);
+    for (uri, kind) in [
+        (MediaUri::Local(c.clone()), Kind::Photo),
+        (
+            MediaUri::HttpUrl("https://example.invalid/remote.jpg".into()),
+            Kind::Photo,
+        ),
+        (MediaUri::Local(a.clone()), Kind::Photo),
+        (MediaUri::Local(dir.join("movie.mp4")), Kind::Video),
+        (MediaUri::Local(b.clone()), Kind::Photo),
+    ] {
+        assert!(app.push_queue_item(QueueItem::new(uri, "same title", kind)));
+    }
+    app.set_queue_order(QueueOrder::Shuffle);
+    let before = app.queue_items_snapshot();
+    assert_eq!(app.filtered_local_photos(), [c.clone(), a, b.clone()]);
+    assert_eq!(app.matching_photo_count(), 3);
+    filter(&mut app, Rating::Unrated, Color::Any);
+    assert_eq!(app.filtered_local_photos(), [c, b.clone()]);
+    filter(&mut app, Rating::AtLeast(5), Color::Any);
+    assert!(app.filtered_local_photos().is_empty());
+    assert_eq!(before, app.queue_items_snapshot());
+    assert_eq!(snapshot, [b]);
+}
+
+#[test]
 fn photo_filter_steps_the_queue_without_consuming_it_or_falling_through_to_the_folder() {
     let dir = TempAppDir::new("photo-filter-queue");
     let mut app = album(&dir);
