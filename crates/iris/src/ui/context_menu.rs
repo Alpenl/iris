@@ -591,6 +591,21 @@ fn viewport_context_entries(
     }
 
     if kind == Some(Kind::Photo) && !session.is_failed() {
+        if m.photo_animated() {
+            let paused = m.photo_animation_paused();
+            out.push(ContextEntry::item(
+                "cm-vp-animation",
+                Some(if paused { Icon::Play } else { Icon::Pause }),
+                if paused {
+                    loc.pick("播放动图", "Play Animation")
+                } else {
+                    loc.pick("暂停动图", "Pause Animation")
+                },
+                m.key_hint("toggle_pause"),
+                false,
+                ContextAction::TogglePause,
+            ));
+        }
         let playing = m.catalog_ui.slideshow.is_active();
         out.extend(photo_context_entries(
             loc,

@@ -1,5 +1,7 @@
-//! Native stills stay below GPUI. All filesystem checks and decoding run on
+//! Native photos and animations stay below GPUI. All filesystem checks and decoding run on
 //! the background executor. Only the playback generation can commit an open.
+mod animation;
+
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,11 +28,14 @@ pub(super) struct Frame {
     path: PathBuf,
     version: FileVersion,
     pixels: Arc<PhotoPixels>,
+    animated: bool,
 }
 
 impl Frame {
     pub(super) fn select(&self, item: &mut Prepared) -> bool {
-        item.target() == Some(self.path.as_path()) && item.select_native_photo(self.pixels.source)
+        item.target() == Some(self.path.as_path())
+            && item.photo_version() == Some(&self.version)
+            && item.select_native_photo(self.pixels.source)
     }
 
     fn edge(&self) -> u32 {
@@ -96,6 +101,7 @@ impl DecodeScope {
             return None;
         }
         Some(Frame {
+            animated: false,
             path,
             version,
             pixels,
@@ -138,6 +144,7 @@ pub(super) struct NativePhotos {
     pub(super) reference: Option<Reference>,
     pub(super) compare_pending: Option<u64>,
     current: Option<Frame>,
+    animation: Option<animation::Animation>,
     // The displayed image survives clearing history, but must never become
     // a cache entry or reference in a later privacy epoch.
     pub(super) reusable: bool,
@@ -200,6 +207,7 @@ impl NativePhotos {
     }
 
     pub(super) fn cancel(&mut self) {
+        self.animation = None;
         self.compare_pending = None;
         if let Some(pin) = &mut self.reference {
             pin.requested = 0;
@@ -232,7 +240,7 @@ impl NativePhotos {
             .iter()
             .chain(self.current.iter())
             .chain(self.reference.iter().map(|pin| &pin.frame))
-            .find(|f| self.reusable && f.path == path)
+            .find(|f| self.reusable && !f.animated && f.path == path)
             .cloned();
         PhotoRequest {
             cached,
@@ -241,6 +249,7 @@ impl NativePhotos {
     }
 
     pub(super) fn install(&mut self, (frame, hit): (Frame, bool), reusable: bool) {
+        self.animation = None;
         if hit {
             self.hits += 1;
         } else {
@@ -257,6 +266,7 @@ impl NativePhotos {
         if let Some(old) = self.current.take()
             && reusable
             && self.reusable
+            && !old.animated
             && old.path != frame.path
             && self
                 .reference
@@ -499,7 +509,7 @@ impl WindowShell {
                 .photos
                 .current
                 .as_ref()
-                .is_none_or(|f| f.pixels.bytes >= DEFAULT_PHOTO_CACHE_BYTES)
+                .is_none_or(|f| f.animated || f.pixels.bytes >= DEFAULT_PHOTO_CACHE_BYTES)
         {
             return vec![];
         }
@@ -641,6 +651,7 @@ impl WindowShell {
                 "\"photo_cache_bytes\":{},\"photo_cache_hits\":{},\"photo_cache_misses\":{},",
                 "\"photo_comparing\":{},\"photo_keep_view\":{},\"photo_peek\":{},",
                 "\"photo_view\":[{},{},{}],\"photo_reference_size\":{},",
+                "\"photo_animated\":{},\"photo_animation_paused\":{},\"photo_animation_frame\":{},",
                 "\"photo_cancelled\":{},\"photo_discarded\":{},\"photo_evicted\":{}"
             ),
             self.chrome.render.viewport_scene.get().map_or_else(
@@ -671,6 +682,9 @@ impl WindowShell {
                     .as_ref()
                     .map(|pin| pin.frame.pixels.size)
             ),
+            self.photo_animated(),
+            self.photo_animation_paused(),
+            self.photos.animation.as_ref().map_or(0, |a| a.shown),
             self.photos.cancelled,
             self.photos.discarded,
             self.photos.evicted

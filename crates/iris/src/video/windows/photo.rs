@@ -33,10 +33,24 @@ use crate::video::PhotoPlane;
 pub(super) struct Requests {
     planes: Arc<[PhotoPlane]>,
     // No ownership of a failed decode. A different image can immediately try again.
-    failed: Vec<Weak<PhotoPixels>>,
+    failed: Vec<Weak<()>>,
 }
 
 impl Requests {
+    // A slow upload or a delayed ICC failure still belongs to the current
+    // animation if only its pixels have advanced. New files and layout changes
+    // must continue to supersede stale work.
+    fn current(&self, request: &Arc<[PhotoPlane]>) -> bool {
+        Arc::ptr_eq(request, &self.planes)
+            || (request.len() == self.planes.len()
+                && request.iter().zip(self.planes.iter()).all(|(a, b)| {
+                    Arc::ptr_eq(&a.pixels.source_id, &b.pixels.source_id)
+                        && a.clip == b.clip
+                        && a.rect == b.rect
+                        && a.orientation == b.orientation
+                }))
+    }
+
     pub(super) fn update(&mut self, requested: &[PhotoPlane]) -> (bool, bool) {
         let rejected = !requested.is_empty()
             && self.failed.len() == requested.len()
@@ -44,7 +58,7 @@ impl Requests {
                 .failed
                 .iter()
                 .zip(requested)
-                .all(|(old, plane)| old.as_ptr() == Arc::as_ptr(&plane.pixels));
+                .all(|(old, plane)| old.as_ptr() == Arc::as_ptr(&plane.pixels.source_id));
         let accepted = !rejected
             && requested.len() <= 2
             && requested
@@ -62,12 +76,12 @@ impl Requests {
     }
 
     fn reject(&mut self, request: &Arc<[PhotoPlane]>) -> bool {
-        if !Arc::ptr_eq(request, &self.planes) {
+        if !self.current(request) {
             return false;
         }
         self.failed = request
             .iter()
-            .map(|plane| Arc::downgrade(&plane.pixels))
+            .map(|plane| Arc::downgrade(&plane.pixels.source_id))
             .collect();
         self.planes = Arc::default();
         true
@@ -276,13 +290,11 @@ impl Renderer {
                 group.AddVisual(&panel, true, None)?;
                 uploads.push((Arc::downgrade(&plane.pixels), surface));
             }
-            if !Arc::ptr_eq(
-                &pending
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .planes,
-                planes,
-            ) {
+            if !pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .current(planes)
+            {
                 return Ok(());
             }
             // Keep the opaque black backdrop. Mark the visual as changed before any
@@ -442,7 +454,19 @@ mod tests {
         assert!(requests.reject(&current));
         assert!(requests.planes.is_empty());
         assert_eq!(requests.update(&pair), (false, false));
-        assert_eq!(requests.update(&[next]), (true, true));
+        let mut next_frame = crate::platform::photo_from_rgba(image::RgbaImage::new(1, 1)).unwrap();
+        Arc::get_mut(&mut next_frame).unwrap().source_id = next.pixels.source_id.clone();
+        let later = PhotoPlane {
+            pixels: next_frame,
+            ..next.clone()
+        };
+        assert_eq!(requests.update(std::slice::from_ref(&next)), (true, true));
+        let pending = requests.planes.clone();
+        assert_eq!(requests.update(std::slice::from_ref(&later)), (true, true));
+        assert!(requests.reject(&pending));
+        assert_eq!(requests.update(&[later]), (false, false));
+        assert_eq!(requests.update(&[next]), (false, false));
+        assert_eq!(requests.update(single), (true, true));
         assert_eq!(requests.update(&[]), (true, true));
         assert!(requests.planes.is_empty());
     }

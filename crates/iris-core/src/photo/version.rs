@@ -59,6 +59,16 @@ impl FileVersion {
         }
     }
 
+    /// Verify the open handle itself. Checking only the pathname before
+    /// and after a read would miss a temporary replacement during the open.
+    pub fn matches_file(&self, file: &std::fs::File) -> bool {
+        file.metadata()
+            .ok()
+            .and_then(|meta| Self::from_file(file, &meta))
+            .as_ref()
+            == Some(self)
+    }
+
     /// Take identity from the same handle that supplies EXIF, not a second
     /// lookup of a path which may have been replaced in the meantime.
     pub(super) fn from_file(_file: &std::fs::File, meta: &std::fs::Metadata) -> Option<Self> {

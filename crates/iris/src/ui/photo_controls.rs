@@ -41,7 +41,9 @@ impl WindowShell {
         if !enable {
             self.photos.reference = None;
         }
-        if enable != self.playback_view().native_photo_rotation().is_some() {
+        if !self.photo_animated()
+            && enable != self.playback_view().native_photo_rotation().is_some()
+        {
             self.switch_photo_backend(enable, cx);
         } else {
             self.sync_viewport_effects(cx);
@@ -69,8 +71,10 @@ impl WindowShell {
 
     pub(super) fn toggle_photo_compare(&mut self, cx: &mut Context<Self>) {
         if self.photos.reference.take().is_some() {
-            self.photos.cancel();
-            if !self.photos.enabled() {
+            if !self.photo_animated() {
+                self.photos.cancel();
+            }
+            if !self.photo_animated() && !self.photos.enabled() {
                 if let Some(pending) = self.playback().pending_path().map(ToOwned::to_owned) {
                     self.open_path(&pending, cx);
                 } else if !self.media_load_pending()

@@ -391,7 +391,22 @@ pub(super) fn build_photo_tokens(
     ));
 
     let playing = m.catalog_ui.slideshow.is_active();
-    if vis.show_photo_slideshow && (playing || m.can_step_photo(1)) {
+    if m.photo_animated() {
+        let paused = m.photo_animation_paused();
+        let (icon, label) = if paused {
+            (Icon::Play, loc.pick("播放动图", "Play Animation"))
+        } else {
+            (Icon::Pause, loc.pick("暂停动图", "Pause Animation"))
+        };
+        toks.push(DockToken::Item(
+            icon_button(("photo-animation", usize::from(paused)), icon, !paused, t)
+                .tooltip(m.act_tip(label, "toggle_pause"))
+                .on_click(model_listener(model, |this, _, _, cx| {
+                    this.toggle_photo_animation(cx);
+                }))
+                .into_any_element(),
+        ));
+    } else if vis.show_photo_slideshow && (playing || m.can_step_photo(1)) {
         let (glyph, label) = if playing {
             (Icon::Pause, loc.pick("暂停幻灯片", "Pause Slideshow"))
         } else {

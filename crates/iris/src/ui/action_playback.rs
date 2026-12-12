@@ -69,6 +69,10 @@ impl WindowShell {
         {
             self.pause_dispatches += 1;
         }
+        if self.photo_animated() {
+            self.toggle_photo_animation(cx);
+            return;
+        }
         let out = self.app.playback_mut().toggle_pause();
         self.apply_playback_action(out, cx);
     }
