@@ -101,6 +101,8 @@ pub(crate) fn next_traffic_light_slot(_window: &gpui::Window) -> Option<super::N
     None
 }
 
+pub(crate) fn sync_pin_hover(_window: &gpui::Window, _inside: bool) {}
+
 pub(crate) fn sync_traffic_lights(_window: &gpui::Window, _visible: bool, _titlebar_h: f32) {}
 
 pub(crate) fn mark_app_menus_dirty() {}

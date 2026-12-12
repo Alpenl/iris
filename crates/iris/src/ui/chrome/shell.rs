@@ -428,12 +428,22 @@ impl WindowShell {
         )
     }
 
+    // A windowed side drawer reserves the same header as a docked sidebar.
+    // Keep the macOS lights mounted when the pointer leaves that header.
+    fn sidebar_holds_window_controls(&self) -> bool {
+        if crate::platform::IS_MACOS {
+            self.sidebar_is_visible() && !self.sidebar_is_bottom_drawer()
+        } else {
+            self.docked_sidebar_open()
+        }
+    }
+
     pub(in crate::ui) fn show_minimal_window_controls(&self) -> bool {
         should_show_minimal_window_controls(
             self.shell_presentation(),
             self.is_fullscreen(),
             self.chrome.titlebar_hover && !self.has_blocking_overlay(),
-            self.docked_sidebar_open(),
+            self.sidebar_holds_window_controls(),
         )
     }
 
@@ -443,7 +453,7 @@ impl WindowShell {
             self.is_fullscreen(),
             self.show_overlay_titlebar(),
             self.chrome.titlebar_hover && !self.has_blocking_overlay(),
-            self.docked_sidebar_open(),
+            self.sidebar_holds_window_controls(),
         )
     }
 }

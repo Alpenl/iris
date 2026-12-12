@@ -136,8 +136,98 @@ pub(crate) fn next_traffic_light_slot(window: &gpui::Window) -> Option<NativeLig
                 center_x,
                 center_y,
                 diameter,
+                spacing: spacing as f32,
             },
         )
+    }
+}
+
+/// AppKit keys rollover by the identity of its own NSTrackingArea. A second
+/// area with the same owner doesn't light up the buttons. Only deliver the
+/// enter/exit to that view, synchronously, without posting a system event.
+fn pin_rollover_event_class() -> Option<&'static Class> {
+    extern "C" fn area(event: &Object, _: Sel) -> id {
+        unsafe { *event.get_ivar("irisArea") }
+    }
+    extern "C" fn kind(event: &Object, _: Sel) -> u64 {
+        unsafe { *event.get_ivar("irisKind") }
+    }
+    static CLASS: std::sync::OnceLock<Option<&Class>> = std::sync::OnceLock::new();
+    *CLASS.get_or_init(|| {
+        let mut decl = ClassDecl::new("IrisLightRolloverEvent", class!(NSEvent))?;
+        decl.add_ivar::<id>("irisArea");
+        decl.add_ivar::<u64>("irisKind");
+        unsafe {
+            decl.add_method(
+                sel!(trackingArea),
+                area as extern "C" fn(&Object, Sel) -> id,
+            );
+            decl.add_method(sel!(type), kind as extern "C" fn(&Object, Sel) -> u64);
+        }
+        Some(decl.register())
+    })
+}
+
+fn is_lights_area(rect: NSRect, close: NSRect, zoom: NSRect) -> bool {
+    // Only match the group, never the green button's separate zoom menu.
+    (rect.origin.x - close.origin.x).abs() <= 0.5
+        && (rect.origin.y - close.origin.y).abs() <= 0.5
+        && (rect.size.height - close.size.height).abs() <= 0.5
+        && (rect.size.width - (zoom.origin.x + zoom.size.width - close.origin.x)).abs() <= 0.5
+}
+
+pub(crate) fn sync_pin_hover(window: &gpui::Window, inside: bool) {
+    if window.is_fullscreen() {
+        return;
+    }
+    let Some(win) = ns_window(window) else { return };
+    unsafe {
+        let close: id = msg_send![win, standardWindowButton: 0u64];
+        let zoom: id = msg_send![win, standardWindowButton: 2u64];
+        if close == nil || zoom == nil {
+            return;
+        }
+        let bar: id = msg_send![close, superview];
+        let zoom_bar: id = msg_send![zoom, superview];
+        if bar == nil || zoom_bar != bar {
+            return;
+        }
+        let first: NSRect = msg_send![close, frame];
+        let last: NSRect = msg_send![zoom, frame];
+        // AppKit can retain the pre-resize tracking rect after GPUI moves
+        // the buttons. Refresh on entry instead of guessing at stale bounds.
+        if inside {
+            let _: () = msg_send![bar, updateTrackingAreas];
+        }
+        let areas: id = msg_send![bar, trackingAreas];
+        let count: usize = msg_send![areas, count];
+        for i in 0..count {
+            let area: id = msg_send![areas, objectAtIndex: i];
+            let owner: id = msg_send![area, owner];
+            let options: usize = msg_send![area, options];
+            let rect: NSRect = msg_send![area, rect];
+            if owner != bar || options & 1 == 0 || !is_lights_area(rect, first, last) {
+                continue;
+            }
+            let Some(cls) = pin_rollover_event_class() else {
+                return;
+            };
+            let event: id = msg_send![cls, new];
+            if event == nil {
+                return;
+            }
+            let _guard = objc::rc::StrongPtr::new(event);
+            let _area_guard = objc::rc::StrongPtr::retain(area);
+            (*event).set_ivar("irisArea", area);
+            (*event).set_ivar("irisKind", if inside { 8u64 } else { 9u64 });
+            if inside {
+                let _: () = msg_send![bar, mouseEntered: event];
+            } else {
+                let _: () = msg_send![bar, mouseExited: event];
+            }
+            (*event).set_ivar("irisArea", nil);
+            break;
+        }
     }
 }
 
@@ -182,6 +272,10 @@ pub(crate) fn sync_traffic_lights(window: &gpui::Window, visible: bool, titlebar
             let _: () = msg_send![close_btn, setFrame: close_f];
             let _: () = msg_send![min_btn, setFrame: min_f];
             let _: () = msg_send![zoom_btn, setFrame: zoom_f];
+            let bar: id = msg_send![close_btn, superview];
+            if bar != nil {
+                let _: () = msg_send![bar, updateTrackingAreas];
+            }
         }
     }
 }
@@ -1120,6 +1214,20 @@ pub(crate) fn synth_mouse(
 #[cfg(test)]
 mod tests {
     use super::{floating_collection_behavior, should_strip_menu_key_equivalent, traffic_light_y};
+
+    #[test]
+    fn rollover_matches_only_the_native_three_button_tracking_area() {
+        use cocoa::foundation::{NSPoint, NSRect, NSSize};
+        let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+        let close = rect(12., 7., 14., 14.);
+        let zoom = rect(58., 7., 14., 14.);
+        let matches = |area| super::is_lights_area(area, close, zoom);
+        assert!(matches(rect(12., 7., 60., 14.)));
+        assert!(!matches(rect(12., 8., 60., 14.)));
+        assert!(!matches(zoom));
+        assert!(!matches(rect(50., -1., 30., 30.)));
+        assert!(!matches(rect(0., 0., 900., 32.)));
+    }
 
     #[test]
     fn native_light_diameter_matches_square_and_legacy_frames() {
