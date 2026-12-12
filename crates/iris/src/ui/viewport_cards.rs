@@ -16,7 +16,7 @@ use iris_core::player::format_time;
 use super::WindowShell;
 use super::actions::{OpenCommandPalette, OpenFile, OpenFolder};
 use super::kit::{badge_pill, bordered_button, ellipsis_text, hstack, icon};
-use super::state::{BrowsePage, BuiltinDialog, SettingsTab};
+use super::state::{BrowsePage, BuiltinDialog};
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
@@ -672,9 +672,9 @@ pub(super) fn render_empty_state(
                                                 .on_click(model_listener(
                                                     model,
                                                     move |this, _, w, cx| {
-                                                        if setup.is_some() {
-                                                            this.open_settings_tab(Some(SettingsTab::Plugins), Some(w), cx);
-                                                            return;
+                                                        if setup.is_some() && let MediaUri::Plugin { plugin_id, .. } = &uri {
+    this.open_recent_plugin_settings(plugin_id, w, cx);
+    return;
                                                         }
                                                         this.open_media_uri(
                                                             &uri,

@@ -932,9 +932,9 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                 .when(setup.is_some(), |row| row.tooltip(tip(loc.pick("管理插件", "Manage plugins"), None)))
                 .on_click(model_listener(model, move |this, _, w, cx| {
                     this.catalog_ui.hovered_recent_row = None;
-                    if setup.is_some() {
-                        this.open_settings_tab(Some(SettingsTab::Plugins), Some(w), cx);
-                        return;
+                    if setup.is_some() && let MediaUri::Plugin { plugin_id, .. } = &uri {
+    this.open_recent_plugin_settings(plugin_id, w, cx);
+    return;
                     }
                     let wid = this.window_id;
                     let target_uri = uri.clone();

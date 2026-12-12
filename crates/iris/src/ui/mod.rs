@@ -242,6 +242,9 @@ impl WindowShell {
                     let wid = this.window_id;
                     cx.defer(move |cx| WindowManager::on_window_activated(wid, cx));
                 } else {
+                    if platform::IS_MACOS {
+                        this.chrome.titlebar_hover = false;
+                    }
                     this.app.playback_mut().reset_speed_shortcut_ramp();
                 }
                 this.sync_window_and_viewport(window, cx);

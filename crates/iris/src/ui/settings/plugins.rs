@@ -38,6 +38,26 @@ const VIEWS: [PluginsView; 3] = [
 ];
 
 impl WindowShell {
+    pub(in crate::ui) fn open_recent_plugin_settings(
+        &mut self,
+        plugin_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings_tab(Some(SettingsTab::Plugins), Some(window), cx);
+        if self
+            .plugins()
+            .list()
+            .iter()
+            .any(|info| info.id == plugin_id)
+        {
+            self.open_plugin_detail(plugin_id, window, cx);
+        } else {
+            self.show_plugins_view(PluginsView::Discover, window, cx);
+        }
+        self.reconcile_input_focus(window, cx);
+    }
+
     /// Switches the Plugins sub-page and leaves any open detail page. The first visit to
     /// `Discover` fetches the community directory, as the old "Browse" button did.
     pub(super) fn show_plugins_view(

@@ -1153,7 +1153,7 @@ while True:
             emit(f"[iris/control] snap {{arg}} ok")
         elif cmd == "ui":
             consent_str = "true" if state["pending_review"] else "false"
-            emit(f"[iris/control] ui theme={{state['theme_id']}} modal=false consent={{consent_str}} toast=None")
+            emit(f"[iris/control] ui theme={{state['theme_id']}} modal=false consent={{consent_str}} tb_hover={{str(state['hovered']).lower()}} toast=None")
         elif cmd == "ui_json":
             if state["storm"]:
                 state["renders"] += 1

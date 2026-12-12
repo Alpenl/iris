@@ -15,6 +15,33 @@ use super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
 
+const MAX_PANEL_WIDTH: f32 = 330.;
+
+fn panel_on_left(side: Side, fullscreen: bool) -> bool {
+    (side == Side::Left) != fullscreen
+}
+
+/// Space occupied by the inspector and any docked sidebar, in window coordinates.
+/// In a very narrow window leave feedback below the header instead of clipping it.
+pub(super) fn feedback_insets(m: &WindowShell, fullscreen: bool) -> Option<(f32, f32)> {
+    let width = m.chrome.last_viewport_w;
+    let sidebar = if m.docked_sidebar_open() {
+        m.effective_sidebar_width_for(width, false)
+    } else {
+        0.
+    };
+    let margin = if fullscreen { FLOAT_GAP } else { 12. };
+    let inset = sidebar + MAX_PANEL_WIDTH + 2. * margin;
+    if width - inset < 192. {
+        return None;
+    }
+    Some(if panel_on_left(m.settings().directory_side, fullscreen) {
+        (inset, 12.)
+    } else {
+        (12., inset)
+    })
+}
+
 pub(super) fn render_info_overlay(
     model: &Entity<WindowShell>,
     fullscreen: bool,
@@ -199,7 +226,9 @@ pub(super) fn render_info_overlay(
     } else {
         12.
     };
-    let panel_w = (video_w - side_margin * 2.).clamp(140., 330.).min(video_w);
+    let panel_w = (video_w - side_margin * 2.)
+        .clamp(140., MAX_PANEL_WIDTH)
+        .min(video_w);
     let upper_h = (video_h - top - 4.).max(80.);
     let max_h = (video_h - top - bottom_reserve - 12.).clamp(80., upper_h);
     let info_slot = m.chrome.probes.info_bounds.clone();
@@ -214,11 +243,7 @@ pub(super) fn render_info_overlay(
             this.notify_ui(cx);
         }))
         .into_any_element();
-    let place_left = if fullscreen {
-        m.settings().directory_side == Side::Right
-    } else {
-        m.settings().directory_side == Side::Left
-    };
+    let place_left = panel_on_left(m.settings().directory_side, fullscreen);
     let panel_box = div()
         .id("media-info")
         .absolute()
