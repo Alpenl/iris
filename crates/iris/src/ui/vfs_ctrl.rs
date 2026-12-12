@@ -443,7 +443,12 @@ impl WindowShell {
         self.apply_step_action(action, wrap, cx);
     }
 
-    fn apply_step_action(&mut self, action: StepAction, wrap: bool, cx: &mut Context<Self>) {
+    pub(super) fn apply_step_action(
+        &mut self,
+        action: StepAction,
+        wrap: bool,
+        cx: &mut Context<Self>,
+    ) {
         match action {
             StepAction::OpenMediaUri { uri, title } => {
                 self.open_media_uri(&uri, title, cx);

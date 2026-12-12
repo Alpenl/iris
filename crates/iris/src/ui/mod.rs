@@ -305,6 +305,11 @@ impl WindowShell {
                 while let Some(ev) = pinch_rx.next().await {
                     let ok = this.update(cx, |this, cx| {
                         let pt = Point::new(px(ev.position[0] as f32), px(ev.position[1] as f32));
+                        if this.playback_view().kind() == Some(Kind::Photo)
+                            && !this.photo_pinch_allowed(pt, cx)
+                        {
+                            return;
+                        }
                         if let Some(PointerCommand::Zoom(delta)) = input::resolve_pointer_input(
                             PointerInput::Pinch(ev.delta),
                             this.input_context(),
@@ -596,18 +601,25 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn sync_viewport_effects(&mut self, cx: &mut Context<Self>) {
-        if self.playback_view().kind() == Some(Kind::Photo)
-            && self.image_geometry_ready()
-            && self.app.playback_mut().take_pending_photo_actual()
-        {
+        if self.playback_view().kind() == Some(Kind::Photo) && self.image_geometry_ready() {
             let (viewport, media) = self.image_geometry();
-            let scale = self.chrome.geometry.last_scale();
-            self.active_mut()
-                .image
-                .toggle_actual_size(viewport, media, scale);
-            let (zoom, pan) = (self.active().image.zoom, self.active().image.pan);
-            let _ = self.app.playback_mut().transform_view(zoom, pan);
-            self.notify_ui(cx);
+            let scale = self.photo_backing_scale();
+            let previous = self.active().image;
+            // Consume the preference even during a slideshow. Its next photo
+            // starts at fit so only an explicit user zoom holds the timer.
+            if self.app.playback_mut().take_pending_photo_actual()
+                && !self.catalog_ui.slideshow.is_active()
+                && self.photo_fits_window()
+            {
+                self.active_mut()
+                    .image
+                    .toggle_actual_size(viewport, media, scale);
+            } else {
+                self.active_mut()
+                    .image
+                    .sync_photo_viewport(viewport, media, scale);
+            }
+            self.apply_image_change(previous, cx);
         }
         let t = ThemeTokens::of(cx);
         let pres = self.shell_presentation();

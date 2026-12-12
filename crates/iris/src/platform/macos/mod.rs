@@ -1205,12 +1205,12 @@ pub(crate) fn titlebar_double_click(window: &gpui::Window) {
     window.titlebar_double_click();
 }
 
-/// Debug tooling: feeds GPUI's view a synthetic mouse move (and optional left click)
+/// Debug tooling: feeds GPUI's view a synthetic mouse move and optional clicks
 /// at `(x, y)` in GPUI's top-left window points.
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub(crate) fn synth_mouse(
     window: &gpui::Window,
-    click: bool,
+    action: super::SyntheticMouse,
     x: f64,
     y: f64,
 ) -> Option<Box<dyn FnOnce()>> {
@@ -1232,9 +1232,42 @@ pub(crate) fn synth_mouse(
                 clickCount: clicks pressure: 1.0f32]
         };
         let _: () = msg_send![view, mouseMoved: make(5, 0)];
-        if click {
-            let _: () = msg_send![view, mouseDown: make(1, 1)];
-            let _: () = msg_send![view, mouseUp: make(2, 1)];
+        use super::SyntheticMouse;
+        match action {
+            SyntheticMouse::Move => {}
+            SyntheticMouse::Click | SyntheticMouse::DoubleClick => {
+                let count = if action == SyntheticMouse::DoubleClick {
+                    2
+                } else {
+                    1
+                };
+                for i in 1..=count {
+                    let _: () = msg_send![view, mouseDown: make(1, i)];
+                    let _: () = msg_send![view, mouseUp: make(2, i)];
+                }
+            }
+            SyntheticMouse::RightClick => {
+                // AppKit's synthetic event initializer reports buttonNumber 0
+                // even for rightMouseDown. GPUI reads the field, not the type.
+                unsafe extern "C" {
+                    fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
+                }
+                let right = |ty| -> id {
+                    let event = make(ty, 1);
+                    let cg: *mut c_void = msg_send![event, CGEvent];
+                    if cg.is_null() {
+                        return nil;
+                    }
+                    // kCGMouseEventButtonNumber = 3, kCGMouseButtonRight = 1.
+                    CGEventSetIntegerValueField(cg, 3, 1);
+                    msg_send![class!(NSEvent), eventWithCGEvent: cg]
+                };
+                let (down, up) = (right(3), right(4));
+                if down != nil && up != nil {
+                    let _: () = msg_send![view, rightMouseDown: down];
+                    let _: () = msg_send![view, rightMouseUp: up];
+                }
+            }
         }
     }))
 }

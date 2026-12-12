@@ -315,6 +315,7 @@ pub(super) struct LayoutProbes {
     pub(super) anchor_sub: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_audio: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_speed: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(super) anchor_photo_zoom: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_loop: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_more: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_variants: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -345,6 +346,7 @@ impl LayoutProbes {
         self.anchor_sub.set(None);
         self.anchor_audio.set(None);
         self.anchor_speed.set(None);
+        self.anchor_photo_zoom.set(None);
         self.anchor_loop.set(None);
         self.anchor_more.set(None);
         self.anchor_variants.set(None);
@@ -368,6 +370,7 @@ impl LayoutProbes {
             PopoverKind::Subtitles => self.anchor_sub.get(),
             PopoverKind::Audio => self.anchor_audio.get(),
             PopoverKind::Speed => self.anchor_speed.get(),
+            PopoverKind::PhotoZoom => self.anchor_photo_zoom.get(),
             PopoverKind::PlaybackMode => self.anchor_loop.get(),
             PopoverKind::More => self.anchor_more.get(),
             PopoverKind::Variants => self.anchor_variants.get(),
@@ -846,14 +849,18 @@ impl WindowShell {
 
     /// True when the bottom photo thumbnail filmstrip is currently rendered inside `#video`.
     pub(in crate::ui) fn photo_filmstrip_visible(&self) -> bool {
-        let session = self.playback_view();
-        session.kind() == Some(Kind::Photo)
-            && self.settings().photo_filmstrip
+        self.settings().photo_filmstrip
             && (!self.auto_hide_chrome_active() || self.chrome.chrome_visible)
-            && self.catalog().photo_paths().len() >= 2
-            && session
-                .current()
-                .is_some_and(|cur| self.catalog_contains_current_photo(cur))
+            && self.photo_filmstrip_available()
+    }
+
+    pub(in crate::ui) fn info_label(&self) -> &'static str {
+        let loc = self.ui_locale();
+        if self.playback_view().kind() == Some(Kind::Photo) {
+            loc.pick("照片详情", "Photo Details")
+        } else {
+            super::strings::chrome::media_info_label(loc)
+        }
     }
 
     pub(in crate::ui) fn active_video_display_size(&self) -> Option<(f32, f32)> {

@@ -14,12 +14,13 @@ use iris_app::playback::deinterlace_label_for;
 use iris_app::{
     EqChannel, PlaybackActionOutcome, SlideshowContext, SlideshowInterval, SlideshowTick, UiLocale,
 };
+use iris_core::catalog::MediaFilter;
 use iris_core::library::Kind;
 use iris_core::player::{AspectMode, format_time};
 use iris_core::settings::{DeinterlaceMode, VideoEqProfile};
 
 use super::super::WindowShell;
-use super::super::actions::ToggleSlideshow;
+use super::super::actions::{FitImage, ToggleSlideshow};
 use super::super::controls::DockOverflowControl;
 use super::super::kit::form::segmented;
 use super::super::kit::list_row::{select_row, with_kb_focus_ring};
@@ -117,6 +118,7 @@ pub(super) fn compute_more_layout(m: &WindowShell, window: &Window) -> MoreLayou
     let has_overflow_rows = overflow.iter().any(|ctrl| match ctrl {
         DockOverflowControl::StreamVariant => has_stream_variant,
         DockOverflowControl::PluginToolbar => has_plugin_toolbar,
+        DockOverflowControl::PhotoFilmstrip => m.photo_filmstrip_available(),
         _ => true,
     });
     let has_ov_rot = overflow.contains(&DockOverflowControl::PhotoRotateCw);
@@ -172,7 +174,7 @@ pub(super) fn build_more_model(
         nodes.push(ScrollNode::Static(MoreStatic::VideoAspectAndDeinterlace));
     }
 
-    if layout.is_photo {
+    if layout.is_photo && (m.catalog_ui.slideshow.is_active() || m.can_step_photo(1)) {
         let ss_active = m.catalog_ui.slideshow.is_active();
         nodes.push(ScrollNode::Static(MoreStatic::SlideshowHeader));
         nodes.push(ScrollNode::Action {
@@ -308,7 +310,7 @@ pub(super) fn build_more_model(
         push_lower(
             &mut nodes,
             "more-info",
-            super::super::strings::chrome::media_info_label(loc).into(),
+            m.info_label().into(),
             m.key_hint("toggle_info"),
             m.overlays.info_open,
             PopoverAction::ToggleInfo,
@@ -399,10 +401,15 @@ impl WindowShell {
         }
     }
 
+    pub(in crate::ui) fn stop_slideshow(&mut self) {
+        self.catalog_ui.slideshow.stop();
+        self.catalog_ui.slideshow_task = None;
+    }
+
     pub(in crate::ui) fn toggle_slideshow(
         &mut self,
         _: &ToggleSlideshow,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let loc = self.ui_locale();
@@ -417,15 +424,18 @@ impl WindowShell {
                 );
                 return;
             }
-            if !self.app.can_step_media(1) {
+            if !self.can_step_photo(1) {
                 self.show_toast(
-                    loc.pick("当前列表仅有 1 张照片", "Only 1 photo in the current list"),
+                    loc.pick("当前列表没有其他照片", "No other photos in this list"),
                     cx,
                 );
                 return;
             }
         }
         let active = self.catalog_ui.slideshow.toggle();
+        if active && self.active().image.zoomed() {
+            self.fit_image(&FitImage, window, cx);
+        }
         let interval = self.catalog_ui.slideshow.interval().label_for(loc);
         self.reschedule_slideshow_timer(cx);
         let msg = if active {
@@ -469,6 +479,17 @@ impl WindowShell {
             return;
         }
         let generation = self.catalog_ui.slideshow.generation();
+        let from_queue = self
+            .catalog()
+            .is_queue_active(self.playback_view().current_media_uri().as_ref());
+        let folder = if from_queue || self.catalog().filter() == MediaFilter::FavoritesOnly {
+            None
+        } else {
+            self.playback_view()
+                .current()
+                .and_then(|path| path.parent())
+                .map(|p| p.to_owned())
+        };
         let interval = self.catalog_ui.slideshow.interval().duration();
         self.catalog_ui.slideshow_task = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -478,8 +499,17 @@ impl WindowShell {
                         let ctx = this.slideshow_context();
                         match this.catalog_ui.slideshow.on_tick(generation, ctx) {
                             SlideshowTick::Advance => {
-                                if this.app.can_step_media(1) {
-                                    this.step(1, true, cx);
+                                // Clearing the queue or opening another folder must not silently
+                                // turn the running slideshow into one of the newly visible photos.
+                                let session = this.playback_view();
+                                let in_queue = this
+                                    .catalog()
+                                    .is_queue_active(session.current_media_uri().as_ref());
+                                let same_folder = folder.as_ref().is_none_or(|folder| {
+                                    session.current().and_then(|p| p.parent())
+                                        == Some(folder.as_path())
+                                });
+                                if in_queue == from_queue && same_folder && this.step_photo(1, cx) {
                                     true
                                 } else {
                                     this.catalog_ui.slideshow.stop();
@@ -501,9 +531,7 @@ impl WindowShell {
                 }
             }
             let _ = this.update(cx, |this, _| {
-                if this.catalog_ui.slideshow.generation() == generation
-                    && !this.catalog_ui.slideshow.is_active()
-                {
+                if !this.catalog_ui.slideshow.is_active() {
                     this.catalog_ui.slideshow_task = None;
                 }
             });
@@ -732,7 +760,9 @@ pub(super) fn render_more_popover(
         .flex_1()
         .min_h(px(0.))
         .child(popover_header(
-            if is_visual {
+            if m.playback_view().kind() == Some(Kind::Photo) {
+                loc.pick("照片工具", "Photo Tools")
+            } else if is_visual {
                 loc.pick("画面与工具", "Video & Tools")
             } else {
                 loc.pick("更多与工具", "More & Tools")
@@ -752,4 +782,8 @@ pub(super) fn render_more_popover(
                 .py(px(3.))
                 .children(scroll_children),
         )
+        .child(super::super::kit::list_row::scroll_indicator(
+            scroll_handle,
+            t,
+        ))
 }

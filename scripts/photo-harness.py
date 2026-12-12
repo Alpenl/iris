@@ -11,7 +11,7 @@ tests:
   exif   JPEG orientation 1/3/6/8 and a HEIC with orientation 6
   heic   small HEIC and a 48 MP grid HEIC
   icc    untagged / sRGB / P3 / Adobe RGB swatches (analyse with icc-report.py)
-  huge   images past the 16384 px texture limit, with RSS before/after
+  huge   images past the 8192 px scaling threshold, with RSS before/after
   flip   ~48 MP JPEG and HEIC flip latency (key right), plus a 10-press burst
 
 Writes OUTDIR/results.json (one JSON line appended per run), snapshots
@@ -20,6 +20,7 @@ Latency is measured until mpv reports video-params for the new file; texture
 upload and presentation are not included.
 """
 import argparse, json, os, queue, re, runpy, subprocess, sys, tempfile, threading, time
+from pathlib import Path
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ControlClient = runpy.run_path(os.path.join(_SCRIPT_DIR, "control-client.py"))["ControlClient"]
@@ -206,6 +207,49 @@ def props(iris, names):
     return {n: iris.get(n)[0] for n in names}
 
 
+def orientation_matches(colors, angle):
+    r, g, b = colors[angle]
+    return (r > 150 and r - max(g, b) > 80
+            and all(65 < min(rgb) and max(rgb) - min(rgb) < 35
+                    for other, rgb in colors.items() if other != angle))
+
+
+def color_bars_changed(colors, previous):
+    # Both HEIC fixtures have testsrc2 color bars, but the 48 MP grid adds noise.
+    # The title and even the output size can change before the new image is on screen.
+    return (colors != previous and colors[0][1] > 150 and colors[270][1] > 150
+            and colors[90][2] > 150 and colors[180][2] > 150
+            and colors[0][2] < 140 and colors[90][0] < 140)
+
+
+def pattern_snapshot(iris, path, matches, *, rotation=0, size=None):
+    """Wait for output metadata and pixels inside the picture, excluding all window chrome."""
+    deadline = time.monotonic() + 30
+    colors = {}
+    while True:
+        state = iris.state()
+        rect, width = video_rect(state), window_width(state)
+        if (rect and width and (size is None or f"video={size} " in state)
+                and iris.get("video-out-params/rotate")[0] == str(rotation)):
+            if not iris.snap(path):
+                raise RuntimeError(f"Cannot capture {path}")
+            image = load_image(Path(path))
+            x, y, w, h = rect
+            scale = image.width / width
+            # Stay inside both landscape and portrait fixtures.
+            delta = min(w, h) / 6
+            for angle, dx, dy in [(0, -1, -1), (90, 1, -1), (180, 1, 1), (270, -1, 1)]:
+                px = int((x + w / 2 + dx * delta) * scale)
+                py = int((y + h / 2 + dy * delta) * scale)
+                start = (py * image.width + px) * 3
+                colors[angle] = tuple(image.rgb[start:start + 3])
+            if matches(colors):
+                return rect, colors
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Could not verify {path}, observed quadrants {colors}, last state {state}")
+        time.sleep(0.03)
+
+
 results = {}
 iris = Iris()
 
@@ -223,31 +267,38 @@ try:
         print(iris.snap(os.path.join(OUT, "probe.png")))
         print(props(iris, ["current-vo", "video-params", "video-out-params", "gpu-api", "vo-configured"]))
 
+    if "exif" in TESTS or "heic" in TESTS:
+        load_image = runpy.run_path(os.path.join(_SCRIPT_DIR, "plugin-ui-harness.py"))["load_image_rgb"]
+
     if "exif" in TESTS:
         r = {}
-        for name in ["exif-o1.jpg", "exif-o3.jpg", "exif-o6.jpg", "exif-o8.jpg", "heic-o6.heic"]:
+        for name, angle in [("exif-o1.jpg", 0), ("exif-o3.jpg", 180), ("exif-o6.jpg", 90),
+                            ("exif-o8.jpg", 270), ("heic-o6.heic", 90)]:
             f = os.path.join(MEDIA, "exif", name)
             load = iris.open_and_wait(f)
-            time.sleep(0.4)
-            st = iris.state()
+            if load is None:
+                raise RuntimeError(f"Could not load EXIF fixture {f}")
             snap = os.path.join(OUT, f"exif-{name}.png")
-            iris.snap(snap)
-            r[name] = dict(load=load, rect=video_rect(st), snap=snap,
+            rect, quadrants = pattern_snapshot(
+                iris, snap, lambda colors: orientation_matches(colors, angle), rotation=angle)
+            r[name] = dict(load=load, rect=rect, snap=snap, quadrants=quadrants,
                            **props(iris, ["video-params/rotate", "video-params/w", "video-params/h",
-                                          "video-out-params/dw", "video-out-params/dh"]),
+                                          "video-out-params/rotate", "video-out-params/dw", "video-out-params/dh"]),
                            mpv=list(iris.mpv_msgs))
         results["exif"] = r
 
     if "heic" in TESTS:
         r = {}
-        for name in ["heic-small-1000x750.heic", "heic-48mp-8064x6048.heic"]:
+        previous = None
+        for name, size in [("heic-small-1000x750.heic", (1000, 750)), ("heic-48mp-8064x6048.heic", (8064, 6048))]:
             f = os.path.join(MEDIA, "heic", name)
             load = iris.open_and_wait(f)
-            time.sleep(0.4)
-            st = iris.state()
+            if load is None:
+                raise RuntimeError(f"Could not load HEIC fixture {f}")
             snap = os.path.join(OUT, f"heic-{name}.png")
-            iris.snap(snap)
-            r[name] = dict(load=load, rect=video_rect(st), snap=snap,
+            rect, previous = pattern_snapshot(
+                iris, snap, lambda colors: color_bars_changed(colors, previous), size=size)
+            r[name] = dict(load=load, rect=rect, snap=snap, quadrants=previous,
                            **props(iris, ["video-params/w", "video-params/h", "video-params/pixelformat",
                                           "hwdec-current", "estimated-frame-count"]),
                            mpv=list(iris.mpv_msgs))
@@ -282,7 +333,8 @@ try:
             time.sleep(1.0)
             st = iris.state()
             snap = os.path.join(OUT, f"huge-{name}.png")
-            iris.snap(snap)
+            if load is None or not iris.snap(snap):
+                raise RuntimeError(f"Could not load or capture large fixture {f}")
             r[name] = dict(load=load, rect=video_rect(st), snap=snap, rss_before=before,
                            rss_after=iris.rss_mb(),
                            **props(iris, ["video-params/w", "video-params/h", "video-out-params/dw",

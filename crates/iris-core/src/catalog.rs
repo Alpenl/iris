@@ -1,6 +1,7 @@
 //! Unified directory catalog model (`CatalogItem`), local directory view (`LocalDirectory`),
 //! and decoupled playback queue (`PlayQueue`).
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -948,6 +949,15 @@ impl PlayQueue {
         self.removed_shuffle.clear();
     }
 
+    // Deserialized queues may not have a cached permutation yet. A read must not mutate them.
+    fn read_shuffle_plan(&self) -> Cow<'_, [usize]> {
+        if self.shuffle_plan.len() == self.len() {
+            Cow::Borrowed(&self.shuffle_plan)
+        } else {
+            Cow::Owned(build_shuffle_plan(self.len(), self.shuffle_seed))
+        }
+    }
+
     /// Selects the entry to start from when stepping with no active item.
     pub fn first_for_step(&self, delta: isize) -> Option<&QueueItem> {
         let len = self.items.len();
@@ -955,13 +965,7 @@ impl PlayQueue {
             return None;
         }
         if self.order == QueueOrder::Shuffle {
-            let fallback;
-            let plan = if self.shuffle_plan.len() == len {
-                self.shuffle_plan.as_slice()
-            } else {
-                fallback = build_shuffle_plan(len, self.shuffle_seed);
-                fallback.as_slice()
-            };
+            let plan = self.read_shuffle_plan();
             let idx = if delta < 0 {
                 *plan.last()?
             } else {
@@ -1045,6 +1049,35 @@ impl PlayQueue {
         }
     }
 
+    /// Find the next or previous distinct photo in one pass through the current order.
+    /// Like manual navigation, this wraps. It does not reshuffle or consume queued entries.
+    pub fn step_photo(&self, current: &MediaUri, delta: isize) -> Option<&QueueItem> {
+        let dir = delta.signum();
+        if dir == 0 {
+            return None;
+        }
+        let plan = (self.order == QueueOrder::Shuffle).then(|| self.read_shuffle_plan());
+        let base = self.position_of(current);
+        let (slot, removed) = match plan.as_deref() {
+            Some(order) => (
+                base.and_then(|ix| order.iter().position(|&p| p == ix)),
+                &self.removed_shuffle,
+            ),
+            None => (base, &self.removed),
+        };
+        let len = self.len();
+        let mut slot = resolve_step_slot(len, slot, removed, current, dir, true)?;
+        for _ in 0..len {
+            let index = plan.as_ref().map_or(slot, |order| order[slot]);
+            let item = &self.items[index];
+            if item.kind == Kind::Photo && &item.uri != current {
+                return Some(item);
+            }
+            slot = (slot as isize + dir).rem_euclid(len as isize) as usize;
+        }
+        None
+    }
+
     /// Steps relative to `current` honoring [`Self::order`]:
     /// - `Sequential`: obeys `wrap`.
     /// - `RepeatAll`: always wraps around at queue boundaries.
@@ -1060,13 +1093,7 @@ impl PlayQueue {
             QueueOrder::RepeatAll => self.step(current, delta, true),
             QueueOrder::Shuffle => {
                 let len = self.items.len();
-                let fallback;
-                let plan = if self.shuffle_plan.len() == len {
-                    self.shuffle_plan.as_slice()
-                } else {
-                    fallback = build_shuffle_plan(len, self.shuffle_seed);
-                    fallback.as_slice()
-                };
+                let plan = self.read_shuffle_plan();
                 let cur_slot = self
                     .position_of(current)
                     .and_then(|base| plan.iter().position(|&ix| ix == base));
@@ -1240,6 +1267,78 @@ mod tests {
         );
         q.clear();
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn photo_step_matches_ordered_walk_including_removed_slots_and_restored_queues() {
+        let uri = |n: usize| MediaUri::Local(PathBuf::from(format!("/gallery/{n}")));
+        let check = |queue: &PlayQueue, current: &MediaUri| {
+            for dir in [-1, 1] {
+                let expected = (1..=queue.len()).find_map(|distance| {
+                    let item = queue.step_with_order(current, dir * distance as isize, true)?;
+                    (item.kind == Kind::Photo && &item.uri != current).then_some(item)
+                });
+                assert_eq!(queue.step_photo(current, dir), expected);
+            }
+        };
+        for order in [
+            QueueOrder::Sequential,
+            QueueOrder::RepeatAll,
+            QueueOrder::Shuffle,
+        ] {
+            let mut queue = PlayQueue::new();
+            assert!(queue.step_photo(&uri(0), 1).is_none());
+            queue.extend((0..17).map(|n| {
+                let kind = if n % 4 == 0 { Kind::Photo } else { Kind::Video };
+                QueueItem::new(uri(n), format!("Item {n}"), kind)
+            }));
+            queue.set_order_with_seed(order, 20_261_212);
+            let restored: PlayQueue =
+                serde_json::from_slice(&serde_json::to_vec(&queue).unwrap()).unwrap();
+            for q in [&queue, &restored] {
+                let before = q.clone();
+                for item in q.items() {
+                    check(q, &item.uri);
+                }
+                assert_eq!(q, &before);
+                assert!(q.step_photo(&uri(4), 0).is_none());
+            }
+            for n in [0, 8, 16] {
+                assert!(queue.remove(&uri(n)));
+                check(&queue, &uri(n));
+            }
+            queue.insert_next(Some(&uri(8)), QueueItem::new(uri(18), "Next", Kind::Photo));
+            assert_eq!(queue.step_photo(&uri(8), 1).unwrap().uri, uri(18));
+            check(&queue, &uri(8));
+        }
+    }
+
+    #[test]
+    fn sparse_photo_step_wraps_across_long_shuffle_without_reseeding() {
+        let len = 8192;
+        let seed = 20_261_212;
+        let plan = super::build_shuffle_plan(len, seed);
+        let current = plan[len - 1];
+        let other = plan[len - 2];
+        let mut queue = PlayQueue::new();
+        queue.extend((0..len).map(|i| {
+            let kind = if i == current || i == other {
+                Kind::Photo
+            } else {
+                Kind::Video
+            };
+            QueueItem::new(
+                MediaUri::Local(PathBuf::from(format!("/sparse/{i}"))),
+                "",
+                kind,
+            )
+        }));
+        queue.set_order_with_seed(QueueOrder::Shuffle, seed);
+        let uri = &queue.items()[current].uri;
+        assert_eq!(queue.step_photo(uri, 1), queue.get(other));
+        assert_eq!(queue.step_photo(uri, -1), queue.get(other));
+        assert_eq!(queue.shuffle_plan, plan);
+        assert_eq!(queue.shuffle_seed, seed);
     }
 
     #[test]

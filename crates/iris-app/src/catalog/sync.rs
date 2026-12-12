@@ -12,7 +12,7 @@ use iris_core::library::{self, FolderEntry, Kind, ScanResult, SortBy, SortOrder}
 use iris_core::media_uri::MediaUri;
 use iris_plugin_host::catalog_item_from_source_entry;
 
-use super::{CatalogController, DirRow};
+use super::{CatalogController, DirRow, StepAction};
 use crate::playback::SessionPort;
 use crate::plugins::{ActiveSource, PluginController};
 
@@ -850,7 +850,49 @@ impl CatalogController {
         self.uri_slots().get(cur).map(|slot| slot.row_index)
     }
 
-    /// Computes the center-outward prioritized window of up to 13 local photo paths for filmstrip decoding.
+    /// A photo-only step never consumes a pending queue insertion or changes the user's filter.
+    /// Use the in-flight path for rapid key repeats, which can be ahead of the displayed selection.
+    pub(crate) fn photo_step_target(&self, current: &MediaUri, delta: isize) -> Option<StepAction> {
+        let dir = delta.signum();
+        if dir == 0 {
+            return None;
+        }
+        if self.is_queue_active(Some(current)) {
+            let next = self.queue.step_photo(current, dir)?;
+            return Some(StepAction::OpenMediaUri {
+                uri: next.uri.clone(),
+                title: Some(next.title.clone()),
+            });
+        }
+        if let Some(path) = current.as_local_path() {
+            let photos = &self.photo_paths;
+            if photos.len() < 2 {
+                return None;
+            }
+            let pos = if photos.get(self.filmstrip_index).is_some_and(|p| p == path) {
+                self.filmstrip_index
+            } else {
+                self.uri_slots().get(current)?.photo_index?
+            };
+            let next = (pos as isize + dir).rem_euclid(photos.len() as isize) as usize;
+            return Some(StepAction::OpenMediaUri {
+                uri: MediaUri::Local(photos[next].clone()),
+                title: None,
+            });
+        }
+        // Only catalog entries advertise a trustworthy media kind and stream variants.
+        // Never guess from a plugin playlist title or fall through to another source.
+        let pos = self.uri_slots().get(current)?.playable_pos?;
+        let len = self.playable_indices.len();
+        (1..len).find_map(|distance| {
+            let ix = (pos as isize + dir * distance as isize).rem_euclid(len as isize) as usize;
+            let item = &self.items[self.playable_indices[ix]];
+            (item.media_kind() == Some(Kind::Photo) && &item.uri != current)
+                .then(|| StepAction::OpenCatalogItem(item.clone()))
+        })
+    }
+
+    /// A full, center-outward decode window even when the visible slice is pinned to either end.
     pub fn prioritized_filmstrip_window(
         &self,
         is_photo: bool,
@@ -859,17 +901,19 @@ impl CatalogController {
         if !is_photo || !filmstrip_enabled || self.photo_paths.len() < 2 {
             return Vec::new();
         }
-        let cur_ix = self
-            .filmstrip_index
-            .min(self.photo_paths.len().saturating_sub(1));
-        let mut prioritized = Vec::with_capacity(13);
-        prioritized.push(self.photo_paths[cur_ix].clone());
-        for d in 1..=6usize {
-            if let Some(p) = self.photo_paths.get(cur_ix + d) {
-                prioritized.push(p.clone());
+        let len = self.photo_paths.len();
+        let cur = self.filmstrip_index.min(len - 1);
+        let count = len.min(13);
+        let start = cur.saturating_sub(count / 2).min(len - count);
+        let end = start + count;
+        let mut prioritized = Vec::with_capacity(count);
+        prioritized.push(self.photo_paths[cur].clone());
+        for d in 1..count {
+            if cur + d < end {
+                prioritized.push(self.photo_paths[cur + d].clone());
             }
-            if cur_ix >= d {
-                prioritized.push(self.photo_paths[cur_ix - d].clone());
+            if d <= cur - start {
+                prioritized.push(self.photo_paths[cur - d].clone());
             }
         }
         prioritized
@@ -893,17 +937,18 @@ impl CatalogController {
         has_local_current: bool,
         has_any_session_uri: bool,
     ) -> (String, String) {
+        if self.is_queue_active(current_uri) {
+            let pos = current_uri
+                .and_then(|u| self.queue.position_of(u))
+                .map_or_else(|| "—".to_string(), |i| (i + 1).to_string());
+            return (pos, self.queue.len().to_string());
+        }
         let standalone_remote = self.current_playable_number.is_none()
             && !has_local_current
             && self.active_source.is_local()
             && self.filter != MediaFilter::FavoritesOnly;
         if standalone_remote {
-            if self.is_queue_active(current_uri) {
-                let pos = current_uri
-                    .and_then(|u| self.queue.position_of(u))
-                    .map_or_else(|| "—".to_string(), |i| (i + 1).to_string());
-                (pos, self.queue.len().to_string())
-            } else if has_any_session_uri {
+            if has_any_session_uri {
                 ("1".to_string(), "1".to_string())
             } else {
                 ("—".to_string(), "0".to_string())

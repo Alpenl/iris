@@ -69,6 +69,7 @@ enum ContextAction {
     CycleAbLoop,
     ClearAbLoop,
     CycleAspect,
+    Photo(&'static str),
     RotateCw,
     TakeScreenshot,
     ToggleInfo,
@@ -191,6 +192,7 @@ pub(super) fn render_context_menu(
         &menu.target,
         cx.can_select_mixed_files_and_dirs(),
         platform::is_window_maximized(window),
+        window.scale_factor() as f64,
     );
     let focused_ix = m
         .overlays
@@ -285,6 +287,10 @@ pub(super) fn render_context_menu(
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .children(items),
         )
+        .child(super::kit::list_row::scroll_indicator(
+            m.overlays.menu_scroll.clone(),
+            t,
+        ))
 }
 
 fn build_context_entries(
@@ -292,9 +298,10 @@ fn build_context_entries(
     target: &ContextTarget,
     can_select_mixed: bool,
     window_maximized: bool,
+    scale_factor: f64,
 ) -> Vec<ContextEntry> {
     let mut entries = match target {
-        ContextTarget::Viewport => viewport_context_entries(m, can_select_mixed),
+        ContextTarget::Viewport => viewport_context_entries(m, can_select_mixed, scale_factor),
         ContextTarget::SidebarFolder => sidebar_folder_context_entries(m, can_select_mixed),
         ContextTarget::PluginSource {
             plugin_id,
@@ -450,7 +457,69 @@ fn viewport_preset_escape_entries(
     out
 }
 
-fn viewport_context_entries(m: &WindowShell, can_select_mixed: bool) -> Vec<ContextEntry> {
+fn photo_context_entries(
+    loc: UiLocale,
+    fits_window: bool,
+    actual_size: bool,
+    filmstrip: Option<bool>,
+    slideshow: Option<bool>,
+    key_hint: impl Fn(&str) -> Option<SharedString>,
+) -> Vec<ContextEntry> {
+    let mut entries = Vec::with_capacity(4);
+    let mut add = |id: &'static str, icon, label: &'static str, active| {
+        entries.push(ContextEntry::item(
+            format!("cm-vp-{id}"),
+            Some(icon),
+            label,
+            key_hint(id),
+            active,
+            ContextAction::Photo(id),
+        ));
+    };
+    add(
+        "fit_image",
+        Icon::Fit,
+        loc.pick("适应窗口", "Fit to Window"),
+        fits_window,
+    );
+    add(
+        "toggle_image_size",
+        Icon::Photo,
+        loc.pick("原始大小 (1:1)", "Actual Size (1:1)"),
+        actual_size,
+    );
+    if let Some(on) = filmstrip {
+        add(
+            "toggle_filmstrip",
+            Icon::Filmstrip,
+            if on {
+                loc.pick("隐藏缩略图条", "Hide Filmstrip")
+            } else {
+                loc.pick("显示缩略图条", "Show Filmstrip")
+            },
+            on,
+        );
+    }
+    if let Some(on) = slideshow {
+        add(
+            "toggle_slideshow",
+            if on { Icon::Pause } else { Icon::Play },
+            if on {
+                loc.pick("暂停幻灯片", "Pause Slideshow")
+            } else {
+                loc.pick("开始幻灯片", "Start Slideshow")
+            },
+            on,
+        );
+    }
+    entries
+}
+
+fn viewport_context_entries(
+    m: &WindowShell,
+    can_select_mixed: bool,
+    scale_factor: f64,
+) -> Vec<ContextEntry> {
     let loc = m.ui_locale();
     let session = m.playback_view();
     let kind = session.kind();
@@ -521,6 +590,19 @@ fn viewport_context_entries(m: &WindowShell, can_select_mixed: bool) -> Vec<Cont
         out.push(ContextEntry::Divider);
     }
 
+    if kind == Some(Kind::Photo) && !session.is_failed() {
+        let playing = m.catalog_ui.slideshow.is_active();
+        out.extend(photo_context_entries(
+            loc,
+            m.photo_fits_window(),
+            m.photo_at_actual_size(scale_factor),
+            m.photo_filmstrip_available()
+                .then_some(m.settings().photo_filmstrip),
+            (playing || m.can_step_photo(1)).then_some(playing),
+            |id| m.key_hint(id),
+        ));
+        out.push(ContextEntry::Divider);
+    }
     if kind == Some(Kind::Video) {
         let aspect_prefix = loc.pick("画面比例", "Aspect Ratio");
         out.push(ContextEntry::item(
@@ -557,7 +639,7 @@ fn viewport_context_entries(m: &WindowShell, can_select_mixed: bool) -> Vec<Cont
         out.push(ContextEntry::item(
             "cm-vp-info",
             Some(Icon::Info),
-            super::strings::chrome::media_info_label(loc),
+            m.info_label(),
             m.key_hint("toggle_info"),
             m.overlays.info_open,
             ContextAction::ToggleInfo,
@@ -1008,6 +1090,7 @@ impl WindowShell {
             &menu.target,
             can_select_mixed,
             platform::is_window_maximized(window),
+            window.scale_factor() as f64,
         );
         let len = entries.len();
         match key {
@@ -1083,6 +1166,12 @@ impl WindowShell {
             ContextAction::CycleAspect => {
                 self.notify_ui(cx);
                 self.cycle_aspect(&CycleAspect, w, cx);
+            }
+            ContextAction::Photo(id) => {
+                self.notify_ui(cx);
+                if self.playback_view().kind() == Some(Kind::Photo) {
+                    self.dispatch_action_id(id, w, cx);
+                }
             }
             ContextAction::RotateCw => {
                 self.notify_ui(cx);
@@ -1382,7 +1471,67 @@ impl WindowShell {
 mod tests {
     use iris_core::locale::UiLocale;
 
-    use super::{ContextAction, ContextEntry, viewport_preset_escape_entries};
+    use super::{
+        ContextAction, ContextEntry, photo_context_entries, viewport_preset_escape_entries,
+    };
+
+    #[test]
+    fn photo_menu_uses_current_view_and_live_bindings_and_omits_unavailable_actions() {
+        let entries = photo_context_entries(
+            UiLocale::ZhHans,
+            false,
+            true,
+            Some(true),
+            Some(false),
+            |id| (id == "toggle_image_size").then(|| "Alt+1".into()),
+        );
+        assert_eq!(entries.len(), 4);
+        for (entry, (expected, text, enabled)) in entries.iter().zip([
+            ("fit_image", "适应窗口", false),
+            ("toggle_image_size", "原始大小 (1:1)", true),
+            ("toggle_filmstrip", "隐藏缩略图条", true),
+            ("toggle_slideshow", "开始幻灯片", false),
+        ]) {
+            let ContextEntry::Item {
+                label,
+                action: ContextAction::Photo(id),
+                active_accent,
+                shortcut,
+                ..
+            } = entry
+            else {
+                panic!("expected a photo action")
+            };
+            assert_eq!(*id, expected);
+            assert!(iris_core::keymap::find_action(id).is_some());
+            assert_eq!(label.as_ref(), text);
+            assert_eq!(*active_accent, enabled);
+            assert_eq!(
+                shortcut.as_ref().map(gpui::SharedString::as_str),
+                (expected == "toggle_image_size").then_some("Alt+1")
+            );
+        }
+        let single = photo_context_entries(UiLocale::En, true, false, None, None, |_| None);
+        assert_eq!(single.len(), 2);
+        assert!(matches!(
+            &single[0],
+            ContextEntry::Item {
+                active_accent: true,
+                action: ContextAction::Photo("fit_image"),
+                ..
+            }
+        ));
+        let playing =
+            photo_context_entries(UiLocale::En, false, false, Some(false), Some(true), |_| {
+                None
+            });
+        assert!(
+            matches!(&playing[2], ContextEntry::Item {label, active_accent: false, ..} if label.as_ref() == "Show Filmstrip")
+        );
+        assert!(
+            matches!(&playing[3], ContextEntry::Item {label, active_accent: true, ..} if label.as_ref() == "Pause Slideshow")
+        );
+    }
 
     #[test]
     fn viewport_preset_escape_entries_cover_non_default_presets_and_non_standard_shells() {

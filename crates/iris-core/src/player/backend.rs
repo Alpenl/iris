@@ -389,6 +389,19 @@ impl Session {
 
     pub fn display_size(&self) -> (i64, i64) {
         let (w, h) = self.machine.state.video_size;
+        // mpv reports the post-filter size. The texture ceiling on oversized
+        // photos must not redefine 1:1. Still wait for this load's first frame.
+        if w > 0
+            && h > 0
+            && let Some((width, height)) = self
+                .machine
+                .photo_meta()
+                .and_then(|photo| photo.display_dimensions(self.visual.extra_rotate))
+            && width > 0
+            && height > 0
+        {
+            return (i64::from(width), i64::from(height));
+        }
         // The HEIF format filter writes rotation metadata, leaving the frame axes unchanged.
         if self.display_axes_swapped() {
             (h, w)

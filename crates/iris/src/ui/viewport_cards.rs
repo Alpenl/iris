@@ -4,7 +4,7 @@
 use super::kit::{IconSize, icon_px};
 
 use gpui::{
-    AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton, ObjectFit,
+    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ObjectFit,
     ParentElement, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage,
     Window, canvas, div, img, prelude::FluentBuilder, px,
 };
@@ -12,10 +12,11 @@ use iris_core::catalog::SidebarMode;
 use iris_core::library::{self, Kind};
 use iris_core::media_uri::MediaUri;
 use iris_core::player::format_time;
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::WindowShell;
 use super::actions::{OpenCommandPalette, OpenFile, OpenFolder};
-use super::kit::{badge_pill, bordered_button, ellipsis_text, hstack, icon};
+use super::kit::{badge_pill, bordered_button, ellipsis_text, hstack, icon, tip};
 use super::state::{BrowsePage, BuiltinDialog};
 use super::views::model_listener;
 use crate::assets::Icon;
@@ -687,11 +688,47 @@ pub(super) fn render_empty_state(
         .into_any_element()
 }
 
+impl WindowShell {
+    pub(in crate::ui) fn photo_filmstrip_available(&self) -> bool {
+        self.app.photo_filmstrip_available()
+    }
+
+    pub(in crate::ui) fn can_step_photo(&self, delta: isize) -> bool {
+        self.app.can_step_photo(delta)
+    }
+
+    pub(in crate::ui) fn step_photo(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+        let Some(action) = self.app.photo_step_target(delta) else {
+            return false;
+        };
+        self.apply_step_action(action, true, cx);
+        true
+    }
+}
+
 pub(super) fn photo_filmstrip_window_len(avail_w: f32) -> usize {
     if !avail_w.is_finite() {
-        return 3;
+        return 0;
     }
-    ((avail_w - 32.) / 60.).floor().clamp(3., 11.) as usize
+    // 56 px per card, 4 px between cards, 10 px for the frame. Allow a smaller
+    // margin in narrow windows, but never put a card past the viewport edge.
+    let fit = ((avail_w - 6.) / 60.).floor() as usize;
+    (((avail_w - 32.) / 60.).floor().clamp(3., 11.) as usize).min(fit)
+}
+
+fn filmstrip_file_label(name: &str, budget: usize) -> String {
+    let name = name.replace(['\r', '\n', '\t'], " ");
+    let graphemes: Vec<_> = name.graphemes(true).collect();
+    if graphemes.len() <= budget {
+        return name;
+    }
+    let tail = budget.saturating_sub(1) / 2;
+    let head = budget / 2;
+    format!(
+        "{}…{}",
+        graphemes[..head].concat(),
+        graphemes[graphemes.len() - tail..].concat()
+    )
 }
 
 pub(super) fn render_photo_filmstrip(
@@ -715,6 +752,9 @@ pub(super) fn render_photo_filmstrip(
         0.
     };
     let window_len = photo_filmstrip_window_len((vp_w - sidebar_w).max(0.));
+    if window_len == 0 {
+        return None;
+    }
     let start = cur_ix
         .saturating_sub(window_len / 2)
         .min(photos.len().saturating_sub(window_len));
@@ -751,6 +791,7 @@ pub(super) fn render_photo_filmstrip(
                     .border_1()
                     .border_color(t.line)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .on_scroll_wheel(model_listener(
                         model,
                         |this, ev: &ScrollWheelEvent, _, cx| {
@@ -778,7 +819,7 @@ pub(super) fn render_photo_filmstrip(
                                 0
                             };
                             if step != 0 {
-                                this.step(step, true, cx);
+                                this.step_photo(step, cx);
                             }
                             cx.stop_propagation();
                         },
@@ -793,6 +834,11 @@ pub(super) fn render_photo_filmstrip(
                         let is_cur = Some(path.as_path()) == current;
                         let p_open = path.clone();
                         let thumb = m.catalog_ui.thumbs.get(path);
+                        let position = format!("{} / {}", start + offset + 1, photos.len());
+                        let name_w = vp_w - 56. - position.len() as f32 * f32::from(t.text_sm);
+                        let budget = (name_w / f32::from(t.text_md)).clamp(4., 64.) as usize;
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        let label = filmstrip_file_label(&name, budget);
                         div()
                             .id(("thumb", start + offset))
                             .w(px(56.))
@@ -801,15 +847,22 @@ pub(super) fn render_photo_filmstrip(
                             .rounded(t.radius_sm)
                             .overflow_hidden()
                             .bg(t.window_bg)
-                            .border_1()
+                            .border(px(if is_cur { 2. } else { 1. }))
                             .border_color(if is_cur { t.accent } else { t.line })
+                            .tooltip(tip(label, Some(position.into())))
                             .cursor_pointer()
                             .hover(|s| s.border_color(if is_cur { t.accent } else { t.text_dim }))
                             .flex()
                             .items_center()
                             .justify_center()
                             .on_click(model_listener(model, move |this, _, _, cx| {
-                                this.open_path(&p_open, cx);
+                                let selected = this
+                                    .playback()
+                                    .pending_path()
+                                    .or_else(|| this.playback_view().current());
+                                if selected != Some(p_open.as_path()) {
+                                    this.open_path(&p_open, cx);
+                                }
                             }))
                             .when_some(thumb.clone(), |d, im| {
                                 d.child(img(im).size_full().object_fit(ObjectFit::Cover))
@@ -825,4 +878,18 @@ pub(super) fn render_photo_filmstrip(
 /// Command titles carry the menu-style trailing "…"; on a plain button it reads as noise.
 fn button_title(loc: iris_core::locale::UiLocale, id: &str) -> &'static str {
     super::strings::actions::action_title(loc, id).trim_end_matches('…')
+}
+
+#[cfg(test)]
+mod filmstrip_tests {
+    use super::filmstrip_file_label;
+
+    #[test]
+    fn filmstrip_label_keeps_graphemes_and_extension_on_one_line() {
+        assert_eq!(filmstrip_file_label("风景\n03.jpg", 12), "风景 03.jpg");
+        assert_eq!(
+            filmstrip_file_label("🌅e\u{301}海边的夕阳.jpg", 9),
+            "🌅e\u{301}海边….jpg"
+        );
+    }
 }

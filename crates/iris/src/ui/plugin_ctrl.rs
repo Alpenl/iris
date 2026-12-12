@@ -419,8 +419,7 @@ impl WindowShell {
                     self.catalog_ui.remote_load = None;
                     self.overlays.close_menus();
                     self.video_preview.clear_hover();
-                    self.active_mut().image.reset();
-                    self.sync_viewport_effects(cx);
+                    self.on_media_open_failed_ui(cx);
                     dirty = true;
                 }
                 PluginSideEffect::PlaybackStopped => {

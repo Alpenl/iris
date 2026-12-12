@@ -525,6 +525,35 @@ mod tests {
     };
 
     #[test]
+    fn downscaled_photo_uses_oriented_source_pixels_only_after_the_surface_is_ready() {
+        let mut session = Session::new().unwrap();
+        session.machine.begin_load(
+            1,
+            MediaIdentity {
+                local_path: None,
+                uri: "file:///panorama.jpg".into(),
+                title: None,
+                private_identity: false,
+                kind: Kind::Photo,
+                photo: Some(crate::photo::Photo {
+                    size: Some((40000, 4000)),
+                    exif_orientation: Some(6),
+                    ..Default::default()
+                }),
+            },
+            false,
+            OpeningTransport::Local,
+            false,
+        );
+        assert_eq!(session.display_size(), (0, 0));
+        session.machine.state.video_size = (8200, 820);
+        assert_eq!(session.display_size(), (4000, 40000));
+        session.visual.extra_rotate = 90;
+        assert_eq!(session.display_size(), (40000, 4000));
+        assert_eq!(session.machine.state.video_size, (8200, 820));
+    }
+
+    #[test]
     fn heif_resolution_and_mirrors_follow_display_axes() {
         let mut session = Session::new().unwrap();
         session.machine.begin_load(

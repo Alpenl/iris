@@ -671,8 +671,8 @@ pub(in crate::ui) const fn photo_dbl_copy(loc: UiLocale) -> (&'static str, &'sta
     (
         loc.pick("看图双击行为", "Photo Double-Click Action"),
         loc.pick(
-            "双击照片时切换原始大小 1:1 或切换全屏",
-            "Toggle 1:1 actual size or fullscreen when double-clicking a photo",
+            "双击照片时在原始大小与适应窗口间切换，或使用视频的双击设置",
+            "Double-click a photo to switch between actual size and fit, or use the video double-click action",
         ),
     )
 }
@@ -680,7 +680,7 @@ pub(in crate::ui) const fn photo_dbl_copy(loc: UiLocale) -> (&'static str, &'sta
 pub(in crate::ui) const fn photo_dbl_options(loc: UiLocale) -> [(&'static str, bool); 2] {
     [
         (loc.pick("切换 1:1", "Toggle 1:1"), true),
-        (loc.pick("切换全屏", "Fullscreen"), false),
+        (loc.pick("跟随视频", "Use Video Setting"), false),
     ]
 }
 

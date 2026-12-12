@@ -1163,6 +1163,7 @@ fn dock_visibility_and_more_menu_overflow_cover_all_controls_without_gaps_or_dup
         DockOverflowControl::PluginToolbar,
     ];
     let expected_photo = [
+        DockOverflowControl::PhotoZoom,
         DockOverflowControl::PhotoFit,
         DockOverflowControl::PhotoActualSize,
         DockOverflowControl::PhotoRotateCw,
@@ -1416,9 +1417,15 @@ fn dock_visibility_scaling_dual_extras_floating_status_and_filmstrip_window_boun
         assert!(narrow_floating.compact);
     }
 
-    // Dynamic photo filmstrip thumbnail window clamps cleanly to [3, 11] across viewport widths.
-    assert_eq!(photo_filmstrip_window_len(f32::NAN), 3);
-    assert_eq!(photo_filmstrip_window_len(120.), 3);
+    // Shrink below three cards only when there is no room for the 186 px frame.
+    assert_eq!(photo_filmstrip_window_len(f32::NAN), 0);
+    assert_eq!(photo_filmstrip_window_len(65.), 0);
+    assert_eq!(photo_filmstrip_window_len(120.), 1);
+    assert_eq!(photo_filmstrip_window_len(185.), 2);
+    for width in 0..=960 {
+        let count = photo_filmstrip_window_len(width as f32);
+        assert!(count <= 11 && (count == 0 || count * 60 + 6 <= width));
+    }
     assert_eq!(photo_filmstrip_window_len(200.), 3);
     assert_eq!(photo_filmstrip_window_len(480.), 7);
     assert_eq!(photo_filmstrip_window_len(666.), 10);

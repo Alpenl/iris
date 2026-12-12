@@ -7,6 +7,15 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
+#[cfg(any(debug_assertions, feature = "devtools"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SyntheticMouse {
+    Move,
+    Click,
+    DoubleClick,
+    RightClick,
+}
+
 pub(crate) use file_associations::{
     FileAssociationStatus, FileAssociationSupport, file_association_status,
     file_association_support, open_default_apps_settings, register_file_associations,

@@ -230,10 +230,15 @@ impl WindowShell {
     /// Synchronizes window-local chrome/thumbnail/annotation UI state after `AppModel` has
     /// already committed a media open.
     pub(super) fn on_media_opened_ui(&mut self, cx: &mut Context<Self>) {
+        self.overlays.info_scroll.set_offset(Default::default());
+        if self.playback_view().kind() != Some(Kind::Photo) {
+            self.stop_slideshow();
+        }
         self.chrome.feedback.dismiss_media_toast();
         self.refresh_annotations(cx);
         {
             let vp = self.active_mut();
+            vp.drag_origin = None;
             vp.pending_win_drag_origin = None;
             vp.pending_click_origin = None;
         }
@@ -263,6 +268,24 @@ impl WindowShell {
             platform::clear_os_recent_documents();
         }
         self.sync_viewport_effects(cx);
+    }
+
+    pub(super) fn on_media_open_failed_ui(&mut self, cx: &mut Context<Self>) {
+        let session = self.playback_view();
+        let keep_visual =
+            matches!(session.kind(), Some(Kind::Photo | Kind::Video)) && !session.is_failed();
+        if !keep_visual {
+            self.app.playback_mut().take_pending_photo_actual();
+        }
+        let had_transform = self.active_mut().finish_failed_open(keep_visual);
+        let view = self.active().image;
+        self.sync_viewport_effects(cx);
+        // Preparation can fail before loadfile, or loadfile itself can fail
+        // after the backend has already reset zoom and pan. Restore either
+        // outcome once, unless viewport sync already submitted a new transform.
+        if had_transform && self.active().image == view {
+            self.apply_image_view(cx);
+        }
     }
 
     pub(in crate::ui) fn finish_media_open_commit(
@@ -302,13 +325,13 @@ impl WindowShell {
                 is_error_toast,
                 now_playing,
             } => {
+                self.stop_slideshow();
                 if let Some(snapshot) = now_playing {
                     self.apply_now_playing_snapshot(snapshot, cx);
                 }
                 self.sync_favorite_scan_handle();
                 self.video_preview.clear_hover();
-                self.active_mut().image.reset();
-                self.sync_viewport_effects(cx);
+                self.on_media_open_failed_ui(cx);
                 self.show_media_toast(message, is_error_toast, cx);
             }
         }

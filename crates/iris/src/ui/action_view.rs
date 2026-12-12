@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use gpui::{Context, PathPromptOptions, Pixels, Point, Window};
+use gpui::{Context, PathPromptOptions, Window};
 use iris_app::{ActiveSource, OpenOrigin};
 use iris_core::catalog::SidebarMode;
 use iris_core::library::Kind;
@@ -12,11 +12,11 @@ use iris_core::settings::WindowFrame;
 use super::WindowShell;
 use super::actions::{
     ActivatePreset, CycleAspect, CyclePreset, CycleWindowSize, ExitFullscreen, FitImage,
-    JumpToTime, NewWindow, OpenCommandPalette, OpenFile, OpenFolder, OpenSettings, OpenStreamUrl,
-    RefreshDirectory, RotateCcw, RotateCw, TakeScreenshot, ToggleAlwaysOnTop, ToggleDirectory,
-    ToggleFavorite, ToggleFilmstrip, ToggleFullscreen, ToggleHFlip, ToggleImageSize, ToggleInfo,
-    TogglePrivacyMode, ToggleSearch, ToggleVFlip, ToggleWindowFrame, TriggerPluginCommand, ZoomIn,
-    ZoomOut,
+    JumpToTime, NewWindow, NextPhoto, OpenCommandPalette, OpenFile, OpenFolder, OpenSettings,
+    OpenStreamUrl, PreviousPhoto, RefreshDirectory, RotateCcw, RotateCw, TakeScreenshot,
+    ToggleAlwaysOnTop, ToggleDirectory, ToggleFavorite, ToggleFilmstrip, ToggleFullscreen,
+    ToggleHFlip, ToggleImageSize, ToggleInfo, TogglePrivacyMode, ToggleSearch, ToggleVFlip,
+    ToggleWindowFrame, TriggerPluginCommand, ZoomIn, ZoomOut,
 };
 use super::chrome::DirectoryPopup;
 use super::state::{BrowsePage, BuiltinDialog, EscapeStep};
@@ -235,6 +235,7 @@ impl WindowShell {
     pub(super) fn toggle_info(&mut self, _: &ToggleInfo, _: &mut Window, cx: &mut Context<Self>) {
         self.overlays.info_open = !self.overlays.info_open;
         if self.overlays.info_open {
+            self.overlays.info_scroll.set_offset(Default::default());
             self.app
                 .playback_mut()
                 .refresh_cached_stats(true, Instant::now());
@@ -641,41 +642,14 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.image_geometry_ready() {
-            return;
-        }
-        let (viewport, media) = self.image_geometry();
-        self.active_mut()
-            .image
-            .toggle_actual_size(viewport, media, window.scale_factor() as f64);
-        self.apply_image_view(cx);
-    }
-
-    pub(super) fn toggle_image_size_at(
-        &mut self,
-        point: Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.image_geometry_ready() {
-            return;
-        }
-        if self.active().image.zoomed() {
-            self.active_mut().image.reset();
-            self.apply_image_view(cx);
-        } else {
-            let (viewport, media) = self.image_geometry();
-            let cur_scale =
-                self.active()
-                    .image
-                    .pixel_scale(viewport, media, window.scale_factor() as f64);
-            self.zoom_at((1. / cur_scale).log2(), Some(point), cx);
-        }
+        self.toggle_image_size_at(None, window, cx);
     }
 
     pub(super) fn fit_image(&mut self, _: &FitImage, _: &mut Window, cx: &mut Context<Self>) {
+        self.app.playback_mut().take_pending_photo_actual();
+        let previous = self.active().image;
         self.active_mut().image.reset();
-        self.apply_image_view(cx);
+        self.apply_image_change(previous, cx);
     }
 
     pub(super) fn rotate_cw(&mut self, _: &RotateCw, _: &mut Window, cx: &mut Context<Self>) {
@@ -706,12 +680,34 @@ impl WindowShell {
         self.apply_playback_action(out, cx);
     }
 
+    pub(super) fn next_photo(&mut self, _: &NextPhoto, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_photo(1, cx);
+    }
+
+    pub(super) fn prev_photo(&mut self, _: &PreviousPhoto, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_photo(-1, cx);
+    }
+
     pub(super) fn toggle_filmstrip(
         &mut self,
         _: &ToggleFilmstrip,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.photo_filmstrip_available() {
+            self.show_toast(
+                self.ui_locale().pick(
+                    "请在含多张照片的本地列表中打开照片",
+                    "Open a photo in a local list with multiple photos",
+                ),
+                cx,
+            );
+            return;
+        }
+        self.toggle_filmstrip_preference(cx);
+    }
+
+    pub(super) fn toggle_filmstrip_preference(&mut self, cx: &mut Context<Self>) {
         let (_, wb) = self.app.workbench_mut().toggle_photo_filmstrip();
         self.ensure_filmstrip_thumbnails(cx);
         self.apply_workbench_changes(wb, None, cx);

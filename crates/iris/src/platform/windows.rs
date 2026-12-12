@@ -990,7 +990,7 @@ pub(super) fn decode_thumbnail_wic(path: &Path, max_dim: u32) -> Option<Arc<Rend
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub(crate) fn synth_mouse(
     window: &gpui::Window,
-    click: bool,
+    action: super::SyntheticMouse,
     x: f64,
     y: f64,
 ) -> Option<Box<dyn FnOnce()>> {
@@ -1001,9 +1001,25 @@ pub(crate) fn synth_mouse(
     Some(Box::new(move || unsafe {
         let hwnd = HWND(handle as *mut _);
         let _ = PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), pos);
-        if click {
-            let _ = PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(1), pos);
-            let _ = PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), pos);
+        use super::SyntheticMouse;
+        match action {
+            SyntheticMouse::Move => {}
+            SyntheticMouse::Click | SyntheticMouse::DoubleClick => {
+                // GPUI counts consecutive down messages itself on Windows.
+                let count = if action == SyntheticMouse::DoubleClick {
+                    2
+                } else {
+                    1
+                };
+                for _ in 0..count {
+                    let _ = PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(1), pos);
+                    let _ = PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), pos);
+                }
+            }
+            SyntheticMouse::RightClick => {
+                let _ = PostMessageW(Some(hwnd), WM_RBUTTONDOWN, WPARAM(2), pos);
+                let _ = PostMessageW(Some(hwnd), WM_RBUTTONUP, WPARAM(0), pos);
+            }
         }
     }))
 }

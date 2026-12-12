@@ -1,7 +1,7 @@
 //! Typed Video/Audio and Photo transport token builders for the bottom dock.
 
 use gpui::{
-    AnyElement, App, Entity, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_core::library::Kind;
@@ -11,7 +11,7 @@ use iris_core::settings::{DockStyle, Side};
 use super::super::super::WindowShell;
 use super::super::super::actions::{
     ClearAbLoop, CycleAbLoop, FitImage, FrameBack, FrameForward, RotateCw, ToggleFilmstrip,
-    ToggleHFlip, ToggleImageSize, TogglePause, ZoomIn, ZoomOut,
+    ToggleHFlip, ToggleImageSize, TogglePause, ToggleSlideshow, ZoomIn, ZoomOut,
 };
 use super::super::super::kit::{
     ghost, hstack, icon_button, icon_button_disabled, icon_on_ghost, text_button, tip,
@@ -305,7 +305,6 @@ pub(super) fn build_photo_tokens(
     let m = model.read(cx);
     let loc = m.ui_locale();
     let session = m.playback_view();
-    let state = session.state();
     let cur_uri = session.current_media_uri();
     let show_dock_sidebar = m.windowed_titlebar_hidden();
     let dir_side = m.settings().directory_side;
@@ -346,7 +345,18 @@ pub(super) fn build_photo_tokens(
             session.current().is_some(),
             session.current_uri().is_some(),
         );
-        (p, tot, None)
+        let tip = m
+            .catalog()
+            .is_queue_active(cur_uri.as_ref())
+            .then(|| match loc {
+                iris_core::locale::UiLocale::ZhHans => {
+                    format!("队列位置 {p} / {tot} · 切图时跳过其他媒体")
+                }
+                iris_core::locale::UiLocale::En => {
+                    format!("Queue position {p} / {tot} · Photo navigation skips other media")
+                }
+            });
+        (p, tot, tip)
     };
     toks.push(DockToken::Item(
         hstack(if vis.compact { 4. } else { 6. })
@@ -366,6 +376,27 @@ pub(super) fn build_photo_tokens(
         step_button(model, "next", 1, t, cx).into_any_element(),
     ));
 
+    let playing = m.catalog_ui.slideshow.is_active();
+    if vis.show_photo_slideshow && (playing || m.can_step_photo(1)) {
+        let (glyph, label) = if playing {
+            (Icon::Pause, loc.pick("暂停幻灯片", "Pause Slideshow"))
+        } else {
+            (Icon::Play, loc.pick("播放幻灯片", "Start Slideshow"))
+        };
+        let interval = m.catalog_ui.slideshow.interval().label_for(loc);
+        toks.push(DockToken::Item(
+            icon_button(("photo-slideshow", usize::from(playing)), glyph, playing, t)
+                .tooltip(tip(
+                    format!("{label} · {interval}"),
+                    m.key_hint("toggle_slideshow"),
+                ))
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.toggle_slideshow(&ToggleSlideshow, w, cx);
+                }))
+                .into_any_element(),
+        ));
+    }
+
     toks.push(DockToken::Spacer);
 
     if vis.show_plugin_status
@@ -375,18 +406,10 @@ pub(super) fn build_photo_tokens(
         toks.push(DockToken::Separator);
     }
 
-    let view = &m.active().image;
-    let at_min_zoom = view.zoom <= -3.99;
-    let at_max_zoom = view.zoom >= 5.99;
-    let scale_factor = window.scale_factor() as f64;
-    let (viewport, media) = m.image_geometry();
-    let pixel_scale =
-        (viewport[0] > 0. && state.video_size.0 > 0 && media[0] > 0. && media[1] > 0.)
-            .then(|| view.pixel_scale(viewport, media, scale_factor));
-    let pct_str = pixel_scale
-        .map(|s| s * 100.)
-        .map_or_else(|| "—".to_string(), |p| format!("{p:.0}%"));
-    let is_actual = pixel_scale.is_some_and(|s| (s - 1.0).abs() < 0.02);
+    let scale_factor = f64::from(window.scale_factor());
+    let (at_min_zoom, at_max_zoom) = m.photo_zoom_edges(scale_factor);
+    let pct_str = m.photo_zoom_label(scale_factor);
+    let is_actual = m.photo_at_actual_size(scale_factor);
     let zoom_out_btn = if at_min_zoom {
         icon_button_disabled("zoom-out", Icon::Minus, false, t).tooltip(tip(
             loc.pick("已达最小缩放比例", "Minimum zoom reached"),
@@ -411,33 +434,50 @@ pub(super) fn build_photo_tokens(
                 this.zoom_in(&ZoomIn, w, cx);
             }))
     };
-    let mono_font = ThemeFonts::of(cx).mono;
     let zoom_pct_min_w = (f32::from(t.text_sm) * 3.8 + 4.).ceil().max(44.);
     toks.push(DockToken::Item(
         hstack(if vis.compact { 1. } else { 2. })
             .flex_none()
             .child(zoom_out_btn)
             .when(vis.show_photo_zoom_pct, |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .min_w(px(zoom_pct_min_w))
-                        .px(px(2.))
-                        .flex()
-                        .justify_center()
-                        .whitespace_nowrap()
-                        .font_family(mono_font)
-                        .text_size(t.text_sm)
-                        .text_color(t.text_dim)
-                        .child(pct_str),
-                )
+                let open = m.overlays.popover == Some(PopoverKind::PhotoZoom);
+                let button = text_button(("photo-zoom", usize::from(open)), pct_str, t, cx)
+                    .min_w(px(zoom_pct_min_w))
+                    .px(px(2.))
+                    .text_size(t.text_sm)
+                    .text_color(t.text_dim)
+                    .whitespace_nowrap()
+                    .when(open, |d| d.bg(t.selected).text_color(t.text))
+                    .tooltip(tip(
+                        loc.pick(
+                            "选择缩放比例 · 右键适应窗口",
+                            "Choose zoom · Right-click to fit",
+                        ),
+                        m.paired_key_hint("zoom_out", "zoom_in"),
+                    ))
+                    .on_click(model_listener(model, |this, _, w, cx| {
+                        this.toggle_popover(PopoverKind::PhotoZoom, w, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        model_listener(model, |this, _, w, cx| {
+                            this.dismiss_popover(cx);
+                            this.fit_image(&FitImage, w, cx);
+                            this.notify_ui(cx);
+                            cx.stop_propagation();
+                        }),
+                    );
+                d.child(anchor_wrap(
+                    m.chrome.probes.anchor_photo_zoom.clone(),
+                    button,
+                ))
             })
             .child(zoom_in_btn)
             .into_any_element(),
     ));
 
     if vis.show_photo_fit {
-        let fit_on = !m.active().image.zoomed();
+        let fit_on = m.photo_fits_window();
         let fit_el = if fit_on {
             icon_button_disabled(("fit", 1usize), Icon::Fit, true, t)
                 .tooltip(tip(
@@ -501,7 +541,7 @@ pub(super) fn build_photo_tokens(
         ));
     }
 
-    if vis.show_photo_filmstrip {
+    if vis.show_photo_filmstrip && m.photo_filmstrip_available() {
         let strip_on = m.settings().photo_filmstrip;
         toks.push(DockToken::Item(
             icon_button(

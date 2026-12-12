@@ -1489,7 +1489,7 @@ impl WindowManager {
             );
             return None;
         }
-        if let Some((c, x, y)) = super::debug_cmd::parse_mouse_command(trimmed) {
+        if let Some((action, x, y)) = super::debug_cmd::parse_mouse_command(trimmed) {
             let send = mru
                 .handle
                 .update(cx, |iris, window, cx| {
@@ -1501,7 +1501,7 @@ impl WindowManager {
                             && y >= 0.
                             && x <= f32::from(vp.width)
                             && y <= f32::from(vp.height);
-                        let send = platform::synth_mouse(window, c == "click", x as f64, y as f64);
+                        let send = platform::synth_mouse(window, action, x as f64, y as f64);
                         if send.is_some() {
                             this.chrome.synth_pointer_active = inside;
                         }
@@ -1511,7 +1511,7 @@ impl WindowManager {
                 .ok()
                 .flatten();
             let send = send?;
-            let cmd = if c == "click" { "click" } else { "move" };
+            let cmd = trimmed.split_once(' ')?.0.to_owned();
             return Some(Box::new(move || {
                 send();
                 eprintln!("[iris/control] {cmd} {x} {y}");

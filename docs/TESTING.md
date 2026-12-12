@@ -111,6 +111,18 @@ python3 -B scripts/release/verify_upgrade.py replay --repo Alpenl/iris \
 
 ## 照片实测脚本
 
+在有可见桌面和 FFmpeg 的环境里，从干净的同一提交构建并运行下列检查。Windows 使用 `target/debug/iris.exe`。
+
+```bash
+cargo build --locked -p iris
+python3 -B scripts/test-photo-mode.py --bin target/debug/iris
+python3 -B scripts/dev.py report
+```
+
+脚本在独立配置和临时媒体目录里，实际点击缩放菜单、调整窗口、双击画面、切换缩略图条，在图片与视频混排时检查方向键、Page Up / Page Down 和幻灯片的去向。用 mpv 输出表面尺寸、原图尺寸与缩放值反算像素比例，核对工具栏读数及双击落点。32 × 32 图标和 400 × 40000 长图都要达到 1:1。长图还会核对解码输出是否缩小，1:1 只描述原图到屏幕的比例，预览可能已经降采样。
+
+`target/v2-contracts/photo-mode.json` 记录观测值。同名 `.evidence.json` 记录提交、宿主与素材摘要。用 `report` 查看该项是否有效。需要验证 EXIF 方向、HEIC、色彩和翻页延迟时再运行下面的专项脚本。
+
 `scripts/photo-harness.py` 启动独立的 Iris 测试实例，使用私有 Unix socket 或 Windows 命名管道，并通过 `IRIS_SETTINGS`、`IRIS_LOG_DIR` 隔离设置和日志。它把窗口调成 1440×900，通过 `open` / `get` / `state` / `snap` / `key` 驱动测试。运行中不要操作测试窗口。
 
 ```bash
@@ -121,6 +133,8 @@ python3 scripts/icc-report.py out/
 ```
 
 - 测试项：`probe`（冒烟）、`exif`、`heic`、`icc`、`huge`、`flip`，可任选几个。
+- `exif` 校验 JPEG 方向 1、3、6、8 和 HEIC 方向 6。等待滤镜输出角度和截图的四个象限同时符合测试图案，黑屏、上一张残影或错误方向会使检查失败。安装 Pillow 可加快截图解码。
+- `heic` 用小图和 48 MP 分块图核对窗口尺寸与画面色块。切换到大图时，上一张残留的色块读数不能作为成功证据。
 - 输出：`out/results.json`（每次运行追加一行 JSON）、`out/<测试>-<文件>.png` 截图、`out/iris-stderr.log`。
 - `--bin PATH` 可以换一个二进制，用来对比改动前后（例如先把旧版复制出来）。
 - 翻页延迟的计时截止到 mpv 报出新文件的 `video-params` 为止，不含大纹理上传和上屏，真实延迟只会更长。

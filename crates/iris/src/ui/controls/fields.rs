@@ -6,7 +6,7 @@ use gpui::{
     App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollWheelEvent,
     SharedString, StatefulInteractiveElement, Styled, Window, prelude::FluentBuilder, px,
 };
-use iris_core::settings::OnEof;
+use iris_core::{library::Kind, settings::OnEof};
 
 use super::super::WindowShell;
 use super::super::actions::CyclePlaybackMode;
@@ -198,21 +198,33 @@ pub(super) fn step_button(
 ) -> impl IntoElement {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let (glyph, lbl, act) = if delta < 0 {
-        (Icon::Prev, loc.pick("上一个", "Previous"), "open_prev")
-    } else {
-        (Icon::Next, loc.pick("下一个", "Next"), "open_next")
+    let photo = m.playback_view().kind() == Some(Kind::Photo);
+    let (glyph, label, action) = match (photo, delta < 0) {
+        (true, true) => (
+            Icon::Prev,
+            loc.pick("上一张", "Previous Photo"),
+            "photo_prev",
+        ),
+        (true, false) => (Icon::Next, loc.pick("下一张", "Next Photo"), "photo_next"),
+        (false, true) => (Icon::Prev, loc.pick("上一个", "Previous"), "open_prev"),
+        (false, false) => (Icon::Next, loc.pick("下一个", "Next"), "open_next"),
     };
-    if !m.app.can_step_media(delta) {
+    if photo && !m.can_step_photo(delta) {
+        return icon_button_disabled(id, glyph, false, t).tooltip(tip(
+            loc.pick("当前列表没有其他照片", "No other photos in this list"),
+            None,
+        ));
+    }
+    if !photo && !m.app.can_step_media(delta) {
         return icon_button_disabled(id, glyph, false, t).tooltip(tip(
             loc.pick("当前列表仅有一项", "Only one item in list"),
             None,
         ));
     }
     icon_button(id, glyph, false, t)
-        .tooltip(m.act_tip(lbl, act))
-        .on_click(model_listener(model, move |this, _, _, cx| {
-            this.step(delta, true, cx);
+        .tooltip(m.act_tip(label, action))
+        .on_click(model_listener(model, move |this, _, w, cx| {
+            this.dispatch_action_id(action, w, cx);
         }))
 }
 
