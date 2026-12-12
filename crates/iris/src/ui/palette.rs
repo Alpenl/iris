@@ -25,7 +25,7 @@ use super::strings::presets as p_str;
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::platform::IS_MACOS;
-use crate::theme::{BUILTIN_THEMES, ThemeFonts, ThemeTokens};
+use crate::theme::{BUILTIN_THEMES, ThemeFonts, ThemeTokens, builtin_theme_id};
 
 const EMPTY_QUERY_RECENT_CAP: usize = 4;
 
@@ -595,7 +595,7 @@ impl WindowShell {
             ));
         }
         for th in BUILTIN_THEMES {
-            let cur = if self.settings().theme_id.eq_ignore_ascii_case(th.id) {
+            let cur = if builtin_theme_id(&self.settings().theme_id) == Some(th.id) {
                 active_tag
             } else {
                 ""

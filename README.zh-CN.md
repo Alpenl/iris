@@ -1,113 +1,116 @@
+<div align="center">
+
+<img src="Resources/AppIcon.svg" width="96" alt="Iris 图标">
+
 # Iris
+
+**基于 mpv 的照片、视频和音频播放器，支持 macOS 和 Windows。**
+
+[![最新版本](https://img.shields.io/github/v/release/Alpenl/iris?color=ff5b1f&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC)](https://github.com/Alpenl/iris/releases/latest)
+[![Checks](https://github.com/Alpenl/iris/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/Alpenl/iris/actions/workflows/check.yml)
+![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey.svg)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#许可)
+
+[下载](#下载) · [使用文档](https://iris-plugins.github.io/iris-website/guide/getting-started/) · [每个版本加了什么](https://iris-plugins.github.io/iris-website/guide/whats-new/) · [插件](https://iris-plugins.github.io/iris-website/guide/featured-plugins/) · [社区](https://iris-plugins.github.io/iris-website/community/)
 
 [English](README.md) · **简体中文**
 
-Iris 是一款面向 macOS 和 Windows 的照片、视频和音频播放器。它用 Rust 和 [GPUI](https://www.gpui.rs) 构建界面，通过 [mpv](https://mpv.io) 播放媒体，由原生渲染层处理画面与色彩。内置的 WebDAV 插件可直接访问远程媒体，也可以安装其他插件来添加数据源、主题和画面叠层。
+</div>
 
-> Iris 仍处于早期开发阶段。最新发布版本和未发布的改动见[变更日志](CHANGELOG.md)。
+![Iris 正在播放视频，侧栏显示播放列表](docs/images/player-zh.webp)
 
-写插件：[插件文档](https://iris-plugins.github.io/iris-website/plugins/overview/) · [插件模板](https://github.com/iris-plugins/iris-plugin-template) · [主题模板](https://github.com/iris-plugins/iris-theme-template)（都在 [`iris-plugins`](https://github.com/iris-plugins) 组织）
+Iris 可以播放视频和音频，也可以看照片。解码由 [libmpv](https://mpv.io) 完成，界面用 Rust 和 [GPUI](https://www.gpui.rs) 编写，画面在单独的原生图层里显示。远程来源、主题和画面叠层由 WebAssembly 沙箱里的插件提供。
 
-文档：[变更日志](CHANGELOG.md) · [架构](docs/ARCHITECTURE.md) · [插件开发指南](docs/PLUGINS.md) · [API 0.0.1 迁移指南](docs/PLUGIN_API_0_0_1_MIGRATION.md) · [社区插件目录规范](docs/PLUGIN_REGISTRY.md) · [Plugin V2 架构](docs/PLUGIN_V2_ARCHITECTURE.md) · [Plugin V2 决议](docs/PLUGIN_V2_DECISIONS.md) · [决策与路线图](docs/DECISIONS.md) · [决议讨论录](docs/DISCUSSIONS.md) · [测试与实测记录](docs/TESTING.md)
+> [!NOTE]
+> Iris 还在早期开发阶段，版本之间可能有较大改动。
 
-## 核心特性
+## 下载
 
-- **视频、音频与远程流播放**：
-  - libmpv 原生硬解（macOS VideoToolbox，Windows D3D11VA），支持软硬解切换、去隔行（自动 / 开启 / 关闭）、精确/大步跳转、精确时间跳转（`MM:SS` / `HH:MM:SS`）、逐帧步进（`,` / `.`）、A-B 循环、播完策略、本地与远程统一 `MediaUri` 续播记忆（支持单条最近记录删除/重置进度，以及跳过离线 SMB/UNC 共享盘的失效本地记录安全清理）。
-  - 可拖动时间轴、网络流缓冲区间、直播模式、多清晰度和线路切换、MKV/MP4 章节与时间标记（`TimeMarker` 编辑、Markdown/FFmetadata 导出及命令面板 `⌘P` 直接搜索快跳）、连续音量条与 `0.25×–4.00×` 倍速。
-  - **专业字幕与音视频处理**：字幕字体/描边/阴影/背景透明度与 ASS 覆盖策略、声道混音（自动 / 立体声 / 单声道）、静态安全 `lavfi` 音频 EQ 预设、5 套一键视频 EQ 方案、**媒体信息面板只读 HDR / 色域元数据摘要**、画面比例与铺满裁剪（`C`）、临时旋转（`R`）与镜像（`H`）、音频输出设备实时枚举与切换、截图保存（`⌘S` / `Ctrl+S`）、播放期防休眠，以及 macOS 控制中心和 Windows 系统媒体控件。
-- **广色域照片浏览（本地 & 远程/网盘同享）**：
-  - 滚轮 / macOS 触控板与 Windows `WM_GESTURE` 双指捏合围绕光标缩放、拖拽平移、`0` 适应窗口、`Space` 或双击切换 1:1、幻灯片定时自动轮播、底部内存缩略图条（`G`）。
-  - 根据容器元数据识别内嵌 ICC、照片尺寸、HEIC 旋转与镜像、EXIF 拍摄参数（并内置 EXIF 8 方向仿射几何与 150 MiB 三槽预取规划底座）。远程照片先读 256 KiB，再通过 HTTP Range 按需补读后置元数据。每张最多 16 次请求、总计 5 MiB；服务器忽略 Range 时使用已读前缀。
-- **侧栏与远程存储**
-  - 按 `Tab` 展开侧栏。**播放列表**显示当前媒体和播放队列，**浏览**列出最近播放和位置，插件数据源也在这里。侧栏可拖动调宽、左右换边。全屏时将指针移到停靠侧边缘即可展开。
-  - 可跨文件夹和远程源排队，支持导入和导出本地 `.m3u`、`.m3u8` 播放列表。各窗口独立播放，队列改动保存在共用的 `queue.json` 中，供下次启动时恢复。支持常驻位置书签和 SMB/UNC 共享目录快速扫描。
-  - 队列文件和本地播放列表各支持最多 10,000 项、8 MiB。路径编码后也占用容量。队列超限或写入失败时，改动仍在当前窗口，原文件保留。请根据提示减少条目，或排除写入故障后在播放列表底部点击「重试」。确认警告消失后再退出。
-  - **远程源与凭据**：HTTP(S) 流由宿主的会话转发器打开，凭据只发给授权源。内置 `iris.webdav` 支持多台 NAS、系统凭据库和外挂字幕，`⌘U` / `Ctrl+U` 可打开网络直链。
-- **外观与备份**
-  - 在 **设置 → 外观 → 主题与字体** 中，可将**标准**或**无边框**窗口与**贴底**、**悬浮胶囊**或**双行**控制栏自由组合。无边框时可拖动画面移动窗口，将指针移到窗口上沿即可显示窗口按钮。
-  - 在 macOS 上，两种模式都可点击左上角红绿灯旁的蓝色按钮切换置顶。指针移入这组按钮时，四个图标一起显示。蓝色按钮出现深色内圈表示已置顶。
-  - 支持浅色和暗色主题、自定义界面字体与等宽字体，以及经过校验的静态 SVG 图标包。界面大小可选**小、标准、大、特大**四档。
-  - **完整双语界面（`简体中文` / `English`）**：支持自动识别系统语言或设置内实时热切换，覆盖主界面、设置中心与原生应用菜单。
-  - 在 **设置 → 常规 → 数据与备份** 中，可通过文件或剪贴板导出、还原设置、快捷键、自定义预设和可选书签，大小上限为 2 MiB。备份不含凭据、插件密钥、观看历史、标注或播放队列。若有目标配置被锁定，Iris 会停止还原。
-  - 还原 v0.0.11 的备份时，Iris 会另行确认是否只恢复兼容的设置、快捷键和已勾选的书签。旧预设和旧布局会跳过，现有自定义预设与原备份保留。取消不会写入配置。
-- **工作区预设**
-  - **设置 → 外观 → 工作区预设** 提供**默认工作区、沉浸观影、精听学习、小窗置顶**四套预设，也支持保存自定义预设。
-  - 按 `Alt+W` 循环切换预设。选择「默认工作区」可恢复个人设置。
-- **多方案可录制快捷键与鼠标映射系统**：
-  - 内置 **Iris 默认 / mpv 经典 / PotPlayer 风格 / IINA 风格** 四套零冲突键位方案一键热切换，支持设置全局搜索、快捷键实时过滤、解绑清空、冲突一键覆盖/定位、JSON 导入导出以及完整鼠标按键与修饰键+滚轮动作映射；内置 `!TextInput` 打字安全防火墙，命令面板自动收录全部核心动作并支持中英文/拼音模糊搜索。
-- **正交 Wasm 插件系统（`iris-api`，`protocol: 2`，接口版本 `0.0.1`）、`iris-plugins` 社区目录与开发工具链**：
-  - 内置只读 **社区插件与主题目录（`registry.json`）** 默认从 [`iris-plugins`](https://github.com/iris-plugins) 组织索引（`iris-plugins/.github/main/registry.json`）拉取并展示组织内社区主题与插件，配合 **已装插件权限审计总览**；「手动安装 → GitHub 仓库…」(`owner/repo`) 与「本地安装包…」(`.irisplugin`) 仍保持无组织限制，安装 100% 路由至 **npm 风格 GitHub 插件安装与自动更新**（`SHA-256` 流式校验、`api_version` 兼容性检查与宿主原生权限审核弹窗，未扩权同源更新保留凭据且播放期暂存热更新）。
-  - 支持每插件单一工作区预设（`Manifest.preset` / `SetPreset` / `preset_v1`）与三层版本解耦（宿主 crate 跟随 `0.0.x`，`iris-api`/`iris-plugin-sdk` 固定 `0.0.1`，官方及示例插件独立 `0.1.0`）；配备零依赖 `scripts/iris-plugin.py` 脚手架/打包/热重载 CLI、`iris-plugin-sdk` 高层构建器与 `MockHost`、插件诊断日志/配额抽屉，以及 7 个覆盖纯声明式主题与 Wasm SDK 的回归测试示例（写插件请从 `iris-plugins` 组织的模板开始）。详见 [插件开发指南](docs/PLUGINS.md)、[API 0.0.1 迁移指南](docs/PLUGIN_API_0_0_1_MIGRATION.md) 与 [社区目录规范](docs/PLUGIN_REGISTRY.md)。
+| 平台 | 在[最新发布](https://github.com/Alpenl/iris/releases/latest)里下载 |
+|---|---|
+| macOS Apple 芯片 | `Iris-<版本>-macos-arm64.dmg` |
+| macOS Intel | `Iris-<版本>-macos-x86_64.dmg` |
+| Windows x86_64 | `Iris-<版本>-windows-x86_64-setup.exe`，或者免安装的 `.zip` |
 
-## 默认快捷键（Iris 标准方案，可在设置中切换 mpv / PotPlayer 方案或自由录制）
+安装包还没有签名和公证，第一次打开会被系统拦截，处理方法见[安装 Iris](https://iris-plugins.github.io/iris-website/guide/install/#首次打开)。之后 Iris 会自己更新。暂不支持 Linux。
+
+## 界面
+
+<table>
+<tr>
+<td width="50%" valign="top"><img src="docs/images/floating-zh.webp" alt="无边框窗口和悬浮控制栏"><br><b>无边框窗口和悬浮控制栏。</b>两种窗口和三种控制栏可以自由组合。</td>
+<td width="50%" valign="top"><img src="docs/images/photos-zh.webp" alt="照片、缩略图条和拍摄信息"><br><b>看照片。</b>识别内嵌色彩配置，显示拍摄信息和缩略图条，围绕指针缩放。</td>
+</tr>
+<tr>
+<td valign="top"><img src="docs/images/light-zh.webp" alt="日光主题下浏览文件夹"><br><b>带缩略图的浏览。</b>文件夹、书签和 WebDAV 都在侧栏里，图中是浅色主题。</td>
+<td valign="top"><img src="docs/images/palette-zh.webp" alt="命令面板"><br><b>命令面板。</b>动作、最近播放、预设和主题，搜一下就能用。</td>
+</tr>
+</table>
+
+## 功能
+
+- **[播放](https://iris-plugins.github.io/iris-website/guide/playback/)**：硬件解码，不支持时自动改用软件解码；章节、A-B 循环、逐帧、0.25×–4× 倍速、续播、画面调整、截图，以及系统媒体键。
+- **[字幕与音频](https://iris-plugins.github.io/iris-website/guide/subtitles-audio/)**：双字幕、字幕样式、按句跳转、延迟调整、音效预设和输出设备切换。
+- **[照片](https://iris-plugins.github.io/iris-website/guide/photos/)**：广色域显示、HEIC、EXIF 信息、幻灯片；远程照片只读取需要的部分。
+- **[播放列表与浏览](https://iris-plugins.github.io/iris-website/guide/sidebar/)**：跨文件夹和远程来源的队列、M3U 导入导出、收藏、书签，内置 WebDAV 可以直接连 NAS。
+- **[外观与预设](https://iris-plugins.github.io/iris-website/guide/appearance/)**：六套内置主题、四档界面大小、工作区预设，以及 [Iris、mpv、PotPlayer、IINA](https://iris-plugins.github.io/iris-website/guide/shortcuts/) 四套快捷键。
+- **[插件](https://iris-plugins.github.io/iris-website/guide/plugins/)**：从内置目录或任意 GitHub 仓库安装，安装前先由你确认权限。
+- **[隐私](https://iris-plugins.github.io/iris-website/guide/privacy/)**：不改动你的媒体文件。隐私模式不记录历史，密码存在系统凭据库，设置可以备份成文件。
+
+界面支持简体中文和英文。
+
+## 开始使用
+
+把文件或文件夹拖进窗口，或者按 `⌘O` / `Ctrl+O`。先记住这几个键就够用：
 
 | 按键 | 作用 |
 |---|---|
-| `⌘P` / `Ctrl+P`（或 `⌘⇧P`） | 打开命令面板（动作、预设、主题、数据源与插件命令） |
-| `⌘O` / `Ctrl+O` | 打开本地文件或文件夹 |
-| `⌘U` / `Ctrl+U` | 打开网络流… |
-| `Alt+W` | 循环切换工作区预设 |
-| `⌘F` / `Ctrl+F` | 搜索当前目录（插件源支持回车触发远程搜索） |
-| `⌘R` / `Ctrl+R` | 刷新当前目录 / 远程源 |
-| `⌘,` / `Ctrl+,` | 打开设置（常规、外观、播放、字幕与音频、快捷键、插件、关于） |
-| `⌘⇧B` / `Ctrl+Shift+B` | 切换标准与无边框窗口 |
-| `⌘` 或 `Ctrl` 搭配 `=`、`-`、`0` | 放大、缩小、重置界面大小 |
-| `⌘⇧N` / `Ctrl+Shift+N` | 切换隐私模式 |
-| `Tab` | 展开 / 收起侧栏（全屏时弹出 / 关闭） |
-| `F` / 双击画面 | 切换全屏 |
-| `T` | 窗口置顶开关 |
-| `I` / `⌘I` | 媒体详情、解码统计与 EXIF 面板 |
-| `S` | 收藏 / 取消收藏当前本地或远程媒体 |
-| `Space` | 视频/音频：播放/暂停；照片：切换 1:1 原始尺寸 |
-| `←` / `→`（`Shift+←/→`） | 视频精确跳转（6 倍大步跳转）；照片上一张 / 下一张 |
-| `,` / `.` | 视频逐帧后退 / 逐帧前进 |
-| `↑` / `↓` / `M` | 调节音量 / 静音 |
-| `[` / `]` / `Backspace` | 倍速调节 / 恢复 `1.00×` |
-| `V` / `J` / `Z` / `X` | 字幕显隐 / 切轨 / 时间偏移微调 |
-| `Shift+,` / `Shift+.` | 跳到上一句 / 下一句字幕，保持原有暂停状态 |
-| `A` / `C` / `R` / `H` | 切换音轨 / 画面比例 / 旋转 90° / 镜像翻转 |
-| `G` | 照片底部内存缩略图条开关 |
-| `⌘S` / `Ctrl+S` | 保存当前帧截图 |
-| `⌘⌥⇧R` / `Ctrl+Alt+Shift+R` | 恢复默认外观（固定快捷键） |
-| `Esc` | 依次关闭键位录制 / 弹窗 / 菜单 / 命令面板 / 设置 / 浮层 / 搜索，最后退出全屏 |
+| `Space` | 播放或暂停；看照片时切换 1:1 |
+| `←` `→` | 跳转；看照片时切换上一张、下一张 |
+| `Tab` | 侧栏 |
+| `F` | 全屏 |
+| `⌘P` / `Ctrl+P` | 命令面板 |
+| `⌘,` / `Ctrl+,` | 设置 |
 
-## 构建与验证
+完整列表见[快捷键与鼠标](https://iris-plugins.github.io/iris-website/guide/shortcuts/)，更多用法从[快速上手](https://iris-plugins.github.io/iris-website/guide/getting-started/)开始。也可以在命令行里打开文件：`iris [路径]`；路径以 `-` 开头时用 `iris -- -clip.mp4`。
 
-需要 Rust `1.100.0`（2024 edition）与 libmpv；运行 `scripts/` 下的检查脚本需要 Python 3.11 及以上。macOS 可用 `brew install mpv` 开发。Windows x64 MSVC 可设置 `MPV_LIB_DIR`，或将开发用 `mpv.lib` 放到 `target/deps/mpv/`，并将运行库所在目录加入 `PATH`。
+## 写插件和主题
+
+主题只是一个 JSON 文件。插件用 Rust 编写，在 [Wasmtime](https://wasmtime.dev) 沙箱里运行，只有用户允许的权限。
+
+- [做一个主题](https://iris-plugins.github.io/iris-website/plugins/theme-quickstart/) · [主题模板](https://github.com/iris-plugins/iris-theme-template)
+- [写一个 Rust 插件](https://iris-plugins.github.io/iris-website/plugins/rust-quickstart/) · [插件模板](https://github.com/iris-plugins/iris-plugin-template)
+- [收录到社区目录](https://iris-plugins.github.io/iris-website/plugins/publish/)
+
+社区插件都在 [iris-plugins](https://github.com/iris-plugins) 组织里。
+
+## 求助与参与
+
+- 提问和想法：[Discussions](https://github.com/Alpenl/iris/discussions)
+- 遇到问题：先看[故障排查](https://iris-plugins.github.io/iris-website/guide/troubleshooting/)，再[提交 issue](https://github.com/Alpenl/iris/issues/new/choose)
+- 安全漏洞：请私下报告，见 [SECURITY.md](SECURITY.md)
+- 写代码、改文档、帮忙测试：先读[参与贡献](CONTRIBUTING.md)和[行为准则](CODE_OF_CONDUCT.md)
+
+## 从源码构建
+
+需要 Rust **1.100.0**（`rustup` 会自动安装指定版本）和 libmpv：
+
+- **macOS**：`brew install mpv`
+- **Windows（x64 MSVC）**：设置 `MPV_LIB_DIR`，或把开发用的 `mpv.lib` 放到 `target/deps/mpv/`，并把 mpv DLL 所在目录加入 `PATH`。
 
 ```bash
-cargo build --release                      # 本地开发构建（仅开发用，不得用 Homebrew libmpv 分发）
-./target/release/iris test-media           # 打开测试素材
-python3 scripts/check-project.py           # 架构边界、模块行数门禁、依赖白名单、图标与插件清单检查
-cargo test --locked --workspace            # 全量单元与端到端集成测试
-cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo build --release
 ```
 
-`iris --help` 显示用法，`iris --version` 显示版本。用 `iris -- -clip.mp4` 打开以 `-` 开头的路径。
+```bash
+./target/release/iris path/to/media
+```
 
-## 个人数据与配置存储
+> [!NOTE]
+> 链接 Homebrew libmpv 的构建只能在本地开发使用，不能再分发。发布版链接从源码构建的 LGPL 媒体库，见 [`release-build.yml`](.github/workflows/release-build.yml) 和[许可决策](docs/DECISIONS.md#5-许可路线-b)。
 
-开启隐私模式（`⌘⇧N` / `Ctrl+Shift+N`）后，Iris 隐藏最近播放，暂停记录历史和播放进度。退出时恢复原队列，丢弃临时的队列改动。当前媒体继续播放时仍不记录进度，直到在普通模式下再次打开媒体。
-
-Iris 只读访问本地与远程媒体。配置、播放数据和日志保存在以下位置。
-
-- **macOS**：`~/Library/Application Support/Iris/`（凭据存于 macOS Keychain，日志：`~/Library/Logs/Iris/iris.log`）
-- **Windows**：`%APPDATA%\Iris\`（凭据存于 Windows Credential Manager，日志：`%LOCALAPPDATA%\Iris\iris.log`）
-
-目录下包含：
-- `settings.conf`：用户的个人日常基线偏好与当前激活预设 ID（Fail-Closed 保护）
-- `presets.json`：用户保存的自定义工作区预设（Fail-Closed 保护）
-- `keymap.json`：快捷键方案与自定义按键映射（Fail-Closed 保护）
-- `locations.json`：常驻位置书签（Fail-Closed 保护）
-- `queue.json`：持久化独立播放队列（Fail-Closed 保护）
-- `annotations.json`：个人时间标记（`TimeMarker`）、评分与颜色标签
-- `records.tsv` / `recent.tsv`：保存收藏、续播进度与最近打开记录。包含用户信息、查询或片段的 HTTP(S) 直链仅用于当前会话；具有稳定条目 ID 的插件媒体仍可收藏与续播。
-- `plugin-v2-state/`：按安装身份保存非敏感配置；敏感凭据保存在系统凭据库。旧 `plugin_state/` 为官方迁移输入，成功前保留旧资料。
-- `credential_index.json` 仅索引凭据的作用域和键名。密钥正文保存在系统凭据库。
-- `plugins-v2/`：审核后的 Wasm 包与安装授权（支持 `IRIS_PLUGINS_V2` 开发覆盖）；`plugin-v2-temp/` 为有配额的临时产物。
-
-## 代码结构
+<details>
+<summary>代码结构</summary>
 
 ```text
 crates/
@@ -146,9 +149,9 @@ scripts/                   项目检查与构建工具
 
 依赖方向单向：`iris` → `iris-app` → `iris-plugin-host` → `iris-core` → `iris-base`。`iris-app` 另外依赖 `iris-updater`，后者只依赖 `iris-base`；`iris-mpv` 只由 `iris-core` 和 `iris` 的视频层使用。只有 `iris` 使用 GPUI，宿主侧 crate 都不依赖 Guest SDK；`scripts/check-project.py` 在 CI 中检查依赖图。模块级职责与完整规则见 [架构文档](docs/ARCHITECTURE.md)。
 
-## 参与贡献
+</details>
 
-欢迎提 Issue 和 PR。先读 [参与贡献](CONTRIBUTING.md)：较大的改动先开 issue，提交时按模板填写。
+设计文档：[架构](docs/ARCHITECTURE.md) · [决策与路线图](docs/DECISIONS.md) · [决议讨论录](docs/DISCUSSIONS.md) · [插件契约](docs/PLUGINS.md) · [插件 API 0.0.1 迁移](docs/PLUGIN_API_0_0_1_MIGRATION.md) · [社区插件目录规范](docs/PLUGIN_REGISTRY.md) · [Plugin V2 架构](docs/PLUGIN_V2_ARCHITECTURE.md)与[决议](docs/PLUGIN_V2_DECISIONS.md) · [测试](docs/TESTING.md) · [变更日志](CHANGELOG.md)（英文）
 
 ## 许可
 

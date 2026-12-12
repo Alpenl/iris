@@ -28,7 +28,9 @@ use super::super::strings::chrome::reset_appearance_label;
 use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
 use crate::assets::Icon;
-use crate::theme::{BUILTIN_THEMES, BuiltinThemeInfo, ThemeTokens, theme_preview_colors};
+use crate::theme::{
+    BUILTIN_THEMES, BuiltinThemeInfo, ThemeTokens, builtin_theme_id, theme_preview_colors,
+};
 
 const VIEWS: [AppearanceView; 3] = [
     AppearanceView::ThemeFonts,
@@ -181,11 +183,7 @@ fn is_active_theme(theme_id: &str, th: &BuiltinThemeInfo) -> bool {
     if theme_id.starts_with("plugin:") {
         return false;
     }
-    theme_id.eq_ignore_ascii_case(th.id)
-        || (th.id == "graphite"
-            && !BUILTIN_THEMES
-                .iter()
-                .any(|x| x.id != "graphite" && theme_id.eq_ignore_ascii_case(x.id)))
+    builtin_theme_id(theme_id).unwrap_or("graphite") == th.id
 }
 
 fn theme_section(
@@ -741,4 +739,27 @@ pub(super) fn settings_appearance(
         .w_full()
         .child(render_view_tabs(model, view, loc, t, cx))
         .child(page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BUILTIN_THEMES, is_active_theme};
+
+    #[test]
+    fn exactly_the_rendered_theme_card_is_marked_active() {
+        let active = |id: &str| -> Vec<&str> {
+            BUILTIN_THEMES
+                .iter()
+                .filter(|th| is_active_theme(id, th))
+                .map(|th| th.id)
+                .collect()
+        };
+        for th in BUILTIN_THEMES {
+            assert_eq!(active(th.id), [th.id]);
+        }
+        assert_eq!(active("nord"), ["glacier"]);
+        assert_eq!(active("warm"), ["studio"]);
+        assert_eq!(active("unknown-theme"), ["graphite"]);
+        assert!(active("plugin:demo.theme").is_empty());
+    }
 }
