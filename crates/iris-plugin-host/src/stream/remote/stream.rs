@@ -243,7 +243,7 @@ impl RemoteReader {
             && stream.first.len() <= sniff_limit
             && stream
                 .total
-                .is_none_or(|total| stream.first.len() as u64 >= total);
+                .is_some_and(|total| stream.first.len() as u64 >= total);
         let non_adaptive = !super::super::prepare::adaptive(&prefix)
             && (resource_eof || !super::super::prepare::adaptive_undecided(&prefix));
         let covers_full_stream = stream.total.is_none() || stream.remaining == stream.total;
@@ -455,6 +455,10 @@ impl RemoteReader {
             return Err(ErrorCode::RangeInvalid);
         }
         let (total, remaining) = if eof && !exact_length {
+            // A 200 without Content-Length still ends the resource at EOF.
+            if known.is_some_and(|size| size != end) {
+                return Err(ErrorCode::StaleHandle);
+            }
             (Some(end), Some(used as u64))
         } else {
             (total, expected)
