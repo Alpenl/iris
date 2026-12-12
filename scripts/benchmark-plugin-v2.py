@@ -69,12 +69,12 @@ def windows_sample(process):
 
 def measure(executable, *, env=None):
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-        start = time.monotonic()
+        start = time.perf_counter()
         process = subprocess.Popen([str(executable), "--check-plugin-runtime"], stdout=stdout, stderr=stderr, env=env)
         rss, cpu = 0, None
         try:
             while process.poll() is None:
-                if time.monotonic() - start > 180:
+                if time.perf_counter() - start > 180:
                     raise TimeoutError("plugin runtime benchmark exceeded 180 seconds")
                 _, sample, cpu_sample = sample_process_metrics(process)
                 rss = max(rss, sample or 0)
@@ -91,7 +91,7 @@ def measure(executable, *, env=None):
         result = json.load(stdout)
         if result.get("status") != "ok" or result.get("protocol") != 2 or result.get("abi") != 2:
             raise RuntimeError("invalid runtime receipt")
-        return {"wall_ms": (time.monotonic() - start) * 1000, "peak_rss_bytes": rss,
+        return {"wall_ms": (time.perf_counter() - start) * 1000, "peak_rss_bytes": rss,
                 "cpu_seconds_sampled": cpu, "receipt": result}
 
 

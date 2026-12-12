@@ -281,7 +281,7 @@ def sweep(session, passes):
     ids = set()
     for phase, count in (("control", 8), ("eviction", 72)):
         for n in range(2 if phase == "control" else passes):
-            start = time.monotonic_ns()
+            start = time.perf_counter_ns()
             for offset in range(72):
                 state = hover(session, 16 + offset % count)
                 ids.add(state["painted_preview"]["id"])
@@ -304,7 +304,7 @@ def sweep_covers(session, passes):
         key(session, "tab")
     reply(session, "sidebar browse")
     for n in range(passes + 1):
-        start = time.monotonic_ns()
+        start = time.perf_counter_ns()
         count = COVERS if n else 8
         key(session, "home")  # parent-directory row
         seen = set()
@@ -329,28 +329,34 @@ def sweep_covers(session, passes):
 # Optional measurements used by performance.py. Only these probes require the
 # two-millisecond observer interval. Existing interaction checks keep their cadence.
 def elapsed_ms(start):
-    return (time.monotonic_ns() - start) / 1_000_000
+    return (time.perf_counter_ns() - start) / 1_000_000
 
 
-def perf_startup(session, mode, row):
+def perf_startup(session, mode, row, *, key_events=True):
     first = wait(session.query_ui_json, lambda s: s["renders"] > 0, "render", interval=0.002)
     row["values"][f"{mode}.first_ui_ms"] = elapsed_ms(session.launch_started_ns)
-    start = time.monotonic_ns()
+    row.update(renders=[first["renders"]], window=first["window"], sidebar=[first["directory_open"]])
+    if key_events:
+        perf_tab(session, mode, row, first)
+    # Make the next launch genuinely warm. Keep this outside every timed region.
+    wait(session.query_ui_json, lambda s: {"iris.guides", "iris.webdav"} <= set(s["installed_plugins"]),
+         "installed bundled plugins", timeout=20)
+
+
+def perf_tab(session, mode, row, first):
+    start = time.perf_counter_ns()
     key(session, "tab")
     changed = wait(session.query_ui_json, lambda s: (
         s["directory_open"] != first["directory_open"] and s["renders"] > first["renders"]
     ), "render after Tab", interval=0.002)
-    finish = time.monotonic_ns()
+    finish = time.perf_counter_ns()
     row["values"][f"{mode}.first_interaction_ms"] = (finish - session.launch_started_ns) / 1_000_000
     row["values"][f"{mode}.tab_ms"] = (finish - start) / 1_000_000
-    row.update(renders=[first["renders"], changed["renders"]], window=first["window"],
-               sidebar=[first["directory_open"], changed["directory_open"]])
+    row["renders"].append(changed["renders"])
+    row["sidebar"].append(changed["directory_open"])
     if changed["directory_open"]:
         key(session, "tab")
         wait(session.query_ui_json, lambda s: not s["directory_open"], "closed sidebar")
-    # Make the next launch genuinely warm. Keep this outside every timed region.
-    wait(session.query_ui_json, lambda s: {"iris.guides", "iris.webdav"} <= set(s["installed_plugins"]),
-         "installed bundled plugins", timeout=20)
 
 
 def number(session, prop):
@@ -377,7 +383,7 @@ def perf_video(session, movie, row):
         position = number(session, "time-pos")
         return position is not None and target <= position < target + 2
 
-    start = time.monotonic_ns()
+    start = time.perf_counter_ns()
     session.send(f"open {movie}")
     wait(lambda: ready(0), bool, "configured video output", interval=0.002)
     row["values"]["video.open_to_vo_ms"] = elapsed_ms(start)
@@ -395,16 +401,16 @@ def perf_video(session, movie, row):
     if len(samples) > 1:
         row["values"]["video.abs_avsync_ms"] = [abs(s["offset_ms"]) for s in samples]
     row["values"]["video.frame_drop_count"] = number(session, "frame-drop-count")
-    start = time.monotonic_ns()
+    start = time.perf_counter_ns()
     check(reply(session, "mpv seek 6 absolute+exact").endswith(" ok"), "seek failed")
     wait(lambda: ready(6), bool, "post-seek output position", interval=0.002)
     row["values"]["video.seek_to_vo_ms"] = elapsed_ms(start)
 
 
-def perf_photos(session, photos, row):
+def perf_photos(session, photos, row, *, key_events=True):
     latencies = []
     for index, (path, width) in enumerate(photos):
-        start = time.monotonic_ns()
+        start = time.perf_counter_ns()
         if index == 0:
             session.send(f"open {path}")
         else:
@@ -414,7 +420,11 @@ def perf_photos(session, photos, row):
         latencies.append(elapsed_ms(start))
         if index == 0:
             wait(session.query_ui_line, lambda line: f" rows={len(photos) + 1} " in line, "photo scan")
-    row["values"].update({"photo.open_ms": latencies[0], "photo.flip_ms": latencies[1:]})
+            if not key_events:
+                break
+    row["values"]["photo.open_ms"] = latencies[0]
+    if key_events:
+        row["values"]["photo.flip_ms"] = latencies[1:]
 
 
 def start_render_probe(session):
@@ -454,7 +464,7 @@ def perf_cycles(session, movie, count, sample_rss, row):
     row["baseline"] = snapshot()
     row["cycles"] = []
     for _ in range(count):
-        start = time.monotonic_ns()
+        start = time.perf_counter_ns()
         check(reply(session, f"new-window {movie}") == "ok", "new window failed")
         wait(windows, lambda ws: len(ws) == 2 and ws[0]["id"] != primary, "new window")
         wait(lambda: at_path(session, movie) and session.get_prop("video-params/w") == "640",

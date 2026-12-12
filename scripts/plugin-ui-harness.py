@@ -1612,7 +1612,7 @@ class IrisHarnessSession:
                 "GPUI_DISABLE_DIRECT_COMPOSITION",
             ):
                 env.pop(stale_var, None)
-            self.launch_started_ns = time.monotonic_ns()
+            self.launch_started_ns = time.perf_counter_ns()
             self.proc = subprocess.Popen(
                 [str(self.binary)],
                 env=env,

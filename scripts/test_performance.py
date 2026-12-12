@@ -100,6 +100,17 @@ class CaptureTest(unittest.TestCase):
             self.capture()
         self.assertEqual(self.measure.call_count, 2)
 
+    def test_short_samples_with_coarse_system_ticks_keep_high_resolution_order(self):
+        # Consecutive probes can fit inside one monotonic clock tick on Windows.
+        with patch.object(perf.time, "monotonic_ns", return_value=10_000_000), \
+             patch.object(perf.time, "perf_counter_ns", side_effect=[100, 200, 270]):
+            data = self.capture()
+        self.assertEqual([s["offset_ns"] for s in data["samples"]["runtime"]], [100, 170])
+        data["samples"]["runtime"].reverse()
+        reseal(data)
+        with self.assertRaisesRegex(ValueError, "sample order"):
+            perf.verify(data)
+
     def test_no_10k_result_for_truncated_queue(self):
         self.workload.update(persisted=2000, partial_save_ms=4.8)
         data = self.capture("old", "--workload-bin", str(self.binary))
@@ -192,7 +203,7 @@ class ProbeTest(unittest.TestCase):
                 perf.summarize([invalid])
 
     def test_startup_needs_a_render_after_the_tab_change(self):
-        session = Mock(launch_started_ns=time.monotonic_ns())
+        session = Mock(launch_started_ns=time.perf_counter_ns())
         session.query_ui_json.side_effect = [
             {"renders": 2, "window": {}, "directory_open": False},
             {"renders": 2, "directory_open": True}, {"renders": 3, "directory_open": True},
@@ -210,6 +221,31 @@ class ProbeTest(unittest.TestCase):
         session.wait_for.side_effect = RuntimeError("Iris process exited")
         with self.assertRaises(RuntimeError):
             UI["start_render_probe"](session)
+
+    def test_legacy_probe_observes_startup_and_first_photo_without_sending_keys(self):
+        session = Mock(launch_started_ns=time.perf_counter_ns())
+        session.query_ui_json.side_effect = [
+            {"renders": 2, "window": {}, "directory_open": False},
+            {"installed_plugins": list(perf.PLUGINS)},
+        ]
+        row = {"values": {}}
+        UI["perf_startup"](session, "cold", row, key_events=False)
+        photo = Path("card-0.png").resolve()
+        session.get_prop.side_effect = {"path": str(photo), "video-params/w": "1920"}.__getitem__
+        session.query_ui_line.return_value = "ui rows=3 ready"
+        UI["perf_photos"](session, [(photo, 1920), (photo.with_name("card-1.png"), 2048)],
+                          row, key_events=False)
+        self.assertEqual(set(row["values"]), {"cold.first_ui_ms", "photo.open_ms"})
+        session.send_key.assert_not_called()
+        session.send.assert_called_once_with(f"open {photo}")
+
+    def test_no_key_events_rejects_incompatible_probes_before_launch(self):
+        for option in ("--cycles", "--covers", "--sweep"):
+            with self.subTest(option=option), redirect_stderr(io.StringIO()), patch.object(perf, "capture") as run:
+                with self.assertRaises(SystemExit):
+                    perf.main(["capture", "old", "--bin", "iris", "--devtools-bin", "iris",
+                               "--devtools-commit", "old", "--no-key-events", option, "1"])
+                run.assert_not_called()
 
     def test_media_without_audio_or_wrong_frame_count_is_rejected(self):
         video = {"codec_type": "video", "codec_name": "h264", "width": 640, "height": 360,
