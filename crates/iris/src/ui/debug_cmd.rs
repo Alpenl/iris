@@ -16,6 +16,58 @@ use super::controls::visible_toolbar_count_for_width;
 use crate::platform;
 use crate::theme::{BUILTIN_THEMES, ThemeTokens, rgba_to_hex};
 
+/// A bounded render workload started explicitly via IRIS_CONTROL. Intervals
+/// measure GPUI's window renders, not monitor presentation or video decoding.
+#[derive(Default)]
+pub(super) struct RenderProbe {
+    previous: Option<std::time::Instant>,
+    intervals_us: Vec<u64>,
+    live: usize,
+    peak: usize,
+    retired: usize,
+    dropped: usize,
+    errors: usize,
+}
+
+impl RenderProbe {
+    pub(super) fn sample(
+        &mut self,
+        now: std::time::Instant,
+        images: usize,
+        retired: usize,
+    ) -> bool {
+        self.live = images;
+        self.peak = self.peak.max(images);
+        self.retired += retired;
+        if self.intervals_us.len() == 180 {
+            return false;
+        }
+        if let Some(previous) = self.previous.replace(now) {
+            self.intervals_us
+                .push(now.duration_since(previous).as_micros() as u64);
+        }
+        self.intervals_us.len() < 180
+    }
+
+    pub(super) fn drop_result(&mut self, success: bool) {
+        if success {
+            self.dropped += 1;
+        } else {
+            self.errors += 1;
+        }
+    }
+
+    fn json(&self) -> String {
+        format!(
+            concat!(
+                "{{\"render_intervals_us\":{:?},\"live_images\":{},\"peak_images\":{},",
+                "\"retired_images\":{},\"dropped_images\":{},\"drop_errors\":{}}}"
+            ),
+            self.intervals_us, self.live, self.peak, self.retired, self.dropped, self.errors,
+        )
+    }
+}
+
 pub(super) fn parse_mouse_command(line: &str) -> Option<(&str, f32, f32)> {
     let (cmd, arg) = line.split_once(' ')?;
     if cmd != "move" && cmd != "click" {
@@ -317,6 +369,15 @@ impl WindowShell {
             parts.next().unwrap_or("").trim(),
         );
         match cmd {
+            "perf-start" => {
+                self.render_probe = Some(Default::default());
+                cx.notify();
+                eprintln!("[iris/control] perf-start ok");
+            }
+            "perf-json" => match &self.render_probe {
+                Some(probe) => eprintln!("[iris/control] perf {}", probe.borrow().json()),
+                None => eprintln!("[iris/control] perf null"),
+            },
             "snap" => match platform::snapshot_window(window, Path::new(arg)) {
                 Ok(()) => eprintln!("[iris/control] snap {arg} ok"),
                 Err(e) => eprintln!("[iris/control] snap failed: {e:#}"),
@@ -679,6 +740,22 @@ mod tests {
         parse_window_frame,
     };
     use crate::theme::ThemeTokens;
+
+    #[test]
+    fn render_probe_stops_requesting_frames_but_tracks_texture_retirement() {
+        let mut probe = super::RenderProbe::default();
+        let start = std::time::Instant::now();
+        for index in 0..=180 {
+            let now = start + std::time::Duration::from_millis(index * 16);
+            assert_eq!(probe.sample(now, 3, 0), index < 180);
+        }
+        assert!(!probe.sample(start + std::time::Duration::from_secs(4), 1, 2));
+        probe.drop_result(true);
+        probe.drop_result(false);
+        assert_eq!(probe.intervals_us, vec![16000; 180]);
+        assert_eq!((probe.live, probe.peak), (1, 3));
+        assert_eq!((probe.retired, probe.dropped, probe.errors), (2, 1, 1));
+    }
 
     #[test]
     fn debug_theme_and_style_parsers_normalize_harness_arguments() {

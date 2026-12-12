@@ -94,6 +94,8 @@ pub(in crate::ui) struct WindowShell {
     pub(in crate::ui) window_id: u64,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pause_dispatches: u64,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    render_probe: Option<std::rc::Rc<std::cell::RefCell<debug_cmd::RenderProbe>>>,
     pub(in crate::ui) app: AppModel,
     window_handle: AnyWindowHandle,
     focus: FocusHandle,
@@ -346,6 +348,8 @@ impl WindowShell {
             window_id,
             #[cfg(any(debug_assertions, feature = "devtools"))]
             pause_dispatches: 0,
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            render_probe: None,
             app,
             window_handle,
             focus,
@@ -1158,12 +1162,27 @@ impl Render for IrisWindow {
             &shell.catalog_ui.thumbs,
             &shell.plugin_ui.inline_svgs,
         );
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        if let Some(probe) = &shell.render_probe
+            && probe
+                .borrow_mut()
+                .sample(Instant::now(), self.presented_images.len(), retired.len())
+        {
+            window.request_animation_frame();
+        }
         if !retired.is_empty() {
             // Schedule from the replacement render. An eviction callback can
             // run before GPUI has stopped replaying the previous scene.
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            let probe = shell.render_probe.clone();
             window.on_next_frame(move |window, _| {
                 for image in retired {
-                    if let Err(err) = window.drop_image(image) {
+                    let result = window.drop_image(image);
+                    #[cfg(any(debug_assertions, feature = "devtools"))]
+                    if let Some(probe) = &probe {
+                        probe.borrow_mut().drop_result(result.is_ok());
+                    }
+                    if let Err(err) = result {
                         log::warn!("could not retire image texture: {err:#}");
                     }
                 }

@@ -1098,6 +1098,11 @@ pub(super) struct PresentedImages {
 }
 
 impl PresentedImages {
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) fn len(&self) -> usize {
+        self.images.len()
+    }
+
     pub(super) fn take_retired(
         &mut self,
         video: &VideoPreviewUiState,
