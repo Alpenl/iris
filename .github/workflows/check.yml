@@ -385,12 +385,19 @@ jobs:
         timeout-minutes: 15
         run: cargo test --locked --workspace --future-incompat-report
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
+        id: plugin_runtime
         run: python3 -B scripts/run-plugin-v2-ci.py
         env:
           IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}/verified-official-plugins
           IRIS_V2_PREBUILT_FIXTURES: ${{ runner.temp }}/v2-wasm-fixtures
           IRIS_V2_REUSE_WORKSPACE_TESTS: '1'
           IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD: ${{ (matrix.runner == 'macos-15-intel' || needs.changes.outputs.official_plugins_changed != 'true') && '1' || '0' }}
+      - name: Report acceptance coverage for this build
+        if: ${{ !cancelled() && (steps.plugin_runtime.outcome == 'success' || steps.plugin_runtime.outcome == 'failure') }}
+        env:
+          IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}/verified-official-plugins
+          IRIS_V2_PREBUILT_FIXTURES: ${{ runner.temp }}/v2-wasm-fixtures
+        run: python3 -B scripts/dev.py report --require-plugins --github-summary --format json --output target/v2-ci/acceptance.json
       - name: Upload verified plugin runtime and ignored test inventory
         if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -401,6 +408,7 @@ jobs:
             target/v2-ci/jit-smoke.evidence.json
             target/v2-ci/ignored-tests.json
             target/v2-ci/ignored-tests.evidence.json
+            target/v2-ci/acceptance.json
           if-no-files-found: error
           retention-days: 7
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner != 'macos-15-intel'
@@ -555,12 +563,19 @@ jobs:
         timeout-minutes: 20
         run: cargo test --locked --workspace --future-incompat-report
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
+        id: plugin_runtime
         run: python -B scripts/run-plugin-v2-ci.py
         env:
           IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}\verified-official-plugins
           IRIS_V2_PREBUILT_FIXTURES: ${{ runner.temp }}\v2-wasm-fixtures
           IRIS_V2_REUSE_WORKSPACE_TESTS: '1'
           IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD: ${{ needs.changes.outputs.official_plugins_changed != 'true' && '1' || '0' }}
+      - name: Report acceptance coverage for this build
+        if: ${{ !cancelled() && (steps.plugin_runtime.outcome == 'success' || steps.plugin_runtime.outcome == 'failure') }}
+        env:
+          IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}\verified-official-plugins
+          IRIS_V2_PREBUILT_FIXTURES: ${{ runner.temp }}\v2-wasm-fixtures
+        run: python -B scripts/dev.py report --require-plugins --github-summary --format json --output target/v2-ci/acceptance.json
       - name: Upload verified plugin runtime and ignored test inventory
         if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -571,6 +586,7 @@ jobs:
             target/v2-ci/jit-smoke.evidence.json
             target/v2-ci/ignored-tests.json
             target/v2-ci/ignored-tests.evidence.json
+            target/v2-ci/acceptance.json
           if-no-files-found: error
           retention-days: 7
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
