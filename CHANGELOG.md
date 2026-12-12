@@ -6,6 +6,13 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- On macOS, the always-on-top button now matches the three native window buttons in size, position and shading. A pinned window keeps the pin symbol visible instead of drawing a ring.
+- On Windows, the always-on-top button now matches the minimize, maximize and close buttons in size, hover and inactive dimming, in both standard and frameless windows. A pinned window shows a filled pin instead of an accent-colored box or underline.
+
 ## [v0.0.35] — 2026-12-12
 
 ### Queues and privacy
