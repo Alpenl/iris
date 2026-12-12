@@ -95,7 +95,10 @@ def card(s, layout):
 
 
 def failed(s, index, previous):
+    # While preparing B, its pending index and generation can coexist with
+    # the failed-photo flag retained from A. Wait for B to finish as well.
     return wait(lambda: interaction(s), lambda r: r["photo_generation"] > previous
+                and r["photo_stage"] == "failed"
                 and r["photo_target_index"] == index and r["photo_open_failed"]
                 and not r["media_ready"] and r["photo_ready_index"] is None,
                 f"unreadable selection #{index}", timeout=12)

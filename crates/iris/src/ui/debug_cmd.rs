@@ -548,10 +548,11 @@ impl WindowShell {
                     return;
                 }
                 eprintln!(
-                    r#"[iris/control] photo-transfer {{"debug":{},"active":{},"focus":"{}","copy":{},"export":{}}}"#,
+                    r#"[iris/control] photo-transfer {{"debug":{},"active":{},"focus":"{}","rendered_menu":{},"copy":{},"export":{}}}"#,
                     cfg!(debug_assertions),
                     window.is_window_active(),
                     self.focused_transfer_action(window, cx),
+                    self.chrome.render.context_menu_scene.get(),
                     self.can_copy_photo(),
                     self.can_export_photos()
                 );

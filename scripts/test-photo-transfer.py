@@ -68,16 +68,23 @@ def controls(session):
 def menu(session, name):
     """Wait for actual dispatch on Windows and confirm focus before every Enter."""
     size = session.query_ui_json()["window"]
-    check(controls(session)["focus"] == "closed", "previous context menu is still open")
-    reply(session, f"right-click {size['w'] * .56:.1f} {size['h'] * .43:.1f}")
-    wait(lambda: controls(session)["focus"], lambda item: item != "closed", "context menu")
+    def closed(row):
+        return row["focus"] == "closed" and row["rendered_menu"] is False
+
+    check(closed(controls(session)), "previous context menu is still open")
+    result = reply(session, f"right-click {size['w'] * .56:.1f} {size['h'] * .43:.1f}")
+    check(result != "failed", "context menu click not delivered")
+    wait(lambda: controls(session), lambda row: row["focus"] != "closed" and row["rendered_menu"] is True,
+         "context menu hit targets")
     key(session, "home")
     for _ in range(16):
         row = controls(session)
         check(row["active"] and row["focus"] not in ("closed", "none"), "missing menu focus")
         if row["focus"] == name:
             key(session, "enter")
-            wait(lambda: controls(session)["focus"], lambda item: item == "closed", "menu activation")
+            # A rejected copy can finish before the previous hit targets
+            # disappear. Do not send the next click into the old menu.
+            wait(lambda: controls(session), closed, "context menu dismissal")
             return
         key(session, "down")
     raise AssertionError(f"missing {name} action")
@@ -191,7 +198,7 @@ def exercise(session, board, root, inputs, release):
     replacement.replace(stale)
     before = board.revision()
     menu(session, "image")
-    toast(session, "Copy failed")
+    toast(session, "Copy failed. Check the original photo.")
     data["replacement_blocked"] = board.revision() == before
     export_only((stable, stable.name))
     data["copied"], data["renamed"], data["failed"] = map(list, zip(*reports, strict=True))

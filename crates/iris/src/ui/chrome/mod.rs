@@ -478,6 +478,8 @@ pub(in crate::ui) struct RenderThrottleState {
     /// This records the scene decision, not a presentation acknowledgment.
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) viewport_scene: Cell<Option<(u64, bool)>>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) context_menu_scene: Cell<bool>,
 }
 
 impl RenderThrottleState {
@@ -492,6 +494,8 @@ impl RenderThrottleState {
             still_scheduled: Cell::new(false),
             #[cfg(any(debug_assertions, feature = "devtools"))]
             viewport_scene: Cell::new(None),
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            context_menu_scene: Cell::new(false),
         }
     }
 

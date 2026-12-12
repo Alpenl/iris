@@ -1441,6 +1441,13 @@ impl Render for IrisWindow {
         let dir_side = m.settings().directory_side;
         let popover = m.overlays.popover;
         let context_menu = m.overlays.context_menu.clone();
+        // The next pointer dispatch hit-tests the last rendered scene, which
+        // can briefly differ from the model after keyboard activation.
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        m.chrome
+            .render
+            .context_menu_scene
+            .set(context_menu.is_some());
         let settings_open = m.overlays.settings_open;
         let palette_open = m.overlays.palette_open;
 

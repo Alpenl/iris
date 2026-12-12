@@ -30,6 +30,16 @@ def observations():
 
 
 class ReadingReceipt(unittest.TestCase):
+    def test_pending_index_does_not_inherit_a_previous_failure(self):
+        failed = reader["failed"]
+        prior = dict(photo_generation=2, photo_target_index=0, photo_open_failed=True,
+                     photo_stage="failed", media_ready=False, photo_ready_index=None)
+        pending = dict(prior, photo_generation=3, photo_target_index=1, photo_stage="loading")
+        committed = dict(pending, photo_generation=4, photo_stage="failed")
+        states = iter((prior, pending, committed))
+        with patch.dict(failed.__globals__, interaction=lambda _: next(states)):
+            self.assertIs(failed(None, 1, 2), committed)
+
     def test_platform_and_pixel_oracles(self):
         verify = reader["verify_observations"]
         good = observations()

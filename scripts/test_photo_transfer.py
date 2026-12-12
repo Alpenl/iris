@@ -30,6 +30,24 @@ def png(pixels=EXPECTED, mode=0, extra=b""):
 
 
 class PhotoTransferTests(unittest.TestCase):
+    def test_keyboard_activation_waits_for_the_menu_hit_targets_to_change(self):
+        menu = SCRIPT["menu"]
+        closed = dict(active=True, focus="closed", rendered_menu=False)
+        showing = dict(closed, focus="none", rendered_menu=True)
+        rows = iter([closed, dict(showing, rendered_menu=False), showing,
+                     dict(showing, focus="export"), dict(closed, rendered_menu=True), closed])
+        actions = []
+
+        class Session:
+            def query_ui_json(self):
+                return {"window": {"w": 1000, "h": 750}}
+
+        with patch.dict(menu.__globals__, controls=lambda _: next(rows), reply=lambda *_: "ok",
+                        key=lambda _, k: actions.append(k)):
+            menu(Session(), "export")
+        self.assertEqual(actions, ["home", "enter"])
+        self.assertIsNone(next(rows, None))
+
     def test_require_desktop_opt_in_and_hosted_windows(self):
         env = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted", "RUNNER_OS": "Windows"}
         self.assertFalse(authorized_desktop(False, "darwin", {}))
