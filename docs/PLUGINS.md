@@ -101,6 +101,12 @@ python -B scripts/test-plugin-v2-examples.py --release   # 默认即为 --releas
 
 插件可无需额外权限发送 `HostCommand::Log { level, message }`，由宿主统一 20 条/秒限流、脱敏后写入结构化日志及每插件 64 条诊断环形缓冲（超限丢弃记入 `dropped_logs`），与 `GuestError`、命令校验失败、Wasm trap 和实时 `Ledger` 配额一并呈现在插件诊断抽屉中。
 
+### 升级插件接口前如何检查兼容性
+
+`api_version`、协议与 ABI、`min_iris_version`、插件自己的发布版本分别检查。仓库索引满足最低应用版本时，宿主仍要验证接口兼容、权限和事件订阅。遇到不支持的接口，在加载 Wasm 前指出需要更新的是插件还是 Iris。版本缺失的旧清单按现有迁移规则处理。
+
+`iris-plugin-host` 的 `released_guides_api_0_0_1` 回归固定了 `v0.0.27` 发布的 Guides 包和摘要。只要当前内嵌包与它逐字节相同就复用。将来更新内嵌包时，保留该发布归档作为独立测试夹具，分别验证旧包的实际装载结果和新包的审核结果。如果要改变兼容范围，同步更新迁移说明与测试预期。已发布的 API 和 SDK 需要先升版本，再更新官方包与摘要。
+
 ## 3. 运行时、ABI 与异步生命周期
 
 每个安装身份共享一个 ControlStore；进程级 `WindowManager` 持有共享 `Arc<PluginHost>`，支持最多 `MAX_PLUGIN_WINDOWS = 4` 个并发插件窗口会话（第 5 个及以上窗口优雅降级为原生播放、不打开新插件会话），线协议按单调递增的 `window: Id` 会话纪元令牌与 `WindowOpened`/`WindowClosed` 事件隔离多窗及关窗重开。每路需要 Guest 读取的播放会话有独立 StreamStore，共享已编译 Module；目录或配置等待不占播放 Store。
@@ -150,7 +156,7 @@ iris --check-plugin-runtime
 
 ### 工具栏实窗验证
 
-实窗脚本从 `ui_json.bounds.dock.w` 读取已考虑侧栏和浮动边距的底栏宽度，按 `ui_size` 独立换算，Small、Standard、Large、XLarge 的比例依次为 12/12、13/12、15/12、17/12。脚本同时核对宿主报告的 `layout_scale`。例如底栏宽 1440 且界面为 XLarge，归一化后约为 1016，最多显示两枚按钮。
+运行方法见[实窗交互测试](TESTING.md#键盘工具栏和跨窗口预览)。实窗脚本从 `ui_json.bounds.dock.w` 读取已考虑侧栏和浮动边距的底栏宽度，按 `ui_size` 独立换算，Small、Standard、Large、XLarge 的比例依次为 12/12、13/12、15/12、17/12。脚本同时核对宿主报告的 `layout_scale`。例如底栏宽 1440 且界面为 XLarge，归一化后约为 1016，最多显示两枚按钮。
 
 `plugins.toolbar_total` 是符合显示条件的按钮总数，`toolbar_inline` 表示底栏是否开放内联槽位，`toolbar_visible` 是布局预计显示的数量。底栏隐藏或整组移入「更多」时预计数量为零。调试构建及 `devtools` 构建另外记录当帧的 `toolbar_buttons`、`toolbar_overflow_buttons` 和 `bounds.plugin_overflow`。两组按钮分别属于底栏和已打开的 `+N` 浮层，包含 `plugin_id`、`id`、`action_id` 和裁剪后的 `bounds`。验证交互时点击矩形中心并检查插件响应，几何测量本身无法证明点击生效。
 

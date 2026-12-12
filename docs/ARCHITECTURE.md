@@ -60,6 +60,19 @@ crates/
 - `crates/iris/src/platform/{mod.rs,macos/{mod,imageio}.rs,windows.rs}`：按 OS 拆分的原生系统桥接——自实现窗口拖动、窗口置顶、播放期防休眠 `SleepPreventer`、双指捏合缩放 `PinchMonitor`（macOS 触控板 `NSEvent` / Windows `WM_GESTURE` `GID_ZOOM` 安全子类化）、媒体键与系统播放中心桥接 `MediaKeyBridge`（macOS `MediaPlayer.framework` / Windows WinRT `SystemMediaTransportControls`，Windows 统一使用 `windows 0.61` 绑定）、默认截图目录与照片内存缩略图解码 `decode_thumbnail`。
 - `crates/iris/src/debug.rs`：调试控制管道（`IRIS_CONTROL`），见第 8 节。
 
+### 一次设置修改从哪里生效
+
+1. `WorkbenchController.settings` 是本窗当前值，`PresetRuntime` 保存个人基线、预设覆盖和 `settings.conf` 的写入状态。用户编辑某个预设字段时，只有实际修改的字段脱离预设。重试保存、关窗和备份导出都从个人基线出发。
+2. 在本窗接受修改时取得 `WorkbenchSyncSnapshot`。接收方保留本窗的音量、速度、置顶和几何信息，同步有效值与预设运行时。接收不会再次写盘或广播。发送方在延迟派发前关闭也不会丢失已取得的快照。
+3. 普通保存遇到 I/O 失败时，本次修改仍生效。设置页显示重试入口，后续修改和退出也会重试。读取失败、未知配置无法无损写回或导入后无法还原原件时，保护受影响的文件。编辑成功与写盘成功分别判断。
+4. 备份导入先验证内容和目标，按设置、快捷键、书签、预设的顺序写入，全部成功才切换内存状态。失败时逆序恢复原始字节和原来的缺失状态。如果发现其他写入，保留当前文件并列出未恢复的项目。每个文件单独原子替换，进程崩溃、断电或外部进程并发写入时没有跨文件事务保证。
+
+### 隐私切换与图片资源
+
+- 隐私模式的两个切换方向都要让旧预览失效。本地开关、备份导入和接收其他窗口的设置共用同一清理入口。隐私模式仍可以为当前媒体生成新预览。清除历史只在最近记录成功清空后通知其他窗口丢弃旧的待写记录和本窗预览，保留书签和播放进度。
+- 视频工作线程负责解码和有界队列。取任务和交付结果在同一把锁内核对请求代次，解码在锁外。换片只使悬停请求失效，保留目录封面工作。隐私切换或清空历史使两类请求都失效，并允许同一地址立即重新请求。过期的成功、失败和延迟批次都不能改变新请求的结果。
+- `VideoPreviewUiState`、`ThumbCache` 和 `InlineSvgCache` 分别持有视频预览、照片缩略图和插件 SVG。`IrisWindow` 按图像 ID 对上次和本次使用的缓存取差集。替代画面绘制后，下一帧仅在所属窗口调用一次 `Window::drop_image`。同一图像还用于最近预览、封面或相片列表时继续保留。插件重载后，迟到的旧回调不能移除同键的新请求。缓存项数、图集纹理和进程物理内存是三种不同的测量。
+
 ### 播放器加载、切换与挂载状态机
 
 `PlayerMachine` 将会话状态建模为显式变体，任何带有过期 `playlist_entry_id` 的底层事件在入口处即被丢弃，无法污染新媒体的生命周期或误消费待挂载轨道：
@@ -260,7 +273,7 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 
 ## 8. 调试控制管道
 
-`crates/iris/src/{debug.rs,ui/debug_cmd.rs,ui/window_manager.rs}`与 `crates/iris-app/src/model/debug.rs`：仅在 debug 或显式 `--features devtools` 构建中编译启用（普通 `--release` 构建彻底剥离），`IRIS_CONTROL` 由应用级 `WindowManager` 持有单条监听（`ControlPipe` 上限 1），指向本地流端点（macOS Unix socket、Windows `\\.\pipe\iris-...`）。除支持全局窗口管理指令 `windows`、`new-window [path]`、`focus-window <ix>`、`open-external <path>` 外，其余 `key`、`move`、`click`、`snap`、`resize`、`open`、`sidebar`、`filter`、`state`、`ui`、`ui_json`、`set_theme`、`set_chrome_style`、`get`、`mpv`、`sim_device_reset`、`plugin_dev_open`、`plugin_reload`、`quit` 均路由至当前 MRU 焦点窗口。客户端为 `scripts/control-client.py`（实窗外观与插件 UI 回归可由 `scripts/plugin-ui-harness.py` 驱动，插件热重载也可由 `scripts/iris-plugin.py open|reload` 调用）；回复保留在 stderr，运行日志另外走 `log`。
+`crates/iris/src/{debug.rs,ui/debug_cmd.rs,ui/window_manager.rs}`与 `crates/iris-app/src/model/debug.rs`：仅在 debug 或显式 `--features devtools` 构建中编译启用（普通 `--release` 构建彻底剥离），`IRIS_CONTROL` 由应用级 `WindowManager` 持有单条监听（`ControlPipe` 上限 1），指向本地流端点（macOS Unix socket、Windows `\\.\pipe\iris-...`）。除支持全局窗口管理指令 `windows`、`new-window [path]`、`focus-window <ix>`、`open-external <path>` 外，其余 `key`、`move`、`click`、`snap`、`resize`、`open`、`sidebar`、`filter`、`state`、`ui`、`ui_json`、`interaction`、`set_theme`、`set_chrome_style`、`get`、`mpv`、`sim_device_reset`、`plugin_dev_open`、`plugin_reload`、`quit` 均路由至当前 MRU 焦点窗口。客户端为 `scripts/control-client.py`（实窗外观与插件 UI 回归可由 `scripts/plugin-ui-harness.py` 驱动，插件热重载也可由 `scripts/iris-plugin.py open|reload` 调用）；回复保留在 stderr，运行日志另外走 `log`。
 
 - 合成鼠标事件必须在 GPUI update 之外发出：macOS 发送 NSEvent，Windows 发送原生窗口消息，均经 GPUI 正常命中测试。
 - `snap`：macOS 用 `CGWindowListCreateImage`；Windows 捕获窗口占据的可见桌面区域，不能用于被遮挡窗口的自动像素对比。
