@@ -414,11 +414,16 @@ pub(super) fn render(
         .child(div().flex_1())
         .when(can_filter, |d| {
             d.child(
-                bordered_button(
+                super::plugin_runtime::annotations::photo_button(
+                    m,
                     "gallery-filter",
-                    loc.pick("筛选", "Filter"),
-                    grid.filters || filter_active,
-                    t,
+                    0,
+                    bordered_button(
+                        "gallery-filter",
+                        loc.pick("筛选", "Filter"),
+                        grid.filters || filter_active,
+                        t,
+                    ),
                 )
                 .on_click(model_listener(model, |this, _, _, cx| {
                     let filters = &mut this.catalog_ui.gallery.filters;

@@ -272,7 +272,7 @@ impl WindowShell {
 
 /// Report only visible pieces of real controls. A clipped or offscreen control
 /// cannot be clicked by the window harness.
-fn photo_button(
+pub(in crate::ui) fn photo_button(
     m: &WindowShell,
     kind: &'static str,
     index: usize,
