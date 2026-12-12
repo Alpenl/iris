@@ -64,7 +64,7 @@ impl WindowShell {
         let now_hidden = self.effective_shell_config().titlebar == TitlebarMode::Hidden;
         let entered_hidden = !self.chrome.last_titlebar_hidden && now_hidden;
         self.chrome.last_titlebar_hidden = now_hidden;
-        if entered_hidden && !self.chrome.shown_minimal_sidebar_hint {
+        if entered_hidden && !self.chrome.shown_minimal_sidebar_hint && !self.sidebar_is_visible() {
             self.chrome.shown_minimal_sidebar_hint = true;
             let loc = self.ui_locale();
             let key = self.key_hint("toggle_directory");
@@ -160,7 +160,11 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        let was_private = self.settings().privacy_mode;
         let changes = self.app.apply_workbench_sync_snapshot(snap);
+        if was_private != self.settings().privacy_mode {
+            self.video_preview.clear_caches();
+        }
         if changes.theme_changed {
             self.sync_theme_tokens(cx);
             if self.auto_hide_chrome_active() && self.dock_is_visible() {
@@ -308,9 +312,11 @@ impl WindowShell {
         self.overlays.close_app_menu();
         let wb = self.app.set_privacy_mode(enabled);
         let changed = wb.changed;
+        if changed {
+            self.video_preview.clear_caches();
+        }
         if enabled {
             self.catalog_ui.hovered_recent_row = None;
-            self.video_preview.clear_caches();
             platform::clear_os_recent_documents();
         }
         self.apply_workbench_changes(wb, window, cx);

@@ -206,16 +206,6 @@ impl<S> AppModel<S> {
         self.workbench.set_window_layout(frame, style)
     }
 
-    /// Updates persisted `settings.privacy_mode` cleanly.
-    pub fn set_privacy_mode(&mut self, enabled: bool) -> WorkbenchDomainChanges {
-        self.workbench.set_privacy_mode(enabled)
-    }
-
-    /// Toggles persisted `settings.privacy_mode` and returns `(enabled, changes)`.
-    pub fn toggle_privacy_mode(&mut self) -> (bool, WorkbenchDomainChanges) {
-        self.workbench.toggle_privacy_mode()
-    }
-
     /// Validates and selects `theme_id` (built-in or `"plugin:<id>"`).
     ///
     /// Propagates `Err(ThemeSelectError { code: ErrorCode::Denied, .. })` when a plugin lacks
@@ -396,6 +386,33 @@ impl<S> AppModel<S> {
 }
 
 impl<S: SessionPort> AppModel<S> {
+    /// Identifies the privacy interval of an asynchronous file picker or import.
+    pub fn privacy_epoch(&self) -> u64 {
+        self.privacy_epoch
+    }
+
+    pub(super) fn sync_privacy(&mut self) {
+        if self
+            .catalog
+            .sync_queue_privacy(self.workbench.settings.privacy_mode)
+        {
+            self.privacy_epoch = self.privacy_epoch.wrapping_add(1);
+            self.queue_stop_after_current = false;
+            self.cancel_in_flight_media_loads();
+        }
+    }
+
+    pub fn set_privacy_mode(&mut self, enabled: bool) -> WorkbenchDomainChanges {
+        let changes = self.workbench.set_privacy_mode(enabled);
+        self.sync_privacy();
+        changes
+    }
+
+    pub fn toggle_privacy_mode(&mut self) -> (bool, WorkbenchDomainChanges) {
+        let enabled = !self.workbench.settings.privacy_mode;
+        (enabled, self.set_privacy_mode(enabled))
+    }
+
     pub fn set_on_eof(&mut self, val: OnEof) -> WorkbenchDomainChanges {
         if !val.is_loop_file() {
             self.last_non_loop_on_eof = val;
@@ -516,6 +533,7 @@ impl<S: SessionPort> AppModel<S> {
         )?;
         let mut plugin_outcome = PluginBatchOutcome::default();
         if outcome.settings_changed {
+            self.sync_privacy();
             if let Some(old_pid) = iris_core::preset::parse_plugin_preset_id(&prev_active_preset) {
                 let old_pid = old_pid.to_owned();
                 let out = self

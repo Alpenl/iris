@@ -57,6 +57,7 @@ pub struct AppModel<S = Session> {
     pub(crate) active_locale: UiLocale,
     pub(crate) last_non_loop_on_eof: OnEof,
     pub(crate) queue_stop_after_current: bool,
+    privacy_epoch: u64,
 }
 
 impl AppModel<Session> {
@@ -154,10 +155,11 @@ impl<S> AppModel<S> {
     /// and headless unit/contract tests).
     pub fn from_parts(
         playback: PlaybackOrchestrator<S>,
-        catalog: CatalogController,
+        mut catalog: CatalogController,
         plugins: PluginController,
         workbench: WorkbenchController,
     ) -> Self {
+        catalog.sync_queue_privacy(workbench.settings.privacy_mode);
         let last_non_loop_on_eof = if workbench.settings.on_eof.is_loop_file() {
             OnEof::Pause
         } else {
@@ -173,6 +175,7 @@ impl<S> AppModel<S> {
             active_locale: UiLocale::default(),
             last_non_loop_on_eof,
             queue_stop_after_current: false,
+            privacy_epoch: 0,
         }
     }
 
@@ -399,6 +402,7 @@ impl<S: SessionPort> AppModel<S> {
         snap: &WorkbenchSyncSnapshot,
     ) -> WorkbenchDomainChanges {
         let changes = self.workbench.apply_sync_snapshot(snap);
+        self.sync_privacy();
         if changes.locale_changed {
             let loc = self.ui_locale(self.system_locale_tag.as_deref());
             self.sync_resolved_locale(loc);
