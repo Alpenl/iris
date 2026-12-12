@@ -633,10 +633,10 @@ impl WindowShell {
         let frame = self.photos.current.as_ref().filter(|_| native);
         let stage = if self.media_load_pending() || session.photo_decode_pending() {
             "loading"
+        } else if self.photo_open_failed() {
+            "failed"
         } else if session.kind() != Some(Kind::Photo) {
             "idle"
-        } else if session.is_failed() {
-            "failed"
         } else if let Some(frame) = frame {
             if frame.pixels.embedded_preview() {
                 "preview"

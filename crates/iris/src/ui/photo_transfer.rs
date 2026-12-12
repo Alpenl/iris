@@ -90,6 +90,17 @@ impl WindowShell {
             && self.photo_ready()
     }
 
+    pub(super) fn can_copy_photo_pixels(&self) -> bool {
+        self.can_copy_photo()
+            && (!self
+                .playback_view()
+                .current()
+                .is_some_and(iris_core::photo::is_preview_format)
+                || self.photo_plane().is_some_and(|plane| {
+                    plane.pixels.size == plane.pixels.source && !plane.pixels.embedded_preview()
+                }))
+    }
+
     pub(super) fn copy_photo(
         &mut self,
         kind: CopyPhoto,
@@ -97,7 +108,10 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let loc = self.ui_locale();
-        if !window.is_window_active() || !self.can_copy_photo() {
+        if !window.is_window_active()
+            || !self.can_copy_photo()
+            || (matches!(kind, CopyPhoto::Image) && !self.can_copy_photo_pixels())
+        {
             return;
         }
         let Some((path, version)) = self.local_photo_identity() else {
@@ -181,7 +195,7 @@ impl WindowShell {
 
     pub(super) fn save_native_screenshot(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let loc = self.ui_locale();
-        if !self.can_copy_photo() || self.photos.comparing() {
+        if !self.can_copy_photo_pixels() || self.photos.comparing() {
             self.show_error_toast(
                 loc.pick("当前图片无法截图", "Screenshot unavailable for this photo"),
                 cx,

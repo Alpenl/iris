@@ -382,7 +382,12 @@ impl Session {
             // A thumbnail IFD or an unsupported RAW plane must not be
             // mistaken for a successful open by an unrelated mpv decoder.
             Some(path) if crate::photo::is_preview_format(&path) => {
-                return Err(anyhow!("no verified photo preview available"));
+                return Err(anyhow!("no verified photo preview available").context(
+                    UnreadablePhoto {
+                        path,
+                        directory: dir,
+                    },
+                ));
             }
             Some(path) => self.load(&path, kind, photo, resume, true)?,
             None => self.stop()?,

@@ -609,6 +609,9 @@ fn viewport_context_entries(
                 CopyPhoto::File,
             ),
         ] {
+            if matches!(action, CopyPhoto::Image) && !m.can_copy_photo_pixels() {
+                continue;
+            }
             out.push(ContextEntry::item(
                 id,
                 Some(icon),
@@ -696,7 +699,7 @@ fn viewport_context_entries(
             && !m.photo_animated()
             && !m.photos.comparing()
             && !m.photo_open_failed()
-            && (session.native_photo_rotation().is_none() || m.can_copy_photo()))
+            && (session.native_photo_rotation().is_none() || m.can_copy_photo_pixels()))
     {
         out.push(ContextEntry::item(
             "cm-vp-shot",

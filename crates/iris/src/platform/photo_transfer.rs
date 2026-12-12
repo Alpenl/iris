@@ -120,9 +120,15 @@ pub(crate) fn pixels(
     view: OrientationTransform,
     cancelled: &AtomicBool,
 ) -> Option<RgbaImage> {
-    let mut image = if let Some(full) = full.filter(|p| p.size == p.source) {
+    let mut image = if let Some(full) = full.filter(|p| p.size == p.source && !p.embedded_preview())
+    {
         native::native_rgba(full)?
     } else {
+        // General-purpose decoders can silently return a thumbnail IFD for RAW.
+        // Never substitute one for a verified full-size surface.
+        if iris_core::photo::is_preview_format(source.path()) {
+            return None;
+        }
         let mut file = source.open().ok()?;
         let length = file.metadata().ok()?.len();
         if length > 256 << 20 {

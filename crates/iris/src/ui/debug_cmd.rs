@@ -636,7 +636,9 @@ impl WindowShell {
                     buckets,
                     thumbnails,
                     self.catalog_ui.thumbs.len(),
-                    if self.playback_view().kind() == Some(iris_core::library::Kind::Photo) {
+                    if self.photo_open_failed() {
+                        false
+                    } else if self.playback_view().kind() == Some(iris_core::library::Kind::Photo) {
                         self.photo_ready()
                     } else {
                         !self.media_load_pending()
