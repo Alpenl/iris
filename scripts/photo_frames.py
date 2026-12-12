@@ -125,8 +125,13 @@ def transform_steps(orientation):
 
 
 def layout_matches(colors, layout):
-    return all(math.dist(colors[angle], SWATCHES[key]) < 105
-               for angle, key in zip((0, 90, 270, 180), layout, strict=True))
+    # Leave room for color conversion, but an orange pixel in the overlap
+    # between the red and yellow tolerances cannot prove either orientation.
+    for angle, key in zip((0, 90, 270, 180), layout, strict=True):
+        matches = {name for name, rgb in SWATCHES.items() if math.dist(colors[angle], rgb) < 105}
+        if matches != {key}:
+            return False
+    return True
 
 
 def huge_samples(image, rect, window_width, source_size):

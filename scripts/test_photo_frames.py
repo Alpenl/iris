@@ -41,6 +41,12 @@ class OrientationTests(unittest.TestCase):
                 wrong = {**colors, 90: colors[270], 270: colors[90]}
                 self.assertFalse(frames.layout_matches(wrong, layout))
 
+    def test_ambiguous_red_and_yellow_corners_cannot_prove_either_orientation(self):
+        orange = (237, 126, 40)
+        colors = {0: orange, 90: frames.SWATCHES["G"], 270: frames.SWATCHES["B"], 180: orange}
+        for layout in ("RGBY", "YGBR"):
+            self.assertFalse(frames.layout_matches(colors, layout))
+
 
 class HugeTests(unittest.TestCase):
     # A 400x400 view at 2x, with chrome and side pane outside the picture.

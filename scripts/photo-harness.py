@@ -7,7 +7,7 @@ Run scripts/make-photo-test-media.sh first, except for the self-contained transf
 
 usage: python3 scripts/photo-harness.py [--repo DIR] [--bin PATH] OUTDIR TEST...
 tests:
-  probe  open one JPEG, print state and a few mpv properties
+  probe  verify a rendered JPEG and report the player state and mpv properties
   exif   JPEG orientation 1/3/6/8 and a HEIC with orientation 6
   transforms   EXIF 1-8, mirror and rotate in JPEG, PNG, WebP and TIFF (requires Pillow)
   heic   small HEIC and a 48 MP grid HEIC
@@ -241,18 +241,21 @@ try:
     iris.send("resize 1440 900")
     iris.wait_for("[iris/control] resize ")
 
-    if "probe" in TESTS:
-        print(iris.state())
-        f = os.path.join(MEDIA, "exif/exif-o1.jpg")
-        print("load", iris.open_and_wait(f))
-        time.sleep(0.4)
-        print(iris.state())
-        print(iris.snap(os.path.join(OUT, "probe.png")))
-        print(props(iris, ["current-vo", "video-params", "video-out-params", "gpu-api", "vo-configured"]))
-
-    if {"exif", "transforms", "heic", "icc", "huge"}.intersection(TESTS):
+    if {"probe", "exif", "transforms", "heic", "icc", "huge"}.intersection(TESTS):
         codec = runpy.run_path(os.path.join(_SCRIPT_DIR, "plugin-ui-harness.py"))
         load_image = codec["load_image_rgb"]
+
+    if "probe" in TESTS:
+        f = os.path.join(MEDIA, "exif/exif-o1.jpg")
+        load = iris.open_and_wait(f, width=3000)
+        if load is None:
+            raise RuntimeError(f"Could not load probe fixture {f}")
+        snap = os.path.join(OUT, "probe.png")
+        rect, width, colors = pattern_snapshot(
+            iris, snap, lambda colors: orientation_matches(colors, 0), size=(3000, 2000))
+        results["probe"] = dict(
+            load=load, state=iris.state(), rect=rect, window_width=width, snap=snap, quadrants=colors,
+            **props(iris, ["current-vo", "video-params", "video-out-params", "gpu-api", "vo-configured"]))
 
     if "exif" in TESTS:
         r = {}
