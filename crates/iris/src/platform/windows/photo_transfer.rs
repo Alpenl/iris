@@ -6,10 +6,12 @@ use std::ptr;
 
 use image::{DynamicImage, RgbaImage};
 use iris_core::settings::ScreenshotFormat;
-use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL};
+use windows_sys::Win32::Foundation::{
+    ERROR_SUCCESS, GetLastError, GlobalFree, HGLOBAL, SetLastError,
+};
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardSequenceNumber,
+    OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
@@ -154,14 +156,42 @@ impl ClipboardData {
     }
 }
 
+// A fresh Windows desktop can have sequence zero. Zero can also mean
+// access denied. Accept it only while holding the clipboard and observing
+// end-of-enumeration before the first format, never on a Win32 error.
+fn opened_revision() -> Option<u64> {
+    // SAFETY: both callers hold the clipboard. No data handles are read.
+    unsafe {
+        let sequence = GetClipboardSequenceNumber();
+        if sequence != 0 {
+            return Some(sequence.into());
+        }
+        SetLastError(ERROR_SUCCESS);
+        (EnumClipboardFormats(0) == 0 && GetLastError() == ERROR_SUCCESS).then_some(0)
+    }
+}
+
 pub(in crate::platform) fn revision(_target: &Target) -> Option<u64> {
-    // SAFETY: querying the sequence does not claim or read clipboard data.
-    let revision = unsafe { GetClipboardSequenceNumber() };
-    (revision != 0).then_some(revision.into())
+    // SAFETY: a null owner is sufficient for a read-only probe. Only
+    // publication with the actual window handle may empty the clipboard.
+    unsafe {
+        let sequence = GetClipboardSequenceNumber();
+        if sequence != 0 {
+            return Some(sequence.into());
+        }
+        if OpenClipboard(ptr::null_mut()) == 0 {
+            return None;
+        }
+        let revision = opened_revision();
+        if CloseClipboard() == 0 {
+            return None;
+        }
+        revision
+    }
 }
 
 pub(in crate::platform) fn publish(
-    target: &Target,
+    _target: &Target,
     expected: u64,
     window: &gpui::Window,
     content: ClipboardData,
@@ -175,7 +205,7 @@ pub(in crate::platform) fn publish(
         if OpenClipboard(owner.0) == 0 {
             return false;
         }
-        let ok = revision(target) == Some(expected)
+        let ok = opened_revision() == Some(expected)
             && EmptyClipboard() != 0
             && content
                 .0
