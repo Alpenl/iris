@@ -1,4 +1,4 @@
-use super::super::{WindowShell, state::BuiltinDialog, views::model_listener};
+use super::super::{WindowShell, actions::RatePhoto, state::BuiltinDialog, views::model_listener};
 use crate::{
     assets::Icon,
     theme::ThemeTokens,
@@ -51,7 +51,7 @@ const fn color_label_name(locale: UiLocale, color: ColorLabel) -> &'static str {
 }
 
 // These colors identify stored labels, independently of the active theme.
-fn label_swatch(color: ColorLabel) -> gpui::Rgba {
+pub(in crate::ui) fn label_swatch(color: ColorLabel) -> gpui::Rgba {
     gpui::rgb(match color {
         ColorLabel::Red => 0xE75654,
         ColorLabel::Orange => 0xEF913A,
@@ -81,6 +81,20 @@ pub(in crate::ui) fn unique_quick_marker_id(
 }
 
 impl WindowShell {
+    pub(in crate::ui) fn rate_photo(
+        &mut self,
+        action: &RatePhoto,
+        _: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let loc = self.ui_locale();
+        if self.playback_view().kind() != Some(Kind::Photo) {
+            self.show_toast(loc.pick("请先打开一张照片", "Open a photo first"), cx);
+        } else {
+            self.native_annotation(Some(StoreAnnotationEdit::Rating { rating: action.0 }), cx);
+        }
+    }
+
     pub(in crate::ui) fn next_quick_marker_id(&self, position_ms: u64) -> String {
         let existing = self
             .annotation_uri()
@@ -205,12 +219,16 @@ pub(in crate::ui) fn render_personal_annotations(
 ) -> Option<gpui::AnyElement> {
     let m = model.read(cx);
     let loc = m.ui_locale();
+    let photo = m.playback_view().kind() == Some(Kind::Photo);
+    if photo && (m.media_load_pending() || !m.app.can_access_photo_annotations()) {
+        return None;
+    }
+    let generation = m.playback().load_generation();
     let uri = m.annotation_uri()?;
     let empty = iris_core::store::Annotations::default();
     let value = m.catalog().store().annotations(&uri).unwrap_or(&empty);
     let current_rating = value.rating;
     let current_color = value.color;
-    let photo = m.playback_view().kind() == Some(Kind::Photo);
     let ratings = (0u8..=5).map(|rating| {
         let id = ("rating", rating as usize);
         let label = if rating == 0 && photo {
@@ -229,12 +247,20 @@ pub(in crate::ui) fn render_personal_annotations(
             } else {
                 Icon::Star
             };
-            compact_icon_button(id, glyph, filled, true, t).tooltip(tip(label, None))
+            let action = iris_core::keymap::PHOTO_RATING_ACTIONS[usize::from(rating)];
+            compact_icon_button(id, glyph, filled, true, t).tooltip(m.act_tip(label, action))
         } else {
             chip_button(id, label, current_rating == rating, t)
         };
-        button.on_click(model_listener(model, move |this, _, _, cx| {
-            this.native_annotation(Some(StoreAnnotationEdit::Rating { rating }), cx);
+        button.on_click(model_listener(model, move |this, _, window, cx| {
+            if this.playback().load_generation() != generation {
+                return;
+            }
+            if photo {
+                this.rate_photo(&RatePhoto(rating), window, cx);
+            } else {
+                this.native_annotation(Some(StoreAnnotationEdit::Rating { rating }), cx);
+            }
         }))
     });
     let colors = COLOR_LABELS.iter().copied().enumerate().map(|(i, color)| {
@@ -255,6 +281,9 @@ pub(in crate::ui) fn render_personal_annotations(
                 .tooltip(tip(loc.pick("清除色标", "Clear color label"), None))
         };
         button.on_click(model_listener(model, move |this, _, _, cx| {
+            if this.playback().load_generation() != generation {
+                return;
+            }
             this.native_annotation(Some(StoreAnnotationEdit::Color { color }), cx);
         }))
     });

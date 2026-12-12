@@ -524,7 +524,7 @@ impl WindowShell {
                         "\"palette_open\":{},\"palette_focus\":{},\"query_chars\":{},",
                         "\"pause_dispatches\":{},\"privacy\":{},\"save_pending\":{},",
                         "\"write_blocked\":{},\"preview_epoch\":{},\"hover_buckets\":{:?},",
-                        "\"video_thumbnails\":{},\"photo_thumbnails\":{},",
+                        "\"video_thumbnails\":{},\"photo_thumbnails\":{},\"media_ready\":{},",
                         "\"photo_zoom\":{},\"photo_zoom_label\":{},\"filmstrip\":{},\"slideshow\":{},",
                         "\"directory_covers\":[{}],\"retry_settings\":{},",
                         "\"painted_preview\":{},\"timeline\":{}}}"
@@ -542,6 +542,9 @@ impl WindowShell {
                     buckets,
                     thumbnails,
                     self.catalog_ui.thumbs.len(),
+                    !self.media_load_pending()
+                        && self.playback_view().state().loaded
+                        && !self.playback_view().is_failed(),
                     json_bounds(self.chrome.probes.anchor_photo_zoom.get()),
                     zoom_label,
                     json_bounds(self.chrome.probes.filmstrip_bounds.get()),

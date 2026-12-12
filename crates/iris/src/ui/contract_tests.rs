@@ -70,20 +70,21 @@ fn thumb_cache_enforces_concurrency_and_lru_eviction() {
     let first = cache.pop_next_batch();
     assert_eq!(first.len(), MAX_THUMB_CONCURRENT);
     assert!(cache.pop_next_batch().is_empty());
-    for (generation, p) in first {
-        cache.finish(generation, p, Some(dummy_img()));
+    for (job, p) in first {
+        cache.finish(job, p, Some(dummy_img()));
     }
     for p in &paths[3..MAX_THUMB_CACHE] {
         cache.enqueue_window(vec![p.clone()]);
-        for (generation, n) in cache.pop_next_batch() {
-            cache.finish(generation, n, Some(dummy_img()));
+        for (job, n) in cache.pop_next_batch() {
+            cache.finish(job, n, Some(dummy_img()));
         }
     }
-    cache.touch(&paths[0]);
+    cache.enqueue_window(vec![paths[0].clone()]);
+    assert!(cache.pop_next_batch().is_empty());
     for p in &paths[MAX_THUMB_CACHE..] {
         cache.enqueue_window(vec![p.clone()]);
-        for (generation, n) in cache.pop_next_batch() {
-            cache.finish(generation, n, Some(dummy_img()));
+        for (job, n) in cache.pop_next_batch() {
+            cache.finish(job, n, Some(dummy_img()));
         }
     }
     assert!(cache.get(&paths[0]).is_some());
@@ -91,18 +92,49 @@ fn thumb_cache_enforces_concurrency_and_lru_eviction() {
 }
 
 #[test]
-fn superseded_thumbnail_is_requeued_if_still_needed() {
+fn thumb_cache_reuses_the_same_request_across_consecutive_windows() {
     let mut cache = ThumbCache::default();
     let path = PathBuf::from("/p/a.jpg");
     cache.enqueue_window(vec![path.clone()]);
-    let (generation, pending) = cache.pop_next_batch().pop().unwrap();
+    let (job, pending) = cache.pop_next_batch().pop().unwrap();
     cache.enqueue_window(vec![path.clone()]);
     assert!(cache.pop_next_batch().is_empty());
-    assert!(!cache.finish(generation, pending, Some(dummy_img())));
-    assert!(cache.get(&path).is_none());
-    let (generation, pending) = cache.pop_next_batch().pop().unwrap();
-    assert!(cache.finish(generation, pending, Some(dummy_img())));
+    assert!(cache.finish(job, pending, Some(dummy_img())));
+    assert!(cache.pop_next_batch().is_empty());
     assert!(cache.get(&path).is_some());
+}
+
+#[test]
+fn photo_ratings_only_dispatch_in_an_unblocked_photo_viewport() {
+    use super::actions::{RatePhoto, runtime_bindings};
+    use super::viewport::build_viewport_key_context;
+    use gpui::Action;
+    use iris_core::keymap::{Keymap, KeymapScheme, PHOTO_RATING_ACTIONS};
+    use iris_core::library::Kind;
+
+    for &scheme in KeymapScheme::ALL {
+        let mut keymap = Keymap::default();
+        keymap.scheme = scheme;
+        let bindings = runtime_bindings(&keymap);
+        for (rating, id) in PHOTO_RATING_ACTIONS.iter().enumerate() {
+            let action = RatePhoto(rating as u8);
+            let binding = bindings
+                .iter()
+                .find(|b| action.partial_eq(b.action()))
+                .unwrap();
+            let matches = |blocked, popup, text, kind| {
+                let viewport = build_viewport_key_context(blocked, popup, text, kind, true);
+                binding.predicate().unwrap().depth_of(&[viewport]).is_some()
+            };
+            assert!(matches(false, false, false, Some(Kind::Photo)), "{id}");
+            assert!(!matches(true, false, false, Some(Kind::Photo)));
+            assert!(!matches(false, true, false, Some(Kind::Photo)));
+            assert!(!matches(false, false, true, Some(Kind::Photo)));
+            for kind in [None, Some(Kind::Audio), Some(Kind::Video)] {
+                assert!(!matches(false, false, false, kind), "{id} {kind:?}");
+            }
+        }
+    }
 }
 
 #[test]

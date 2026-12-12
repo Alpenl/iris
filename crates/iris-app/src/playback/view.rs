@@ -44,6 +44,12 @@ impl<'a, S: SessionPort> PlaybackView<'a, S> {
         self.session.is_failed()
     }
 
+    /// Preparation may have finished while the first frame is still decoding.
+    /// A failed photo will never deliver that frame.
+    pub fn photo_decode_pending(&self) -> bool {
+        self.kind() == Some(Kind::Photo) && !self.state().loaded && !self.is_failed()
+    }
+
     /// A failed source retains its media kind but no longer accepts transforms.
     pub fn can_rotate_or_flip(&self) -> bool {
         matches!(self.kind(), Some(Kind::Photo | Kind::Video)) && !self.is_failed()

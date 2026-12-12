@@ -9,6 +9,7 @@ use iris_api::v2::{
     enhance::{HeatRange, SkipRange},
 };
 use iris_base::net::http_client::HttpCancel;
+use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 use iris_core::store::{
     AnnotationEdit as StoreAnnotationEdit, AnnotationSnapshot, AnnotationTarget, Store,
@@ -40,14 +41,30 @@ pub fn can_seek_skip_range(
 
 #[derive(Default)]
 pub(super) struct AnnotationJobState {
-    pub cancel: HttpCancel,
-    pub busy: bool,
-    pub refresh_pending: bool,
+    active: Option<ActiveAnnotation>,
+    refresh_pending: bool,
+}
+
+struct ActiveAnnotation {
+    cancel: HttpCancel,
+    local_photo_edit: bool,
 }
 
 impl AnnotationJobState {
-    pub fn cancel_in_flight(&mut self) {
-        std::mem::take(&mut self.cancel).cancel();
+    pub fn cancel_in_flight(&self) {
+        if let Some(job) = &self.active {
+            job.cancel.cancel();
+        }
+    }
+
+    pub fn media_changed(&self) {
+        // A user edit already owns its local file URI. Navigating elsewhere
+        // cannot retarget it. Reads and media-scoped work still expire here.
+        if let Some(job) = &self.active
+            && !job.local_photo_edit
+        {
+            job.cancel.cancel();
+        }
     }
 
     pub fn begin(
@@ -65,7 +82,7 @@ impl AnnotationJobState {
         else {
             return Ok(None);
         };
-        if self.busy {
+        if self.active.is_some() {
             if edit.is_none() {
                 self.refresh_pending = true;
                 return Ok(None);
@@ -87,8 +104,19 @@ impl AnnotationJobState {
         })();
         match setup {
             Ok((target, host_job)) => {
-                self.busy = true;
-                let cancel = self.cancel.clone();
+                let cancel = HttpCancel::default();
+                self.active = Some(ActiveAnnotation {
+                    cancel: cancel.clone(),
+                    local_photo_edit: player.kind() == Some(Kind::Photo)
+                        && matches!(uri, MediaUri::Local(_))
+                        && matches!(
+                            edit,
+                            Some(
+                                StoreAnnotationEdit::Rating { .. }
+                                    | StoreAnnotationEdit::Color { .. }
+                            )
+                        ),
+                });
                 Ok(Some((target, uri, edit, cancel, host_job)))
             }
             Err(error) => {
@@ -113,7 +141,7 @@ impl AnnotationJobState {
         result: Result<AnnotationSnapshot, ErrorCode>,
         locale: iris_core::locale::UiLocale,
     ) -> (bool, PluginBatchOutcome) {
-        self.busy = false;
+        self.active = None;
         let mut out = PluginBatchOutcome::default();
         out.domain.annotations_changed = true;
         match result {
@@ -142,7 +170,7 @@ impl AnnotationJobState {
 
 impl Drop for AnnotationJobState {
     fn drop(&mut self) {
-        self.cancel.cancel();
+        self.cancel_in_flight();
     }
 }
 

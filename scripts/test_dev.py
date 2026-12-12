@@ -11,13 +11,20 @@ import sys
 import tempfile
 import tomllib
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 import acceptance_report as report  # noqa: E402
 import dev  # noqa: E402
 import run_evidence as evidence  # noqa: E402
+
+
+def libtest(*names, code=0):
+    log = f"running {len(names)} tests\n" + "".join(f"test {name} ... ok\n" for name in names)
+    log += (f"test result: ok. {len(names)} passed; 0 failed; 0 ignored; 0 measured; "
+            "1 filtered out; finished in 0.02s\n")
+    return subprocess.CompletedProcess([], code, log)
 
 
 class Commands(unittest.TestCase):
@@ -92,12 +99,6 @@ class Commands(unittest.TestCase):
             self.assertIn("scripts/check-project.py", run.call_args.args[0])
 
     def test_playback_rejects_empty_filters_partial_coverage_and_failing_processes(self):
-        def libtest(*names, code=0):
-            log = f"running {len(names)} tests\n" + "".join(f"test {name} ... ok\n" for name in names)
-            log += (f"test result: ok. {len(names)} passed; 0 failed; 0 ignored; 0 measured; "
-                    "1 filtered out; finished in 0.02s\n")
-            return subprocess.CompletedProcess([], code, log)
-
         core = libtest("player::machine::tests::coalesce", "store::folder_skip::tests::folder_skip_roundtrip")
         model = "model::tests::folder_skip_isolated"
         app = libtest("playback::tests::speed", "playback::tests::folder_skip_first", model)
@@ -117,6 +118,43 @@ class Commands(unittest.TestCase):
                     self.assertEqual(run.call_count, 3)
         with patch.object(subprocess, "run") as run:
             self.assertEqual(dev.main(["test", "playback", "--dry-run"]), 0)
+            run.assert_not_called()
+
+    def test_photo_requires_every_group_and_only_runs_rust_harnesses(self):
+        groups = [
+            ["photo::exif::tests::orientation", "geometry::tests::zoom",
+             "player::machine::tests::photo_load", "player::tests::photo_restart",
+             "keymap::tests::photo_rating_bindings", "keymap::tests::builtin_schemes_have_zero_conflicts_test"],
+            ["catalog::tests::photo_navigation", "catalog::tests::filmstrip_edges",
+             "catalog::photo_prefetch::tests::priority", "playback::slideshow::tests::toggle",
+             "playback::tests::photo_transform", "model::tests::photo_navigation_preserves_rating",
+             "plugins::tests::late_decode_cannot_claim_media_opened_during_the_next_prepare"],
+            ["ui::state::tests::filmstrip_clear", "ui::contract_tests::thumb_cache_lru",
+             "ui::contract_tests::photo_ratings", "ui::viewport::tests::photo_zoom",
+             "ui::viewport_cards::filmstrip_tests::label", "ui::info::tests::photo_format",
+             "ui::context_menu::tests::photo_menu"],
+        ]
+        outputs = [libtest(*group) for group in groups]
+        with patch.object(subprocess, "run", side_effect=outputs) as run:
+            self.assertEqual(dev.main(["test", "photo"]), 0)
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual([cmd[4:cmd.index("--")] for cmd in commands],
+                             [["iris-core", "--lib"], ["iris-app", "--lib"], ["iris", "--bin", "iris"]])
+            for cmd in commands:
+                self.assertEqual(cmd[:4], ["cargo", "test", "--locked", "-p"])
+                self.assertIn("--test-threads=1", cmd)
+                self.assertNotIn("--ignored", cmd)
+        for index, group in enumerate(groups):
+            for missing in group:
+                partial = libtest(*(name for name in group if name != missing))
+                with (self.subTest(missing=missing),
+                      patch.object(subprocess, "run", side_effect=outputs[:index] + [partial])):
+                    self.assertEqual(dev.main(["test", "photo"]), 1)
+        for result, expected in [(libtest(), 1), (libtest(code=101), 101)]:
+            with patch.object(subprocess, "run", return_value=result):
+                self.assertEqual(dev.main(["test", "photo"]), expected)
+        with patch.object(subprocess, "run") as run:
+            self.assertEqual(dev.main(["test", "photo", "--dry-run"]), 0)
             run.assert_not_called()
 
     def test_compare_delegates_exact_arguments_and_exit_status(self):
@@ -211,10 +249,37 @@ class Reports(unittest.TestCase):
             run.passed("folder-skips", raw, binary, fixtures)
         self.assertEqual(report.collect(self.target)["records"]["folder-skips"]["status"], "invalid")
 
+    def test_photo_rating_queues_navigation_before_waiting_and_checks_both_replies(self):
+        script = report.PHOTOS["queue_keys"]
+        rated = (0.0, "[iris/control] key 4 handled=true")
+        advanced = (0.1, "[iris/control] key right handled=true")
+        session = Mock()
+        session.wait_for.side_effect = [rated, advanced]
+        script(session, "4", "right")
+        self.assertEqual(session.mock_calls[:2], [call.send("key 4"), call.send("key right")])
+        self.assertEqual(session.wait_for.call_count, 2)
+        for replies in ([advanced, rated], [rated, (0.1, "[iris/control] key right handled=false")],
+                        [(0.0, "[iris/control] key 4 handled=false"), advanced]):
+            session.wait_for.side_effect = replies
+            with self.subTest(replies=replies), self.assertRaises(AssertionError):
+                script(session, "4", "right")
+
     def test_photo_report_compares_toolbar_to_mpv_and_does_not_grant_plugin_credit(self):
         path = self.target / "v2-contracts/photo-mode.json"
+        red, green, blue, yellow = [237, 38, 40], [40, 223, 76], [34, 59, 237], [237, 214, 40]
+        first = [red, green, blue, yellow]
+        second = [green, blue, yellow, red]
+        last = [blue, yellow, red, green]
         observed = dict(navigation=["03.png", "01.png", "02.mp4", "01.png", "03.png"],
-                        thumbnails=13, anchor_error_px=0.04, preview_height=8200)
+                        rating_navigation=["03.png", "01.png"],
+                        manual_to_next_ms=5170, ready_to_next_ms=5020,
+                        frames=[first, second, first, last],
+                        info_size=[328, 336], private_info_size=[328, 268],
+                        ratings=[dict(rating=n, color="green", markers={
+                            "seed": dict(id="seed", position_ms="0", label="keep", color="orange"),
+                        }) for n in (4, 0)],
+                        thumbnails=13, anchor_error_px=0.25, anchor_error_unit="source_px",
+                        preview_width=82, preview_height=8200)
         for name, surface, zoom, label in [
             ("menu", [1800, 1200], 2, "200%"),
             ("resized", [900, 600], 3, "200%"),
@@ -223,6 +288,11 @@ class Reports(unittest.TestCase):
             ("panorama", [900, 625], 6, "100%"),
         ]:
             observed[name] = dict(surface=surface, zoom=zoom, label=label)
+        # At 2x backing scale this click is (440, -304) source pixels from
+        # center at fit. At 1:1 mpv pan restores X exactly and misses Y by 0.25.
+        click = observed["double_click"]
+        pan_x, pan_y = -330 / 3600, 228.25 / 2400
+        click.update(viewport=[450, 300], click=[280, 112], pan=[pan_x, pan_y])
         fixtures = {f"{i:02d}.png": "c" * 64 for i in range(1, 16) if i != 2}
         fixtures.update({key: "d" * 64 for key in ("long.png", "02.mp4", "ffmpeg")})
 
@@ -239,6 +309,67 @@ class Reports(unittest.TestCase):
         for field, value in [("label", "98%"), ("zoom", 3.71), ("zoom", True), ("surface", [0, 0])]:
             with self.subTest(field=field, value=value), patch.dict(observed["panorama"], {field: value}):
                 self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
+        for private in ([328, 336], [328, 345], [290, 200], [328, 0], [328, True], []):
+            with self.subTest(private=private), patch.dict(observed, private_info_size=private):
+                self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
+        with patch.dict(observed, preview_height=8192):
+            self.assertEqual(publish()["records"]["photo-mode"]["status"], "passed")
+        for width, height in [(32, 32), (400, 40000), (82, 39999), (82, 1), (8200, 82),
+                              (400, 8200), (82.0, 8200), (82, 8200.0)]:
+            with (self.subTest(size=(width, height)),
+                  patch.dict(observed, preview_width=width, preview_height=height)):
+                self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
+        with patch.dict(observed, rating_navigation=["01.png"]):
+            self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
+        for manual, ready in ((4999, 4900), (5100, 5200), (5300, 0), (5000, True)):
+            with (self.subTest(manual=manual, ready=ready),
+                  patch.dict(observed, manual_to_next_ms=manual, ready_to_next_ms=ready)):
+                self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
+        for stale in (first, [[0, 0, 0]] * 4, second[:3], second[:3] + [blue],
+                      second[:3] + [[236, 45, True]]):
+            with (self.subTest(corners=stale),
+                  patch.dict(observed, frames=[first, stale, first, last])):
+                self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
+        with patch.dict(observed, frames=[first, second, first]):
+            self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
+        for record in observed["ratings"]:
+            with self.subTest(rating=record["rating"]), patch.dict(record, markers={}):
+                self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
+        for changed in (dict(color=None), dict(rating=4), dict(rating=False), dict(markers={"extra": {}})):
+            with self.subTest(changed=changed), patch.dict(observed["ratings"][1], changed):
+                self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
+        # Letterboxing must not change the fitted source scale. X is exactly at the limit.
+        with (patch.dict(click, surface=[900, 750], viewport=[450, 375], click=[280, 140],
+                         pan=[-331 / 3600, 285 / 2400]), patch.dict(observed, anchor_error_px=1)):
+            self.assertEqual(publish()["records"]["photo-mode"]["status"], "passed")
+        for changes, error in [
+            ({}, 0),  # A plausible but fabricated summary.
+            ({"pan": [pan_x, 229.25 / 2400]}, 1.25),
+            ({"pan": [pan_x, 228 / 2400]}, 0.25),
+            ({"pan": [pan_x + 1 / 3600, pan_y]}, 0.25),
+            ({"pan": [pan_x]}, 0.25),
+            ({"pan": [False, pan_y]}, 0.25),
+            ({"click": [225.1, 112], "pan": [-0.6 / 3600, pan_y]}, 0.25),
+            ({"click": [225, 112], "pan": [0, pan_y]}, 0.25),
+            ({"click": [280, 150], "pan": [pan_x, 0]}, 0),
+            ({"click": [225, 150], "pan": [0, 0]}, 0),
+            ({"click": [280, -1]}, 0.25),
+            ({"viewport": [450, 0]}, 0.25),
+            ({"viewport": [450, 350], "click": [280, 137]}, 0.25),
+        ]:
+            with (self.subTest(changes=changes, error=error), patch.dict(click, changes),
+                  patch.dict(observed, anchor_error_px=error)):
+                self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
+        with patch.dict(click):
+            del click["pan"]
+            self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
+        with patch.dict(observed, anchor_error_unit="screen_px"):
+            self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
+        # The writer itself disallows non-finite JSON. Exercise replay directly.
+        for field, value in [("pan", [pan_x, float("nan")]), ("click", [float("inf"), 112]),
+                             ("viewport", [450, float("nan")]), ("zoom", float("inf"))]:
+            with (self.subTest(field=field), patch.dict(click, {field: value}), self.assertRaises(ValueError)):
+                report.PHOTOS["verify_observations"](observed)
         self.assertEqual(publish()["records"]["photo-mode"]["status"], "passed")
         self.binary.write_bytes(b"replaced")
         self.assertEqual(report.collect(self.target)["records"]["photo-mode"]["status"], "invalid")
@@ -257,6 +388,28 @@ class Reports(unittest.TestCase):
         with patch.object(report, "collect", return_value=data), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(dev.main(["report"]), 0)
             self.assertEqual(dev.main(["report", "--require-plugins"]), 1)
+
+    def test_require_photo_checks_current_evidence_independently_of_plugins(self):
+        data = report.collect(self.target)
+        photo = data["records"]["photo-mode"]
+        both = ["report", "--require-photo", "--require-plugins"]
+        with (patch.object(report, "collect", return_value=data), contextlib.redirect_stdout(io.StringIO()),
+              patch.object(subprocess, "run") as run):
+            self.assertEqual(dev.main(["report"]), 0)
+            for status in ("not_run", "historical", "skipped", "invalid", "failed"):
+                with self.subTest(status=status), patch.dict(photo, status=status):
+                    self.assertEqual(dev.main(["report", "--require-photo"]), 1)
+            with patch.dict(photo, status="passed"):
+                self.assertEqual(dev.main(["report", "--require-photo"]), 0)
+                self.assertEqual(dev.main(both), 1)
+                self.assertEqual({row["status"] for row in data["matrix"].values()}, {"not_run"})
+            for kind in report.PLUGINS:
+                data["records"][kind]["status"] = "passed"
+            self.assertEqual(dev.main(["report", "--require-plugins"]), 0)
+            self.assertEqual(dev.main(both), 1)
+            with patch.dict(photo, status="passed"):
+                self.assertEqual(dev.main(both), 0)
+            run.assert_not_called()
 
     def test_valid_pair_partial_coverage_and_safe_ci_outputs(self):
         self.env.update(GITHUB_ACTIONS="true", GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="2", GITHUB_SHA=self.commit)

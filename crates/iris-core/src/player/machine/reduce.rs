@@ -93,27 +93,42 @@ impl PlayerMachine {
         ops
     }
 
-    /// Pure reducer `(state, SessionUpdate) -> Option<Vec<MpvOp>>`.
-    /// Returns `None` when `update.playlist_entry_id` belongs to a superseded load.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Check the entry before interpreting any lifecycle event. FILE_LOADED
+    /// can precede a slow first decode. Synchronous track and size queries
+    /// at that point wait on mpv's core lock on the UI thread.
+    pub(in crate::player) fn current_event<'a>(
+        &self,
+        update: &'a SessionUpdate,
+    ) -> Option<&'a SessionEvent> {
+        if let Some(id) = update.playlist_entry_id
+            && self.source.entry_id() != Some(id)
+        {
+            return None;
+        }
+        let opening_photo = self.opening_local_photo();
+        match &update.event {
+            SessionEvent::Loaded | SessionEvent::Reconfigured if opening_photo => None,
+            SessionEvent::PlaybackRestart => (opening_photo && update.playlist_entry_id.is_some())
+                .then_some(&SessionEvent::Loaded),
+            event => Some(event),
+        }
+    }
+
+    #[cfg(test)]
     pub fn reduce_update(
         &mut self,
         update: &SessionUpdate,
         enh: EnhancementView,
     ) -> Option<ReduceOutcome> {
-        if let Some(entry_id) = update.playlist_entry_id
-            && self.source.entry_id() != Some(entry_id)
-        {
-            return None;
-        }
-        Some(self.reduce_event(&update.event, enh))
+        let event = self.current_event(update)?;
+        Some(self.reduce_event(event, enh))
     }
 
     pub fn reduce_event(&mut self, event: &SessionEvent, enh: EnhancementView) -> ReduceOutcome {
         let mut ops = Vec::new();
         let mut reattach = Vec::new();
         match event {
-            SessionEvent::Seek | SessionEvent::QueueOverflow => {}
+            SessionEvent::Seek | SessionEvent::QueueOverflow | SessionEvent::PlaybackRestart => {}
             SessionEvent::CommandReply { id, .. } => {
                 let scoped_done = match &mut self.source {
                     MediaSourceState::Loaded {

@@ -26,7 +26,7 @@ use iris_core::player::{
 use iris_core::settings::{
     DockStyle, Hwdec, OnEof, OsdAnchor, Settings, SubLang, UiSize, WindowFrame,
 };
-use iris_core::store::Store;
+use iris_core::store::{AnnotationEdit, ColorLabel, Store};
 use iris_core::vault::CredentialVault;
 use iris_plugin_host::{PluginHost, PluginStatus};
 
@@ -343,6 +343,172 @@ fn build_test_app_model(
     let mut app = AppModel::from_parts(playback, catalog, plugins, startup.workbench);
     app.apply_startup_session_settings();
     (app, settings_file, store_dir, media_file)
+}
+
+#[test]
+fn photo_selection_tracks_an_in_flight_turn_without_retargeting_the_player() {
+    use iris_core::catalog::LocalDirectory;
+    use iris_core::library::entry_from_path;
+
+    let dir = TempAppDir::new("photo-selection");
+    let (mut app, _, _, video) = build_test_app_model(&dir, Rc::default());
+    let [a, b, c] = ["a.jpg", "b.jpg", "c.jpg"].map(|name| dir.join(name));
+    let current = MediaUri::Local(a.clone());
+    app.playback.session_mut().kind = Some(Kind::Photo);
+    app.playback.session_mut().local_path = Some(a.clone());
+    app.workbench.settings.photo_filmstrip = true;
+    app.catalog.set_local_directory(
+        LocalDirectory {
+            folder: Some(dir.path.clone()),
+            entries: [a.clone(), b.clone(), c.clone(), video.clone()]
+                .into_iter()
+                .map(|path| entry_from_path(path).unwrap())
+                .collect(),
+            subfolders: vec![],
+        },
+        &app.plugins,
+        Some(&current),
+        Some(&a),
+    );
+    assert_eq!(app.selected_photo_index(), Some(0));
+    let first = app.begin_local_open(Some(b.clone()));
+    assert_eq!(app.selected_photo_index(), Some(1));
+    assert_eq!(app.prioritized_filmstrip_window()[0], b);
+    let Some(StepAction::OpenMediaUri { uri, .. }) = app.photo_step_target(1) else {
+        panic!("expected third photo");
+    };
+    assert_eq!(uri.as_local_path(), Some(c.as_path()));
+    app.begin_local_open(Some(c.clone()));
+    assert!(!app.playback.accept_prepared_load(first));
+    assert_eq!(app.selected_photo_index(), Some(2));
+    assert_eq!(app.prioritized_filmstrip_window()[0], c);
+    assert_eq!(app.playback.view().current(), Some(a.as_path()));
+    app.cancel_in_flight_media_loads();
+    assert_eq!(app.selected_photo_index(), Some(0));
+    assert_eq!(app.prioritized_filmstrip_window()[0], a);
+    let failed = app.begin_local_open(Some(b));
+    assert!(app.playback.accept_prepared_load(failed));
+    app.playback.on_media_open_failed(Instant::now());
+    assert_eq!(app.prioritized_filmstrip_window()[0], a);
+    for outside in [video, dir.join("different-folder/image.jpg")] {
+        app.begin_local_open(Some(outside));
+        assert_eq!(app.selected_photo_index(), Some(0));
+        app.cancel_in_flight_media_loads();
+    }
+    assert!(app.push_queue_item(QueueItem::new(current, "a", Kind::Photo)));
+    assert_eq!(app.selected_photo_index(), None);
+    assert!(app.prioritized_filmstrip_window().is_empty());
+}
+
+#[test]
+fn photo_rating_and_colour_follow_the_original_file_across_navigation() {
+    let dir = TempAppDir::new("photo-annotations");
+    let (mut app, _, store_dir, _) = build_test_app_model(&dir, Rc::default());
+    let a = dir.join("A.jpg");
+    let b = dir.join("B.jpg");
+    std::fs::write(&a, b"original").unwrap();
+    app.playback.session_mut().kind = Some(Kind::Photo);
+    app.playback.session_mut().state.loaded = true;
+    for edit in [
+        AnnotationEdit::Color {
+            color: Some(ColorLabel::Green),
+        },
+        AnnotationEdit::Rating { rating: 4 },
+        AnnotationEdit::Rating { rating: 0 },
+    ] {
+        app.playback.session_mut().local_path = Some(a.clone());
+        let (target, uri, edit, cancel, job) =
+            app.begin_host_annotation(Some(edit)).unwrap().unwrap();
+        assert!(app.advance_plugin_media().0);
+        app.playback.session_mut().local_path = Some(b.clone());
+        // Start the actual storage transaction only *after* changing the session.
+        let (result, _lease) = job.run(&target, &uri, edit.as_ref(), &cancel);
+        assert!(result.is_ok(), "navigation cancelled a confirmed edit");
+        app.finish_host_annotation(true, result);
+        let disk = Store::load_from_dir(&store_dir);
+        let expected = if let Some(AnnotationEdit::Rating { rating }) = edit {
+            rating
+        } else {
+            0
+        };
+        for store in [&disk, app.catalog.store()] {
+            let saved = store.annotations(&MediaUri::Local(a.clone())).unwrap();
+            assert_eq!(
+                (saved.rating, saved.color),
+                (expected, Some(ColorLabel::Green))
+            );
+            assert!(store.annotations(&MediaUri::Local(b.clone())).is_none());
+        }
+    }
+    assert_eq!(std::fs::read(a).unwrap(), b"original");
+}
+
+#[test]
+fn photo_edits_are_rejected_during_local_and_remote_loads_and_before_decode() {
+    let dir = TempAppDir::new("photo-not-ready");
+    let (mut app, _, store_dir, _) = build_test_app_model(&dir, Rc::default());
+    app.playback.session_mut().kind = Some(Kind::Photo);
+    let rate = Some(AnnotationEdit::Rating { rating: 4 });
+    app.playback.session_mut().state.loaded = false;
+    assert!(app.begin_host_annotation(rate.clone()).is_err());
+    app.playback.session_mut().state.loaded = true;
+    app.begin_local_open(Some(dir.join("B.jpg")));
+    assert!(app.begin_host_annotation(rate.clone()).is_err());
+    app.cancel_in_flight_media_loads();
+    let _remote = app.begin_remote_stream_open();
+    assert!(app.playback.pending_path().is_none());
+    assert!(app.begin_host_annotation(rate).is_err());
+    assert!(
+        app.begin_host_annotation(Some(AnnotationEdit::Color { color: None }))
+            .is_err()
+    );
+    assert!(!store_dir.join("annotations.json").exists());
+}
+
+#[test]
+fn photo_annotation_visibility_and_access_follow_privacy_and_session_identity() {
+    let dir = TempAppDir::new("photo-private");
+    let (mut app, _, store_dir, _) = build_test_app_model(&dir, Rc::default());
+    app.playback.session_mut().kind = Some(Kind::Photo);
+    assert!(app.can_access_photo_annotations());
+    for (privacy, private_identity) in [(true, false), (true, true), (false, true)] {
+        app.set_privacy_mode(privacy);
+        app.playback.session_mut().private_identity = private_identity;
+        assert!(!app.can_access_photo_annotations());
+        assert!(app.begin_host_annotation(None).unwrap().is_none());
+        assert!(
+            app.begin_host_annotation(Some(AnnotationEdit::Rating { rating: 4 }))
+                .is_err()
+        );
+    }
+    app.playback.session_mut().private_identity = false;
+    assert!(app.can_access_photo_annotations());
+    assert!(!store_dir.join("annotations.json").exists());
+}
+
+#[test]
+fn photo_navigation_cancels_reads_and_privacy_and_shutdown_still_cancel_writes() {
+    for boundary in ["refresh", "privacy", "shutdown", "video"] {
+        let dir = TempAppDir::new("photo-cancel");
+        let (mut app, _, store_dir, _) = build_test_app_model(&dir, Rc::default());
+        if boundary != "video" {
+            app.playback.session_mut().kind = Some(Kind::Photo);
+        }
+        app.playback.session_mut().state.loaded = true;
+        let edit = (boundary != "refresh").then_some(AnnotationEdit::Rating { rating: 4 });
+        let (target, uri, edit, cancel, job) = app.begin_host_annotation(edit).unwrap().unwrap();
+        match boundary {
+            "refresh" | "video" => assert!(app.advance_plugin_media().0),
+            "privacy" => {
+                app.set_privacy_mode(true);
+            }
+            "shutdown" => app.shutdown_plugins(),
+            _ => unreachable!(),
+        }
+        let (result, _lease) = job.run(&target, &uri, edit.as_ref(), &cancel);
+        assert!(matches!(result, Err(ErrorCode::Cancelled)), "{boundary}");
+        assert!(!store_dir.join("annotations.json").exists());
+    }
 }
 
 #[test]
@@ -2808,7 +2974,7 @@ fn privacy_round_trip_restores_queue_and_fences_late_work_and_progress() {
     app.clear_queue();
     assert!(app.push_queue_item(item("private")));
     app.finish_media_open();
-    let generation = app.begin_local_batch_open(Some(media.clone()));
+    let generation = app.begin_local_open(Some(media.clone()));
     assert!(!app.catalog.save_queue().unwrap());
     assert_eq!(std::fs::read(&path).unwrap(), public);
     app.set_privacy_mode(false);
@@ -2932,7 +3098,7 @@ fn importing_privacy_settings_fences_both_windows_once_and_preserves_the_public_
     peer.workbench.settings.volume = Some(37.);
     for (bundle, enabled) in [(private, true), (public, false)] {
         let before = (source.privacy_epoch(), peer.privacy_epoch());
-        let stale = peer.begin_local_batch_open(Some(media.clone()));
+        let stale = peer.begin_local_open(Some(media.clone()));
         source
             .import_profile_bundle_bytes(bundle.as_bytes(), selection, Instant::now())
             .unwrap();
@@ -3220,7 +3386,7 @@ fn folder_skip_single_and_batch_preserve_resume_until_a_real_eof() {
         .save_folder_skip(folder, FolderSkip::default(), rule)
         .unwrap();
     let now = Instant::now();
-    let (generation, _) = app.begin_local_path_open(&media);
+    let generation = app.begin_local_open(Some(media.clone()));
     assert!(app.playback.accept_prepared_load(generation));
     app.finish_local_media_open(0.);
     app.playback.session_mut().commands.clear();
@@ -3231,7 +3397,7 @@ fn folder_skip_single_and_batch_preserve_resume_until_a_real_eof() {
     let resume = app.catalog.resume_for_local(true, Some(&media));
     assert_eq!(resume, 67.);
 
-    let generation = app.begin_local_batch_open(Some(media.clone()));
+    let generation = app.begin_local_open(Some(media.clone()));
     assert!(app.playback.accept_prepared_load(generation));
     assert!(app.push_queue_item(QueueItem::new(
         MediaUri::Local(media.clone()),

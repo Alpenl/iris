@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 import zlib
 
@@ -1625,6 +1626,18 @@ class _StubHarnessSession:
 
 
 class DirectGuardUnitTests(unittest.TestCase):
+    def test_profile_requires_a_live_temporary_directory_before_launch(self):
+        profile = tempfile.TemporaryDirectory(prefix="iris-profile-guard-")
+        with patch.object(harness.subprocess, "Popen") as popen:
+            with profile as folder:
+                # Path.name is only the basename and would redirect writes to the cwd.
+                for invalid in (Path(folder), folder):
+                    with self.subTest(profile=invalid), self.assertRaisesRegex(TypeError, "TemporaryDirectory"):
+                        harness.IrisHarnessSession(Path("iris"), profile=invalid)
+            with self.assertRaisesRegex(ValueError, "profile"):
+                harness.IrisHarnessSession(Path("iris"), profile=profile)
+            popen.assert_not_called()
+
     def _write_theme_dir(self, root: Path, plugin_id: str = "example.cinema-ui") -> Path:
         dev_dir = root / "cinema-ui"
         dev_dir.mkdir(parents=True, exist_ok=True)

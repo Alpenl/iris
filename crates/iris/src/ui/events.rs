@@ -19,10 +19,12 @@ use super::window_manager::WindowManager;
 use crate::platform;
 
 const MIN_BAR_TICK_INTERVAL: Duration = Duration::from_millis(250);
+const LOCAL_LOAD_DELAY: Duration = Duration::from_millis(150);
 
 impl WindowShell {
     pub(super) fn on_events(&mut self, batch: Vec<SessionUpdate>, cx: &mut Context<Self>) {
         let now = Instant::now();
+        let was_decoding_photo = self.playback_view().photo_decode_pending();
         let report = self
             .app
             .process_session_updates(batch, self.chrome.scrub.seeking, now);
@@ -40,6 +42,9 @@ impl WindowShell {
             self.apply_plugin_outcome(seek_out, None, cx);
         }
         if changes.loaded_or_reconfigured {
+            if was_decoding_photo && self.playback_view().state().loaded {
+                self.catalog_ui.slideshow.photo_ready(now);
+            }
             self.announce_plugin_media_if_loaded(cx);
         }
         if changes.seeked || changes.loaded_or_reconfigured {
@@ -251,7 +256,7 @@ impl WindowShell {
         self.sync_favorite_scan_handle();
         self.scan_visible_favorites(cx);
         self.scroll_directory_to_current();
-        self.ensure_filmstrip_thumbnails(cx);
+        self.sync_photo_load_ui(cx);
         self.sync_now_playing(true, cx);
         self.announce_plugin_media_if_loaded(cx);
         let wid = self.window_id;
@@ -270,6 +275,13 @@ impl WindowShell {
         self.sync_viewport_effects(cx);
     }
 
+    fn sync_photo_load_ui(&mut self, cx: &mut Context<Self>) {
+        self.ensure_filmstrip_thumbnails(cx);
+        if self.playback_view().current().is_some() && self.playback_view().photo_decode_pending() {
+            self.schedule_loading_indicator(self.playback().load_generation(), cx);
+        }
+    }
+
     pub(super) fn on_media_open_failed_ui(&mut self, cx: &mut Context<Self>) {
         let session = self.playback_view();
         let keep_visual =
@@ -286,6 +298,10 @@ impl WindowShell {
         if had_transform && self.active().image == view {
             self.apply_image_view(cx);
         }
+        // The pending selection may have displaced the current thumbnail
+        // window. A late decode can also have finished during preparation.
+        self.sync_photo_load_ui(cx);
+        self.announce_plugin_media_if_loaded(cx);
     }
 
     pub(in crate::ui) fn finish_media_open_commit(
@@ -425,9 +441,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(150))
-                .await;
+            cx.background_executor().timer(LOCAL_LOAD_DELAY).await;
             let _ = this.update(cx, |this, cx| {
                 if this
                     .app
@@ -442,6 +456,7 @@ impl WindowShell {
     }
 
     pub(crate) fn open_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let coalesce = self.playback().should_coalesce_photo_open(path);
         if self.settings().privacy_mode {
             platform::clear_os_recent_documents();
         }
@@ -452,16 +467,31 @@ impl WindowShell {
             return;
         }
         self.overlays.close_menus();
-        let (generation, cached) = self.app.begin_local_path_open(path);
-        let target_path = path.to_path_buf();
-        let task = cx
-            .background_executor()
-            .spawn(async move { player::prepare(&target_path, cached) });
-
-        self.schedule_loading_indicator(generation, cx);
+        let generation = self.app.begin_local_open(Some(path.to_path_buf()));
+        if coalesce {
+            self.ensure_filmstrip_thumbnails(cx);
+            self.notify_ui(cx);
+        }
 
         cx.spawn(async move |this, cx| {
-            let prepared = task.await;
+            // A second loadfile during decode can block on mpv's core lock.
+            // Give repeated keys one loading-indicator interval to settle.
+            if coalesce {
+                cx.background_executor().timer(LOCAL_LOAD_DELAY).await;
+            }
+            // Check before cloning the directory listing or probing the file.
+            // Commit checks again in case navigation continued during prepare.
+            let Ok(Some((path, cached))) = this.update(cx, |this, cx| {
+                let path = this.playback().pending_path_for(generation)?;
+                this.schedule_loading_indicator(generation, cx);
+                Some((path.to_owned(), this.catalog().cached_parent_scan(path)))
+            }) else {
+                return;
+            };
+            let prepared = cx
+                .background_executor()
+                .spawn(async move { player::prepare(&path, cached) })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 let commit =
                     this.app
@@ -483,7 +513,7 @@ impl WindowShell {
             return;
         }
         self.overlays.close_menus();
-        let generation = self.app.begin_local_batch_open(paths.first().cloned());
+        let generation = self.app.begin_local_open(paths.first().cloned());
         let task = cx
             .background_executor()
             .spawn(async move { player::prepare_queue(paths) });
@@ -503,23 +533,20 @@ impl WindowShell {
 
     pub(super) fn ensure_filmstrip_thumbnails(&mut self, cx: &mut Context<Self>) {
         let prioritized = self.app.prioritized_filmstrip_window();
-        let has_work = !prioritized.is_empty();
         self.catalog_ui.thumbs.enqueue_window(prioritized);
-        if has_work {
-            self.pump_thumbnail_queue(cx);
-        }
+        self.pump_thumbnail_queue(cx);
     }
 
     fn pump_thumbnail_queue(&mut self, cx: &mut Context<Self>) {
-        for (batch_gen, path) in self.catalog_ui.thumbs.pop_next_batch() {
-            let p_decode = path.clone();
-            let task = cx
-                .background_executor()
-                .spawn(async move { platform::decode_thumbnail(&p_decode, 160) });
+        for (job_id, path) in self.catalog_ui.thumbs.pop_next_batch() {
+            let task = cx.background_executor().spawn(async move {
+                let decoded = platform::decode_thumbnail(&path, 160);
+                (path, decoded)
+            });
             cx.spawn(async move |this, cx| {
-                let decoded = task.await;
+                let (path, decoded) = task.await;
                 let _ = this.update(cx, |this, cx| {
-                    let changed = this.catalog_ui.thumbs.finish(batch_gen, path, decoded);
+                    let changed = this.catalog_ui.thumbs.finish(job_id, path, decoded);
                     this.pump_thumbnail_queue(cx);
                     if changed && this.chrome_shown() && this.settings().photo_filmstrip {
                         this.notify_ui(cx);

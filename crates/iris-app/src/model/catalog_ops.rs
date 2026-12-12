@@ -121,14 +121,7 @@ impl<S: SessionPort> AppModel<S> {
         }
     }
 
-    pub fn begin_local_path_open(&mut self, path: &Path) -> (u64, Option<(PathBuf, ScanResult)>) {
-        self.plugins.clear_active_stream_meta();
-        let cached = self.catalog.cached_parent_scan(path);
-        let generation = self.playback.begin_local_load(Some(path.to_path_buf()));
-        (generation, cached)
-    }
-
-    pub fn begin_local_batch_open(&mut self, first: Option<PathBuf>) -> u64 {
+    pub fn begin_local_open(&mut self, first: Option<PathBuf>) -> u64 {
         self.plugins.clear_active_stream_meta();
         self.playback.begin_local_load(first)
     }
@@ -597,24 +590,35 @@ impl<S: SessionPort> AppModel<S> {
         default_playlist_export_dir(self.catalog.local_dir().folder())
     }
 
-    /// The local filmstrip belongs to the visible folder, never to an unrelated queue.
-    pub fn photo_filmstrip_available(&self) -> bool {
+    /// Follow a pending selection only within the current album. Keep the
+    /// committed playback identity for annotations and for failed opens.
+    pub fn selected_photo_index(&self) -> Option<usize> {
         let session = self.playback.session();
-        let photos = self.catalog.photo_paths();
-        session.kind() == Some(Kind::Photo)
-            && photos.len() >= 2
-            && photos
-                .get(self.catalog.filmstrip_index())
-                .is_some_and(|path| Some(path.as_path()) == session.current())
-            && (self.catalog.queue().is_empty()
-                || !self
+        if session.kind() != Some(Kind::Photo)
+            || (!self.catalog.queue().is_empty()
+                && self
                     .catalog
                     .is_queue_active(session.current_media_uri().as_ref()))
+        {
+            return None;
+        }
+        let playing = self.catalog.filmstrip_index();
+        if self.catalog.photo_paths().get(playing)?.as_path() != session.current()? {
+            return None;
+        }
+        self.playback
+            .pending_path()
+            .and_then(|path| self.catalog.photo_index(path))
+            .or(Some(playing))
+    }
+
+    pub fn photo_filmstrip_available(&self) -> bool {
+        self.catalog.photo_paths().len() >= 2 && self.selected_photo_index().is_some()
     }
 
     pub fn prioritized_filmstrip_window(&self) -> Vec<PathBuf> {
         self.catalog.prioritized_filmstrip_window(
-            self.photo_filmstrip_available(),
+            self.selected_photo_index(),
             self.workbench.settings.photo_filmstrip,
         )
     }

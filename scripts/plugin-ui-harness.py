@@ -1566,6 +1566,13 @@ class IrisHarnessSession:
         log_path: Path | None = None,
         profile: tempfile.TemporaryDirectory[str] | None = None,
     ) -> None:
+        # Path.name drops all parent directories. Reject that mistake before
+        # launching Iris with a profile relative to the caller's checkout.
+        if profile is not None:
+            if not isinstance(profile, tempfile.TemporaryDirectory):
+                raise TypeError("profile must be a tempfile.TemporaryDirectory")
+            if not Path(profile.name).is_dir():
+                raise ValueError("profile directory no longer exists")
         self.binary = binary
         self.timeout = timeout
         self.private = tempfile.TemporaryDirectory(
@@ -1575,7 +1582,7 @@ class IrisHarnessSession:
         # A benchmark can relaunch with one disposable profile. Each process
         # still owns a fresh control endpoint, reader and stderr log.
         session_dir = Path(self.private.name)
-        self.private_dir = Path(profile.name) if profile is not None else session_dir
+        self.private_dir = Path(profile.name).absolute() if profile is not None else session_dir
         self.plugins_v2_dir = self.private_dir / "plugins-v2"
         self.endpoint = (
             r"\\.\pipe\iris-" + session_dir.name

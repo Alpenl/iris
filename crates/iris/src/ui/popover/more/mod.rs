@@ -5,6 +5,8 @@
 
 mod sections;
 
+use std::time::Instant;
+
 use crate::ui::kit::IconSize;
 use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -397,7 +399,7 @@ impl WindowShell {
             media_kind: self.playback_view().kind(),
             zoomed_or_panned,
             overlay_open: self.has_blocking_overlay() || self.overlays.info_open,
-            load_pending: self.media_load_pending(),
+            load_pending: self.media_load_pending() || self.playback_view().photo_decode_pending(),
         }
     }
 
@@ -492,43 +494,45 @@ impl WindowShell {
         };
         let interval = self.catalog_ui.slideshow.interval().duration();
         self.catalog_ui.slideshow_task = Some(cx.spawn(async move |this, cx| {
+            let mut delay = interval;
             loop {
-                cx.background_executor().timer(interval).await;
-                let keep_going = this
-                    .update(cx, |this, cx| {
-                        let ctx = this.slideshow_context();
-                        match this.catalog_ui.slideshow.on_tick(generation, ctx) {
-                            SlideshowTick::Advance => {
-                                // Clearing the queue or opening another folder must not silently
-                                // turn the running slideshow into one of the newly visible photos.
-                                let session = this.playback_view();
-                                let in_queue = this
-                                    .catalog()
-                                    .is_queue_active(session.current_media_uri().as_ref());
-                                let same_folder = folder.as_ref().is_none_or(|folder| {
-                                    session.current().and_then(|p| p.parent())
-                                        == Some(folder.as_path())
-                                });
-                                if in_queue == from_queue && same_folder && this.step_photo(1, cx) {
-                                    true
-                                } else {
-                                    this.catalog_ui.slideshow.stop();
-                                    this.notify_ui(cx);
-                                    false
-                                }
-                            }
-                            SlideshowTick::Hold => true,
-                            SlideshowTick::StopNonPhoto => {
+                cx.background_executor().timer(delay).await;
+                let Ok(Some(next)) = this.update(cx, |this, cx| {
+                    let ctx = this.slideshow_context();
+                    match this
+                        .catalog_ui
+                        .slideshow
+                        .on_tick(generation, ctx, Instant::now())
+                    {
+                        SlideshowTick::Advance => {
+                            // Clearing the queue or opening another folder must not silently
+                            // turn the running slideshow into one of the newly visible photos.
+                            let session = this.playback_view();
+                            let in_queue = this
+                                .catalog()
+                                .is_queue_active(session.current_media_uri().as_ref());
+                            let same_folder = folder.as_ref().is_none_or(|folder| {
+                                session.current().and_then(|p| p.parent()) == Some(folder.as_path())
+                            });
+                            if in_queue == from_queue && same_folder && this.step_photo(1, cx) {
+                                Some(interval)
+                            } else {
+                                this.catalog_ui.slideshow.stop();
                                 this.notify_ui(cx);
-                                false
+                                None
                             }
-                            SlideshowTick::Inactive => false,
                         }
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
+                        SlideshowTick::Hold(remaining) => Some(remaining),
+                        SlideshowTick::StopNonPhoto => {
+                            this.notify_ui(cx);
+                            None
+                        }
+                        SlideshowTick::Inactive => None,
+                    }
+                }) else {
                     break;
-                }
+                };
+                delay = next;
             }
             let _ = this.update(cx, |this, _| {
                 if !this.catalog_ui.slideshow.is_active() {

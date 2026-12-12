@@ -69,11 +69,14 @@ Iris 可以播放视频和音频，也可以看照片。解码由 [libmpv](https
 | `←` `→` | 视频快退、快进，看照片时只在照片之间翻页 |
 | `Page Up` `Page Down` | 上一个、下一个媒体，包含视频 |
 | `0` | 让照片适应窗口 |
+| `1`–`5` / `X` | 给照片评星 / 清除评分。缩略图条会显示星级和色标。 |
 | `G` / `P` / `I` | 分别开关缩略图条、幻灯片、照片详情 |
 | `Tab` | 侧栏 |
 | `F` | 全屏 |
 | `⌘P` / `Ctrl+P` | 命令面板 |
 | `⌘,` / `Ctrl+,` | 设置 |
+
+使用 mpv 经典方案时，Mac 用 `⌘1`–`⌘5` 评分，Windows 用 `Ctrl+1`–`Ctrl+5`。单按 `1` 仍切换原尺寸。评分保存在个人配置里，不改动原图。隐私模式下，评分和色标都会隐藏，无法编辑。
 
 完整列表见[快捷键与鼠标](https://iris-plugins.github.io/iris-website/guide/shortcuts/)，更多用法从[快速上手](https://iris-plugins.github.io/iris-website/guide/getting-started/)开始。也可以在命令行里打开文件：`iris [路径]`；路径以 `-` 开头时用 `iris -- -clip.mp4`。
 

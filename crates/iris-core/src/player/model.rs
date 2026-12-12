@@ -292,6 +292,9 @@ pub enum SessionEvent {
     /// The output device list changed (hotplug), or its initial value on startup.
     AudioDevices(Vec<AudioDevice>),
     Loaded,
+    /// Backend barrier after initial buffering or a seek. Only the first
+    /// restart of a local photo becomes a public load notification.
+    PlaybackRestart,
     Reconfigured,
     QueueOverflow,
     Error(i32),

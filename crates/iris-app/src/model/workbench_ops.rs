@@ -397,6 +397,7 @@ impl<S: SessionPort> AppModel<S> {
             .sync_queue_privacy(self.workbench.settings.privacy_mode)
         {
             self.privacy_epoch = self.privacy_epoch.wrapping_add(1);
+            self.plugins.cancel_host_annotations();
             self.cancel_in_flight_media_loads();
             // A private video's folder stays private until another public open.
             self.playback.forget_folder_skip();

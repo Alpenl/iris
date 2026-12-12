@@ -273,15 +273,6 @@ impl Session {
         Ok(())
     }
 
-    fn should_unpause_after_eof(&self) -> bool {
-        self.machine.source.eof_paused()
-            || self.machine.state.ended
-            || self
-                .mpv
-                .get_property_string("eof-reached")
-                .is_ok_and(|s| s == "yes")
-    }
-
     /// User-initiated video/audio opens always start playing (unless constructed via
     /// `Session::new_headless(true)`), preventing mpv's global `pause` property from
     /// leaking across tracks. GPU-reset reloads pass `user_open = false` so they
@@ -293,7 +284,11 @@ impl Session {
         if !self.start_paused && matches!(kind, Kind::Video | Kind::Audio) {
             return true;
         }
-        self.should_unpause_after_eof()
+        self.machine.known_eof()
+            || self
+                .mpv
+                .get_property_string("eof-reached")
+                .is_ok_and(|s| s == "yes")
     }
 
     fn prepare_enhancements_for_load(&mut self) {
@@ -502,7 +497,14 @@ impl Session {
             owned_opts.push(("demuxer", "lavf".into()));
         }
 
-        let unpause = self.should_unpause_on_open(kind, user_open);
+        // Replacing a local still before its first frame cannot depend on
+        // its playback ending. Reading eof-reached here can block the UI on
+        // the decoder's core lock. Keep any EOF pause we already observed.
+        let unpause = if kind == Kind::Photo && self.machine.opening_local_photo() {
+            user_open && self.machine.known_eof()
+        } else {
+            self.should_unpause_on_open(kind, user_open)
+        };
         self.reset_backend_for_load()?;
         owned_opts.push(("loop-file", self.machine.loop_value(false).into()));
         let opt_refs: Vec<(&str, &str)> =
@@ -578,13 +580,9 @@ impl Session {
     /// Applies current-playback and session-wide events, returning the event
     /// only when the UI should act on it.
     pub fn apply_update<'a>(&mut self, update: &'a SessionUpdate) -> Option<&'a SessionEvent> {
-        if let Some(entry_id) = update.playlist_entry_id
-            && self.machine.source.entry_id() != Some(entry_id)
-        {
-            return None;
-        }
-        self.apply(&update.event);
-        Some(&update.event)
+        let event = self.machine.current_event(update)?;
+        self.apply(event);
+        Some(event)
     }
 
     pub fn flush_deferred(&mut self) {
@@ -745,6 +743,73 @@ mod tests {
         };
         assert!(!devices.is_empty());
         assert_eq!(devices, session.audio_devices());
+        session.shutdown();
+    }
+
+    #[test]
+    fn photo_restart_preserves_pause_across_same_size_replacements_until_eof() {
+        use std::time::{Duration, Instant};
+
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let dir = crate::test_util::TestDir::new("photo-paused");
+        // Solid 16 x 10 RGB PNG. Use the real libmpv event pump with a null output.
+        let png = STANDARD.decode(
+            "iVBORw0KGgoAAAANSUhEUgAAABAAAAAKCAIAAAAy3EnLAAAAFElEQVR4nGOYkqhKEmIY1TA0NQAA/mKwQdkjVAAAAAAASUVORK5CYII=",
+        ).unwrap();
+        let mut session = Session::new().unwrap();
+        session.mpv.set_property_string("vo", "null").unwrap();
+        session.mpv.set_property_string("ao", "null").unwrap();
+        session.mpv.set_property_string("pause", "yes").unwrap();
+        let mut events = session.events().unwrap();
+        for name in [
+            "a.png",
+            "b.png",
+            "skipped.png",
+            "c.png",
+            "ended.png",
+            "d.png",
+        ] {
+            let file = dir.join(name);
+            std::fs::write(&file, &png).unwrap();
+            session
+                .open(super::prepare(&file, None).unwrap(), 0.)
+                .unwrap();
+            assert!(!session.state().loaded);
+            let entry_id = session.machine.source.entry_id().unwrap();
+            // Replace these entries before consuming their first frame.
+            if name == "skipped.png" {
+                continue;
+            }
+            if name == "ended.png" {
+                session.apply_update(&SessionUpdate {
+                    playlist_entry_id: Some(entry_id),
+                    event: SessionEvent::Ended(true),
+                });
+                assert!(session.machine.known_eof());
+                continue;
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                assert!(Instant::now() < deadline, "{name} did not become ready");
+                let Ok(update) = events.try_recv() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                if matches!(session.apply_update(&update), Some(SessionEvent::Loaded)) {
+                    assert!(matches!(update.event, SessionEvent::PlaybackRestart));
+                    assert_eq!(update.playlist_entry_id, Some(entry_id));
+                    break;
+                }
+            }
+            assert!(session.state().loaded);
+            assert_eq!(
+                session.mpv.get_property_string("pause").unwrap(),
+                if name == "d.png" { "no" } else { "yes" },
+                "{name}"
+            );
+            assert_eq!(session.state().video_size, (16, 10));
+        }
         session.shutdown();
     }
 

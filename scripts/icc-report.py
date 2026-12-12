@@ -5,7 +5,26 @@ import io
 import json
 from pathlib import Path
 
-from PIL import Image, ImageCms, ImageStat
+from photo_frames import icc_hashes
+
+
+def latest_results(path):
+    results = None
+    with path.open(encoding="utf-8") as file:
+        for line in file:
+            run = json.loads(line)
+            if "icc" in run:
+                results = run["icc"]
+    return results
+
+
+def verify_inputs(result, source, snapshot):
+    # Older runs did not record digests. In new runs both files must still
+    # match even when another capture in the same output folder was interrupted.
+    if "source_sha256" in result or "snap_sha256" in result:
+        for key, digest in icc_hashes(source, snapshot).items():
+            if result.get(key) != digest:
+                raise RuntimeError(f"{key} mismatch for {source.name}. Run photo-harness.py OUTDIR icc again.")
 
 
 def main():
@@ -19,15 +38,11 @@ def main():
     output.add_argument("--assume-srgb", action="store_true", help="Treat untagged snapshots as sRGB")
     parser.add_argument("--max-error", type=int, default=3)
     args = parser.parse_args()
-    results = {}
-    with (args.outdir / "results.json").open(encoding="utf-8") as file:
-        for line in file:
-            icc = json.loads(line).get("icc")
-            if icc:
-                results = icc
+    results = latest_results(args.outdir / "results.json")
     if not results:
-        parser.error("No ICC results. Run photo-harness.py OUTDIR icc first.")
+        parser.error("No complete ICC results for the latest attempt. Run photo-harness.py OUTDIR icc first.")
 
+    from PIL import Image, ImageCms, ImageStat
     srgb = ImageCms.createProfile("sRGB")
     print(f"{'file':30} {'shown':16} {'expected':16} max err")
     failed = False
@@ -38,6 +53,7 @@ def main():
             source = Path(result["source"])
         if not result.get("rect"):
             raise RuntimeError(f"Missing video rectangle for {name}")
+        verify_inputs(result, source, snapshot)
         with Image.open(source) as fixture, Image.open(snapshot) as image:
             source_profile = fixture.info.get("icc_profile")
             if source_profile:

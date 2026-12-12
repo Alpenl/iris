@@ -2,7 +2,7 @@
 //! handles, scrub/pointer tracking, escape-dismissal priority, and bounded LRU thumbnail cache.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -768,11 +768,16 @@ impl Default for ScrubState {
 #[derive(Default)]
 pub(in crate::ui) struct ThumbCache {
     entries: HashMap<PathBuf, (u64, Arc<RenderImage>)>,
-    pending: VecDeque<PathBuf>,
-    inflight: HashSet<PathBuf>,
-    active_tasks: usize,
+    /// Missing paths in the latest window, including those already decoding.
+    needed: Vec<PathBuf>,
+    inflight: HashMap<PathBuf, ThumbDecode>,
+    next_job: u64,
     tick: u64,
-    generation: u64,
+}
+
+struct ThumbDecode {
+    id: u64,
+    invalidated: bool,
 }
 
 impl ThumbCache {
@@ -785,21 +790,21 @@ impl ThumbCache {
         self.entries.get(path).map(|(_, img)| img.clone())
     }
 
-    pub(super) fn touch(&mut self, path: &Path) {
-        if let Some((stamp, _)) = self.entries.get_mut(path) {
-            self.tick += 1;
-            *stamp = self.tick;
-        }
-    }
-
     pub(super) fn enqueue_window(&mut self, prioritized: Vec<PathBuf>) {
-        self.generation = self.generation.wrapping_add(1);
-        self.pending.clear();
-        for p in prioritized {
-            if self.entries.contains_key(&p) {
-                self.touch(&p);
-            } else {
-                self.pending.push_back(p);
+        self.needed.clear();
+        if prioritized.is_empty() {
+            // Closing the strip or clearing history invalidates even a same-path reopen.
+            // The workers still occupy their slots until their callbacks arrive.
+            for job in self.inflight.values_mut() {
+                job.invalidated = true;
+            }
+        }
+        for path in prioritized {
+            if let Some((stamp, _)) = self.entries.get_mut(&path) {
+                self.tick += 1;
+                *stamp = self.tick;
+            } else if !self.needed.contains(&path) {
+                self.needed.push(path);
             }
         }
     }
@@ -807,58 +812,66 @@ impl ThumbCache {
     pub(super) fn clear(&mut self) {
         self.tick = self.tick.wrapping_add(1);
         self.entries.clear();
-        // Already executing decodes still occupy their slots until finish().
         self.enqueue_window(Vec::new());
     }
 
     pub(super) fn pop_next_batch(&mut self) -> Vec<(u64, PathBuf)> {
         let mut out = Vec::new();
-        while self.active_tasks < MAX_THUMB_CONCURRENT {
-            let Some(index) = self
-                .pending
-                .iter()
-                .position(|path| !self.inflight.contains(path))
-            else {
+        for path in &self.needed {
+            if self.inflight.len() >= MAX_THUMB_CONCURRENT {
                 break;
-            };
-            let path = self.pending.remove(index).expect("pending thumbnail index");
-            if self.entries.contains_key(&path) {
+            }
+            if self.inflight.contains_key(path) {
                 continue;
             }
-            self.inflight.insert(path.clone());
-            self.active_tasks += 1;
-            out.push((self.generation, path));
+            self.next_job = self.next_job.wrapping_add(1);
+            let id = self.next_job;
+            self.inflight.insert(
+                path.clone(),
+                ThumbDecode {
+                    id,
+                    invalidated: false,
+                },
+            );
+            out.push((id, path.clone()));
         }
         out
     }
 
     pub(super) fn finish(
         &mut self,
-        generation: u64,
+        job_id: u64,
         path: PathBuf,
         decoded: Option<Arc<RenderImage>>,
     ) -> bool {
+        let Some(job) = self.inflight.get(&path).filter(|job| job.id == job_id) else {
+            return false;
+        };
+        let invalidated = job.invalidated;
         self.inflight.remove(&path);
-        self.active_tasks = self.active_tasks.saturating_sub(1);
-        if generation == self.generation
-            && let Some(img) = decoded
-        {
-            self.tick += 1;
-            let stamp = self.tick;
-            if self.entries.len() >= MAX_THUMB_CACHE
-                && !self.entries.contains_key(&path)
-                && let Some(oldest) = self
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, (t, _))| *t)
-                    .map(|(k, _)| k.clone())
-            {
-                self.entries.remove(&oldest);
-            }
-            self.entries.insert(path, (stamp, img));
-            return true;
+        if invalidated {
+            return false;
         }
-        false
+        let Some(index) = self.needed.iter().position(|p| p == &path) else {
+            return false;
+        };
+        // Consume failures too. A future window request may retry this path.
+        self.needed.remove(index);
+        let Some(img) = decoded else {
+            return false;
+        };
+        if self.entries.len() >= MAX_THUMB_CACHE
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (stamp, _))| *stamp)
+                .map(|(path, _)| path.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.tick += 1;
+        self.entries.insert(path, (self.tick, img));
+        true
     }
 }
 
@@ -1172,9 +1185,9 @@ mod tests {
         video.prepare_hover_request(&path, 4);
         video.insert_hover_image(4, Arc::clone(&image));
         video.insert_thumb_image(path.clone(), Arc::clone(&image));
-        photos.enqueue_window(vec![path.clone()]);
-        let (generation, job) = photos.pop_next_batch().pop().unwrap();
-        photos.finish(generation, job, Some(image));
+        photos.enqueue_window(vec![path]);
+        let (job_id, path) = photos.pop_next_batch().pop().unwrap();
+        photos.finish(job_id, path, Some(image));
         assert!(first.take_retired(&video, &photos, &svgs).is_empty());
         assert!(second.take_retired(&video, &photos, &svgs).is_empty());
         assert_eq!(first.images.len(), 1);
@@ -1228,6 +1241,107 @@ mod tests {
         assert!(window.images.is_empty());
     }
 
+    fn photo_paths(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn filmstrip_reprioritizes_without_decoding_overlapping_paths_twice() {
+        let mut cache = ThumbCache::default();
+        cache.enqueue_window(photo_paths(&["a", "b", "c", "obsolete"]));
+        let mut active = std::collections::VecDeque::from(cache.pop_next_batch());
+        assert_eq!(active.len(), MAX_THUMB_CONCURRENT);
+        cache.enqueue_window(photo_paths(&["b", "c", "d"]));
+        assert!(cache.pop_next_batch().is_empty());
+
+        let mut dispatched = Vec::new();
+        while let Some((id, path)) = active.pop_front() {
+            dispatched.push(path.clone());
+            let image = crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
+            cache.finish(id, path, Some(image));
+            active.extend(cache.pop_next_batch());
+            assert!(active.len() <= MAX_THUMB_CONCURRENT);
+        }
+        assert_eq!(dispatched, photo_paths(&["a", "b", "c", "d"]));
+        assert_eq!(cache.entries.len(), 3);
+        for path in photo_paths(&["b", "c", "d"]) {
+            assert!(cache.get(&path).is_some());
+        }
+    }
+
+    #[test]
+    fn filmstrip_retries_failed_paths_only_on_demand_and_ignores_late_callbacks() {
+        let mut cache = ThumbCache::default();
+        cache.enqueue_window(photo_paths(&["a", "b", "a", "b"]));
+        let mut active = cache.pop_next_batch();
+        assert_eq!(active.len(), 2);
+        let (failed, b) = active.pop().unwrap();
+        let (first, a) = active.pop().unwrap();
+        cache.enqueue_window(photo_paths(&["b", "b"]));
+        assert!(!cache.finish(failed, b.clone(), None));
+        assert!(cache.pop_next_batch().is_empty());
+
+        cache.enqueue_window(photo_paths(&["b", "a"]));
+        let mut retry = cache.pop_next_batch();
+        assert_eq!(retry.len(), 1);
+        let (fresh, path) = retry.pop().unwrap();
+        assert_eq!(path, b);
+        let make = || crate::platform::render_image_from_bgra(1, 1, vec![0; 4]);
+        assert!(!cache.finish(failed, b.clone(), make()));
+        assert!(cache.get(&b).is_none());
+        assert!(cache.pop_next_batch().is_empty());
+        assert!(cache.finish(fresh, b, make()));
+        assert!(cache.finish(first, a, make()));
+        assert!(cache.pop_next_batch().is_empty());
+    }
+
+    #[test]
+    fn filmstrip_reopen_waits_for_closed_jobs_without_reusing_their_results() {
+        let mut cache = ThumbCache::default();
+        cache.enqueue_window(photo_paths(&["a", "b", "c"]));
+        let mut active = cache.pop_next_batch();
+        cache.enqueue_window(Vec::new());
+        cache.enqueue_window(photo_paths(&["a", "b", "c", "d"]));
+        assert!(cache.pop_next_batch().is_empty());
+        let (old, path) = active.pop().unwrap();
+        let make = || crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
+        assert!(!cache.finish(old, path.clone(), Some(make())));
+        assert!(cache.get(&path).is_none());
+        let mut next = cache.pop_next_batch();
+        assert_eq!(next.len(), 1);
+        let (fresh, retry) = next.pop().unwrap();
+        assert_eq!(retry, path);
+        assert!(cache.finish(fresh, retry, Some(make())));
+        assert_eq!(cache.pop_next_batch().pop().unwrap().1, PathBuf::from("d"));
+    }
+
+    #[test]
+    fn filmstrip_lru_retires_only_the_evicted_image_after_a_cache_hit() {
+        let mut cache = ThumbCache::default();
+        let mut window = super::PresentedImages::default();
+        let video = VideoPreviewUiState::default();
+        let svgs = Default::default();
+        let decode = |cache: &mut ThumbCache| {
+            let (id, path) = cache.pop_next_batch().pop().unwrap();
+            let image = crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
+            assert!(cache.finish(id, path, Some(image)));
+        };
+        for i in 0..super::MAX_THUMB_CACHE {
+            cache.enqueue_window(vec![PathBuf::from(i.to_string())]);
+            decode(&mut cache);
+        }
+        let evicted = cache.get(&PathBuf::from("1")).unwrap().id;
+        assert!(window.take_retired(&video, &cache, &svgs).is_empty());
+        cache.enqueue_window(photo_paths(&["0", "new"]));
+        decode(&mut cache);
+        assert!(cache.pop_next_batch().is_empty());
+        assert!(cache.get(&PathBuf::from("0")).is_some());
+        let retired = window.take_retired(&video, &cache, &svgs);
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].id, evicted);
+        assert!(window.take_retired(&video, &cache, &svgs).is_empty());
+    }
+
     #[test]
     fn filmstrip_clear_releases_images_and_old_jobs_cannot_repopulate_them() {
         let mut cache = ThumbCache::default();
@@ -1236,29 +1350,29 @@ mod tests {
             .collect();
         cache.enqueue_window(paths);
         let mut batch = cache.pop_next_batch();
-        let (generation, cached) = batch.pop().unwrap();
+        let (job_id, cached) = batch.pop().unwrap();
         let image = crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
         let old = Arc::downgrade(&image);
-        assert!(cache.finish(generation, cached.clone(), Some(image)));
+        assert!(cache.finish(job_id, cached.clone(), Some(image)));
         assert!(cache.get(&cached).is_some());
         cache.clear();
         assert!(old.upgrade().is_none());
         assert!(cache.pop_next_batch().is_empty());
-        let (generation, path) = batch.pop().unwrap();
+        let (job_id, path) = batch.pop().unwrap();
         let stale = crate::platform::render_image_from_bgra(1, 1, vec![1; 4]).unwrap();
-        assert!(!cache.finish(generation, path, Some(stale)));
+        assert!(!cache.finish(job_id, path, Some(stale)));
         let retry = batch[0].1.clone();
         cache.enqueue_window(vec![retry.clone()]);
         assert!(cache.pop_next_batch().is_empty());
-        for (generation, path) in batch {
+        for (job_id, path) in batch {
             let stale = crate::platform::render_image_from_bgra(1, 1, vec![1; 4]).unwrap();
-            assert!(!cache.finish(generation, path, Some(stale)));
+            assert!(!cache.finish(job_id, path, Some(stale)));
         }
         assert!(cache.get(&retry).is_none());
-        let (generation, path) = cache.pop_next_batch().pop().unwrap();
+        let (job_id, path) = cache.pop_next_batch().pop().unwrap();
         assert_eq!(path, retry);
         let fresh = crate::platform::render_image_from_bgra(1, 1, vec![2; 4]).unwrap();
-        assert!(cache.finish(generation, path, Some(Arc::clone(&fresh))));
+        assert!(cache.finish(job_id, path, Some(Arc::clone(&fresh))));
         assert!(Arc::ptr_eq(&cache.get(&retry).unwrap(), &fresh));
     }
 

@@ -43,6 +43,7 @@ SCRIPT_INPUTS = {
     "scripts/make-photo-test-media.sh",
     "scripts/make-webp-test-media.py",
     "scripts/photo-harness.py",
+    "scripts/photo_frames.py",
     "scripts/plugin-ui-harness.py",
     "scripts/release/build-delta.py",
     "scripts/release/build-latest-manifest.py",

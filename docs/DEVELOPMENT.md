@@ -10,12 +10,14 @@ python3 -B scripts/dev.py check --dry-run
 python3 -B scripts/dev.py check --base origin/main --dry-run
 python3 -B scripts/dev.py check
 python3 -B scripts/dev.py test playback
+python3 -B scripts/dev.py test photo
 ```
 
 - `doctor` 显示平台、架构、提交、Rust 版本和工具状态。环境变量只显示是否设置。可选的 FFmpeg、ffprobe、libx264 和 cargo-deny 缺失会单列。libmpv 只检查开发库和 Windows 运行库文件，实际链接和加载还需编译测试。构建插件另需 `wasm32-unknown-unknown` 目标。
 - `check` 复用 `ci-changes.py --local`，检查暂存区、未暂存改动和未被忽略的未跟踪文件。`--base` 同时考虑本地已有基准与 HEAD 的差异，不执行 fetch。无变更或无法判定范围时选择完整检查。`--dry-run` 只打印分类与命令。
 - 所有范围都执行 `check-project.py`，包含 Python 单测、分层约束和已提交官方包校验。需要平台构建时加跑格式、锁定依赖的工作区测试和严格 Clippy。官方包重新构建和双平台专项仍由各自流程验证。
 - `test playback` 串行运行核心状态机、目录跳过设置、应用播放编排、窗口隔离和无头会话测试。任一组零命中、进程失败或测试输出不完整时返回非零。可加 `--dry-run` 看过滤条件。
+- `test photo` 检查照片头、方向与缩放、快捷键、翻页、幻灯片、缩略图和评分事务。每个过滤条件都要有通过的测试。这个命令无需桌面，也不会生成[实窗验收记录](TESTING.md#照片实测脚本)。
 
 ## 复核当前版本的证据
 
@@ -48,7 +50,7 @@ CI 可在插件专项后生成 JSON 并向作业摘要追加 Markdown。
 python3 -B scripts/dev.py report --require-plugins --github-summary --output target/v2-ci/acceptance.json
 ```
 
-`failed` 或 `invalid` 返回非零。`--require-plugins` 还要求同一次运行的宿主自检和工作区忽略用例清单均有效。未运行的手工媒体专项不阻断这一检查。
+`failed` 或 `invalid` 返回非零。`--require-plugins` 还要求同一次运行的宿主自检和工作区忽略用例清单均有效。`--require-photo` 要求当前提交、平台及二进制对应的 `photo-mode` 实窗记录有效。两个选项可以单独使用，也可同时指定。
 
 ## 比较实测结果
 

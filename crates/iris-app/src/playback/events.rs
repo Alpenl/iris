@@ -112,6 +112,12 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
         let kind = self.session.kind();
         changes.media_kind = kind;
+        if self.loading_visible
+            && !media_load_pending
+            && (last_error.is_some() || !self.view().photo_decode_pending())
+        {
+            self.loading_visible = false;
+        }
 
         let should_flush_subtitles =
             changes.loaded_or_reconfigured && self.session.state().loaded && !media_load_pending;
@@ -304,9 +310,13 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         false
     }
 
-    /// Reveals the delayed 150ms loading pill only if `generation` is still the active local load.
+    /// Preparation and first photo decode have distinct generations. A timer
+    /// from either phase must never reveal the pill for a different load.
     pub fn maybe_show_loading_indicator(&mut self, generation: u64) -> bool {
-        if self.load_generation == generation && self.pending_path.is_some() {
+        if self.load_generation == generation
+            && (self.pending_path.is_some()
+                || (self.session.current().is_some() && self.view().photo_decode_pending()))
+        {
             self.loading_visible = true;
             return true;
         }
@@ -319,7 +329,6 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         if self.load_generation != generation {
             return false;
         }
-        self.pending_path = None;
         self.commit_media_open_generation();
         true
     }
@@ -407,7 +416,11 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     /// Refreshes full or dynamic `MediaStats` and updates `last_stats_refresh`.
     pub fn refresh_cached_stats(&mut self, full: bool, now: Instant) {
-        if full || self.cached_stats.is_none() {
+        // An open Info panel must not force a synchronous mpv query while a
+        // large local image is decoding. Loaded triggers a full refresh.
+        if self.view().photo_decode_pending() && self.session.current().is_some() {
+            self.cached_stats = None;
+        } else if full || self.cached_stats.is_none() {
             self.cached_stats = Some(self.session.media_stats());
         } else if let Some(stats) = &mut self.cached_stats {
             self.session.refresh_dynamic_stats(stats);

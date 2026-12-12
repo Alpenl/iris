@@ -19,11 +19,27 @@ from rust_tests import LIBTEST_FORMAT, configure_mpv_env, passed_tests
 
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON = [sys.executable, "-B"]
-PLAYBACK = [
-    ("iris-core", ["--lib"], ["player::machine::tests::", "store::folder_skip::tests::folder_skip_"]),
-    ("iris-app", ["--lib"], ["playback::tests::", "model::tests::folder_skip_"]),
-    ("iris-app", ["--test", "playback_headless"], ["headless_session_one_shot_attach_slot_and_two_phase_shutdown_contract"]),
-]
+TEST_GROUPS = {
+    "playback": [
+        ("iris-core", ["--lib"], ["player::machine::tests::", "store::folder_skip::tests::folder_skip_"]),
+        ("iris-app", ["--lib"], ["playback::tests::", "model::tests::folder_skip_"]),
+        ("iris-app", ["--test", "playback_headless"],
+         ["headless_session_one_shot_attach_slot_and_two_phase_shutdown_contract"]),
+    ],
+    "photo": [
+        ("iris-core", ["--lib"], ["photo::", "geometry::tests::", "player::machine::tests::photo_",
+                                  "player::tests::photo_", "keymap::tests::photo_rating_",
+                                  "keymap::tests::builtin_schemes_have_zero_conflicts_"]),
+        ("iris-app", ["--lib"], ["catalog::tests::photo_", "catalog::tests::filmstrip_",
+                                 "catalog::photo_prefetch::tests::", "playback::slideshow::tests::",
+                                 "playback::tests::photo_", "model::tests::photo_",
+                                 "plugins::tests::late_decode_cannot_claim_media_opened_"]),
+        ("iris", ["--bin", "iris"], ["ui::state::tests::filmstrip_", "ui::contract_tests::thumb_cache_",
+                                     "ui::contract_tests::photo_", "ui::viewport::tests::",
+                                     "ui::viewport_cards::filmstrip_tests::", "ui::info::tests::photo_",
+                                     "ui::context_menu::tests::photo_"]),
+    ],
+}
 
 
 def _probe(command: list[str]) -> tuple[str, str]:
@@ -133,8 +149,8 @@ def check(base: str | None, dry_run: bool) -> int:
     return 0
 
 
-def playback(dry_run: bool) -> int:
-    for crate, target, filters in PLAYBACK:
+def focused_tests(scope: str, dry_run: bool) -> int:
+    for crate, target, filters in TEST_GROUPS[scope]:
         command = ["cargo", "test", "--locked", "-p", crate, *target, "--", *filters, "--test-threads=1", *LIBTEST_FORMAT]
         if "--test" in target:
             command.append("--exact")
@@ -148,7 +164,7 @@ def playback(dry_run: bool) -> int:
         names = passed_tests(crate, run.stdout)
         if "--test" in target and names != set(filters):
             raise ValueError("unexpected playback_headless case")
-        if crate == "iris-app" and target == ["--lib"]:
+        if scope == "playback" and crate == "iris-app" and target == ["--lib"]:
             policy = {name for name in names if name.startswith("playback::tests::folder_skip_")}
             if not policy:
                 raise ValueError("no passing folder skip playback policy tests")
@@ -167,13 +183,14 @@ def main(argv=None) -> int:
     checks.add_argument("--base", help="Include changes between the named local revision and HEAD")
     checks.add_argument("--dry-run", action="store_true", help="Show the selected commands only")
     tests = commands.add_parser("test", help="Run focused, non-empty Rust test groups")
-    tests.add_argument("scope", choices=["playback"])
+    tests.add_argument("scope", choices=TEST_GROUPS)
     tests.add_argument("--dry-run", action="store_true")
     report = commands.add_parser("report", help="Validate available evidence and summarize remaining acceptance work")
     report.add_argument("--format", choices=["markdown", "json"])
     report.add_argument("--output", type=Path, help="Write to this file (default stdout)")
     report.add_argument("--github-summary", action="store_true", help="Append Markdown to GITHUB_STEP_SUMMARY")
     report.add_argument("--require-plugins", action="store_true", help="Require the complete runtime and inventory pair")
+    report.add_argument("--require-photo", action="store_true", help="Require a current, verified photo-mode result")
     compare = commands.add_parser("compare", help="Compare two measured revisions using performance.py")
     compare.add_argument("base")
     compare.add_argument("candidate")
@@ -185,10 +202,11 @@ def main(argv=None) -> int:
         if args.action == "check":
             return check(args.base, args.dry_run)
         if args.action == "test":
-            return playback(args.dry_run)
+            return focused_tests(args.scope, args.dry_run)
         if args.action == "report":
             from acceptance_report import report
-            return report(args.output, args.format, args.github_summary, args.require_plugins)
+            return report(args.output, args.format, args.github_summary,
+                          require_plugins=args.require_plugins, require_photo=args.require_photo)
         return subprocess.run([*PYTHON, "scripts/performance.py", "compare", args.base, args.candidate, *args.options],
                               cwd=ROOT).returncode
     except subprocess.CalledProcessError as error:

@@ -182,7 +182,7 @@ fn filmstrip_decodes_every_visible_thumbnail_even_at_the_edges() {
         let current = MediaUri::Local(rig.catalog.photo_paths()[pos].clone());
         rig.catalog.sync_current_selection(Some(&current));
         let photos = rig.catalog.photo_paths();
-        let work = rig.catalog.prioritized_filmstrip_window(true, true);
+        let work = rig.catalog.prioritized_filmstrip_window(Some(pos), true);
         assert_eq!(work.len(), 13);
         assert_eq!(work[0], photos[pos]);
         let start = pos.saturating_sub(6).min(photos.len() - 13);
@@ -441,17 +441,17 @@ fn local_directory_browsing_sorting_filtering_filmstrip_and_cached_parent_scan()
     );
     assert_eq!(rig.catalog.filmstrip_index(), 0);
     assert_eq!(
-        rig.catalog.prioritized_filmstrip_window(true, true),
+        rig.catalog.prioritized_filmstrip_window(Some(0), true),
         vec![pic_m.clone(), pic_y.clone(), pic_z.clone()]
     );
     assert!(
         rig.catalog
-            .prioritized_filmstrip_window(false, true)
+            .prioritized_filmstrip_window(None, true)
             .is_empty()
     );
     assert!(
         rig.catalog
-            .prioritized_filmstrip_window(true, false)
+            .prioritized_filmstrip_window(Some(0), false)
             .is_empty()
     );
 

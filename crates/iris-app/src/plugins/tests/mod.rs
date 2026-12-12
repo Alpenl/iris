@@ -22,6 +22,74 @@ use super::{ActiveSource, PluginContext, PluginSideEffect, SOURCE_TIMEOUT};
 use support::{AppRig, LoopbackMediaServer, RecordedOp, build_routed_wat, package_zip, wait_until};
 
 #[test]
+fn late_decode_cannot_claim_media_opened_during_the_next_prepare() {
+    use crate::catalog::CatalogController;
+    use crate::model::AppModel;
+    use crate::playback::PlaybackOrchestrator;
+    use crate::workbench::WorkbenchController;
+    use iris_core::catalog::SidebarMode;
+    use iris_core::library::{SortBy, SortOrder};
+
+    let dir = support::TempDir::new("late-decode");
+    let now = Instant::now();
+    let host = iris_plugin_host::PluginHost::open_in(
+        &dir.0,
+        iris_core::vault::CredentialVault::in_memory(),
+        &[],
+        false,
+    )
+    .unwrap();
+    let (plugins, _rx) = super::PluginController::open_window(host, &[], "graphite", vec![], now);
+    let catalog = CatalogController::with_stores(
+        Default::default(),
+        iris_core::store::Store::load_from_dir(&dir.0),
+        SidebarMode::Browse,
+        SortBy::Name,
+        SortOrder::Asc,
+        now,
+    );
+    let mut app = AppModel::from_parts(
+        PlaybackOrchestrator::new(support::FakePlayer::default(), now),
+        catalog,
+        plugins,
+        WorkbenchController::new(Default::default(), Default::default()),
+    );
+    let [a, b] = ["a.jpg", "b.jpg"].map(|name| dir.0.join(name));
+    let player = app.playback_mut().session_mut();
+    player.state.loaded = false;
+    player.uri = Some(MediaUri::Local(a));
+    assert!(app.advance_plugin_media().0);
+    let generation = app.begin_local_open(Some(b.clone()));
+
+    // A finishes after the plugin generation has advanced for B.
+    app.playback_mut().session_mut().state.loaded = true;
+    app.announce_plugin_media_if_loaded(now);
+    assert!(app.plugins().last_state_media_uri.is_none());
+
+    assert!(app.playback_mut().accept_prepared_load(generation));
+    let target = MediaUri::Local(b);
+    app.playback_mut().session_mut().uri = Some(target.clone());
+    app.announce_plugin_media_if_loaded(now);
+    assert_eq!(app.plugins().last_state_media_uri.as_ref(), Some(&target));
+    let opened = app.plugins().last_state_snapshot.clone().unwrap();
+    app.playback_mut().session_mut().state.paused = !opened.paused;
+    app.announce_plugin_media_if_loaded(now);
+    assert_eq!(app.plugins().last_state_snapshot.as_ref(), Some(&opened));
+
+    // A failed prepare leaves the player on B. Its restored generation
+    // can announce B once the pending path has been cleared.
+    assert!(app.advance_plugin_media().0);
+    let failed = app.begin_local_open(Some(dir.0.join("missing.jpg")));
+    app.announce_plugin_media_if_loaded(now);
+    assert!(app.plugins().last_state_media_uri.is_none());
+    assert!(app.playback_mut().accept_prepared_load(failed));
+    app.playback_mut().on_media_open_failed(now);
+    app.announce_plugin_media_if_loaded(now);
+    assert_eq!(app.plugins().last_state_media_uri.as_ref(), Some(&target));
+    app.shutdown_plugins();
+}
+
+#[test]
 fn modal_submit_validation_failure_preserves_state_until_close_modal() {
     let open_modal_reply = serde_json::to_string(&Reply::Ok {
         ok: vec![

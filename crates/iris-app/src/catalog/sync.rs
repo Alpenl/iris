@@ -850,6 +850,15 @@ impl CatalogController {
         self.uri_slots().get(cur).map(|slot| slot.row_index)
     }
 
+    /// The visible photo index may lead the committed selection during key repeat.
+    pub(crate) fn photo_index(&self, path: &Path) -> Option<usize> {
+        let current = self.filmstrip_index();
+        if self.photo_paths.get(current).is_some_and(|p| p == path) {
+            return Some(current);
+        }
+        self.uri_slots().get(&MediaUri::from(path))?.photo_index
+    }
+
     /// A photo-only step never consumes a pending queue insertion or changes the user's filter.
     /// Use the in-flight path for rapid key repeats, which can be ahead of the displayed selection.
     pub(crate) fn photo_step_target(&self, current: &MediaUri, delta: isize) -> Option<StepAction> {
@@ -869,11 +878,7 @@ impl CatalogController {
             if photos.len() < 2 {
                 return None;
             }
-            let pos = if photos.get(self.filmstrip_index).is_some_and(|p| p == path) {
-                self.filmstrip_index
-            } else {
-                self.uri_slots().get(current)?.photo_index?
-            };
+            let pos = self.photo_index(path)?;
             let next = (pos as isize + dir).rem_euclid(photos.len() as isize) as usize;
             return Some(StepAction::OpenMediaUri {
                 uri: MediaUri::Local(photos[next].clone()),
@@ -893,16 +898,15 @@ impl CatalogController {
     }
 
     /// A full, center-outward decode window even when the visible slice is pinned to either end.
-    pub fn prioritized_filmstrip_window(
+    pub(crate) fn prioritized_filmstrip_window(
         &self,
-        is_photo: bool,
+        selection: Option<usize>,
         filmstrip_enabled: bool,
     ) -> Vec<PathBuf> {
-        if !is_photo || !filmstrip_enabled || self.photo_paths.len() < 2 {
-            return Vec::new();
-        }
         let len = self.photo_paths.len();
-        let cur = self.filmstrip_index.min(len - 1);
+        let Some(cur) = selection.filter(|&i| filmstrip_enabled && len >= 2 && i < len) else {
+            return Vec::new();
+        };
         let count = len.min(13);
         let start = cur.saturating_sub(count / 2).min(len - count);
         let end = start + count;
