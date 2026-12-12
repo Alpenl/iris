@@ -159,6 +159,10 @@ REQUIRED_PLUGIN_KEYS: tuple[str, ...] = (
     "timed_cues",
 )
 
+# Logical text sizes relative to the 12px dock design. Derive the expected
+# scale from the selected setting independently of the renderer's reported scale.
+UI_LAYOUT_SCALES = {"small": 1.0, "standard": 13 / 12, "large": 15 / 12, "xlarge": 17 / 12}
+
 _HEX_COLOR_RE = re.compile(r"^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 _LOG_TIMESTAMP_PREFIX_RE = re.compile(r"^\s*(?:\d+(?:\.\d+)?\s+)?$")
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -170,7 +174,10 @@ def _load_control_client_class():
 
 
 def _is_real_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    try:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _is_non_negative_int(value: Any) -> bool:
@@ -178,10 +185,7 @@ def _is_non_negative_int(value: Any) -> bool:
 
 
 def visible_toolbar_limit(width: float) -> int:
-    """Return the width-responsive visible toolbar button cap (``2`` / ``4`` / ``8`` / ``12``).
-
-    Matches ``crates/iris/src/ui/plugin_ui/mod.rs::visible_toolbar_limit``.
-    """
+    """Return the button cap for a dock width normalized to 1.0× UI scale."""
     if not _is_real_number(width) or width < 0.0:
         return 2
     w = float(width)
@@ -509,6 +513,107 @@ def check_luminance_monotonicity(colors: dict[str, Any]) -> list[str]:
                     f"light theme text_faint darker than text_dim: dim={lum_dim:.4f}, faint={lum_faint:.4f}"
                 )
 
+    return errors
+
+
+def _f32(value: float) -> float:
+    # GPUI measures in f32. A double-only division at a fractional scale can
+    # cross a breakpoint even when the JSON width round-trips exactly.
+    return struct.unpack("f", struct.pack("f", value))[0]
+
+
+def _toolbar_cap(snapshot: dict[str, Any], errors: list[str]) -> int | None:
+    size = snapshot.get("ui_size")
+    scale = UI_LAYOUT_SCALES.get(size) if isinstance(size, str) else None
+    measured = "toolbar_inline" in snapshot["plugins"]
+    if scale is None and ("ui_size" in snapshot or measured or "layout_scale" in snapshot):
+        errors.append(f"missing or invalid ui_size for toolbar measurement: {size!r}")
+        return None
+    if "layout_scale" in snapshot or measured:
+        actual = snapshot.get("layout_scale")
+        if not _is_real_number(actual) or not math.isclose(actual, scale, abs_tol=1e-6):
+            errors.append(f"layout_scale={actual!r} disagrees with ui_size={size!r}")
+    if snapshot["dock_visible"] is not True:
+        return None
+    bounds = snapshot["bounds"]
+    try:
+        dock = normalize_rect(bounds.get("dock")) if isinstance(bounds, dict) else None
+        if dock is None or dock[2] <= 0 or dock[3] <= 0:
+            raise ValueError("missing or non-positive dock bounds")
+        # Legacy snapshots without ui_size can only prove the most permissive
+        # cap. A floating dock or docked sidebar is already reflected in dock.w.
+        normalized = _f32(_f32(dock[2]) / _f32(scale or 1.0))
+        if not math.isfinite(normalized) or normalized <= 0:
+            raise ValueError("dock width outside the f32 range")
+    except (OverflowError, ValueError) as exc:
+        errors.append(f"toolbar width unmeasured: {exc}")
+        return None
+    return visible_toolbar_limit(normalized)
+
+
+def _validate_toolbar(snapshot: dict[str, Any], tolerance: float) -> list[str]:
+    errors: list[str] = []
+    plugins = snapshot["plugins"]
+    total, visible = plugins["toolbar_total"], plugins["toolbar_visible"]
+    cap = _toolbar_cap(snapshot, errors)
+    if visible > total:
+        errors.append(f"plugins.toolbar_visible={visible} > toolbar_total={total}")
+    if cap is not None and visible > cap:
+        errors.append(f"plugins.toolbar_visible={visible} exceeds cap {cap} for measured dock")
+    if "toolbar_inline" not in plugins:
+        # Earlier devtools reported a theoretical slot count even when hidden.
+        if "toolbar_buttons" in plugins or "toolbar_overflow_buttons" in plugins:
+            errors.append("plugins.toolbar_inline missing from measured toolbar snapshot")
+        if cap is None and visible > 12:
+            errors.append(f"plugins.toolbar_visible={visible} exceeds global cap 12")
+        return errors
+
+    inline = plugins["toolbar_inline"]
+    if not isinstance(inline, bool):
+        return errors + ["plugins.toolbar_inline must be a bool"]
+    if inline and snapshot["dock_visible"] is not True:
+        errors.append("plugins.toolbar_inline cannot be true with a hidden dock")
+    if not inline and visible:
+        errors.append("plugins.toolbar_visible must be zero when the toolbar slot is hidden")
+    if inline and cap is not None and visible < min(total, cap):
+        errors.append(f"plugins.toolbar_visible={visible} below expected inline count {min(total, cap)}")
+
+    bounds = snapshot["bounds"] if isinstance(snapshot["bounds"], dict) else {}
+    dock = bounds.get("dock")
+    trigger = bounds.get("plugin_overflow")
+    has_overflow = inline and total > visible
+    if has_overflow and not bounds_within_rect(trigger, dock, tolerance=tolerance):
+        errors.append("bounds.plugin_overflow is missing or outside the dock")
+    if not has_overflow and trigger is not None:
+        errors.append("unexpected bounds.plugin_overflow without inline overflow")
+
+    seen: set[tuple[str, str]] = set()
+    for field in ("toolbar_buttons", "toolbar_overflow_buttons"):
+        buttons = plugins.get(field)
+        if not isinstance(buttons, list):
+            errors.append(f"plugins.{field} must be a list of measured buttons")
+            continue
+        if field == "toolbar_buttons":
+            if len(buttons) != visible:
+                errors.append(f"measured {len(buttons)} inline buttons, expected toolbar_visible={visible}")
+        elif buttons and (not has_overflow or len(buttons) > total - visible):
+            errors.append("measured toolbar overflow buttons exceed available overflow")
+        for index, button in enumerate(buttons):
+            label = f"plugins.{field}[{index}]"
+            if not isinstance(button, dict) or not all(
+                isinstance(button.get(key), str) and button[key] for key in ("plugin_id", "id", "action_id")
+            ):
+                errors.append(f"{label} missing button identity")
+                continue
+            key = (button["plugin_id"], button["id"])
+            if key in seen:
+                errors.append(f"duplicate toolbar button {key!r}")
+            seen.add(key)
+            rect = button.get("bounds")
+            if not bounds_within_window(rect, snapshot["window"], tolerance=tolerance):
+                errors.append(f"{label}.bounds missing or outside window")
+            elif field == "toolbar_buttons" and not bounds_within_rect(rect, dock, tolerance=tolerance):
+                errors.append(f"{label}.bounds outside dock")
     return errors
 
 
@@ -897,17 +1002,7 @@ def validate_ui_snapshot(
             _is_non_negative_int(plugins.get("toolbar_visible"))
             and _is_non_negative_int(plugins.get("toolbar_total"))
         ):
-            if window_size is not None:
-                toolbar_cap = visible_toolbar_limit(window_size[0])
-                if plugins["toolbar_visible"] > toolbar_cap:
-                    errors.append(
-                        f"plugins.toolbar_visible={plugins['toolbar_visible']} exceeds cap {toolbar_cap} "
-                        f"for window width {window_size[0]:.0f}"
-                    )
-            if plugins["toolbar_visible"] > plugins["toolbar_total"]:
-                errors.append(
-                    f"plugins.toolbar_visible={plugins['toolbar_visible']} > toolbar_total={plugins['toolbar_total']}"
-                )
+            errors.extend(_validate_toolbar(snapshot, bounds_tolerance))
         if (
             min_status_total is not None
             and _is_non_negative_int(plugins.get("status_total"))

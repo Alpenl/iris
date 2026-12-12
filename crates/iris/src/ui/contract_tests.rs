@@ -1118,18 +1118,28 @@ fn dock_separator_collapsing_strips_leading_trailing_adjacent_and_spacer_edges()
 #[test]
 fn dock_visibility_and_more_menu_overflow_cover_all_controls_without_gaps_or_duplicates() {
     use iris_core::library::Kind;
-    use iris_core::settings::DockStyle;
+    use iris_core::settings::{DockStyle, UiSize};
 
-    use super::controls::{
-        DockOverflowControl, DockVisibility, MAX_VISIBLE_TOOLBAR_BUTTONS, visible_toolbar_count,
-    };
+    use super::controls::{DockOverflowControl, DockVisibility, visible_toolbar_count_for_width};
     use super::plugin_ui::MAX_VISIBLE_STATUS_BADGES;
 
-    assert_eq!(MAX_VISIBLE_TOOLBAR_BUTTONS, 4);
     assert_eq!(MAX_VISIBLE_STATUS_BADGES, 2);
-    assert_eq!(visible_toolbar_count(0), 0);
-    assert_eq!(visible_toolbar_count(3), 3);
-    assert_eq!(visible_toolbar_count(6), 4);
+    assert_eq!(visible_toolbar_count_for_width(0, 1760.), 0);
+    assert_eq!(visible_toolbar_count_for_width(3, 1440.), 3);
+    for (width, expected) in [(960., 2), (1120., 4), (1440., 8), (1760., 12)] {
+        assert_eq!(visible_toolbar_count_for_width(15, width), expected);
+    }
+    for (size, expected) in [
+        (UiSize::Small, 8),
+        (UiSize::Standard, 4),
+        (UiSize::Large, 4),
+        (UiSize::XLarge, 2),
+    ] {
+        assert_eq!(
+            visible_toolbar_count_for_width(12, 1440. / size.layout_scale()),
+            expected
+        );
+    }
 
     let expected_video = [
         DockOverflowControl::Subtitles,

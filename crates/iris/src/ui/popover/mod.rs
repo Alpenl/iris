@@ -1318,10 +1318,15 @@ fn render_plugin_overflow_popover(
                             .unwrap_or_else(|| crate::assets::icon_path(Icon::Puzzle));
                         let stable_id =
                             SharedString::from(format!("plugin-tb-ov:{plugin_id}:{}", button.id));
+                        let row = div().id(stable_id);
+                        #[cfg(any(debug_assertions, feature = "devtools"))]
+                        let row = row.relative().child(super::chrome::toolbar_button_probe(
+                            &m.chrome.probes.toolbar_overflow_buttons,
+                            &plugin_id,
+                            &button,
+                        ));
                         with_kb_focus_ring(
-                            div()
-                                .id(stable_id)
-                                .h(t.row_h)
+                            row.h(t.row_h)
                                 .w_full()
                                 .px(px(10.))
                                 .flex()

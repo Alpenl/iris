@@ -253,6 +253,50 @@ impl DirectoryPopup {
     }
 }
 
+#[cfg(any(debug_assertions, feature = "devtools"))]
+pub(super) struct ToolbarButtonProbe {
+    pub(super) plugin_id: String,
+    pub(super) id: String,
+    pub(super) action_id: String,
+    pub(super) bounds: Bounds<Pixels>,
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+type ToolbarButtonProbes = Rc<std::cell::RefCell<Vec<ToolbarButtonProbe>>>;
+
+/// Measure the button itself, clipped to the current dock or scroll viewport.
+/// The absolute canvas contributes no width and does not register a hit target.
+#[cfg(any(debug_assertions, feature = "devtools"))]
+pub(super) fn toolbar_button_probe(
+    probes: &ToolbarButtonProbes,
+    plugin_id: &str,
+    button: &iris_api::ToolbarButton,
+) -> impl gpui::IntoElement + use<> {
+    use gpui::Styled;
+
+    let probes = probes.clone();
+    let plugin_id = plugin_id.to_owned();
+    let id = button.id.clone();
+    let action_id = button.action_id.clone();
+    gpui::canvas(
+        move |rect, window, _| {
+            let bounds = rect.intersect(&window.content_mask().bounds);
+            if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
+                probes.borrow_mut().push(ToolbarButtonProbe {
+                    plugin_id,
+                    id,
+                    action_id,
+                    bounds,
+                });
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+}
+
 /// Shared layout probes written during GPUI prepaint for hit-testing, popovers, and devtools.
 #[derive(Clone, Default)]
 pub(super) struct LayoutProbes {
@@ -269,6 +313,10 @@ pub(super) struct LayoutProbes {
     pub(super) anchor_more: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_variants: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_plugin_overflow: Rc<Cell<Option<Bounds<Pixels>>>>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) toolbar_buttons: ToolbarButtonProbes,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) toolbar_overflow_buttons: ToolbarButtonProbes,
     pub(super) anchor_presets: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_settings: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_sidebar_toggle: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -293,6 +341,11 @@ impl LayoutProbes {
         self.anchor_more.set(None);
         self.anchor_variants.set(None);
         self.anchor_plugin_overflow.set(None);
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        {
+            self.toolbar_buttons.borrow_mut().clear();
+            self.toolbar_overflow_buttons.borrow_mut().clear();
+        }
         self.anchor_presets.set(None);
         self.anchor_settings.set(None);
         self.anchor_sidebar_toggle.set(None);

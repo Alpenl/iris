@@ -83,7 +83,7 @@ python -B scripts/test-plugin-v2-examples.py --release   # 默认即为 --releas
 
 **声明式 UI 槽位、增量控件与矢量叠层（两层自由度哲学）**：
 - **侧栏与弹窗（`UiSidebar` / `UiModal`）**：单面板上限提升至 **64** 分区、**512** 控件、容器嵌套深度 **≤ 4**；共用 `Widget` 控件树新增布局与富媒原语 `Row`、`Column`、`Card`、`Badge`、`Image`（远端 `NetHttp` 缩略图或安全子集静态内联 SVG，二选一），并为 `Label`/`Stat`/`Progress`/`Button`/`ListItem`/`StatusBadge`/`ToolbarButton` 增加色彩、禁用、提示与次级操作等可选样式字段；`SidebarSection` 支持 `collapsible`/`collapsed` 折叠；`PluginModal` 支持自定义 `width`（`320..=920`）、`max_height`（`240..=820`）与 `hide_footer`；`ViewTimer` 最小间隔放宽至 `250..=300_000 ms`（隐藏面板自动停表）。侧栏仅在存在活跃插件面板时显示「插件」标签。
-- **底栏状态与工具栏槽位（`UiStatus` / `UiToolbar`）**：按底栏可用宽度自适应呈现——`UiStatus` 支持宽度响应式 **2..=6** 枚可见徽标、每插件经 `SetStatuses` 最多声明 **8** 枚，超出收纳为可点击的 `+N` 溢出浮层；`UiToolbar` 支持宽度响应式 **4 / 8 / 12** 枚可见按钮，超出收纳至 `PluginOverflow` 浮层，元素 ID 绑定 `plugin_id` 防止跨插件冲突。
+- **底栏状态与工具栏槽位（`UiStatus` / `UiToolbar`）** 随底栏可用宽度变化。`UiStatus` 显示 **2 至 6** 枚徽标，每个插件经 `SetStatuses` 最多声明 **8** 枚。`UiToolbar` 有独立的内联槽位，底栏过窄时所有按钮移入「更多」。槽位可用时，按实测底栏逻辑宽度除以界面缩放比例计算。归一化宽度小于 1120 时最多显示 **2** 枚，达到 1120、1440、1760 时分别增至 **4、8、12** 枚。多出的按钮和徽标由 `+N` 打开 `PluginOverflow` 浮层。按钮 ID 与 `plugin_id` 一起标识操作。
 - **视口叠层（`UiOverlay` / `TimedOverlay`）**：解除大面积 `OverlayNode::Box` 透明度封顶与强制边框，上限提升至 **256** 节点、总元素成本 **2,048**、`Bars` **256** 柱，并对齐校验与渲染边界（`Box` 圆角 `0..=64` / 描边 `0..=16`、`Line` 线宽 `0.5..=16`、`Text` 字号 `8..=160`、`Grid` `1..=32`、`Crosshair` `0.005..=1.0`）；新增矢量折线/多边形 `OverlayNode::Polyline`（≤ 256 点）与正圆 `OverlayNode::Circle`，`TimedOverlay` 文本弹幕/字幕（`CueContent::Text`）支持独立 `opacity` 与 `bg` 背景色。为确保完全可恢复，全局逃生键 `⌘⌥⇧R` / `Ctrl+Alt+Shift+R`（`ResetAppearance`）除禁用主题插件与关闭弹窗外，会同步清空全部静态与时间轴叠层，并自动禁用持有大面积不透明视口遮罩（`w * h > 0.65 && fill && opacity > 0.75`）的非主题插件以阻断重绘循环（良性参考线插件如 `iris.guides` 保持启用）。
 
 **纯声明式与运行期主题及壳层契约（`UiThemeSpec` + `UiShellSpec`）**：
@@ -146,4 +146,12 @@ python -B scripts/plugin-ui-harness.py --bin target/release/iris   # 需 --featu
 iris --check-plugin-runtime
 ```
 
-最后一个命令校验嵌入包并在实际宿主进程执行 JIT/实例化/回调，输出 JSON；不启动 UI 或读取用户插件。CI 在 Windows、macOS Intel/ARM 上运行真实 Guest；发布脚本对签名后的实际产物重复执行冒烟检查。配置了流水线不等于平台已验证，详见实施证据与 [总 issue #2](https://github.com/Alpenl/iris/issues/2)。
+`iris --check-plugin-runtime` 校验嵌入包并在实际宿主进程执行 JIT、实例化和回调，输出 JSON，不启动 UI 或读取用户插件。CI 在 Windows、macOS Intel/ARM 上运行真实 Guest。发布脚本对签名后的实际产物重复执行冒烟检查。配置了流水线不等于平台已验证，详见实施证据与 [总 issue #2](https://github.com/Alpenl/iris/issues/2)。
+
+### 工具栏实窗验证
+
+实窗脚本从 `ui_json.bounds.dock.w` 读取已考虑侧栏和浮动边距的底栏宽度，按 `ui_size` 独立换算，Small、Standard、Large、XLarge 的比例依次为 12/12、13/12、15/12、17/12。脚本同时核对宿主报告的 `layout_scale`。例如底栏宽 1440 且界面为 XLarge，归一化后约为 1016，最多显示两枚按钮。
+
+`plugins.toolbar_total` 是符合显示条件的按钮总数，`toolbar_inline` 表示底栏是否开放内联槽位，`toolbar_visible` 是布局预计显示的数量。底栏隐藏或整组移入「更多」时预计数量为零。调试构建及 `devtools` 构建另外记录当帧的 `toolbar_buttons`、`toolbar_overflow_buttons` 和 `bounds.plugin_overflow`。两组按钮分别属于底栏和已打开的 `+N` 浮层，包含 `plugin_id`、`id`、`action_id` 和裁剪后的 `bounds`。验证交互时点击矩形中心并检查插件响应，几何测量本身无法证明点击生效。
+
+旧快照没有按钮探针时仅检查数量上界。若还缺少 `ui_size`，按最宽松的 1× 比例估算上界。旧版隐藏底栏的预计数量可能非零，此时只检查总数和全局上限。可见底栏缺少有效实测矩形时，脚本报告未测量，避免用窗口宽度代替。

@@ -18,11 +18,14 @@ use super::super::kit::{ghost, icon, icon_button, icon_on_ghost, tip};
 use super::super::plugin_ui::MAX_VISIBLE_STATUS_BADGES;
 use super::super::state::PopoverKind;
 use super::super::views::model_listener;
-use super::fields::MAX_VISIBLE_TOOLBAR_BUTTONS;
 use super::timeline::render_timeline_inline;
 use super::{anchor_wrap, dock_row_pad_x, dock_sep};
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
+
+/// Width reclamation starts from four occupied button slots. The inline limit
+/// is calculated separately by the responsive toolbar and ranges from 2 to 12.
+const TOOLBAR_BASELINE_BUTTONS: usize = 4;
 
 /// Live occupancy of optional plugin/stream slots on the bottom dock so empty slots do not
 /// reserve phantom width and starve core controls (`Volume`, `Speed`, `Audio`, `Loop`).
@@ -38,7 +41,7 @@ impl DockSlotOccupancy {
     /// Conservative worst-case slot occupancy used by static baseline `for_width`.
     #[cfg(test)]
     pub(in crate::ui) const WORST_CASE: Self = Self {
-        toolbar_buttons: MAX_VISIBLE_TOOLBAR_BUTTONS,
+        toolbar_buttons: TOOLBAR_BASELINE_BUTTONS,
         status_badges: MAX_VISIBLE_STATUS_BADGES,
         has_stream_variant: true,
         has_dock_sidebar_toggle: false,
@@ -48,8 +51,7 @@ impl DockSlotOccupancy {
     /// Zero hidden slack: every occupied toolbar button, status badge, or stream variant
     /// immediately reduces reclaimed width, and `Kind::Photo` never claims stream-variant credit.
     pub(in crate::ui) fn reclaimed_width_for_kind(self, kind: Kind) -> f32 {
-        let free_tb =
-            MAX_VISIBLE_TOOLBAR_BUTTONS.saturating_sub(self.toolbar_buttons) as f32 * 24.0;
+        let free_tb = TOOLBAR_BASELINE_BUTTONS.saturating_sub(self.toolbar_buttons) as f32 * 24.0;
         let free_status =
             MAX_VISIBLE_STATUS_BADGES.saturating_sub(self.status_badges) as f32 * 32.0;
         let free_variant = if kind != Kind::Photo && !self.has_stream_variant {

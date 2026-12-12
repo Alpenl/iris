@@ -9,6 +9,7 @@ import copy
 from importlib.util import module_from_spec, spec_from_file_location
 import io
 import json
+import math
 import os
 from pathlib import Path
 import stat
@@ -96,6 +97,35 @@ def _make_snapshot(**overrides) -> dict:
         else:
             snap[key] = value
     return snap
+
+
+def _toolbar_button(plugin_id: str, index: int, y: float = 864.0) -> dict:
+    return {
+        "plugin_id": plugin_id,
+        "id": f"button-{index}",
+        "action_id": f"action-{index}",
+        "bounds": [120.0 + 30 * index, y, 28.0, 28.0],
+    }
+
+
+def _toolbar_snapshot(size: str, scale: float, width: float, visible: int, *, total=12, inline=True) -> dict:
+    return _make_snapshot(
+        ui_size=size,
+        layout_scale=scale,
+        window={"w": max(1440, width)},
+        bounds={
+            "dock": [0.0, 856.0, width, 44.0],
+            "more_menu": None,
+            "plugin_overflow": [520.0, 864.0, 28.0, 28.0] if inline and total > visible else None,
+        },
+        plugins={
+            "toolbar_total": total,
+            "toolbar_visible": visible,
+            "toolbar_inline": inline,
+            "toolbar_buttons": [_toolbar_button("test.plugin", i) for i in range(visible)],
+            "toolbar_overflow_buttons": [],
+        },
+    )
 
 
 def _make_filtered_png(
@@ -465,7 +495,7 @@ class ValidateUiSnapshotTests(unittest.TestCase):
         self.assertTrue(any("'browse' page" in e for e in errs), msg=errs)
         self.assertTrue(any("status_total=0 < expected minimum 1" in e for e in errs), msg=errs)
 
-    def test_responsive_toolbar_cap_tracks_window_width(self):
+    def test_responsive_toolbar_cap_and_legacy_snapshots(self):
         for width, expected in (
             (float("nan"), 2),
             (float("inf"), 2),
@@ -518,6 +548,108 @@ class ValidateUiSnapshotTests(unittest.TestCase):
         )
         errs_impossible = harness.validate_ui_snapshot(impossible)
         self.assertTrue(any("toolbar_visible=4 > toolbar_total=3" in e for e in errs_impossible), msg=errs_impossible)
+
+        # A legacy payload with no size can still rule out eight buttons on a 760px floating dock.
+        old = _make_snapshot(
+            bounds={"dock": [340, 856, 760, 44], "more_menu": None},
+            plugins={"toolbar_total": 12, "toolbar_visible": 8},
+        )
+        self.assertIn("exceeds cap 2", str(harness.validate_ui_snapshot(old)))
+        old.update(dock_visible=False, bounds={**old["bounds"], "dock": None})
+        self.assertEqual(harness.validate_ui_snapshot(old), [])
+
+    def test_toolbar_budget_uses_measured_dock_at_each_scale_and_breakpoint(self):
+        # Fixed measured inputs and independently calculated capacities. The
+        # last pair straddles the actual f32 breakpoint at Standard size.
+        for size, scale, width, cap in (
+            ("small", 1, 1119.9999, 2),
+            ("small", 1, 1120, 4),
+            ("small", 1, 1439.99, 4),
+            ("small", 1, 1440, 8),
+            ("small", 1, 1759.99, 8),
+            ("small", 1, 1760, 12),
+            ("standard", 13/12, 1440, 4),
+            ("standard", 13/12, 1560, 8),
+            ("large", 1.25, 1399.99, 2),
+            ("large", 1.25, 1400, 4),
+            ("xlarge", 17/12, 1440, 2),
+            ("xlarge", 17/12, 2040, 8),
+            ("standard", 13/12, 1906.6666, 8),
+            ("standard", 13/12, 1906.6668, 12),
+        ):
+            with self.subTest(size=size, width=width):
+                snapshot = _toolbar_snapshot(size, scale, width, cap, total=15)
+                self.assertEqual(harness.validate_ui_snapshot(snapshot), [])
+                bad = _toolbar_snapshot(size, scale, width, cap + 1, total=15)
+                self.assertIn(f"exceeds cap {cap}", str(harness.validate_ui_snapshot(bad)))
+
+        for visible in (2, 8):
+            snapshot = _toolbar_snapshot("xlarge", 17/12, 1440, visible)
+            snapshot["plugins"]["toolbar_cap"] = 8  # A model prediction must not decide the test.
+            errors = harness.validate_ui_snapshot(snapshot)
+            if visible == 2:
+                self.assertEqual(errors, [])
+            else:
+                self.assertIn("toolbar_visible=8 exceeds cap 2", str(errors))
+
+    def test_toolbar_respects_sidebar_and_floating_dock_without_subtracting_twice(self):
+        sidebar = _toolbar_snapshot("small", 1, 1160, 4)
+        sidebar["directory_open"] = True
+        self.assertEqual(harness.validate_ui_snapshot(sidebar), [])
+        sidebar["plugins"]["toolbar_visible"] = 8
+        self.assertIn("exceeds cap 4", str(harness.validate_ui_snapshot(sidebar)))
+
+        floating = _toolbar_snapshot("standard", 13/12, 760, 2)
+        floating["dock_style"] = "floating"
+        floating["shell"].update(dock_mode="floating_auto_hide", dock_margin=12, floating_dock_max_width=760)
+        self.assertEqual(harness.validate_ui_snapshot(floating), [])
+        floating["plugins"]["toolbar_visible"] = 4
+        self.assertIn("exceeds cap 2", str(harness.validate_ui_snapshot(floating)))
+
+    def test_toolbar_distinguishes_hidden_empty_and_unmeasured_snapshots(self):
+        empty = _toolbar_snapshot("small", 1, 1440, 0, total=0)
+        self.assertEqual(harness.validate_ui_snapshot(empty), [])
+        narrow = _toolbar_snapshot("standard", 13/12, 560, 0, inline=False)
+        self.assertEqual(harness.validate_ui_snapshot(narrow), [])
+        narrow["dock_visible"] = False
+        narrow["bounds"]["dock"] = None
+        self.assertEqual(harness.validate_ui_snapshot(narrow, expect_empty_state=True), [])
+        narrow["plugins"]["toolbar_visible"] = 2
+        self.assertIn("must be zero", str(harness.validate_ui_snapshot(narrow)))
+
+        for dock in (
+            None, [0, 856, 0, 44], [0, 856, -10, 44], [0, 856, math.nan, 44],
+            [0, 856, math.inf, 44], [0, 856, True, 44], {"w": 1440},
+            [0, 856, 1e40, 44], [0, 856, 10**400, 44],
+        ):
+            with self.subTest(dock=dock):
+                bad = _toolbar_snapshot("small", 1, 1440, 8)
+                bad["bounds"]["dock"] = dock
+                self.assertIn("toolbar width unmeasured", str(harness.validate_ui_snapshot(bad)))
+        for field, value in (("ui_size", "unknown"), ("ui_size", []), ("layout_scale", 0),
+                             ("layout_scale", True), ("layout_scale", math.nan), ("layout_scale", 1)):
+            bad = _toolbar_snapshot("xlarge", 17/12, 1440, 2)
+            bad[field] = value
+            self.assertIn(field, str(harness.validate_ui_snapshot(bad)))
+
+    def test_toolbar_probes_are_distinct_from_the_model_and_scoped_to_the_plugin(self):
+        snapshot = _toolbar_snapshot("xlarge", 17/12, 1440, 2)
+        plugins = snapshot["plugins"]
+        plugins["toolbar_overflow_buttons"] = [_toolbar_button("another.plugin", 0, 802)]
+        self.assertEqual(harness.validate_ui_snapshot(snapshot), [])
+        plugins["toolbar_overflow_buttons"][0]["plugin_id"] = "test.plugin"
+        self.assertIn("duplicate toolbar button", str(harness.validate_ui_snapshot(snapshot)))
+        plugins["toolbar_overflow_buttons"] = []
+        plugins["toolbar_buttons"].pop()
+        self.assertIn("measured 1 inline buttons", str(harness.validate_ui_snapshot(snapshot)))
+        plugins["toolbar_buttons"].append(_toolbar_button("test.plugin", 1, 804))
+        self.assertIn("bounds outside dock", str(harness.validate_ui_snapshot(snapshot)))
+        snapshot["bounds"]["plugin_overflow"] = None
+        self.assertIn("bounds.plugin_overflow is missing", str(harness.validate_ui_snapshot(snapshot)))
+        del plugins["toolbar_inline"]
+        self.assertIn("toolbar_inline missing", str(harness.validate_ui_snapshot(snapshot)))
+        underfilled = _toolbar_snapshot("standard", 13/12, 1440, 2)
+        self.assertIn("below expected inline count 4", str(harness.validate_ui_snapshot(underfilled)))
 
     def test_expected_shell_contract_themes_never_override_structure(self):
         std = harness.expected_shell_contract("graphite", "standard", "standard")
