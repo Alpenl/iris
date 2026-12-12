@@ -3,9 +3,7 @@
 
 mod file_associations;
 mod photo;
-pub(crate) use photo::{
-    FileVersion, PhotoPixels, decode_photo, forecast_bytes as photo_forecast_bytes,
-};
+pub(crate) use photo::{PhotoPixels, decode_photo, forecast_bytes as photo_forecast_bytes};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]

@@ -15,8 +15,9 @@ use iris_core::player::Prepared;
 
 use super::WindowShell;
 use super::photo_controls::Reference;
-use crate::platform::{self, FileVersion, PhotoPixels};
+use crate::platform::{self, PhotoPixels};
 use crate::video::PhotoPlane;
+use iris_core::photo::FileVersion;
 
 const PREVIEW: u32 = 1024;
 
@@ -108,32 +109,22 @@ pub(super) struct PhotoRequest {
 }
 
 impl PhotoRequest {
-    // Stamp the target before reading its header. A replacement between
-    // prepare and decode must not mix the first file's EXIF with new pixels.
-    pub(super) fn before_prepare(&self, path: &Path) -> Option<FileVersion> {
-        self.scope.live().then(|| FileVersion::read(path)).flatten()
-    }
-
-    pub(super) async fn resolve(
-        self,
-        prepared: &Prepared,
-        original: Option<FileVersion>,
-    ) -> Option<(Frame, bool)> {
+    pub(super) async fn resolve(self, prepared: &Prepared) -> Option<(Frame, bool)> {
         if prepared.kind() != Some(Kind::Photo) || !self.scope.live() {
             return None;
         }
         let path = prepared.target()?;
-        let version = original?;
+        let version = prepared.photo_version()?;
         if let Some(hit) = self.cached
             && hit.path == path
-            && hit.version == version
-            && FileVersion::read(path)? == version
+            && hit.version == *version
+            && FileVersion::read(path)? == *version
             && self.scope.live()
         {
             return Some((hit, true));
         }
         self.scope
-            .decode(path.into(), PREVIEW, Some(&version), None)
+            .decode(path.into(), PREVIEW, Some(version), None)
             .await
             .map(|f| (f, false))
     }

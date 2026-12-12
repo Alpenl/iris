@@ -16,6 +16,7 @@ pub struct Prepared {
     pub(super) kind: Option<Kind>,
     pub(super) photo: Option<Photo>,
     pub(super) native_photo: bool,
+    photo_version: Option<photo::FileVersion>,
 }
 
 impl Prepared {
@@ -38,6 +39,11 @@ impl Prepared {
 
     pub fn kind(&self) -> Option<Kind> {
         self.kind
+    }
+
+    /// Version of the actual photo chosen by the scan, including folder opens.
+    pub fn photo_version(&self) -> Option<&photo::FileVersion> {
+        self.photo_version.as_ref()
     }
 
     /// Only a successfully decoded still with the same oriented source
@@ -89,13 +95,16 @@ pub fn prepare(path: &Path, cached: Option<(PathBuf, ScanResult)>) -> Result<Pre
     {
         anyhow::bail!("media path is not a regular file");
     }
-    let photo = target
-        .as_deref()
-        .filter(|_| kind == Some(Kind::Photo))
-        .map(photo::probe_for_open)
-        .transpose()?;
+    let (photo, photo_version) = match target.as_deref() {
+        Some(path) if kind == Some(Kind::Photo) => {
+            let (photo, version) = photo::probe_for_open(path)?;
+            (Some(photo), version)
+        }
+        _ => (None, None),
+    };
     Ok(Prepared {
         native_photo: false,
+        photo_version,
         folder,
         entries,
         subfolders,
@@ -158,7 +167,7 @@ pub fn prepare_queue(paths: Vec<PathBuf>) -> Option<PreparedQueue> {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     let photo = (first.kind == Kind::Photo)
-        .then(|| photo::probe_for_open(&first.path))
+        .then(|| photo::probe_for_open(&first.path).map(|(photo, _)| photo))
         .transpose()
         .ok()?;
     Some(PreparedQueue {

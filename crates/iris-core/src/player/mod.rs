@@ -338,6 +338,7 @@ impl Session {
             kind,
             photo,
             native_photo,
+            ..
         } = prepared;
         let dir = LocalDirectory {
             folder: Some(folder),

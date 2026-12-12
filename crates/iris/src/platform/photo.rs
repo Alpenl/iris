@@ -1,10 +1,8 @@
 //! Bound in-flight decodes and resident native surfaces together, across windows.
 //! A layer and a cache may share a surface, so charge the last owner once.
-use iris_core::library::{self, Kind};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
 
 #[cfg(target_os = "macos")]
 use super::macos as native;
@@ -17,73 +15,6 @@ const SINGLE_LIMIT: u64 = 200 * MIB;
 // remains visible until its replacement is published. Shared by all windows.
 const RESIDENT_LIMIT: u64 = 2 * SINGLE_LIMIT;
 static RESIDENT: AtomicU64 = AtomicU64::new(0);
-
-/// A path alone is not a cache key. Check before and after a decode and
-/// before promoting a prefetched surface, including for a repeated filename.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FileVersion {
-    size: u64,
-    modified: SystemTime,
-    #[cfg(unix)]
-    unix: (u64, u64, i64, i64),
-    #[cfg(windows)]
-    windows: (u32, u32, u32, i64),
-}
-
-#[cfg(windows)]
-fn windows_version(file: &std::fs::File) -> Option<(u32, u32, u32, i64)> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
-        GetFileInformationByHandleEx,
-    };
-    let mut id = BY_HANDLE_FILE_INFORMATION::default();
-    let mut info = FILE_BASIC_INFO::default();
-    // SAFETY: the handle lives through both calls. FileBasicInfo is the
-    // matching class for the initialized, correctly sized FILE_BASIC_INFO.
-    let ok = unsafe {
-        GetFileInformationByHandle(file.as_raw_handle(), &mut id) != 0
-            && GetFileInformationByHandleEx(
-                file.as_raw_handle(),
-                FileBasicInfo,
-                (&raw mut info).cast(),
-                size_of::<FILE_BASIC_INFO>() as u32,
-            ) != 0
-    };
-    ok.then_some((
-        id.dwVolumeSerialNumber,
-        id.nFileIndexHigh,
-        id.nFileIndexLow,
-        info.ChangeTime,
-    ))
-}
-
-impl FileVersion {
-    pub(crate) fn read(path: &Path) -> Option<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        if library::is_slow_network_path(path) || library::kind_of(path) != Some(Kind::Photo) {
-            return None;
-        }
-        #[cfg(windows)]
-        let file = std::fs::File::open(path).ok()?;
-        #[cfg(windows)]
-        let meta = file.metadata().ok()?;
-        #[cfg(not(windows))]
-        let meta = std::fs::metadata(path).ok()?;
-        if !meta.is_file() || meta.len() == 0 {
-            return None;
-        }
-        Some(Self {
-            size: meta.len(),
-            modified: meta.modified().ok()?,
-            #[cfg(unix)]
-            unix: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
-            #[cfg(windows)]
-            windows: windows_version(&file)?,
-        })
-    }
-}
 
 struct Charge<'a> {
     counter: &'a AtomicU64,

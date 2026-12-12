@@ -6,6 +6,7 @@ mod exif;
 mod heif;
 pub mod icc;
 mod sparse;
+mod version;
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Cursor, Read, Seek};
@@ -15,6 +16,7 @@ use crate::geometry::OrientationTransform;
 pub use exif::ExifSummary;
 pub use icc::Colour;
 pub use sparse::probe_remote;
+pub use version::FileVersion;
 
 use containers::{ColourTag, Header, PhotoFormat, detect_photo_format};
 
@@ -275,18 +277,23 @@ pub fn exif_orientation(path: &Path) -> u16 {
 
 /// Probes a local photo's header using magic-byte sniffing first and extension fallback.
 pub fn probe(path: &Path) -> Photo {
-    probe_local(path, false).unwrap_or_default()
+    probe_local(path, false).unwrap_or_default().0
 }
 
 /// Reject conclusive damage before committing a local media open. Metadata
 /// queries and partial remote responses must still return all available fields.
-pub(crate) fn probe_for_open(path: &Path) -> anyhow::Result<Photo> {
+pub(crate) fn probe_for_open(path: &Path) -> anyhow::Result<(Photo, Option<FileVersion>)> {
     probe_local(path, true)
 }
 
-fn probe_local(path: &Path, opening: bool) -> anyhow::Result<Photo> {
+fn probe_local(path: &Path, opening: bool) -> anyhow::Result<(Photo, Option<FileVersion>)> {
     let file = File::open(path)?;
-    let file_len = file.metadata().ok().map(|m| m.len());
+    let meta = file.metadata().ok();
+    let file_len = meta.as_ref().map(std::fs::Metadata::len);
+    let version = meta
+        .as_ref()
+        .filter(|_| opening && !crate::library::is_slow_network_path(path))
+        .and_then(|meta| FileVersion::from_file(&file, meta));
     let mut r = BufReader::new(file);
     let prefix = r.fill_buf()?;
     let signature = detect_photo_format(prefix, None);
@@ -304,7 +311,7 @@ fn probe_local(path: &Path, opening: bool) -> anyhow::Result<Photo> {
     }
     let hint = path.file_name().and_then(|n| n.to_str());
     let Some(fmt) = signature.or_else(|| detect_photo_format(&[], hint)) else {
-        return Ok(Photo::default());
+        return Ok((Photo::default(), version));
     };
     let h = if fmt == PhotoFormat::Heif
         && let Some(len) = file_len
@@ -322,7 +329,7 @@ fn probe_local(path: &Path, opening: bool) -> anyhow::Result<Photo> {
     {
         anyhow::bail!("incomplete JPEG scan");
     }
-    Ok(finish_header(h, fmt))
+    Ok((finish_header(h, fmt), version))
 }
 
 /// Look only after the main SOS, never in an embedded thumbnail. Check

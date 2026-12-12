@@ -542,10 +542,9 @@ impl WindowShell {
             let (mut prepared, decoded) = cx
                 .background_executor()
                 .spawn(async move {
-                    let before = request.as_ref().and_then(|req| req.before_prepare(&path));
                     let prepared = player::prepare(&path, cached);
                     let decoded = match (request, &prepared) {
-                        (Some(req), Ok(item)) => req.resolve(item, before).await,
+                        (Some(req), Ok(item)) => req.resolve(item).await,
                         _ => None,
                     };
                     (prepared, decoded)

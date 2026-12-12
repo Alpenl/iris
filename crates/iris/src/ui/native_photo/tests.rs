@@ -19,6 +19,23 @@ impl Album {
             .unwrap();
         path
     }
+
+    fn replace(&self, path: &Path) {
+        let original = fs::metadata(path).unwrap();
+        let other = self.add("other.png", 2);
+        let modified = original.modified().unwrap();
+        File::options()
+            .write(true)
+            .open(&other)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        fs::remove_file(path).unwrap();
+        fs::rename(other, path).unwrap();
+        let current = fs::metadata(path).unwrap();
+        assert_eq!(current.len(), original.len());
+        assert_eq!(current.modified().unwrap(), modified);
+    }
 }
 
 impl Drop for Album {
@@ -29,11 +46,25 @@ impl Drop for Album {
 
 fn load(photos: &NativePhotos, path: &Path) -> (Frame, bool) {
     let request = photos.request(path);
-    let version = request.before_prepare(path);
     let mut prepared = iris_core::player::prepare(path, None).unwrap();
-    let result = block_on(request.resolve(&prepared, version)).unwrap();
+    let result = block_on(request.resolve(&prepared)).unwrap();
     assert!(result.0.select(&mut prepared));
     result
+}
+
+#[test]
+fn opening_a_folder_uses_the_first_photos_header_and_native_pixels() {
+    let album = Album::new("open-folder");
+    let first = album.add("a.png", 1);
+    album.add("b.png", 2);
+    let photos = NativePhotos::default();
+    let (frame, hit) = load(&photos, &album.0);
+    assert!(!hit);
+    assert_eq!(frame.version, FileVersion::read(&first).unwrap());
+    assert_eq!(frame.pixels.source, (2, 1));
+    let prepared = iris_core::player::prepare(&album.0, None).unwrap();
+    album.replace(&first);
+    assert!(block_on(photos.request(&album.0).resolve(&prepared)).is_none());
 }
 
 #[test]
@@ -45,25 +76,14 @@ fn a_replaced_or_removed_photo_never_promotes_the_old_pixels() {
     let old = photos.current.as_ref().unwrap().pixels.clone();
     assert!(load(&photos, &path).1);
     let request = photos.request(&path);
-    let version = request.before_prepare(&path);
     let prepared = iris_core::player::prepare(&path, None).unwrap();
-    let modified = fs::metadata(&path).unwrap().modified().unwrap();
-    let replacement = album.add("other.png", 2);
-    File::options()
-        .write(true)
-        .open(&replacement)
-        .unwrap()
-        .set_modified(modified)
-        .unwrap();
-    fs::remove_file(&path).unwrap();
-    fs::rename(replacement, &path).unwrap();
-    assert!(block_on(request.resolve(&prepared, version)).is_none());
+    album.replace(&path);
+    assert!(block_on(request.resolve(&prepared)).is_none());
     let (fresh, hit) = load(&photos, &path);
     assert!(!hit && !Arc::ptr_eq(&fresh.pixels, &old));
     let request = photos.request(&path);
-    let version = request.before_prepare(&path);
     fs::remove_file(&path).unwrap();
-    assert!(block_on(request.resolve(&prepared, version)).is_none());
+    assert!(block_on(request.resolve(&prepared)).is_none());
 }
 
 #[test]
