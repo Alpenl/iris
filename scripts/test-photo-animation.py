@@ -38,6 +38,10 @@ PAUSE_MS = max(HOLDS) + 200
 # the first new pixels, then require another matching still after a full hold.
 OUTGOING = {"still.png": "RR", "still.webp": "MM"}
 PRESENTATION_LIMIT_MS = 1000
+# The first transition exercises a cold swap chain. Repeat with a populated
+# buffer so a previous still cannot stand in for the next native scene.
+HANDOFF = ("motion.webp", "still.png")
+REPEATS = 2
 
 
 def verify_pixels(pixels, layout, name, *, tolerance=72):
@@ -96,15 +100,25 @@ def verify_foreground(rows):
 
 
 def verify_observations(data):
-    if not isinstance(data, dict) or set(data) != {"samples", "loop_file", "foreground"}:
+    if not isinstance(data, dict) or set(data) != {"samples", "loop_file", "foreground", "handoffs"}:
         raise ValueError("invalid animation receipt")
     verify_foreground(data["foreground"])
     if data["loop_file"] != ["no", "no"]:
         raise ValueError("mpv loop setting changed")
     if not isinstance(data["samples"], dict) or data["samples"].keys() != LAYOUTS.keys():
         raise ValueError("missing or unexpected media")
-    for name, layouts in LAYOUTS.items():
-        rows = data["samples"][name]
+    verify_samples(data["samples"])
+    if not isinstance(data["handoffs"], list) or len(data["handoffs"]) != REPEATS:
+        raise ValueError("missing repeated native to mpv handoff")
+    for sample in data["handoffs"]:
+        if not isinstance(sample, dict) or sample.keys() != set(HANDOFF):
+            raise ValueError("wrong handoff sample")
+        verify_samples(sample)
+
+
+def verify_samples(samples):
+    for name, rows in samples.items():
+        layouts = LAYOUTS[name]
         if not isinstance(rows, list) or not 2 <= len(rows) <= 64:
             raise ValueError(f"missing or excessive captures for {name}")
         if name in MOTION:
@@ -211,6 +225,7 @@ def observe(s, path, foreground):
         frame, frozen = state()
         check((frame, frozen) == (ordinal, paused), "missed animation frame before capture")
         destination = s.private_dir / f"{path.name}-{len(shots)}.png"
+        destination.unlink(missing_ok=True)
         started = time.monotonic()
         check(s.snap(destination), "could not capture animation window")
         elapsed = round((time.monotonic() - start) * 1000)
@@ -281,7 +296,10 @@ def exercise(binary, album):
         before = s.get_prop("loop-file")
         foreground = {}
         samples = {name: observe(s, album / name, foreground) for name in (*MOTION, *STILLS)}
-        return {"samples": samples, "loop_file": [before, s.get_prop("loop-file")], "foreground": foreground}
+        handoffs = [{name: observe(s, album / name, foreground) for name in HANDOFF}
+                    for _ in range(REPEATS)]
+        return {"samples": samples, "handoffs": handoffs,
+                "loop_file": [before, s.get_prop("loop-file")], "foreground": foreground}
 
 
 def main():

@@ -947,6 +947,18 @@ pub(in crate::ui) fn render_viewport(
         && !media_failed
         && session.state().loaded
         && matches!(kind, Some(Kind::Video | Kind::Photo));
+    let handing_off = has_visual_surface
+        && kind == Some(Kind::Photo)
+        && session.native_photo_rotation().is_none()
+        && vp
+            .video
+            .borrow()
+            .as_ref()
+            .is_some_and(|video| video.awaiting_photo_present());
+    if handing_off {
+        window.request_animation_frame();
+    }
+    let has_visual_surface = has_visual_surface && !handing_off;
     #[cfg(any(debug_assertions, feature = "devtools"))]
     m.chrome
         .render

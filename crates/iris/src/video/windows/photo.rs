@@ -33,6 +33,9 @@ use crate::video::PhotoPlane;
 #[derive(Default)]
 pub(super) struct Requests {
     planes: Arc<[PhotoPlane]>,
+    // An empty request after native content is a handoff, not proof that a
+    // fresh swapchain buffer is on screen. The Arc identifies this transition.
+    pub(super) awaiting_present: bool,
     // No ownership of a failed decode. A different image can immediately try again.
     failed: Vec<Weak<()>>,
 }
@@ -69,12 +72,20 @@ impl Requests {
         let next = if accepted { requested } else { &[] };
         let changed = self.planes.as_ref() != next;
         if changed {
+            self.awaiting_present = accepted && next.is_empty();
             self.planes = Arc::from(next);
             if !next.is_empty() {
                 self.failed.clear();
             }
         }
         (accepted, changed)
+    }
+
+    pub(super) fn presented(&mut self, request: &Arc<[PhotoPlane]>) {
+        // An empty request may be superseded by a whole native → mpv round trip.
+        if Arc::ptr_eq(request, &self.planes) {
+            self.awaiting_present = false;
+        }
     }
 
     fn reject(&mut self, request: &Arc<[PhotoPlane]>) -> bool {
@@ -86,8 +97,15 @@ impl Requests {
             .map(|plane| Arc::downgrade(&plane.pixels.source_id))
             .collect();
         self.planes = Arc::default();
+        self.awaiting_present = false;
         true
     }
+}
+
+pub(super) enum Draw {
+    Native,
+    Video,
+    Handoff(Arc<[PhotoPlane]>),
 }
 
 /// The native layer has an sRGB output. Leave custom monitor conversions to mpv.
@@ -375,12 +393,11 @@ impl Renderer {
         pending: &Mutex<Requests>,
         srgb: bool,
         reset: &UnboundedSender<VideoReset>,
-    ) -> Result<bool> {
-        let request = pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .planes
-            .clone();
+    ) -> Result<Draw> {
+        let (request, awaiting_present) = {
+            let r = pending.lock().unwrap_or_else(PoisonError::into_inner);
+            (r.planes.clone(), r.awaiting_present)
+        };
         if !request.is_empty() {
             self.layout = None;
             let result = if srgb {
@@ -391,7 +408,7 @@ impl Renderer {
                 Err(anyhow!("photo needs display ICC conversion"))
             };
             match result {
-                Ok(()) => return Ok(true),
+                Ok(()) => return Ok(Draw::Native),
                 Err(error) => {
                     if pending
                         .lock()
@@ -428,7 +445,11 @@ impl Renderer {
             self.photos = None;
             self.layout = None;
         }
-        Ok(false)
+        Ok(if awaiting_present {
+            Draw::Handoff(request)
+        } else {
+            Draw::Video
+        })
     }
 }
 
@@ -533,5 +554,17 @@ mod tests {
         assert_eq!(requests.update(single), (true, true));
         assert_eq!(requests.update(&[]), (true, true));
         assert!(requests.planes.is_empty());
+        let prior = requests.planes.clone();
+        assert!(requests.awaiting_present);
+        assert_eq!(requests.update(&[]), (true, false));
+        assert!(requests.awaiting_present);
+        assert_eq!(requests.update(single), (true, true));
+        assert!(!requests.awaiting_present);
+        assert_eq!(requests.update(&[]), (true, true));
+        requests.presented(&prior);
+        assert!(requests.awaiting_present);
+        let current = requests.planes.clone();
+        requests.presented(&current);
+        assert!(!requests.awaiting_present);
     }
 }

@@ -31,7 +31,9 @@ def observations():
                                  paused=phase in ("pause", "private", "public", "final"),
                                  private=phase in ("private", "revealed"), covered=phase in ("covered", "held"),
                                  match=phase not in ("private", "covered", "held", "revealed"))
-    return {"samples": samples, "loop_file": ["no", "no"], "foreground": foreground}
+    handoffs = [{name: deepcopy(samples[name]) for name in CHECKS["HANDOFF"]}
+                for _ in range(CHECKS["REPEATS"])]
+    return {"samples": samples, "handoffs": handoffs, "loop_file": ["no", "no"], "foreground": foreground}
 
 
 class Animation(unittest.TestCase):
@@ -82,6 +84,23 @@ class Animation(unittest.TestCase):
         rows[2]["ms"] += CHECKS["PRESENTATION_LIMIT_MS"]
         with self.assertRaises(ValueError):
             verify(data)
+
+    def test_each_handoff_needs_native_pixels_and_a_stable_replacement_without_black(self):
+        verify = CHECKS["verify_observations"]
+        for change in ("omit", "black", "stale", "missing-animation"):
+            data = observations()
+            sample = data["handoffs"][-1]
+            rows = sample["still.png"]
+            if change == "omit":
+                data["handoffs"].pop()
+            elif change == "black":
+                rows.insert(0, dict(frame=0, paused=False, ms=20, rgb=[[0, 0, 0]] * 2))
+            elif change == "stale":
+                rows[-1]["rgb"] = [[255, 0, 0]] * 2
+            else:
+                del sample["motion.webp"]
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify(data)
 
     def test_loading_cover_is_a_transient_only_and_cannot_replace_a_pixel_witness(self):
         verify = CHECKS["verify_observations"]

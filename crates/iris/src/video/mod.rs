@@ -93,6 +93,12 @@ pub(super) trait VideoSurfaceBackend: Sized {
 
     fn request_redraw(&self);
 
+    /// Keep GPUI's cover while a native photo is being replaced by the
+    /// first committed mpv buffer on a separately composed surface.
+    fn awaiting_photo_present(&self) -> bool {
+        false
+    }
+
     fn set_frame(&self, x: f64, y: f64, w: f64, h: f64);
 
     fn set_scale(&mut self, scale: f64);
@@ -147,6 +153,11 @@ impl<B: VideoSurfaceBackend> SurfaceAdapter<B> {
 pub(crate) struct VideoSurface(SurfaceAdapter<PlatformVideoSurface>);
 
 impl VideoSurface {
+    pub(crate) fn awaiting_photo_present(&self) -> bool {
+        let SurfaceAdapter(backend) = &self.0;
+        backend.awaiting_photo_present()
+    }
+
     pub(crate) fn request_redraw(&self) {
         let SurfaceAdapter(backend) = &self.0;
         backend.request_redraw();

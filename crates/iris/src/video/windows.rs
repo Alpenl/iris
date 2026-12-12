@@ -340,6 +340,17 @@ impl VideoSurfaceBackend for WinVideoSurface {
                 .is_some_and(|worker| !worker.is_finished())
     }
 
+    fn awaiting_photo_present(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+            && self
+                .photos
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .awaiting_present
+    }
+
     fn request_redraw(&self) {
         let _ = self.wake.try_send(());
     }
@@ -664,16 +675,19 @@ impl Renderer {
             self.has_frame |= skip_render_update(&self.render)?;
             return Ok(());
         }
-        if self.draw_photos(layout, pending, srgb, reset)? {
-            return Ok(());
-        }
+        let handoff = match self.draw_photos(layout, pending, srgb, reset)? {
+            photo::Draw::Native => return Ok(()),
+            photo::Draw::Video => None,
+            photo::Draw::Handoff(request) => Some(request),
+        };
         let geometry_changed = self
             .layout
             .is_none_or(|prev| prev.rect != layout.rect || prev.scale != layout.scale);
         // SAFETY: This is D3D11 and runs on the sole render worker.
         let update = unsafe { self.render.update() };
         let new_frame = update & RenderContext::UPDATE_FRAME != 0;
-        if !new_frame && !geometry_changed {
+        let repaint = new_frame || geometry_changed || (handoff.is_some() && self.has_frame);
+        if !repaint {
             return Ok(());
         }
         let client_size = client_pixel_size(self.hwnd);
@@ -725,6 +739,18 @@ impl Renderer {
                 self.comp.Commit()?;
             }
             self.layout = Some(layout);
+        }
+        if self.has_frame
+            && let Some(request) = handoff
+        {
+            // The loading cover belongs to a different composition tree. Keep
+            // it up until the worker has both presented mpv and committed DComp.
+            // This is the render thread, outside all locks. A black clear never qualifies.
+            unsafe { self.comp.WaitForCommitCompletion()? };
+            pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .presented(&request);
         }
         Ok(())
     }
