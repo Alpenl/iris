@@ -77,8 +77,16 @@ def exercise(s, photos):
         observations["inflight"] = max(observations["inflight"], state["inflight"])
         return state
 
-    def settled(count=COUNT, cursor=None):
+    def settled(count=COUNT, cursor=None, *, resized_from=None):
         def ready(g):
+            if resized_from is not None and resized_from == g["columns"]:
+                return False
+            # The key event can move the cursor before GPUI scrolls the row.
+            # Wait until the entire focused card fits on the painted page.
+            if count and g["columns"]:
+                y = g["offset"] + (g["cursor"] // g["columns"]) * g["row_height"]
+                if y < -0.5 or y + g["row_height"] > g["bounds"][3] + 0.5:
+                    return False
             return (g["open"] and not g["filmstrip"] and g["count"] == count
                     and (cursor is None or g["cursor"] == cursor)
                     and not g["needed"] and not g["inflight"] and g["loaded"] == g["end"] - g["first"]
@@ -129,7 +137,7 @@ def exercise(s, photos):
     key(s, "escape")
     settled(cursor=index)
     s.resize(690, 630)
-    settled(cursor=index)
+    settled(cursor=index, resized_from=back["columns"])
     press("gallery-filter-0")
     press("rating-filter-6")  # exactly five stars
     settled(1)
@@ -168,6 +176,8 @@ def verify_observations(data):
           == [0, 1, 2, COUNT - 1, 0], "arrow, click, End or Home was lost")
     check(first["jobs"] == right["jobs"] and first["jobs"] < COUNT // 4, "stationary grid decoded unnecessary cards")
     check(page["cursor"] < end["cursor"] and end["first"] > 80, "did not scroll beyond the old cache capacity")
+    top = page["offset"] + page["cursor"] // page["columns"] * page["row_height"]
+    check(-0.5 <= top <= page["bounds"][3] - page["row_height"] + 0.5, "captured a deferred scroll")
     check(page["cursor"] == back["cursor"] and abs(page["offset"] - back["offset"]) < 0.5,
           "Enter and Escape lost the scroll position")
     check(resized["cursor"] == double["cursor"] and resized["columns"] != double["columns"],
