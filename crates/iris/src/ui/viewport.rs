@@ -961,8 +961,8 @@ pub(in crate::ui) fn render_viewport(
     // A same-size mpv still can finish under the previous CA transaction.
     // After GPUI exposes this load, let the render worker present the retained
     // frame once more. A later selection must not wake video or native photos.
-    #[cfg(target_os = "macos")]
-    if has_visual_surface
+    if native_cover
+        && has_visual_surface
         && kind == Some(Kind::Photo)
         && session.native_photo_rotation().is_none()
         && m.photo_ready()

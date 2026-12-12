@@ -147,7 +147,6 @@ impl<B: VideoSurfaceBackend> SurfaceAdapter<B> {
 pub(crate) struct VideoSurface(SurfaceAdapter<PlatformVideoSurface>);
 
 impl VideoSurface {
-    #[cfg(target_os = "macos")]
     pub(crate) fn request_redraw(&self) {
         let SurfaceAdapter(backend) = &self.0;
         backend.request_redraw();
