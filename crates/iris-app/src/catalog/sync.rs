@@ -858,11 +858,7 @@ impl CatalogController {
             return None;
         }
         if self.is_queue_active(Some(current)) {
-            let queue = &self.queue;
-            let next = (1..=queue.len()).find_map(|distance| {
-                let item = queue.step_with_order(current, dir * distance as isize, true)?;
-                (item.kind == Kind::Photo && &item.uri != current).then_some(item)
-            })?;
+            let next = self.queue.step_photo(current, dir)?;
             return Some(StepAction::OpenMediaUri {
                 uri: next.uri.clone(),
                 title: Some(next.title.clone()),
@@ -941,17 +937,18 @@ impl CatalogController {
         has_local_current: bool,
         has_any_session_uri: bool,
     ) -> (String, String) {
+        if self.is_queue_active(current_uri) {
+            let pos = current_uri
+                .and_then(|u| self.queue.position_of(u))
+                .map_or_else(|| "—".to_string(), |i| (i + 1).to_string());
+            return (pos, self.queue.len().to_string());
+        }
         let standalone_remote = self.current_playable_number.is_none()
             && !has_local_current
             && self.active_source.is_local()
             && self.filter != MediaFilter::FavoritesOnly;
         if standalone_remote {
-            if self.is_queue_active(current_uri) {
-                let pos = current_uri
-                    .and_then(|u| self.queue.position_of(u))
-                    .map_or_else(|| "—".to_string(), |i| (i + 1).to_string());
-                (pos, self.queue.len().to_string())
-            } else if has_any_session_uri {
+            if has_any_session_uri {
                 ("1".to_string(), "1".to_string())
             } else {
                 ("—".to_string(), "0".to_string())

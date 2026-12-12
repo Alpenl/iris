@@ -264,6 +264,11 @@ fn photo_navigation_follows_filtered_order_and_leaves_queue_cut_ins_alone() {
     // Explicit queue wins over the browsed folder, skipping non-photos without consuming them.
     rig.catalog
         .push_queue_item(QueueItem::new(a.clone(), "A", Kind::Photo));
+    // The same photo is 1 / 1 in the filtered folder and 2 / 2 in the active queue.
+    assert_eq!(
+        rig.catalog.photo_counter_strings(Some(&a), true, true),
+        ("2".to_owned(), "2".to_owned())
+    );
     assert_eq!(target(&rig.catalog, &a, 1), None);
     rig.catalog
         .push_queue_item(QueueItem::new(c.clone(), "C", Kind::Photo));
@@ -278,6 +283,67 @@ fn photo_navigation_follows_filtered_order_and_leaves_queue_cut_ins_alone() {
     rig.catalog.sync_queue_privacy(false);
     assert_eq!(target(&rig.catalog, &c, 1), Some(a));
     assert_eq!(rig.catalog.queue(), &before);
+}
+
+#[test]
+fn photo_queue_counters_use_absolute_positions_and_repeated_steps_follow_pending_targets() {
+    use crate::catalog::StepAction;
+    use iris_core::catalog::QueueItem;
+    use iris_core::library::Kind;
+
+    let mut rig = CatalogRig::new("photo-queue-repeat");
+    let a = MediaUri::Local(rig.dir.0.join("a.jpg"));
+    let b = MediaUri::Local(rig.dir.0.join("b.jpg"));
+    let c = MediaUri::Local(rig.dir.0.join("c.jpg"));
+    let remote = MediaUri::HttpUrl("https://example.org/remote.jpg".into());
+    for (uri, title, kind) in [
+        (a.clone(), "A", Kind::Photo),
+        (
+            MediaUri::Local(rig.dir.0.join("movie.mp4")),
+            "Clip",
+            Kind::Video,
+        ),
+        (b.clone(), "B", Kind::Photo),
+        (c.clone(), "C", Kind::Photo),
+        (remote.clone(), "Remote", Kind::Photo),
+    ] {
+        assert!(
+            rig.catalog
+                .push_queue_item(QueueItem::new(uri, title, kind))
+        );
+    }
+    let counter = |catalog: &CatalogController, uri: &MediaUri| {
+        catalog.photo_counter_strings(Some(uri), uri.as_local_path().is_some(), true)
+    };
+    assert_eq!(counter(&rig.catalog, &b), ("3".to_owned(), "5".to_owned()));
+    rig.catalog
+        .set_filter(MediaFilter::FavoritesOnly, Some(&remote));
+    assert_eq!(
+        counter(&rig.catalog, &remote),
+        ("5".to_owned(), "5".to_owned())
+    );
+
+    // A is still displayed. Each key arrives before the previous local open commits.
+    let before = rig.catalog.queue().clone();
+    let mut pending = a.clone();
+    for (dir, expected) in [(1, &b), (1, &c), (-1, &b), (-1, &a), (-1, &remote)] {
+        let Some(StepAction::OpenMediaUri { uri, .. }) =
+            rig.catalog.photo_step_target(&pending, dir)
+        else {
+            panic!("missing queued photo after {pending:?}");
+        };
+        assert_eq!(&uri, expected);
+        pending = uri;
+    }
+    assert_eq!(rig.catalog.queue(), &before);
+    assert!(rig.catalog.remove_queue_uri(&b));
+    assert_eq!(counter(&rig.catalog, &b), ("—".to_owned(), "4".to_owned()));
+    assert!(
+        matches!(rig.catalog.photo_step_target(&b, 1), Some(StepAction::OpenMediaUri { uri, .. }) if uri == c)
+    );
+    assert!(
+        matches!(rig.catalog.photo_step_target(&b, -1), Some(StepAction::OpenMediaUri { uri, .. }) if uri == a)
+    );
 }
 
 #[test]
