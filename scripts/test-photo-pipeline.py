@@ -34,17 +34,26 @@ VISIBLE = {
 
 def at(s, path, *, after=-1, native=None):
     """Require the identity, a committed view and a settled foreground decode."""
+    observed = {}
+
     def current():
         state = interaction(s)
+        fields = ("photo_generation", "media_ready", "photo_upgrading", "photo_ready_index",
+                  "photo_target_index", "photo_committed_index", "photo_native", "photo_viewport_scene")
+        observed.update({field: state.get(field) for field in fields}, path_match=None)
         if (state["photo_generation"] > after and state["media_ready"] and not state["photo_upgrading"]
                 and state["photo_ready_index"] is not None
                 and state["photo_ready_index"] == state["photo_target_index"] == state["photo_committed_index"]
-                and (native is None or state["photo_native"] is native)
-                and reply(s, f"photo-path-matches {path}") == "true"):
-            return state
+                and (native is None or state["photo_native"] is native)):
+            observed["path_match"] = reply(s, f"photo-path-matches {path}") == "true"
+            if observed["path_match"]:
+                return state
         return None
 
-    return wait(current, bool, f"settled frame for {path.name}", timeout=15)
+    try:
+        return wait(current, bool, f"settled frame for {path.name}", timeout=15)
+    except AssertionError as exc:
+        raise AssertionError(f"{exc} ({observed})") from exc
 
 
 def opened(s, path, *, native=True):

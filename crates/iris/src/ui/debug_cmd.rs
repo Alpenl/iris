@@ -519,12 +519,28 @@ impl WindowShell {
             }
             "photo-path-matches" => {
                 let path = Path::new(arg);
-                let matches = path.is_absolute()
-                    && !self.settings().privacy_mode
-                    && self.photo_ready()
-                    && self.playback_view().current_media_uri()
-                        == Some(iris_core::media_uri::MediaUri::from(path));
-                eprintln!("[iris/control] photo-path-matches {matches}");
+                if !path.is_absolute() || self.settings().privacy_mode || !self.photo_ready() {
+                    eprintln!("[iris/control] photo-path-matches false");
+                    return;
+                }
+                let current = self.playback_view().current_media_uri();
+                let expected = iris_core::media_uri::MediaUri::from(path);
+                if current.as_ref() == Some(&expected) {
+                    eprintln!("[iris/control] photo-path-matches true");
+                    return;
+                }
+                // Match the identity committed by prepare(), including a
+                // required Windows verbatim prefix for long paths. Compare
+                // the snapshot at command time, without I/O on the UI thread.
+                let path = path.to_owned();
+                cx.background_executor()
+                    .spawn(async move {
+                        let resolved = iris_core::library::safe_resolve_path(&path);
+                        let matches =
+                            current == Some(iris_core::media_uri::MediaUri::from(resolved));
+                        eprintln!("[iris/control] photo-path-matches {matches}");
+                    })
+                    .detach();
             }
             "interaction" => {
                 // Do not dump media paths, clipboard data or user-entered text.
