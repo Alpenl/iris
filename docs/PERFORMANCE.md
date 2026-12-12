@@ -42,6 +42,19 @@ python3 -B scripts/dev.py compare mpv-fit native-fit --photo
 
 默认写入 `target/performance/photo/`。每次使用新标签，保留 JSON 原始观测和 Markdown 汇总。`--smoke` 每种格式仅用四张小图打通流程。完整组有 20 张带纹理和四角色块的约 48 MP 图片，前两张同尺寸但排列不同。每轮含首次打开、单步往返和连续换向，按键间隔 50、80 或 120 毫秒。每组独立启动应用，系统文件缓存和解码器可能已预热。要比较发布优化级别，用 `--release` 构建同样带开发工具的程序，采集时改用 `--build release`。
 
+### 目录规模与同尺寸翻页
+
+用两档目录分别测试同一个版本。两组都只编码 20 张小图，前两张都是 640 × 480，色块排列不同。大目录用硬链接补足文件名，需在支持硬链接的本地文件系统上生成。这样不必为 8192 个不同名字解码 8192 张大图，能单独观察按键时的目录工作量。首次打开后确认侧栏包含全部条目和返回上级目录的一行。随后以 45 毫秒间隔连续往返 100 次，再单步交替查看同尺寸的两张图 40 次。每段结束都要核对路径和实际像素。
+
+```bash
+python3 -B scripts/dev.py bench photo folder-20 --commit HEAD --directory-size 20
+python3 -B scripts/dev.py bench photo folder-8192 --commit HEAD --directory-size 8192
+```
+
+关注连续操作的 `worst_ui_reply_ms` 和同尺寸往返的 `visible_upper_ms`，并查看没有目标像素的失败记录。两档目录的绝对值分别看。跨版本用相同的目录档位、工具和素材运行，再用 `compare --photo` 计算差值。不同档位不会给出差值。
+
+### 指标
+
 | 观测量 | 如何解释 |
 |---|---|
 | `ack_ms`、`target_ms` | 从发送单个按键计时，分别到收到处理回执、观测到对应导航目标。连续输入不会等前一个回执。 |
