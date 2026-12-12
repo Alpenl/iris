@@ -275,6 +275,12 @@ impl WindowShell {
             return;
         }
         let pct = (((x - b.origin.x) / b.size.width).clamp(0., 1.) as f64) * 100.;
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        if exact {
+            self.timeline_activity.exact += 1;
+        } else {
+            self.timeline_activity.fast += 1;
+        }
         if let Err(e) = self.app.playback_mut().seek_percent(pct, exact) {
             log::error!("seek: {e}");
         }
@@ -546,6 +552,10 @@ impl WindowShell {
         if self.chrome.scrub.seeking {
             if ev.pressed_button == Some(MouseButton::Left) {
                 self.chrome.scrub.seek_dragged = true;
+                #[cfg(any(debug_assertions, feature = "devtools"))]
+                {
+                    self.timeline_activity.drag_moves += 1;
+                }
                 self.update_seek_preview(ev.position.x);
                 self.request_timeline_preview_at(ev.position.x, cx);
                 if self.chrome.scrub.last_seek_drag.elapsed() >= SEEK_DRAG_INTERVAL {

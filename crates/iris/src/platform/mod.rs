@@ -16,6 +16,9 @@ pub(crate) enum SyntheticMouse {
     Click,
     DoubleClick,
     RightClick,
+    DragStart,
+    DragMove,
+    DragEnd,
 }
 
 pub(crate) use file_associations::{

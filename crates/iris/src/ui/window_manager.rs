@@ -1536,8 +1536,17 @@ impl WindowManager {
             let send = send?;
             let cmd = trimmed.split_once(' ')?.0.to_owned();
             return Some(Box::new(move || {
-                send();
-                eprintln!("[iris/control] {cmd} {x} {y}");
+                use platform::SyntheticMouse;
+                if !send() {
+                    eprintln!("[iris/control] {cmd} failed");
+                } else if matches!(
+                    action,
+                    SyntheticMouse::DragStart | SyntheticMouse::DragMove | SyntheticMouse::DragEnd
+                ) {
+                    eprintln!("[iris/control] {cmd} ok");
+                } else {
+                    eprintln!("[iris/control] {cmd} {x} {y}");
+                }
             }));
         }
         let line_owned = trimmed.to_owned();
