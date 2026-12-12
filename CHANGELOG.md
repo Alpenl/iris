@@ -12,6 +12,7 @@ All notable changes to Iris are documented in this file.
 
 - On macOS, the always-on-top button now matches the three native window buttons in size, position and shading. A pinned window keeps the pin symbol visible instead of drawing a ring.
 - On Windows, the always-on-top button now matches the minimize, maximize and close buttons in size, hover and inactive dimming, in both standard and frameless windows. A pinned window shows a filled pin instead of an accent-colored box or underline.
+- Plugin presets that set `theme` to `nord` or `warm` now show the Glacier and Studio themes instead of Graphite. Settings and the command palette mark the matching theme as active.
 
 ## [v0.0.35] — 2026-12-12
 
