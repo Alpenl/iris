@@ -20,6 +20,19 @@ pub use version::FileVersion;
 
 use containers::{ColourTag, Header, PhotoFormat, detect_photo_format};
 
+/// These local formats require a verified image preview. Extension matching
+/// alone never authorizes a decoder or a native presentation.
+pub fn is_preview_format(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "dng" | "cr2" | "nef" | "arw" | "jxl"
+            )
+        })
+}
+
 /// Longest side handed to mpv's GPU renderer (leaves 48 MP 8064×6048 untouched).
 const MAX_SIDE: u32 = 8192;
 

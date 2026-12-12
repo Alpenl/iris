@@ -53,11 +53,46 @@ impl Prepared {
             .filter(|photo| photo.animation_candidate)
     }
 
+    /// The first TIFF IFD can be a small thumbnail. Use the dimensions of
+    /// the verified sensor or JPEG XL codestream, preserving the file version.
+    pub fn select_preview(
+        &mut self,
+        stored: (u32, u32),
+        orientation: u16,
+        display: (u32, u32),
+    ) -> bool {
+        self.native_photo = false;
+        if self.kind != Some(Kind::Photo)
+            || !self.target().is_some_and(photo::is_preview_format)
+            || self.photo_version().is_none()
+            || !(1..=8).contains(&orientation)
+            || stored.0 == 0
+            || stored.1 == 0
+            || stored.0.max(stored.1) > 16_384
+            || u64::from(stored.0) * u64::from(stored.1) > 100_000_000
+            || crate::geometry::OrientationTransform::from_exif_orientation(orientation)
+                .transformed_dimensions(stored.0, stored.1)
+                != display
+        {
+            return false;
+        }
+        let Some(header) = &mut self.photo else {
+            return false;
+        };
+        header.size = Some(stored);
+        header.exif_orientation = Some(orientation);
+        header.filter_orientation = false;
+        header.rotate_cw = 0;
+        header.mirror = None;
+        self.native_photo = header.display_dimensions(0) == Some(display);
+        self.native_photo
+    }
+
     /// Only a successfully decoded still with the same oriented source
     /// dimensions may replace the backend load. Preview pixels can be smaller.
     pub fn select_native_photo(&mut self, source: (u32, u32)) -> bool {
         self.native_photo = self.kind == Some(Kind::Photo)
-            && self.target.is_some()
+            && self.target().is_some_and(|p| !photo::is_preview_format(p))
             && source.0 > 0
             && source.1 > 0
             && self.photo.as_ref().and_then(|p| p.display_dimensions(0)) == Some(source);
@@ -183,6 +218,21 @@ mod tests {
     };
     use crate::settings::Settings;
     use crate::test_util::TestDir;
+
+    #[test]
+    fn an_unverified_preview_fails_before_mpv_can_open_a_thumbnail() {
+        let dir = TestDir::new("no-unverified-preview");
+        let mut session = Session::new_headless(true).unwrap();
+        for ext in ["DNG", "NEF", "CR2", "ARW", "JXL"] {
+            let path = dir.join(format!("renamed.{ext}"));
+            std::fs::write(&path, tiny_jpeg()).unwrap();
+            let item = prepare(&path, None).unwrap();
+            assert_eq!(item.kind(), Some(Kind::Photo));
+            assert!(session.open(item, 0.).is_err());
+            assert!(session.current().is_none());
+            assert!(session.machine.source.entry_id().is_none());
+        }
+    }
 
     #[test]
     fn native_photo_switch_retains_user_rotation_and_private_identity_only_for_the_same_file() {

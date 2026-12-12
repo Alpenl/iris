@@ -3,10 +3,12 @@
 
 mod file_associations;
 mod photo;
+mod preview;
 pub(crate) use photo::{
     Charge as PhotoCharge, PhotoPixels, decode_photo, forecast_bytes as photo_forecast_bytes,
     photo_from_rgba,
 };
+pub(crate) use preview::{PreviewInfo, decode_preview};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
@@ -347,6 +349,9 @@ pub(crate) fn default_screenshot_dir() -> PathBuf {
 /// Decodes a compact straight-BGRA `RenderImage` thumbnail entirely in memory.
 pub(crate) fn decode_thumbnail(path: &Path, max_dim: u32) -> Option<Arc<RenderImage>> {
     let max_dim = max_dim.clamp(1, 2048);
+    if iris_core::photo::is_preview_format(path) {
+        return preview::thumbnail(path, max_dim);
+    }
     #[cfg(target_os = "macos")]
     if let Some(img) = macos::decode_thumbnail_imageio(path, max_dim) {
         return Some(img);

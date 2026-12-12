@@ -193,6 +193,14 @@ NSWindow contentView
 
 压缩快照最多 32 MiB，最长边 4096 像素，每帧最多 8,388,608 像素，每轮最多 4096 帧。原生预算同时预留压缩数据、合成画布和转换工作区，已发布的表面按真实字节数单独计费。未能启动时继续尝试普通查看器。中途解码失败保留最后一帧并提示，不循环重试损坏数据。
 
+### 本地 RAW 和 JPEG XL 预览
+
+主视口、网格和胶片条使用同一个 `platform/preview` 解码入口。后台通过 `LocalPhoto` 打开已核验的本地文件，发布前复核文件版本。扩展名只选择解码入口。打开失败会交给通用坏图处理，避免把普通 TIFF 缩略图当作已打开的 RAW。预览不参与相邻图片预解码，也不在放大时反复尝试获取更高分辨率。
+
+- RAW 限于能确认相机或格式标识、主传感器目录和数据范围的经典 TIFF 结构。DNG、CR2、NEF、ARW 的其余变体不保证可读。最多检查 16 个目录，每个目录最多 512 个字段。macOS 先尝试用 ImageIO 解码单条未压缩 16 位 Bayer DNG，文件上限 32 MiB，最多 8,388,608 像素，方向与传感器尺寸必须吻合。其余情况只能读取有明确偏移和长度的 JPEG，最多 16 MiB 和 12,582,912 像素。界面标注“内嵌预览”，保留传感器和实际显示像素两组尺寸。
+- JPEG XL 用单线程 jxl-oxide 接收裸码流或完整容器内的连续图像分片，跳过压缩的辅助元数据，要求完整载入一张静图。支持普通颜色编码和非预乘透明通道，拒绝嵌入 ICC、动画及其他额外通道。文件最多 8 MiB，图像最多 8,388,608 像素，跟踪的解码网格上限 128 MiB，压缩数据和转换缓冲区另计。输出按行转换为已定向的 sRGB RGBA。
+- 两种格式均受跨窗口照片预算约束。合成验收样本和重建方式在 [tests/fixtures/preview](../tests/fixtures/preview/README.md)，传感器、内嵌 JPEG 和普通 TIFF 缩略图的图案刻意不同。
+
 ## 4. Windows 原生视频层
 
 `crates/iris/src/video/windows.rs`（实现 `VideoSurfaceBackend`）已实现 D3D11 + DirectComposition。独立渲染线程拥有 D3D immediate context 和 mpv render context；设备丢失恢复时的活跃视频轨追踪由 `iris_core::player::VideoRecoveryHandle` 维护；UI 只更新合并后的布局并唤醒线程，视频帧不经 CPU 或 GPUI。实机已验证 `d3d11va`、设备重置恢复、透明控件叠加、窗口／最大化／全屏、鼠标实时缩放及正常退出；不能由此保证所有 GPU 和系统版本。
