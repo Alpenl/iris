@@ -86,6 +86,12 @@ class FakeWindow:
         self.queue = []
         self.fault = fault
         self.native = native_photos
+        self.timeout = timeout
+        self.path_timeouts = []
+        self.top = fault == "already_pinned"
+        self.pin_keys = []
+        self.toast = False
+        self.toast_cleared = True
         self.cards = bench.cards("jpg", True)
         self.current = 0
         self.frames = 0
@@ -105,10 +111,26 @@ class FakeWindow:
         return {"window": {"w": w, "h": h}}
 
     def query_ui_line(self):
-        return " rows=5 queue=0"
+        top = "" if self.fault == "missing_top" else f" top={str(self.top).lower()}"
+        toast = "Some(pin)" if self.toast else "None"
+        self.toast_cleared = not self.toast
+        self.toast = False
+        return f"{top} rows=5 queue=0 toast={toast}"
+
+    def send_key(self, key):
+        self.pin_keys.append(key)
+        if key != "t" or hasattr(self, "folder"):
+            raise AssertionError("unexpected setup key")
+        if self.fault != "pin_failed":
+            self.top = not self.top
+        self.toast = self.fault == "toast"
+        self.toast_cleared = not self.toast
+        return True
 
     def send(self, command):
         if command.startswith("open "):
+            if not self.toast_cleared:
+                raise AssertionError("opening before setup toast cleared")
             self.folder = Path(command[5:]).parent
             self.pending = True
             return
@@ -133,6 +155,7 @@ class FakeWindow:
                              photo_committed_index=self.current)
             line = "interaction " + json.dumps(state)
         elif command.startswith("photo-path-matches "):
+            self.path_timeouts.append(self.timeout)
             expected = self.folder / self.cards[self.current]["file"]
             line = "photo-path-matches " + str(self.fault != "path" and command.endswith(str(expected))).lower()
         elif command == "state":
@@ -150,10 +173,11 @@ class FakeWindow:
         self.snap_when.append(self.pending)
         self.frames += 1
         index = self.current
-        if self.frames == 1 or self.fault == "stale":
+        stale = self.fault in ("stale", "stale_no_path")
+        if self.frames == 1 or stale:
             index = (self.current + 1) % len(self.cards)
         path.write_text(self.cards[index]["layout"])
-        if self.fault == "stale":
+        if stale:
             bench.time.sleep(10)
         return True
 
@@ -163,6 +187,9 @@ class FakeWindow:
         if self.frames < 2 or self.pending:
             raise AssertionError("mpv queried before ready and correct pixels")
         if prop == "path":
+            self.path_timeouts.append(self.timeout)
+            if self.fault == "stale_no_path":
+                raise RuntimeError("private control detail")
             return str(self.folder / self.cards[1 if self.fault == "path" else self.current]["file"])
         if prop.endswith("w"):
             return "1" if self.fault == "width" else str(self.cards[self.current]["width"])
@@ -229,6 +256,71 @@ class Receipts(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.capture("before")
         self.assertEqual(len(self.windows), 2)
+
+    def test_each_process_checks_pinning_before_open_without_toggling_it_off(self):
+        for fault, pinned in (("toast", False), ("already_pinned", True)):
+            self.fault = fault
+            data = self.capture(fault)
+            self.assertEqual(data["window_policy"], "focus-and-pin")
+            for sample, window in zip(data["samples"], self.windows[-2:], strict=True):
+                self.assertEqual(window.pin_keys, [] if pinned else ["t"])
+                self.assertIs(sample["top_before"], pinned)
+                self.assertIs(sample["top_at_start"], True)
+                self.assertTrue(all(t == bench.TIMEOUT for t in window.path_timeouts))
+
+    def test_unconfirmed_pin_fails_before_any_media_input(self):
+        for fault in ("missing_top", "pin_failed"):
+            self.fault = fault
+            data = self.capture(fault, failed=True)
+            self.assertFalse(data["metrics"])
+            self.assertEqual(len(bench.failures(data)), 2)
+            for sample, window in zip(data["samples"], self.windows[-2:], strict=True):
+                self.assertFalse(sample["rows"])
+                self.assertFalse(hasattr(window, "folder"))
+                self.assertEqual(window.pin_keys, [] if fault == "missing_top" else ["t"])
+
+    def test_failed_pixel_check_records_bounded_diagnostic_only_and_preserves_timeout(self):
+        for native, fault in ((False, "stale"), (True, "stale"), (False, "stale_no_path")):
+            self.fault = fault
+            label = f"{fault}-{native}"
+            data = self.capture(label, native=native, failed=True)
+            self.assertNotIn("private control detail", json.dumps(data))
+            self.assertNotIn(str(self.folder), json.dumps(data))
+            self.assertFalse(data["metrics"])
+            for sample, window in zip(data["samples"], self.windows[-2:], strict=True):
+                self.assertEqual(sample["error"], "TimeoutError at step 1")
+                row, = sample["rows"]
+                self.assertNotIn("path_match", row)
+                self.assertNotIn("path_ms", row)
+                self.assertIs(row["path_match_after_failure"], True if fault == "stale" else None)
+                self.assertEqual(window.path_timeouts, [1.0])
+                self.assertEqual(window.timeout, bench.TIMEOUT)
+            report = (self.folder / f"{label}.md").read_text(encoding="utf-8")
+            self.assertIn("video=[1200, 900]", report)
+            self.assertIn(f"renders(first ready → last)=3 → {8 if native else 7}", report)
+            self.assertIn("renders(first ready → last)=3 → 5", report)
+            self.assertIn("captures=5, size=[120, 90] → [120, 90]", report)
+
+    def test_legacy_receipts_remain_comparable_only_with_the_same_window_policy(self):
+        current = self.capture("current")
+        old = copy.deepcopy(current)
+        del old["window_policy"]
+        for sample in old["samples"]:
+            del sample["top_before"], sample["top_at_start"]
+        old["harness"]["sha256"]["bench_photo.py"] = "0" * 64
+        old["receipt_sha256"] = bench.perf.receipt_digest(old)
+        self.assertIn("delta", bench.compare(old, old)["metrics"]["jpg.burst.ack_ms"])
+        result = bench.compare(old, current)
+        self.assertEqual(result["window_policy"], ["focus-only", "focus-and-pin"])
+        self.assertEqual(result["reason"], "different window visibility policy")
+        self.assertFalse(any("delta" in pair for pair in result["metrics"].values()))
+        self.assertIn("focus-only", bench.markdown(old, current))
+        for key in ("top_before", "top_at_start"):
+            broken = copy.deepcopy(current)
+            del broken["samples"][0][key]
+            broken["receipt_sha256"] = bench.perf.receipt_digest(broken)
+            with self.assertRaisesRegex(ValueError, "window pin evidence"):
+                bench.verify(broken)
 
     def test_legacy_has_no_fabricated_target_or_cache_result(self):
         self.fault = "legacy"

@@ -38,6 +38,7 @@ HARNESSES = ("bench_photo.py", "photo_frames.py", "performance.py", "benchmark-p
              "test-window-interactions.py", "plugin-ui-harness.py", "control-client.py")
 DIRECTIONS = {"L": "left", "R": "right"}
 PASSES = ("response", "presentation")
+WINDOW_POLICY = "focus-and-pin"
 COUNTERS = ("photo_cache_bytes", "photo_cache_hits", "photo_cache_misses",
             "photo_cancelled", "photo_discarded", "photo_evicted")
 STATE_KEYS = ("media_ready", "photo_target_index", "photo_committed_index", "photo_ready_index",
@@ -45,6 +46,8 @@ STATE_KEYS = ("media_ready", "photo_target_index", "photo_committed_index", "pho
               "photo_upgrading", "photo_source_size", "photo_output_size", *COUNTERS)
 TIMEOUT = 45
 PREFIX = "[iris/control] "
+CAPTURE_ERRORS = (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RuntimeError,
+                  ArithmeticError, AssertionError, subprocess.SubprocessError)
 
 
 def schedule(smoke):
@@ -245,15 +248,32 @@ def target_ready(row, state):
     return True
 
 
-def witness(session, row, path, start):
-    state = row["checks"][-1]["state"]
+def path_matches(session, path, state):
     if state.get("photo_native"):
         # The native path never opens mpv. Ask the devtools build to compare
         # its ready identity without writing any private path to the receipt.
-        row["path_match"] = UI["reply"](session, f"photo-path-matches {path}") == "true"
-    else:
-        current = session.get_prop("path")
-        row["path_match"] = bool(current and frames.normalized_media_path(current) == frames.normalized_media_path(path))
+        return {"true": True, "false": False}.get(UI["reply"](session, f"photo-path-matches {path}"))
+    current = session.get_prop("path")
+    return frames.normalized_media_path(current) == frames.normalized_media_path(path) if current else None
+
+
+def failed_frame_path(session, row, path):
+    """One bounded observation after a failed wait, never a successful timing witness."""
+    if not row["checks"] or not row["checks"][-1]["state"]["media_ready"]:
+        return None
+    timeout = session.timeout
+    try:
+        session.timeout = min(timeout, 1.0)
+        return path_matches(session, path, row["checks"][-1]["state"])
+    except CAPTURE_ERRORS:
+        return None
+    finally:
+        session.timeout = timeout
+
+
+def witness(session, row, path, start):
+    state = row["checks"][-1]["state"]
+    row["path_match"] = path_matches(session, path, state)
     row["path_ms"] = elapsed(start)
     if not row["path_match"]:
         raise ValueError(f"unexpected final path, wanted {path.name}")
@@ -295,9 +315,31 @@ def memory(session):
         return None
 
 
-def exercise(session, folder, manifest, sample, smoke, native):
-    UI["reply"](session, "focus-window 0")
+def prepare_window(session, sample):
+    # On macOS an occluded window can stop receiving display link callbacks.
+    # Both passes have independent processes and disposable settings.
+    def pinned(line):
+        match = re.search(r"\btop=(true|false)\b", line)
+        if not match:
+            raise ValueError("missing window pin state")
+        return match[1] == "true"
+
+    if UI["reply"](session, "focus-window 0") != "0 ok":
+        raise RuntimeError("could not focus test window")
+    sample["top_before"] = pinned(session.query_ui_line())
+    if not sample["top_before"]:
+        UI["key"](session, "t")
     sample["window"] = session.resize(*perf.UI_SIZE, settle_s=0)["window"]
+    # The pin shortcut raises a toast. Keep that overlay outside the first-open measurement.
+    line = UI["wait"](session.query_ui_line, lambda s: "toast=None" in s.split(),
+                      "window setup toast to clear", interval=0.1)
+    sample["top_at_start"] = pinned(line)
+    if not sample["top_at_start"]:
+        raise RuntimeError("test window is not pinned")
+
+
+def exercise(session, folder, manifest, sample, smoke, native):
+    prepare_window(session, sample)
     sample["baseline_rss_bytes"] = memory(session)
     for kind, seq, interval, target in schedule(smoke):
         card = manifest[target]
@@ -306,7 +348,11 @@ def exercise(session, folder, manifest, sample, smoke, native):
                    keys=[], checks=[], frames=[])
         sample["rows"].append(row)
         start = send_inputs(session, row, path)
-        wait_for_frame(session, row, card, start, sample["pass"])
+        try:
+            wait_for_frame(session, row, card, start, sample["pass"])
+        except CAPTURE_ERRORS:
+            row["path_match_after_failure"] = failed_frame_path(session, row, path)
+            raise
         witness(session, row, path, start)
         check_output(row, [card["width"], card["height"]], native)
         row["rss_bytes"] = memory(session)
@@ -450,7 +496,7 @@ def capture(args):
                     "ffmpeg_sha256": perf.digest(Path(ffmpeg))},
         "native": args.native, "smoke": args.smoke, "formats": args.formats, "runs": args.runs,
         "fixtures": {}, "samples": [],
-        "capture": "desktop-rectangle" if os.name == "nt" else "own-window",
+        "capture": "desktop-rectangle" if os.name == "nt" else "own-window", "window_policy": WINDOW_POLICY,
         "unobserved": {"display_ms": "Window captures cannot measure scanout time.",
                        "full_resolution_present_ms": "Fitted pixels cannot prove native-resolution presentation."},
     }
@@ -469,8 +515,7 @@ def capture(args):
                                               timeout=TIMEOUT) as session:
                     exercise(session, photos[ext], data["fixtures"][ext], sample, args.smoke, args.native)
             measurements(sample, data["fixtures"][ext], args.smoke, args.native)
-        except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RuntimeError,
-                ArithmeticError, AssertionError, subprocess.SubprocessError) as error:
+        except CAPTURE_ERRORS as error:
             # Never copy stderr or uncontrolled paths to a shareable receipt.
             sample["error"] = f"{type(error).__name__} at step {len(sample['rows'])}"
             traceback.print_exc()
@@ -482,6 +527,11 @@ def capture(args):
     data["metrics"] = summaries(data)
     data["receipt_sha256"] = perf.receipt_digest(data)
     return data
+
+
+def window_policy(data):
+    # Version 1 captures before the pinning change only activated the window.
+    return data.get("window_policy", "focus-only")
 
 
 def verify(data):
@@ -502,15 +552,42 @@ def verify(data):
         for card, spec in zip(manifest, cards(ext, data["smoke"]), strict=True):
             if card != dict(spec, sha256=card["sha256"]) or not re.fullmatch("[0-9a-f]{64}", card["sha256"]):
                 raise ValueError("invalid photo fixture")
+    policy = window_policy(data)
+    if policy not in (WINDOW_POLICY, "focus-only"):
+        raise ValueError("unknown window policy")
     for sample, expected in zip(data["samples"], cases(data), strict=True):
         if (sample["run"], sample["format"], sample["pass"]) != expected:
             raise ValueError("wrong order of photo runs")
+        if policy == WINDOW_POLICY:
+            if ("error" not in sample or sample["rows"]) and (
+                    type(sample.get("top_before")) is not bool or sample.get("top_at_start") is not True):
+                raise ValueError("missing window pin evidence")
+        elif "top_before" in sample or "top_at_start" in sample:
+            raise ValueError("inconsistent window policy")
     if data["metrics"] != summaries(data):
         raise ValueError("photo summary does not match raw observations")
 
 
+def failure_details(sample):
+    """Summarize the last attempted step, including incomplete legacy observations."""
+    if not sample["rows"]:
+        return f"top_at_start={sample.get('top_at_start')}"
+    row = sample["rows"][-1]
+    checks = row["checks"]
+    last = next((c for c in reversed(checks) if "renders" in c), {})
+    ready = next((c for c in checks if c["state"]["media_ready"]), {})
+    shots = row["frames"]
+    first_size = shots[0].get("size") if shots else None
+    last_size = shots[-1].get("size") if shots else None
+    path_key = "path_match_after_failure" if "path_match_after_failure" in row else "path_match"
+    return (f"{path_key}={row.get(path_key)}, video={last.get('size')}, "
+            f"renders(first ready → last)={ready.get('renders')} → {last.get('renders')}, "
+            f"captures={len(shots)}, size={first_size} → {last_size}")
+
+
 def failures(data):
-    return [f"{s['format']} {s['pass']} #{s['run']} {s['error']}" for s in data["samples"] if "error" in s]
+    return [f"{s['format']} {s['pass']} #{s['run']} {s['error']} ({failure_details(s)})"
+            for s in data["samples"] if "error" in s]
 
 
 def display(data):
@@ -542,6 +619,8 @@ def compare(before, after):
         reason = "incomplete capture"
     elif before["host"] != after["host"] or before["capture"] != after["capture"]:
         reason = "different host or capture mechanism"
+    elif window_policy(before) != window_policy(after):
+        reason = "different window visibility policy"
     elif (a["build"], a["arch"]) != (b["build"], b["arch"]):
         reason = "different build profile or binary architecture"
     elif any(before["harness"][k] != after["harness"][k] for k in ("sha256", "ffmpeg_sha256")):
@@ -563,6 +642,7 @@ def compare(before, after):
         else:
             pair["delta"] = {stat: new[stat] - old[stat] for stat in ("p50", "p90", "p95", "maximum")}
     return {"before": before["label"], "after": after["label"], "metrics": result,
+            "window_policy": [window_policy(before), window_policy(after)],
             "native": [before["native"], after["native"]], "outputs": [quality(before), quality(after)],
             "failures": failures(before) + failures(after), "unobserved": after["unobserved"], "reason": reason}
 
@@ -579,6 +659,7 @@ def markdown(before, after=None):
         mode = "smoke" if data["smoke"] else "48 MP"
         backend = "native requested" if data["native"] else "mpv"
         lines.append(f"- **{data['label']}** · {mode} · {backend} · {data['runs']} run(s) · {data['capture']} · "
+                     f"{window_policy(data)} · "
                      f"{info['build']} {info['arch']} · declared `{info['source_commit']}` · "
                      f"binary `{info['sha256']}`")
         lines.extend(f"- **FAILED** {e}" for e in failures(data))
@@ -594,6 +675,7 @@ def markdown(before, after=None):
               "Full geometry requires full decoded dimensions. The source geometry alone cannot establish this.",
               "The two passes use separate processes. The filesystem cache is retained. "
               "Both passes require matching path, dimensions and four visible colors.",
+              "The window policy describes initial setup. It cannot rule out later occlusion or minimization.",
               "RSS is sampled after each step. Cache counters are sampled after the last step.",
               *before["unobserved"].values(), ""]
     if after:
