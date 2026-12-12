@@ -137,6 +137,11 @@ def anchor_error_source_px(sample):
 
 def verify_observations(data):
     """Recheck the raw mpv readings independently of the toolbar label."""
+    fields = {"thumbnails", "rating_navigation", "info_size", "private_info_size", "anchor_error_unit",
+              "anchor_error_px", "ratings", "manual_to_next_ms", "ready_to_next_ms", "navigation", "frames",
+              "preview_width", "preview_height"}
+    if set(data) != fields | SCALES.keys():
+        raise ValueError("unexpected photo mode observation fields")
     if data["navigation"] != ["03.png", "01.png", "02.mp4", "01.png", "03.png"]:
         raise ValueError("unexpected photo, mixed-media or slideshow sequence")
     # The real dwell starts after dispatch and before readiness is observed.
@@ -170,6 +175,9 @@ def verify_observations(data):
         raise ValueError("did not observe a resize")
     for name, expected in SCALES.items():
         sample = data[name]
+        extra = {"viewport", "click", "pan"} if name == "double_click" else set()
+        if set(sample) != {"surface", "zoom", "label"} | extra:
+            raise ValueError(f"unexpected geometry fields for {name}")
         width, height = sample["surface"]
         zoom = sample["zoom"]
         if (type(width) is not int or type(height) is not int or min(width, height) <= 0
@@ -225,11 +233,9 @@ def exercise(s, folder, panorama):
     a, b, c, d = [folder / f for f in ("01.png", "02.mp4", "03.png", "04.png")]
 
     def saved_rating(expected):
-        def saved():
-            records = json.loads((s.private_dir / "annotations.json").read_text(encoding="utf-8"))
-            check(list(records) == [a.as_uri()], "rating touched the wrong photo")
-            return records[a.as_uri()]
-        record = wait(saved, lambda row: row["rating"] == expected, "saved photo rating")
+        records = UI["read_photo_marks"](s, s.private_dir / "annotations.json")
+        check(list(records) == [a.as_uri()], "rating touched the wrong photo")
+        record = records[a.as_uri()]
         check(record == photo_annotation(expected) and type(record["rating"]) is int,
               "rating changed the photo's other annotations")
         return record

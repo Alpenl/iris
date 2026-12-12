@@ -333,6 +333,33 @@ class Reports(unittest.TestCase):
             with self.subTest(replies=replies), self.assertRaises(AssertionError):
                 script(session, "4", "right")
 
+    def test_photo_marks_wait_for_writer_before_one_disk_read(self):
+        read = report.PHOTOS["UI"]["read_photo_marks"]
+        window = Mock()
+        probes = iter([(False, None), (False, False), (True, True), (True, False)])
+
+        def reply(prefix):
+            ready, busy = next(probes)
+            controls = None if busy is None else {"busy": busy}
+            return 0, prefix + json.dumps({"media_ready": ready, "photo_culling": controls})
+
+        window.wait_for.side_effect = reply
+        db = Mock()
+
+        def load(encoding):
+            self.assertEqual(window.send.call_count, 4)
+            return '{"rating": 4}'
+
+        db.read_text.side_effect = load
+        self.assertEqual(read(window, db), {"rating": 4})
+        db.read_text.assert_called_once_with(encoding="utf-8")
+        # A genuine failure after acknowledgment must propagate immediately.
+        probes = iter([(True, False)])
+        db.read_text.side_effect = PermissionError()
+        with self.assertRaises(PermissionError):
+            read(window, db)
+        self.assertEqual(db.read_text.call_count, 2)
+
     def test_photo_report_compares_toolbar_to_mpv_and_does_not_grant_plugin_credit(self):
         path = self.target / "v2-contracts/photo-mode.json"
         red, green, blue, yellow = [237, 38, 40], [40, 223, 76], [34, 59, 237], [237, 214, 40]
@@ -375,6 +402,11 @@ class Reports(unittest.TestCase):
         data = publish()
         self.assertEqual(data["records"]["photo-mode"]["status"], "passed")
         self.assertEqual({r["status"] for r in data["matrix"].values()}, {"not_run"})
+        for entry in (observed, observed["menu"], observed["double_click"]):
+            with patch.dict(entry, path="/private-home/user-picture.jpg"):
+                invalid = publish()["records"]["photo-mode"]
+                self.assertEqual(invalid["status"], "invalid")
+                self.assertNotIn("private-home", json.dumps(invalid))
         for field, value in [("label", "98%"), ("zoom", 3.71), ("zoom", True), ("surface", [0, 0])]:
             with self.subTest(field=field, value=value), patch.dict(observed["panorama"], {field: value}):
                 self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")

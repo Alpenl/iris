@@ -71,11 +71,9 @@ def exercise(s, photos, db, seed):
 
     def saved(stars, color, *, record_rating=False, record_label=False):
         expected = {**seed, a.as_uri(): marks(stars, color)}
-        def read():
-            records = json.loads(db.read_text(encoding="utf-8"))
-            return records.get(a.as_uri()) if records == expected else None
-        row = wait(read, bool, f"unchanged markers and siblings at {stars} stars, {color}")
-        expect()
+        records = UI["read_photo_marks"](s, db)
+        check(records == expected, f"expected unchanged markers and siblings at {stars} stars, {color}")
+        row = records[a.as_uri()]
         if record_rating:
             ratings.append(row["rating"])
         if record_label:

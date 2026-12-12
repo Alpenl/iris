@@ -54,6 +54,18 @@ def interaction(session):
     return json.loads(reply(session, "interaction"))
 
 
+def read_photo_marks(session, path):
+    # A Python reader can deny the atomic replacement on Windows, and can
+    # itself be denied access mid-replacement. Observe the writer's completion
+    # through the control channel, then make a single independent disk read.
+    def committed(state):
+        controls = state["photo_culling"]
+        return state["media_ready"] and controls is not None and not controls["busy"]
+
+    wait(lambda: interaction(session), committed, "photo annotation writer to finish")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def key(session, stroke):
     check(session.send_key(stroke), f"unhandled keystroke {stroke}")
 
