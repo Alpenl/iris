@@ -1,0 +1,2 @@
+# actions/setup-python, CPython 3.12 x64. The portable matrix needs AVIF and LittleCMS.
+Pillow==13.0.0 --hash=sha256:ff3fe9eb621fbb9db4c4be33ab946f6bac5f98ab50ca8d3260503653656c961b
