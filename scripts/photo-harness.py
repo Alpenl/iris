@@ -10,8 +10,8 @@ tests:
   probe  open one JPEG, print state and a few mpv properties
   exif   JPEG orientation 1/3/6/8 and a HEIC with orientation 6
   heic   small HEIC and a 48 MP grid HEIC
-  icc    untagged / sRGB / P3 / Adobe RGB swatches (analyse with icc-report.py)
-  huge   images past the 8192 px scaling threshold, with RSS before/after
+  icc    check swatch changes (measure profile accuracy with icc-report.py)
+  huge   check fitted grid and corner marker after scaling, with RSS before/after
   flip   ~48 MP JPEG and HEIC flip latency (key right), plus a 10-press burst
 
 Writes OUTDIR/results.json (one JSON line appended per run), snapshots
@@ -21,6 +21,11 @@ upload and presentation are not included.
 """
 import argparse, json, os, queue, re, runpy, subprocess, sys, tempfile, threading, time
 from pathlib import Path
+
+from photo_frames import (
+    huge_matches, huge_samples, icc_fixtures, icc_hashes, icc_matches, icc_samples,
+    measure_flip, quadrants, wait_for_photo,
+)
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ControlClient = runpy.run_path(os.path.join(_SCRIPT_DIR, "control-client.py"))["ControlClient"]
@@ -44,18 +49,6 @@ if not os.path.isfile(BIN):
 if not os.path.isdir(MEDIA):
     sys.exit(f"no test media at {MEDIA}; run scripts/make-photo-test-media.sh first")
 os.makedirs(OUT, exist_ok=True)
-
-
-def normalized_media_path(path):
-    path = os.path.normcase(os.path.normpath(path))
-    if sys.platform == "darwin" and os.path.isabs(path):
-        return os.path.realpath(path)
-    if os.name == "nt":
-        if path.startswith("\\\\?\\unc\\"):
-            path = "\\\\" + path[8:]
-        elif path.startswith("\\\\?\\"):
-            path = path[4:]
-    return path
 
 
 class Iris:
@@ -139,20 +132,12 @@ class Iris:
         _, line = self.wait_for("[iris/control] snap")
         return line.endswith("ok")
 
-    def open_and_wait(self, path, timeout=30):
+    def open_and_wait(self, path, timeout=30, width=None):
         """Opens a file; returns seconds until mpv reports video params for it."""
         self.mpv_msgs.clear()
         t0 = time.perf_counter()
         self.send(f"open {path}")
-        end = t0 + timeout
-        while time.perf_counter() < end:
-            p, _ = self.get("path")
-            if p is not None and normalized_media_path(p) == normalized_media_path(path):
-                w, t = self.get("video-params/w")
-                if w is not None:
-                    return t - t0
-            time.sleep(0.002)
-        return None
+        return wait_for_photo(self, path, t0, timeout, width)
 
     def rss_mb(self):
         ws, _, _ = _sample_process_metrics(self.proc)
@@ -222,32 +207,30 @@ def color_bars_changed(colors, previous):
             and colors[0][2] < 140 and colors[90][0] < 140)
 
 
-def pattern_snapshot(iris, path, matches, *, rotation=0, size=None):
+def pattern_snapshot(iris, path, matches, *, sample=quadrants, rotation=0, size=None):
     """Wait for output metadata and pixels inside the picture, excluding all window chrome."""
     deadline = time.monotonic() + 30
     colors = {}
     while True:
         state = iris.state()
         rect, width = video_rect(state), window_width(state)
-        if (rect and width and (size is None or f"video={size} " in state)
+        if (rect and len(rect) == 4 and min(rect[2:]) > 0 and width and width > 0
+                and (size is None or f"video={size} " in state)
                 and iris.get("video-out-params/rotate")[0] == str(rotation)):
             if not iris.snap(path):
                 raise RuntimeError(f"Cannot capture {path}")
             image = load_image(Path(path))
-            x, y, w, h = rect
-            scale = image.width / width
-            # Stay inside both landscape and portrait fixtures.
-            delta = min(w, h) / 6
-            for angle, dx, dy in [(0, -1, -1), (90, 1, -1), (180, 1, 1), (270, -1, 1)]:
-                px = int((x + w / 2 + dx * delta) * scale)
-                py = int((y + h / 2 + dy * delta) * scale)
-                start = (py * image.width + px) * 3
-                colors[angle] = tuple(image.rgb[start:start + 3])
+            colors = sample(image, rect, width)
             if matches(colors):
-                return rect, colors
+                return rect, width, colors
         if time.monotonic() >= deadline:
-            raise RuntimeError(f"Could not verify {path}, observed quadrants {colors}, last state {state}")
+            raise RuntimeError(f"Could not verify {path}, observed samples {colors}, last state {state}")
         time.sleep(0.03)
+
+
+def append_results(results):
+    with open(os.path.join(OUT, "results.json"), "a", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(results, ensure_ascii=False) + "\n")
 
 
 results = {}
@@ -267,8 +250,9 @@ try:
         print(iris.snap(os.path.join(OUT, "probe.png")))
         print(props(iris, ["current-vo", "video-params", "video-out-params", "gpu-api", "vo-configured"]))
 
-    if "exif" in TESTS or "heic" in TESTS:
-        load_image = runpy.run_path(os.path.join(_SCRIPT_DIR, "plugin-ui-harness.py"))["load_image_rgb"]
+    if {"exif", "heic", "icc", "huge"}.intersection(TESTS):
+        codec = runpy.run_path(os.path.join(_SCRIPT_DIR, "plugin-ui-harness.py"))
+        load_image = codec["load_image_rgb"]
 
     if "exif" in TESTS:
         r = {}
@@ -279,9 +263,9 @@ try:
             if load is None:
                 raise RuntimeError(f"Could not load EXIF fixture {f}")
             snap = os.path.join(OUT, f"exif-{name}.png")
-            rect, quadrants = pattern_snapshot(
+            rect, _, colors = pattern_snapshot(
                 iris, snap, lambda colors: orientation_matches(colors, angle), rotation=angle)
-            r[name] = dict(load=load, rect=rect, snap=snap, quadrants=quadrants,
+            r[name] = dict(load=load, rect=rect, snap=snap, quadrants=colors,
                            **props(iris, ["video-params/rotate", "video-params/w", "video-params/h",
                                           "video-out-params/rotate", "video-out-params/dw", "video-out-params/dh"]),
                            mpv=list(iris.mpv_msgs))
@@ -296,7 +280,7 @@ try:
             if load is None:
                 raise RuntimeError(f"Could not load HEIC fixture {f}")
             snap = os.path.join(OUT, f"heic-{name}.png")
-            rect, previous = pattern_snapshot(
+            rect, _, previous = pattern_snapshot(
                 iris, snap, lambda colors: color_bars_changed(colors, previous), size=size)
             r[name] = dict(load=load, rect=rect, snap=snap, quadrants=previous,
                            **props(iris, ["video-params/w", "video-params/h", "video-params/pixelformat",
@@ -306,37 +290,40 @@ try:
 
     if "icc" in TESTS:
         r = {}
-        for name in sorted(os.listdir(os.path.join(MEDIA, "icc"))):
-            if os.path.splitext(name)[1].lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
+        folder = Path(MEDIA) / "icc"
+        private = Path(iris.private.name)
+        for f in icc_fixtures(folder, private, codec["encode_rgb_png"]):
+            name = f.name
+            load = iris.open_and_wait(f, width=600)
+            if load is None:
+                raise RuntimeError(f"Could not load ICC fixture {f}")
+            snap = os.path.join(OUT if f.parent == folder else private, f"icc-{name}.png")
+            rect, width, colors = pattern_snapshot(
+                iris, snap, lambda colors: icc_matches(colors, name), sample=icc_samples, size=(600, 400))
+            if f.parent != folder:
                 continue
-            f = os.path.join(MEDIA, "icc", name)
-            load = iris.open_and_wait(f)
-            time.sleep(0.4)
-            st = iris.state()
-            snap = os.path.join(OUT, f"icc-{name}.png")
-            if load is None or not iris.snap(snap):
-                raise RuntimeError(f"Could not load or capture ICC fixture {f}")
-            r[name] = dict(load=load, rect=video_rect(st), window_width=window_width(st), snap=snap, source=f,
+            r[name] = dict(load=load, rect=rect, window_width=width, snap=snap, source=str(f),
+                           samples=colors, **icc_hashes(f, snap),
                            **props(iris, ["video-params/primaries", "video-params/gamma",
                                           "video-params/colormatrix"]),
                            mpv=list(iris.mpv_msgs))
-        if not r:
-            raise RuntimeError("No ICC fixtures found")
         results["icc"] = r
 
     if "huge" in TESTS:
         r = {}
-        for name in ["huge-20000x3000.png", "huge-4000x40000.png", "huge-12000x12000.jpg"]:
+        for w, h, ext in [(20000, 3000, "png"), (4000, 40000, "png"), (12000, 12000, "jpg")]:
+            name = f"huge-{w}x{h}.{ext}"
             f = os.path.join(MEDIA, "huge", name)
             before = iris.rss_mb()
-            load = iris.open_and_wait(f, timeout=60)
-            time.sleep(1.0)
-            st = iris.state()
+            load = iris.open_and_wait(f, timeout=60, width=w)
+            if load is None:
+                raise RuntimeError(f"Could not load large fixture {f}")
             snap = os.path.join(OUT, f"huge-{name}.png")
-            if load is None or not iris.snap(snap):
-                raise RuntimeError(f"Could not load or capture large fixture {f}")
-            r[name] = dict(load=load, rect=video_rect(st), snap=snap, rss_before=before,
-                           rss_after=iris.rss_mb(),
+            rect, width, samples = pattern_snapshot(
+                iris, snap, huge_matches,
+                sample=lambda image, rect, width: huge_samples(image, rect, width, (w, h)))
+            r[name] = dict(load=load, rect=rect, window_width=width, snap=snap, samples=samples,
+                           rss_before=before, rss_after=iris.rss_mb(),
                            **props(iris, ["video-params/w", "video-params/h", "video-out-params/dw",
                                           "video-out-params/dh"]),
                            mpv=list(iris.mpv_msgs))
@@ -345,46 +332,15 @@ try:
     if "flip" in TESTS:
         r = {}
         for folder, ext in [("flip-jpg", "jpg"), ("flip-heic", "heic")]:
-            files = sorted(os.listdir(os.path.join(MEDIA, folder)))
-            first = os.path.join(MEDIA, folder, files[0])
-            first_load = iris.open_and_wait(first, timeout=60)
-            time.sleep(0.5)
-            iris.mpv_msgs.clear()
-            lat = []
-            for name in files[1:]:
-                want = re.search(r"-w(\d+)\.", name).group(1)
-                t0 = time.perf_counter()
-                iris.send("key right")
-                while True:
-                    w, t = iris.get("video-params/w")
-                    if w == want:
-                        lat.append(round((t - t0) * 1000))
-                        break
-                    if time.perf_counter() - t0 > 30:
-                        lat.append(None)
-                        break
-                time.sleep(0.3)
-            # Burst: 10 presses 50 ms apart from the last image back to the first ones.
-            iris.send("key left")
-            time.sleep(1.5)
-            target = files[-2 - 10] if len(files) > 12 else files[0]
-            want = re.search(r"-w(\d+)\.", target).group(1)
-            t0 = time.perf_counter()
-            for _ in range(10):
-                iris.send("key left")
-                time.sleep(0.05)
-            burst = None
-            while time.perf_counter() - t0 < 60:
-                w, t = iris.get("video-params/w")
-                if w == want:
-                    burst = round((t - t0) * 1000)
-                    break
-            r[folder] = dict(first_load=first_load, latencies_ms=lat, burst_10_ms=burst,
-                             rss=iris.rss_mb(), mpv=list(iris.mpv_msgs)[:20])
+            r[folder] = measure_flip(iris, Path(MEDIA) / folder, ext)
         results["flip"] = r
+except (Exception, KeyboardInterrupt):
+    if "icc" in TESTS:
+        # Never analyse the previous run with partially replaced screenshots.
+        append_results({"icc": results.get("icc")})
+    raise
 finally:
     iris.quit()
 
-with open(os.path.join(OUT, "results.json"), "a", encoding="utf-8", newline="\n") as fh:
-    fh.write(json.dumps(results, ensure_ascii=False) + "\n")
+append_results(results)
 print(json.dumps(results, ensure_ascii=False, indent=1))
