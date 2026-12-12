@@ -31,7 +31,14 @@ struct Pending {
     entry: Entry,
     replay: Option<PhotoHistoryAction>,
     cancel: HttpCancel,
-    advance_from: Option<(u64, u64, bool)>,
+    advance_from: Option<Advance>,
+}
+
+struct Advance {
+    generation: u64,
+    directory: u64,
+    queue: bool,
+    target: MediaUri,
 }
 
 #[derive(Default)]
@@ -50,6 +57,12 @@ pub struct HostAnnotationCompletion {
 }
 
 impl PhotoEdits {
+    pub(super) fn cancel_advance(&mut self) {
+        if let Some(edit) = &mut self.pending {
+            edit.advance_from = None;
+        }
+    }
+
     fn next(&self, action: PhotoHistoryAction) -> Option<&Entry> {
         let index = match action {
             PhotoHistoryAction::Undo => self.cursor.checked_sub(1)?,
@@ -107,9 +120,7 @@ impl<S: SessionPort> AppModel<S> {
         {
             return false;
         }
-        if let Some(edit) = &mut self.photo_edits.pending {
-            edit.advance_from = None;
-        }
+        self.photo_edits.cancel_advance();
         let current = self.playback.session().current_media_uri();
         self.catalog.set_photo_filter(filter, current.as_ref());
         true
@@ -132,9 +143,7 @@ impl<S: SessionPort> AppModel<S> {
 
     pub fn set_photo_auto_advance(&mut self, enabled: bool) {
         self.photo_edits.auto_advance = enabled && self.can_cull_photos();
-        if let Some(edit) = &mut self.photo_edits.pending {
-            edit.advance_from = None;
-        }
+        self.photo_edits.cancel_advance();
     }
 
     pub fn can_replay_photo_edit(&self, action: PhotoHistoryAction) -> bool {
@@ -192,15 +201,21 @@ impl<S: SessionPort> AppModel<S> {
             },
             _ => return,
         };
-        let advance_from = (self.photo_auto_advance()
-            && matches!(change, PhotoMarkChange::Rating { after: 1..=5, .. }))
-        .then(|| {
-            (
-                self.playback.load_generation(),
-                self.catalog.dir_generation(),
-                self.is_queue_active_for_current(),
-            )
-        });
+        // A delayed save must not open a different photo after a queue reorder
+        // or a change to the filtered set in another window.
+        let advance_from = if self.photo_auto_advance()
+            && matches!(change, PhotoMarkChange::Rating { after: 1..=5, .. })
+            && let Some(StepAction::OpenMediaUri { uri: target, .. }) = self.photo_step_target(1)
+        {
+            Some(Advance {
+                generation: self.playback.load_generation(),
+                directory: self.catalog.dir_generation(),
+                queue: self.is_queue_active_for_current(),
+                target,
+            })
+        } else {
+            None
+        };
         *edit = Some(AnnotationEdit::Photo(change));
         self.photo_edits.pending = Some(Pending {
             entry: Entry {
@@ -263,12 +278,12 @@ impl<S: SessionPort> AppModel<S> {
                         false,
                     );
                 }
-                if let Some((generation, directory, queue)) = pending.advance_from
+                if let Some(from) = pending.advance_from
                     && self.photo_auto_advance()
                     && !self.has_media_load_pending()
-                    && self.playback.load_generation() == generation
-                    && self.catalog.dir_generation() == directory
-                    && self.is_queue_active_for_current() == queue
+                    && self.playback.load_generation() == from.generation
+                    && self.catalog.dir_generation() == from.directory
+                    && self.is_queue_active_for_current() == from.queue
                     && self.playback.session().current_media_uri().as_ref()
                         == Some(&pending.entry.uri)
                     && pending
@@ -277,7 +292,9 @@ impl<S: SessionPort> AppModel<S> {
                         .reversed()
                         .matches_before(self.catalog.store().annotations(&pending.entry.uri))
                 {
-                    advance = self.photo_step_target(1);
+                    advance = self.photo_step_target(1).filter(|step| {
+                        matches!(step, StepAction::OpenMediaUri { uri, .. } if uri == &from.target)
+                    });
                 }
                 self.photo_edits.commit(pending.entry, replay);
             } else if conflict {

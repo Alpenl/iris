@@ -231,6 +231,7 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn cycle_sort(&mut self) -> (Option<(SortBy, SortOrder)>, WorkbenchDomainChanges) {
+        self.photo_edits.cancel_advance();
         let cur_uri = self.playback.session().current_media_uri();
         let cur_local = self.playback.session().current();
         let is_local = self.catalog.active_source().is_local();
@@ -245,11 +246,17 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn set_filter(&mut self, filter: MediaFilter) {
+        if self.catalog.filter() != filter || self.catalog.photo_filter().active() {
+            self.photo_edits.cancel_advance();
+        }
         let cur_uri = self.playback.session().current_media_uri();
         self.catalog.set_filter(filter, cur_uri.as_ref());
     }
 
     pub fn set_search_query(&mut self, query: String) {
+        if self.catalog.search_query() != query {
+            self.photo_edits.cancel_advance();
+        }
         let cur_uri = self.playback.session().current_media_uri();
         self.catalog.set_search_query(query, cur_uri.as_ref());
     }
@@ -264,8 +271,8 @@ impl<S: SessionPort> AppModel<S> {
         query: String,
         now: Instant,
     ) -> Option<(bool, PluginBatchOutcome)> {
+        self.set_search_query(query);
         let cur_uri = self.playback.session().current_media_uri();
-        self.catalog.set_search_query(query, cur_uri.as_ref());
         let (started, mut out) =
             self.catalog
                 .submit_directory_search(&mut self.plugins, cur_uri.as_ref(), now)?;
@@ -274,6 +281,9 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn clear_directory_search(&mut self, now: Instant) -> Option<(bool, PluginBatchOutcome)> {
+        if !self.catalog.search_query().is_empty() {
+            self.photo_edits.cancel_advance();
+        }
         let cur_uri = self.playback.session().current_media_uri();
         let (started, mut out) =
             self.catalog

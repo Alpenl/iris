@@ -144,6 +144,50 @@ fn photo_auto_advance_requires_success_and_the_same_selection_generation() {
 }
 
 #[test]
+fn photo_auto_advance_cannot_retarget_a_slow_save_to_a_new_selection() {
+    for changed in ["search", "category", "sort", "queue", "peer"] {
+        let dir = TempAppDir::new("photo-auto-retarget");
+        let mut app = album(&dir);
+        if changed == "queue" {
+            for name in ["a.jpg", "b.jpg", "c.jpg"] {
+                let item = QueueItem::new(MediaUri::Local(dir.join(name)), name, Kind::Photo);
+                assert!(app.push_queue_item(item));
+            }
+            app.set_queue_order(QueueOrder::Sequential);
+        }
+        filter(&mut app, Rating::Unrated, Color::Any);
+        app.set_photo_auto_advance(true);
+        assert_eq!(
+            destination(app.photo_step_target(1)),
+            Some(MediaUri::Local(dir.join("b.jpg")))
+        );
+        let job = app
+            .begin_host_annotation(Some(AnnotationEdit::Rating { rating: 4 }))
+            .unwrap()
+            .unwrap();
+        match changed {
+            "search" => app.set_search_query("c.jpg".into()),
+            "category" => app.set_filter(iris_core::catalog::MediaFilter::Photo),
+            "sort" => {
+                app.cycle_sort();
+            }
+            "queue" => assert!(app.move_queue_item(2, 1)),
+            "peer" => {
+                let mut peer = album(&dir);
+                show(&mut peer, &dir.join("b.jpg"));
+                assert!(app.accept_shared_photo_annotations(rate(&mut peer, 3).shared.unwrap()));
+            }
+            _ => unreachable!(),
+        }
+        let done = app.finish_host_annotation(true, run(job));
+        assert!(done.advance.is_none(), "{changed}");
+        assert!(done.shared.is_some() && app.can_replay_photo_edit(Undo));
+        let a = MediaUri::Local(dir.join("a.jpg"));
+        assert_eq!(app.catalog.store().annotations(&a).unwrap().rating, 4);
+    }
+}
+
+#[test]
 fn photo_history_does_not_reappear_after_an_in_flight_privacy_transition() {
     let dir = TempAppDir::new("photo-private-history");
     let mut app = album(&dir);
@@ -171,6 +215,48 @@ fn photo_history_does_not_reappear_after_an_in_flight_privacy_transition() {
             .rating,
         1
     );
+}
+
+#[test]
+fn photo_history_keeps_both_sides_of_a_conflicting_rating_and_rejects_busy_edits() {
+    let dir = TempAppDir::new("photo-mixed-conflict");
+    let mut app = album(&dir);
+    let a = MediaUri::Local(dir.join("a.jpg"));
+    label(&mut app, Some(ColorLabel::Red));
+    let job = app
+        .begin_host_annotation(Some(AnnotationEdit::Rating { rating: 4 }))
+        .unwrap()
+        .unwrap();
+    assert!(
+        app.begin_host_annotation(Some(AnnotationEdit::Color {
+            color: Some(ColorLabel::Green)
+        }))
+        .is_err()
+    );
+    assert!(app.begin_photo_history(Undo).unwrap().is_none());
+    assert!(app.finish_host_annotation(true, run(job)).shared.is_some());
+    let mark = app.catalog.store().annotations(&a).unwrap();
+    assert_eq!((mark.rating, mark.color), (4, Some(ColorLabel::Red)));
+    label(&mut app, Some(ColorLabel::Blue));
+    replay(&mut app, Undo);
+
+    let mut peer = album(&dir);
+    let newer = rate(&mut peer, 2).shared.unwrap();
+    let job = app.begin_photo_history(Undo).unwrap().unwrap();
+    let conflict = run(job);
+    assert!(matches!(conflict, Err(ErrorCode::StaleHandle)));
+    assert!(app.finish_host_annotation(true, conflict).refresh);
+    assert!(app.accept_shared_photo_annotations(newer));
+    assert!(app.can_replay_photo_edit(Undo) && app.can_replay_photo_edit(Redo));
+    replay(&mut app, Undo);
+    let mark = app.catalog.store().annotations(&a).unwrap();
+    assert_eq!((mark.rating, mark.color), (2, None));
+    assert!(!app.can_replay_photo_edit(Undo));
+    replay(&mut app, Redo);
+    replay(&mut app, Redo);
+    let mark = app.catalog.store().annotations(&a).unwrap();
+    assert_eq!((mark.rating, mark.color), (2, Some(ColorLabel::Blue)));
+    assert!(!app.can_replay_photo_edit(Redo));
 }
 
 #[test]
