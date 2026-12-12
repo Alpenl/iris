@@ -708,7 +708,10 @@ fn render_timeline_impl(
                 });
             let content = if let Some((image, card_w, card_h)) = preview_card {
                 #[cfg(any(debug_assertions, feature = "devtools"))]
-                let image_id = image.id;
+                let sample = m
+                    .video_preview
+                    .debug_hover_bucket(image.id)
+                    .map(|sec| (image.id, sec));
                 let thumb_box = div()
                     .w(px(card_w.min(box_w)))
                     .h(px(card_h))
@@ -726,7 +729,7 @@ fn render_timeline_impl(
                 let thumb_box = {
                     let painted = m.chrome.probes.preview_painted.clone();
                     thumb_box.relative().child(
-                        canvas(|_, _, _| (), move |_, _, _, _| painted.set(Some(image_id)))
+                        canvas(|_, _, _| (), move |_, _, _, _| painted.set(sample))
                             .absolute()
                             .inset_0()
                             .size_full(),

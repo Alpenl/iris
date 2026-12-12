@@ -428,11 +428,12 @@ impl WindowShell {
             "interaction" => {
                 // Do not dump media paths, clipboard data or user-entered text.
                 let (epoch, buckets, thumbnails) = self.video_preview.debug_cache_state();
-                let painted = self.chrome.probes.preview_painted.get().and_then(|id| {
-                    self.video_preview
-                        .debug_hover_bucket(id)
-                        .map(|sec| format!("{{\"bucket\":{sec},\"id\":{}}}", id.0))
-                });
+                let painted = self
+                    .chrome
+                    .probes
+                    .preview_painted
+                    .get()
+                    .map(|(id, sec)| format!("{{\"bucket\":{sec},\"id\":{}}}", id.0));
                 let wb = self.app.workbench();
                 let covers = self
                     .chrome

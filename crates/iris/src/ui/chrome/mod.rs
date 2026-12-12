@@ -302,7 +302,7 @@ pub(super) fn toolbar_button_probe(
 pub(super) struct LayoutProbes {
     pub(super) progress_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
-    pub(super) preview_painted: Rc<Cell<Option<gpui::ImageId>>>,
+    pub(super) preview_painted: Rc<Cell<Option<(gpui::ImageId, u32)>>>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) directory_covers: Rc<std::cell::RefCell<Vec<(usize, usize)>>>,
     pub(super) vol_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
