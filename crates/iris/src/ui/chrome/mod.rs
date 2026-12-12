@@ -312,6 +312,8 @@ pub(super) struct LayoutProbes {
     pub(super) photo_buttons: PhotoButtonProbes,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) retry_settings: Rc<Cell<Option<Bounds<Pixels>>>>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) photo_sort: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) vol_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) dock_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) sidebar_bottom_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -361,6 +363,7 @@ impl LayoutProbes {
             self.directory_covers.borrow_mut().clear();
             self.photo_buttons.borrow_mut().clear();
             self.retry_settings.set(None);
+            self.photo_sort.set(None);
             self.toolbar_buttons.borrow_mut().clear();
             self.toolbar_overflow_buttons.borrow_mut().clear();
         }

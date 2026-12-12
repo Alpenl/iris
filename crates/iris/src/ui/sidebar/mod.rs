@@ -203,6 +203,11 @@ fn files_action_bar(
             )
             .to_string(),
     };
+    let sort_button = compact_icon_button("sb-sort", Icon::Sort, sort_active, true, t)
+        .tooltip(tip(sort_tip, None))
+        .on_click(model_listener(model, |this, _, _, cx| this.cycle_sort(cx)));
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let sort_button = super::controls::anchor_wrap(m.chrome.probes.photo_sort.clone(), sort_button);
     let is_bookmarked = m.catalog().current_location_bookmark_id().is_some();
     let comfortable_rows = m.settings().sidebar_row_density.is_comfortable();
     let folder_menu_open = matches!(
@@ -288,11 +293,7 @@ fn files_action_bar(
                                 this.toggle_search(&super::actions::ToggleSearch, w, cx);
                             })),
                     )
-                    .child(
-                        compact_icon_button("sb-sort", Icon::Sort, sort_active, true, t)
-                            .tooltip(tip(sort_tip, None))
-                            .on_click(model_listener(model, |this, _, _, cx| this.cycle_sort(cx))),
-                    )
+                    .child(sort_button)
                     .child(
                         compact_icon_button(
                             ("sb-density", usize::from(comfortable_rows)),

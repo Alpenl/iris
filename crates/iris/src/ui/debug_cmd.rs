@@ -631,6 +631,10 @@ impl WindowShell {
                     .get()
                     .map(|(id, sec)| format!("{{\"bucket\":{sec},\"id\":{}}}", id.0));
                 let wb = self.app.workbench();
+                let sort = self
+                    .catalog()
+                    .active_sort()
+                    .map_or_else(String::new, |(by, order)| format!("{by:?}-{order:?}"));
                 let culling = if self.app.can_cull_photos() && !self.media_load_pending() {
                     let controls = self
                         .chrome
@@ -677,6 +681,7 @@ impl WindowShell {
                         "\"video_thumbnails\":{},\"photo_thumbnails\":{},\"media_ready\":{},{}, ",
                         "\"photo_zoom\":{},\"photo_zoom_label\":{},\"filmstrip\":{},\"slideshow\":{},\"photo_shuffled\":{},",
                         "\"photo_width_index\":{},\"photo_fit_width\":{},\"photo_scroll_y\":{},",
+                        "\"photo_sort_button\":{},\"photo_sort\":\"{}\",\"photo_sorting\":{},",
                         "\"directory_covers\":[{}],\"photo_culling\":{},\"retry_settings\":{},",
                         "\"painted_preview\":{},\"timeline\":{}}}"
                     ),
@@ -716,6 +721,9 @@ impl WindowShell {
                     width_index,
                     image.fits_width(),
                     scroll_y,
+                    json_bounds(self.chrome.probes.photo_sort.get()),
+                    sort,
+                    self.catalog_ui.capture_sort.is_some(),
                     covers,
                     culling,
                     json_bounds(self.chrome.probes.retry_settings.get()),
