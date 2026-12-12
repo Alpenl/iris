@@ -212,7 +212,7 @@ def photo_desktop(args) -> int:
         raise ValueError("Build iris with --features iris/devtools before running desktop tests")
     suites = {"pipeline": [], "detail": [], "culling": []}
     if args.collection:
-        suites.update({"animation": [], "gallery": [], "transfer": ["--allow-desktop"]})
+        suites.update({"animation": [], "gallery": [], "transfer": ["--allow-desktop"], "previews": []})
     if args.mixed_media:
         suites["mode"] = []
     if args.matrix:
@@ -245,7 +245,7 @@ def main(argv=None) -> int:
     tests.add_argument("--dry-run", action="store_true")
     tests.add_argument("--workspace", action="store_true",
                        help="Use test executables from a locked workspace build, as in CI")
-    tests.add_argument("--collection", action="store_true", help="Include animation, gallery and isolated clipboard checks")
+    tests.add_argument("--collection", action="store_true", help="Include animation, gallery, preview and isolated clipboard checks")
     tests.add_argument("--desktop", action="store_true", help="Photo windows, original-size pixels and culling")
     tests.add_argument("--matrix", type=Path, help="Also display a verified photo_matrix.py corpus")
     tests.add_argument("--mixed-media", action="store_true", help="Also test slideshows and mixed media with ffmpeg")
@@ -257,7 +257,7 @@ def main(argv=None) -> int:
     report.add_argument("--github-summary", action="store_true", help="Append Markdown to GITHUB_STEP_SUMMARY")
     report.add_argument("--require-plugins", action="store_true", help="Require the complete runtime and inventory pair")
     report.add_argument("--require-photo", action="store_true", help="Require a current, verified photo-mode result")
-    report.add_argument("--require-collection", action="store_true", help="Require animation, gallery and transfer checks")
+    report.add_argument("--require-collection", action="store_true", help="Require animation, gallery, preview and transfer checks")
     report.add_argument("--require-culling", action="store_true", help="Require a current photo-culling result")
     report.add_argument("--require-pipeline", action="store_true", help="Require a current native photo window result")
     report.add_argument("--require-detail", action="store_true", help="Require a centered 1:1 photo detail run")

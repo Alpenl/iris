@@ -30,6 +30,7 @@ TRANSPORT = runpy.run_path(str(ROOT / "scripts/test-plugin-v2-transport.py"))
 PLUGINS = ("jit-smoke", "ignored-tests")
 MATRIX_RECORDS = (*PLUGINS, "adaptive-receipt", "transport-receipt", "ab-receipt")
 COLLECTION = {
+    "photo-previews": "JPEG XL and DNG pixels, verified embedded previews and recovery from corrupt files.",
     "photo-animation": "Looping, pause, resume, frame composition and returning to still photos.",
     "photo-gallery": "Virtual rows, navigation, filtered selections and return from a full-size photo.",
     "photo-transfer": "Oriented pixels, file references and exporting without overwriting existing files.",
@@ -173,7 +174,7 @@ def _verify(target: Path, meta: dict, raw) -> dict:
     if kind in COLLECTION:
         observed = raw["observations"]
         suite = runpy.run_path(str(ROOT / f"scripts/test-{kind}.py"))
-        if kind == "photo-transfer":
+        if kind in {"photo-transfer", "photo-previews"}:
             suite["verify_observations"](observed, meta["platform"])
         else:
             suite["verify_observations"](observed)
