@@ -970,6 +970,7 @@ impl Drop for WindowShell {
 
 pub(crate) struct IrisWindow {
     model: Entity<WindowShell>,
+    presented_previews: state::PresentedPreviews,
     last_window_title: String,
     last_window_dark: Option<bool>,
     last_macos_traffic_lights: Option<(bool, bool, f32, u64)>,
@@ -1025,6 +1026,7 @@ impl IrisWindow {
         });
         Self {
             model,
+            presented_previews: state::PresentedPreviews::default(),
             last_window_title: "Iris".to_string(),
             last_window_dark: None,
             last_macos_traffic_lights: None,
@@ -1151,6 +1153,21 @@ pub(super) fn fields_match_query_tokens(tokens: &[String], fields: &[&str]) -> b
 
 impl Render for IrisWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let shell = self.model.read(cx);
+        let retired = self
+            .presented_previews
+            .take_retired(&shell.video_preview, &shell.catalog_ui.thumbs);
+        if !retired.is_empty() {
+            // Schedule from the replacement render. An eviction callback can
+            // run before GPUI has stopped replaying the previous scene.
+            window.on_next_frame(move |window, _| {
+                for image in retired {
+                    if let Err(err) = window.drop_image(image) {
+                        log::warn!("could not retire preview texture: {err:#}");
+                    }
+                }
+            });
+        }
         let live_vp = window.viewport_size();
         let live_vw = f32::from(live_vp.width);
         let live_vh = f32::from(live_vp.height);
