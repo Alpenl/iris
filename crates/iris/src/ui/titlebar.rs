@@ -54,6 +54,7 @@ const MACOS_FALLBACK_LIGHT_SLOT: NativeLightSlot = NativeLightSlot {
     center_y: 18.0,
     diameter: 14.0,
     spacing: 23.0,
+    flat: false,
 };
 const MACOS_LIGHTS_TRAILING_PAD: f32 = 12.0;
 
@@ -1087,28 +1088,37 @@ pub(in crate::ui) fn render_minimal_top_bar(
         )
 }
 
-/// Disc colors measured from macOS 27 native traffic lights.
+/// Disc colors measured from both native traffic light styles on macOS 27.
 struct PinLightShade {
     fill: (Rgba, Rgba),
     rim: Rgba,
-    /// Native rims only catch light at two opposite ends: bright top and bottom
-    /// in dark mode, dark left and right in light mode.
-    rim_angle: f32,
+    /// Shaded rims only catch light at two opposite ends: bright top and bottom
+    /// in dark mode, dark left and right in light mode. Flat rims are even.
+    rim_angle: Option<f32>,
     glyph: Rgba,
 }
 
-fn pin_light_shade(dark: bool, colored: bool) -> PinLightShade {
-    let (fill, rim, glyph) = match (dark, colored) {
-        (true, true) => ((rgb(0x3388FF), rgb(0x5CA0FF)), rgb(0xB4D2FF), rgb(0x092F67)),
-        (false, true) => ((rgb(0x4794FF), rgb(0x7AB2FF)), rgb(0x1E5FBF), rgb(0x092F67)),
-        (true, false) => ((rgb(0x3C3D3F), rgb(0x323334)), rgb(0xB3B3B3), rgb(0x9A9A9C)),
-        (false, false) => ((rgb(0xE9EAEF), rgb(0xEFF1F3)), rgb(0xA7A8AD), rgb(0x8A8B8F)),
+fn pin_light_shade(flat: bool, dark: bool, colored: bool) -> PinLightShade {
+    let (top, bottom, rim) = match (flat, dark, colored) {
+        (false, true, true) => (0x3388FF, 0x5CA0FF, 0xB4D2FF),
+        (false, false, true) => (0x4794FF, 0x7AB2FF, 0x1E5FBF),
+        (false, true, false) => (0x3C3D3F, 0x323334, 0xB3B3B3),
+        (false, false, false) => (0xE9EAEF, 0xEFF1F3, 0xA7A8AD),
+        (true, true, true) => (0x3D8FFF, 0x3D8FFF, 0x3D8FFF),
+        (true, false, true) => (0x3D8FFF, 0x3D8FFF, 0x2C73DB),
+        (true, true, false) => (0x303133, 0x303133, 0x303133),
+        (true, false, false) => (0xE0E0E1, 0xE0E0E1, 0xBFC0C1),
+    };
+    let glyph = match (dark, colored) {
+        (_, true) => 0x092F67,
+        (true, false) => 0x9A9A9C,
+        (false, false) => 0x8A8B8F,
     };
     PinLightShade {
-        fill,
-        rim,
-        rim_angle: if dark { 180. } else { 90. },
-        glyph,
+        fill: (rgb(top), rgb(bottom)),
+        rim: rgb(rim),
+        rim_angle: (!flat).then_some(if dark { 180. } else { 90. }),
+        glyph: rgb(glyph),
     }
 }
 
@@ -1154,7 +1164,7 @@ fn macos_window_controls(
     controls.child(group.child(extension.child(render_pin_light(
         model,
         m,
-        d,
+        slot,
         pin_opacity,
         window,
         t,
@@ -1164,14 +1174,19 @@ fn macos_window_controls(
 fn render_pin_light(
     model: &Entity<WindowShell>,
     m: &WindowShell,
-    d: f32,
+    slot: NativeLightSlot,
     pin_opacity: f32,
     window: &Window,
     t: ThemeTokens,
 ) -> Stateful<Div> {
+    let d = slot.diameter;
     let pinned = m.settings().always_on_top;
     // Native lights regain their color while the group is hovered.
-    let shade = pin_light_shade(t.is_dark(), window.is_window_active() || pin_opacity > 0.);
+    let shade = pin_light_shade(
+        slot.flat,
+        t.is_dark(),
+        window.is_window_active() || pin_opacity > 0.,
+    );
     let clear = Rgba { a: 0., ..shade.rim };
     let fill = gpui::linear_gradient(
         180.,
@@ -1187,9 +1202,9 @@ fn render_pin_light(
             .rounded_full()
             .bg(bg)
     };
-    let rim = |from: Rgba, to: Rgba, start: f32| {
+    let rim = |angle: f32, from: Rgba, to: Rgba, start: f32| {
         gpui::linear_gradient(
-            shade.rim_angle,
+            angle,
             gpui::linear_color_stop(from, start),
             gpui::linear_color_stop(to, start + 0.5),
         )
@@ -1220,9 +1235,13 @@ fn render_pin_light(
                 this.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
             }))
         })
-        .child(disc(0., fill))
-        .child(disc(0., rim(shade.rim, clear, 0.)))
-        .child(disc(0., rim(clear, shade.rim, 0.5)))
+        .map(|el| match shade.rim_angle {
+            Some(angle) => el
+                .child(disc(0., fill))
+                .child(disc(0., rim(angle, shade.rim, clear, 0.)))
+                .child(disc(0., rim(angle, clear, shade.rim, 0.5))),
+            None => el.child(disc(0., shade.rim.into())),
+        })
         .child(disc(0.5, fill))
         // Like the native close button's unsaved dot: the disc never changes,
         // and a pinned window just keeps its symbol visible.
