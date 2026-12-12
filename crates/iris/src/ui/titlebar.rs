@@ -56,7 +56,6 @@ const MACOS_FALLBACK_LIGHT_SLOT: NativeLightSlot = NativeLightSlot {
     spacing: 23.0,
 };
 const MACOS_LIGHTS_TRAILING_PAD: f32 = 12.0;
-const MAC_LIGHTS_GROUP: &str = "mac-traffic-lights";
 
 /// The gap after green belongs to the extended hit area. Moving within the
 /// group must not restart the glyph animation or dismiss the native rollover.
@@ -1088,28 +1087,28 @@ pub(in crate::ui) fn render_minimal_top_bar(
         )
 }
 
-// Colors measured from macOS 27 native traffic lights: bright dark-mode edges, darker light-mode edges, and darker tops fading to lighter bottoms in both.
-fn pin_light_shade(dark: bool) -> (Rgba, gpui::Background) {
-    use gpui::{linear_color_stop, linear_gradient};
+/// Disc colors measured from macOS 27 native traffic lights.
+struct PinLightShade {
+    fill: (Rgba, Rgba),
+    rim: Rgba,
+    /// Native rims only catch light at two opposite ends: bright top and bottom
+    /// in dark mode, dark left and right in light mode.
+    rim_angle: f32,
+    glyph: Rgba,
+}
 
-    if dark {
-        (
-            rgb(0x99C4FF),
-            linear_gradient(
-                180.,
-                linear_color_stop(rgb(0x3388FF), 0.35),
-                linear_color_stop(rgb(0x5CA0FF), 1.),
-            ),
-        )
-    } else {
-        (
-            rgb(0x2B74D9),
-            linear_gradient(
-                180.,
-                linear_color_stop(rgb(0x4794FF), 0.),
-                linear_color_stop(rgb(0x7AB2FF), 1.),
-            ),
-        )
+fn pin_light_shade(dark: bool, colored: bool) -> PinLightShade {
+    let (fill, rim, glyph) = match (dark, colored) {
+        (true, true) => ((rgb(0x3388FF), rgb(0x5CA0FF)), rgb(0xB4D2FF), rgb(0x092F67)),
+        (false, true) => ((rgb(0x4794FF), rgb(0x7AB2FF)), rgb(0x1E5FBF), rgb(0x092F67)),
+        (true, false) => ((rgb(0x3C3D3F), rgb(0x323334)), rgb(0xB3B3B3), rgb(0x9A9A9C)),
+        (false, false) => ((rgb(0xE9EAEF), rgb(0xEFF1F3)), rgb(0xA7A8AD), rgb(0x8A8B8F)),
+    };
+    PinLightShade {
+        fill,
+        rim,
+        rim_angle: if dark { 180. } else { 90. },
+        glyph,
     }
 }
 
@@ -1126,13 +1125,14 @@ fn macos_window_controls(
     let d = slot.diameter;
     let span = 3. * slot.spacing;
     let group = div()
-        .id(MAC_LIGHTS_GROUP)
-        .group(MAC_LIGHTS_GROUP)
+        .id("mac-traffic-lights")
         .absolute()
         .left(px(slot.center_x - span - d / 2.))
         .top(px(slot.center_y - d / 2.))
         .w(px(span + d))
-        .h(px(d));
+        .h(px(d))
+        // Repaint on enter and leave so `LightHover` can start its fade.
+        .hover(|s| s);
     // Also invalidate on transitions between green and the extended area,
     // where the group itself stays hovered.
     let extension = div()
@@ -1142,13 +1142,23 @@ fn macos_window_controls(
         .h_full()
         .w(px(slot.spacing))
         .hover(|s| s);
-    div()
+    let mut controls = div()
         .id("mac-window-controls")
         .relative()
         .flex_none()
         .h(t.titlebar_h)
-        .w(px(macos_lights_cluster_width(slot)))
-        .child(group.child(extension.child(render_pin_light(model, m, d, pin_opacity, window, t))))
+        .w(px(macos_lights_cluster_width(slot)));
+    // The slot is measured from the window top. Centering inside the bar's
+    // bottom border would lift the pin half a point above the native lights.
+    controls.style().align_self = Some(gpui::AlignSelf::FlexStart);
+    controls.child(group.child(extension.child(render_pin_light(
+        model,
+        m,
+        d,
+        pin_opacity,
+        window,
+        t,
+    ))))
 }
 
 fn render_pin_light(
@@ -1160,16 +1170,29 @@ fn render_pin_light(
     t: ThemeTokens,
 ) -> Stateful<Div> {
     let pinned = m.settings().always_on_top;
-    let colored = window.is_window_active();
-    let (blue_border, blue_fill) = pin_light_shade(t.is_dark());
-    let (border, fill) = if colored {
-        (blue_border, blue_fill)
-    } else if t.is_dark() {
-        // Measured against native inactive traffic lights on the default dark theme titlebar.
-        (rgb(0x7A7A7C), rgb(0x3A3D3E).into())
-    } else {
-        // Measured against native inactive traffic lights on the default light theme titlebar.
-        (rgb(0xB5B6BA), rgb(0xE4E5E7).into())
+    // Native lights regain their color while the group is hovered.
+    let shade = pin_light_shade(t.is_dark(), window.is_window_active() || pin_opacity > 0.);
+    let clear = Rgba { a: 0., ..shade.rim };
+    let fill = gpui::linear_gradient(
+        180.,
+        gpui::linear_color_stop(shade.fill.0, if t.is_dark() { 0.35 } else { 0. }),
+        gpui::linear_color_stop(shade.fill.1, 1.),
+    );
+    let disc = |inset: f32, bg: gpui::Background| {
+        div()
+            .absolute()
+            .top(px(inset))
+            .left(px(inset))
+            .size(px(d - 2. * inset))
+            .rounded_full()
+            .bg(bg)
+    };
+    let rim = |from: Rgba, to: Rgba, start: f32| {
+        gpui::linear_gradient(
+            shade.rim_angle,
+            gpui::linear_color_stop(from, start),
+            gpui::linear_color_stop(to, start + 0.5),
+        )
     };
     let loc = m.ui_locale();
     div()
@@ -1178,12 +1201,9 @@ fn render_pin_light(
         .right_0()
         .top_0()
         .size(px(d))
-        .rounded_full()
         .flex()
         .items_center()
         .justify_center()
-        .bg(border)
-        .group_hover(MAC_LIGHTS_GROUP, |s| s.bg(blue_border))
         // Do not occlude: blocking hit tests here prevents the parent group's hover state.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -1200,27 +1220,18 @@ fn render_pin_light(
                 this.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
             }))
         })
+        .child(disc(0., fill))
+        .child(disc(0., rim(shade.rim, clear, 0.)))
+        .child(disc(0., rim(clear, shade.rim, 0.5)))
+        .child(disc(0.5, fill))
+        // Like the native close button's unsaved dot: the disc never changes,
+        // and a pinned window just keeps its symbol visible.
         .child(
-            div()
-                .size(px(d - 1.))
-                .rounded_full()
-                .bg(fill)
-                .when(pinned, |s| {
-                    s.border_2()
-                        .border_color(if colored { rgb(0x0956cb) } else { border })
-                })
-                .group_hover(MAC_LIGHTS_GROUP, |s| s.bg(blue_fill))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    icon_px(
-                        Icon::Pin,
-                        px((d * 0.7).round()),
-                        if pinned { rgb(0xffffff) } else { rgb(0x092f67) },
-                    )
-                    .opacity(pin_opacity),
-                ),
+            icon_px(Icon::PinFill, px((d * 0.7).round()), shade.glyph).opacity(if pinned {
+                1.
+            } else {
+                pin_opacity
+            }),
         )
 }
 

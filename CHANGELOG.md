@@ -6,6 +6,12 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- On macOS, the always-on-top button now matches the three native window buttons in size, position and shading. A pinned window keeps the pin symbol visible instead of drawing a ring.
+
 ## [v0.0.35] — 2026-12-12
 
 ### Queues and privacy
