@@ -35,7 +35,7 @@ pub struct Photo {
     pub colour: Option<Colour>,
     /// Stored pixel size, before any rotation.
     pub size: Option<(u32, u32)>,
-    /// HEIF only. Applied as: mirror in source space, then rotate clockwise.
+    /// EXIF or HEIF mirror in source space, before clockwise rotation.
     pub mirror: Option<Mirror>,
     pub rotate_cw: u16,
     /// EXIF value before decoder-owned orientation is applied.
@@ -104,7 +104,7 @@ impl Photo {
         )
     }
 
-    /// Combines user flips expressed in source space with a HEIF source mirror.
+    /// Combines user flips expressed in source space with a file's source mirror.
     /// Keep the format filter last so the mirror filters cannot strip colour metadata.
     pub(crate) fn vf_chain_with_transforms(
         &self,
@@ -130,6 +130,12 @@ impl Photo {
         }
         if net_vflip {
             vf.push("vflip".into());
+        }
+        // When the user cancels the file mirror, no flip filter remains.
+        // mpv's format=rotate overwrites rotation but keeps the decoder's
+        // vertical flip. Drop just the display matrix before restoring rotation.
+        if self.mirror.is_some() && !net_hflip && !net_vflip {
+            vf.push("lavfi=[sidedata=mode=delete:type=DISPLAYMATRIX]".into());
         }
         let colour = self.colour.and_then(|c| c.mpv_format());
         let mut format: Vec<String> = colour.into_iter().collect();
@@ -439,6 +445,40 @@ mod tests {
                 .as_deref(),
             Some("hflip,format=primaries=display-p3:gamma=srgb")
         );
+    }
+
+    #[test]
+    fn cancelling_a_source_mirror_clears_the_decoder_matrix_but_keeps_rotation_and_colour() {
+        for (orientation, horizontal, rotation) in
+            [(2, true, 0), (4, false, 0), (5, false, 90), (7, false, 270)]
+        {
+            let mut photo = super::finish_header(
+                Header {
+                    exif_orientation: Some(orientation),
+                    ..Header::default()
+                },
+                super::PhotoFormat::Jpeg,
+            );
+            photo.colour = Some(Colour {
+                primaries: "display-p3",
+                gamma: Some("srgb"),
+            });
+            for extra in [0, 90, 180, 270] {
+                let chain = photo
+                    .vf_chain_with_transforms(extra, horizontal, !horizontal, true)
+                    .unwrap();
+                assert_eq!(
+                    chain,
+                    format!(
+                        "lavfi=[sidedata=mode=delete:type=DISPLAYMATRIX],format=primaries=display-p3:gamma=srgb:rotate={}",
+                        (rotation + extra) % 360
+                    )
+                );
+            }
+            // Toggling back must reinstate the source mirror.
+            let source = if horizontal { "hflip," } else { "vflip," };
+            assert!(photo.vf_chain(0).unwrap().starts_with(source));
+        }
     }
 
     #[test]
