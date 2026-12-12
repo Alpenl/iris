@@ -226,6 +226,10 @@ def observe(s, path, foreground):
             generation = foreground["final"]["generation"]
             capture(foreground["final"]["frame"], True)
     else:
+        # The session can be ready while GPUI's most recent scene is still
+        # the loading cover. Require this generation's exposed scene first.
+        wait(lambda: interaction(s)["photo_viewport_scene"], lambda v: v == [generation, True],
+             f"exposed scene for {path.name}", timeout=PRESENTATION_LIMIT_MS / 1000)
         samples = []
 
         def presented():
