@@ -452,7 +452,9 @@ impl<S: SessionPort> AppModel<S> {
         self.catalog.prepare_open_bookmark(bm)
     }
 
-    fn save_queue_if_allowed(&mut self) {
+    /// Saves current edits, including an explicit retry after a transient I/O error.
+    /// The UI reads the result via `CatalogController::queue_save_error`.
+    pub fn save_queue_if_allowed(&mut self) {
         let _ = self
             .catalog
             .save_queue_if_allowed(self.workbench.settings.privacy_mode);

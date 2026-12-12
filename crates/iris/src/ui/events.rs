@@ -294,7 +294,7 @@ impl WindowShell {
                             format!("Added {count} files to queue")
                         }
                     };
-                    self.show_toast(msg, cx);
+                    self.show_queue_update(msg, cx);
                 }
             }
             MediaOpenCommit::Failed {

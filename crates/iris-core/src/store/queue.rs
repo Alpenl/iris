@@ -18,10 +18,10 @@ use crate::fs_util;
 use crate::library::Kind;
 use crate::media_uri::MediaUri;
 
-/// Maximum serialized size of `queue.json` (1 MiB).
-pub const MAX_QUEUE_BYTES: usize = 1024 * 1024;
+/// Allow long, percent-encoded file URIs while bounding the entire snapshot.
+pub const MAX_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum persisted items in `queue.json`.
-pub const MAX_QUEUE_ITEMS: usize = 2000;
+pub const MAX_QUEUE_ITEMS: usize = 10_000;
 
 const QUEUE_SCHEMA_VERSION: u32 = 1;
 const MAX_URI_BYTES: usize = 8192;
@@ -159,7 +159,7 @@ impl QueueStore {
     /// Returns `Ok(true)` if `queue.json` was written, `Ok(false)` if unchanged or in-memory,
     /// and `Err(QueueStoreError::WriteBlocked)` if writes are blocked due to prior load failure.
     pub fn sync_from_queue(&mut self, queue: &PlayQueue) -> Result<bool, QueueStoreError> {
-        let next_items = filter_persistable_items(queue.items());
+        let next_items = filter_persistable_items(queue.items())?;
         let next_order = queue.order();
         if self.items == next_items && self.order == next_order {
             return Ok(false);
@@ -213,7 +213,7 @@ impl QueueStore {
         if self.write_blocked {
             return Err(QueueStoreError::WriteBlocked);
         }
-        let items = filter_persistable_items(queue.items());
+        let items = filter_persistable_items(queue.items())?;
         write_persisted_queue(path, &items, queue.order())
     }
 }
@@ -281,43 +281,78 @@ fn validate_persisted_queue(
 fn merge_window_edits(
     base: &[QueueItem],
     local: &[QueueItem],
-    mut disk: Vec<QueueItem>,
+    disk: Vec<QueueItem>,
 ) -> Vec<QueueItem> {
-    let previous: HashSet<_> = base.iter().map(|item| &item.uri).collect();
+    use std::collections::HashMap;
+
+    let original: HashSet<_> = base.iter().map(|item| &item.uri).collect();
     let present: HashSet<_> = disk.iter().map(|item| &item.uri).collect();
-    if let Some(appended) = local.strip_prefix(base) {
-        // An append or playback-mode change should not undo a sibling's reorder.
-        let additions: Vec<_> = appended
-            .iter()
-            .filter(|item| !present.contains(&item.uri))
-            .cloned()
-            .collect();
-        disk.extend(additions);
-        return disk;
-    }
-
     let selected: HashSet<_> = local.iter().map(|item| &item.uri).collect();
-    if base
+    // Only items surviving in both windows can anchor insertions. A deletion
+    // on either side wins, even if the other window moved that item.
+    let ranks: HashMap<_, _> = base
         .iter()
-        .filter(|item| selected.contains(&item.uri))
-        .eq(local)
-    {
-        // A pure deletion has no say in the order chosen by another window.
-        disk.retain(|item| !previous.contains(&item.uri) || selected.contains(&item.uri));
-        return disk;
+        .filter(|item| present.contains(&item.uri) && selected.contains(&item.uri))
+        .enumerate()
+        .map(|(rank, item)| (&item.uri, rank))
+        .collect();
+    let order = |items: &[QueueItem]| {
+        items
+            .iter()
+            .filter_map(|item| ranks.get(&item.uri).copied())
+            .collect::<Vec<_>>()
+    };
+    let mut merged_order = order(&disk);
+    let local_order = order(local);
+    // A prefix is complete once neither permutation crosses its end.
+    // Independent moves compose. On overlapping moves the current writer wins.
+    let mut start = 0;
+    let mut end = 0;
+    let mut moved = false;
+    for (i, &rank) in local_order.iter().enumerate() {
+        end = end.max(rank).max(merged_order[i]);
+        moved |= rank != i;
+        if i == end {
+            if moved {
+                merged_order[start..=i].copy_from_slice(&local_order[start..=i]);
+            }
+            start = i + 1;
+            moved = false;
+        }
     }
 
-    // Respect local moves without resurrecting a sibling's deletions or
-    // dropping items this window has never seen.
-    let mut merged: Vec<_> = local
-        .iter()
-        .filter(|item| !previous.contains(&item.uri) || present.contains(&item.uri))
-        .cloned()
-        .collect();
-    merged.extend(
-        disk.into_iter()
-            .filter(|item| !previous.contains(&item.uri) && !selected.contains(&item.uri)),
-    );
+    // Keep each new run immediately after its surviving predecessor. Leading
+    // and trailing runs stay at the ends, including appends to an empty queue.
+    let mut groups = vec![Vec::new(); ranks.len() + 1];
+    let mut tail = Vec::new();
+    for (items, is_local) in [(disk.as_slice(), false), (local, true)] {
+        let mut group = 0;
+        let mut remaining = ranks.len();
+        for item in items {
+            if let Some(&rank) = ranks.get(&item.uri) {
+                remaining -= 1;
+                group = rank + 1;
+                if !is_local {
+                    groups[group].push(item.clone());
+                }
+                continue;
+            }
+            // Keep the first saved copy if both windows added the same URI.
+            if original.contains(&item.uri) || (is_local && present.contains(&item.uri)) {
+                continue;
+            }
+            if remaining == 0 {
+                tail.push(item.clone());
+            } else {
+                groups[group].push(item.clone());
+            }
+        }
+    }
+    let mut merged = std::mem::take(&mut groups[0]);
+    for rank in merged_order {
+        merged.append(&mut groups[rank + 1]);
+    }
+    merged.append(&mut tail);
     merged
 }
 
@@ -346,32 +381,31 @@ fn write_persisted_queue(
     fs_util::atomic_write(path, &bytes).map_err(|_| QueueStoreError::Io)
 }
 
-fn filter_persistable_items(items: &[QueueItem]) -> Vec<QueueItem> {
+fn filter_persistable_items(items: &[QueueItem]) -> Result<Vec<QueueItem>, QueueStoreError> {
     let mut out = Vec::with_capacity(items.len().min(MAX_QUEUE_ITEMS));
     let mut seen = HashSet::with_capacity(items.len().min(MAX_QUEUE_ITEMS));
     for item in items {
-        if out.len() >= MAX_QUEUE_ITEMS {
-            break;
-        }
         if !is_persistable_uri(&item.uri) {
             continue;
         }
         let encoded_uri = item.uri.to_uri_string();
-        if encoded_uri.is_empty()
-            || encoded_uri.len() > MAX_URI_BYTES
-            || encoded_uri.chars().any(is_forbidden_char)
-        {
+        if encoded_uri.is_empty() || encoded_uri.chars().any(is_forbidden_char) {
             continue;
         }
-        if !seen.insert(item.uri.clone()) {
+        if !seen.insert(&item.uri) {
             continue;
+        }
+        // Never report a successful save after dropping the end of the queue.
+        // Count only distinct, persistable entries (private streams do not count).
+        if out.len() >= MAX_QUEUE_ITEMS || encoded_uri.len() > MAX_URI_BYTES {
+            return Err(QueueStoreError::QuotaExceeded);
         }
         let title = sanitize_title(&item.title).unwrap_or_else(|| {
             sanitize_title(&item.uri.display_name()).unwrap_or_else(|| "Media".into())
         });
         out.push(QueueItem::new(item.uri.clone(), title, item.kind));
     }
-    out
+    Ok(out)
 }
 
 fn is_persistable_uri(uri: &MediaUri) -> bool {
@@ -529,6 +563,145 @@ mod tests {
         assert!(first.sync_from_queue(&a).is_err());
         assert!(first.is_write_blocked());
         assert_eq!(std::fs::read(&path).unwrap(), b"invalid");
+    }
+
+    #[test]
+    fn queue_roundtrips_multiple_batches_and_long_encoded_local_paths() {
+        let dir = TestDir::new("queue-store-batches");
+        let path = dir.join("queue.json");
+        let mut store = QueueStore::load_from(&path);
+        let mut q = PlayQueue::new();
+        let prefix = "测试目录".repeat(17);
+        let item = |i| {
+            let name = format!("{prefix}-{i}");
+            QueueItem::new(
+                MediaUri::Local(dir.join(format!("{name}.mp4"))),
+                name,
+                Kind::Video,
+            )
+        };
+        assert_eq!(q.extend((0..1500).map(item)), 1500);
+        assert_eq!(store.sync_from_queue(&q), Ok(true));
+        assert!(std::fs::metadata(&path).unwrap().len() > 1024 * 1024);
+        assert_eq!(q.extend((1500..2001).map(item)), 501);
+        assert_eq!(store.sync_from_queue(&q), Ok(true));
+        assert_eq!(QueueStore::load_from(&path).items(), q.items());
+    }
+
+    #[test]
+    fn oversized_edits_never_replace_the_snapshot_or_advance_the_baseline() {
+        let dir = TestDir::new("queue-store-save-quota");
+        let path = dir.join("queue.json");
+        let mut store = QueueStore::load_from(&path);
+        let mut q = PlayQueue::new();
+        let item = |name: String| {
+            QueueItem::new(
+                MediaUri::HttpUrl(format!("https://example.com/{name}.mp4")),
+                name,
+                Kind::Video,
+            )
+        };
+        q.push(item("original".into()));
+        store.sync_from_queue(&q).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        for (count, prefix) in [
+            (MAX_QUEUE_ITEMS + 1, String::new()),
+            (1200, "a".repeat(7200)),
+        ] {
+            q.clear();
+            q.extend((0..count).map(|i| item(format!("{prefix}{i}"))));
+            assert_eq!(
+                store.sync_from_queue(&q),
+                Err(QueueStoreError::QuotaExceeded)
+            );
+            assert_eq!(
+                store.save_to(&path, &q),
+                Err(QueueStoreError::QuotaExceeded)
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert_eq!(store.items(), &[item("original".into())]);
+            assert!(!store.is_write_blocked());
+        }
+        q.clear();
+        q.push(item("recovered".into()));
+        assert_eq!(store.sync_from_queue(&q), Ok(true));
+        assert_eq!(QueueStore::load_from(&path).items(), q.items());
+    }
+
+    #[test]
+    fn independent_play_next_edits_survive_both_save_orders() {
+        let dir = TestDir::new("queue-play-next");
+        let item = |name: char| {
+            QueueItem::new(
+                MediaUri::HttpUrl(format!("https://example.com/{name}.mp4")),
+                name.to_string(),
+                Kind::Video,
+            )
+        };
+        for reverse in [false, true] {
+            let path = dir.join(format!("queue-{reverse}.json"));
+            let mut first = QueueStore::load_from(&path);
+            let mut a = PlayQueue::new();
+            a.extend("ABCD".chars().map(item));
+            first.sync_from_queue(&a).unwrap();
+            let mut second = QueueStore::load_from(&path);
+            let mut b = second.to_play_queue();
+            a.insert_next(Some(&item('A').uri), item('X'));
+            b.insert_next(Some(&item('C').uri), item('Y'));
+            let mut saves = [(&mut first, &a), (&mut second, &b)];
+            if reverse {
+                saves.reverse();
+            }
+            for (store, queue) in saves {
+                assert_eq!(store.sync_from_queue(queue), Ok(true));
+            }
+            assert_eq!(
+                QueueStore::load_from(&path).items(),
+                "AXBCYD".chars().map(item).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn window_edits_combine_independent_moves_insertions_and_deletions_by_uri() {
+        let queue = |names: &str| {
+            names
+                .chars()
+                .map(|name| {
+                    QueueItem::new(
+                        MediaUri::HttpUrl(format!("https://example.com/{name}.mp4")),
+                        name.to_string(),
+                        Kind::Video,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        for (a, b, expected) in [
+            ("BACD", "ABDC", "BADC"),
+            ("XABCD", "ABCDY", "XABCDY"),
+            ("AXBCD", "AXBCD", "AXBCD"),
+            ("AXBCD", "ACD", "AXCD"),
+            ("ABXCD", "ACD", "AXCD"),
+            ("BACD", "ABCYD", "BACYD"),
+            ("BAXCD", "ABDC", "BAXDC"),
+            ("ACD", "BACD", "ACD"),
+            ("ABXYCD", "ABCZD", "ABXYCZD"),
+        ] {
+            for (local, disk) in [(a, b), (b, a)] {
+                assert_eq!(
+                    super::merge_window_edits(&queue("ABCD"), &queue(local), queue(disk)),
+                    queue(expected),
+                    "local {local}, disk {disk}"
+                );
+            }
+        }
+        // Both windows added the same URI at different positions. The saved copy wins.
+        let mut edited = queue("ABCXD");
+        edited[3].title = "different title".into();
+        assert_eq!(
+            super::merge_window_edits(&queue("ABCD"), &edited, queue("AXBCD")),
+            queue("AXBCD")
+        );
     }
 
     #[test]

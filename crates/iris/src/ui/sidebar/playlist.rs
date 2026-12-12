@@ -18,6 +18,7 @@ use iris_app::sidebar_pages::{
 };
 use iris_core::catalog::QueueItem;
 use iris_core::settings::OnEof;
+use iris_core::store::QueueStoreError;
 
 use super::super::context_menu::{ContextMenu, ContextTarget};
 use super::super::kit::list_row::{interactive_scrollbar, row_action_icon};
@@ -484,7 +485,7 @@ pub(super) fn render_playlist_page(
         .map(|pid| plugin_action_buttons(&commands, pid))
         .unwrap_or_default();
     let action_pid = page.action_plugin.clone().unwrap_or_default();
-    let queue_write_blocked = m.catalog().is_queue_write_blocked();
+    let queue_warning = m.queue_save_warning();
 
     let header_px = if compact_header { 10. } else { 12. };
     let header_pb = if compact_header { 4. } else { 8. };
@@ -539,18 +540,6 @@ pub(super) fn render_playlist_page(
                                 this.invoke_plugin_command(&pid, &a.command_id, w, cx);
                             }))
                     })),
-            )
-        })
-        .when(queue_write_blocked, |d| {
-            d.child(
-                div()
-                    .pt(px(4.))
-                    .text_size(t.text_xs)
-                    .text_color(t.danger)
-                    .child(loc.pick(
-                        "queue.json 异常：已保留磁盘原文件并暂停自动覆写",
-                        "queue.json error: preserved original file on disk and paused auto-save",
-                    )),
             )
         });
 
@@ -618,6 +607,50 @@ pub(super) fn render_playlist_page(
                 .child(list)
                 .children(scrollbar),
         )
+        // Keep the rows and the clear button fixed when an edit fails.
+        .when_some(queue_warning, |d, warning| {
+            d.child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(header_px))
+                    .py(px(6.))
+                    .text_size(t.text_xs)
+                    .text_color(t.danger)
+                    .child(div().flex_1().min_w(px(0.)).child(warning))
+                    .when(
+                        m.catalog().queue_save_error() == Some(QueueStoreError::Io),
+                        |d| {
+                            d.child(
+                                div()
+                                    .id("retry-save-queue")
+                                    .flex_none()
+                                    .cursor_pointer()
+                                    .px(px(6.))
+                                    .py(px(4.))
+                                    .rounded(t.radius_sm)
+                                    .text_color(t.accent)
+                                    .hover(|s| s.bg(t.hover))
+                                    .child(loc.pick("重试", "Retry"))
+                                    .on_click(model_listener(model, |this, _, _, cx| {
+                                        if this.catalog().queue_save_error()
+                                            == Some(QueueStoreError::Io)
+                                        {
+                                            this.app.save_queue_if_allowed();
+                                            this.show_queue_update(
+                                                this.ui_locale().pick("队列已保存", "Queue saved"),
+                                                cx,
+                                            );
+                                            this.notify_ui(cx);
+                                        }
+                                    })),
+                            )
+                        },
+                    ),
+            )
+        })
 }
 
 fn base_row(id: impl Into<gpui::ElementId>, row_h: f32) -> gpui::Stateful<Div> {
@@ -979,7 +1012,10 @@ fn queue_tools(
                             }
                             this.broadcast_queue_changed_now(Some(w), cx);
                             this.notify_ui(cx);
-                            this.show_toast(loc.pick("已清空播放队列", "Play queue cleared"), cx);
+                            this.show_queue_update(
+                                loc.pick("已清空播放队列", "Play queue cleared"),
+                                cx,
+                            );
                         }
                     })),
             )

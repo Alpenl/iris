@@ -8,6 +8,8 @@ use iris_app::{
 };
 use iris_core::playlist::{PlaylistError, count_exportable_m3u8, is_playlist_path};
 
+use iris_core::store::QueueStoreError;
+
 use super::super::WindowShell;
 
 fn playlist_error_label(loc: UiLocale, err: &PlaylistError) -> &'static str {
@@ -17,12 +19,12 @@ fn playlist_error_label(loc: UiLocale, err: &PlaylistError) -> &'static str {
             "This file is an HLS manifest; use Open Network Stream to play it",
         ),
         PlaylistError::TooLarge { .. } => loc.pick(
-            "播放列表文件超过 2 MiB 上限",
-            "Playlist file exceeds the 2 MiB limit",
+            "播放列表文件超过 8 MiB 上限",
+            "Playlist file exceeds the 8 MiB limit",
         ),
         PlaylistError::TooManyEntries { .. } => loc.pick(
-            "播放列表条目超过 2000 项上限",
-            "Playlist exceeds the 2,000-item limit",
+            "播放列表条目超过 10000 项上限",
+            "Playlist exceeds the 10,000-item limit",
         ),
         PlaylistError::InvalidUtf8 => loc.pick(
             "播放列表不是有效的 UTF-8 文本",
@@ -40,6 +42,36 @@ fn playlist_error_label(loc: UiLocale, err: &PlaylistError) -> &'static str {
 }
 
 impl WindowShell {
+    pub(in crate::ui) fn queue_save_warning(&self) -> Option<&'static str> {
+        let loc = self.ui_locale();
+        Some(match self.catalog().queue_save_error()? {
+            QueueStoreError::QuotaExceeded | QueueStoreError::TooLarge => loc.pick(
+                "队列超限，改动尚未保存。请减少条目或缩短路径。",
+                "Queue not saved. Remove some items or shorten long paths.",
+            ),
+            QueueStoreError::WriteBlocked | QueueStoreError::InvalidSchema => loc.pick(
+                "无法读取队列，已保留原文件并暂停保存。",
+                "Cannot read queue.json. Original preserved, saving paused.",
+            ),
+            QueueStoreError::Io => loc.pick(
+                "队列尚未保存，请检查可用空间和写入权限。",
+                "Queue not saved. Check free space and write permissions.",
+            ),
+        })
+    }
+
+    pub(in crate::ui) fn show_queue_update(
+        &mut self,
+        message: impl Into<gpui::SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(warning) = self.queue_save_warning() {
+            self.show_error_toast(warning, cx);
+        } else {
+            self.show_toast(message, cx);
+        }
+    }
+
     pub(super) fn prompt_append_queue(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let loc = self.ui_locale();
         let epoch = self.app.privacy_epoch();
@@ -77,7 +109,7 @@ impl WindowShell {
                     UiLocale::ZhHans => format!("已追加 {added} 个项目到播放队列"),
                     UiLocale::En => format!("Appended {added} item(s) to queue"),
                 };
-                this.show_toast(msg, cx);
+                this.show_queue_update(msg, cx);
             });
         })
         .detach();
@@ -179,7 +211,7 @@ impl WindowShell {
                                 }
                             }
                         };
-                        this.show_toast(msg, cx);
+                        this.show_queue_update(msg, cx);
                     }
                     Err(err) => {
                         this.show_error_toast(playlist_error_label(loc, &err), cx);
