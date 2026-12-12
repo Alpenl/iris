@@ -621,14 +621,14 @@ impl VideoSurfaceBackend for MacVideoSurface {
                 let _: () = msg_send![cover, setZPosition: 1.0f64];
                 let _: () = msg_send![self.layer, addSublayer: cover];
                 self.cover = Some((cover, c));
+            } else if self.photos.is_empty() {
+                // The last still may have been drawn under the cover.
+                // Invalidate in this transaction so CA presents the current
+                // GL content together with removal of the opaque sublayer.
+                self.state.force.store(true, Ordering::Release);
+                let _: () = msg_send![self.layer, setNeedsDisplay];
             }
             let _: () = msg_send![class!(CATransaction), commit];
-        }
-        if color.is_none() && self.photos.is_empty() {
-            // The last GL draw may have completed underneath the cover. A
-            // still has no next frame to expose it. Re-present mpv's current
-            // frame once on the existing worker, without seeking or decoding.
-            self.request_redraw();
         }
         true
     }
