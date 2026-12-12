@@ -48,10 +48,10 @@ def windows_sample(process):
     return peak_ws, cpu
 
 
-def measure(executable):
+def measure(executable, *, env=None):
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
         start = time.monotonic()
-        process = subprocess.Popen([str(executable), "--check-plugin-runtime"], stdout=stdout, stderr=stderr)
+        process = subprocess.Popen([str(executable), "--check-plugin-runtime"], stdout=stdout, stderr=stderr, env=env)
         rss, cpu = 0, None
         try:
             while process.poll() is None:

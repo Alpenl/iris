@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -32,7 +33,7 @@ def check(ok, message):
         raise AssertionError(message)
 
 
-def wait(read, predicate, description, timeout=6.0):
+def wait(read, predicate, description, timeout=6.0, *, interval=0.02):
     end = time.monotonic() + timeout
     while True:
         state = read()
@@ -40,7 +41,7 @@ def wait(read, predicate, description, timeout=6.0):
             return state
         if time.monotonic() >= end:
             raise AssertionError(f"waiting for {description}, last observation {state}")
-        time.sleep(0.02)
+        time.sleep(interval)
 
 
 def reply(session, command):
@@ -259,7 +260,11 @@ def check_privacy(session, movie, close_first):
 def memory_sample(pid):
     if sys.platform != "darwin" or not shutil.which("vmmap"):
         return {}
-    text = subprocess.check_output(["vmmap", "-summary", str(pid)], text=True, timeout=15)
+    try:
+        text = subprocess.check_output(["vmmap", "-summary", str(pid)], text=True,
+                                       stderr=subprocess.DEVNULL, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return {"vmmap": "unavailable"}
     sample = {}
     for name, pattern in [
         ("physical_footprint", r"^Physical footprint:\s+(\S+)"),
@@ -276,6 +281,7 @@ def sweep(session, passes):
     ids = set()
     for phase, count in (("control", 8), ("eviction", 72)):
         for n in range(2 if phase == "control" else passes):
+            start = time.monotonic_ns()
             for offset in range(72):
                 state = hover(session, 16 + offset % count)
                 ids.add(state["painted_preview"]["id"])
@@ -283,7 +289,7 @@ def sweep(session, passes):
             if phase == "eviction":
                 check(len(state["hover_buckets"]) == 64, "eviction path not exercised")
             samples.append({
-                "phase": phase, "pass": n + 1, "painted_ids_so_far": len(ids),
+                "elapsed_ms": elapsed_ms(start), "phase": phase, "pass": n + 1, "painted_ids_so_far": len(ids),
                 "cached": len(state["hover_buckets"]), **memory_sample(session.proc.pid),
             })
     return samples
@@ -298,6 +304,7 @@ def sweep_covers(session, passes):
         key(session, "tab")
     reply(session, "sidebar browse")
     for n in range(passes + 1):
+        start = time.monotonic_ns()
         count = COVERS if n else 8
         key(session, "home")  # parent-directory row
         seen = set()
@@ -312,11 +319,152 @@ def sweep_covers(session, passes):
             check(state["video_thumbnails"] == 96, "directory cache did not evict")
         ids.update(seen)
         samples.append({
-            "phase": "eviction" if n else "control", "pass": n,
+            "elapsed_ms": elapsed_ms(start), "phase": "eviction" if n else "control", "pass": n,
             "painted_ids_so_far": len(ids), "cached": state["video_thumbnails"],
             **memory_sample(session.proc.pid),
         })
     return samples
+
+
+# Optional measurements used by performance.py. Only these probes require the
+# two-millisecond observer interval. Existing interaction checks keep their cadence.
+def elapsed_ms(start):
+    return (time.monotonic_ns() - start) / 1_000_000
+
+
+def perf_startup(session, mode, row):
+    first = wait(session.query_ui_json, lambda s: s["renders"] > 0, "render", interval=0.002)
+    row["values"][f"{mode}.first_ui_ms"] = elapsed_ms(session.launch_started_ns)
+    start = time.monotonic_ns()
+    key(session, "tab")
+    changed = wait(session.query_ui_json, lambda s: (
+        s["directory_open"] != first["directory_open"] and s["renders"] > first["renders"]
+    ), "render after Tab", interval=0.002)
+    finish = time.monotonic_ns()
+    row["values"][f"{mode}.first_interaction_ms"] = (finish - session.launch_started_ns) / 1_000_000
+    row["values"][f"{mode}.tab_ms"] = (finish - start) / 1_000_000
+    row.update(renders=[first["renders"], changed["renders"]], window=first["window"],
+               sidebar=[first["directory_open"], changed["directory_open"]])
+    if changed["directory_open"]:
+        key(session, "tab")
+        wait(session.query_ui_json, lambda s: not s["directory_open"], "closed sidebar")
+    # Make the next launch genuinely warm. Keep this outside every timed region.
+    wait(session.query_ui_json, lambda s: {"iris.guides", "iris.webdav"} <= set(s["installed_plugins"]),
+         "installed bundled plugins", timeout=20)
+
+
+def number(session, prop):
+    value = session.get_prop(prop)
+    try:
+        parsed = float(value)
+        return parsed if math.isfinite(parsed) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def at_path(session, expected):
+    current = session.get_prop("path")
+    normalize = ui["normalized_media_path"]
+    return current is not None and normalize(current) == normalize(expected)
+
+
+def perf_video(session, movie, row):
+    def ready(target):
+        if not at_path(session, movie) or session.get_prop("vo-configured") != "yes":
+            return False
+        if session.get_prop("video-out-params/dw") != "640" or session.get_prop("seeking") != "no":
+            return False
+        position = number(session, "time-pos")
+        return position is not None and target <= position < target + 2
+
+    start = time.monotonic_ns()
+    session.send(f"open {movie}")
+    wait(lambda: ready(0), bool, "configured video output", interval=0.002)
+    row["values"]["video.open_to_vo_ms"] = elapsed_ms(start)
+    row["output"] = {name: session.get_prop(name) for name in (
+        "current-vo", "current-ao", "hwdec-current", "container-fps", "display-fps")}
+    samples = []
+    if row["output"]["current-ao"] not in (None, "null") and number(session, "audio-out-params/samplerate"):
+        for _ in range(24):
+            position = number(session, "time-pos")
+            offset = number(session, "avsync")
+            if position is not None and offset is not None and (not samples or position > samples[-1]["pos_s"]):
+                samples.append({"pos_s": position, "offset_ms": offset * 1000, "elapsed_ms": elapsed_ms(start)})
+            time.sleep(0.04)
+    row["avsync"] = samples
+    if len(samples) > 1:
+        row["values"]["video.abs_avsync_ms"] = [abs(s["offset_ms"]) for s in samples]
+    row["values"]["video.frame_drop_count"] = number(session, "frame-drop-count")
+    start = time.monotonic_ns()
+    check(reply(session, "mpv seek 6 absolute+exact").endswith(" ok"), "seek failed")
+    wait(lambda: ready(6), bool, "post-seek output position", interval=0.002)
+    row["values"]["video.seek_to_vo_ms"] = elapsed_ms(start)
+
+
+def perf_photos(session, photos, row):
+    latencies = []
+    for index, (path, width) in enumerate(photos):
+        start = time.monotonic_ns()
+        if index == 0:
+            session.send(f"open {path}")
+        else:
+            key(session, "right")
+        wait(lambda: at_path(session, path) and session.get_prop("video-params/w") == str(width),
+             bool, "next photo path and decoded dimensions", interval=0.002)
+        latencies.append(elapsed_ms(start))
+        if index == 0:
+            wait(session.query_ui_line, lambda line: f" rows={len(photos) + 1} " in line, "photo scan")
+    row["values"].update({"photo.open_ms": latencies[0], "photo.flip_ms": latencies[1:]})
+
+
+def start_render_probe(session):
+    try:
+        check(reply(session, "perf-start") == "ok", "perf-start failed")
+    except RuntimeError as exc:
+        if "unknown command: perf-start" in str(exc):
+            return False
+        raise
+    return True
+
+
+def perf_snapshot(session):
+    def read():
+        prefix = "[iris/control] perf "
+        session.send("perf-json")
+        return json.loads(session.wait_for(prefix)[1][len(prefix):])
+
+    return wait(read, lambda r: len(r["render_intervals_us"]) >= 180,
+                "180 GPUI intervals", timeout=12, interval=0.1)
+
+
+def perf_cycles(session, movie, count, sample_rss, row):
+    def windows():
+        return json.loads(reply(session, "windows"))
+
+    def snapshot():
+        text = subprocess.check_output(["ps", "-M", "-p", str(session.proc.pid)], text=True, timeout=5)
+        threads = len(text.strip().splitlines()) - 1  # macOS ps -M prints one header
+        rss, _, _ = sample_rss(session.proc)
+        check(threads > 0 and rss, "missing process counters")
+        return {"threads": threads, "rss_bytes": rss}
+
+    initial = windows()
+    check(len(initial) == 1, "expected one primary window")
+    primary = initial[0]["id"]
+    row["baseline"] = snapshot()
+    row["cycles"] = []
+    for _ in range(count):
+        start = time.monotonic_ns()
+        check(reply(session, f"new-window {movie}") == "ok", "new window failed")
+        wait(windows, lambda ws: len(ws) == 2 and ws[0]["id"] != primary, "new window")
+        wait(lambda: at_path(session, movie) and session.get_prop("video-params/w") == "640",
+             bool, "video in new window")
+        key(session, "cmd-w")
+        wait(windows, lambda ws: len(ws) == 1 and ws[0]["id"] == primary, "primary survives")
+        latency = elapsed_ms(start)
+        row["cycles"].append({"elapsed_ms": latency, **snapshot()})
+    for metric, field in (("cycle_ms", "elapsed_ms"), ("post_rss_bytes", "rss_bytes"), ("post_threads", "threads")):
+        row["values"]["window." + metric] = [step[field] for step in row["cycles"]]
 
 
 def main():

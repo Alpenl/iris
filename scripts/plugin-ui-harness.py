@@ -1564,6 +1564,7 @@ class IrisHarnessSession:
         *,
         timeout: float = 20.0,
         log_path: Path | None = None,
+        profile: tempfile.TemporaryDirectory[str] | None = None,
     ) -> None:
         self.binary = binary
         self.timeout = timeout
@@ -1571,14 +1572,17 @@ class IrisHarnessSession:
             prefix="iris-plugin-ui-",
             dir="/tmp" if sys.platform == "darwin" else None,
         )
-        self.private_dir = Path(self.private.name)
+        # A benchmark can relaunch with one disposable profile. Each process
+        # still owns a fresh control endpoint, reader and stderr log.
+        session_dir = Path(self.private.name)
+        self.private_dir = Path(profile.name) if profile is not None else session_dir
         self.plugins_v2_dir = self.private_dir / "plugins-v2"
         self.endpoint = (
-            r"\\.\pipe\iris-" + self.private_dir.name
+            r"\\.\pipe\iris-" + session_dir.name
             if os.name == "nt"
-            else str(self.private_dir / "control.sock")
+            else str(session_dir / "control.sock")
         )
-        self.log_path = log_path or (self.private_dir / "iris-stderr.log")
+        self.log_path = log_path or (session_dir / "iris-stderr.log")
         self.control: Any = None
         self.proc: subprocess.Popen[str] | None = None
         self.reader: threading.Thread | None = None
@@ -1588,8 +1592,11 @@ class IrisHarnessSession:
         try:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
             self._log_fh = open(self.log_path, "a", encoding="utf-8", newline="\n")
+            base = os.environ if profile is None else {
+                k: v for k, v in os.environ.items() if not k.startswith("IRIS_")
+            }
             env = dict(
-                os.environ,
+                base,
                 IRIS_CONTROL=self.endpoint,
                 IRIS_SETTINGS=str(self.private_dir / "settings.conf"),
                 IRIS_LOG_DIR=str(self.private_dir / "logs"),
@@ -1605,6 +1612,7 @@ class IrisHarnessSession:
                 "GPUI_DISABLE_DIRECT_COMPOSITION",
             ):
                 env.pop(stale_var, None)
+            self.launch_started_ns = time.monotonic_ns()
             self.proc = subprocess.Popen(
                 [str(self.binary)],
                 env=env,
@@ -1617,7 +1625,10 @@ class IrisHarnessSession:
             self.reader = threading.Thread(target=self._read_stderr, daemon=True)
             self.reader.start()
             control_cls = _load_control_client_class()
-            self.control = control_cls(self.endpoint, timeout=max(self.timeout, 5.0), process=self.proc)
+            self.control = control_cls(
+                self.endpoint, timeout=max(self.timeout, 5.0), process=self.proc,
+                retry_interval=0.002 if profile is not None else 0.05,
+            )
         except BaseException:
             self.close()
             raise
