@@ -19,6 +19,12 @@ pub struct PlaybackView<'a, S = Session> {
     session: &'a S,
 }
 
+impl PlaybackView<'_> {
+    pub fn native_photo_rotation(&self) -> Option<u16> {
+        self.session.native_photo_rotation()
+    }
+}
+
 impl<S> Clone for PlaybackView<'_, S> {
     fn clone(&self) -> Self {
         *self

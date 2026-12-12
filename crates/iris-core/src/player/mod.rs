@@ -219,6 +219,15 @@ impl Session {
         self.machine.source.is_failed()
     }
 
+    pub fn is_native_photo(&self) -> bool {
+        matches!(self.machine.source, MediaSourceState::NativePhoto { .. })
+    }
+
+    /// Native decoders have already applied the file orientation.
+    pub fn native_photo_rotation(&self) -> Option<u16> {
+        self.is_native_photo().then_some(self.visual.extra_rotate)
+    }
+
     pub fn is_actively_playing_video(&self) -> bool {
         self.kind() == Some(Kind::Video)
             && self.machine.state.loaded
@@ -227,6 +236,11 @@ impl Session {
     }
 
     pub fn stop(&mut self) -> Result<()> {
+        if self.is_native_photo() {
+            self.machine.transition_to_idle(false);
+            self.visual.extra_rotate = 0;
+            return Ok(());
+        }
         let ended_now = self.machine.state.ended
             || self
                 .mpv
@@ -323,6 +337,7 @@ impl Session {
             target,
             kind,
             photo,
+            native_photo,
         } = prepared;
         let dir = LocalDirectory {
             folder: Some(folder),
@@ -330,6 +345,34 @@ impl Session {
             subfolders,
         };
         match target {
+            Some(path) if native_photo => {
+                let size = photo
+                    .as_ref()
+                    .and_then(|p| p.size)
+                    .ok_or_else(|| anyhow!("missing native photograph dimensions"))?;
+                if !self.is_native_photo() && self.kind().is_some() {
+                    self.stop()?;
+                }
+                self.visual.extra_rotate = 0;
+                self.visual.source_rotation = 0;
+                self.machine.show_native_photo(
+                    MediaIdentity {
+                        uri: MediaUri::Local(path.clone()).to_uri_string(),
+                        local_path: Some(path),
+                        title: None,
+                        private_identity: false,
+                        kind: Kind::Photo,
+                        photo,
+                    },
+                    size,
+                );
+                logging::event(
+                    logging::EventLevel::Info,
+                    "player",
+                    "media_open",
+                    json!({"source":"local", "kind":"Photo", "native":true, "is_live":false, "has_resume":false}),
+                );
+            }
             Some(path) => self.load(&path, kind, photo, resume, true)?,
             None => self.stop()?,
         }

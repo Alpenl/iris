@@ -15,6 +15,7 @@ pub struct Prepared {
     pub(super) target: Option<PathBuf>,
     pub(super) kind: Option<Kind>,
     pub(super) photo: Option<Photo>,
+    pub(super) native_photo: bool,
 }
 
 impl Prepared {
@@ -37,6 +38,17 @@ impl Prepared {
 
     pub fn kind(&self) -> Option<Kind> {
         self.kind
+    }
+
+    /// Only a successfully decoded still with the same oriented source
+    /// dimensions may replace the backend load. Preview pixels can be smaller.
+    pub fn select_native_photo(&mut self, source: (u32, u32)) -> bool {
+        self.native_photo = self.kind == Some(Kind::Photo)
+            && self.target.is_some()
+            && source.0 > 0
+            && source.1 > 0
+            && self.photo.as_ref().and_then(|p| p.display_dimensions(0)) == Some(source);
+        self.native_photo
     }
 }
 
@@ -81,6 +93,7 @@ pub fn prepare(path: &Path, cached: Option<(PathBuf, ScanResult)>) -> Result<Pre
         .then(|| target.as_deref().map(photo::probe))
         .flatten();
     Ok(Prepared {
+        native_photo: false,
         folder,
         entries,
         subfolders,
@@ -166,6 +179,83 @@ mod tests {
     };
     use crate::settings::Settings;
     use crate::test_util::TestDir;
+
+    #[test]
+    fn native_photo_has_no_backend_entry_and_ignores_late_player_updates() {
+        use crate::player::SessionUpdate;
+        let dir = TestDir::new("native-photo");
+        let path = dir.join("a.jpg");
+        std::fs::write(&path, []).unwrap();
+        let mut prepared = prepare(&path, None).unwrap();
+        let photo = prepared.photo.as_mut().unwrap();
+        photo.size = Some((4000, 3000));
+        photo.exif_orientation = Some(6);
+        assert!(!prepared.select_native_photo((4000, 3000)));
+        assert!(prepared.select_native_photo((3000, 4000)));
+        let mut session = Session::new_headless(true).unwrap();
+        session.open(prepared, 0.).unwrap();
+        assert_eq!(session.machine.source.entry_id(), None);
+        assert_eq!(
+            session.current(),
+            Some(library::safe_resolve_path(&path).as_path())
+        );
+        assert_eq!(session.display_size(), (3000, 4000));
+        assert!(session.state().loaded);
+        for event in [
+            SessionEvent::Error(-1),
+            SessionEvent::QueueOverflow,
+            SessionEvent::Width(9),
+            SessionEvent::SourceRotation(90),
+            SessionEvent::Ended(true),
+            SessionEvent::Loaded,
+        ] {
+            assert!(
+                session
+                    .apply_update(&SessionUpdate {
+                        playlist_entry_id: None,
+                        event
+                    })
+                    .is_none()
+            );
+        }
+        assert!(
+            session
+                .apply_update(&SessionUpdate {
+                    playlist_entry_id: Some(9),
+                    event: SessionEvent::Width(7)
+                })
+                .is_none()
+        );
+        assert!(
+            session
+                .apply_update(&SessionUpdate {
+                    playlist_entry_id: None,
+                    event: SessionEvent::Volume(71.)
+                })
+                .is_some()
+        );
+        assert!(session.state().loaded && !session.state().ended);
+        assert_eq!(session.state().volume, 71.);
+        assert_eq!(session.native_photo_rotation(), Some(0));
+        session.execute(Command::ToggleHFlip).unwrap();
+        assert_eq!(session.display_flips(), (true, false));
+        session.execute(Command::RotateMedia(90)).unwrap();
+        assert_eq!(session.display_flips(), (false, true));
+        assert_eq!(session.native_photo_rotation(), Some(90));
+        assert_eq!(session.display_size(), (4000, 3000));
+        assert_eq!(session.media_stats().resolution, Some((4000, 3000)));
+        assert!(session.mpv.get_property_string("path").is_err());
+        let video = dir.join("clip.mp4");
+        std::fs::write(&video, b"stub").unwrap();
+        let mut next = prepare(&video, None).unwrap();
+        assert!(!next.select_native_photo((4000, 3000)));
+        session.open(next, 0.).unwrap();
+        assert_eq!(session.native_photo_rotation(), None);
+        assert_eq!(session.kind(), Some(Kind::Video));
+        assert!(session.machine.source.entry_id().is_some());
+        assert_eq!(session.display_flips(), (false, false));
+        session.stop().unwrap();
+    }
 
     #[test]
     fn prepare_targets_file_or_first_entry_and_reuses_listing() {

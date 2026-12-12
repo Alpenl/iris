@@ -338,6 +338,9 @@ impl Session {
     }
 
     pub fn transform(&mut self, zoom: f64, pan: [f64; 2]) -> Result<()> {
+        if self.is_native_photo() {
+            return Ok(());
+        }
         self.mpv.set_property_f64_async("video-zoom", zoom)?;
         self.mpv.set_property_f64_async("video-pan-x", pan[0])?;
         self.mpv.set_property_f64_async("video-pan-y", pan[1])?;
@@ -428,7 +431,8 @@ impl Session {
     /// This is a CPU preview transform; color-managed output is a separate stage.
     pub fn set_monitor_lut(&mut self, lut: Option<Arc<dyn MonitorLutFilter>>) -> Result<()> {
         if lut.is_some()
-            && (!self.machine.state.loaded
+            && (self.is_native_photo()
+                || !self.machine.state.loaded
                 || !matches!(self.kind(), Some(Kind::Photo | Kind::Video)))
         {
             return Err(PlayerActionError::NoVisualMedia.into());
@@ -512,6 +516,9 @@ impl Session {
         zoom: f64,
         pan: [f64; 2],
     ) {
+        if self.is_native_photo() {
+            return;
+        }
         if self.kind() != Some(Kind::Photo) {
             let has_path = self
                 .mpv
