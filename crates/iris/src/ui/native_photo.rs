@@ -52,6 +52,7 @@ impl Frame {
         clip: RectF64,
         view: ImageView,
         orientation: OrientationTransform,
+        background: Option<Arc<PhotoPixels>>,
     ) -> PhotoPlane {
         let (w, h) = self.pixels.source;
         let mut rect = PhotoViewportTransform::new(view, orientation)
@@ -60,6 +61,7 @@ impl Frame {
         rect.y += clip.y;
         PhotoPlane {
             pixels: self.pixels.clone(),
+            background,
             clip,
             rect,
             orientation,
@@ -147,6 +149,7 @@ impl PhotoRequest {
 
 #[derive(Default)]
 pub(super) struct NativePhotos {
+    pub(super) background: Option<Arc<PhotoPixels>>,
     pub(super) keep_view: bool,
     pub(super) prefer_native: Option<bool>,
     pub(super) peek: Option<(String, ImageView)>,
@@ -355,7 +358,14 @@ impl WindowShell {
             w,
             h,
         };
-        (!clip.is_empty()).then(|| frame.plane(clip, self.active().image, orientation))
+        (!clip.is_empty()).then(|| {
+            frame.plane(
+                clip,
+                self.active().image,
+                orientation,
+                self.photos.background.clone(),
+            )
+        })
     }
 
     fn reference_plane(&self, active: &PhotoPlane) -> Option<PhotoPlane> {
@@ -372,7 +382,10 @@ impl WindowShell {
             [f64::from(w), f64::from(h)],
             self.photo_backing_scale(),
         );
-        Some(pin.frame.plane(clip, view, pin.orientation))
+        Some(
+            pin.frame
+                .plane(clip, view, pin.orientation, active.background.clone()),
+        )
     }
 
     pub(super) fn native_photo_required(&self) -> bool {
@@ -617,6 +630,7 @@ impl WindowShell {
 
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) fn photo_debug_fields(&self) -> String {
+        use iris_core::photo::PhotoBackground;
         let session = self.playback_view();
         let ready = self.photo_ready();
         let committed = self.catalog().filmstrip_index();
@@ -676,6 +690,7 @@ impl WindowShell {
                 "\"photo_viewport_scene\":{},\"photo_generation\":{},\"photo_open_failed\":{},",
                 "\"photo_target_index\":{},\"photo_committed_index\":{},",
                 "\"photo_ready_index\":{},\"photo_native\":{},\"photo_stage\":\"{}\",",
+                "\"photo_background\":\"{}\",",
                 "\"photo_upgrading\":{},\"photo_source_size\":{},\"photo_output_size\":{},",
                 "\"photo_cache_bytes\":{},\"photo_cache_hits\":{},\"photo_cache_misses\":{},",
                 "\"photo_comparing\":{},\"photo_keep_view\":{},\"photo_peek\":{},",
@@ -695,6 +710,11 @@ impl WindowShell {
             scalar(index.filter(|_| ready)),
             native,
             stage,
+            match session.photo_background() {
+                PhotoBackground::Dark => "dark",
+                PhotoBackground::Light => "light",
+                PhotoBackground::Checker => "checker",
+            },
             self.photos.upgrading,
             dims(frame.map(|f| f.pixels.source)),
             dims(frame.map(|f| f.pixels.size)),

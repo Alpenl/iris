@@ -160,6 +160,13 @@ pub struct PlaybackOrchestrator<S = Session> {
 }
 
 impl PlaybackOrchestrator<Session> {
+    pub fn set_photo_background(
+        &mut self,
+        background: iris_core::photo::PhotoBackground,
+    ) -> Result<()> {
+        self.session.set_photo_background(background)
+    }
+
     /// Initializes a window-bound `PlaybackController` and extracts its single `SessionUpdate` stream.
     pub fn open_window(
         session: Session,

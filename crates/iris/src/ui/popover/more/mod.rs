@@ -18,6 +18,7 @@ use iris_app::{
 };
 use iris_core::catalog::MediaFilter;
 use iris_core::library::Kind;
+use iris_core::photo::PhotoBackground;
 use iris_core::player::{AspectMode, format_time};
 use iris_core::settings::{DeinterlaceMode, VideoEqProfile};
 
@@ -49,6 +50,7 @@ pub(super) enum MoreStatic {
     OverflowHeader,
     OverflowDivider,
     VideoAspectAndDeinterlace,
+    Transparency,
     SlideshowHeader,
     SlideshowInterval,
     VideoEq,
@@ -174,6 +176,8 @@ pub(super) fn build_more_model(
 
     if layout.is_video {
         nodes.push(ScrollNode::Static(MoreStatic::VideoAspectAndDeinterlace));
+    } else if layout.is_photo && m.photo_ready() {
+        nodes.push(ScrollNode::Static(MoreStatic::Transparency));
     }
 
     if layout.is_photo && (m.catalog_ui.slideshow.is_active() || m.can_step_photo(1)) {
@@ -680,6 +684,33 @@ pub(super) fn render_more_popover(
                             },
                         )),
                 )
+                .into_any_element(),
+            RenderScrollNode::Static(MoreStatic::Transparency) => vstack(6.)
+                .w_full()
+                .flex_none()
+                .px(px(10.))
+                .py(px(8.))
+                .border_b_1()
+                .border_color(t.line)
+                .child(
+                    ellipsis_text(loc.pick("透明区域背景", "Transparency background"))
+                        .text_size(t.text_xs)
+                        .text_color(t.text_dim),
+                )
+                .child(segmented(
+                    "photo-background",
+                    &[
+                        (loc.pick("深色", "Dark"), PhotoBackground::Dark),
+                        (loc.pick("浅色", "Light"), PhotoBackground::Light),
+                        (loc.pick("棋盘格", "Checker"), PhotoBackground::Checker),
+                    ],
+                    m.playback_view().photo_background(),
+                    t,
+                    model,
+                    |this, mode, _, cx| {
+                        this.set_photo_background(mode, cx);
+                    },
+                ))
                 .into_any_element(),
             RenderScrollNode::Static(MoreStatic::SlideshowHeader) => hbetween(6.)
                 .w_full()

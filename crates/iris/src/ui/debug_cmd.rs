@@ -536,6 +536,23 @@ impl WindowShell {
                     self.can_export_photos()
                 );
             }
+            "photo-background" => {
+                use iris_core::photo::PhotoBackground;
+                let mode = match arg {
+                    "dark" => PhotoBackground::Dark,
+                    "light" => PhotoBackground::Light,
+                    "checker" => PhotoBackground::Checker,
+                    _ => {
+                        eprintln!("[iris/control] photo-background invalid");
+                        return;
+                    }
+                };
+                if self.set_photo_background(mode, cx) {
+                    eprintln!("[iris/control] photo-background ok");
+                } else {
+                    eprintln!("[iris/control] photo-background unavailable");
+                }
+            }
             "photo-path-matches" => {
                 let path = Path::new(arg);
                 if !path.is_absolute() || self.settings().privacy_mode || !self.photo_ready() {

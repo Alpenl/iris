@@ -36,6 +36,44 @@ pub fn is_preview_format(path: &Path) -> bool {
 /// Longest side handed to mpv's GPU renderer (leaves 48 MP 8064×6048 untouched).
 const MAX_SIDE: u32 = 8192;
 
+/// Window-local display choice. Never baked into a photo or a decoded frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PhotoBackground {
+    #[default]
+    Dark,
+    Light,
+    Checker,
+}
+
+impl PhotoBackground {
+    /// Neutral sRGB shades shared by native composition and libmpv.
+    pub const fn shades(self) -> [u8; 2] {
+        match self {
+            Self::Dark => [0, 0],
+            Self::Light => [255, 255],
+            Self::Checker => [128, 192],
+        }
+    }
+
+    pub(crate) fn mpv_options(self) -> Vec<(&'static str, String)> {
+        let gray = |v: u8| format!("#{v:02X}{v:02X}{v:02X}");
+        let [a, b] = self.shades();
+        if self == Self::Checker {
+            vec![
+                ("background-color", gray(0)),
+                ("background-tile-color-0", gray(a)),
+                ("background-tile-color-1", gray(b)),
+                ("background", "tiles".into()),
+            ]
+        } else {
+            vec![
+                ("background-color", gray(a)),
+                ("background", "color".into()),
+            ]
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mirror {
     /// Left-right (`hflip`).
@@ -173,10 +211,8 @@ impl Photo {
     }
 
     /// Structured per-file `loadfile_with_options` key-value pairs.
-    pub(crate) fn mpv_options(&self) -> Vec<(&'static str, String)> {
-        // mpv defaults to a checkerboard. Keep transparent fallback images on
-        // the same black canvas as native photos, without changing later videos.
-        let mut opts = vec![("background", "color".into())];
+    pub(crate) fn mpv_options(&self, background: PhotoBackground) -> Vec<(&'static str, String)> {
+        let mut opts = background.mpv_options();
         if let Some(chain) = self.vf_chain(0) {
             opts.push(("vf", chain));
         }
@@ -506,10 +542,18 @@ mod tests {
 
     #[test]
     fn structured_mpv_options_and_mirror_math() {
+        use super::PhotoBackground;
         assert_eq!(
-            Photo::default().mpv_options(),
-            vec![("background", "color".into())]
+            Photo::default().mpv_options(PhotoBackground::default()),
+            vec![
+                ("background-color", "#000000".into()),
+                ("background", "color".into())
+            ]
         );
+        let tiles = Photo::default().mpv_options(PhotoBackground::Checker);
+        assert_eq!(tiles.last(), Some(&("background", "tiles".into())));
+        assert!(tiles.contains(&("background-tile-color-0", "#808080".into())));
+        assert!(tiles.contains(&("background-tile-color-1", "#C0C0C0".into())));
         let portrait = Photo {
             colour: Some(Colour {
                 primaries: "display-p3",
@@ -521,8 +565,9 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            portrait.mpv_options(),
+            portrait.mpv_options(PhotoBackground::Light),
             vec![
+                ("background-color", "#FFFFFF".into()),
                 ("background", "color".into()),
                 (
                     "vf",
