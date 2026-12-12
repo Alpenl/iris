@@ -147,6 +147,7 @@ pub struct TimeMarker {
 pub enum AnnotationEdit {
     Rating { rating: u8 },
     Color { color: Option<ColorLabel> },
+    Rejected { rejected: bool },
     Photo(PhotoMarkChange),
     UpsertMarker { marker: TimeMarker },
     RemoveMarker { id: String },
@@ -164,6 +165,10 @@ pub enum PhotoMarkChange {
         before: Option<ColorLabel>,
         after: Option<ColorLabel>,
     },
+    Rejected {
+        before: bool,
+        after: bool,
+    },
 }
 
 impl PhotoMarkChange {
@@ -177,6 +182,10 @@ impl PhotoMarkChange {
                 before: after,
                 after: before,
             },
+            Self::Rejected { before, after } => Self::Rejected {
+                before: after,
+                after: before,
+            },
         }
     }
 
@@ -184,6 +193,7 @@ impl PhotoMarkChange {
         match self {
             Self::Rating { before, .. } => value.map_or(0, |v| v.rating) == before,
             Self::Color { before, .. } => value.and_then(|v| v.color) == before,
+            Self::Rejected { before, .. } => value.is_some_and(|v| v.rejected) == before,
         }
     }
 }
@@ -204,6 +214,9 @@ pub struct Annotations {
     #[serde(default)]
     pub rating: u8,
     pub color: Option<ColorLabel>,
+    /// Host-only culling flag. Keep existing unflagged records byte-compatible.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rejected: bool,
     #[serde(default)]
     pub markers: BTreeMap<String, TimeMarker>,
 }
@@ -263,6 +276,7 @@ impl Annotations {
         match edit {
             AnnotationEdit::Rating { rating } => self.rating = *rating,
             AnnotationEdit::Color { color } => self.color = *color,
+            AnnotationEdit::Rejected { rejected } => self.rejected = *rejected,
             AnnotationEdit::Photo(change) => {
                 if !change.matches_before(Some(self)) {
                     return Err(AnnotationError::Conflict);
@@ -270,6 +284,7 @@ impl Annotations {
                 match change {
                     PhotoMarkChange::Rating { after, .. } => self.rating = *after,
                     PhotoMarkChange::Color { after, .. } => self.color = *after,
+                    PhotoMarkChange::Rejected { after, .. } => self.rejected = *after,
                 }
             }
             AnnotationEdit::UpsertMarker { marker } => {
@@ -285,7 +300,7 @@ impl Annotations {
         Ok(())
     }
     pub(super) fn empty(&self) -> bool {
-        self.rating == 0 && self.color.is_none() && self.markers.is_empty()
+        !self.rejected && self.rating == 0 && self.color.is_none() && self.markers.is_empty()
     }
 }
 
@@ -674,6 +689,21 @@ mod tests {
 
         // Unknown fields and duplicate keys remain rejected under 2-pass `bounded_json::decode`.
         let key = uri.to_uri_string();
+        let invalid =
+            serde_json::json!({ &key: { "rating": 3, "color": null, "rejected": "yes" } })
+                .to_string();
+        std::fs::write(&json_path, &invalid).unwrap();
+        assert!(matches!(
+            target.transact(
+                Some((&uris, &AnnotationEdit::Rejected { rejected: true })),
+                "a",
+                noop_reserve,
+                || Ok(()),
+            ),
+            Err(AnnotationError::InvalidArgument)
+        ));
+        assert_eq!(std::fs::read_to_string(&json_path).unwrap(), invalid);
+
         std::fs::write(
             &json_path,
             serde_json::json!({ &key: { "rating": 3, "color": null, "unknown": 1 } }).to_string(),

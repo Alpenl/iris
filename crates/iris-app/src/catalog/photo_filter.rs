@@ -29,6 +29,7 @@ pub enum PhotoColorFilter {
 pub struct PhotoFilter {
     pub rating: PhotoRatingFilter,
     pub color: PhotoColorFilter,
+    pub hide_rejected: bool,
 }
 
 impl PhotoFilter {
@@ -47,6 +48,9 @@ impl PhotoFilter {
             return false;
         }
         let mark = store.annotations(uri);
+        if self.hide_rejected && mark.is_some_and(|m| m.rejected) {
+            return false;
+        }
         let rating = mark.map_or(0, |m| m.rating);
         let color = mark.and_then(|m| m.color);
         let rating_matches = match self.rating {

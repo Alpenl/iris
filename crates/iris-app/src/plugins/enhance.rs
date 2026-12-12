@@ -121,6 +121,7 @@ impl AnnotationJobState {
                             Some(
                                 StoreAnnotationEdit::Rating { .. }
                                     | StoreAnnotationEdit::Color { .. }
+                                    | StoreAnnotationEdit::Rejected { .. }
                                     | StoreAnnotationEdit::Photo(_)
                             )
                         ),

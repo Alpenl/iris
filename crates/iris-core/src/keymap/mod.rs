@@ -693,6 +693,7 @@ impl Keymap {
                     entry.id,
                     "photo_undo"
                         | "photo_redo"
+                        | "photo_reject"
                         | "photo_compare"
                         | "photo_keep_view"
                         | "photo_peek"
@@ -985,6 +986,7 @@ mod tests {
             ("plugin:demo:pick", "3", "rate_photo_3"),
             ("photo_prev", "secondary-z", "photo_undo"),
             ("photo_next", "secondary-shift-z", "photo_redo"),
+            ("photo_prev", "shift-x", "photo_reject"),
             ("photo_prev", "c", "photo_compare"),
             ("photo_prev", "k", "photo_keep_view"),
             ("photo_prev", "z", "photo_peek"),

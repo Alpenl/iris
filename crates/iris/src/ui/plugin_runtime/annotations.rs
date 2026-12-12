@@ -120,6 +120,41 @@ impl WindowShell {
         }
     }
 
+    pub(in crate::ui) fn toggle_photo_rejection(
+        &mut self,
+        displayed: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.gallery_open() || self.photo_open_failed() || !self.app.can_cull_photos() {
+            self.show_toast(
+                self.ui_locale().pick(
+                    "当前照片无法保存标记",
+                    "Annotations are unavailable for this photo",
+                ),
+                cx,
+            );
+            return;
+        }
+        let Some(uri) = self.annotation_uri() else {
+            return;
+        };
+        let rejected = self
+            .catalog()
+            .store()
+            .annotations(&uri)
+            .is_some_and(|v| v.rejected);
+        // A sibling may have fulfilled the intent of a button before its click
+        // was delivered. Never turn an old "Reject" click into "Unreject".
+        if displayed.is_none_or(|shown| shown == rejected) {
+            self.native_annotation(
+                Some(StoreAnnotationEdit::Rejected {
+                    rejected: !rejected,
+                }),
+                cx,
+            );
+        }
+    }
+
     pub(in crate::ui) fn next_quick_marker_id(&self, position_ms: u64) -> String {
         let existing = self
             .annotation_uri()
@@ -387,7 +422,24 @@ fn photo_filters(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> gpui:
                     1,
                     loc.pick("未评分", "Unrated").to_owned(),
                     Rating::Unrated,
-                )),
+                ))
+                .child(
+                    photo_button(
+                        m,
+                        "hide-rejected",
+                        0,
+                        chip_button(
+                            "photo-hide-rejected",
+                            loc.pick("隐藏已淘汰", "Hide rejected"),
+                            current.hide_rejected,
+                            t,
+                        ),
+                    )
+                    .on_click(on_filter(PhotoFilter {
+                        hide_rejected: !current.hide_rejected,
+                        ..current
+                    })),
+                ),
         )
         .child(row().children((1u8..=5).map(|stars| {
             rating_choice(
@@ -555,11 +607,29 @@ pub(in crate::ui) fn render_personal_annotations(
                                 }))
                             })
                     });
+                    let rejected = value.rejected;
+                    let label = if rejected {
+                        loc.pick("取消淘汰", "Unreject")
+                    } else {
+                        loc.pick("淘汰", "Reject")
+                    };
+                    let reject = photo_button(
+                        m,
+                        "photo_reject",
+                        0,
+                        chip_button("photo_reject", label, rejected, t),
+                    )
+                    .tooltip(m.act_tip(label, "photo_reject"))
+                    .on_click(model_listener(model, move |this, _, _, cx| {
+                        if this.playback().load_generation() == generation {
+                            this.toggle_photo_rejection(Some(rejected), cx);
+                        }
+                    }));
                     let auto = m.app.photo_auto_advance();
                     panel
                         .child(row(
-                            loc.pick("标记历史", "Mark history"),
-                            hstack(4.).children(history),
+                            loc.pick("标记", "Marks"),
+                            controls().child(reject).children(history),
                         ))
                         .child(row(
                             loc.pick("评分后自动下一张", "Advance after rating"),
