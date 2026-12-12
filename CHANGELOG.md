@@ -6,9 +6,9 @@ All notable changes to Iris are documented in this file.
 
 ---
 
-## [v0.0.37] — 2026-12-13
+## [v0.0.38] — 2026-12-13
 
-You can update directly from v0.0.35. The v0.0.36 build stopped before publication because a dependency package omitted its license file. Iris now includes the verified upstream license and checks for missing notices before release.
+You can update directly from v0.0.35. Packaging checks stopped v0.0.36 and v0.0.37 before publication. We restored a missing dependency license and registered the Windows system library used to check display color profiles. CI now checks both before tagging.
 
 ### Browse and compare photos
 
