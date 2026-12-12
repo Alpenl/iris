@@ -305,7 +305,6 @@ pub(super) fn build_photo_tokens(
     let m = model.read(cx);
     let loc = m.ui_locale();
     let session = m.playback_view();
-    let state = session.state();
     let cur_uri = session.current_media_uri();
     let show_dock_sidebar = m.windowed_titlebar_hidden();
     let dir_side = m.settings().directory_side;
@@ -375,18 +374,10 @@ pub(super) fn build_photo_tokens(
         toks.push(DockToken::Separator);
     }
 
-    let view = &m.active().image;
-    let at_min_zoom = view.zoom <= -3.99;
-    let at_max_zoom = view.zoom >= 5.99;
-    let scale_factor = window.scale_factor() as f64;
-    let (viewport, media) = m.image_geometry();
-    let pixel_scale =
-        (viewport[0] > 0. && state.video_size.0 > 0 && media[0] > 0. && media[1] > 0.)
-            .then(|| view.pixel_scale(viewport, media, scale_factor));
-    let pct_str = pixel_scale
-        .map(|s| s * 100.)
-        .map_or_else(|| "—".to_string(), |p| format!("{p:.0}%"));
-    let is_actual = pixel_scale.is_some_and(|s| (s - 1.0).abs() < 0.02);
+    let scale_factor = f64::from(window.scale_factor());
+    let (at_min_zoom, at_max_zoom) = m.photo_zoom_edges(scale_factor);
+    let pct_str = m.photo_zoom_label(scale_factor);
+    let is_actual = m.photo_at_actual_size(scale_factor);
     let zoom_out_btn = if at_min_zoom {
         icon_button_disabled("zoom-out", Icon::Minus, false, t).tooltip(tip(
             loc.pick("已达最小缩放比例", "Minimum zoom reached"),
@@ -437,7 +428,7 @@ pub(super) fn build_photo_tokens(
     ));
 
     if vis.show_photo_fit {
-        let fit_on = !m.active().image.zoomed();
+        let fit_on = m.photo_fits_window();
         let fit_el = if fit_on {
             icon_button_disabled(("fit", 1usize), Icon::Fit, true, t)
                 .tooltip(tip(

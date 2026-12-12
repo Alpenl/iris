@@ -1,38 +1,46 @@
 //! Image coordinates are physical pixels; viewport and pointer coordinates are
 //! logical window units. mpv pan uses fractions of the displayed image size.
 
+const MIN_ZOOM: f64 = -4.;
+const MAX_ZOOM: f64 = 6.;
+const MAX_ABS_ZOOM: f64 = 20.;
+const ZOOM_EPSILON: f64 = 1e-9;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ImageView {
+    /// mpv zoom is relative to the current fit, in stops.
     pub zoom: f64,
     pub pan: [f64; 2],
+    /// Explicit photo magnification, in stops relative to 1:1. A resize can
+    /// make this coincide with fit without changing the user's choice.
+    photo_magnification: Option<f64>,
 }
 
 impl ImageView {
     pub fn reset(&mut self) {
         *self = Self::default();
     }
+
     pub fn zoomed(&self) -> bool {
-        (self.zoom.is_finite() && self.zoom.abs() > 0.0001)
+        self.photo_magnification.is_some()
+            || (self.zoom.is_finite() && self.zoom.abs() > 0.0001)
             || (self.pan[0].is_finite() && self.pan[1].is_finite() && self.pan != [0., 0.])
     }
 
+    fn zoom_factor(&self) -> f64 {
+        if self.zoom.is_finite() {
+            self.zoom.clamp(-MAX_ABS_ZOOM, MAX_ABS_ZOOM).exp2()
+        } else {
+            1.
+        }
+    }
+
     pub fn displayed(&self, viewport: [f64; 2], media: [f64; 2]) -> [f64; 2] {
-        if !viewport[0].is_finite()
-            || !viewport[1].is_finite()
-            || !media[0].is_finite()
-            || !media[1].is_finite()
-            || viewport[0] <= 0.
-            || viewport[1] <= 0.
-        {
+        let scale = fit(viewport, media) * self.zoom_factor();
+        if scale <= 0. {
             return [0., 0.];
         }
-        let zoom = if self.zoom.is_finite() {
-            self.zoom.clamp(-4., 6.)
-        } else {
-            0.
-        };
-        let scale = fit(viewport, media) * zoom.exp2();
-        [media[0].max(1.) * scale, media[1].max(1.) * scale]
+        [media[0] * scale, media[1] * scale]
     }
 
     /// Physical screen pixels per image pixel; 1.0 is actual size.
@@ -42,33 +50,70 @@ impl ImageView {
         } else {
             1.
         };
-        let zoom = if self.zoom.is_finite() {
-            self.zoom.clamp(-4., 6.)
-        } else {
-            0.
-        };
-        fit(viewport, media) * zoom.exp2() * bs
+        fit(viewport, media) * self.zoom_factor() * bs
+    }
+
+    pub fn is_actual_size(&self, viewport: [f64; 2], media: [f64; 2], backing_scale: f64) -> bool {
+        backing_scale.is_finite()
+            && backing_scale > 0.
+            && Self::is_actual_scale(self.pixel_scale(viewport, media, backing_scale))
+    }
+
+    pub fn is_actual_scale(scale: f64) -> bool {
+        (scale - 1.).abs() <= ZOOM_EPSILON
+    }
+
+    /// Preserve the usual zoom range, extending only the end needed to reach
+    /// original pixels for tiny icons or very large panoramas.
+    pub fn photo_zoom_limits(viewport: [f64; 2], media: [f64; 2], backing_scale: f64) -> [f64; 2] {
+        zoom_limits(actual_zoom(viewport, media, backing_scale).unwrap_or_default())
     }
 
     /// Keeps the media point beneath the pointer fixed while changing scale.
     pub fn zoom_at(&mut self, delta: f64, pointer: [f64; 2], viewport: [f64; 2], media: [f64; 2]) {
-        if !delta.is_finite()
-            || !pointer[0].is_finite()
-            || !pointer[1].is_finite()
-            || !viewport[0].is_finite()
-            || !viewport[1].is_finite()
-            || !media[0].is_finite()
-            || !media[1].is_finite()
-            || viewport[0] <= 0.
-            || viewport[1] <= 0.
-        {
+        if !delta.is_finite() || !finite_point(pointer) || fit(viewport, media) <= 0. {
             return;
         }
-        if !self.zoom.is_finite() || !self.pan[0].is_finite() || !self.pan[1].is_finite() {
+        self.sanitize();
+        let zoom = (self.zoom + delta).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.zoom_to(zoom, pointer, viewport, media);
+        self.photo_magnification = None;
+    }
+
+    pub fn zoom_photo_at(
+        &mut self,
+        delta: f64,
+        pointer: [f64; 2],
+        viewport: [f64; 2],
+        media: [f64; 2],
+        backing_scale: f64,
+    ) {
+        let Some(actual) = actual_zoom(viewport, media, backing_scale) else {
+            return;
+        };
+        if !delta.is_finite() || !finite_point(pointer) {
+            return;
+        }
+        self.sanitize();
+        self.reframe_photo(viewport, media, actual);
+        let [min, max] = zoom_limits(actual);
+        let zoom = (self.zoom + delta).clamp(min, max);
+        if zoom == self.zoom {
+            return;
+        }
+        if zoom.abs() <= ZOOM_EPSILON {
             self.reset();
+            return;
+        }
+        self.zoom_to(zoom, pointer, viewport, media);
+        self.photo_magnification = Some(zoom - actual);
+    }
+
+    fn zoom_to(&mut self, zoom: f64, pointer: [f64; 2], viewport: [f64; 2], media: [f64; 2]) {
+        if zoom == self.zoom {
+            return;
         }
         let old = self.displayed(viewport, media);
-        let zoom = (self.zoom + delta).clamp(-4., 6.);
         let factor = (zoom - self.zoom).exp2();
         for axis in 0..2 {
             let anchor = pointer[axis] - viewport[axis] * 0.5;
@@ -81,20 +126,10 @@ impl ImageView {
     }
 
     pub fn pan_by(&mut self, delta: [f64; 2], viewport: [f64; 2], media: [f64; 2]) {
-        if !delta[0].is_finite()
-            || !delta[1].is_finite()
-            || !viewport[0].is_finite()
-            || !viewport[1].is_finite()
-            || !media[0].is_finite()
-            || !media[1].is_finite()
-            || viewport[0] <= 0.
-            || viewport[1] <= 0.
-        {
+        if !finite_point(delta) || fit(viewport, media) <= 0. {
             return;
         }
-        if !self.zoom.is_finite() || !self.pan[0].is_finite() || !self.pan[1].is_finite() {
-            self.reset();
-        }
+        self.sanitize();
         let displayed = self.displayed(viewport, media);
         for axis in 0..2 {
             self.pan[axis] += delta[axis] / displayed[axis].max(1.);
@@ -103,26 +138,66 @@ impl ImageView {
     }
 
     pub fn toggle_actual_size(&mut self, viewport: [f64; 2], media: [f64; 2], backing_scale: f64) {
-        if !viewport[0].is_finite()
-            || !viewport[1].is_finite()
-            || !media[0].is_finite()
-            || !media[1].is_finite()
-            || !backing_scale.is_finite()
-            || viewport[0] <= 0.
-            || viewport[1] <= 0.
-            || backing_scale <= 0.
-        {
+        self.toggle_actual_size_at(None, viewport, media, backing_scale);
+    }
+
+    /// Keyboard actions center the photo. A double-click keeps the selected
+    /// source point under the cursor wherever the image bounds allow it.
+    pub fn toggle_actual_size_at(
+        &mut self,
+        pointer: Option<[f64; 2]>,
+        viewport: [f64; 2],
+        media: [f64; 2],
+        backing_scale: f64,
+    ) {
+        let Some(actual) = actual_zoom(viewport, media, backing_scale) else {
+            return;
+        };
+        if pointer.is_some_and(|p| !finite_point(p)) {
             return;
         }
-        if (self.pixel_scale(viewport, media, backing_scale) - 1.0).abs() < 0.02 {
+        self.sanitize();
+        self.reframe_photo(viewport, media, actual);
+        if self.photo_magnification == Some(0.)
+            || (self.zoomed() && self.is_actual_size(viewport, media, backing_scale))
+        {
             self.reset();
             return;
         }
-        let fit = fit(viewport, media);
-        self.zoom = (1. / (fit * backing_scale).max(0.00001))
-            .log2()
-            .clamp(-4., 6.);
-        self.pan = [0., 0.];
+        let zoom = actual.clamp(-MAX_ABS_ZOOM, MAX_ABS_ZOOM);
+        if let Some(point) = pointer {
+            self.zoom_to(zoom, point, viewport, media);
+        } else {
+            self.zoom = zoom;
+            self.pan = [0., 0.];
+        }
+        self.photo_magnification = Some(0.);
+    }
+
+    /// A pan fraction already identifies the same center in source space.
+    /// Only constrain it when the new viewport exposes an image edge.
+    pub fn sync_photo_viewport(&mut self, viewport: [f64; 2], media: [f64; 2], backing_scale: f64) {
+        if let Some(actual) = actual_zoom(viewport, media, backing_scale) {
+            self.reframe_photo(viewport, media, actual);
+        }
+    }
+
+    fn reframe_photo(&mut self, viewport: [f64; 2], media: [f64; 2], actual: f64) {
+        let Some(magnification) = self.photo_magnification else {
+            return;
+        };
+        let [min, max] = zoom_limits(actual);
+        let zoom = (magnification + actual).clamp(min, max);
+        if (zoom - self.zoom).abs() > ZOOM_EPSILON {
+            self.zoom = zoom;
+        }
+        self.clamp(viewport, media);
+    }
+
+    fn sanitize(&mut self) {
+        if !self.zoom.is_finite() || !finite_point(self.pan) {
+            self.reset();
+        }
     }
 
     fn clamp(&mut self, viewport: [f64; 2], media: [f64; 2]) {
@@ -135,18 +210,30 @@ impl ImageView {
     }
 }
 
+fn zoom_limits(actual: f64) -> [f64; 2] {
+    let target = actual.clamp(-MAX_ABS_ZOOM, MAX_ABS_ZOOM);
+    [MIN_ZOOM.min(target), MAX_ZOOM.max(target)]
+}
+
+fn finite_point([x, y]: [f64; 2]) -> bool {
+    x.is_finite() && y.is_finite()
+}
+
 /// The scale at which mpv shows the whole image in the viewport.
 fn fit(viewport: [f64; 2], media: [f64; 2]) -> f64 {
-    if !viewport[0].is_finite()
-        || !viewport[1].is_finite()
-        || !media[0].is_finite()
-        || !media[1].is_finite()
-        || viewport[0] <= 0.
-        || viewport[1] <= 0.
+    if !viewport
+        .into_iter()
+        .chain(media)
+        .all(|v| v.is_finite() && v > 0.)
     {
         return 0.;
     }
-    (viewport[0] / media[0].max(1.)).min(viewport[1] / media[1].max(1.))
+    (viewport[0] / media[0]).min(viewport[1] / media[1])
+}
+
+fn actual_zoom(viewport: [f64; 2], media: [f64; 2], backing_scale: f64) -> Option<f64> {
+    let scale = fit(viewport, media) * backing_scale;
+    (scale.is_finite() && scale > 0.).then(|| -scale.log2())
 }
 
 /// Canonical 90°-step image orientation: source-space mirror (`hflip` / `vflip`)
@@ -522,6 +609,133 @@ mod tests {
         assert!((view.pixel_scale(viewport, media, bs) - 0.25).abs() < 1e-9);
         view.toggle_actual_size(viewport, media, bs);
         assert!((view.pixel_scale(viewport, media, bs) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn near_actual_fit_can_toggle_to_exact_pixels_in_both_directions() {
+        let viewport = [800., 600.];
+        for media in [[808., 606.], [792., 594.]] {
+            let mut view = ImageView::default();
+            assert!(!view.is_actual_size(viewport, media, 1.));
+            view.toggle_actual_size(viewport, media, 1.);
+            assert!(view.is_actual_size(viewport, media, 1.));
+            assert!((view.pixel_scale(viewport, media, 1.) - 1.).abs() < 1e-12);
+            view.toggle_actual_size(viewport, media, 1.);
+            assert_eq!(view, ImageView::default());
+        }
+    }
+
+    #[test]
+    fn actual_size_and_zoom_steps_reach_icons_and_panoramas_without_changing_video_limits() {
+        let vp = [800., 600.];
+        for (media, dpi, step, edge) in [([32., 32.], 2., -100., 0), ([4000., 40000.], 1., 100., 1)]
+        {
+            let mut view = ImageView::default();
+            let limits = ImageView::photo_zoom_limits(vp, media, dpi);
+            view.toggle_actual_size(vp, media, dpi);
+            assert_eq!(view.zoom, limits[edge]);
+            assert!((view.pixel_scale(vp, media, dpi) - 1.).abs() < 1e-12);
+            view.reset();
+            let pointer = [600., 480.];
+            view.zoom_photo_at(step, pointer, vp, media, dpi);
+            assert_eq!(view.zoom, limits[edge]);
+            assert!(view.is_actual_size(vp, media, dpi));
+            let at_limit = view;
+            view.zoom_photo_at(step, [0., 0.], vp, media, dpi);
+            assert_eq!(view, at_limit);
+            view.zoom_photo_at(-step.signum() * 0.25, pointer, vp, media, dpi);
+            assert!(((view.zoom - at_limit.zoom).abs() - 0.25).abs() < 1e-9);
+
+            let mut video = ImageView::default();
+            video.zoom_at(step, pointer, vp, media);
+            assert_eq!(video.zoom, [-4., 6.][edge]);
+        }
+    }
+
+    #[test]
+    fn double_click_anchors_the_same_source_pixel_from_a_panned_partial_zoom() {
+        let (vp, source, pointer) = ([800., 600.], [3600., 4800.], [550., 375.]);
+        let rotation = OrientationTransform::from_exif_orientation(6);
+        let media = [source[1], source[0]];
+        let mut view = ImageView::default();
+        view.zoom_photo_at(1., [400., 300.], vp, media, 1.5);
+        view.pan_by([60., -30.], vp, media);
+        let source_at_cursor = |v| {
+            PhotoViewportTransform::new(v, rotation)
+                .viewport_to_source_point(vp, source, pointer)
+                .unwrap()
+        };
+        let before = source_at_cursor(view);
+        view.toggle_actual_size_at(Some(pointer), vp, media, 1.5);
+        assert!(view.is_actual_size(vp, media, 1.5));
+        let after = source_at_cursor(view);
+        for axis in 0..2 {
+            assert!((before[axis] - after[axis]).abs() < 1e-9);
+        }
+        view.toggle_actual_size_at(Some(pointer), vp, media, 1.5);
+        assert_eq!(view, ImageView::default());
+    }
+
+    #[test]
+    fn photo_reframes_preserve_scale_and_center_until_the_edge_then_reset_for_new_media() {
+        let (vp, media) = ([800., 600.], [3200., 2400.]);
+        let mut view = ImageView::default();
+        view.zoom_photo_at(1.25, [400., 300.], vp, media, 2.);
+        view.pan_by([125., -75.], vp, media);
+        let scale = view.pixel_scale(vp, media, 2.);
+        let pan = view.pan;
+        for (new_vp, dpi) in [([570., 600.], 2.), ([1100., 750.], 1.5), (vp, 1.)] {
+            view.sync_photo_viewport(new_vp, media, dpi);
+            assert!((view.pixel_scale(new_vp, media, dpi) - scale).abs() < 1e-12);
+            assert_eq!(view.pan, pan);
+            let settled = view;
+            view.sync_photo_viewport(new_vp, media, dpi);
+            assert_eq!(view, settled);
+        }
+        view.sync_photo_viewport([2400., 1800.], media, 2.);
+        assert_eq!(view.pan, [0., 0.]);
+        view.reset();
+        view.sync_photo_viewport(vp, [2400., 3200.], 2.);
+        assert_eq!(view, ImageView::default());
+    }
+
+    #[test]
+    fn reaching_a_zoom_limit_on_resize_does_not_lose_the_requested_magnification() {
+        let (vp, media) = ([1200., 900.], [4800., 3600.]);
+        let mut view = ImageView::default();
+        view.zoom_photo_at(6., [600., 450.], vp, media, 2.);
+        let requested = view.pixel_scale(vp, media, 2.);
+        let small = [600., 450.];
+        view.sync_photo_viewport(small, media, 2.);
+        assert_eq!(view.zoom, MAX_ZOOM);
+        assert!(view.pixel_scale(small, media, 2.) < requested);
+        view.sync_photo_viewport(vp, media, 2.);
+        assert_eq!(view.pixel_scale(vp, media, 2.), requested);
+    }
+
+    #[test]
+    fn actual_size_survives_crossing_fit_and_invalid_layout_until_explicit_reset() {
+        let mut view = ImageView::default();
+        let media = [1600., 1200.];
+        let vp = [800., 600.];
+        view.toggle_actual_size(vp, media, 2.);
+        assert_eq!(view.zoom, 0.);
+        assert!(view.zoomed());
+        for bad_vp in [[0., 0.], [f64::NAN, 600.]] {
+            let previous = view;
+            view.sync_photo_viewport(bad_vp, media, 1.);
+            view.toggle_actual_size(bad_vp, media, 1.);
+            assert_eq!(view, previous);
+        }
+        view.sync_photo_viewport(vp, media, 1.);
+        assert_eq!(view.zoom, 1.);
+        view.sync_photo_viewport(vp, media, 2.);
+        assert_eq!(view.zoom, 0.);
+        view.sync_photo_viewport([1200., 900.], media, 2.);
+        assert!(view.is_actual_size([1200., 900.], media, 2.));
+        view.toggle_actual_size([1200., 900.], media, 2.);
+        view.sync_photo_viewport(vp, media, 1.);
+        assert_eq!(view, ImageView::default());
     }
 
     #[test]

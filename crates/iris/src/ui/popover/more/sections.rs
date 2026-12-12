@@ -224,26 +224,18 @@ pub(super) fn build_overflow_nodes(
                 Some(Icon::Fit),
                 loc.pick("适应窗口", "Fit to Window").into(),
                 m.key_hint("fit_image"),
-                !m.active().image.zoomed(),
+                m.photo_fits_window(),
                 PopoverAction::FitImage,
             ),
-            DockOverflowControl::PhotoActualSize => {
-                let scale_factor = window.scale_factor() as f64;
-                let (viewport, media) = m.image_geometry();
-                let is_actual =
-                    (viewport[0] > 0. && state.video_size.0 > 0 && media[0] > 0. && media[1] > 0.)
-                        .then(|| m.active().image.pixel_scale(viewport, media, scale_factor))
-                        .is_some_and(|s| (s - 1.0).abs() < 0.02);
-                push_menu(
-                    &mut nodes,
-                    "ov-actual".into(),
-                    None,
-                    loc.pick("原始大小 (1:1)", "Actual Size (1:1)").into(),
-                    m.key_hint("toggle_image_size"),
-                    is_actual,
-                    PopoverAction::ToggleImageSize,
-                );
-            }
+            DockOverflowControl::PhotoActualSize => push_menu(
+                &mut nodes,
+                "ov-actual".into(),
+                None,
+                loc.pick("原始大小 (1:1)", "Actual Size (1:1)").into(),
+                m.key_hint("toggle_image_size"),
+                m.photo_at_actual_size(f64::from(window.scale_factor())),
+                PopoverAction::ToggleImageSize,
+            ),
             DockOverflowControl::PhotoRotateCw => push_menu(
                 &mut nodes,
                 "ov-rot".into(),

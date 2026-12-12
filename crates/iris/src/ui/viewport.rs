@@ -27,6 +27,45 @@ use crate::video::VideoSurface;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) struct VideoRect(pub(super) [f64; 4]);
 
+impl VideoRect {
+    fn local_position(self, point: Point<Pixels>) -> [f64; 2] {
+        [
+            f64::from(f32::from(point.x)) - self.0[0],
+            f64::from(f32::from(point.y)) - self.0[1],
+        ]
+    }
+
+    // Native pinch recognizers receive events from the entire window, bypassing
+    // GPUI's hit testing and the controls that stop wheel propagation.
+    fn accepts_photo_pinch(
+        self,
+        point: Point<Pixels>,
+        top_inset: f64,
+        probes: &super::chrome::LayoutProbes,
+    ) -> bool {
+        let [x, y] = self.local_position(point);
+        (0.0..self.0[2]).contains(&x)
+            && (top_inset..self.0[3]).contains(&y)
+            && ![
+                probes.dock_bounds.get(),
+                probes.filmstrip_bounds.get(),
+                probes.info_bounds.get(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|bounds| bounds.contains(&point))
+    }
+}
+
+fn format_photo_zoom(scale: Option<f64>) -> String {
+    match scale {
+        Some(s) if s < 0.01 => "<1%".into(),
+        Some(s) if (s * 100.).round() == 100. && !ImageView::is_actual_scale(s) => "≈100%".into(),
+        Some(s) => format!("{:.0}%", s * 100.),
+        None => "—".into(),
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 struct SurfaceProbeState {
     rect: Option<VideoRect>,
@@ -217,7 +256,63 @@ impl WindowShell {
 
     pub(super) fn image_geometry_ready(&self) -> bool {
         let (viewport, media) = self.image_geometry();
-        viewport[0] > 0. && viewport[1] > 0. && media[0] > 0. && media[1] > 0.
+        viewport
+            .into_iter()
+            .chain(media)
+            .all(|v| v.is_finite() && v > 0.)
+    }
+
+    pub(super) fn photo_backing_scale(&self) -> f64 {
+        // Use the same prepaint sample as the viewport rect while moving between displays.
+        self.active()
+            .scale
+            .get()
+            .unwrap_or_else(|| self.chrome.geometry.last_scale())
+    }
+
+    pub(super) fn photo_pixel_scale(&self, scale_factor: f64) -> Option<f64> {
+        let (viewport, media) = self.image_geometry();
+        let scale = self
+            .active()
+            .image
+            .pixel_scale(viewport, media, scale_factor);
+        (scale.is_finite() && scale > 0.).then_some(scale)
+    }
+
+    pub(super) fn photo_zoom_label(&self, scale_factor: f64) -> String {
+        format_photo_zoom(self.photo_pixel_scale(scale_factor))
+    }
+
+    pub(super) fn photo_fits_window(&self) -> bool {
+        !self.active().image.zoomed()
+    }
+
+    pub(super) fn photo_at_actual_size(&self, scale_factor: f64) -> bool {
+        let (viewport, media) = self.image_geometry();
+        !self.photo_fits_window()
+            && self
+                .active()
+                .image
+                .is_actual_size(viewport, media, scale_factor)
+    }
+
+    pub(super) fn photo_zoom_edges(&self, scale_factor: f64) -> (bool, bool) {
+        let (viewport, media) = self.image_geometry();
+        let [min, max] = ImageView::photo_zoom_limits(viewport, media, scale_factor);
+        let zoom = self.active().image.zoom;
+        (zoom <= min, zoom >= max)
+    }
+
+    pub(super) fn photo_pinch_allowed(&self, point: Point<Pixels>, cx: &App) -> bool {
+        let top = if self.show_minimal_top_bar() || self.show_overlay_titlebar() {
+            f64::from(f32::from(ThemeTokens::of(cx).titlebar_h))
+        } else {
+            0.
+        };
+        self.active()
+            .rect
+            .get()
+            .is_some_and(|rect| rect.accepts_photo_pinch(point, top, &self.chrome.probes))
     }
 
     pub(super) fn image_can_pan(&self) -> bool {
@@ -227,6 +322,16 @@ impl WindowShell {
         }
         let [width, height] = self.active().image.displayed(viewport, media);
         width > viewport[0] + 0.5 || height > viewport[1] + 0.5
+    }
+
+    pub(super) fn apply_image_change(&mut self, previous: ImageView, cx: &mut Context<Self>) {
+        let current = self.active().image;
+        if (current.zoom, current.pan) != (previous.zoom, previous.pan) {
+            self.apply_image_view(cx);
+        } else if previous != current {
+            // Fit and 1:1 can coincide, in which case only the selected control changes.
+            self.notify_ui(cx);
+        }
     }
 
     pub(super) fn apply_image_view(&mut self, cx: &mut Context<Self>) {
@@ -252,17 +357,40 @@ impl WindowShell {
             return;
         }
         let (viewport, media) = self.image_geometry();
-        let rect = self.active().rect.get().map(|r| r.0).unwrap_or([0.; 4]);
         let pt = point
-            .map(|p| {
-                [
-                    f32::from(p.x) as f64 - rect[0],
-                    f32::from(p.y) as f64 - rect[1],
-                ]
-            })
+            .and_then(|p| self.active().rect.get().map(|r| r.local_position(p)))
             .unwrap_or([viewport[0] / 2., viewport[1] / 2.]);
-        self.active_mut().image.zoom_at(delta, pt, viewport, media);
-        self.apply_image_view(cx);
+        let previous = self.active().image;
+        if self.playback_view().kind() == Some(Kind::Photo) {
+            let scale = self.photo_backing_scale();
+            self.active_mut()
+                .image
+                .zoom_photo_at(delta, pt, viewport, media, scale);
+        } else {
+            self.active_mut().image.zoom_at(delta, pt, viewport, media);
+        }
+        self.apply_image_change(previous, cx);
+    }
+
+    pub(super) fn toggle_image_size_at(
+        &mut self,
+        point: Option<Point<Pixels>>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.image_geometry_ready() {
+            return;
+        }
+        let (viewport, media) = self.image_geometry();
+        let pointer = point.and_then(|p| self.active().rect.get().map(|r| r.local_position(p)));
+        let previous = self.active().image;
+        self.active_mut().image.toggle_actual_size_at(
+            pointer,
+            viewport,
+            media,
+            f64::from(window.scale_factor()),
+        );
+        self.apply_image_change(previous, cx);
     }
 
     pub(super) fn input_context(&self) -> InputContext {
@@ -312,7 +440,7 @@ impl WindowShell {
             PointerCommand::OpenPrevMedia => self.step(-1, true, cx),
             PointerCommand::OpenNextMedia => self.step(1, true, cx),
             PointerCommand::ToggleActualAtCursor => {
-                self.toggle_image_size_at(pos, window, cx);
+                self.toggle_image_size_at(Some(pos), window, cx);
             }
             PointerCommand::SeekStep(dir) => {
                 let out = self.app.seek_relative_step(dir >= 0.);
@@ -552,7 +680,15 @@ fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement 
             }
             let weak = model_weak.clone();
             window.on_next_frame(move |w, cx| {
-                let _ = weak.update(cx, |this, cx| this.sync_window_and_viewport(w, cx));
+                let _ = weak.update(cx, |this, cx| {
+                    this.sync_window_and_viewport(w, cx);
+                    // The dock was rendered before this frame's bounds probe.
+                    if (delta.rect_changed || delta.scale_changed)
+                        && this.playback_view().kind() == Some(Kind::Photo)
+                    {
+                        this.notify_ui(cx);
+                    }
+                });
             });
         },
         move |_, _, window, _| {
@@ -963,6 +1099,46 @@ pub(in crate::ui) fn render_viewport(
 #[cfg(test)]
 mod tests {
     use super::{SurfaceProbeState, VideoRect, probe_surface_delta};
+
+    #[test]
+    fn photo_zoom_never_rounds_a_visible_image_to_zero() {
+        assert_eq!(super::format_photo_zoom(None), "—");
+        assert_eq!(super::format_photo_zoom(Some(0.002)), "<1%");
+        assert_eq!(super::format_photo_zoom(Some(0.01)), "1%");
+        assert_eq!(super::format_photo_zoom(Some(0.9901)), "99%");
+        assert_eq!(super::format_photo_zoom(Some(0.998)), "≈100%");
+        assert_eq!(super::format_photo_zoom(Some(1.)), "100%");
+    }
+
+    #[test]
+    fn native_photo_pinch_uses_viewport_coordinates_and_avoids_visible_controls() {
+        use gpui::{Bounds, point, px, size};
+        let rect = VideoRect([260., 36., 800., 600.]);
+        let probes = crate::ui::chrome::LayoutProbes::default();
+        let accepts = |x, y| rect.accepts_photo_pinch(point(px(x), px(y)), 0., &probes);
+        assert_eq!(rect.local_position(point(px(310.), px(80.))), [50., 44.]);
+        assert!(accepts(260., 36.));
+        assert!(!accepts(259., 200.));
+        assert!(!accepts(340., 35.));
+        assert!(!accepts(1060., 200.));
+        assert!(!accepts(400., 636.));
+        assert!(!accepts(f32::NAN, 200.));
+        assert!(!rect.accepts_photo_pinch(point(px(500.), px(60.)), 36., &probes));
+        for slot in [
+            &probes.dock_bounds,
+            &probes.info_bounds,
+            &probes.filmstrip_bounds,
+        ] {
+            slot.set(Some(Bounds::new(
+                point(px(600.), px(500.)),
+                size(px(300.), px(80.)),
+            )));
+            assert!(!accepts(700., 540.));
+            assert!(accepts(500., 540.));
+            probes.reset_frame_anchors();
+            assert!(accepts(700., 540.));
+        }
+    }
 
     #[test]
     fn bounds_probe_reapplies_frame_on_window_size_change_and_deduplicates_steady_frames() {
