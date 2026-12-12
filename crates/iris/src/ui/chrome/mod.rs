@@ -301,6 +301,8 @@ pub(super) fn toolbar_button_probe(
 #[derive(Clone, Default)]
 pub(super) struct LayoutProbes {
     pub(super) progress_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) preview_painted: Rc<Cell<Option<gpui::ImageId>>>,
     pub(super) vol_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) dock_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) sidebar_bottom_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -329,6 +331,8 @@ impl LayoutProbes {
     /// hidden controls (empty-state dock, collapsed popovers, etc.) never leave stale rectangles.
     pub(super) fn reset_frame_anchors(&self) {
         self.progress_bounds.set(None);
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        self.preview_painted.set(None);
         self.vol_bounds.set(None);
         self.dock_bounds.set(None);
         self.sidebar_bottom_bounds.set(None);

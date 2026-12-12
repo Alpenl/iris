@@ -707,6 +707,8 @@ fn render_timeline_impl(
                     )
                 });
             let content = if let Some((image, card_w, card_h)) = preview_card {
+                #[cfg(any(debug_assertions, feature = "devtools"))]
+                let image_id = image.id;
                 let thumb_box = div()
                     .w(px(card_w.min(box_w)))
                     .h(px(card_h))
@@ -720,6 +722,16 @@ fn render_timeline_impl(
                             .size_full()
                             .object_fit(gpui::ObjectFit::Contain),
                     );
+                #[cfg(any(debug_assertions, feature = "devtools"))]
+                let thumb_box = {
+                    let painted = m.chrome.probes.preview_painted.clone();
+                    thumb_box.relative().child(
+                        canvas(|_, _, _| (), move |_, _, _, _| painted.set(Some(image_id)))
+                            .absolute()
+                            .inset_0()
+                            .size_full(),
+                    )
+                };
                 let col = div().max_w(px(box_w)).flex().flex_col().gap(px(4.));
                 let col = match align {
                     BubbleAlign::Start => col.items_start(),

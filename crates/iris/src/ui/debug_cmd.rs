@@ -428,6 +428,11 @@ impl WindowShell {
             "interaction" => {
                 // Do not dump media paths, clipboard data or user-entered text.
                 let (epoch, buckets, thumbnails) = self.video_preview.debug_cache_state();
+                let painted = self.chrome.probes.preview_painted.get().and_then(|id| {
+                    self.video_preview
+                        .debug_hover_bucket(id)
+                        .map(|sec| format!("{{\"bucket\":{sec},\"id\":{}}}", id.0))
+                });
                 let wb = self.app.workbench();
                 eprintln!(
                     concat!(
@@ -435,7 +440,8 @@ impl WindowShell {
                         "\"palette_open\":{},\"palette_focus\":{},\"query_chars\":{},",
                         "\"pause_dispatches\":{},\"privacy\":{},\"save_pending\":{},",
                         "\"write_blocked\":{},\"preview_epoch\":{},\"hover_buckets\":{:?},",
-                        "\"video_thumbnails\":{},\"photo_thumbnails\":{},\"timeline\":{}}}"
+                        "\"video_thumbnails\":{},\"photo_thumbnails\":{},",
+                        "\"painted_preview\":{},\"timeline\":{}}}"
                     ),
                     self.window_id,
                     self.focus.is_focused(window),
@@ -450,6 +456,7 @@ impl WindowShell {
                     buckets,
                     thumbnails,
                     self.catalog_ui.thumbs.len(),
+                    painted.as_deref().unwrap_or("null"),
                     json_bounds(self.chrome.probes.progress_bounds.get()),
                 );
             }

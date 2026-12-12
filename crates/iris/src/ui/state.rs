@@ -899,6 +899,13 @@ impl VideoPreviewUiState {
         (self.clear_epoch, buckets, self.thumb_images.len())
     }
 
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) fn debug_hover_bucket(&self, id: gpui::ImageId) -> Option<u32> {
+        self.hover_images
+            .iter()
+            .find_map(|(bucket, (_, img))| (img.id == id).then_some(*bucket))
+    }
+
     pub(in crate::ui) fn defer_thumbnails(&self, paths: Vec<PathBuf>) -> PendingVideoThumbnails {
         PendingVideoThumbnails {
             paths,
