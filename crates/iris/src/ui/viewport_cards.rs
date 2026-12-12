@@ -16,7 +16,7 @@ use iris_core::player::format_time;
 use super::WindowShell;
 use super::actions::{OpenCommandPalette, OpenFile, OpenFolder};
 use super::kit::{badge_pill, bordered_button, ellipsis_text, hstack, icon};
-use super::state::{BrowsePage, BuiltinDialog};
+use super::state::{BrowsePage, BuiltinDialog, SettingsTab};
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
@@ -604,6 +604,11 @@ pub(super) fn render_empty_state(
                                             let uri = item.uri;
                                             let stored_title = item.title;
                                             let label = item.display_name;
+                                            let setup = match &uri {
+                                                MediaUri::Plugin { plugin_id, .. } => m.plugins().source_setup_action(plugin_id),
+                                                _ => None,
+                                            };
+                                            let uri_remove = uri.clone();
                                             let (glyph, badge, remote) = match &uri {
                                                 MediaUri::Local(p) => {
                                                     let g = match library::kind_of(p) {
@@ -649,12 +654,28 @@ pub(super) fn render_empty_state(
                                                     t,
                                                 ))
                                                 .child(ellipsis_text(label).flex_1())
-                                                .when_some(badge, |r, b| {
+                                                .when_some(setup.map(SharedString::from).or(badge), |r, b| {
                                                     r.child(badge_pill(b, false, t, cx))
                                                 })
+                                                .when(setup.is_some(), |row| row
+                                                    .tooltip(super::kit::tip(loc.pick("管理插件", "Manage plugins"), None))
+                                                    .child(super::kit::list_row::row_action_icon(("recent-remove", i), Icon::Close, false, true, t)
+                                                        .tooltip(super::kit::tip(loc.pick("从最近播放移除", "Remove from Recent"), None))
+                                                        .on_click(model_listener(model, move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            if this.app.remove_recent(&uri_remove) {
+                                                                let wid = this.window_id;
+                                                                cx.defer(move |cx| super::window_manager::WindowManager::broadcast_store_sync(wid, cx));
+                                                                this.notify_ui(cx);
+                                                            }
+                                                        }))))
                                                 .on_click(model_listener(
                                                     model,
-                                                    move |this, _, _, cx| {
+                                                    move |this, _, w, cx| {
+                                                        if setup.is_some() {
+                                                            this.open_settings_tab(Some(SettingsTab::Plugins), Some(w), cx);
+                                                            return;
+                                                        }
                                                         this.open_media_uri(
                                                             &uri,
                                                             stored_title.clone(),

@@ -1937,7 +1937,7 @@ mod tests {
         fb.toast_for_media = true;
         fb.set_toast("Settings saved".into(), false);
         fb.dismiss_media_toast();
-        assert_eq!(fb.toast.as_deref(), Some("Settings saved"));
+        assert_eq!(fb.toast, Some("Settings saved".into()));
 
         // Toast supersedes OSD while active, and stale toast seq cannot clear newer toast.
         let t1 = fb.set_toast("Saved".into(), false);

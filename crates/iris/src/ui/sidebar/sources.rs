@@ -718,6 +718,10 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
             let progress = item.progress_ratio;
             let is_current = cur_uri.as_ref() == Some(&uri);
             let is_hovered = hovered_ix == Some(i);
+            let setup = match &uri {
+                MediaUri::Plugin { plugin_id, .. } => m.plugins().source_setup_action(plugin_id),
+                _ => None,
+            };
             let (glyph, kind, badge, remote) = match &uri {
                 MediaUri::Local(p) => {
                     let k = library::kind_of(p);
@@ -736,7 +740,7 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                 } => (
                     m.plugin_source_icon(plugin_id, source_id),
                     Some(Kind::Video),
-                    Some(m.plugin_source_badge(plugin_id, source_id)),
+                    Some(setup.map(SharedString::from).unwrap_or_else(|| m.plugin_source_badge(plugin_id, source_id))),
                     true,
                 ),
                 MediaUri::HttpUrl(_) => (Icon::Link, Some(Kind::Video), Some("URL".into()), true),
@@ -925,8 +929,13 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                         this.notify_ui(cx);
                     }),
                 )
-                .on_click(model_listener(model, move |this, _, _, cx| {
+                .when(setup.is_some(), |row| row.tooltip(tip(loc.pick("管理插件", "Manage plugins"), None)))
+                .on_click(model_listener(model, move |this, _, w, cx| {
                     this.catalog_ui.hovered_recent_row = None;
+                    if setup.is_some() {
+                        this.open_settings_tab(Some(SettingsTab::Plugins), Some(w), cx);
+                        return;
+                    }
                     let wid = this.window_id;
                     let target_uri = uri.clone();
                     let target_title = stored_title.clone();

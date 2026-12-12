@@ -27,6 +27,22 @@ pub enum PluginPlaylistStep {
 }
 
 impl PluginController {
+    /// Offer a settings action only for a known installation problem. A disconnected
+    /// host or a plugin still attaching should not send users to reinstall it.
+    pub fn source_setup_action(&self, plugin_id: &str) -> Option<&'static str> {
+        if !self.window.is_connected() {
+            return None;
+        }
+        match self.list().iter().find(|info| info.id == plugin_id) {
+            None => Some(self.locale.pick("安装插件", "Install plugin")),
+            Some(info) if !info.enabled => Some(self.locale.pick("启用插件", "Enable plugin")),
+            Some(info) if matches!(info.status, iris_plugin_host::PluginStatus::Failed(_)) => {
+                Some(self.locale.pick("检查插件", "Check plugin"))
+            }
+            _ => None,
+        }
+    }
+
     pub fn handle_source_error(
         &mut self,
         active_source: &mut ActiveSource,
@@ -245,6 +261,14 @@ impl PluginController {
                 .precheck_capability(plugin_id, Capability::MediaSource)
         };
         if let Err(error) = precheck {
+            if error != ErrorCode::InvalidArgument
+                && let Some(action) = self.source_setup_action(plugin_id)
+            {
+                let name = self.display_name(plugin_id);
+                let settings = self.locale.pick("设置 → 插件", "Settings → Plugins");
+                out.push_toast(format!("{action} · {name} · {settings}"), true);
+                return out;
+            }
             log::warn!("resolve precheck rejected for {plugin_id}: {error:?}");
             let prefix = self
                 .locale

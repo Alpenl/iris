@@ -2644,6 +2644,25 @@ fn unified_playback_modes_cycle_toggle_loop_queue_stop_after_current_and_snapsho
 }
 
 #[test]
+fn missing_source_suggests_install_without_interrupting_playback() {
+    let dir = TempAppDir::new("recent-source");
+    let (mut app, _, _, media) = build_test_app_model(&dir, Default::default());
+    let pid = "example.uninstalled";
+    let action = app.plugins().source_setup_action(pid).unwrap();
+    assert!(matches!(action, "安装插件" | "Install plugin"));
+    let out = app.resolve_plugin_entry(pid, "videos", "a", None, None, Instant::now());
+    assert!(out.effects.iter().any(|effect| matches!(effect,
+        crate::plugins::PluginSideEffect::ShowToast { message, is_error: true } if message.contains(action) && message.contains(pid)
+    )));
+    assert!(!app.has_media_load_pending());
+    assert_eq!(
+        app.playback.session().current_media_uri(),
+        Some(MediaUri::Local(media))
+    );
+    app.shutdown_plugins();
+}
+
+#[test]
 fn privacy_round_trip_restores_queue_and_fences_late_work_and_progress() {
     let dir = TempAppDir::new("privacy-round-trip");
     let (mut app, _, store, media) = build_test_app_model(&dir, Default::default());
