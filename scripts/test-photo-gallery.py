@@ -142,7 +142,10 @@ def exercise(s, photos):
     key(s, "home")
     settled(cursor=0)
     key(s, "escape")
-    wait(read, lambda g: not g["open"] and g["filmstrip"], "filmstrip restored")
+    wait(read, lambda g: not g["open"], "gallery closed")
+    UI["reveal_dock"](s)
+    wait(read, lambda g: g["filmstrip"], "filmstrip restored")
+    check("filmstrip=true" in s.query_ui_line(), "gallery changed the filmstrip preference")
     return observations
 
 
