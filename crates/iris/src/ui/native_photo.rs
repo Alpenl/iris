@@ -229,6 +229,13 @@ impl NativePhotos {
     }
 
     pub(super) fn request(&self, path: &Path) -> PhotoRequest {
+        // Windows canonicalize() may have supplied a verbatim prefix that
+        // prepare() removes. Use the catalog's I/O-free URI rules for lookup,
+        // retaining literal and long paths. The worker still checks FileVersion.
+        #[cfg(windows)]
+        let key = iris_core::media_uri::MediaUri::from(path);
+        #[cfg(windows)]
+        let path = key.as_local_path().unwrap_or(path);
         let cached = self
             .cached
             .iter()

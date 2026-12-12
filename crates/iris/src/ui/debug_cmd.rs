@@ -515,7 +515,8 @@ impl WindowShell {
                 let matches = path.is_absolute()
                     && !self.settings().privacy_mode
                     && self.photo_ready()
-                    && self.playback_view().current() == Some(path);
+                    && self.playback_view().current_media_uri()
+                        == Some(iris_core::media_uri::MediaUri::from(path));
                 eprintln!("[iris/control] photo-path-matches {matches}");
             }
             "interaction" => {
