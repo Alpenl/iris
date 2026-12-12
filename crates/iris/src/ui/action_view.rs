@@ -61,11 +61,12 @@ impl WindowShell {
         }
         let loc = self.ui_locale();
         if !self.playback_view().may_share_current_identity() {
-            self.show_toast(
+            self.show_media_toast(
                 loc.pick(
                     "此链接仅用于本次播放，无法收藏",
                     "This session-only link cannot be favorited",
                 ),
+                false,
                 cx,
             );
             return;
@@ -80,12 +81,13 @@ impl WindowShell {
         let wid = self.window_id;
         cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
         self.notify_ui(cx);
-        self.show_toast(
+        self.show_media_toast(
             if added {
                 loc.pick("已收藏", "Added to Favorites")
             } else {
                 loc.pick("已取消收藏", "Removed from Favorites")
             },
+            false,
             cx,
         );
     }
