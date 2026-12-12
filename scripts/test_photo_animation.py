@@ -83,6 +83,23 @@ class Animation(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify(data)
 
+    def test_loading_cover_is_a_transient_only_and_cannot_replace_a_pixel_witness(self):
+        verify = CHECKS["verify_observations"]
+        data = observations()
+        cover = [[14, 15, 17]] * 2
+        rows = data["samples"]["still.png"]
+        rows.insert(0, dict(frame=0, paused=False, ms=28, rgb=cover))
+        rows.insert(0, dict(frame=0, paused=False, ms=11, rgb=[[255, 0, 0]] * 2))
+        verify(data)
+        for i, pixels in ((1, [[0, 0, 0]] * 2), (1, [[14, 15, 17], [255, 0, 0]]),
+                          (1, [[14.0, 15, 17]] * 2), (2, cover), (3, cover)):
+            with self.subTest(i=i, pixels=pixels), patch.dict(rows[i], rgb=pixels), self.assertRaises(ValueError):
+                verify(data)
+        rows[2]["ms"] += CHECKS["PRESENTATION_LIMIT_MS"]
+        rows[3]["ms"] += CHECKS["PRESENTATION_LIMIT_MS"]
+        with self.assertRaises(ValueError):
+            verify(data)
+
     def test_receipt_needs_pixels_pause_loop_and_fresh_stills(self):
         verify = CHECKS["verify_observations"]
         original = observations()

@@ -24,7 +24,7 @@ check, interaction, key, reply, wait = (UI[k] for k in ("check", "interaction", 
 
 # Independent oracle. Each pair is the left and right side of the visible image.
 COLORS = {"R": (255, 0, 0), "G": (0, 255, 0), "B": (0, 0, 255),
-          "M": (255, 0, 255), "Y": (255, 255, 0), "O": (127, 128, 0)}
+          "M": (255, 0, 255), "Y": (255, 255, 0), "O": (127, 128, 0), "C": (14, 15, 17)}
 LAYOUTS = {
     "motion.gif": ("RR", "GG", "GG", "BB", "RR"),
     "motion.apng": ("RR", "GG", "GG", "BB", "RR"),
@@ -40,14 +40,24 @@ OUTGOING = {"still.png": "RR", "still.webp": "MM"}
 PRESENTATION_LIMIT_MS = 1000
 
 
-def verify_pixels(pixels, layout, name):
+def verify_pixels(pixels, layout, name, *, tolerance=72):
     if not isinstance(pixels, list) or len(pixels) != 2:
         raise ValueError(f"missing pixels for {name}")
     for rgb, expected in zip(pixels, layout, strict=True):
         if (not isinstance(rgb, list) or len(rgb) != 3
                 or not all(type(v) is int and 0 <= v <= 255 for v in rgb)
-                or math.dist(rgb, COLORS[expected]) > 72):
+                or math.dist(rgb, COLORS[expected]) > tolerance):
             raise ValueError(f"wrong pixels for {name}, expected {layout}, got {pixels}")
+
+
+def verify_outgoing(pixels, name):
+    # The compositor may still show the default theme's opaque #0E0F11
+    # loading cover after GPUI submits the new scene. Neither that cover
+    # nor the previous image counts as a presented still.
+    try:
+        verify_pixels(pixels, OUTGOING[name], "outgoing surface")
+    except ValueError:
+        verify_pixels(pixels, "CC", "loading cover", tolerance=2)
 
 
 PHASES = ("pause", "private", "public", "playing", "missing", "continued",
@@ -101,7 +111,7 @@ def verify_observations(data):
             sequence = (1, 2, 2, 3, 4)
         else:
             sequence = (0,) * len(rows)
-            layouts = (OUTGOING[name],) * (len(rows) - 2) + layouts
+            layouts = (None,) * (len(rows) - 2) + layouts
         previous = -1
         for row, index, layout in zip(rows, sequence, layouts, strict=True):
             if (not isinstance(row, dict) or set(row) != {"frame", "paused", "ms", "rgb"}
@@ -110,7 +120,10 @@ def verify_observations(data):
                     or type(row["ms"]) is not int or not previous < row["ms"] <= 60_000):
                 raise ValueError(f"wrong playback state for {name}")
             previous = row["ms"]
-            verify_pixels(row["rgb"], layout, f"{name} frame {index}")
+            if layout is None:
+                verify_outgoing(row["rgb"], name)
+            else:
+                verify_pixels(row["rgb"], layout, f"{name} frame {index}")
         start = 1 if name in MOTION else len(rows) - 2
         if name in STILLS and rows[start]["ms"] > PRESENTATION_LIMIT_MS:
             raise ValueError(f"late still after media load for {name}")
@@ -244,7 +257,7 @@ def observe(s, path, foreground):
             try:
                 verify_pixels(row["rgb"], LAYOUTS[path.name][0], path.name)
             except ValueError:
-                verify_pixels(row["rgb"], OUTGOING[path.name], "outgoing surface")
+                verify_outgoing(row["rgb"], path.name)
                 return False
             return True
 
