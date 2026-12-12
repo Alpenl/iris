@@ -176,7 +176,33 @@ impl QueueStore {
             self.order = next_order;
             return Ok(false);
         };
-        write_persisted_queue(path, &next_items, next_order)?;
+        // Windows have independent live queues but one restart file. Apply only
+        // this window's changes to the latest disk state under the writer lock.
+        let _lock =
+            fs_util::lock_file(&path.with_extension("lock")).map_err(|_| QueueStoreError::Io)?;
+        let (disk, disk_order) = match read_queue_file(path) {
+            Ok(existing) => existing.unwrap_or_default(),
+            Err(err) => {
+                self.write_blocked = true;
+                return Err(err);
+            }
+        };
+        let order = if next_order == self.order {
+            disk_order
+        } else {
+            next_order
+        };
+        if disk == self.items {
+            write_persisted_queue(path, &next_items, order)?;
+        } else {
+            let merged = merge_window_edits(&self.items, &next_items, disk);
+            if merged.len() > MAX_QUEUE_ITEMS {
+                return Err(QueueStoreError::QuotaExceeded);
+            }
+            write_persisted_queue(path, &merged, order)?;
+        }
+        // Keep the local baseline. Otherwise the next local edit would look like
+        // an explicit deletion of everything added by a sibling.
         self.items = next_items;
         self.order = next_order;
         Ok(true)
@@ -250,6 +276,49 @@ fn validate_persisted_queue(
         }
     }
     Ok((items, persisted.order))
+}
+
+fn merge_window_edits(
+    base: &[QueueItem],
+    local: &[QueueItem],
+    mut disk: Vec<QueueItem>,
+) -> Vec<QueueItem> {
+    let previous: HashSet<_> = base.iter().map(|item| &item.uri).collect();
+    let present: HashSet<_> = disk.iter().map(|item| &item.uri).collect();
+    if let Some(appended) = local.strip_prefix(base) {
+        // An append or playback-mode change should not undo a sibling's reorder.
+        let additions: Vec<_> = appended
+            .iter()
+            .filter(|item| !present.contains(&item.uri))
+            .cloned()
+            .collect();
+        disk.extend(additions);
+        return disk;
+    }
+
+    let selected: HashSet<_> = local.iter().map(|item| &item.uri).collect();
+    if base
+        .iter()
+        .filter(|item| selected.contains(&item.uri))
+        .eq(local)
+    {
+        // A pure deletion has no say in the order chosen by another window.
+        disk.retain(|item| !previous.contains(&item.uri) || selected.contains(&item.uri));
+        return disk;
+    }
+
+    // Respect local moves without resurrecting a sibling's deletions or
+    // dropping items this window has never seen.
+    let mut merged: Vec<_> = local
+        .iter()
+        .filter(|item| !previous.contains(&item.uri) || present.contains(&item.uri))
+        .cloned()
+        .collect();
+    merged.extend(
+        disk.into_iter()
+            .filter(|item| !previous.contains(&item.uri) && !selected.contains(&item.uri)),
+    );
+    merged
 }
 
 fn write_persisted_queue(
@@ -411,6 +480,55 @@ mod tests {
         assert_eq!(restored.get(1).map(|i| &i.uri), Some(&public_http));
         assert_eq!(restored.get(2).map(|i| &i.uri), Some(&plugin_uri));
         assert_eq!(restored.get(2).map(|i| i.kind), Some(Kind::Audio));
+    }
+
+    #[test]
+    fn sibling_edits_preserve_additions_deletions_and_order_and_recheck_corruption() {
+        let dir = TestDir::new("queue-windows");
+        let path = dir.join("queue.json");
+        let item = |title: &str| {
+            QueueItem::new(
+                MediaUri::HttpUrl(format!("https://example.com/{title}.mp4")),
+                title,
+                Kind::Video,
+            )
+        };
+        let mut first = QueueStore::load_from(&path);
+        let mut a = PlayQueue::new();
+        a.push(item("old"));
+        first.sync_from_queue(&a).unwrap();
+        let mut second = QueueStore::load_from(&path);
+        let mut b = second.to_play_queue();
+        a.clear();
+        a.push(item("a"));
+        a.set_order(QueueOrder::RepeatAll);
+        first.sync_from_queue(&a).unwrap();
+        b.push(item("b"));
+        second.sync_from_queue(&b).unwrap();
+        let saved = QueueStore::load_from(&path);
+        assert_eq!(saved.items(), &[item("a"), item("b")]);
+        assert_eq!(saved.order(), QueueOrder::RepeatAll);
+        a.push(item("c"));
+        first.sync_from_queue(&a).unwrap();
+        assert_eq!(
+            QueueStore::load_from(&path).items(),
+            &[item("a"), item("b"), item("c")]
+        );
+        let mut third = QueueStore::load_from(&path);
+        let mut c = third.to_play_queue();
+        assert!(c.move_item(2, 0));
+        third.sync_from_queue(&c).unwrap();
+        b.clear();
+        second.sync_from_queue(&b).unwrap();
+        assert_eq!(
+            QueueStore::load_from(&path).items(),
+            &[item("c"), item("a")]
+        );
+        std::fs::write(&path, b"invalid").unwrap();
+        a.clear();
+        assert!(first.sync_from_queue(&a).is_err());
+        assert!(first.is_write_blocked());
+        assert_eq!(std::fs::read(&path).unwrap(), b"invalid");
     }
 
     #[test]
