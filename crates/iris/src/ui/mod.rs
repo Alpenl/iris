@@ -228,7 +228,6 @@ impl WindowShell {
         window.on_window_should_close(cx, move |window, cx| {
             let _ = weak_for_close.update(cx, |this, cx| {
                 this.snapshot_window_state(window, cx);
-                this.clear_all_inline_svgs(Some(window), cx);
                 this.shutdown_with_persist(true);
             });
             WindowManager::on_window_closed(window_id, cx);
@@ -799,11 +798,10 @@ impl WindowShell {
         self.sync_viewport_effects(cx);
     }
 
-    /// Captures final window geometry/mode, drops per-window SVG textures, runs graceful
+    /// Captures final window geometry/mode, runs graceful
     /// shutdown, unregisters from `WindowManager`, and closes only this window.
     pub(super) fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.snapshot_window_state(window, cx);
-        self.clear_all_inline_svgs(Some(window), cx);
         self.shutdown_with_persist(true);
         let wid = self.window_id;
         cx.defer(move |cx| WindowManager::on_window_closed(wid, cx));
@@ -943,6 +941,7 @@ impl WindowShell {
         }
         self.catalog_ui.store_flush.take();
         self.video_preview.shutdown();
+        self.plugin_ui.inline_svgs.clear_all();
         let window_state_to_save =
             persist_settings.then(|| self.chrome.geometry.shutdown_snapshot());
         let sleep_preventer = &mut self.sleep_preventer;
@@ -970,7 +969,7 @@ impl Drop for WindowShell {
 
 pub(crate) struct IrisWindow {
     model: Entity<WindowShell>,
-    presented_previews: state::PresentedPreviews,
+    presented_images: state::PresentedImages,
     last_window_title: String,
     last_window_dark: Option<bool>,
     last_macos_traffic_lights: Option<(bool, bool, f32, u64)>,
@@ -1026,7 +1025,7 @@ impl IrisWindow {
         });
         Self {
             model,
-            presented_previews: state::PresentedPreviews::default(),
+            presented_images: state::PresentedImages::default(),
             last_window_title: "Iris".to_string(),
             last_window_dark: None,
             last_macos_traffic_lights: None,
@@ -1154,16 +1153,18 @@ pub(super) fn fields_match_query_tokens(tokens: &[String], fields: &[&str]) -> b
 impl Render for IrisWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let shell = self.model.read(cx);
-        let retired = self
-            .presented_previews
-            .take_retired(&shell.video_preview, &shell.catalog_ui.thumbs);
+        let retired = self.presented_images.take_retired(
+            &shell.video_preview,
+            &shell.catalog_ui.thumbs,
+            &shell.plugin_ui.inline_svgs,
+        );
         if !retired.is_empty() {
             // Schedule from the replacement render. An eviction callback can
             // run before GPUI has stopped replaying the previous scene.
             window.on_next_frame(move |window, _| {
                 for image in retired {
                     if let Err(err) = window.drop_image(image) {
-                        log::warn!("could not retire preview texture: {err:#}");
+                        log::warn!("could not retire image texture: {err:#}");
                     }
                 }
             });

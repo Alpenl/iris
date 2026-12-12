@@ -1092,18 +1092,19 @@ impl VideoPreviewUiState {
 /// caches evict it. Keep one per ID in this window, including shared fallback
 /// images. Replaying a retired ID or dropping it twice is unsafe on GPUI 0.2.2.
 #[derive(Default)]
-pub(super) struct PresentedPreviews {
-    ticks: (u64, u64),
+pub(super) struct PresentedImages {
+    ticks: (u64, u64, u64),
     images: HashMap<gpui::ImageId, Arc<RenderImage>>,
 }
 
-impl PresentedPreviews {
+impl PresentedImages {
     pub(super) fn take_retired(
         &mut self,
         video: &VideoPreviewUiState,
         photos: &ThumbCache,
+        svgs: &super::plugin_ui::InlineSvgCache,
     ) -> Vec<Arc<RenderImage>> {
-        let ticks = (video.tick, photos.tick);
+        let ticks = (video.tick, photos.tick, svgs.image_revision());
         if self.ticks == ticks {
             return Vec::new();
         }
@@ -1114,8 +1115,9 @@ impl PresentedPreviews {
             .chain(video.thumb_images.values())
             .chain(photos.entries.values())
             .map(|(_, img)| img)
-            .chain(video.hover_latest.iter());
-        let mut next = HashMap::new();
+            .chain(video.hover_latest.iter())
+            .chain(svgs.images());
+        let mut next = HashMap::with_capacity(self.images.len());
         for image in live {
             next.entry(image.id).or_insert_with(|| {
                 self.images
@@ -1153,8 +1155,9 @@ mod tests {
         let make = || crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
         let mut photos = ThumbCache::default();
         let mut video = VideoPreviewUiState::default();
-        let mut first = super::PresentedPreviews::default();
-        let mut second = super::PresentedPreviews::default();
+        let svgs = Default::default();
+        let mut first = super::PresentedImages::default();
+        let mut second = super::PresentedImages::default();
         let path = PathBuf::from("clip.mp4");
         let image = make();
         let shared = image.id;
@@ -1164,33 +1167,34 @@ mod tests {
         photos.enqueue_window(vec![path.clone()]);
         let (generation, job) = photos.pop_next_batch().pop().unwrap();
         photos.finish(generation, job, Some(image));
-        assert!(first.take_retired(&video, &photos).is_empty());
-        assert!(second.take_retired(&video, &photos).is_empty());
+        assert!(first.take_retired(&video, &photos, &svgs).is_empty());
+        assert!(second.take_retired(&video, &photos, &svgs).is_empty());
         assert_eq!(first.images.len(), 1);
 
         let replacement = make();
         let replaced_id = replacement.id;
         video.insert_hover_image(4, replacement);
-        assert!(first.take_retired(&video, &photos).is_empty());
+        assert!(first.take_retired(&video, &photos, &svgs).is_empty());
         video.prepare_hover_request(&PathBuf::from("new.mp4"), 0);
-        let retired = first.take_retired(&video, &photos);
+        let retired = first.take_retired(&video, &photos, &svgs);
         assert_eq!(retired.len(), 1);
         assert_eq!(retired[0].id, replaced_id);
         video.clear_caches();
-        assert!(first.take_retired(&video, &photos).is_empty());
+        assert!(first.take_retired(&video, &photos, &svgs).is_empty());
         photos.clear();
         for window in [&mut first, &mut second] {
-            let retired = window.take_retired(&video, &photos);
+            let retired = window.take_retired(&video, &photos, &svgs);
             assert_eq!(retired.len(), 1);
             assert_eq!(retired[0].id, shared);
-            assert!(window.take_retired(&video, &photos).is_empty());
+            assert!(window.take_retired(&video, &photos, &svgs).is_empty());
         }
     }
 
     #[test]
     fn preview_lru_eviction_retires_the_oldest_unreferenced_image() {
         let make = || crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
-        let mut window = super::PresentedPreviews::default();
+        let svgs = Default::default();
+        let mut window = super::PresentedImages::default();
         let mut video = VideoPreviewUiState::default();
         let photos = ThumbCache::default();
         let path = PathBuf::from("movie.mp4");
@@ -1200,17 +1204,17 @@ mod tests {
         }
         let oldest = video.cached_hover(&path, 0).unwrap();
         let next = video.cached_hover(&path, 1).unwrap();
-        assert!(window.take_retired(&video, &photos).is_empty());
+        assert!(window.take_retired(&video, &photos, &svgs).is_empty());
         video.prepare_hover_request(&path, 0);
         assert_eq!(video.cached_hover(&path, 999).unwrap().id, oldest.id);
         video.insert_hover_image(999, make());
-        let retired = window.take_retired(&video, &photos);
+        let retired = window.take_retired(&video, &photos, &svgs);
         assert_eq!(retired.len(), 1);
         assert_eq!(retired[0].id, next.id);
         assert!(window.images.contains_key(&oldest.id));
         video.clear_hover();
         assert_eq!(
-            window.take_retired(&video, &photos).len(),
+            window.take_retired(&video, &photos, &svgs).len(),
             super::MAX_HOVER_CACHE
         );
         assert!(window.images.is_empty());

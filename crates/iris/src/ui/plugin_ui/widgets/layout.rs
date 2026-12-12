@@ -1028,7 +1028,7 @@ mod tests {
         let img = Arc::new(gpui::RenderImage::new([image::Frame::new(
             image::RgbaImage::new(1, 1),
         )]));
-        let (stored, _) = cache.finish_raster(key, g, Some((img, 4)), true);
+        let stored = cache.finish_raster(key, g, Some((img, 4)), true);
         assert!(stored);
         assert!(matches!(
             cache.lookup("demo.p", valid.trim(), 200, 200),

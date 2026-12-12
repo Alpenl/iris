@@ -649,7 +649,7 @@ impl WindowShell {
                 if plugin_id.is_empty() {
                     eprintln!("[iris/control] plugin_reload failed: missing plugin_id");
                 } else {
-                    self.evict_plugin_inline_svgs(plugin_id, Some(window), cx);
+                    self.plugin_ui.inline_svgs.evict_owner(plugin_id);
                     let (res, out) = self.app.plugin_dev_reload(plugin_id, path);
                     self.apply_plugin_outcome(out, Some(window), cx);
                     match res {

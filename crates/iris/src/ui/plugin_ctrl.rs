@@ -449,7 +449,7 @@ impl WindowShell {
                 }
                 PluginSideEffect::ClearOwnerGlyphs(owner) => {
                     self.plugin_ui.glyphs.clear_owner(&owner);
-                    self.evict_plugin_inline_svgs(&owner, window.as_deref_mut(), cx);
+                    self.plugin_ui.inline_svgs.evict_owner(&owner);
                 }
                 PluginSideEffect::ClearAllGlyphs => {
                     self.plugin_ui.glyphs.clear();
@@ -492,7 +492,7 @@ impl WindowShell {
             || outcome.dirty_slots.modal
             || d.modal_changed
         {
-            self.prune_inline_svgs(window.as_deref_mut(), cx);
+            self.prune_inline_svgs();
         }
         if workspace_dirty {
             self.broadcast_workspace_changed_now(window.as_deref_mut(), cx);
@@ -843,14 +843,9 @@ impl WindowShell {
         self.apply_plugin_outcome(out, Some(window), cx);
     }
 
-    pub(super) fn clear_plugin_sidebar_runtime(
-        &mut self,
-        id: &str,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn clear_plugin_sidebar_runtime(&mut self, id: &str) {
         self.text_inputs.clear_plugin_sidebar_fields(id);
-        self.evict_plugin_inline_svgs(id, window, cx);
+        self.plugin_ui.inline_svgs.evict_owner(id);
         if self
             .catalog_ui
             .inline_form
@@ -881,7 +876,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         if !enabled {
-            self.clear_plugin_sidebar_runtime(id, None, cx);
+            self.clear_plugin_sidebar_runtime(id);
         }
         let (out, wb) = self.app.toggle_plugin_enabled(id, enabled, Instant::now());
         self.apply_plugin_outcome(out, None, cx);
@@ -907,7 +902,7 @@ impl WindowShell {
             self.apply_plugin_outcome(out, None, cx);
             return;
         }
-        self.clear_plugin_sidebar_runtime(id, None, cx);
+        self.clear_plugin_sidebar_runtime(id);
         if self.overlays.plugin_detail.as_deref() == Some(id) {
             self.overlays.plugin_detail = None;
         }
@@ -929,7 +924,7 @@ impl WindowShell {
     pub(super) fn reload_plugins(&mut self, cx: &mut Context<Self>) {
         let (enabled_ids, out) = self.app.reload_plugins(Instant::now());
         self.plugin_ui.active_slider_drag = None;
-        self.clear_all_inline_svgs(None, cx);
+        self.plugin_ui.inline_svgs.clear_all();
         self.apply_plugin_outcome(out, None, cx);
         self.reconcile_plugin_presets(None, cx);
         self.text_inputs
@@ -966,10 +961,10 @@ impl WindowShell {
     ) {
         match event {
             PluginLifecycleBroadcast::Disabled(pid) => {
-                self.clear_plugin_sidebar_runtime(pid, Some(window), cx);
+                self.clear_plugin_sidebar_runtime(pid);
             }
             PluginLifecycleBroadcast::Uninstalled(pid) => {
-                self.clear_plugin_sidebar_runtime(pid, Some(window), cx);
+                self.clear_plugin_sidebar_runtime(pid);
                 if self.overlays.plugin_detail.as_deref() == Some(pid.as_str()) {
                     self.overlays.plugin_detail = None;
                     self.overlays.reset_settings_scroll();
@@ -977,13 +972,13 @@ impl WindowShell {
             }
             PluginLifecycleBroadcast::Reloaded(enabled_ids) => {
                 self.plugin_ui.active_slider_drag = None;
-                self.clear_all_inline_svgs(Some(window), cx);
+                self.plugin_ui.inline_svgs.clear_all();
                 self.text_inputs
                     .retain_enabled_sidebar_fields(|pid| enabled_ids.iter().any(|id| id == pid));
             }
             PluginLifecycleBroadcast::ResetAppearance(cleared_ids) => {
                 for pid in cleared_ids {
-                    self.clear_plugin_sidebar_runtime(pid, Some(window), cx);
+                    self.clear_plugin_sidebar_runtime(pid);
                 }
                 self.plugin_ui.active_slider_drag = None;
             }

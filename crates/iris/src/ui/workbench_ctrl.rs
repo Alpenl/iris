@@ -390,7 +390,7 @@ impl WindowShell {
         self.focus.focus(window);
         let outcome = self.app.reset_appearance(Instant::now());
         for pid in &outcome.cleared_sidebar_plugins {
-            self.clear_plugin_sidebar_runtime(pid, Some(window), cx);
+            self.clear_plugin_sidebar_runtime(pid);
         }
         let cleared_ids = outcome.cleared_sidebar_plugins.clone();
         self.apply_plugin_outcome(outcome.plugin_outcome, Some(window), cx);
@@ -496,7 +496,7 @@ impl WindowShell {
     ) {
         self.overlays.close_menus();
         for pid in &outcome.cleared_sidebar_plugins {
-            self.clear_plugin_sidebar_runtime(pid, window.as_deref_mut(), cx);
+            self.clear_plugin_sidebar_runtime(pid);
         }
         let _ = settings_keys::clear_font_drafts(&mut self.text_inputs);
         for err in &outcome.command_errors {
