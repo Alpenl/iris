@@ -1,6 +1,7 @@
 //! Per-window photograph controls. A comparison pins the visible pixels and
 //! their orientation. B remains the only active media and annotation target.
 use gpui::{Context, Window};
+use iris_app::StepAction;
 use iris_core::geometry::{ImageView, OrientationTransform};
 use iris_core::library::Kind;
 
@@ -49,16 +50,21 @@ impl WindowShell {
     }
 
     pub(super) fn can_compare_photos(&self) -> bool {
+        self.comparison_target().is_some()
+    }
+
+    fn comparison_target(&self) -> Option<StepAction> {
         let session = self.playback_view();
-        session.kind() == Some(Kind::Photo)
-            && session.current().is_some()
-            && session.state().loaded
-            && !session.is_failed()
-            && self.image_geometry_ready()
-            && self.photos.reusable
-            && self.can_step_photo(1)
-            && !self.settings().privacy_mode
-            && !self.media_load_pending()
+        if !session.state().loaded
+            || session.is_failed()
+            || !self.image_geometry_ready()
+            || !self.photos.reusable
+            || self.settings().privacy_mode
+            || self.media_load_pending()
+        {
+            return None;
+        }
+        self.app.photo_compare_target()
     }
 
     pub(super) fn toggle_photo_compare(&mut self, cx: &mut Context<Self>) {
@@ -77,25 +83,24 @@ impl WindowShell {
             self.notify_ui(cx);
             return;
         }
-        if !self.can_compare_photos() {
+        let Some(target) = self.comparison_target() else {
             if self.playback_view().kind() == Some(Kind::Photo) && !self.media_load_pending() {
                 self.show_toast(
                     self.ui_locale().pick(
-                        "请在普通模式下打开至少有两张照片的本地相册",
-                        "Open a local album with two photos outside private mode",
+                        "请在普通模式下比较同一文件夹中的两张照片",
+                        "Compare two photos from the same local folder outside private mode",
                     ),
                     cx,
                 );
             }
             return;
-        }
+        };
         self.stop_slideshow();
         self.end_photo_peek(None, cx);
         if let Some(reference) = self.photos.pin(self.photo_plane().map(|p| p.orientation)) {
             self.photos.reference = Some(reference);
-            if !self.step_photo(1, cx) {
-                self.photos.reference = None;
-            }
+            self.photos.direction = 1;
+            self.apply_step_action(target, true, cx);
         } else if self.playback_view().native_photo_rotation().is_none() {
             // A compare request on the standard viewer first decodes the
             // actual reference. Superseding this open must also cancel pinning.

@@ -680,6 +680,22 @@ impl<S: SessionPort> AppModel<S> {
         self.catalog
             .photo_step_target(&self.current_photo_uri()?, delta)
     }
+
+    /// Compare pins pixels only within one local album. Ordinary navigation
+    /// can cross directories or invoke a plugin, even in a photo-only queue.
+    pub fn photo_compare_target(&self) -> Option<StepAction> {
+        let current = self.current_photo_uri()?;
+        let parent = current.as_local_path()?.parent()?;
+        let action = self.catalog.photo_step_target(&current, 1)?;
+        match &action {
+            StepAction::OpenMediaUri { uri, .. }
+                if *uri != current && uri.as_local_path()?.parent()? == parent =>
+            {
+                Some(action)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl AppModel<Session> {
