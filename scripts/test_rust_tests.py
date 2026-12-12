@@ -1,10 +1,13 @@
 """A successful Rust process is not evidence that the intended tests ran."""
+import contextlib
 from importlib.util import module_from_spec, spec_from_file_location
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -64,6 +67,33 @@ class ResultTests(unittest.TestCase):
 
 
 class IgnoredCoverageTests(unittest.TestCase):
+    def test_prebuilt_inputs_are_the_same_from_all_working_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            host = root / "crates/iris-plugin-host"
+            caller = root / "caller"
+            for cwd, data in ((caller, b"current"), (host, b"old"), (root, b"unverified")):
+                for path in ("official/iris.guides.irisplugin", "official/iris.webdav.irisplugin",
+                             "bundle/contracts/contract-c.wasm", "bundle/contracts/iris_v2_contract_guest.wasm",
+                             "bundle/examples/example.irisplugin"):
+                    (cwd / path).parent.mkdir(exist_ok=True, parents=True)
+                    (cwd / path).write_bytes(data)
+
+            env = {"IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD": "1", "IRIS_VERIFIED_OFFICIAL_PLUGINS": "official",
+                   "IRIS_V2_PREBUILT_FIXTURES": "bundle"}
+            with (contextlib.chdir(caller), patch.dict(os.environ, env), patch.object(ci, "ROOT", root),
+                  patch.object(ci.subprocess, "run") as run, patch.object(
+                      ci, "run_workspace_v2_tests", side_effect=InterruptedError
+                  ) as suites, self.assertRaises(InterruptedError)):
+                ci.main([])
+
+            _, c_guest, rust_guest, examples = suites.call_args.args
+            official = suites.call_args.kwargs["official_dir"]
+            for path in (c_guest, rust_guest, examples / "example.irisplugin",
+                         official / "iris.guides.irisplugin", official / "iris.webdav.irisplugin"):
+                self.assertEqual((host / path).read_bytes(), b"current")
+            self.assertEqual(run.call_args.kwargs["env"]["IRIS_VERIFIED_OFFICIAL_PLUGINS"], str(official))
+
     def test_same_named_tests_in_other_crates_do_not_cover_each_other(self):
         name = "tests::read"
         covered = {"plugin_v2_contracts": {name}}

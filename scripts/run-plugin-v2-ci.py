@@ -526,7 +526,12 @@ def main(argv: list[str] | None = None):
     coverage_path.unlink(missing_ok=True)
     records = None
 
-    verified_official_raw = os.environ.get("IRIS_VERIFIED_OFFICIAL_PLUGINS", "").strip()
+    # Verification runs in ROOT, but the native test processes run in the host
+    # crate. Resolve the caller's inputs before changing working directories.
+    verified_official_raw = env.get("IRIS_VERIFIED_OFFICIAL_PLUGINS", "").strip()
+    if verified_official_raw:
+        verified_official_raw = str(Path(verified_official_raw).resolve())
+        env["IRIS_VERIFIED_OFFICIAL_PLUGINS"] = verified_official_raw
     skip_native_official = os.environ.get("IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD", "").strip() == "1"
     build_official_cmd = [
         sys.executable,
@@ -545,11 +550,11 @@ def main(argv: list[str] | None = None):
     else:
         official_dir = ROOT / "target/plugin-v2/official"
 
-    subprocess.run(build_official_cmd, cwd=ROOT, check=True)
+    subprocess.run(build_official_cmd, cwd=ROOT, env=env, check=True)
 
     iris_built = False
     if prebuilt_raw:
-        prebuilt = Path(prebuilt_raw)
+        prebuilt = Path(prebuilt_raw).resolve()
         examples_dir = prebuilt / "examples"
         c_guest = prebuilt / "contracts/contract-c.wasm"
         rust_guest = prebuilt / "contracts/iris_v2_contract_guest.wasm"
@@ -578,6 +583,11 @@ def main(argv: list[str] | None = None):
         )
         iris_built = True
     else:
+        print(
+            "Running standalone plugin suites without a workspace inventory. "
+            "Set IRIS_V2_REUSE_WORKSPACE_TESTS=1 to audit all ignored tests.",
+            flush=True,
+        )
         zig = ensure_zig(directory, host_zig_target())
         for script, script_args in [
             ("build-example-plugins.py", []),
