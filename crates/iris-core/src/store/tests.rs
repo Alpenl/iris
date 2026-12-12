@@ -690,6 +690,41 @@ fn clear_recent_refuses_corrupt_current_or_legacy_history_without_losing_memory(
 }
 
 #[test]
+fn sibling_clear_rechecks_protected_history_before_saving_new_opens() {
+    for damaged_again in [None, Some("recent.tsv"), Some("recent_uris.tsv")] {
+        let dir = TestDir::new("store-clear-repaired");
+        let path = dir.join("recent.tsv");
+        let mut first = Store::load_from_dir(dir.path());
+        first.push_recent(&MediaUri::parse("old.mkv"));
+        let original = std::fs::read(&path).unwrap();
+
+        std::fs::write(&path, "broken\n").unwrap();
+        let mut sibling = Store::load_from_dir(dir.path());
+        assert!(sibling.is_recent_write_blocked());
+        sibling.push_recent(&MediaUri::parse("stale.mkv"));
+        std::fs::write(&path, original).unwrap();
+        first.clear_recent().unwrap();
+        sibling.observe_recent_clear();
+        assert!(sibling.recent().is_empty());
+        assert!(sibling.is_recent_write_blocked());
+
+        if let Some(name) = damaged_again {
+            std::fs::write(dir.join(name), "broken again\n").unwrap();
+        }
+        let fresh = MediaUri::parse("fresh.mkv");
+        sibling.push_recent(&fresh);
+        sibling.save_on_shutdown();
+        if let Some(name) = damaged_again {
+            assert!(sibling.is_recent_write_blocked());
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"broken again\n");
+        } else {
+            assert!(!sibling.is_recent_write_blocked());
+            assert_eq!(Store::load_from_dir(dir.path()).recent(), &[fresh]);
+        }
+    }
+}
+
+#[test]
 fn sibling_clear_drops_only_pre_clear_recent_edits_and_keeps_new_opens_and_progress() {
     let dir = TestDir::new("store-clear-sibling");
     let old = MediaUri::parse("old.mkv");

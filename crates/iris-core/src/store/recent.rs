@@ -485,6 +485,8 @@ impl Store {
         self.recent_pushes.clear();
         self.recent_removals.clear();
         self.recent_title_updates.clear();
-        self.refresh_recent = false;
+        // A sibling could clear a file repaired after this window's read failed.
+        // Recheck both files under the lock before accepting new edits on disk.
+        self.refresh_recent = self.recent_write_blocked;
     }
 }
