@@ -19,7 +19,7 @@
 
 ![Iris 正在播放视频，侧栏显示播放列表](docs/images/player-zh.webp)
 
-Iris 可以播放视频和音频，也可以看照片。[libmpv](https://mpv.io) 负责音视频播放和默认的照片解码，界面用 Rust 和 [GPUI](https://www.gpui.rs) 编写，画面在单独的原生图层里显示。远程来源、主题和画面叠层由 WebAssembly 沙箱里的插件提供。
+Iris 可以播放视频和音频，也可以看照片。[libmpv](https://mpv.io) 负责音视频播放和常规静态照片的默认解码，界面用 Rust 和 [GPUI](https://www.gpui.rs) 编写，画面在单独的原生图层里显示。远程来源、主题和画面叠层由 WebAssembly 沙箱里的插件提供。
 
 > [!NOTE]
 > Iris 还在早期开发阶段，版本之间可能有较大改动。
@@ -51,7 +51,7 @@ Iris 可以播放视频和音频，也可以看照片。[libmpv](https://mpv.io)
 
 - **[播放](https://iris-plugins.github.io/iris-website/guide/playback/)**：硬件解码，不支持时自动改用软件解码；章节、A-B 循环、逐帧、0.25×–4× 倍速、续播、画面调整、截图，以及系统媒体键。
 - **[字幕与音频](https://iris-plugins.github.io/iris-website/guide/subtitles-audio/)**：双字幕、字幕样式、按句跳转、延迟调整、音效预设和输出设备切换。
-- **[照片](https://iris-plugins.github.io/iris-website/guide/photos/)**：广色域显示、HEIC、EXIF 信息、幻灯片；远程照片只读取需要的部分。
+- **[照片](https://iris-plugins.github.io/iris-website/guide/photos/)**：从图库总览到并排比较，按标记筛选并复制原图，也能循环看动图。远程照片只读取需要的部分。
 - **[播放列表与浏览](https://iris-plugins.github.io/iris-website/guide/sidebar/)**：跨文件夹和远程来源的队列、M3U 导入导出、收藏、书签，内置 WebDAV 可以直接连 NAS。
 - **[外观与预设](https://iris-plugins.github.io/iris-website/guide/appearance/)**：六套内置主题、四档界面大小、工作区预设，以及 [Iris、mpv、PotPlayer、IINA](https://iris-plugins.github.io/iris-website/guide/shortcuts/) 四套快捷键。
 - **[插件](https://iris-plugins.github.io/iris-website/guide/plugins/)**：从内置目录或任意 GitHub 仓库安装，安装前先由你确认权限。
@@ -65,25 +65,34 @@ Iris 可以播放视频和音频，也可以看照片。[libmpv](https://mpv.io)
 
 | 按键 | 作用 |
 |---|---|
-| `Space` | 播放或暂停，看照片时切换 1:1 |
+| `Space` | 播放或暂停音视频、动图。看静态图时切换 1:1 |
 | `←` `→` | 视频快退、快进，看照片时只在照片之间翻页 |
 | `Page Up` `Page Down` | 上一个、下一个媒体，包含视频 |
 | `0` | 让照片适应窗口 |
 | `1`–`5` / `X` | 给照片评星 / 清除评分。缩略图条会显示星级和色标。 |
 | `G` / `P` / `I` | 分别开关缩略图条、幻灯片、照片详情 |
+| `Shift+G` | 打开当前筛选结果的图库。按 Enter 或双击看大图，按 Esc 回到原位置。 |
+| `Shift+X` | 标记或取消淘汰，保留原文件 |
+| `Shift+P` | 开关幻灯片随机播放 |
 | `C` / `Esc` | 并排比较两张本地照片 / 返回单图 |
 | 按住 `Z` / 按 `K` | 临时切换显示比例 / 翻页时保持缩放和位置 |
-| `⌘Z` / `Ctrl+Z` | 撤销评分或色标修改。加按 Shift 重做。 |
+| `⌘Z` / `Ctrl+Z` | 撤销评分、色标或淘汰标记。加按 Shift 重做。 |
 | `Tab` | 侧栏 |
 | `F` | 全屏 |
 | `⌘P` / `Ctrl+P` | 命令面板 |
 | `⌘,` / `Ctrl+,` | 设置 |
 
-使用 mpv 经典方案时，Mac 用 `⌘1`–`⌘5` 评分，Windows 用 `Ctrl+1`–`Ctrl+5`。单按 `1` 仍切换原尺寸。评分保存在个人配置里，不改动原图。隐私模式下，评分和色标都会隐藏，无法编辑。
+使用 mpv 经典方案时，Mac 用 `⌘1`–`⌘5` 评分，Windows 用 `Ctrl+1`–`Ctrl+5`。单按 `1` 仍切换原尺寸。标记保存在个人配置里，原图保持不变。隐私模式会隐藏标记，停用标记编辑、复制照片和批量导出。
 
-按 `I` 打开照片详情，可以按星级、色标筛选，也可以开启「评分后自动下一张」。并排比较时，左图固定，方向键切换右图。缩放和平移两边联动，评分和色标只改右图。请在非隐私模式下选择同一文件夹中受支持的两张本地照片。
+按 `I` 打开照片详情，可以按星级、色标筛选，隐藏已淘汰的照片，或开启「评分后自动下一张」。在侧栏选择「拍摄时间」可以给本地目录排序，缺失时间的文件始终排在末尾，播放队列顺序保持不变。
 
-点缩放百分比可为当前窗口开启「原生显示（实验）」。照片会先显示预览，放大时再补充细节。遇到不支持的图片时回到 mpv。需要截图或预览 LUT 时，请退出比较并关闭原生显示。
+右键点本地照片，选「复制图片」可粘贴到其他应用，选「复制文件」可粘贴到文件夹。「复制筛选结果到文件夹…」会复制当前结果里的原文件。没有筛选时，范围是列表里的所有本地照片。遇到同名文件，Iris 会为副本另取名字，保留已有文件。
+
+并排比较时，左图固定，方向键切换右图。缩放和平移两边联动，评分和色标只改右图。请在非隐私模式下选择同一文件夹中受支持的两张本地照片。
+
+点缩放百分比选择「适应宽度」，再用滚轮阅读长图。「更多」菜单可把透明区域背景切换为深色、浅色或棋盘格。本地 GIF、APNG 和动态 WebP 会自动循环。遇到坏图时，画面可能保留上一张，方向键从出错的位置继续翻页。
+
+点缩放百分比还可为当前窗口开启「原生显示（实验）」。照片会先显示预览，放大时再补充细节。不支持的常规静态图会回到 mpv。退出比较后可为支持的原生图片截图，预览 LUT 需关闭原生显示。本地 DNG、CR2、NEF、ARW 和 JPEG XL 的预览能力取决于可用的解码器，内嵌预览的细节可能少于原图。
 
 完整列表见[快捷键与鼠标](https://iris-plugins.github.io/iris-website/guide/shortcuts/)，更多用法从[快速上手](https://iris-plugins.github.io/iris-website/guide/getting-started/)开始。也可以在命令行里打开文件：`iris [路径]`；路径以 `-` 开头时用 `iris -- -clip.mp4`。
 
