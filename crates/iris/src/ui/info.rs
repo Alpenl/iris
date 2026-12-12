@@ -405,11 +405,7 @@ pub(super) fn render_info_overlay(
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .child(panel_header(
-            if is_photo {
-                loc.pick("照片详情", "Photo Details")
-            } else {
-                super::strings::chrome::media_info_label(loc)
-            },
+            m.info_label(),
             if is_photo && !stacked && m.image_geometry_ready() {
                 Some(m.photo_zoom_label(window.scale_factor() as f64).into())
             } else {
@@ -422,6 +418,7 @@ pub(super) fn render_info_overlay(
         .child(
             div()
                 .id("media-info-scroll")
+                .track_scroll(&m.overlays.info_scroll)
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
@@ -463,6 +460,10 @@ pub(super) fn render_info_overlay(
                     |view, annotations| view.child(annotations),
                 ),
         )
+        .child(super::kit::list_row::scroll_indicator(
+            m.overlays.info_scroll.clone(),
+            t,
+        ))
         .child(
             canvas(move |b, _, _| info_slot.set(Some(b)), |_, _, _, _| {})
                 .absolute()

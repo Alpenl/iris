@@ -192,7 +192,7 @@ pub(super) fn build_overflow_nodes(
                 &mut nodes,
                 "ov-info".into(),
                 Some(Icon::Info),
-                crate::ui::strings::chrome::media_info_label(loc).into(),
+                m.info_label().into(),
                 m.key_hint("toggle_info"),
                 m.overlays.info_open,
                 PopoverAction::ToggleInfo,

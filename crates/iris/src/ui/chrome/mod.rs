@@ -854,6 +854,15 @@ impl WindowShell {
             && self.photo_filmstrip_available()
     }
 
+    pub(in crate::ui) fn info_label(&self) -> &'static str {
+        let loc = self.ui_locale();
+        if self.playback_view().kind() == Some(Kind::Photo) {
+            loc.pick("照片详情", "Photo Details")
+        } else {
+            super::strings::chrome::media_info_label(loc)
+        }
+    }
+
     pub(in crate::ui) fn active_video_display_size(&self) -> Option<(f32, f32)> {
         let session = self.playback_view();
         if session.kind() != Some(Kind::Video) {

@@ -230,6 +230,7 @@ impl WindowShell {
     /// Synchronizes window-local chrome/thumbnail/annotation UI state after `AppModel` has
     /// already committed a media open.
     pub(super) fn on_media_opened_ui(&mut self, cx: &mut Context<Self>) {
+        self.overlays.info_scroll.set_offset(Default::default());
         if self.playback_view().kind() != Some(Kind::Photo) {
             self.stop_slideshow();
         }

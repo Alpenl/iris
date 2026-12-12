@@ -287,6 +287,10 @@ pub(super) fn render_context_menu(
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .children(items),
         )
+        .child(super::kit::list_row::scroll_indicator(
+            m.overlays.menu_scroll.clone(),
+            t,
+        ))
 }
 
 fn build_context_entries(
@@ -635,7 +639,7 @@ fn viewport_context_entries(
         out.push(ContextEntry::item(
             "cm-vp-info",
             Some(Icon::Info),
-            super::strings::chrome::media_info_label(loc),
+            m.info_label(),
             m.key_hint("toggle_info"),
             m.overlays.info_open,
             ContextAction::ToggleInfo,

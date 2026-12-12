@@ -692,13 +692,9 @@ pub(super) fn render_info_button(
     m: &WindowShell,
     t: ThemeTokens,
 ) -> AnyElement {
-    let loc = m.ui_locale();
     let open = m.overlays.info_open;
     icon_button(("info", usize::from(open)), Icon::Info, open, t)
-        .tooltip(tip(
-            super::super::strings::chrome::media_info_label(loc),
-            m.key_hint("toggle_info"),
-        ))
+        .tooltip(tip(m.info_label(), m.key_hint("toggle_info")))
         .on_click(model_listener(model, |this, _, w, cx| {
             this.toggle_info(&ToggleInfo, w, cx);
         }))

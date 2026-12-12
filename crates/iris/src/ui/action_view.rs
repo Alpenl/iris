@@ -235,6 +235,7 @@ impl WindowShell {
     pub(super) fn toggle_info(&mut self, _: &ToggleInfo, _: &mut Window, cx: &mut Context<Self>) {
         self.overlays.info_open = !self.overlays.info_open;
         if self.overlays.info_open {
+            self.overlays.info_scroll.set_offset(Default::default());
             self.app
                 .playback_mut()
                 .refresh_cached_stats(true, Instant::now());

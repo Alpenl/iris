@@ -310,7 +310,7 @@ pub(super) fn build_more_model(
         push_lower(
             &mut nodes,
             "more-info",
-            super::super::strings::chrome::media_info_label(loc).into(),
+            m.info_label().into(),
             m.key_hint("toggle_info"),
             m.overlays.info_open,
             PopoverAction::ToggleInfo,
@@ -760,7 +760,9 @@ pub(super) fn render_more_popover(
         .flex_1()
         .min_h(px(0.))
         .child(popover_header(
-            if is_visual {
+            if m.playback_view().kind() == Some(Kind::Photo) {
+                loc.pick("照片工具", "Photo Tools")
+            } else if is_visual {
                 loc.pick("画面与工具", "Video & Tools")
             } else {
                 loc.pick("更多与工具", "More & Tools")
@@ -780,4 +782,8 @@ pub(super) fn render_more_popover(
                 .py(px(3.))
                 .children(scroll_children),
         )
+        .child(super::super::kit::list_row::scroll_indicator(
+            scroll_handle,
+            t,
+        ))
 }
