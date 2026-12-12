@@ -825,7 +825,7 @@ struct DisplayProfile {
 impl DisplayProfile {
     fn refresh(&mut self, monitor: isize, mpv: &RenderHandle) {
         self.update(monitor_profile(monitor), |path| {
-            mpv.set_display_icc_profile(path)
+            mpv.set_display_icc_profile(path).map_err(Into::into)
         });
     }
 
