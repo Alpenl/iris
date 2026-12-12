@@ -11,7 +11,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
@@ -122,12 +122,13 @@ class Commands(unittest.TestCase):
 
     def test_photo_requires_every_group_and_only_runs_rust_harnesses(self):
         groups = [
-            ["photo::exif::tests::orientation", "geometry::tests::zoom"],
+            ["photo::exif::tests::orientation", "geometry::tests::zoom",
+             "keymap::tests::photo_rating_bindings", "keymap::tests::builtin_schemes_have_zero_conflicts_test"],
             ["catalog::tests::photo_navigation", "catalog::tests::filmstrip_edges",
              "catalog::photo_prefetch::tests::priority", "playback::slideshow::tests::toggle",
-             "playback::tests::photo_transform"],
+             "playback::tests::photo_transform", "model::tests::photo_navigation_preserves_rating"],
             ["ui::state::tests::filmstrip_clear", "ui::contract_tests::thumb_cache_lru",
-             "ui::viewport::tests::photo_zoom",
+             "ui::contract_tests::photo_ratings", "ui::viewport::tests::photo_zoom",
              "ui::viewport_cards::filmstrip_tests::label", "ui::info::tests::photo_format",
              "ui::context_menu::tests::photo_menu"],
         ]
@@ -246,10 +247,31 @@ class Reports(unittest.TestCase):
             run.passed("folder-skips", raw, binary, fixtures)
         self.assertEqual(report.collect(self.target)["records"]["folder-skips"]["status"], "invalid")
 
+    def test_photo_rating_queues_navigation_before_waiting_and_checks_both_replies(self):
+        script = report.PHOTOS["rate_and_advance"]
+        rated = (0.0, "[iris/control] key 4 handled=true")
+        advanced = (0.1, "[iris/control] key right handled=true")
+        session = Mock()
+        session.wait_for.side_effect = [rated, advanced]
+        script(session)
+        self.assertEqual(session.mock_calls[:2], [call.send("key 4"), call.send("key right")])
+        self.assertEqual(session.wait_for.call_count, 2)
+        for replies in ([advanced, rated], [rated, (0.1, "[iris/control] key right handled=false")],
+                        [(0.0, "[iris/control] key 4 handled=false"), advanced]):
+            session.wait_for.side_effect = replies
+            with self.subTest(replies=replies), self.assertRaises(AssertionError):
+                script(session)
+
     def test_photo_report_compares_toolbar_to_mpv_and_does_not_grant_plugin_credit(self):
         path = self.target / "v2-contracts/photo-mode.json"
         observed = dict(navigation=["03.png", "01.png", "02.mp4", "01.png", "03.png"],
-                        thumbnails=13, anchor_error_px=0.25, anchor_error_unit="source_px", preview_height=8200)
+                        rating_navigation=["03.png", "01.png"],
+                        info_size=[328, 336], private_info_size=[328, 268],
+                        ratings=[dict(rating=n, color="green", markers={
+                            "seed": dict(id="seed", position_ms="0", label="keep", color="orange"),
+                        }) for n in (4, 0)],
+                        thumbnails=13, anchor_error_px=0.25, anchor_error_unit="source_px",
+                        preview_width=82, preview_height=8200)
         for name, surface, zoom, label in [
             ("menu", [1800, 1200], 2, "200%"),
             ("resized", [900, 600], 3, "200%"),
@@ -278,6 +300,24 @@ class Reports(unittest.TestCase):
         self.assertEqual({r["status"] for r in data["matrix"].values()}, {"not_run"})
         for field, value in [("label", "98%"), ("zoom", 3.71), ("zoom", True), ("surface", [0, 0])]:
             with self.subTest(field=field, value=value), patch.dict(observed["panorama"], {field: value}):
+                self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
+        for private in ([328, 336], [328, 345], [290, 200], [328, 0], [328, True], []):
+            with self.subTest(private=private), patch.dict(observed, private_info_size=private):
+                self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
+        with patch.dict(observed, preview_height=8192):
+            self.assertEqual(publish()["records"]["photo-mode"]["status"], "passed")
+        for width, height in [(32, 32), (400, 40000), (82, 39999), (82, 1), (8200, 82),
+                              (400, 8200), (82.0, 8200), (82, 8200.0)]:
+            with (self.subTest(size=(width, height)),
+                  patch.dict(observed, preview_width=width, preview_height=height)):
+                self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
+        with patch.dict(observed, rating_navigation=["01.png"]):
+            self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
+        for record in observed["ratings"]:
+            with self.subTest(rating=record["rating"]), patch.dict(record, markers={}):
+                self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
+        for changed in (dict(color=None), dict(rating=4), dict(rating=False), dict(markers={"extra": {}})):
+            with self.subTest(changed=changed), patch.dict(observed["ratings"][1], changed):
                 self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
         # Letterboxing must not change the fitted source scale. X is exactly at the limit.
         with (patch.dict(click, surface=[900, 750], viewport=[450, 375], click=[280, 140],

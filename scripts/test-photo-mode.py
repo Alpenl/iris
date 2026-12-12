@@ -19,6 +19,65 @@ UI = runpy.run_path(str(ROOT / "scripts/test-window-interactions.py"))
 check, key, wait, interaction, reply = (UI[k] for k in ("check", "key", "wait", "interaction", "reply"))
 SCALES = {"menu": 2, "resized": 2, "double_click": 1, "tiny": 1, "panorama": 1}
 ORIGINAL = (3600, 2400)
+PANORAMA = (400, 40000)
+
+
+def photo_annotation(rating):
+    return dict(rating=rating, color="green", markers={
+        "seed": dict(id="seed", position_ms="0", label="keep", color="orange"),
+    })
+
+
+def rate_and_advance(s):
+    # Queue both commands before consuming either reply. send_key would wait
+    # for a dispatch acknowledgement and give the background write a head start.
+    s.send("key 4")
+    s.send("key right")
+    for stroke in ("4", "right"):
+        _, line = s.wait_for(("[iris/control] key ", "[iris/control] bad keystroke "))
+        check(line == f"[iris/control] key {stroke} handled=true", f"unexpected key reply {line}")
+
+
+def info_size(s, private):
+    check(interaction(s)["privacy"] is private, "unexpected photo privacy setting")
+    key(s, "i")
+    box = wait(lambda: s.query_ui_json()["bounds"]["info"], bool, "photo details")
+    key(s, "i")
+    wait(lambda: reply(s, "state"), lambda t: "info=false" in t, "close photo details")
+    return [box["w"], box["h"]]
+
+
+def private_marks(binary, photo):
+    # Use a fresh private profile. Toggling privacy in a running app also
+    # clears the platform's recent documents, which a test must not touch.
+    profile = tempfile.TemporaryDirectory(prefix="iris-private-photo-")
+    with profile as directory:
+        root = Path(directory)
+        (root / "settings.conf").write_text("privacy_mode = true\nlocale = en\n", encoding="utf-8")
+        db = root / "annotations.json"
+        seed = json.dumps({photo.as_uri(): photo_annotation(4)}).encode()
+        db.write_bytes(seed)
+        with UI["IrisHarnessSession"](binary, timeout=15, profile=profile) as s:
+            s.open_and_wait(photo)
+            reply(s, "focus-window 0")
+            s.resize(960, 680)
+            wait(lambda: interaction(s)["media_ready"], bool, "private photo")
+            size = info_size(s, True)
+            key(s, "5")
+            wait(s.query_ui_line, lambda t: "Annotations are unavailable for this photo" in t,
+                 "reject private photo rating")
+        check(db.read_bytes() == seed, "private photo annotations were rewritten")
+        return size
+
+
+def panorama_preview(dw, dh):
+    # scale=w=-2:h=8192 rounds the short side to an even pixel count. mpv's
+    # display height can compensate for that rounding via the pixel aspect ratio.
+    width, height = PANORAMA
+    edge = 8192
+    short = 2 * round(edge * width / height / 2)
+    return (type(dw) is int and type(dh) is int and dw == short
+            and dh in (edge, round(short * height / width)))
 
 
 def anchor_error_source_px(sample):
@@ -55,6 +114,20 @@ def verify_observations(data):
         raise ValueError("unexpected photo, mixed-media or slideshow sequence")
     if type(data["thumbnails"]) is not int or data["thumbnails"] < 11:
         raise ValueError("not enough thumbnails for the first window")
+    if data["rating_navigation"] != ["03.png", "01.png"]:
+        raise ValueError("missing immediate page turn after rating")
+    # Identical file, locale and window. Hidden controls must free space in
+    # the inspector, without requiring a specific desktop font or row height.
+    normal, private = data["info_size"], data["private_info_size"]
+    if not (all(isinstance(pair, list) and len(pair) == 2
+                and all(type(v) in (float, int) and math.isfinite(v) and v > 0 for v in pair)
+                for pair in (normal, private))
+            and normal[0] == private[0] and private[1] < normal[1]):
+        raise ValueError("private photo details did not hide personal controls")
+    ratings = data["ratings"]
+    if (ratings != [photo_annotation(n) for n in (4, 0)]
+            or any(type(row["rating"]) is not int for row in ratings)):
+        raise ValueError("rating or clearing the photo changed its color label or markers")
     if data["menu"]["surface"] == data["resized"]["surface"]:
         raise ValueError("did not observe a resize")
     for name, expected in SCALES.items():
@@ -64,7 +137,7 @@ def verify_observations(data):
         if (type(width) is not int or type(height) is not int or min(width, height) <= 0
                 or type(zoom) not in (float, int) or not math.isfinite(zoom) or abs(zoom) > 20):
             raise ValueError(f"invalid geometry for {name}")
-        w, h = {"tiny": (32, 32), "panorama": (400, 40000)}.get(name, ORIGINAL)
+        w, h = {"tiny": (32, 32), "panorama": PANORAMA}.get(name, ORIGINAL)
         measured = min(width / w, height / h) * 2 ** zoom
         if sample["label"] != f"{expected * 100}%" or not math.isclose(measured, expected, rel_tol=0.002):
             raise ValueError(f"incorrect physical scale for {name}")
@@ -73,15 +146,15 @@ def verify_observations(data):
     if not (data["anchor_error_unit"] == "source_px" and type(summary) in (int, float)
             and 0 <= summary <= 1 and error <= 1 and math.isclose(error, summary, abs_tol=1e-9)):
         raise ValueError(f"double-click drift of {error} source pixels disagrees with summary or exceeds 1")
-    if not (type(data["preview_height"]) is int and 0 < data["preview_height"] < 40000):
-        raise ValueError("oversized image did not exercise downscaling")
+    if not panorama_preview(data["preview_width"], data["preview_height"]):
+        raise ValueError("unexpected downscaled panorama display dimensions")
 
 
 def exercise(s, folder, panorama):
     def opened(path):
         def at_target():
             current = s.get_prop("path")
-            return bool(current and Path(current).resolve() == path)
+            return bool(current and Path(current).resolve() == path and interaction(s)["media_ready"])
         wait(at_target, bool, "expected media")
         return path.name
 
@@ -112,16 +185,36 @@ def exercise(s, folder, panorama):
              lambda values: all(abs(v) < 1e-6 for v in values), "centered fit")
 
     a, b, c = [folder / f for f in ("01.png", "02.mp4", "03.png")]
+
+    def saved_rating(expected):
+        def saved():
+            records = json.loads((s.private_dir / "annotations.json").read_text(encoding="utf-8"))
+            check(list(records) == [a.as_uri()], "rating touched the wrong photo")
+            return records[a.as_uri()]
+        record = wait(saved, lambda row: row["rating"] == expected, "saved photo rating")
+        check(record == photo_annotation(expected) and type(record["rating"]) is int,
+              "rating changed the photo's other annotations")
+        return record
+
     s.open_and_wait(a)
+    opened(a)
     reply(s, "focus-window 0")
     s.resize(960, 680)
-    d = dock()
+    dock()
     thumbs = wait(lambda: interaction(s)["photo_thumbnails"], lambda n: n >= 11, "edge thumbnails")
-    UI["click"](s, d["photo_zoom"])
+    rate_and_advance(s)
+    rating_navigation = [opened(c)]
+    rated = saved_rating(4)
+    key(s, "left")
+    rating_navigation.append(opened(a))
+    wait(lambda: s.get_prop("video-params/w"), lambda w: w == str(ORIGINAL[0]), "original photo restored")
+    details = info_size(s, False)
+    UI["click"](s, dock()["photo_zoom"])
     wait(lambda: reply(s, "state"), lambda t: "popover=Some(PhotoZoom)" in t, "zoom menu")
     for stroke in ("home", "down", "down", "down", "down", "enter"):
         key(s, stroke)
-    observed = {"menu": sample("menu", ORIGINAL), "thumbnails": thumbs}
+    observed = {"menu": sample("menu", ORIGINAL), "thumbnails": thumbs,
+                "rating_navigation": rating_navigation, "info_size": details}
     s.resize(710, 544)
     observed["resized"] = sample("resized", ORIGINAL)
     bounds = dock()["photo_zoom"]
@@ -156,6 +249,8 @@ def exercise(s, folder, panorama):
         key(s, stroke)
         sequence.append(opened(destination))
     wait(lambda: interaction(s), lambda d: d["photo_zoom_label"] is not None, "photo controls")
+    key(s, "x")
+    observed["ratings"] = [rated, saved_rating(0)]
     key(s, "p")
     wait(lambda: interaction(s)["slideshow"], bool, "start slideshow")
     wait(lambda: Path(s.get_prop("path") or "").name, lambda n: n != a.name and n, "next slide", timeout=9)
@@ -165,12 +260,15 @@ def exercise(s, folder, panorama):
     observed["navigation"] = sequence
 
     for name, path, size in (("tiny", folder / "15.png", (32, 32)),
-                             ("panorama", panorama, (400, 40000))):
+                             ("panorama", panorama, PANORAMA)):
         s.open_and_wait(path)
+        opened(path)
         wait(lambda: s.get_prop("video-params/h"), lambda v: v == str(size[1]), "new photo dimensions")
         key(s, "space")
         observed[name] = sample(name, size)
-    observed["preview_height"] = int(s.get_prop("video-out-params/dh"))
+    observed["preview_width"], observed["preview_height"] = wait(
+        lambda: tuple(int(s.get_prop(f"video-out-params/{axis}") or 0) for axis in ("dw", "dh")),
+        lambda size: panorama_preview(*size), "downscaled panorama display dimensions")
     key(s, "g")
     check("filmstrip=true" in s.query_ui_line(), "single photo changed the global strip preference")
     return observed
@@ -201,11 +299,19 @@ def main():
         for i in range(3, 15):
             png(album / f"{i:02d}.png", i * 60, (20 - i) * 44)
         png(album / "15.png", 32, 32)
-        panorama = png(album.parent / "Solo" / "long.png", 400, 40000)
+        panorama = png(album.parent / "Solo" / "long.png", *PANORAMA)
         paths = [*album.iterdir(), panorama]
         fixtures.update((p.name, run.watch(p)) for p in paths)
-        with UI["IrisHarnessSession"](binary, timeout=15) as session:
-            observed = exercise(session, album, panorama)
+        profile = tempfile.TemporaryDirectory(prefix="iris-photo-profile-")
+        with profile as profile_dir:
+            (Path(profile_dir) / "settings.conf").write_text("locale = en\n", encoding="utf-8")
+            db = Path(profile_dir) / "annotations.json"
+            initial = {(album / "01.png").as_uri(): photo_annotation(0)}
+            db.write_text(json.dumps(initial), encoding="utf-8")
+            with UI["IrisHarnessSession"](binary, timeout=15, profile=profile) as session:
+                observed = exercise(session, album, panorama)
+            check(json.loads(db.read_text(encoding="utf-8")) == initial, "unexpected annotations after exit")
+        observed["private_info_size"] = private_marks(binary, album / "01.png")
         check(set(album.iterdir()) | set(panorama.parent.iterdir()) == set(paths), "media directory changed")
         verify_observations(observed)
         run.passed("photo-mode", {"observations": observed, "fixtures": fixtures,
