@@ -9,7 +9,7 @@ impl Session {
         if let Some(time) = self.plugin_chapter_seek(&command) {
             return self.execute(Command::SeekAbsolute(time));
         }
-        if matches!(
+        if (matches!(
             command,
             Command::SeekRelative(_)
                 | Command::SeekAbsolute(_)
@@ -23,15 +23,10 @@ impl Session {
                 | Command::PrevChapter
                 | Command::SelectChapter(_)
         ) || (matches!(command, Command::TogglePlayback | Command::SetPaused(false))
-            && self.machine.state.ended)
+            && self.machine.state.ended))
+            && let Some(playback) = self.machine.source.scoped_playback()
         {
-            // Includes commands issued directly by a plugin or folder skip.
-            // A queued timeline target must never supersede a later seek.
-            let state = &mut self.machine.state;
-            state.seek_revision = state.seek_revision.wrapping_add(1);
-            if let Some(playback) = self.machine.source.scoped_playback() {
-                playback.stream.advance_seek()?;
-            }
+            playback.stream.advance_seek()?;
         }
 
         if let Some(pure_res) = self.machine.reduce_pure_command(&command) {
@@ -118,30 +113,6 @@ mod tests {
     use crate::player::machine::{MediaIdentity, OpeningTransport};
 
     struct RejectedFilter;
-
-    #[test]
-    fn a_new_seek_or_eof_restart_supersedes_a_queued_click_before_position_events_arrive() {
-        let mut session = Session::new_headless(true).unwrap();
-        let mut revision = session.machine.state.seek_revision;
-        for command in [
-            Command::SeekAbsolute(4.),
-            Command::SeekRelative(1.),
-            Command::SeekPercentFast(25.),
-            Command::FrameStep,
-            Command::NextChapter,
-        ] {
-            let _ = session.execute(command);
-            revision += 1;
-            assert_eq!(session.machine.state.seek_revision, revision);
-        }
-        // Pausing an ordinary seek retains its destination. Resuming from
-        // EOF explicitly repositions playback at the beginning.
-        let _ = session.execute(Command::SetPaused(true));
-        assert_eq!(session.machine.state.seek_revision, revision);
-        session.machine.state.ended = true;
-        let _ = session.execute(Command::SetPaused(false));
-        assert_eq!(session.machine.state.seek_revision, revision + 1);
-    }
 
     impl MonitorLutFilter for RejectedFilter {
         fn filter_spec(&self) -> anyhow::Result<String> {

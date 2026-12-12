@@ -813,7 +813,6 @@ fn render_timeline_impl(
                     return;
                 }
                 this.chrome.scrub.seek_preview_timeout = None;
-                this.chrome.scrub.queued_click = None;
                 this.chrome.scrub.seeking = true;
                 this.chrome.scrub.seek_dragged = false;
                 this.chrome.scrub.last_seek_drag = Instant::now();

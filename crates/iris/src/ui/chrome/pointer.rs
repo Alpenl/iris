@@ -19,17 +19,6 @@ use crate::ui::kit::ellipsis_text;
 use crate::ui::views::model_listener;
 
 const SEEK_DRAG_INTERVAL: Duration = Duration::from_millis(40);
-const VIDEO_CLICK_INTERVAL: Duration = Duration::from_millis(100);
-
-// First clicks and drag releases are immediate. A stream of rapid clicks
-// still advances at a bounded cadence instead of waiting until input stops.
-fn click_delay(last: Option<Instant>, now: Instant, dragged: bool) -> Duration {
-    let Some(last) = last.filter(|_| !dragged) else {
-        return Duration::ZERO;
-    };
-    VIDEO_CLICK_INTERVAL.saturating_sub(now.saturating_duration_since(last))
-}
-
 /// Returns whether a Minimal-mode top-corner OSD/toast pill sits on the same corner as the
 /// visible Minimal window controls (top-left on macOS, top-right on Windows) and must shift
 /// below `titlebar_h + 12`.
@@ -285,9 +274,6 @@ impl WindowShell {
         let duration = self.playback_view().state().duration;
         if !duration.is_finite() || duration <= 0. {
             return;
-        }
-        if exact {
-            self.chrome.scrub.last_exact_seek = Some(Instant::now());
         }
         let pct = f64::from(ratio) * 100.;
         #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -745,29 +731,7 @@ impl WindowShell {
         if (dragged || self.playback_view().kind() == Some(Kind::Video))
             && let Some(ratio) = self.update_seek_preview(x)
         {
-            let delay = click_delay(self.chrome.scrub.last_exact_seek, Instant::now(), dragged);
-            if delay.is_zero() {
-                self.seek_to_ratio(ratio, true);
-            } else {
-                let generation = self.playback().load_generation();
-                let revision = self.playback_view().state().seek_revision;
-                self.chrome.scrub.queued_click = Some(cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(delay).await;
-                    let _ = this.update(cx, |this, cx| {
-                        this.chrome.scrub.queued_click = None;
-                        if this.playback().load_generation() == generation
-                            && this.playback_view().state().seek_revision == revision
-                            && !this.media_load_pending()
-                            && !this.playback_view().is_failed()
-                        {
-                            this.seek_to_ratio(ratio, true);
-                        } else if this.chrome.scrub.seek_preview_ratio == Some(ratio) {
-                            this.chrome.scrub.seek_preview_ratio = None;
-                            this.notify_ui(cx);
-                        }
-                    });
-                }));
-            }
+            self.seek_to_ratio(ratio, true);
         }
         self.chrome.scrub.seek_preview_timeout = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -788,30 +752,9 @@ impl WindowShell {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
-
     use iris_core::settings::OsdAnchor;
 
     use super::should_shift_minimal_osd_below_controls;
-
-    #[test]
-    fn click_bursts_share_a_deadline_while_isolated_clicks_and_drag_releases_are_immediate() {
-        let start = Instant::now();
-        let at = |ms| start + Duration::from_millis(ms);
-        assert_eq!(super::click_delay(None, start, false), Duration::ZERO);
-        for ms in [40, 80, 99] {
-            let delay = super::click_delay(Some(start), at(ms), false);
-            assert_eq!(at(ms) + delay, start + super::VIDEO_CLICK_INTERVAL);
-            assert_eq!(
-                super::click_delay(Some(start), at(ms), true),
-                Duration::ZERO
-            );
-        }
-        assert_eq!(
-            super::click_delay(Some(start), at(120), false),
-            Duration::ZERO
-        );
-    }
 
     #[test]
     fn minimal_osd_shifts_below_visible_platform_corner_controls_only() {
