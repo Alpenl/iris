@@ -3,6 +3,7 @@
 //! Single-controller playback transport commands live directly on
 //! [`crate::playback::PlaybackOrchestrator`] via [`AppModel::playback_mut`].
 
+use std::path::Path;
 use std::time::Instant;
 
 use iris_core::catalog::QueueOrder;
@@ -14,6 +15,7 @@ use iris_core::settings::{
     MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, OnEof,
     ScreenshotFormat, sanitize_sub_font,
 };
+use iris_core::store::FolderSkip;
 
 use super::AppModel;
 use crate::playback::{EofOutcome, PlaybackActionOutcome, PlaybackEventReport, SessionPort};
@@ -41,6 +43,46 @@ impl<S> AppModel<S> {
 }
 
 impl<S: SessionPort> AppModel<S> {
+    /// Current video parent and its preferences. An absent inner value means the
+    /// profile could not be read and must not be overwritten.
+    pub fn current_folder_skip(&self) -> Option<(&Path, Option<FolderSkip>)> {
+        if self.settings().privacy_mode || self.has_media_load_pending() {
+            return None;
+        }
+        self.playback.current_folder_skip()
+    }
+
+    pub fn refresh_folder_skip(&mut self) -> bool {
+        let Some((folder, _)) = self.current_folder_skip() else {
+            return false;
+        };
+        let rule = self.catalog.store().folder_skip(folder).ok();
+        self.playback.update_folder_skip(rule)
+    }
+
+    /// Reject stale settings controls after a media change or a sibling edit.
+    pub fn set_folder_skip(
+        &mut self,
+        folder: &Path,
+        expected: FolderSkip,
+        next: FolderSkip,
+    ) -> bool {
+        if self.current_folder_skip() != Some((folder, Some(expected))) {
+            return false;
+        }
+        if self
+            .catalog
+            .store()
+            .save_folder_skip(folder, expected, next)
+            .is_err()
+        {
+            self.refresh_folder_skip();
+            return false;
+        }
+        self.playback.update_folder_skip(Some(next));
+        true
+    }
+
     pub fn step_sub_pos(&mut self, delta: i64) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         let pos = self
             .workbench

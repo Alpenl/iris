@@ -69,8 +69,35 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.execute_with_osd(command, None)
     }
 
+    fn execute_transport(&mut self, command: Command) -> anyhow::Result<()> {
+        let seek = matches!(
+            command,
+            Command::SeekRelative(v)
+                | Command::SeekAbsolute(v)
+                | Command::SeekPercent(v)
+                | Command::SeekPercentFast(v) if v.is_finite()
+        );
+        let repositions = seek
+            || matches!(
+                command,
+                Command::FrameStep
+                    | Command::FrameBackStep
+                    | Command::SubSeekNext
+                    | Command::SubSeekPrev
+                    | Command::NextChapter
+                    | Command::PrevChapter
+                    | Command::SelectChapter(_)
+            );
+        self.session.execute(command)?;
+        if repositions && let Some(active) = self.folder_playback.as_mut() {
+            active.interrupt();
+            active.awaiting_seek |= seek;
+        }
+        Ok(())
+    }
+
     fn execute_with_osd(&mut self, command: Command, osd: Option<String>) -> PlaybackActionOutcome {
-        match self.session.execute(command) {
+        match self.execute_transport(command) {
             Ok(()) => PlaybackActionOutcome {
                 osd,
                 ..Default::default()
@@ -732,7 +759,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         } else {
             Command::SeekPercentFast(pct)
         };
-        let res = self.session.execute(cmd);
+        let res = self.execute_transport(cmd);
         if res.is_ok() {
             self.scrub_seek_pending = true;
         }
@@ -763,7 +790,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         let Some(command) = cmd else {
             return MediaKeyOutcome::Ignored;
         };
-        match self.session.execute(command) {
+        match self.execute_transport(command) {
             Ok(()) => MediaKeyOutcome::Executed,
             Err(err) => MediaKeyOutcome::Failed(err),
         }

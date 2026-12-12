@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -22,6 +23,7 @@ import zipfile
 sys.dont_write_bytecode = True
 
 from release.plugin_runtime import verify_runtime_receipt
+from run_evidence import RunEvidence, file_sha256 as _file_sha256, host, record_run
 from rust_tests import LIBTEST_FORMAT, PLUGIN_SUITES, configure_mpv_env, passed_tests, plugin_test_args
 
 if not __debug__:
@@ -45,11 +47,6 @@ def cargo_target_dir(env: dict[str, str] | None = None) -> Path:
         return ROOT / "target"
     path = Path(raw)
     return path if path.is_absolute() else (ROOT / path)
-
-
-def _file_sha256(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def _zig_binary_valid(zig: Path) -> bool:
@@ -373,6 +370,8 @@ def audit_ignored(
     missing = []
     for (crate, target), tests in sorted(inventory.items()):
         for test in sorted(tests):
+            if not all(re.fullmatch(r"[\w:-]+", name) for name in (crate, target, test)):
+                raise RuntimeError("Invalid ignored test identity")
             row = {"crate": crate, "target": target, "test": test}
             if crate == "iris-plugin-host" and test in passed.get(target, ()):
                 row["suite"] = target
@@ -431,6 +430,7 @@ def run_workspace_v2_tests(
     *,
     official_dir: Path | None = None,
     build_iris_binary: bool = False,
+    evidence: RunEvidence | None = None,
 ):
     bins = resolve_workspace_test_executables(base_env)
     resolved_official_dir = (ROOT / "target/plugin-v2/official") if official_dir is None else official_dir
@@ -438,6 +438,20 @@ def run_workspace_v2_tests(
     webdav = resolved_official_dir / "iris.webdav.irisplugin"
     if not guides.is_file() or not webdav.is_file():
         raise SystemExit(f"Official packages missing in {resolved_official_dir}")
+
+    if evidence is not None:
+        examples = []
+        for manifest in sorted((ROOT / "examples/plugins").glob("*/plugin.json")):
+            name = json.loads(manifest.read_text(encoding="utf-8"))["id"]
+            if not re.fullmatch(r"example\.[a-z0-9-]+", name):
+                raise ValueError("Invalid example package identifier")
+            examples.append(examples_dir / f"{name}.irisplugin")
+        fixtures = {p.name: evidence.watch(p) for p in (guides, webdav, c_guest, rust_guest, *examples)}
+        # --ignored --list inspects every workspace harness, not just the five suites.
+        for (crate, target), binary in sorted(bins.items()):
+            if not all(re.fullmatch(r"[\w:-]+", name) for name in (crate, target)):
+                raise RuntimeError("Invalid test target")
+            fixtures[f"harness.{crate}.{target}"] = evidence.watch(binary)
 
     host_dir = ROOT / "crates/iris-plugin-host"
     common_env = dict(base_env, CARGO_MANIFEST_DIR=str(host_dir))
@@ -482,7 +496,28 @@ def run_workspace_v2_tests(
     passed = {label: passed_tests(label, run.stdout) for label, _, run in results if label in PLUGIN_SUITES}
     records = audit_ignored(list_ignored(bins, base_env), passed)
     print_inventory(records)
+    if evidence is not None:
+        evidence.passed("ignored-tests", records, None, fixtures)
     return records
+
+
+def verify_smoke_output(receipt: dict) -> dict[str, str]:
+    """Only the runtime measurements and official identities belong in public CI artifacts."""
+    verify_runtime_receipt(receipt)
+    system, arch = host()
+    if (set(receipt) != {"status", "protocol", "abi", "api_version", "engine", "os", "arch", "debug", "plugins"}
+            or receipt["os"] != system or receipt["arch"] != {"arm64": "aarch64"}.get(arch, arch)
+            or receipt["debug"] is not True or receipt["engine"] != "pulley64"
+            or not re.fullmatch(r"\d+\.\d+\.\d+", receipt["api_version"])):
+        raise ValueError("Unexpected plugin runtime identity")
+    measurements = {"compile_ms", "cache_hit_ms", "instantiate_ms", "callback_ms"}
+    for row in receipt["plugins"]:
+        if (set(row) != measurements | {"plugin", "content_sha256", "wasm_bytes"}
+                or type(row["wasm_bytes"]) is not int or row["wasm_bytes"] <= 0
+                or any(type(row[key]) not in (int, float) or not math.isfinite(row[key]) or row[key] < 0
+                       for key in measurements)):
+            raise ValueError("Unexpected plugin runtime measurements")
+    return {item["plugin"]: item["content_sha256"] for item in receipt["plugins"]}
 
 
 def main(argv: list[str] | None = None):
@@ -503,8 +538,8 @@ def main(argv: list[str] | None = None):
         build_fixtures_bundle(args.build_fixtures_only)
         return
 
-    env = configure_mpv_env(os.environ.copy())
     if args.list_ignored:
+        env = configure_mpv_env(os.environ.copy())
         inventory = list_ignored(resolve_workspace_test_executables(env), env)
         for (crate, target), names in sorted(inventory.items()):
             for name in sorted(names):
@@ -513,14 +548,15 @@ def main(argv: list[str] | None = None):
         return
 
     directory = ROOT / "target/v2-ci"
-    directory.mkdir(parents=True, exist_ok=True)
+    paths = {kind: directory / f"{kind}.json" for kind in ("jit-smoke", "ignored-tests")}
+    with record_run(ROOT, paths) as evidence:
+        run_checks(directory, evidence)
+
+
+def run_checks(directory: Path, evidence: RunEvidence):
+    env = configure_mpv_env(os.environ.copy())
     prebuilt_raw = os.environ.get("IRIS_V2_PREBUILT_FIXTURES", "").strip()
     reuse_workspace_tests = os.environ.get("IRIS_V2_REUSE_WORKSPACE_TESTS", "").strip() == "1"
-    runtime_path = directory / "jit-smoke.json"
-    coverage_path = directory / "ignored-tests.json"
-    runtime_path.unlink(missing_ok=True)
-    coverage_path.unlink(missing_ok=True)
-    records = None
 
     # Verification runs in ROOT, but the native test processes run in the host
     # crate. Resolve the caller's inputs before changing working directories.
@@ -558,24 +594,26 @@ def main(argv: list[str] | None = None):
             raise SystemExit(f"Prebuilt example fixtures missing in {examples_dir}")
         if not c_guest.is_file() or not rust_guest.is_file():
             raise SystemExit(f"Prebuilt contract Wasm fixtures missing in {prebuilt / 'contracts'}")
-        records = run_workspace_v2_tests(
+        run_workspace_v2_tests(
             env,
             c_guest,
             rust_guest,
             examples_dir,
             official_dir=official_dir,
             build_iris_binary=True,
+            evidence=evidence,
         )
         iris_built = True
     elif reuse_workspace_tests:
         c_guest, rust_guest = _build_examples_and_contracts(directory, ROOT / "target/v2-contracts")
-        records = run_workspace_v2_tests(
+        run_workspace_v2_tests(
             env,
             c_guest,
             rust_guest,
             ROOT / "target/plugin-v2/examples",
             official_dir=official_dir,
             build_iris_binary=True,
+            evidence=evidence,
         )
         iris_built = True
     else:
@@ -594,14 +632,13 @@ def main(argv: list[str] | None = None):
             subprocess.run([sys.executable, "-B", str(ROOT / "scripts" / script), *script_args], cwd=ROOT, check=True)
 
     if not iris_built:
+        evidence.skip_inventory()
         subprocess.run(["cargo", "build", "--locked", "-p", "iris"], cwd=ROOT, env=env, check=True)
     executable = cargo_target_dir(env) / "debug" / ("iris.exe" if os.name == "nt" else "iris")
+    executable_digest = evidence.watch(executable)
     result = subprocess.run([str(executable), "--check-plugin-runtime"], cwd=ROOT, env=env, check=True, capture_output=True, text=True, timeout=180)
     receipt = json.loads(result.stdout)
-    verify_runtime_receipt(receipt)
-    runtime_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8", newline="\n")
-    if records is not None:
-        coverage_path.write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8", newline="\n")
+    evidence.passed("jit-smoke", receipt, executable_digest, verify_smoke_output(receipt))
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ mod settings_ops;
 mod shortcuts;
 mod window_fit;
 
+use std::io;
 use std::path::PathBuf;
 
 use iris_core::bookmarks::LocationStore;
@@ -199,27 +200,27 @@ pub fn initial_window_size(settings: &Settings) -> (f32, f32) {
 /// Pre-window startup workbench bundle loaded before opening `PluginHost` and the GPUI window.
 pub struct StartupWorkbench {
     pub(crate) workbench: WorkbenchController,
-    /// Only populated when a sibling cannot safely reload its locations file.
-    pub(crate) blocked_locations: Option<LocationStore>,
+    /// Loaded under the same restore lock as settings, keymap and presets.
+    /// Secondary windows may instead inherit their sibling's write block.
+    pub(crate) locations: Option<LocationStore>,
 }
 
 impl StartupWorkbench {
-    /// Loads `Keymap`, `Settings`, and `PresetManager` from default user config paths
-    /// with Fail-Closed protection.
-    pub fn load() -> Self {
+    /// A failed recovery must stop cold startup before enabling plugins, applying
+    /// key bindings, or triggering any other effect of an uncommitted profile.
+    pub fn load() -> io::Result<Self> {
+        if let Some(settings) = iris_core::settings::path() {
+            let keymap = iris_core::keymap::keymap_path().ok_or(io::ErrorKind::InvalidInput)?;
+            let presets = iris_core::preset::presets_path().ok_or(io::ErrorKind::InvalidInput)?;
+            return Self::load_from_paths(settings, keymap, presets);
+        }
         let keymap = Keymap::load();
         let loaded_settings = Settings::load_checked();
-        let settings_path = iris_core::settings::path();
         let presets = PresetManager::load();
-        Self {
-            blocked_locations: None,
-            workbench: WorkbenchController::from_loaded(
-                loaded_settings,
-                keymap,
-                presets,
-                settings_path,
-            ),
-        }
+        Ok(Self {
+            locations: None,
+            workbench: WorkbenchController::from_loaded(loaded_settings, keymap, presets, None),
+        })
     }
 
     /// Deterministic constructor using explicit backing paths (`presets.json` co-located
@@ -237,29 +238,72 @@ impl StartupWorkbench {
         keymap_path: PathBuf,
         presets_path: PathBuf,
     ) -> Self {
+        Self::load_from_paths(settings_path, keymap_path, presets_path).unwrap_or_else(|err| {
+            // Keep explicit-path headless consumers inert without opening any
+            // unverified section (even if it is a symlink or special file).
+            log::error!("profile recovery failed: {:?}", err.kind());
+            let settings = Settings {
+                privacy_mode: true,
+                auto_update: iris_core::settings::AutoUpdateMode::Off,
+                ..Settings::default()
+            };
+            let mut workbench = WorkbenchController::new(settings, Keymap::default());
+            workbench.preset_rt.block_settings_writes();
+            workbench.keymap.block_writes();
+            workbench.presets.block_writes();
+            let mut locations = LocationStore::default();
+            locations.block_writes();
+            Self {
+                workbench,
+                locations: Some(locations),
+            }
+        })
+    }
+
+    fn load_from_paths(
+        settings_path: PathBuf,
+        keymap_path: PathBuf,
+        presets_path: PathBuf,
+    ) -> io::Result<Self> {
+        if settings_path.file_name().is_none() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // A first launch should not create a profile just to read defaults.
+        let parent = settings_path.parent().filter(|p| !p.as_os_str().is_empty());
+        let missing = parent.map(|p| p.try_exists()).transpose()? == Some(false);
+        let _guard = if missing {
+            None
+        } else {
+            backup::recover_before_load(&settings_path, &keymap_path, &presets_path)?
+        };
         let keymap = Keymap::load_from(&keymap_path);
         let loaded_settings = Settings::load_from_checked(&settings_path);
         let presets = PresetManager::load_from(&presets_path);
-        Self {
-            blocked_locations: None,
+        let locations = LocationStore::load_from(&settings_path.with_file_name("locations.json"));
+        // Another process may have created the profile between unguarded reads.
+        if missing && parent.map(|p| p.try_exists()).transpose()? == Some(true) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(Self {
+            locations: Some(locations),
             workbench: WorkbenchController::from_loaded(
                 loaded_settings,
                 keymap,
                 presets,
                 Some(settings_path),
             ),
-        }
+        })
     }
 
     pub fn settings(&self) -> &Settings {
         self.workbench.settings()
     }
 
-    pub(crate) fn into_workbench(self, locations: &mut LocationStore) -> WorkbenchController {
-        if let Some(blocked) = self.blocked_locations {
-            *locations = blocked;
-        }
-        self.workbench
+    pub(crate) fn into_parts(self) -> (WorkbenchController, LocationStore) {
+        (
+            self.workbench,
+            self.locations.unwrap_or_else(LocationStore::load),
+        )
     }
 
     pub fn keymap(&self) -> &Keymap {
@@ -477,7 +521,7 @@ impl WorkbenchController {
         settings.window_fullscreen = false;
         settings.window_maximized = false;
         StartupWorkbench {
-            blocked_locations: None,
+            locations: None,
             workbench: Self {
                 settings,
                 presets: self.presets.clone(),

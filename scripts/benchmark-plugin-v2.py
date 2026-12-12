@@ -14,6 +14,29 @@ import tempfile
 import time
 
 
+def parse_ps_sample(text):
+    fields = text.split()
+    if not fields or not fields[0].isdigit():
+        return None, None, None  # the process already exited
+    rss = int(fields[0]) * 1024
+    cpu = None
+    if len(fields) == 2:
+        # macOS shows minutes:seconds.hundredths, Linux uses [[days-]hh:]mm:ss.
+        days, _, clock = fields[1].rpartition("-")
+        try:
+            seconds = 0.0
+            for part in clock.split(":"):
+                seconds = seconds * 60 + float(part)
+            cpu = seconds + int(days or 0) * 86400
+        except ValueError:
+            pass
+    # On macOS the process can exit between poll() and ps, which may still
+    # emit a zeroed row. It must not reset an earlier cumulative CPU sample.
+    if rss == 0 and cpu == 0:
+        return None, None, None
+    return rss, rss, cpu
+
+
 def sample_process_metrics(process):
     """Return (working_set_bytes, peak_working_set_bytes, cpu_seconds) for a running Popen."""
     if os.name == "nt":
@@ -38,9 +61,9 @@ def sample_process_metrics(process):
         cpu = sum((v.dwHighDateTime << 32) | v.dwLowDateTime for v in fields[2:]) / 10_000_000
         return counters.ws, counters.peak_ws, cpu
 
-    result = subprocess.run(["ps", "-o", "rss=", "-p", str(process.pid)], capture_output=True, text=True)
-    rss = int(result.stdout) * 1024 if result.stdout.strip().isdigit() else None
-    return rss, rss, None
+    result = subprocess.run(["ps", "-o", "rss=", "-o", "time=", "-p", str(process.pid)],
+                            capture_output=True, text=True, timeout=5)
+    return parse_ps_sample(result.stdout)
 
 
 def windows_sample(process):
@@ -48,14 +71,14 @@ def windows_sample(process):
     return peak_ws, cpu
 
 
-def measure(executable):
+def measure(executable, *, env=None):
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-        start = time.monotonic()
-        process = subprocess.Popen([str(executable), "--check-plugin-runtime"], stdout=stdout, stderr=stderr)
+        start = time.perf_counter()
+        process = subprocess.Popen([str(executable), "--check-plugin-runtime"], stdout=stdout, stderr=stderr, env=env)
         rss, cpu = 0, None
         try:
             while process.poll() is None:
-                if time.monotonic() - start > 180:
+                if time.perf_counter() - start > 180:
                     raise TimeoutError("plugin runtime benchmark exceeded 180 seconds")
                 _, sample, cpu_sample = sample_process_metrics(process)
                 rss = max(rss, sample or 0)
@@ -72,7 +95,7 @@ def measure(executable):
         result = json.load(stdout)
         if result.get("status") != "ok" or result.get("protocol") != 2 or result.get("abi") != 2:
             raise RuntimeError("invalid runtime receipt")
-        return {"wall_ms": (time.monotonic() - start) * 1000, "peak_rss_bytes": rss,
+        return {"wall_ms": (time.perf_counter() - start) * 1000, "peak_rss_bytes": rss,
                 "cpu_seconds_sampled": cpu, "receipt": result}
 
 

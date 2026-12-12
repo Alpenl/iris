@@ -5,8 +5,8 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 
+from run_evidence import failure_reason, record_run, write_json
 from rust_tests import successful_run
 
 
@@ -35,28 +35,45 @@ def measurement(log: str, test_name: str, prefix: str) -> str:
     return values[0]
 
 
+def build_media_test(root: Path, env: dict, *, release: bool = False) -> Path:
+    """Execute exactly the test artifact emitted by this Cargo build, including for HLS."""
+    target = "player_scoped_plugin"
+    command = ["cargo", "test", "--locked", "-p", "iris-app", "--test", target, "--no-run",
+               "--message-format=json-render-diagnostics"]
+    if release:
+        command.append("--release")
+    build = subprocess.run(command, cwd=root, env=env, stdout=subprocess.PIPE, encoding="utf-8",
+                           check=True, timeout=None if release else 300)
+    artifacts = (json.loads(line) for line in build.stdout.splitlines() if line.startswith("{"))
+    tests = [item for item in artifacts if item.get("reason") == "compiler-artifact" and item.get("executable")
+             and item["target"]["name"] == target and "test" in item["target"]["kind"]
+             and item["profile"].get("test") is True]
+    debug = not release
+    if len(tests) != 1 or tests[0]["profile"].get("debug_assertions") is not debug:
+        raise ValueError("expected one player_scoped_plugin test executable with the requested profile")
+    return Path(tests[0]["executable"])
+
+
 @contextmanager
-def record_receipt(path: Path):
-    # Invalidate the previous success before even resolving the tools. A killed
-    # process must leave no success behind while a new run is in progress.
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists() and not path.is_file():
-        raise ValueError(f"expected a regular receipt file at {path}")
-    path.unlink(missing_ok=True)
+def record_receipt(root: Path, path: Path, kind: str, *, release: bool = False):
     result = {"exit_code": 1}
     try:
-        yield result
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        result["error"] = str(error)
-        if isinstance(error, subprocess.CalledProcessError):
-            result["exit_code"] = error.returncode
-        print(error, file=sys.stderr)
-        raise SystemExit(result["exit_code"]) from error
-    else:
-        result["exit_code"] = 0
-    finally:
-        with tempfile.TemporaryDirectory(dir=path.parent) as directory:
-            staged = Path(directory) / "receipt.json"
-            staged.write_text(json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2) + "\n",
-                              encoding="utf-8", newline="\n")
-            staged.replace(path)
+        with record_run(root, {kind: path}, "release" if release else "debug") as run:
+            result.update(source_commit=run.source_commit, source_dirty=run.source_dirty)
+            yield result, run
+            result["exit_code"] = 0
+            fixtures = result["files"] if kind == "adaptive-receipt" else {"reference.mp4": result["fixture"]["sha256"]}
+            run.passed(kind, result, result["test_executable_sha256"], fixtures)
+    except BaseException as error:
+        # Keep the legacy failed receipt and the original process exit code. Its
+        # captured libtest output is local only and never part of CI uploads.
+        result["exit_code"] = error.returncode if isinstance(error, subprocess.CalledProcessError) else 1
+        result["error"] = failure_reason(error)
+        try:
+            write_json(path, result)
+        except (OSError, ValueError):
+            error.add_note("Could not publish failed media receipt.")
+        if isinstance(error, (OSError, ValueError, subprocess.SubprocessError)):
+            print(f"{kind} failed ({result['error']})", file=sys.stderr)
+            raise SystemExit(result["exit_code"]) from error
+        raise

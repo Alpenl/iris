@@ -551,14 +551,17 @@ impl WindowManager {
             .ok()
     }
 
-    fn secondary_startup_for(anchor_id: Option<u64>, cx: &mut App) -> StartupWorkbench {
+    fn secondary_startup_for(
+        anchor_id: Option<u64>,
+        cx: &mut App,
+    ) -> std::io::Result<StartupWorkbench> {
         let windows = Self::live_windows(cx);
         let source = anchor_id
             .and_then(|id| windows.iter().find(|w| w.id == id))
             .or_else(|| windows.first())
             .and_then(|w| w.shell.upgrade());
         match source {
-            Some(entity) => entity.read(cx).app.clone_workbench_for_secondary_window(),
+            Some(entity) => Ok(entity.read(cx).app.clone_workbench_for_secondary_window()),
             None => StartupWorkbench::load(),
         }
     }
@@ -577,8 +580,10 @@ impl WindowManager {
         if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
             return;
         }
-        let startup = Self::secondary_startup_for(anchor_id, cx);
-        if let Err(err) = Self::open_window_inner(startup, action, anchor_id, true, cx) {
+        let opened = Self::secondary_startup_for(anchor_id, cx)
+            .map_err(anyhow::Error::from)
+            .and_then(|startup| Self::open_window_inner(startup, action, anchor_id, true, cx));
+        if let Err(err) = opened {
             log::error!("spawning new window failed: {err:#}");
             if let Some(mru) = Self::live_windows(cx)
                 .first()
@@ -984,6 +989,21 @@ impl WindowManager {
                 shell.clear_history_previews(cx);
                 shell.notify_ui(cx);
             });
+        }
+    }
+
+    /// Apply just the committed folder preference, without rebroadcasting unrelated settings.
+    pub(super) fn broadcast_folder_skip(source_id: u64, cx: &mut App) {
+        for win in Self::live_windows(cx) {
+            if win.id != source_id
+                && let Some(shell) = win.shell.upgrade()
+            {
+                shell.update(cx, |shell, cx| {
+                    if shell.app.refresh_folder_skip() {
+                        shell.notify_ui(cx);
+                    }
+                });
+            }
         }
     }
 

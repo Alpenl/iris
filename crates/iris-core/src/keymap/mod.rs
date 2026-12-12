@@ -657,6 +657,7 @@ impl Keymap {
                 "keymap.json is write-blocked",
             ));
         }
+        let _guard = crate::profile_restore::guard_save(path)?;
         fs_util::atomic_write(path, self.export_json()?)
     }
 

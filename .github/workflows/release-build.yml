@@ -377,6 +377,30 @@ jobs:
       IRIS_APPLE_APP_PASSWORD: ${{ secrets.IRIS_APPLE_APP_PASSWORD }}
       IRIS_APPLE_TEAM_ID: ${{ secrets.IRIS_APPLE_TEAM_ID }}
       IRIS_MAC_SIGN_IDENTITY: ${{ secrets.IRIS_MAC_SIGN_IDENTITY }}
+  replay-upgrade:
+    if: needs.resolve.outputs.publish == 'false'
+    needs: resolve
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Replay the last two signed public releases without signing the dry run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 -B scripts/release/verify_upgrade.py replay --repo "$GITHUB_REPOSITORY" \
+            --report "$RUNNER_TEMP/upgrade-replay.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: upgrade-replay-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/upgrade-replay.json
+          if-no-files-found: error
+          retention-days: 7
   publish:
     if: needs.resolve.outputs.publish == 'true'
     needs: [resolve, rust-source, package-windows-x86_64, package-macos-arm64, package-macos-x86_64]
@@ -384,13 +408,13 @@ jobs:
     permissions:
       contents: write
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       IRIS_VERSION: ${{ needs.resolve.outputs.version }}
       IRIS_MODE: ${{ needs.resolve.outputs.mode }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.12'
@@ -405,6 +429,8 @@ jobs:
           path: ${{ runner.temp }}/rust-source-download
       - name: Assemble multi-platform release assets and verify SHA-256 digests
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           ASSETS="$RUNNER_TEMP/release-assets"
@@ -494,6 +520,7 @@ jobs:
             --version "$IRIS_VERSION" \
             --assets-dir "$ASSETS" \
             --sums-file "$SUMS" \
+            --retain-base "$RUNNER_TEMP/upgrade-base" \
             --output-meta "$DELTAS_META"
           (
             cd "$ASSETS"
@@ -514,20 +541,34 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B scripts/release/sign-latest-manifest.py --manifest "$RUNNER_TEMP/release-assets/latest.json"
+      - name: Require the previous updater to accept the signed candidate and reconstruct every delta
+        run: |
+          python3 -B scripts/release/verify_upgrade.py verify --version "$IRIS_VERSION" \
+            --previous-dir "$RUNNER_TEMP/upgrade-base" --assets-dir "$RUNNER_TEMP/release-assets" \
+            --report "$RUNNER_TEMP/upgrade-acceptance.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: upgrade-acceptance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/upgrade-acceptance.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Recheck remote release tag
         shell: bash
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
         run: |
           set -euo pipefail
           python3 -B scripts/release/check-release-gate.py tag --repo "$GITHUB_REPOSITORY" --tag "v$IRIS_VERSION" --sha "$RELEASE_SHA"
-      - name: Publish GitHub release
+      - name: Publish GitHub release and verify public downloads
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
         run: |
           set -euo pipefail
           ASSETS="$RUNNER_TEMP/release-assets"
           NOTES="$RUNNER_TEMP/release-notes.md"
-          TAG="v${IRIS_VERSION}"
           EXPECTED_ASSETS=(
             "Iris-${IRIS_VERSION}-macos-arm64.dmg"
             "Iris-${IRIS_VERSION}-macos-arm64.zip"
@@ -557,11 +598,6 @@ jobs:
             echo "$ACTUAL_ASSETS" >&2
             exit 1
           fi
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$ASSETS"/* --clobber --repo "$GITHUB_REPOSITORY"
-          else
-            gh release create "$TAG" "$ASSETS"/* --verify-tag \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "Iris ${TAG}" \
-              --notes-file "$NOTES"
-          fi
+          python3 -B scripts/release/publish_release.py publish \
+            --repo "$GITHUB_REPOSITORY" --version "$IRIS_VERSION" --sha "$RELEASE_SHA" \
+            --assets-dir "$ASSETS" --notes-file "$NOTES" --sums-file "$RUNNER_TEMP/SHA256SUMS.txt"

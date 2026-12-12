@@ -18,6 +18,8 @@ libmpv 可通过 `MPV_LIB_DIR` 指定。Windows x64 MSVC 默认查找工作区 `
 
 ## 提交前如何确认检查范围
 
+日常入口见[本地开发与验收](DEVELOPMENT.md)。`scripts/dev.py check --dry-run` 列出将执行的命令，`scripts/dev.py report` 将本次测试证据与历史记录分开列出。性能采样和版本比较见[性能测量](PERFORMANCE.md)。
+
 在仓库根目录使用 Python 3.12，与 Checks 一致。前两条命令只预览选测，第三条执行仓库检查。
 
 ```bash
@@ -31,7 +33,7 @@ python3 -B scripts/check-project.py
 | 选测结果 | Checks 在 PR 上执行的工作 |
 |---|---|
 | `docs_only=true` | 普通根目录或 `docs/` Markdown，跳过平台构建与测试 |
-| `scripts_only=true` | 核对内嵌插件，在 macOS ARM 和 Windows 跑仓库检查与 Python 测试。两份 README、`docs/DECISIONS.md` 和 `CHANGELOG.md` 也走这条路径，打包测试会核对源码分发说明和当前版本的更新内容 |
+| `scripts_only=true` | 核对内嵌插件，在 macOS ARM 和 Windows 跑仓库检查与 Python 测试。两份 README、`docs/DECISIONS.md`、`CHANGELOG.md` 和验收表所在的 `docs/TESTING.md`、`docs/PLUGIN_V2_ARCHITECTURE.md` 也走这条路径 |
 | 两项均为 `false` | macOS ARM 和 Windows 跑工作区测试、插件专项及构建检查。Intel Mac 的原生运行时验证在主线和其他非 PR 运行中执行 |
 
 `official_plugins_changed=true` 表示需要重建官方包。非 PR 事件、空差异、缺少父提交或无法解析构建输入时，默认执行全量检查和官方重建。改选测规则时，在 [test_ci_changes.py](../scripts/test_ci_changes.py) 补上应触发和应跳过的场景。PR 预览不能替代发版所需的主线 Checks。
@@ -66,6 +68,37 @@ cargo test --locked -p iris-plugin-host --lib compare_pulley64_vs_cranelift_disp
 ```
 
 前两项需要含 libx264 的 FFmpeg，分别验证本机 HLS 解码与跳转、十分钟 4K 样本回环传输。传输测试不验证解码、显示或公网播放。结果写到 `target/v2-contracts/` 下的 `adaptive-receipt.json` 与 `transport-receipt.json`。只有本次命令成功且对应记录的 `exit_code` 为零，才计为通过。
+
+## 备份中断与目录跳过
+
+```bash
+cargo test --locked -p iris-app --lib workbench::backup::
+cargo test --locked -p iris-plugin-host --lib official::migration::
+python3 -B scripts/dev.py test playback
+cargo build --locked -p iris --features iris/devtools
+python3 -B scripts/test-folder-skips.py --bin target/debug/iris
+```
+
+备份测试在临时配置目录中启动独立子进程，分别在替换各个文件之后直接退出，再用新进程启动。检查原文件字节、原先不存在的文件、隐私设置、未完成恢复的写保护和外部编辑。磁盘满和权限故障通过注入模拟。锁竞争使用实际文件锁，Windows 另测禁止共享删除的占用句柄。不要在个人配置目录里制造故障。
+
+实窗脚本需要可见桌面及带 libx264 的 FFmpeg，Windows 路径为 `target/debug/iris.exe`。脚本在独立配置里生成本地视频并检查实际播放时间、后端 EOF 和暂停状态。核对用户回拉、手动跳进片尾、子目录和隐私模式，并对照媒体文件清单和哈希。结果与运行信息分别写入 `target/v2-contracts/folder-skips.json` 和同名 `.evidence.json`。手动补测时，在设置 → 播放 → 视频修改秒数，确认其他窗口同步、重启保留、清除后不再跳过。
+
+## 发行包与旧客户端
+
+以下命令只读访问已有发行版。使用含发布标签和完整历史的签出、Python 3.12、Cargo、GitHub CLI 和支持 Ed25519 的 OpenSSL。macOS 可用 `--openssl "$(brew --prefix openssl@3)/bin/openssl"` 指定程序。公开附件审计会逐个下载整个发行版，注意流量。
+
+```bash
+python3 -B scripts/release/publish_release.py audit --repo Alpenl/iris \
+  --version 0.0.35 --sha "$(git rev-parse 'v0.0.35^{commit}')"
+python3 -B scripts/release/verify_upgrade.py replay --repo Alpenl/iris \
+  --from-version 0.0.34 --version 0.0.35
+```
+
+- `audit` 对照标签、发布说明、签名清单和 GitHub 附件清单，匿名下载核对长度和 SHA-256。三个完整 ZIP 内的源码摘要也必须对应同版本附件。
+- `replay` 在临时目录里编译前一标签中的更新器，验证两个签名清单、四种安装类型的选包和所有已声明的增量。对照完整包核对重建后的路径、内容、删除清单和 Mac 可执行位。Windows 安装版另测安装目录不可用时选择完整安装程序。此项不替换本机应用。
+- 打包作业分别挂载只读 DMG、在干净的 Windows runner 静默安装并卸载。要求实际安装目录与对应 ZIP 相符，Windows 只排除安装器生成的 `unins000.exe` 和 `unins000.dat`。核对源码附件摘要、媒体锁及 Iris 源码内容。
+- 选择 `mode=local`、`publish_release=false` 时，工作流回放最近两个签名发行版。候选包只执行本机打包检查，不签署新的更新清单。正式发布会把旧客户端校验放在签署候选清单之后、发布之前。旧版本或基础包不可用时停止。
+- 重试发布时已存在的附件必须与本次暂存结果一致。草稿绑定整套附件摘要，公开版本必须已有可验证的清单和签名，才能补传有证据的缺项。内容冲突时保留原件，禁止以同一版本替换不同内容。
 
 ## 测试素材
 

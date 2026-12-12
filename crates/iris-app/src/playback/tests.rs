@@ -1804,3 +1804,265 @@ fn eof_outcome_covers_all_five_modes_scrub_seek_live_duration_guards_and_replay_
     assert_eq!(r_frame_eof.eof_outcome, EofOutcome::SaveAndSettle);
     assert!(!r_frame_eof.eof_natural_settle);
 }
+
+fn episode(resume: f64) -> PlaybackOrchestrator<FakeSession> {
+    let mut session = FakeSession {
+        local_path: Some(std::env::temp_dir().join("season/01.mp4")),
+        ..Default::default()
+    };
+    session.state.time_pos = 0.;
+    let mut ctrl = PlaybackOrchestrator::new(session, Instant::now());
+    ctrl.on_media_open_succeeded(PhotoDefault::Fit);
+    ctrl.bind_folder_skip(resume, |_| {
+        Some(iris_core::store::FolderSkip {
+            intro_seconds: 10,
+            outro_seconds: 15,
+        })
+    });
+    ctrl
+}
+
+fn episode_tick(
+    ctrl: &mut PlaybackOrchestrator<FakeSession>,
+    mode: OnEof,
+    events: Vec<SessionEvent>,
+) -> super::PlaybackEventReport {
+    ctrl.process_session_updates(events, false, false, false, mode, ctrl.last_stats_refresh)
+}
+
+#[test]
+fn folder_skip_intro_once_with_later_resume_and_manual_rewind_respected() {
+    for resume in [0., 5., 10., 75.] {
+        let mut ctrl = episode(resume);
+        // mpv can report zero before applying its requested start position.
+        episode_tick(
+            &mut ctrl,
+            OnEof::Next,
+            vec![SessionEvent::Loaded, SessionEvent::Position(0.)],
+        );
+        episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(resume)]);
+        episode_tick(
+            &mut ctrl,
+            OnEof::Next,
+            vec![SessionEvent::Reconfigured, SessionEvent::Position(1.)],
+        );
+        let expected = usize::from(resume < 10.);
+        assert_eq!(ctrl.session().commands.len(), expected);
+        if expected == 1 {
+            assert_eq!(ctrl.session().commands, ["SeekAbsolute(10)"]);
+        }
+        ctrl.seek_absolute(2.);
+        for pos in [2., 2.2, 3.] {
+            episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(pos)]);
+        }
+        assert_eq!(ctrl.session().commands.len(), expected + 1);
+    }
+    let mut ctrl = episode(0.);
+    ctrl.seek_absolute(3.);
+    episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(3.)]);
+    assert_eq!(ctrl.session().commands, ["SeekAbsolute(3)"]);
+    let mut ctrl = episode(0.);
+    ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
+    for p in [0., 0.2] {
+        episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(p)]);
+    }
+    assert!(ctrl.session().fail_next.is_none() && ctrl.session().commands.is_empty());
+}
+
+#[test]
+fn folder_skip_outro_waits_for_real_eof_and_obeys_every_mode_once() {
+    for mode in OnEof::ALL {
+        let mut ctrl = episode(0.);
+        ctrl.session_mut().state.loop_file = mode.is_loop_file();
+        for p in [164.8, 165., 165.1, 164.9, 165.3] {
+            let report = episode_tick(&mut ctrl, mode, vec![SessionEvent::Position(p)]);
+            assert_eq!(report.eof_outcome, EofOutcome::None);
+            assert!(!report.ended && !report.changes.ended_settled);
+        }
+        if mode.is_loop_file() {
+            assert!(ctrl.session().commands.is_empty());
+            continue;
+        }
+        assert_eq!(ctrl.session().commands, ["SeekAbsolute(180)"]);
+        let report = episode_tick(
+            &mut ctrl,
+            mode,
+            vec![SessionEvent::Seek, SessionEvent::Position(180.)],
+        );
+        assert_eq!(report.eof_outcome, EofOutcome::None);
+        let report = episode_tick(&mut ctrl, mode, vec![SessionEvent::Ended(true)]);
+        let expected = if mode == OnEof::Pause {
+            assert!(report.eof_natural_settle);
+            EofOutcome::SaveAndSettle
+        } else {
+            EofOutcome::SaveAndStepNext {
+                wrap: mode.wraps_on_eof(),
+                shuffle: mode == OnEof::Shuffle,
+            }
+        };
+        assert_eq!(report.eof_outcome, expected);
+        let repeated = episode_tick(&mut ctrl, mode, vec![SessionEvent::Ended(true)]);
+        assert_eq!(repeated.eof_outcome, EofOutcome::None);
+    }
+}
+
+#[test]
+fn folder_skip_user_seek_scrub_pause_step_and_ab_loop_never_force_the_outro() {
+    for action in 0..10 {
+        let mut ctrl = episode(0.);
+        episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(164.9)]);
+        match action {
+            0 => {
+                ctrl.seek_absolute(165.1);
+            }
+            1 => {
+                ctrl.seek_relative_step(1., true);
+            }
+            2 => {
+                ctrl.seek_percent(92., true).unwrap();
+            }
+            3 => {
+                ctrl.handle_media_key(MediaKeyInput::Seek(165.1));
+            }
+            4 => {
+                ctrl.frame_step(true);
+            }
+            5 => {
+                ctrl.session_mut().state.paused = true;
+            }
+            6 => {
+                ctrl.session_mut().state.ab_start = Some(20.);
+            }
+            7 => {
+                episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Seek]);
+            }
+            8 => {
+                ctrl.session_mut().state.buffering = true;
+            }
+            _ => {}
+        }
+        for p in [165.1, 165.2, 166.] {
+            let report = ctrl.process_session_updates(
+                vec![SessionEvent::Position(p)],
+                false,
+                false,
+                action == 9,
+                OnEof::Next,
+                Instant::now(),
+            );
+            assert_eq!(report.eof_outcome, EofOutcome::None);
+        }
+        assert!(
+            !ctrl
+                .session()
+                .commands
+                .iter()
+                .any(|c| c == "SeekAbsolute(180)"),
+            "action {action}"
+        );
+    }
+}
+
+#[test]
+fn folder_skip_rejects_unknown_live_remote_audio_private_and_unusable_ranges() {
+    for setup in [
+        &(|s: &mut FakeSession| s.kind = None) as &dyn Fn(&mut FakeSession),
+        &|s| s.kind = Some(Kind::Photo),
+        &|s| s.kind = Some(Kind::Audio),
+        &|s| s.local_path = None,
+        &|s| s.local_path = Some(std::env::temp_dir().join("unknown.xyz")),
+        &|s| s.state.is_live = true,
+        &|s| s.share_identity = false,
+    ] {
+        let mut ctrl = episode(0.);
+        setup(ctrl.session_mut());
+        ctrl.bind_folder_skip(0., |_| panic!("ineligible media must not read preferences"));
+        assert!(ctrl.current_folder_skip().is_none());
+    }
+    for duration in [f64::NAN, f64::INFINITY, -1., 0., 3., 24., 25., 25.99] {
+        let mut ctrl = episode(0.);
+        for p in [0., 9.9, 10.1] {
+            episode_tick(
+                &mut ctrl,
+                OnEof::Next,
+                vec![SessionEvent::Duration(duration), SessionEvent::Position(p)],
+            );
+        }
+        assert!(ctrl.session().commands.is_empty(), "duration {duration}");
+    }
+    let mut ctrl = episode(0.);
+    episode_tick(
+        &mut ctrl,
+        OnEof::Next,
+        vec![SessionEvent::Seekable(false), SessionEvent::Position(0.)],
+    );
+    assert!(ctrl.session().commands.is_empty());
+}
+
+#[test]
+fn folder_skip_adjacent_episodes_do_not_share_crossings_or_late_positions() {
+    let mut ctrl = episode(0.);
+    episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(164.9)]);
+    let stale = ctrl.begin_local_load(Some(std::env::temp_dir().join("season/other.mp4")));
+    let next = std::env::temp_dir().join("season/02.mp4");
+    let generation = ctrl.begin_local_load(Some(next.clone()));
+    assert!(!ctrl.accept_prepared_load(stale));
+    episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(165.1)]);
+    assert!(ctrl.session().commands.is_empty());
+    assert!(ctrl.accept_prepared_load(generation));
+    ctrl.session_mut().local_path = Some(next.clone());
+    ctrl.session_mut().state.loaded = false;
+    ctrl.on_media_open_succeeded(PhotoDefault::Fit);
+    ctrl.bind_folder_skip(0., |folder| {
+        assert_eq!(Some(folder), next.parent());
+        Some(iris_core::store::FolderSkip {
+            intro_seconds: 6,
+            outro_seconds: 15,
+        })
+    });
+    episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(165.2)]);
+    episode_tick(
+        &mut ctrl,
+        OnEof::Next,
+        vec![SessionEvent::Loaded, SessionEvent::Position(0.)],
+    );
+    for p in [6., 6.2, 165.3, 6.4] {
+        episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(p)]);
+    }
+    assert_eq!(ctrl.session().commands, ["SeekAbsolute(6)"]);
+    for p in [164.8, 165.1] {
+        episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(p)]);
+    }
+    assert_eq!(
+        ctrl.session().commands,
+        ["SeekAbsolute(6)", "SeekAbsolute(180)"]
+    );
+}
+
+#[test]
+fn folder_skip_waits_for_seek_barrier_before_accepting_new_crossings() {
+    let mut ctrl = episode(0.);
+    let tick = |ctrl: &mut PlaybackOrchestrator<FakeSession>, pos| {
+        episode_tick(ctrl, OnEof::Next, vec![SessionEvent::Position(pos)]);
+    };
+    tick(&mut ctrl, 164.6);
+    ctrl.seek_absolute(168.);
+    // Two already queued ticks for the same file arrive before mpv acknowledges the seek.
+    tick(&mut ctrl, 164.9);
+    tick(&mut ctrl, 165.1);
+    episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Seek]);
+    tick(&mut ctrl, 168.);
+    assert_eq!(ctrl.session().commands, ["SeekAbsolute(168)"]);
+    ctrl.seek_absolute(160.);
+    episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Seek]);
+    tick(&mut ctrl, 164.9);
+    tick(&mut ctrl, 165.1);
+    assert_eq!(
+        ctrl.session().commands,
+        [
+            "SeekAbsolute(168)",
+            "SeekAbsolute(160)",
+            "SeekAbsolute(180)"
+        ]
+    );
+}

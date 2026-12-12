@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Local Iris development checks. Run from any directory with Python 3.11+."""
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+if sys.version_info < (3, 11):
+    sys.exit("Iris development scripts require Python 3.11 or newer (CI uses Python 3.12).")
+import tomllib
+
+sys.dont_write_bytecode = True
+
+from run_evidence import host, source_state
+from rust_tests import LIBTEST_FORMAT, configure_mpv_env, passed_tests
+
+ROOT = Path(__file__).resolve().parents[1]
+PYTHON = [sys.executable, "-B"]
+PLAYBACK = [
+    ("iris-core", ["--lib"], ["player::machine::tests::", "store::folder_skip::tests::folder_skip_"]),
+    ("iris-app", ["--lib"], ["playback::tests::", "model::tests::folder_skip_"]),
+    ("iris-app", ["--test", "playback_headless"], ["headless_session_one_shot_attach_slot_and_two_phase_shutdown_contract"]),
+]
+
+
+def _probe(command: list[str]) -> tuple[str, str]:
+    """Never echo tool banners, environment values or stderr, which can contain user paths."""
+    if not shutil.which(command[0]):
+        return "missing", ""
+    try:
+        probe = subprocess.run(command, cwd=ROOT, capture_output=True, encoding="utf-8", errors="replace",
+                               timeout=10, env=dict(os.environ, RUSTUP_AUTO_INSTALL="0"))
+    except (OSError, subprocess.TimeoutExpired):
+        return "unavailable", ""
+    if probe.returncode:
+        return "unavailable", ""
+    return "ok", probe.stdout
+
+
+def _mpv(system: str, arch: str) -> str:
+    override = os.environ.get("MPV_LIB_DIR")
+    if system == "windows":
+        folder = Path(override) if override else ROOT / "target/deps/mpv"
+        if not (folder / "mpv.lib").is_file():
+            return "missing mpv.lib"
+        env = configure_mpv_env(os.environ.copy())
+        if not any((Path(part) / name).is_file() for part in env["PATH"].split(os.pathsep)
+                   for name in ("mpv-2.dll", "libmpv-2.dll")):
+            return "missing runtime DLL"
+    elif system == "macos":
+        folder = Path(override) if override else Path("/opt/homebrew/lib" if arch == "arm64" else "/usr/local/lib")
+        if not (folder / "libmpv.dylib").is_file():
+            return "missing libmpv.dylib"
+    else:
+        return "unsupported host for Iris app"
+    return "found (link/load untested)"
+
+
+def doctor() -> int:
+    system, arch = host()
+    commit, dirty = source_state(ROOT)
+    pinned = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
+    print(f"Host {system}/{arch}    Python {sys.version.split()[0]}    Rust pin {pinned}")
+    print(f"Checkout {commit or 'unavailable'}    dirty={dirty}")
+    print("Environment " + "  ".join(f"{key}={'set' if os.environ.get(key) else 'unset'}"
+                                      for key in ("MPV_LIB_DIR", "CARGO_TARGET_DIR", "RUSTUP_TOOLCHAIN")))
+    failed = commit is None
+    for name in ("git", "rustc", "cargo", "cargo-clippy", "rustfmt", "ffmpeg", "ffprobe", "cargo-deny"):
+        optional = name in ("ffmpeg", "ffprobe", "cargo-deny")
+        status, out = _probe([name, "-version" if name in ("ffmpeg", "ffprobe") else "--version"])
+        version = re.search(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?", out.split("\n", 1)[0])
+        if status == "ok" and not version:
+            status = "version unknown"
+        if name in ("cargo", "rustc") and version and version[0] != pinned:
+            status = "version mismatch"
+        print(f"{name:14} {status} {version[0] if version else ''}{' (optional)' if optional else ''}")
+        failed |= not optional and status != "ok"
+    status, encoders = _probe(["ffmpeg", "-hide_banner", "-encoders"])
+    if status == "ok":
+        status = "available" if re.search(r"\blibx264\b", encoders) else "missing"
+    print(f"libx264        {status} (optional media tests)")
+    status, targets = _probe(["rustup", "target", "list", "--installed", "--toolchain", pinned])
+    if status == "ok":
+        status = "installed" if "wasm32-unknown-unknown" in targets.splitlines() else "missing"
+    else:
+        status = "unknown (rustup unavailable)"
+    print(f"wasm32-unknown-unknown {status} (plugin builds)")
+    mpv = _mpv(system, arch)
+    print(f"libmpv         {mpv}")
+    return int(failed or not mpv.startswith("found"))
+
+
+def _show(command: list[str]):
+    shown = ["python3", *command[1:]] if command[0] == sys.executable else command
+    print("$ " + " ".join(shown), flush=True)
+
+
+def _platform_checks(scope: list[str]) -> bool:
+    cmd = [*PYTHON, "scripts/ci-changes.py", *scope]
+    _show(cmd)
+    selection = subprocess.run(cmd, cwd=ROOT, check=True, stdout=subprocess.PIPE, encoding="utf-8")
+    print(selection.stdout, end="")
+    flags = re.findall(r"^(docs_only|scripts_only|official_plugins_changed)=(true|false)$", selection.stdout, re.M)
+    if len(flags) != 3 or len(dict(flags)) != 3 or sum(value == "true" for _, value in flags) > 1:
+        raise ValueError("invalid CI selection")
+    return not any(dict(flags)[name] == "true" for name in ("docs_only", "scripts_only"))
+
+
+def check(base: str | None, dry_run: bool) -> int:
+    """A branch comparison cannot hide staged, unstaged or untracked local changes."""
+    if base is None:
+        full = _platform_checks(["--local"])
+    else:
+        full = _platform_checks(["--base", base])
+        if source_state(ROOT)[1] is not False:
+            full = _platform_checks(["--local"]) or full
+    # check-project already verifies the checked-in official Wasm and runs every offline Python suite.
+    commands = [[*PYTHON, "scripts/check-project.py"]]
+    if full:
+        commands.extend([
+            ["cargo", "fmt", "--all", "--", "--check"],
+            ["cargo", "test", "--locked", "--workspace"],
+            ["cargo", "clippy", "--locked", "--workspace", "--all-targets", "--features", "iris/devtools",
+             "--", "-D", "warnings"],
+        ])
+    for command in commands:
+        _show(command)
+        if not dry_run:
+            subprocess.run(command, cwd=ROOT, env=configure_mpv_env(os.environ.copy()), check=True)
+    return 0
+
+
+def playback(dry_run: bool) -> int:
+    for crate, target, filters in PLAYBACK:
+        command = ["cargo", "test", "--locked", "-p", crate, *target, "--", *filters, "--test-threads=1", *LIBTEST_FORMAT]
+        if "--test" in target:
+            command.append("--exact")
+        _show(command)
+        if dry_run:
+            continue
+        run = subprocess.run(command, cwd=ROOT, env=configure_mpv_env(os.environ.copy()),
+                             stdout=subprocess.PIPE, encoding="utf-8", errors="replace")
+        print(run.stdout, end="", flush=True)
+        run.check_returncode()
+        names = passed_tests(crate, run.stdout)
+        if "--test" in target and names != set(filters):
+            raise ValueError("unexpected playback_headless case")
+        if crate == "iris-app" and target == ["--lib"]:
+            policy = {name for name in names if name.startswith("playback::tests::folder_skip_")}
+            if not policy:
+                raise ValueError("no passing folder skip playback policy tests")
+            names -= policy  # Also require ordinary playback coverage.
+        for prefix in filters:
+            if not any(name.startswith(prefix) for name in names):
+                raise ValueError(f"no passing test for {crate} {prefix}")
+    return 0
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("doctor", help="Check local prerequisites without building or installing")
+    checks = commands.add_parser("check", help="Select local gates using the Checks path policy")
+    checks.add_argument("--base", help="Include changes between the named local revision and HEAD")
+    checks.add_argument("--dry-run", action="store_true", help="Show the selected commands only")
+    tests = commands.add_parser("test", help="Run focused, non-empty Rust test groups")
+    tests.add_argument("scope", choices=["playback"])
+    tests.add_argument("--dry-run", action="store_true")
+    report = commands.add_parser("report", help="Validate available evidence and summarize remaining acceptance work")
+    report.add_argument("--format", choices=["markdown", "json"])
+    report.add_argument("--output", type=Path, help="Write to this file (default stdout)")
+    report.add_argument("--github-summary", action="store_true", help="Append Markdown to GITHUB_STEP_SUMMARY")
+    report.add_argument("--require-plugins", action="store_true", help="Require the complete runtime and inventory pair")
+    compare = commands.add_parser("compare", help="Compare two measured revisions using performance.py")
+    compare.add_argument("base")
+    compare.add_argument("candidate")
+    compare.add_argument("options", nargs=argparse.REMAINDER, help="Additional performance.py options, e.g. --results-dir")
+    args = parser.parse_args(argv)
+    try:
+        if args.action == "doctor":
+            return doctor()
+        if args.action == "check":
+            return check(args.base, args.dry_run)
+        if args.action == "test":
+            return playback(args.dry_run)
+        if args.action == "report":
+            from acceptance_report import report
+            return report(args.output, args.format, args.github_summary, args.require_plugins)
+        return subprocess.run([*PYTHON, "scripts/performance.py", "compare", args.base, args.candidate, *args.options],
+                              cwd=ROOT).returncode
+    except subprocess.CalledProcessError as error:
+        return error.returncode
+    except (ValueError, OSError) as error:
+        print(f"dev {args.action} failed: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

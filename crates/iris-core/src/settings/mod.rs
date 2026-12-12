@@ -419,6 +419,7 @@ impl Settings {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        let _guard = crate::profile_restore::guard_save(path)?;
         // Another window or version may have replaced the file since load.
         let existing = read_conf(path)?;
         fs_util::atomic_write(path, self.to_conf_text_preserving(&existing)?)

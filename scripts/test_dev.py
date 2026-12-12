@@ -1,0 +1,444 @@
+"""Offline development-entry and evidence regression tests. No Rust or media processes."""
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+from unittest.mock import patch
+
+SCRIPTS = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPTS))
+import acceptance_report as report  # noqa: E402
+import dev  # noqa: E402
+import run_evidence as evidence  # noqa: E402
+
+
+class Commands(unittest.TestCase):
+    def setUp(self):
+        self.out = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.enterContext(contextlib.redirect_stderr(io.StringIO()))
+
+    def test_doctor_hides_banners_and_environment_and_distinguishes_optional_tools(self):
+        pin = tomllib.loads((SCRIPTS.parent / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
+
+        def probe(command):
+            if command[0] in ("cargo-deny", "ffmpeg", "ffprobe"):
+                return "missing", ""
+            return "ok", pin + " private-banner"
+
+        with (patch.dict(os.environ, MPV_LIB_DIR="private-folder"), patch.object(dev, "_probe", side_effect=probe),
+              patch.object(dev, "source_state", return_value=("f" * 40, False)),
+              patch.object(dev, "_mpv", return_value="found (link/load untested)")):
+            self.assertEqual(dev.main(["doctor"]), 0)
+            self.assertIn("MPV_LIB_DIR=set", self.out.getvalue())
+            self.assertIn("missing", self.out.getvalue())
+            self.assertNotIn("private-", self.out.getvalue())
+            with patch.object(dev, "_probe", return_value=("ok", "0.1.0")):
+                self.assertEqual(dev.main(["doctor"]), 1)
+                self.assertIn("version mismatch", self.out.getvalue())
+
+    def test_dry_run_unions_local_edits_with_the_committed_base_offline(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "GITHUB_"))}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+
+        def git(*args):
+            subprocess.run(["git", *args], env=env, cwd=root, check=True, capture_output=True)
+
+        def preview(*args):
+            return subprocess.check_output(
+                [sys.executable, "-B", str(root / "scripts/dev.py"), "check", "--dry-run", *args],
+                cwd=root.parent, env=env, text=True,
+            )
+
+        git("init", "-q")
+        git("config", "user.name", "Fixture")
+        git("config", "user.email", "fixture@example.invalid")
+        (root / "scripts").mkdir()
+        for name in ("dev.py", "ci-changes.py", "rust_tests.py", "run_evidence.py", "build-official-plugins.py"):
+            shutil.copyfile(SCRIPTS / name, root / "scripts" / name)
+        git("add", ".")
+        git("commit", "-qm", "base")
+        (root / "guide.md").write_text("documentation")
+        self.assertIn("docs_only=true", preview())
+        git("add", ".")
+        git("commit", "-qm", "documentation")
+        docs = preview("--base", "HEAD^")
+        self.assertNotIn("cargo test", docs)
+        self.assertIn("check-project.py", docs)
+        (root / "scripts/test_sample.py").touch()
+        self.assertIn("scripts_only=true", preview())
+        edit = root / "code.rs"
+        edit.write_text("test")
+        self.assertIn("cargo test --locked --workspace", preview("--base", "HEAD^"))
+        git("add", "code.rs")
+        edit.unlink()
+        self.assertIn("cargo clippy", preview())
+        self.assertIn("official_plugins_changed=true", preview("--base", "missing-ref"))
+
+    def test_check_uses_hard_gates_and_stops_at_first_failure(self):
+        selection = "docs_only=false\nscripts_only=false\nofficial_plugins_changed=true\n"
+        with patch.object(subprocess, "run", side_effect=[
+                subprocess.CompletedProcess([], 0, selection), subprocess.CalledProcessError(13, "gate")]) as run:
+            self.assertEqual(dev.main(["check"]), 13)
+            self.assertEqual(run.call_count, 2)
+            self.assertIn("scripts/check-project.py", run.call_args.args[0])
+
+    def test_playback_rejects_empty_filters_partial_coverage_and_failing_processes(self):
+        def libtest(*names, code=0):
+            log = f"running {len(names)} tests\n" + "".join(f"test {name} ... ok\n" for name in names)
+            log += (f"test result: ok. {len(names)} passed; 0 failed; 0 ignored; 0 measured; "
+                    "1 filtered out; finished in 0.02s\n")
+            return subprocess.CompletedProcess([], code, log)
+
+        core = libtest("player::machine::tests::coalesce", "store::folder_skip::tests::folder_skip_roundtrip")
+        model = "model::tests::folder_skip_isolated"
+        app = libtest("playback::tests::speed", "playback::tests::folder_skip_first", model)
+        headless = libtest("headless_session_one_shot_attach_slot_and_two_phase_shutdown_contract")
+        for outputs, expected in [
+            ([core, app, headless], 0), ([libtest()], 1), ([core, libtest("playback::tests::speed", model)], 1),
+            ([core, libtest("playback::tests::folder_skip_first", model)], 1),
+            ([core, app, libtest("unrelated")], 1), ([libtest("irrelevant", code=101)], 101),
+        ]:
+            with self.subTest(expected=expected), patch.object(subprocess, "run", side_effect=outputs) as run:
+                self.assertEqual(dev.main(["test", "playback"]), expected)
+                for call in run.call_args_list:
+                    args = call.args[0]
+                    self.assertIn("--locked", args)
+                    self.assertNotIn("--ignored", args)
+                if not expected:
+                    self.assertEqual(run.call_count, 3)
+        with patch.object(subprocess, "run") as run:
+            self.assertEqual(dev.main(["test", "playback", "--dry-run"]), 0)
+            run.assert_not_called()
+
+    def test_compare_delegates_exact_arguments_and_exit_status(self):
+        args = ["compare", "v0.0.34", "v0.0.35", "--results-dir", "a path"]
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 3)) as run:
+            self.assertEqual(dev.main(args), 3)
+            self.assertEqual(run.call_args.args[0], [sys.executable, "-B", "scripts/performance.py", *args])
+
+
+class Reports(unittest.TestCase):
+    def setUp(self):
+        self.target = Path(self.enterContext(tempfile.TemporaryDirectory())) / "target"
+        self.prebuilt = self.target / "prebuilt"
+        self.env = self.enterContext(patch.dict(os.environ, GITHUB_ACTIONS="false", CARGO_TARGET_DIR="",
+                                               IRIS_V2_PREBUILT_FIXTURES=str(self.prebuilt)))
+        self.commit = "a" * 40
+        self.source = self.enterContext(patch.object(evidence, "source_state", return_value=(self.commit, False)))
+        self.paths = {name: self.target / f"v2-ci/{name}.json" for name in report.PLUGINS}
+        self.binary = self.target / "debug" / ("iris.exe" if os.name == "nt" else "iris")
+        self.binary.parent.mkdir(parents=True)
+        self.binary.write_bytes(b"debug binary")
+
+    def harness(self, name):
+        binary = self.binary.parent / "deps" / (name.replace("-", "_") + "-abc" + self.binary.suffix)
+        binary.parent.mkdir(exist_ok=True)
+        binary.write_bytes(name.encode())
+        return evidence.file_sha256(binary)
+
+    def test_per_crate_harness_layout_still_requires_correct_package_and_bytes(self):
+        for package, suite in (("iris-app", "player_scoped_plugin"), ("iris-core", "lib")):
+            stem = (package if suite == "lib" else suite).replace("-", "_")
+            file = self.binary.parent / "build" / package / "a0b1" / "out" / (stem + "-a0b1" + self.binary.suffix)
+            file.parent.mkdir(parents=True)
+            file.write_bytes(b"tested executable")
+            digest = evidence.file_sha256(file)
+            self.assertTrue(report._harness(self.target, "debug", package, suite, digest))
+            self.assertFalse(report._harness(self.target, "debug", "another", suite, digest))
+            self.assertFalse(report._harness(self.target, "release", package, suite, digest))
+            file.write_bytes(b"recompiled executable")
+            self.assertFalse(report._harness(self.target, "debug", package, suite, digest))
+
+    def publish_plugins(self):
+        packages = json.loads((SCRIPTS.parent / "Resources/Plugins/index.json").read_bytes())["packages"]
+        system, arch = evidence.host()
+        api = tomllib.loads((SCRIPTS.parent / "crates/iris-api/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+        smoke = {"status": "ok", "protocol": 2, "abi": 2, "api_version": api, "engine": "pulley64",
+                 "os": system, "arch": "aarch64" if arch == "arm64" else arch, "debug": True,
+                 "plugins": [{"plugin": row["id"], "content_sha256": row["content_sha256"], "wasm_bytes": 100,
+                              "compile_ms": 1.0, "cache_hit_ms": 0.0, "instantiate_ms": 0.1, "callback_ms": 0.2}
+                             for row in packages]}
+        suites = {suite: set(names) for suite, names in report.CASES.items()}
+        inventory = {("iris-plugin-host", suite): names.copy() for suite, names in suites.items()}
+        for crate, suite, name in report.CI["MANUAL_TESTS"]:
+            inventory.setdefault((crate, suite), set()).add(name)
+        rows = report.CI["audit_ignored"](inventory, suites)
+        fixtures = {package["file"]: package["sha256"] for package in packages}
+        guests = ["contracts/contract-c.wasm", "contracts/iris_v2_contract_guest.wasm"]
+        for manifest in (SCRIPTS.parent / "examples/plugins").glob("*/plugin.json"):
+            guests.append("examples/" + json.loads(manifest.read_bytes())["id"] + ".irisplugin")
+        for relative in guests:
+            guest = self.prebuilt / relative
+            guest.parent.mkdir(parents=True, exist_ok=True)
+            guest.write_bytes(relative.encode())
+            fixtures[guest.name] = evidence.file_sha256(guest)
+        for crate, suite in inventory:
+            fixtures[f"harness.{crate}.{suite}"] = self.harness(crate if suite == "lib" else suite)
+        fixtures["private"] = "4" * 64
+        with evidence.record_run(SCRIPTS.parent, self.paths) as run:
+            run.passed("jit-smoke", smoke, run.watch(self.binary),
+                       {row["plugin"]: row["content_sha256"] for row in smoke["plugins"]})
+            run.passed("ignored-tests", rows, None, fixtures)
+
+    def test_folder_playback_rechecks_observations_and_host_without_plugin_credit(self):
+        path = self.target / "v2-contracts/folder-skips.json"
+        observed = dict(intro=6, before_outro=10.9, after_outro=18, rewind=1.5,
+                        manual_outro=11.9, nested_folder=0.7, privacy=0.7)
+        fixtures = {"episode.mp4": "c" * 64, "ffmpeg": "d" * 64}
+        with evidence.record_run(SCRIPTS.parent, {"folder-skips": path}) as run:
+            binary = run.watch(self.binary)
+            raw = dict(observations_seconds=observed, fixtures=fixtures, executable_sha256=binary,
+                       checks=["intro", "natural-eof", "rewind", "manual-outro", "nested-folder",
+                               "privacy", "media-unchanged"])
+            run.passed("folder-skips", raw, binary, fixtures)
+        data = report.collect(self.target)
+        self.assertEqual(data["records"]["folder-skips"]["status"], "passed")
+        self.assertEqual({r["status"] for r in data["matrix"].values()}, {"not_run"})
+        self.binary.write_bytes(b"different player")
+        self.assertEqual(report.collect(self.target)["records"]["folder-skips"]["status"], "invalid")
+        self.binary.write_bytes(b"debug binary")
+        observed["privacy"] = 6
+        with evidence.record_run(SCRIPTS.parent, {"folder-skips": path}) as run:
+            run.passed("folder-skips", raw, binary, fixtures)
+        self.assertEqual(report.collect(self.target)["records"]["folder-skips"]["status"], "invalid")
+
+    def test_no_receipts_keeps_all_gaps_and_history_separate(self):
+        data = report.collect(self.target)
+        self.assertEqual(set(data["records"]),
+                         {"jit-smoke", "ignored-tests", "adaptive-receipt", "transport-receipt",
+                          "ab-receipt", "folder-skips"})
+        self.assertEqual(set(data["matrix"]), {f"A{i:02d}" for i in range(1, 16)} | {f"L-{i:02d}" for i in range(1, 10)})
+        self.assertEqual({row["status"] for row in data["matrix"].values()}, {"not_run"})
+        self.assertIn("1.25", data["matrix"]["L-04"]["title"])
+        self.assertEqual(len(data["history"]), 2)
+        self.assertEqual({row["status"] for row in data["history"]}, {"historical"})
+        self.assertIsNone(data["ci_verified"])
+        with patch.object(report, "collect", return_value=data), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(dev.main(["report"]), 0)
+            self.assertEqual(dev.main(["report", "--require-plugins"]), 1)
+
+    def test_valid_pair_partial_coverage_and_safe_ci_outputs(self):
+        self.env.update(GITHUB_ACTIONS="true", GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="2", GITHUB_SHA=self.commit)
+        self.publish_plugins()
+        data = report.collect(self.target)
+        self.assertEqual(data["records"]["ignored-tests"]["status"], "passed")
+        self.assertEqual(data["matrix"]["A03"]["status"], "partial")
+        self.assertEqual(data["matrix"]["L-04"]["status"], "not_run")
+        self.assertEqual(data["matrix"]["L-06"]["status"], "not_run")
+        self.assertEqual(data["matrix"]["L-09"]["status"], "not_run")
+        self.assertTrue(data["matrix"]["A02"]["observed_cases"])
+        self.assertFalse(any(row["status"] == "passed" for row in data["matrix"].values()))
+        self.assertNotIn('"private"', json.dumps(data))
+        out = self.target / "summary.json"
+        summary = self.target / "step.md"
+        summary.write_text("keep\n")
+        self.env.update(GITHUB_STEP_SUMMARY=str(summary))
+        with patch.object(report, "collect", return_value=data):
+            self.assertEqual(dev.main(["report", "--output", str(out), "--github-summary", "--require-plugins"]), 0)
+        self.assertEqual(json.loads(out.read_bytes()), data)
+        self.assertIn("keep\n## Iris", summary.read_text(encoding="utf-8"))
+        self.assertNotIn(str(self.target), summary.read_text(encoding="utf-8"))
+        self.env["GITHUB_RUN_ATTEMPT"] = "3"
+        self.assertEqual(report.collect(self.target)["records"]["jit-smoke"]["status"], "invalid")
+
+    def test_mixed_runs_stale_source_dirty_tree_and_binary_substitution(self):
+        self.publish_plugins()
+        self.source.return_value = ("b" * 40, False)
+        self.assertEqual(report.collect(self.target)["records"]["jit-smoke"]["status"], "historical")
+        for state in ((self.commit, True), (None, None)):
+            self.source.return_value = state
+            self.assertEqual(report.collect(self.target)["records"]["jit-smoke"]["status"], "invalid")
+        self.source.return_value = (self.commit, False)
+        original = self.binary.read_bytes()
+        self.binary.write_bytes(b"replaced")
+        self.assertEqual(report.collect(self.target)["records"]["ignored-tests"]["status"], "invalid")
+        self.binary.write_bytes(original)
+        path = evidence.evidence_path(self.paths["ignored-tests"])
+        saved = json.loads(path.read_bytes())
+        for key, value in (("started_at", "2020-01-01T00:00:00Z"), ("arch", "another"),
+                           ("source_dirty", True), ("run_id", "1")):
+            evidence.write_json(path, {**saved, key: value})
+            self.assertEqual(report.collect(self.target)["records"]["jit-smoke"]["status"], "invalid")
+
+    def test_changed_guest_or_test_host_and_protected_evidence_paths(self):
+        self.publish_plugins()
+        current = report.collect(self.target)
+        path = self.paths["ignored-tests"]
+        original = path.read_bytes()
+        with (patch.object(report, "ROOT", self.target.parent), patch.object(report, "collect", return_value=current),
+              contextlib.redirect_stderr(io.StringIO())):
+            for protected in (path, evidence.evidence_path(path)):
+                self.assertEqual(dev.main(["report", "--output", str(protected)]), 1)
+        self.assertEqual(path.read_bytes(), original)
+        guest = self.prebuilt / "contracts/contract-c.wasm"
+        guest.write_bytes(b"different")
+        self.assertEqual(report.collect(self.target)["records"]["ignored-tests"]["status"], "invalid")
+        self.publish_plugins()
+        next((self.binary.parent / "deps").glob("plugin_v2_examples-*")).unlink()
+        self.assertEqual(report.collect(self.target)["records"]["ignored-tests"]["status"], "invalid")
+
+    def test_rehashed_fake_inventory_and_wrong_api_never_receive_credit(self):
+        self.publish_plugins()
+        path = self.paths["ignored-tests"]
+        sidecar = evidence.evidence_path(path)
+        meta = json.loads(sidecar.read_bytes())
+        rows = json.loads(path.read_bytes())
+        fake = [dict(row) for row in rows]
+        benchmark = next(row for row in fake if row.get("manual") == "engine benchmark")
+        del benchmark["manual"]
+        benchmark["suite"] = "lib"
+        for forged in (rows[1:], rows + [rows[0]], [{**rows[0], "suite": "lib"}, *rows[1:]], fake):
+            sha = evidence.write_json(path, forged)
+            evidence.write_json(sidecar, {**meta, "result_sha256": sha})
+            self.assertEqual(report.collect(self.target)["records"]["ignored-tests"]["status"], "invalid")
+        self.publish_plugins()
+        path = self.paths["jit-smoke"]
+        sidecar = evidence.evidence_path(path)
+        sha = evidence.write_json(path, {**json.loads(path.read_bytes()), "api_version": "99.0.0"})
+        evidence.write_json(sidecar, {**json.loads(sidecar.read_bytes()), "result_sha256": sha})
+        self.assertEqual(report.collect(self.target)["records"]["jit-smoke"]["status"], "invalid")
+
+    def test_ab_requires_three_native_wraps_new_reader_and_unchanged_media_and_marker(self):
+        driver = report.AB
+        self.harness("player_scoped_plugin")
+        executable = next((self.binary.parent / "deps").glob("player_scoped_plugin-*"))
+        path = self.target / "v2-contracts/ab-receipt.json"
+        directory = path.parent / "ab-loop"
+        directory.mkdir(parents=True)
+        samples = [[i * 40000, p / 25] for i, p in enumerate([*range(78), *range(35, 78), *range(35, 78), 35])]
+        timeline = {"fps": 25, "sample_rate": 48000, "frame_count": 150, "keyframes": [0, 100]}
+        calls = []
+
+        def generate(work, *_):
+            (Path(work) / "reference.mp4").write_bytes(b"synthetic")
+            return timeline
+
+        def launch(cmd, cwd, env, **options):
+            self.assertEqual(cmd[:3], [str(executable), driver["TEST"], "--exact"])
+            self.assertNotIn("--ignored", cmd)
+            phase = env["IRIS_AB_PROBE_PHASE"]
+            calls.append((phase, cwd))
+            if phase == "writer":
+                (Path(cwd) / "store").mkdir()
+                evidence.write_json(Path(cwd) / "store/annotations.json",
+                                    {"media": {"markers": {"ab-start": driver["MARKER"]}}})
+            result = dict(phase=phase, pid=len(calls), marker=driver["MARKER"], start=1.375, end=3.125,
+                          poll_ms=5, samples=samples if phase == "writer" else [])
+            log = (f"running 1 test\ntest {driver['TEST']} ... IRIS_AB_PROBE=" + json.dumps(result)
+                   + "\nok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 6.56s\n")
+            return subprocess.CompletedProcess(cmd, 0, log)
+
+        with (patch.dict(driver["run"].__globals__, generate=generate, build_media_test=lambda *_: executable),
+              patch.object(driver["platform"], "platform", return_value=evidence.host()[0] + "-test"),
+              patch.object(subprocess, "run", side_effect=launch),
+              driver["record_receipt"](SCRIPTS.parent, path, "ab-receipt") as (raw, run)):
+            run.started -= 7
+            driver["run"](self.binary, self.binary, directory, raw, run)
+        self.assertEqual([item[0] for item in calls], ["writer", "reader"])
+        self.assertEqual(calls[0][1], calls[1][1])
+        self.assertFalse(Path(calls[0][1]).exists())
+        data = report.collect(self.target)
+        self.assertEqual(data["records"]["ab-receipt"]["status"], "passed")
+        self.assertEqual(data["matrix"]["A13"]["status"], "partial")
+        self.assertEqual(data["matrix"]["L-06"]["status"], "partial")
+        self.assertEqual(data["matrix"]["L-04"]["status"], "not_run")
+        self.assertEqual(raw["measurements"]["loops"],
+                         [{"start_error_ms": 25, "end_error_ms": -45, "event_gap_ms": 40}] * 3)
+        self.assertNotIn(calls[0][1], json.dumps(data))
+
+        writer, reader = raw["writer"], raw["reader"]
+        for phase, forged in [
+            ("reader", dict(reader, output=reader["output"].replace('"pid": 2', '"pid": 1'))),
+            ("reader", dict(reader, output=reader["output"].replace("1375", "1376"))),
+            ("reader", dict(reader, source_sha256="1" * 64)),
+            ("reader", dict(reader, store_sha256="2" * 64)),
+            ("writer", dict(writer, output=writer["output"].replace(json.dumps(samples), json.dumps(samples[:-1])))),
+            ("writer", dict(writer, output=writer["output"].replace("[3120000, 1.4]", "[3120000, 0]"))),
+            ("writer", dict(writer, output=writer["output"].replace("1 passed", "0 passed"))),
+            ("fixture", dict(raw["fixture"], timeline=dict(timeline, keyframes=[0, 25, 50]))),
+        ]:
+            with self.subTest(phase=phase), self.assertRaises(ValueError):
+                driver["verify_ab"]({**raw, phase: forged}, 7)
+        with self.assertRaises(ValueError):
+            driver["verify_ab"](raw, 1)
+        (directory / "reference.mp4").write_bytes(b"changed")
+        self.assertEqual(report.collect(self.target)["matrix"]["L-06"]["status"], "invalid")
+
+    def test_transport_replays_measurements_without_claiming_display_or_underflow(self):
+        kind = "transport-receipt"
+        path = self.target / f"v2-contracts/{kind}.json"
+        binary = path.parent / "transport-4k/reference.mp4"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"sample")
+        fixture = {"sha256": evidence.file_sha256(binary), "bytes": 6, "width": 3840, "height": 2160,
+                   "codec": "h264", "ffmpeg_sha256": "c" * 64, "ffprobe_sha256": "f" * 64,
+                   "peak_one_second_bytes": 4, "packet_bytes_per_second": {"0": 4}}
+        evidence.write_json(binary.with_name("fixture.json"), fixture)
+        digest = self.harness("player_scoped_plugin")
+        measured = {"samples": [{"bytes": 6, "fetch_ms": 500, "bytes_per_second": 12, "deadline_missed": False}] * 500,
+                    "elapsed_seconds": 600, "debug": True, "scope": "transport", "cleanup_ms": 1,
+                    "sampled_host_ledger_bytes": 1, "target_bytes_per_second": 5, "total_bytes": 3000,
+                    "paced_bytes_per_second": 5, "deadline_misses": 0}
+        log = ("running 1 test\nIRIS_V2_TRANSPORT_RECEIPT=" + json.dumps(measured)
+               + f"\ntest {report.TRANSPORT['TRANSPORT_TEST']} ... ok\n"
+               + "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 600.00s\n")
+        for elapsed, expected in ((1, "invalid"), (601, "passed")):
+            with evidence.record_run(SCRIPTS.parent, {kind: path}) as run:
+                run.started -= elapsed
+                raw = {"output": log, "exit_code": 0, "source_commit": self.commit, "source_dirty": False,
+                       "test_executable_sha256": digest, "platform": evidence.host()[0] + "-test",
+                       "machine": evidence.host()[1], "transport": measured, "fixture": fixture, "peak_rss_bytes": 42}
+                run.passed(kind, raw, digest, {"reference.mp4": fixture["sha256"]})
+            data = report.collect(self.target)
+            self.assertEqual(data["records"][kind]["status"], expected)
+        self.assertEqual(data["matrix"]["L-04"]["status"], "partial")
+        self.assertEqual(data["matrix"]["L-05"]["status"], "not_run")
+        slower = dict(measured, samples=measured["samples"][:250], total_bytes=1500, paced_bytes_per_second=2.5)
+        raw.update(output=log.replace(json.dumps(measured), json.dumps(slower)), transport=slower)
+        with evidence.record_run(SCRIPTS.parent, {kind: path}) as run:
+            run.started -= 601
+            run.passed(kind, raw, digest, {"reference.mp4": fixture["sha256"]})
+        data = report.collect(self.target)
+        self.assertEqual(data["matrix"]["L-04"]["status"], "failed")
+        self.assertEqual(data["records"][kind]["paced_bytes_per_second"], 2.5)
+
+    def test_media_needs_real_measurement_and_matching_fixture_bytes(self):
+        kind = "adaptive-receipt"
+        path = self.target / f"v2-contracts/{kind}.json"
+        digest = self.harness("player_scoped_plugin")
+        directory = path.parent / "adaptive"
+        directory.mkdir(parents=True)
+        files = {}
+        for name in ("reference.mp4", "hls.m3u8", "hls-00.ts"):
+            (directory / name).write_bytes(b"fixture")
+            files[name] = hashlib.sha256(b"fixture").hexdigest()
+        log = ("running 1 test\nhls.m3u8: native decode/seek passed; null output |avsync| p95=0.012345s n=50\n"
+               f"test {report.PLAYBACK['HLS_TEST']} ... ok\n"
+               "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 2.64s\n")
+        for output, status in ((log, "passed"), (log.replace("n=50", "n=2"), "invalid"), (log, "passed")):
+            with evidence.record_run(SCRIPTS.parent, {kind: path}) as run:
+                raw = {"output": output, "exit_code": 0, "files": files, "source_commit": self.commit,
+                       "platform": evidence.host()[0] + "-test",
+                       "source_dirty": False, "ffmpeg_sha256": "a" * 64, "test_executable_sha256": digest}
+                run.passed(kind, raw, digest, files)
+            self.assertEqual(report.collect(self.target)["records"][kind]["status"], status)
+        (directory / "hls-00.ts").write_bytes(b"stale")
+        self.assertEqual(report.collect(self.target)["records"][kind]["status"], "invalid")
+        evidence.evidence_path(path).unlink()
+        self.assertEqual(report.collect(self.target)["records"][kind]["status"], "invalid")
+        with self.assertRaises(KeyboardInterrupt), evidence.record_run(SCRIPTS.parent, {kind: path}):
+            raise KeyboardInterrupt
+        self.assertEqual(report.collect(self.target)["records"][kind]["status"], "failed")
+
+
+if __name__ == "__main__":
+    unittest.main()

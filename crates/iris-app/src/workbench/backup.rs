@@ -4,7 +4,7 @@
 //! full pre-validation and Fail-Closed `write_blocked` checks across ALL targeted stores
 //! BEFORE mutating any in-memory or on-disk configuration.
 
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use iris_core::backup::{
@@ -16,6 +16,11 @@ use iris_core::fs_util;
 
 use super::{WorkbenchController, WorkbenchDomainChanges};
 
+mod recovery;
+pub(super) use recovery::recover_before_load;
+
+const MAX_RESTORE_BYTES: usize = 16 << 20;
+
 /// Roll back only files actually installed by this restore. A parsed model loses
 /// comments, future fields, and the distinction between defaults and no file.
 struct SectionWrite {
@@ -23,6 +28,12 @@ struct SectionWrite {
     path: PathBuf,
     original: Option<Vec<u8>>,
     installed: Vec<u8>,
+}
+
+impl SectionWrite {
+    fn changed(&self) -> bool {
+        self.original.as_deref() != Some(self.installed.as_slice())
+    }
 }
 
 fn backup_io(err: io::Error) -> BackupError {
@@ -34,16 +45,28 @@ fn read_section(path: &Path) -> io::Result<Option<Vec<u8>>> {
         // Following a symlink would capture its target, then replace the link
         // itself on rollback. Only regular files can be restored byte-for-byte.
         match std::fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_file() => std::fs::read(path).map(Some),
-            Ok(_) => Err(io::Error::other("backup section is not a regular file")),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+            Ok(meta) if !meta.is_file() || meta.len() > MAX_RESTORE_BYTES as u64 => {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+            Ok(_) => {}
         }
+        // Bound both the undo record and any section encountered on restart,
+        // including a replacement that grew after the metadata check.
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(MAX_RESTORE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_RESTORE_BYTES {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Some(bytes))
     })
 }
 
-fn write_section(
-    written: &mut Vec<SectionWrite>,
+fn prepare_section(
+    staged: &mut Vec<SectionWrite>,
     name: &'static str,
     path: Option<PathBuf>,
     encode: impl FnOnce(Option<&str>) -> io::Result<String>,
@@ -77,54 +100,30 @@ fn write_section(
     if read_original()? != original {
         return Err(BackupError::WriteBlocked(vec![name]));
     }
-    if original.as_deref() != Some(installed.as_slice()) {
-        fs_util::atomic_write(&path, &installed).map_err(backup_io)?;
-        written.push(SectionWrite {
-            name,
-            path,
-            original,
-            installed,
-        });
-    }
+    // Even if the bytes already match, the model is about to adopt this
+    // section. Verify it again at commit without rewriting or rolling it back.
+    staged.push(SectionWrite {
+        name,
+        path,
+        original,
+        installed,
+    });
     Ok(())
 }
 
-fn rollback(
-    written: Vec<SectionWrite>,
+fn protect_failure(
     cause: BackupError,
     workbench: &mut WorkbenchController,
     locations: &mut LocationStore,
 ) -> BackupError {
-    let mut failed = Vec::new();
-    for file in written.into_iter().rev() {
-        // Do not erase a concurrent edit that arrived after our write.
-        let restored = read_section(&file.path).and_then(|current| {
-            if current == file.original {
-                return Ok(());
-            }
-            if current.as_deref() != Some(file.installed.as_slice()) {
-                return Err(io::Error::other("file changed during restore"));
-            }
-            match file.original {
-                Some(bytes) => fs_util::atomic_write(&file.path, bytes),
-                None => fs_util::retry_sharing_violation(|| std::fs::remove_file(&file.path)),
-            }
-        });
-        if let Err(err) = restored {
-            log::error!(
-                "could not roll back {} after backup restore: {err}",
-                file.name
-            );
-            failed.push(file.name);
-        }
-    }
-    // Also retain guards for conflicts detected after the initial load.
-    // A later edit (including shutdown) must not overwrite those files.
     let blocked = match &cause {
         BackupError::WriteBlocked(files) => files.as_slice(),
+        // An unresolved journal is retried on startup. No window may replace
+        // even an already reverted file while it remains part of that record.
+        BackupError::RollbackIncomplete(_) => &recovery::NAMES,
         _ => &[],
     };
-    for &name in failed.iter().chain(blocked) {
+    for &name in blocked {
         match name {
             "settings.conf" => workbench.preset_rt.block_settings_writes(),
             "keymap.json" => workbench.keymap.block_writes(),
@@ -133,11 +132,7 @@ fn rollback(
             _ => {}
         }
     }
-    if failed.is_empty() {
-        cause
-    } else {
-        BackupError::RollbackIncomplete(failed)
-    }
+    cause
 }
 
 /// Result of restoring a validated portable configuration backup bundle.
@@ -243,43 +238,43 @@ impl WorkbenchController {
             })
             .transpose()?;
 
-        let mut written = Vec::new();
+        let mut staged = Vec::new();
         let result = (|| {
             if let Some(s) = &next_settings {
-                write_section(
-                    &mut written,
+                prepare_section(
+                    &mut staged,
                     "settings.conf",
                     self.preset_rt.settings_path().map(Path::to_owned),
                     |previous| s.to_conf_text_preserving(previous.unwrap_or_default()),
                 )?;
             }
             if let Some(km) = &staged_keymap {
-                write_section(
-                    &mut written,
+                prepare_section(
+                    &mut staged,
                     "keymap.json",
                     km.persistence_path(),
                     |previous| km.to_persisted_json(previous),
                 )?;
             }
             if let Some(loc) = &staged_locations {
-                write_section(
-                    &mut written,
+                prepare_section(
+                    &mut staged,
                     "locations.json",
                     loc.persistence_path(),
                     |previous| loc.to_persisted_json(previous),
                 )?;
             }
             if let Some((mgr, _)) = &staged_presets {
-                write_section(
-                    &mut written,
+                prepare_section(
+                    &mut staged,
                     "presets.json",
                     mgr.persistence_path(),
                     |previous| mgr.to_persisted_json(previous),
                 )?;
             }
-            Ok(())
+            recovery::install(self.preset_rt.settings_path(), &staged)
         })();
-        result.map_err(|cause| rollback(written, cause, self, locations))?;
+        result.map_err(|cause| protect_failure(cause, self, locations))?;
 
         let prev_locale = self.settings.locale;
         let prev_on_top = self.settings.always_on_top;
@@ -340,6 +335,9 @@ impl WorkbenchController {
 }
 
 #[cfg(test)]
+mod interruptions;
+
+#[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
@@ -351,7 +349,7 @@ mod tests {
 
     use crate::workbench::StartupWorkbench;
 
-    fn unique_dir(label: &str) -> PathBuf {
+    pub(super) fn unique_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "iris-app-backup-{label}-{}-{}",
             std::process::id(),
@@ -606,7 +604,7 @@ mod tests {
         let installed = "privacy_mode = true\nfuture_key = keep\n";
         std::fs::write(&path, original).unwrap();
         let mut written = Vec::new();
-        super::write_section(
+        super::prepare_section(
             &mut written,
             "settings.conf",
             Some(path.clone()),
@@ -616,18 +614,21 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        super::recovery::install(Some(&path), &written).unwrap();
         assert_eq!(written[0].original.as_deref(), Some(original.as_bytes()));
         assert_eq!(written[0].installed, installed.as_bytes());
         assert_eq!(std::fs::read(&path).unwrap(), written[0].installed);
-        super::write_section(&mut written, "settings.conf", Some(path.clone()), |_| {
+        super::prepare_section(&mut written, "settings.conf", Some(path.clone()), |_| {
             Ok(installed.to_owned())
         })
         .unwrap();
-        assert_eq!(written.len(), 1, "an unchanged file needs no rollback");
+        let unchanged = written.pop().unwrap();
+        assert!(!unchanged.changed(), "an unchanged file needs no rollback");
 
         let other = "privacy_mode = false\nfuture_key = independent\n";
         let result =
-            super::write_section(&mut written, "settings.conf", Some(path.clone()), |_| {
+            super::prepare_section(&mut written, "settings.conf", Some(path.clone()), |_| {
                 std::fs::write(&path, other)?;
                 Ok(original.to_owned())
             });
@@ -640,7 +641,7 @@ mod tests {
 
         // Failure to re-read the original is as unsafe as a byte mismatch.
         let result =
-            super::write_section(&mut written, "settings.conf", Some(path.clone()), |_| {
+            super::prepare_section(&mut written, "settings.conf", Some(path.clone()), |_| {
                 std::fs::remove_file(&path)?;
                 std::fs::create_dir(&path)?;
                 Ok(original.to_owned())
@@ -704,8 +705,7 @@ mod tests {
     fn rollback_treats_an_already_restored_file_or_absence_as_success() {
         let dir = unique_dir("rollback-already-restored");
         let path = dir.join("settings.conf");
-        let mut wb = StartupWorkbench::from_paths(path.clone(), dir.join("keymap.json")).workbench;
-        let mut locations = LocationStore::load_from(&dir.join("locations.json"));
+        let wb = StartupWorkbench::from_paths(path.clone(), dir.join("keymap.json")).workbench;
         for original in [None, Some(b"privacy_mode = true\r\n".to_vec())] {
             if let Some(bytes) = &original {
                 std::fs::write(&path, bytes).unwrap();
@@ -716,9 +716,7 @@ mod tests {
                 original: original.clone(),
                 installed: b"privacy_mode = false\n".to_vec(),
             };
-            let failure = BackupError::Io("later section failed".into());
-            let err = super::rollback(vec![file], failure.clone(), &mut wb, &mut locations);
-            assert_eq!(err, failure);
+            assert!(super::recovery::rollback(&[file]).is_empty());
             assert!(!wb.is_settings_write_blocked());
             assert_eq!(std::fs::read(&path).ok(), original);
         }
@@ -797,24 +795,22 @@ mod tests {
         for name in ["settings.conf", "keymap.json", "locations.json"] {
             let path = dir.join(name);
             std::fs::write(&path, "before").unwrap();
-            super::write_section(&mut written, name, Some(path), |old| {
+            super::prepare_section(&mut written, name, Some(path), |old| {
                 assert_eq!(old, Some("before"));
                 Ok("installed".to_owned())
             })
             .unwrap();
         }
+        super::recovery::install(wb.preset_rt.settings_path(), &written).unwrap();
         // The last section failed. While prior writes were visible, another
         // writer changed keymap and made locations impossible to replace.
         let locations = dir.join("locations.json");
         std::fs::remove_file(&locations).unwrap();
         std::fs::create_dir(&locations).unwrap();
         std::fs::write(dir.join("keymap.json"), "independent edit").unwrap();
-        let err = super::rollback(
-            written,
-            BackupError::Io("presets failed".into()),
-            &mut wb,
-            &mut store,
-        );
+        let failed = super::recovery::rollback(&written);
+        let err =
+            super::protect_failure(BackupError::RollbackIncomplete(failed), &mut wb, &mut store);
         assert_eq!(
             err,
             BackupError::RollbackIncomplete(vec!["locations.json", "keymap.json"])
@@ -825,13 +821,16 @@ mod tests {
             b"independent edit"
         );
         assert!(locations.is_dir());
-        assert_eq!(wb.write_blocked_configs(), vec!["keymap.json"]);
+        assert_eq!(
+            wb.write_blocked_configs(),
+            vec!["settings.conf", "keymap.json", "presets.json"]
+        );
         assert!(store.is_write_blocked());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn failed_last_section_restores_exact_files_and_absence() {
+    fn failed_last_preflight_preserves_exact_files_and_absence() {
         let dir = unique_dir("rollback-presets");
         let settings = dir.join("settings.conf");
         let keymap = dir.join("keymap.json");
@@ -858,7 +857,7 @@ mod tests {
             .unwrap();
         let json = json.replace("privacy_mode = true", "privacy_mode = false");
         assert!(json.contains("privacy_mode = false"));
-        // The last original cannot be read after all three earlier writes succeeded.
+        // The last original is unreadable. Complete preflight before installing anything.
         std::fs::create_dir(&presets).unwrap();
         let err = wb
             .import_profile_bundle_bytes(json.as_bytes(), BackupSelection::all(), &mut loc)

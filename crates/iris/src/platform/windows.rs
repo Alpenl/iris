@@ -65,6 +65,22 @@ unsafe extern "system" {
     fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
 }
 
+pub(super) fn show_profile_error(message: &str) {
+    let text = HSTRING::from(message);
+    // SAFETY: Both UTF-16 strings are NUL-terminated and live until the
+    // synchronous dialog returns. No owner window exists before GPUI starts.
+    unsafe {
+        if GetSystemMetrics(SM_CMONITORS) > 0 {
+            let _ = MessageBoxW(
+                None,
+                PCWSTR(text.as_ptr()),
+                windows::core::w!("Iris"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+}
+
 pub(super) fn system_locale_tag() -> Option<String> {
     // `LOCALE_NAME_MAX_LENGTH` is 85 UTF-16 code units including the NUL terminator.
     let mut buf = [0u16; 128];

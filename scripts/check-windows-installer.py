@@ -81,7 +81,7 @@ def run_setup(exe, *args):
                    check=True, timeout=180)
 
 
-def check(installer, signed, wait_timeout=30.0):
+def check(installer, signed, wait_timeout=30.0, *, portable=None):
     if not installer.is_file():
         raise FileNotFoundError(installer)
     if signed:
@@ -97,6 +97,9 @@ def check(installer, signed, wait_timeout=30.0):
             run_setup(installer, f"/DIR={dest}", "/NOICONS")
             if not exe.is_file() or not (dest / "unins000.exe").is_file() or not key_exists(UNINSTALL):
                 raise RuntimeError("Installation is incomplete")
+            if portable is not None:
+                from release.verify_payload import verify_installed
+                verify_installed(portable, dest, windows=True)
             if signed:
                 verify_signed(exe)
                 verify_signed(dest / "unins000.exe")
@@ -139,6 +142,7 @@ def check(installer, signed, wait_timeout=30.0):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("installer", type=Path)
+    parser.add_argument("--portable", type=Path, help="compare installed files with this exact portable ZIP")
     parser.add_argument("--signed", action="store_true", help="Verify installer, app and uninstaller signatures")
     args = parser.parse_args()
-    check(args.installer.resolve(), args.signed)
+    check(args.installer.resolve(), args.signed, portable=args.portable)

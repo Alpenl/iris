@@ -203,6 +203,13 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::Playback,
         sub_view: Some(SettingsSubView::Playback(PlaybackView::Video)),
+        title_zh: "按文件夹跳过片头与片尾",
+        title_en: "Skip Intro and Outro by Folder",
+        keywords: "跳过片头 片尾 文件夹 秒数 片尾曲 片头曲 跳过开头 结尾 folder skip intro outro credits seconds",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Playback,
+        sub_view: Some(SettingsSubView::Playback(PlaybackView::Video)),
         title_zh: "播放模式、播完后行为与方向键跳转步长",
         title_en: "Playback Modes, End-of-File Behavior & Arrow Seek Step",
         keywords: "播放模式 播完 结束 自动连播 下一项 列表循环 单曲循环 随机循环 快进 快退 步长 eof loop repeat shuffle next pause seek step",

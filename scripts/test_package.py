@@ -3910,12 +3910,18 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "scripts/release").mkdir(parents=True)
-            for name in (script.name, "rust_tests.py", "release/plugin_runtime.py"):
+            for name in (script.name, "rust_tests.py", "run_evidence.py", "release/plugin_runtime.py"):
                 shutil.copyfile(script.parent / name, root / "scripts" / name)
+            env = {key: value for key, value in env.items() if not key.startswith(("GIT_", "GITHUB_"))}
+            env["GIT_CONFIG_GLOBAL"] = os.devnull
+            subprocess.run(["git", "init", "-q"], cwd=root, env=env, check=True)
+            subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                            "commit", "-qm", "fixture", "--allow-empty"], cwd=root, env=env, check=True)
             receipts = root / "target/v2-ci"
             receipts.mkdir(parents=True)
-            for name in ("jit-smoke.json", "ignored-tests.json"):
-                (receipts / name).write_text('{"status": "stale"}')
+            for name in ("jit-smoke", "ignored-tests"):
+                for suffix in (".json", ".evidence.json"):
+                    (receipts / (name + suffix)).write_text('{"status": "stale"}')
             proc = subprocess.run(
                 [sys.executable, "-B", str(root / "scripts" / script.name)],
                 cwd=root,
@@ -3924,7 +3930,10 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                 text=True,
                 check=False,
             )
-            self.assertEqual(list(receipts.iterdir()), [])
+            self.assertEqual({p.name for p in receipts.iterdir()},
+                             {"jit-smoke.evidence.json", "ignored-tests.evidence.json"})
+            for path in receipts.iterdir():
+                self.assertEqual(json.loads(path.read_bytes())["status"], "failed")
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD=1 requires", proc.stderr)
 

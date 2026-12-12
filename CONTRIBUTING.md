@@ -46,7 +46,9 @@
 
 ### 检查
 
-提交前可用 `python3 -B scripts/ci-changes.py --local` 预览未提交改动会触发哪些检查。新增离线 Python 单测直接放在 `scripts/test_*.py`。单文件复跑、已提交分支的预览，以及默认跳过的 Rust 用例如何验收，见[测试指南](docs/TESTING.md#提交前如何确认检查范围)。
+第一次构建先用 `python3 -B scripts/dev.py doctor` 查看本机缺少的工具。用 `python3 -B scripts/dev.py check --base origin/main --dry-run` 预览当前分支和未提交改动的检查范围，移除 `--dry-run` 后执行。调试播放逻辑可先跑 `python3 -B scripts/dev.py test playback`。各命令的范围和验收报告见[本地开发与验收](docs/DEVELOPMENT.md)。
+
+新增离线 Python 单测直接放在 `scripts/test_*.py`。单文件复跑、CI 选测和默认跳过的 Rust 用例如何验收，见[测试指南](docs/TESTING.md#提交前如何确认检查范围)。
 
 ## 深入了解
 
