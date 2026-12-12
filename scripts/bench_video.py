@@ -163,9 +163,6 @@ def observe(session, path, start, action, pixels, previous):
                 p["media_ready"] = read(ui["interaction"], session)["media_ready"]
                 if p["media_ready"]:
                     action["cache_ms"] = ms(start)
-            if ready and action["name"] == "keyboard":
-                # A correct frame observed before the old timer fires can be lost again.
-                ready = not read(ui["interaction"], session)["timeline_activity"]["queued_click"]
             if pixels:
                 if not (p["rect"] and min(p["rect"][2:]) > 0 and p["width"]):
                     time.sleep(min(.025, remaining(start)))
@@ -219,8 +216,6 @@ def exercise(session, path, row):
     bench.prepare_window(session, row)
     check(row["visibility_at_start"] in bench.DISPLAYABLE, "hidden-window")
     for name, targets, interval in workload(pixels):
-        if name == "keyboard" and "queued_click" not in row["actions"][0]["activity"]:
-            break  # Older builds can measure gestures but cannot prove this race.
         if name == "single":
             if not pixels:
                 row["phase"] = "continuous"
@@ -237,8 +232,6 @@ def exercise(session, path, row):
             session.send(f"open {path}")
         if name == "keyboard":
             action["target"] = 0
-            action["pending"] = ui["interaction"](session)["timeline_activity"]
-            check(action["pending"]["queued_click"] is True, "missed-queued-click")
             # Default Shift+Left steps back 30 seconds in a 16-second clip.
             action["handled"] = session.send_key("shift-left")
             check(action["handled"], "key-unhandled")
@@ -302,14 +295,12 @@ def validate_action(row, index):
                   "picture-and-time-disagree")
     else:
         check(not a["frames"] and "pixels_ms" not in a, "unexpected-screenshot")
-    check(a["activity"]["held"] is False and not a["activity"].get("queued_click"), "unfinished-input")
+    check(a["activity"]["held"] is False, "unfinished-input")
     if targets:
         changes = {k: a["activity"][k] - row["actions"][index - 1]["activity"][k] for k in ACTIVITY}
         check(min(changes.values()) >= 0, "counter-regression")
         if name == "keyboard":
-            check(a["handled"] is True and a["pending"]["queued_click"] is True
-                  and a["activity"]["queued_click"] is False and a["pending"]["exact"] == a["activity"]["exact"],
-                  "stale-click-overrode-key")
+            check(a["handled"] is True and changes["exact"] == len(targets), "interrupted-seek")
         else:
             check(changes["exact"] > 0, "no-timeline-seek")
         if name == "drag":
@@ -374,13 +365,10 @@ def verify(data, fixtures):
             lines.append(f"FAILED in {row['phase']} — {row['error']}")
             continue
         pixels = row["pass"] == "presentation"
-        queue_probe = "queued_click" in row["actions"][0]["activity"]
         check(row["phase"] == "done" and row["visibility_at_start"] in bench.DISPLAYABLE
               and row["top_at_start"] is True and row["painted"]["bucket"] == 15
-              and len(row["actions"]) == len(list(workload(pixels))) - int(not queue_probe), "incomplete-run")
+              and len(row["actions"]) == len(list(workload(pixels))), "incomplete-run")
         lines.append(f"First UI ≤ {row['first_ui_ms']:.1f} ms. Painted hover at 15 s.")
-        if not queue_probe:
-            lines.append("Keyboard interruption not observed on this build.")
         if not pixels:
             lines.append(playback_summary(row["play"], row["case"]))
         lines += ["", "| Action | Last / max ACK | Cache ≤ | mpv ≤ | Pixels ≤ | Position s | Frame | "

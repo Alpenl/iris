@@ -32,11 +32,11 @@ class Window:
         self.timeout = b.TIMEOUT
         self.proc = self
         self.now = 1
-        self.position = self.started = self.until = self.last_click = 0
+        self.position = self.started = self.until = 0
         self.paused = False
         self.events = []
         self.activity = dict.fromkeys(b.ACTIVITY, 0)
-        self.activity.update(held=False, queued_click=False)
+        self.activity.update(held=False)
         self.backlog = self.shots = 0
 
     def tick(self):
@@ -75,11 +75,7 @@ class Window:
                 self.activity["held"] = False
                 self.activity["exact"] += 1
             elif verb == "click":
-                if self.now - self.last_click < .01:
-                    self.activity["queued_click"] = True
-                else:
-                    self.activity["exact"] += 1
-                self.last_click = self.now
+                self.activity["exact"] += 1
             else:
                 raise AssertionError(verb)
             reply = command if verb == "click" else verb + " ok"
@@ -97,7 +93,6 @@ class Window:
             self.hover = dict(id=1, bucket=15)
 
     def send_key(self, key):
-        self.activity["queued_click"] = False
         self.position = 0
         return key == "shift-left"
 

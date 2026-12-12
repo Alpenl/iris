@@ -238,9 +238,9 @@ python3 -B scripts/test-window-interactions.py --bin target/debug/iris --close-f
 在空闲图形桌面上使用带开发控制通道的 Iris。需要 Python 3.12、带 libx264 的 FFmpeg 和 ffprobe。默认二进制为 `target/debug/iris`，可通过 `--bin` 和 `--build release` 指定带 devtools 的优化版。`--commit` 声明二进制的实际来源，脚本会核对版本与构建类型。Windows 需要显式传 `--allow-desktop-capture`，它会读取测试窗口对应的桌面区域。请关闭通知，让窗口保持可见且无遮挡。
 
 ```bash
-python3 -B scripts/bench_video.py capture baseline --commit HEAD --runs 2
-python3 -B scripts/bench_video.py verify baseline
-python3 -B scripts/bench_video.py capture software --commit HEAD --hwdec no --cases 2160p60
+python3 -B scripts/dev.py bench video capture baseline --commit HEAD --runs 2
+python3 -B scripts/dev.py bench video verify baseline
+python3 -B scripts/dev.py bench video capture software --commit HEAD --hwdec no --cases 2160p60
 ```
 
 首次运行在 `target/performance/video/fixtures` 生成约 40 MB 的两段 16 秒 H.264/AAC 测片，逐帧核验色标编码的帧号。每个标签只写一次 JSON 原始记录和 Markdown 摘要。可用 `--results-dir` 指定另一目录，用 `--fixtures-dir` 跨版本复用同一套测片。只读复核需要保留 JSON 和对应的测片目录，复核不启动应用或编码器。缺少测片、文件变动、失败或不完整的交互都会返回非零。
@@ -248,7 +248,7 @@ python3 -B scripts/bench_video.py capture software --commit HEAD --hwdec no --ca
 - 每种分辨率用两个新进程和临时设置，系统文件缓存保留。无截图进程先连续播放 5 秒，从开始和结束时的 mpv 计数算出丢帧增量，区分输出丢帧和解码丢帧。用 hwdec-current 确认实际解码器。CPU 100% 对应一个逻辑核心，RSS 为离散采样。
 - 单次定位后连续点击八处，再按住时间轴往返拖动到 6.7 秒。输入按计划发送，不逐条等待回执。分别记录控制通道回执、应用缓存到目标、两次 seeking=no 之间确认 mpv 位置和暂停状态的时间。跳转中即使 time-pos 已命中也要继续观测，12 秒上限从最后一次指针输入算起。连续点击可合并，拖动必须观察到真实移动、快速跳转和松手后的精确跳转。
 - 截图进程先取得符合目标的窗口帧，再同步读取 mpv。首次正确截图给出窗口出现该帧的时间上界。最终帧与暂停位置最多相差 2 帧，目标允许 5 帧误差。两个进程的读数不能相减推算解码到屏幕刷新的延迟。
-- 支持报告待提交点击的版本还会在连续点击后立即用 Shift+左 回到开头，确认旧点击任务结束后仍为第 0 秒。最后停在第 15 秒检验实际绘制的预览。比较性能时应保持素材哈希、显示环境、构建模式和输入序列一致，交替测量多轮。后台构建、截图耗时和系统负载均会影响结果。
+- 拖动后再连续点击两处，立即按 Shift+左。校验两次精确定位的计数、回到开头的暂停位置和实际画面。最后停在第 15 秒检验实际绘制的预览。比较性能时应保持素材哈希、显示环境、构建模式和输入序列一致，交替测量多轮。后台构建、截图耗时和系统负载均会影响结果。
 
 ### 对比预览资源
 
