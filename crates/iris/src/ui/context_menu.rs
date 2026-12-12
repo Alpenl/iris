@@ -691,7 +691,12 @@ fn viewport_context_entries(
             ContextAction::RotateCw,
         ));
     }
-    if matches!(kind, Some(Kind::Video | Kind::Photo)) && session.native_photo_rotation().is_none()
+    if kind == Some(Kind::Video)
+        || (kind == Some(Kind::Photo)
+            && !m.photo_animated()
+            && !m.photos.comparing()
+            && !m.photo_open_failed()
+            && (session.native_photo_rotation().is_none() || m.can_copy_photo()))
     {
         out.push(ContextEntry::item(
             "cm-vp-shot",

@@ -427,6 +427,26 @@ pub(super) fn render(
                 })),
             )
         })
+        .when(
+            m.photo_transfer.exporting() || (m.can_export_photos() && count > 0),
+            |d| {
+                let exporting = m.photo_transfer.exporting();
+                let label = if exporting {
+                    loc.pick("取消复制", "Cancel Copy")
+                } else {
+                    loc.pick("复制到…", "Copy to…")
+                };
+                d.child(bordered_button("gallery-export", label, false, t).on_click(
+                    model_listener(model, move |this, _, _, cx| {
+                        if exporting {
+                            this.photo_transfer.cancel_export();
+                        } else {
+                            this.export_filtered_photos(cx);
+                        }
+                    }),
+                ))
+            },
+        )
         .child(
             bordered_button("gallery-close", loc.pick("返回", "Back"), false, t).on_click(
                 model_listener(model, |this, _, _, cx| this.toggle_gallery(cx)),
