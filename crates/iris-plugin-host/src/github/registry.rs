@@ -561,8 +561,8 @@ mod tests {
             "schema_version": 1,
             "entries": [
                 {"id":"third.party","name":"Third","summary":"Third-party repo","kind":"tool","github_spec":"Alpenl/iris-plugin-third"},
-                {"id":"community.ok","name":"OK","summary":"Org plugin","kind":"tool","github_spec":"IRIS-PLUGINS/iris-plugin-ok","api_version":"0.0.1"},
-                {"id":"community.future","name":"Future","summary":"New API","kind":"tool","github_spec":"iris-plugins/iris-plugin-future","api_version":"9.0.0"}
+                {"id":"community.ok","name":"OK","summary":"Org plugin","kind":"tool","github_spec":"IRIS-PLUGINS/iris-plugin-ok","api_version":"0.0.1","min_iris_version":"2.10.0"},
+                {"id":"community.future","name":"Future","summary":"New API","kind":"tool","github_spec":"iris-plugins/iris-plugin-future","api_version":"9.0.0","min_iris_version":"2.0.0"}
             ]
         }"#;
         // Listing is curated by reviewing `registry.json` itself; a directory install goes
@@ -571,12 +571,16 @@ mod tests {
         assert_eq!(reg.entries.len(), 3);
         assert_eq!(reg.entries[0].id, "third.party");
         assert_eq!(reg.entries[0].github_owner().as_deref(), Some("Alpenl"));
+        // Either gate can reject a directory entry even when the other is satisfied.
         assert_eq!(reg.entries[1].id, "community.ok");
+        assert!(!reg.entries[1].is_compatible_with_host("2.9.0"));
+        assert!(reg.entries[1].is_compatible_with_host("2.10.0"));
         assert_eq!(
             reg.entries[1].api_compatibility(),
             ApiCompatibility::Compatible
         );
         assert_eq!(reg.entries[2].id, "community.future");
+        assert!(reg.entries[2].is_compatible_with_host("2.9.0"));
         assert_eq!(
             reg.entries[2].api_compatibility(),
             ApiCompatibility::HostTooOld {

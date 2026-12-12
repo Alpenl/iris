@@ -503,7 +503,14 @@ fn control_load_rejects_incompatible_api_version_with_diagnostic() {
     )
     .unwrap();
 
-    for (suffix, api_ver) in [("missing", None), ("future", Some("9.0.0"))] {
+    // A malformed section after a valid Wasm header would fail compilation with
+    // InvalidArgument. The API diagnosis must win before compilation or Init.
+    let malformed = b"\0asm\x01\0\0\0\xff";
+    for (suffix, api_ver, module) in [
+        ("missing", None, wasm.as_slice()),
+        ("future", Some("9.0.0"), wasm.as_slice()),
+        ("old", Some("0.0.0"), malformed.as_slice()),
+    ] {
         let root = std::env::temp_dir().join(format!(
             "iris-v2-runtime-api-{suffix}-{}-{}",
             std::process::id(),
@@ -533,7 +540,7 @@ fn control_load_rejects_incompatible_api_version_with_diagnostic() {
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
         for (name, bytes) in [
             ("plugin.json", serde_json::to_vec(&manifest).unwrap()),
-            ("plugin.wasm", wasm.clone()),
+            ("plugin.wasm", module.to_vec()),
         ] {
             zip.start_file(name, SimpleFileOptions::default()).unwrap();
             zip.write_all(&bytes).unwrap();
@@ -572,6 +579,11 @@ fn control_load_rejects_incompatible_api_version_with_diagnostic() {
         let last_err = snap
             .last_error
             .expect("Control::load should record HostError diagnostic");
+        assert_eq!(last_err.source, crate::DiagnosticSource::HostError);
+        assert_eq!(last_err.code, Some(ErrorCode::Unsupported));
+        if let Some(version) = api_ver {
+            assert!(last_err.message.contains(version), "{}", last_err.message);
+        }
         assert!(
             last_err.message.contains(iris_api::PLUGIN_API_VERSION),
             "expected diagnostic `{}` to include host PLUGIN_API_VERSION",
