@@ -182,9 +182,9 @@ impl Drop for NativePhotos {
 impl NativePhotos {
     pub(super) fn enabled(&self) -> bool {
         self.comparing()
-            || self.prefer_native.unwrap_or_else(|| {
-                std::env::var_os("IRIS_NATIVE_PHOTOS").map_or(platform::IS_MACOS, |v| v == "1")
-            })
+            || self
+                .prefer_native
+                .unwrap_or_else(|| std::env::var_os("IRIS_NATIVE_PHOTOS").is_some_and(|v| v == "1"))
     }
 
     pub(super) fn pin(&self, orientation: Option<OrientationTransform>) -> Option<Reference> {

@@ -252,7 +252,7 @@ def verify_observations(data, platform=None):
 
     require(set(data) == {"default_native", "errors", "shuffle", "dates", "long", "alpha"})
     system = platform or ("macos" if sys.platform == "darwin" else "windows")
-    require(data["default_native"] is (system == "macos"))
+    require(system in {"macos", "windows"} and data["default_native"] is False)
     errors = data["errors"]
     require(errors["cold"] == [0, 1] and errors["stopped"] is True and len(errors["turns"]) == 2)
     for row, (a, b) in zip(errors["turns"], ((0, 2), (2, 0)), strict=True):
