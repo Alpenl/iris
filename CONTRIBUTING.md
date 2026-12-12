@@ -17,6 +17,8 @@
 4. PR 按模板填写，标题用 Conventional Commits（`fix(player): …`）。说明里写清楚哪些平台实测过、哪些没有验证。
 5. 本机编译不了 GPUI 或链接不了 libmpv 没关系，以 GitHub Actions 的 macOS / Windows CI 为准。
 
+提交前可用 `python3 -B scripts/ci-changes.py --local` 预览未提交改动会触发哪些检查。新增离线 Python 单测直接放在 `scripts/test_*.py`。单文件复跑、已提交分支的预览，以及默认跳过的 Rust 用例如何验收，见[测试指南](docs/TESTING.md#提交前如何确认检查范围)。
+
 ## 深入了解
 
 | 文档 | 内容 |

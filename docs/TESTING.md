@@ -10,11 +10,62 @@ python3 scripts/check-project.py           # 仓库约束：Python 单测、clip
 cargo deny --locked check         # RustSec、许可证、依赖选型和来源检查
 ```
 
-libmpv 可通过 `MPV_LIB_DIR` 指定。Windows x64 MSVC 默认查找工作区 `target/deps/mpv/mpv.lib`。验证自建 SDK 时，把 `prefix/lib` 设为 `MPV_LIB_DIR`，并将 `prefix/bin` 加入 `PATH`。Windows 与 macOS 的 PR 检查均执行 `cargo test --locked --workspace`。
+libmpv 可通过 `MPV_LIB_DIR` 指定。Windows x64 MSVC 默认查找工作区 `target/deps/mpv/mpv.lib`。验证自建 SDK 时，把 `prefix/lib` 设为 `MPV_LIB_DIR`，并将 `prefix/bin` 加入 `PATH`。
 
 发行工作流在编译作业运行 `package.py --prepare-only`。签名作业在独立 runner 接收产物，导入签名凭据后运行 `package.py --resume --package-only`。用同一输出目录和参数可继续已完成准备的打包任务。默认将许可和对应源码作为发行附件；本地流程可通过 `--mode local` 运行。
 
 播放列表探测耗时可用 `RUST_LOG=iris_core::player::relay=debug` 查看；仅在探测完成（成功或失败）后输出，跳过探测时不输出。
+
+## 提交前如何确认检查范围
+
+在仓库根目录使用 Python 3.12，与 Checks 一致。前两条命令只预览选测，第三条执行仓库检查。
+
+```bash
+python3 -B scripts/ci-changes.py --local
+python3 -B scripts/ci-changes.py --base origin/main --head HEAD
+python3 -B scripts/check-project.py
+```
+
+`--local` 合并已暂存、未暂存和未被 Git 忽略的新文件。即使工作区撤回了某项暂存改动，预览仍会包含它。`--base` 直接比较两棵已提交的树，省略 `--head` 时使用 HEAD。PR 运行同一个脚本，比较合并结果与第一父提交。基线不同可能导致本地与 PR 范围不同。重命名同时考虑旧路径和新路径。
+
+| 选测结果 | Checks 在 PR 上执行的工作 |
+|---|---|
+| `docs_only=true` | 普通根目录或 `docs/` Markdown，跳过平台构建与测试 |
+| `scripts_only=true` | 核对内嵌插件，在 macOS ARM 和 Windows 跑仓库检查与 Python 测试。两份 README 和 `docs/DECISIONS.md` 也走这条路径，打包测试会核对其中的源码分发说明 |
+| 两项均为 `false` | macOS ARM 和 Windows 跑工作区测试、插件专项及构建检查。Intel Mac 的原生运行时验证在主线和其他非 PR 运行中执行 |
+
+`official_plugins_changed=true` 表示需要重建官方包。非 PR 事件、空差异、缺少父提交或无法解析构建输入时，默认执行全量检查和官方重建。改选测规则时，在 [test_ci_changes.py](../scripts/test_ci_changes.py) 补上应触发和应跳过的场景。PR 预览不能替代发版所需的主线 Checks。
+
+### 新增或复跑 Python 测试
+
+将离线 `unittest` 文件直接放在 `scripts/test_*.py`。仓库检查逐文件启动独立进程，汇总失败，并为每个文件打印单独复跑命令。空模块、导入失败和导入时提前退出都会导致失败。平台条件跳过的测试单独计数。需要窗口、设备、媒体工具或编译夹具的 `test-*.py` 由专项入口运行。
+
+```bash
+python3 -B scripts/check-project.py --python-unit-suite scripts/test_ci_changes.py
+```
+
+### 核对默认跳过的 Rust 用例
+
+```bash
+python3 -B scripts/run-plugin-v2-ci.py --list-ignored
+IRIS_V2_REUSE_WORKSPACE_TESTS=1 python3 -B scripts/run-plugin-v2-ci.py
+```
+
+第一条用 Cargo 编译当前平台的测试目标并读取清单，不执行测试。第二条是完整专项检查，需要 Rust 的 `wasm32-unknown-unknown` 目标、固定版本 Zig 和[官方包构建环境](../scripts/build-official-plugins.py)。CI 可以传入已验证的官方包和预编译 Wasm 夹具。直接运行脚本的默认模式仅跑独立专项和宿主自检，不核对整个工作区。
+
+完整模式按 Cargo 包名、测试目标、用例名，把 `#[ignore]` 清单与实际通过的用例核对。新增忽略用例时，优先让相应专项真正执行它。只有确实依赖额外环境或耗时较长的检查，才在 [MANUAL_TESTS](../scripts/run-plugin-v2-ci.py) 逐项登记并说明运行方法。筛选结果为空、只跑了部分忽略用例且没有对应说明，都会失败。宿主自检和打包检查还会逐一核对实际加载插件的内容摘要。
+
+成功后查看 `target/v2-ci/ignored-tests.json` 和 `target/v2-ci/jit-smoke.json`。前者的 `suite` 表示已执行通过，`manual` 表示这次专项未执行。Actions 摘要也列出手动项。当前的额外验证可按需运行。
+
+```bash
+python3 -B scripts/test-plugin-v2-playback.py --ffmpeg "$(command -v ffmpeg)"
+python3 -B scripts/test-plugin-v2-transport.py --ffmpeg "$(command -v ffmpeg)" --ffprobe "$(command -v ffprobe)"
+cargo test --locked -p iris-core --lib loopback_relay_synthetic_throughput_baseline -- --ignored --nocapture
+cargo test --locked -p iris-plugin-host --lib loopback_relay_synthetic_throughput_baseline -- --ignored --nocapture
+cargo test --locked -p iris-plugin-host --lib compare_pulley64_vs_cranelift_dispatch_and_plugins -- --ignored --nocapture
+```
+
+前两项需要含 libx264 的 FFmpeg，分别验证本机 HLS 解码与跳转、十分钟 4K 样本回环传输。传输测试不验证解码、显示或公网播放。结果写到 `target/v2-contracts/` 下的 `adaptive-receipt.json` 与 `transport-receipt.json`。只有本次命令成功且对应记录的 `exit_code` 为零，才计为通过。
 
 ## 测试素材
 
