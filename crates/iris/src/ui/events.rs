@@ -24,6 +24,7 @@ const LOCAL_LOAD_DELAY: Duration = Duration::from_millis(150);
 impl WindowShell {
     pub(super) fn on_events(&mut self, batch: Vec<SessionUpdate>, cx: &mut Context<Self>) {
         let now = Instant::now();
+        let was_decoding_photo = self.playback_view().photo_decode_pending();
         let report = self
             .app
             .process_session_updates(batch, self.chrome.scrub.seeking, now);
@@ -41,6 +42,9 @@ impl WindowShell {
             self.apply_plugin_outcome(seek_out, None, cx);
         }
         if changes.loaded_or_reconfigured {
+            if was_decoding_photo && self.playback_view().state().loaded {
+                self.catalog_ui.slideshow.photo_ready(now);
+            }
             self.announce_plugin_media_if_loaded(cx);
         }
         if changes.seeked || changes.loaded_or_reconfigured {

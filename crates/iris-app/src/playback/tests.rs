@@ -600,6 +600,7 @@ fn photo_slideshow_holds_through_decode_but_can_pass_a_failed_photo() {
                 overlay_open: false,
                 load_pending: view.photo_decode_pending(),
             },
+            Instant::now(),
         )
     };
     let mut session = FakeSession {
@@ -607,7 +608,7 @@ fn photo_slideshow_holds_through_decode_but_can_pass_a_failed_photo() {
         ..Default::default()
     };
     session.state.loaded = false;
-    assert_eq!(tick(&session), SlideshowTick::Hold);
+    assert_eq!(tick(&session), SlideshowTick::Hold(Duration::from_secs(5)));
     session.state.loaded = true;
     assert_eq!(tick(&session), SlideshowTick::Advance);
     session.state.loaded = false;

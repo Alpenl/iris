@@ -272,6 +272,7 @@ class Reports(unittest.TestCase):
         last = [blue, yellow, red, green]
         observed = dict(navigation=["03.png", "01.png", "02.mp4", "01.png", "03.png"],
                         rating_navigation=["03.png", "01.png"],
+                        manual_to_next_ms=5170, ready_to_next_ms=5020,
                         frames=[first, second, first, last],
                         info_size=[328, 336], private_info_size=[328, 268],
                         ratings=[dict(rating=n, color="green", markers={
@@ -320,6 +321,10 @@ class Reports(unittest.TestCase):
                 self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
         with patch.dict(observed, rating_navigation=["01.png"]):
             self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
+        for manual, ready in ((4999, 4900), (5100, 5200), (5300, 0), (5000, True)):
+            with (self.subTest(manual=manual, ready=ready),
+                  patch.dict(observed, manual_to_next_ms=manual, ready_to_next_ms=ready)):
+                self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
         for stale in (first, [[0, 0, 0]] * 4, second[:3], second[:3] + [blue],
                       second[:3] + [[236, 45, True]]):
             with (self.subTest(corners=stale),

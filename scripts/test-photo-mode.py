@@ -10,6 +10,7 @@ import runpy
 import shutil
 import subprocess
 import tempfile
+import time
 
 from photo_frames import CORNERS, SWATCHES, layout_matches, quadrants, video_rect, window_width
 from run_evidence import record_run
@@ -138,6 +139,11 @@ def verify_observations(data):
     """Recheck the raw mpv readings independently of the toolbar label."""
     if data["navigation"] != ["03.png", "01.png", "02.mp4", "01.png", "03.png"]:
         raise ValueError("unexpected photo, mixed-media or slideshow sequence")
+    # The real dwell starts after dispatch and before readiness is observed.
+    # Reject a provably early turn without subtracting polling latency.
+    manual, ready = data["manual_to_next_ms"], data["ready_to_next_ms"]
+    if not (type(manual) is int and type(ready) is int and manual >= 5000 and 0 < ready <= manual):
+        raise ValueError("slideshow did not allow the new photo a full interval")
     if type(data["thumbnails"]) is not int or data["thumbnails"] < 11:
         raise ValueError("not enough thumbnails for the first window")
     if data["rating_navigation"] != ["03.png", "01.png"]:
@@ -286,9 +292,22 @@ def exercise(s, folder, panorama):
     wait(lambda: interaction(s), lambda d: d["photo_zoom_label"] is not None, "photo controls")
     key(s, "x")
     observed["ratings"] = [rated, saved_rating(0)]
+    key(s, "right")
+    opened(c)
     key(s, "p")
     wait(lambda: interaction(s)["slideshow"], bool, "start slideshow")
+    # Deliberately press Left one second into a five-second slide. The old
+    # timer must not shorten the manual selection to the remaining four.
+    time.sleep(1)
+    check(Path(s.get_prop("path")).resolve() == c, "slideshow already left its first photo")
+    manual_at = time.monotonic()
+    key(s, "left")
+    opened(a)
+    ready_at = time.monotonic()
     wait(lambda: Path(s.get_prop("path") or "").name, lambda n: n != a.name and n, "next slide", timeout=9)
+    next_at = time.monotonic()
+    observed["manual_to_next_ms"] = round((next_at - manual_at) * 1000)
+    observed["ready_to_next_ms"] = round((next_at - ready_at) * 1000)
     sequence.append(opened(c))
     key(s, "p")
     check(not interaction(s)["slideshow"], "slideshow remained active")
