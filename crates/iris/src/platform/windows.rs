@@ -222,6 +222,24 @@ pub(super) fn clear_os_recent_documents() {
     }
 }
 
+#[cfg(any(debug_assertions, feature = "devtools"))]
+pub(crate) fn window_visibility(window: &gpui::Window) -> &'static str {
+    let Some(hwnd) = hwnd(window) else {
+        return "missing";
+    };
+    // SAFETY: The GPUI callback owns the window for the duration of both
+    // queries. A shown window may still be covered by another application.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            "minimized"
+        } else if IsWindowVisible(hwnd).as_bool() {
+            "shown"
+        } else {
+            "hidden"
+        }
+    }
+}
+
 /// Returns whether the live Win32 cursor currently lies within `window`'s visible client
 /// bounds (covering the GPUI viewport, `WindowControlArea` caption buttons, and 4px `HTTOP`
 /// edge without invisible DWM shadow margins) and is not obscured by another window.

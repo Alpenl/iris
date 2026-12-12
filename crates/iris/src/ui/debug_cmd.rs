@@ -394,7 +394,6 @@ impl WindowShell {
                 Some(probe) => eprintln!("[iris/control] perf {}", probe.borrow().json()),
                 None => eprintln!("[iris/control] perf null"),
             },
-            #[cfg(target_os = "macos")]
             "window-visibility" => {
                 eprintln!(
                     "[iris/control] window-visibility {}",

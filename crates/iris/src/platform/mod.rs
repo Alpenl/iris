@@ -49,7 +49,7 @@ pub(crate) use windows::{
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[cfg(target_os = "windows")]
-pub(crate) use windows::{snapshot_window, synth_mouse};
+pub(crate) use windows::{snapshot_window, synth_mouse, window_visibility};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
