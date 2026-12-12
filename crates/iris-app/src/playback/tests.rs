@@ -508,6 +508,83 @@ fn visual_actions_recheck_the_source_before_sending_or_announcing_any_command() 
 }
 
 #[test]
+fn photo_repeats_skip_stale_preparation_without_delaying_first_or_mixed_opens() {
+    let mut ctrl = PlaybackOrchestrator::new(
+        FakeSession {
+            kind: Some(Kind::Photo),
+            local_path: Some("a.jpg".into()),
+            ..Default::default()
+        },
+        Instant::now(),
+    );
+    let next = Path::new("next.heic");
+    let video = Path::new("clip.mp4");
+    assert!(!ctrl.should_coalesce_photo_open(next));
+    let first = ctrl.begin_local_load(Some("b.jpg".into()));
+    assert!(ctrl.should_coalesce_photo_open(next));
+    assert!(!ctrl.should_coalesce_photo_open(video));
+    let last = ctrl.begin_local_load(Some(next.to_path_buf()));
+    assert!(ctrl.pending_path_for(first).is_none());
+    assert_eq!(ctrl.pending_path_for(last), Some(next));
+    assert!(!ctrl.accept_prepared_load(first));
+    assert_eq!(ctrl.pending_path_for(last), Some(next));
+    assert!(ctrl.accept_prepared_load(last));
+    assert!(ctrl.pending_path_for(last).is_none());
+    ctrl.session_mut().state.loaded = false;
+    assert!(ctrl.should_coalesce_photo_open(next));
+    assert!(!ctrl.should_coalesce_photo_open(video));
+    ctrl.session_mut().local_path = None;
+    assert!(!ctrl.should_coalesce_photo_open(next));
+    ctrl.session_mut().kind = Some(Kind::Video);
+    ctrl.session_mut().local_path = Some(video.to_path_buf());
+    assert!(!ctrl.should_coalesce_photo_open(next));
+    let cancelled = ctrl.begin_local_load(Some(next.to_path_buf()));
+    assert!(ctrl.cancel_in_flight_load(false));
+    assert!(ctrl.pending_path_for(cancelled).is_none());
+}
+
+#[test]
+fn photo_loading_indicator_survives_decode_and_cannot_leak_between_generations() {
+    let now = Instant::now();
+    let mut ctrl = PlaybackOrchestrator::new(
+        FakeSession {
+            kind: Some(Kind::Photo),
+            local_path: Some("a.heic".into()),
+            ..Default::default()
+        },
+        now,
+    );
+    let prepare = ctrl.begin_local_load(Some("a.heic".into()));
+    assert!(ctrl.accept_prepared_load(prepare));
+    ctrl.session_mut().state.loaded = false;
+    let opening = ctrl.load_generation();
+    assert!(!ctrl.maybe_show_loading_indicator(prepare));
+    assert!(!ctrl.loading_visible());
+    assert!(ctrl.maybe_show_loading_indicator(opening));
+    let deliver = |ctrl: &mut PlaybackOrchestrator<FakeSession>, event, pending| {
+        ctrl.process_session_updates(vec![event], pending, false, false, OnEof::Pause, now);
+    };
+    deliver(&mut ctrl, SessionEvent::Width(8064), false);
+    assert!(ctrl.loading_visible());
+    deliver(&mut ctrl, SessionEvent::Loaded, false);
+    assert!(!ctrl.loading_visible());
+    assert!(!ctrl.maybe_show_loading_indicator(opening));
+
+    let next = ctrl.begin_local_load(Some("b.heic".into()));
+    assert!(ctrl.maybe_show_loading_indicator(next));
+    deliver(&mut ctrl, SessionEvent::Loaded, true);
+    assert!(ctrl.loading_visible());
+    assert!(ctrl.accept_prepared_load(next));
+    ctrl.session_mut().state.loaded = false;
+    assert!(!ctrl.maybe_show_loading_indicator(opening));
+    assert!(ctrl.maybe_show_loading_indicator(ctrl.load_generation()));
+    ctrl.session_mut().failed = true;
+    deliver(&mut ctrl, SessionEvent::Error(-13), false);
+    assert!(!ctrl.loading_visible());
+    assert!(!ctrl.maybe_show_loading_indicator(ctrl.load_generation()));
+}
+
+#[test]
 fn photo_slideshow_holds_through_decode_but_can_pass_a_failed_photo() {
     use super::{SlideshowContext, SlideshowState, SlideshowTick};
 

@@ -105,6 +105,11 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn announce_plugin_media_if_loaded(&mut self, now: Instant) -> PluginBatchOutcome {
+        // The plugin generation advances before prepare. A late Loaded for
+        // the old entry must not consume the new entry's one MediaOpened.
+        if self.has_media_load_pending() {
+            return PluginBatchOutcome::default();
+        }
         self.run_plugin_outcome(|ctrl, ctx| ctrl.announce_media_if_loaded(ctx, now))
     }
 

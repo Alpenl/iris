@@ -837,16 +837,6 @@ impl WindowShell {
         })
     }
 
-    /// Returns whether `cur` is part of the current catalog's photo filmstrip, using the
-    /// O(1) tracked `filmstrip_index` fast path before falling back to a linear scan.
-    pub(in crate::ui) fn catalog_contains_current_photo(&self, cur: &std::path::Path) -> bool {
-        let photos = self.catalog().photo_paths();
-        photos
-            .get(self.catalog().filmstrip_index())
-            .is_some_and(|p| p == cur)
-            || photos.iter().any(|p| p == cur)
-    }
-
     /// True when the bottom photo thumbnail filmstrip is currently rendered inside `#video`.
     pub(in crate::ui) fn photo_filmstrip_visible(&self) -> bool {
         self.settings().photo_filmstrip

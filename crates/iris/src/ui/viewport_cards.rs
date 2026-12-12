@@ -787,8 +787,7 @@ pub(super) fn render_photo_filmstrip(
     if photos.len() < 2 {
         return None;
     }
-    let current = m.playback_view().current();
-    let cur_ix = m.catalog().filmstrip_index();
+    let cur_ix = m.app.selected_photo_index()?;
     let vp_w = f32::from(window.viewport_size().width);
     let pres = m.shell_presentation();
     let sidebar_w = if m.docked_sidebar_open() {
@@ -881,7 +880,7 @@ pub(super) fn render_photo_filmstrip(
                             .size_full(),
                     )
                     .children(slice.iter().enumerate().map(|(offset, path)| {
-                        let is_cur = Some(path.as_path()) == current;
+                        let is_cur = start + offset == cur_ix;
                         let p_open = path.clone();
                         let thumb = m.catalog_ui.thumbs.get(path);
                         let mark = marks

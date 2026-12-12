@@ -318,15 +318,9 @@ pub(super) fn build_photo_tokens(
     toks.push(DockToken::Item(
         step_button(model, "prev", -1, t, cx).into_any_element(),
     ));
-    let photo_paths = m.catalog().photo_paths();
-    let in_photo_strip = !m.catalog().is_queue_active(cur_uri.as_ref())
-        && !photo_paths.is_empty()
-        && session
-            .current()
-            .is_some_and(|cur| m.catalog_contains_current_photo(cur));
-    let (pos_str, total_str, counter_tip) = if in_photo_strip {
-        let photo_total = photo_paths.len();
-        let photo_pos = m.catalog().filmstrip_index().min(photo_total - 1) + 1;
+    let (pos_str, total_str, counter_tip) = if let Some(index) = m.app.selected_photo_index() {
+        let photo_total = m.catalog().photo_paths().len();
+        let photo_pos = index + 1;
         let playable_total = m.catalog().playable_count();
         let tip_text = (playable_total > photo_total).then(|| match loc {
             iris_core::locale::UiLocale::ZhHans => {

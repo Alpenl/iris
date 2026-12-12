@@ -346,6 +346,61 @@ fn build_test_app_model(
 }
 
 #[test]
+fn photo_selection_tracks_an_in_flight_turn_without_retargeting_the_player() {
+    use iris_core::catalog::LocalDirectory;
+    use iris_core::library::entry_from_path;
+
+    let dir = TempAppDir::new("photo-selection");
+    let (mut app, _, _, video) = build_test_app_model(&dir, Rc::default());
+    let [a, b, c] = ["a.jpg", "b.jpg", "c.jpg"].map(|name| dir.join(name));
+    let current = MediaUri::Local(a.clone());
+    app.playback.session_mut().kind = Some(Kind::Photo);
+    app.playback.session_mut().local_path = Some(a.clone());
+    app.workbench.settings.photo_filmstrip = true;
+    app.catalog.set_local_directory(
+        LocalDirectory {
+            folder: Some(dir.path.clone()),
+            entries: [a.clone(), b.clone(), c.clone(), video.clone()]
+                .into_iter()
+                .map(|path| entry_from_path(path).unwrap())
+                .collect(),
+            subfolders: vec![],
+        },
+        &app.plugins,
+        Some(&current),
+        Some(&a),
+    );
+    assert_eq!(app.selected_photo_index(), Some(0));
+    let first = app.begin_local_open(Some(b.clone()));
+    assert_eq!(app.selected_photo_index(), Some(1));
+    assert_eq!(app.prioritized_filmstrip_window()[0], b);
+    let Some(StepAction::OpenMediaUri { uri, .. }) = app.photo_step_target(1) else {
+        panic!("expected third photo");
+    };
+    assert_eq!(uri.as_local_path(), Some(c.as_path()));
+    app.begin_local_open(Some(c.clone()));
+    assert!(!app.playback.accept_prepared_load(first));
+    assert_eq!(app.selected_photo_index(), Some(2));
+    assert_eq!(app.prioritized_filmstrip_window()[0], c);
+    assert_eq!(app.playback.view().current(), Some(a.as_path()));
+    app.cancel_in_flight_media_loads();
+    assert_eq!(app.selected_photo_index(), Some(0));
+    assert_eq!(app.prioritized_filmstrip_window()[0], a);
+    let failed = app.begin_local_open(Some(b));
+    assert!(app.playback.accept_prepared_load(failed));
+    app.playback.on_media_open_failed(Instant::now());
+    assert_eq!(app.prioritized_filmstrip_window()[0], a);
+    for outside in [video, dir.join("different-folder/image.jpg")] {
+        app.begin_local_open(Some(outside));
+        assert_eq!(app.selected_photo_index(), Some(0));
+        app.cancel_in_flight_media_loads();
+    }
+    assert!(app.push_queue_item(QueueItem::new(current, "a", Kind::Photo)));
+    assert_eq!(app.selected_photo_index(), None);
+    assert!(app.prioritized_filmstrip_window().is_empty());
+}
+
+#[test]
 fn photo_rating_and_colour_follow_the_original_file_across_navigation() {
     let dir = TempAppDir::new("photo-annotations");
     let (mut app, _, store_dir, _) = build_test_app_model(&dir, Rc::default());
@@ -397,7 +452,7 @@ fn photo_edits_are_rejected_during_local_and_remote_loads_and_before_decode() {
     app.playback.session_mut().state.loaded = false;
     assert!(app.begin_host_annotation(rate.clone()).is_err());
     app.playback.session_mut().state.loaded = true;
-    app.begin_local_path_open(&dir.join("B.jpg"));
+    app.begin_local_open(Some(dir.join("B.jpg")));
     assert!(app.begin_host_annotation(rate.clone()).is_err());
     app.cancel_in_flight_media_loads();
     let _remote = app.begin_remote_stream_open();
@@ -2919,7 +2974,7 @@ fn privacy_round_trip_restores_queue_and_fences_late_work_and_progress() {
     app.clear_queue();
     assert!(app.push_queue_item(item("private")));
     app.finish_media_open();
-    let generation = app.begin_local_batch_open(Some(media.clone()));
+    let generation = app.begin_local_open(Some(media.clone()));
     assert!(!app.catalog.save_queue().unwrap());
     assert_eq!(std::fs::read(&path).unwrap(), public);
     app.set_privacy_mode(false);
@@ -3043,7 +3098,7 @@ fn importing_privacy_settings_fences_both_windows_once_and_preserves_the_public_
     peer.workbench.settings.volume = Some(37.);
     for (bundle, enabled) in [(private, true), (public, false)] {
         let before = (source.privacy_epoch(), peer.privacy_epoch());
-        let stale = peer.begin_local_batch_open(Some(media.clone()));
+        let stale = peer.begin_local_open(Some(media.clone()));
         source
             .import_profile_bundle_bytes(bundle.as_bytes(), selection, Instant::now())
             .unwrap();
@@ -3331,7 +3386,7 @@ fn folder_skip_single_and_batch_preserve_resume_until_a_real_eof() {
         .save_folder_skip(folder, FolderSkip::default(), rule)
         .unwrap();
     let now = Instant::now();
-    let (generation, _) = app.begin_local_path_open(&media);
+    let generation = app.begin_local_open(Some(media.clone()));
     assert!(app.playback.accept_prepared_load(generation));
     app.finish_local_media_open(0.);
     app.playback.session_mut().commands.clear();
@@ -3342,7 +3397,7 @@ fn folder_skip_single_and_batch_preserve_resume_until_a_real_eof() {
     let resume = app.catalog.resume_for_local(true, Some(&media));
     assert_eq!(resume, 67.);
 
-    let generation = app.begin_local_batch_open(Some(media.clone()));
+    let generation = app.begin_local_open(Some(media.clone()));
     assert!(app.playback.accept_prepared_load(generation));
     assert!(app.push_queue_item(QueueItem::new(
         MediaUri::Local(media.clone()),
