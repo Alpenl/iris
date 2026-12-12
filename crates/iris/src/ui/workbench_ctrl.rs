@@ -19,7 +19,7 @@ use super::WindowShell;
 use super::actions::{app_menus, rebind_keys};
 use super::chrome::DirectoryPopup;
 use super::state::{AppearanceView, BuiltinDialog, SettingsTab, settings_keys};
-use super::strings::presets as p_str;
+use super::strings::{presets as p_str, settings as s_str};
 use super::window_manager::{PluginLifecycleBroadcast, WindowManager};
 use crate::platform;
 use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
@@ -362,11 +362,21 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn clear_recent_and_os_history(&mut self, cx: &mut Context<Self>) {
-        self.app.clear_recent();
-        self.clear_history_previews(cx);
+        let result = self.app.clear_recent();
+        if result.is_ok() {
+            WindowManager::broadcast_history_cleared(self.window_id, cx);
+            self.clear_history_previews(cx);
+        }
+        // System recent documents are a separate best-effort request.
         platform::clear_os_recent_documents();
-        let wid = self.window_id;
-        cx.defer(move |cx| WindowManager::broadcast_history_cleared(wid, cx));
+        let loc = self.ui_locale();
+        match result {
+            Ok(()) => self.show_toast(s_str::recent_history_cleared(loc), cx),
+            Err(err) => {
+                log::warn!("failed to clear recent media history: {:?}", err.kind());
+                self.show_error_toast(s_str::recent_history_clear_error(loc, err.kind()), cx);
+            }
+        }
         self.notify_ui(cx);
     }
 

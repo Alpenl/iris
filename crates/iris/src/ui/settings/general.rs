@@ -146,8 +146,6 @@ fn privacy_mode_section(
     .on_click(model_listener(model, |this, _, _, cx| {
         if this.confirm_destructive("clear-recent", cx) {
             this.clear_recent_and_os_history(cx);
-            let cur = this.ui_locale();
-            this.show_toast(s_str::cleared_recent_and_taskbar_toast(cur), cx);
         }
     }));
 
@@ -313,8 +311,6 @@ fn data_section(
     .on_click(model_listener(model, |this, _, _, cx| {
         if this.confirm_destructive("clear-recent", cx) {
             this.clear_recent_and_os_history(cx);
-            let cur = this.ui_locale();
-            this.show_toast(s_str::cleared_recent_and_taskbar_toast(cur), cx);
         }
     }));
     let clear_progress = confirm_button(

@@ -105,7 +105,7 @@ fn scrub_existing_files_and_retire_both_legacy_lists_before_clear() {
     }
     assert!(!dir.join("uri_records.tsv").exists());
     assert!(!dir.join("recent_uris.tsv").exists());
-    store.clear_recent();
+    store.clear_recent().unwrap();
     assert!(store.remove_favorite(&plugin));
     assert!(store.reset_progress(&plugin));
     let reopened = Store::load_from_dir(dir.path());
@@ -160,7 +160,7 @@ fn stale_instances_merge_fields_and_never_restore_unrelated_deletes() {
     a.push_recent(&x);
     b.push_recent(&y);
     assert_eq!(b.recent(), &[y.clone(), x.clone()]);
-    b.clear_recent();
+    b.clear_recent().unwrap();
     a.push_recent(&y);
     assert!(b.reset_progress(&x));
     assert!(b.remove_favorite(&x));
@@ -443,7 +443,7 @@ fn recent_titles_persist_sanitize_preserve_and_backfill_legacy_entries() {
     assert_eq!(reopened.recent_display_name(&bv2), "【4K】实拍 演示 视频");
 
     // Clearing recent clears both URIs and titles.
-    reopened.clear_recent();
+    reopened.clear_recent().unwrap();
     assert!(reopened.recent().is_empty());
     assert_eq!(reopened.recent_title(&bv1), None);
 }
@@ -627,6 +627,113 @@ fn corrupt_invalid_utf8_and_oversized_tsv_rows_fail_closed_without_overwriting()
         std::fs::read_to_string(over_dir.join("recent.tsv")).unwrap(),
         oversized_recent
     );
+}
+
+#[test]
+fn failed_clear_keeps_history_and_does_not_erase_later_opens_on_retry() {
+    let dir = TestDir::new("store-clear-failure");
+    let old = MediaUri::parse("old.mkv");
+    let new = MediaUri::parse("new.mkv");
+    let mut first = Store::load_from_dir(dir.path());
+    first.push_recent(&old);
+    let mut second = Store::load_from_dir(dir.path());
+    let lock = fs_util::lock_file(&dir.join("records.lock")).unwrap();
+    assert_eq!(
+        first.clear_recent().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(first.recent(), std::slice::from_ref(&old));
+    drop(lock);
+
+    second.push_recent(&new);
+    first.save_on_shutdown();
+    assert_eq!(Store::load_from_dir(dir.path()).recent(), &[new, old]);
+
+    let path = dir.join("recent.tsv");
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::rename(&path, dir.join("saved.tsv")).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(first.clear_recent().is_err());
+    assert_eq!(first.recent().len(), 1);
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(dir.join("saved.tsv"), &path).unwrap();
+    first.save();
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn clear_recent_refuses_corrupt_current_or_legacy_history_without_losing_memory() {
+    for filename in ["recent.tsv", "recent_uris.tsv"] {
+        let dir = TestDir::new("store-clear-blocked");
+        let mut first = Store::load_from_dir(dir.path());
+        let item = MediaUri::parse("movie.mkv");
+        first.push_recent(&item);
+        let original = format!("{}\ninvalid-hex\n", hex_str(&item.to_uri_string()));
+        std::fs::write(dir.join(filename), &original).unwrap();
+
+        // Both a file that changed after startup and an already blocked file.
+        let mut blocked = Store::load_from_dir(dir.path());
+        assert!(blocked.is_recent_write_blocked());
+        for store in [&mut first, &mut blocked] {
+            assert_eq!(
+                store.clear_recent().unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+            assert!(store.is_recent_write_blocked());
+            assert_eq!(store.recent(), std::slice::from_ref(&item));
+            assert_eq!(
+                std::fs::read_to_string(dir.join(filename)).unwrap(),
+                original
+            );
+        }
+    }
+}
+
+#[test]
+fn sibling_clear_drops_only_pre_clear_recent_edits_and_keeps_new_opens_and_progress() {
+    let dir = TestDir::new("store-clear-sibling");
+    let old = MediaUri::parse("old.mkv");
+    let stale = MediaUri::parse("pending.mkv");
+    let fresh = MediaUri::Plugin {
+        plugin_id: "community.bilibili".into(),
+        source_id: "popular".into(),
+        entry_id: "BV1EmykzjEU3".into(),
+    };
+    let mut first = Store::load_from_dir(dir.path());
+    first.push_recent_with_title(&old, Some("Old"));
+    first.push_recent(&fresh);
+    let mut sibling = Store::load_from_dir(dir.path());
+    let lock = fs_util::lock_file(&dir.join("records.lock")).unwrap();
+    assert!(sibling.remove_recent(&old));
+    assert!(sibling.backfill_plugin_recent_titles(
+        "community.bilibili",
+        "popular",
+        [("BV1EmykzjEU3", "Stale title")],
+    ));
+    sibling.push_recent_with_title(&stale, Some("Stale"));
+    assert!(sibling.remember(&stale, 32., 120., false));
+    assert_eq!(sibling.recent_title(&stale), Some("Stale"));
+    drop(lock);
+
+    first.clear_recent().unwrap();
+    sibling.observe_recent_clear();
+    assert!(sibling.recent().is_empty());
+    assert_eq!(sibling.recent_title(&stale), None);
+    assert!(Store::load_from_dir(dir.path()).recent().is_empty());
+
+    // Reopening the same URI must survive the old removal. A new unsaved
+    // push must survive a delayed ordinary store refresh as well.
+    first.push_recent_with_title(&old, Some("New"));
+    let lock = fs_util::lock_file(&dir.join("records.lock")).unwrap();
+    sibling.push_recent(&fresh);
+    drop(lock);
+    sibling.refresh_from_disk();
+    let disk = Store::load_from_dir(dir.path());
+    assert_eq!(disk.recent_title(&fresh), None);
+    assert_eq!(disk.recent_title(&old), Some("New"));
+    assert_eq!(disk.recent(), &[fresh, old]);
+    assert_eq!(disk.resume(&stale), 32.);
+    assert_eq!(sibling.recent(), disk.recent());
 }
 
 #[test]

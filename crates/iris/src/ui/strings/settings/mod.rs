@@ -614,11 +614,31 @@ pub(in crate::ui) const fn clear_recent_and_taskbar_btn(loc: UiLocale) -> &'stat
     loc.pick("清除最近播放与任务栏记录", "Clear Recent & Taskbar History")
 }
 
-pub(in crate::ui) const fn cleared_recent_and_taskbar_toast(loc: UiLocale) -> &'static str {
+pub(in crate::ui) const fn recent_history_cleared(loc: UiLocale) -> &'static str {
     loc.pick(
-        "已清除最近播放与系统任务栏记录",
-        "Cleared recent & OS taskbar history",
+        "已清空最近播放记录，并已请求系统清理最近项目。",
+        "Cleared recent items in Iris and asked the system to clear its list.",
     )
+}
+
+pub(in crate::ui) const fn recent_history_clear_error(
+    loc: UiLocale,
+    kind: std::io::ErrorKind,
+) -> &'static str {
+    match kind {
+        std::io::ErrorKind::InvalidData => loc.pick(
+            "未清空最近播放记录。记录文件受保护，请检查 recent.tsv 和 recent_uris.tsv。",
+            "Iris could not clear protected history. Check recent.tsv and recent_uris.tsv.",
+        ),
+        std::io::ErrorKind::WouldBlock => loc.pick(
+            "最近播放记录正忙，未能清空。请稍后重试。",
+            "Recent history is busy. Try clearing it again shortly.",
+        ),
+        _ => loc.pick(
+            "未能清空最近播放记录，请检查磁盘空间和文件权限。",
+            "Could not clear recent history. Check disk space and file permissions.",
+        ),
+    }
 }
 
 pub(in crate::ui) const fn fit_window_to_video_title(loc: UiLocale) -> &'static str {

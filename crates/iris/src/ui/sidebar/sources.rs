@@ -673,15 +673,7 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(model_listener(model, |this, _, _, cx| {
                                 if this.confirm_destructive("clear-recent", cx) {
-                                    let loc = this.ui_locale();
                                     this.clear_recent_and_os_history(cx);
-                                    this.show_toast(
-                                        loc.pick(
-                                            "已清空最近播放与任务栏记录",
-                                            "Recent & taskbar history cleared",
-                                        ),
-                                        cx,
-                                    );
                                 }
                             })),
                     ),

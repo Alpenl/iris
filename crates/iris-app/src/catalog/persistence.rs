@@ -374,9 +374,12 @@ impl CatalogController {
         cleared
     }
 
-    pub fn clear_recent(&mut self) {
-        self.store.clear_recent();
-        self.reconcile_plugin_store_edits();
+    pub fn clear_recent(&mut self) -> std::io::Result<()> {
+        self.store.clear_recent()
+    }
+
+    pub(crate) fn observe_recent_clear(&mut self) {
+        self.store.observe_recent_clear();
     }
 
     pub fn remove_recent(&mut self, uri: &MediaUri) -> bool {

@@ -153,7 +153,6 @@ pub struct Store {
     recent_removals: HashSet<MediaUri>,
     recent_title_updates: BTreeMap<String, (String, bool)>,
     clear_all_progress: bool,
-    clear_all_recent: bool,
     refresh_records: bool,
     refresh_recent: bool,
     records_write_blocked: bool,
@@ -389,7 +388,6 @@ impl Store {
             || self.refresh_records
             || self.refresh_recent
             || self.clear_all_progress
-            || self.clear_all_recent
             || !self.recent_pushes.is_empty()
             || !self.recent_removals.is_empty()
             || !self.recent_title_updates.is_empty()
@@ -453,8 +451,7 @@ impl Store {
         }
         if (self.refresh_recent
             || (!self.recent_write_blocked
-                && (self.clear_all_recent
-                    || !self.recent_pushes.is_empty()
+                && (!self.recent_pushes.is_empty()
                     || !self.recent_removals.is_empty()
                     || !self.recent_title_updates.is_empty())))
             && let Err(e) = self.sync_recent(dir)
@@ -468,8 +465,7 @@ impl Store {
             || (!self.records_write_blocked && (self.clear_all_progress || !self.edits.is_empty()));
         let recent_dirty = self.refresh_recent
             || (!self.recent_write_blocked
-                && (self.clear_all_recent
-                    || !self.recent_pushes.is_empty()
+                && (!self.recent_pushes.is_empty()
                     || !self.recent_removals.is_empty()
                     || !self.recent_title_updates.is_empty()));
         records_dirty || recent_dirty

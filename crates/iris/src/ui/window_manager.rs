@@ -70,12 +70,6 @@ pub(super) enum PluginLifecycleBroadcast {
     ResetAppearance(Vec<String>),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StoreSync {
-    Refresh,
-    HistoryCleared,
-}
-
 #[derive(Clone)]
 struct ManagedWindow {
     id: u64,
@@ -970,17 +964,30 @@ impl WindowManager {
         }
     }
 
+    /// Run synchronously on the UI thread, before any sibling can open a new
+    /// item or flush a pre-clear push. Never reborrow the initiating shell.
+    pub(super) fn broadcast_history_cleared(source_id: u64, cx: &mut App) {
+        let Some(mgr) = cx.try_global::<Self>() else {
+            return;
+        };
+        let siblings: Vec<_> = mgr
+            .windows
+            .iter()
+            .filter(|win| win.id != source_id)
+            .filter_map(|win| win.shell.upgrade())
+            .collect();
+        for sibling in siblings {
+            sibling.update(cx, |shell, cx| {
+                shell.app.observe_recent_clear();
+                shell.clear_history_previews(cx);
+                shell.notify_ui(cx);
+            });
+        }
+    }
+
     /// Reloads shared bookmarks and `Store` records/recent/favorites on sibling windows after
     /// `source_id` mutates shared persistence (favorites, bookmarks, recent, progress reset).
     pub(super) fn broadcast_store_sync(source_id: u64, cx: &mut App) {
-        Self::sync_stores(source_id, StoreSync::Refresh, cx);
-    }
-
-    pub(super) fn broadcast_history_cleared(source_id: u64, cx: &mut App) {
-        Self::sync_stores(source_id, StoreSync::HistoryCleared, cx);
-    }
-
-    fn sync_stores(source_id: u64, cause: StoreSync, cx: &mut App) {
         if !cx.has_global::<Self>() {
             return;
         }
@@ -998,9 +1005,6 @@ impl WindowManager {
             }
             if let Some(shell) = win.shell.upgrade() {
                 shell.update(cx, |shell, cx| {
-                    if cause == StoreSync::HistoryCleared {
-                        shell.clear_history_previews(cx);
-                    }
                     shell.refresh_shared_stores(cx);
                 });
             }

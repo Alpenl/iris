@@ -416,8 +416,13 @@ impl<S: SessionPort> AppModel<S> {
         self.catalog.reset_progress(uri);
     }
 
-    pub fn clear_recent(&mut self) {
-        self.catalog.clear_recent();
+    pub fn clear_recent(&mut self) -> std::io::Result<()> {
+        self.catalog.clear_recent()
+    }
+
+    /// Discard this window's pre-clear recent edits after a sibling committed the clear.
+    pub fn observe_recent_clear(&mut self) {
+        self.catalog.observe_recent_clear();
     }
 
     pub fn remove_recent(&mut self, uri: &MediaUri) -> bool {
