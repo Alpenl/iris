@@ -2889,6 +2889,77 @@ fn privacy_backup_switch_does_not_make_private_playback_a_public_return_target()
 }
 
 #[test]
+fn importing_privacy_settings_fences_both_windows_once_and_preserves_the_public_queue() {
+    use iris_core::backup::BackupSelection;
+    let dir = TempAppDir::new("privacy-import-sync");
+    let (mut source, settings, store, media) = build_test_app_model(&dir, Default::default());
+    let selection = BackupSelection::default();
+    let public = source
+        .export_profile_bundle_json("0.0.34", selection)
+        .unwrap();
+    source.set_privacy_mode(true);
+    let private = source
+        .export_profile_bundle_json("0.0.34", selection)
+        .unwrap();
+    source.set_privacy_mode(false);
+
+    let item = QueueItem::new(MediaUri::Local(media.clone()), "public", Kind::Video);
+    assert!(source.push_queue_item(item.clone()));
+    let queue = store.join("queue.json");
+    let original = std::fs::read(&queue).unwrap();
+    let now = Instant::now();
+    let wb = source.clone_workbench_for_secondary_window().workbench;
+    let (plugins, _wake) = PluginController::open_shared_window(
+        source.plugins().shared_host(),
+        Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled()),
+        &wb.settings().disabled_plugins,
+        &wb.settings().theme_id,
+        Vec::new(),
+        now,
+    );
+    let mut peer = AppModel::from_parts(
+        PlaybackOrchestrator::new(MockAppSession::new(media.clone(), Default::default()), now),
+        CatalogController::with_stores(
+            LocationStore::load_from(&dir.join("locations.json")),
+            Store::load_from_dir(&store),
+            SidebarMode::Browse,
+            SortBy::Name,
+            SortOrder::Asc,
+            now,
+        ),
+        plugins,
+        wb,
+    );
+    peer.workbench.settings.volume = Some(37.);
+    for (bundle, enabled) in [(private, true), (public, false)] {
+        let before = (source.privacy_epoch(), peer.privacy_epoch());
+        let stale = peer.begin_local_batch_open(Some(media.clone()));
+        source
+            .import_profile_bundle_bytes(bundle.as_bytes(), selection, Instant::now())
+            .unwrap();
+        let written = std::fs::read(&settings).unwrap();
+        let snap = source.export_workbench_sync_snapshot();
+        peer.apply_workbench_sync_snapshot(&snap);
+        peer.apply_workbench_sync_snapshot(&snap);
+        assert_eq!(source.privacy_epoch(), before.0 + 1);
+        assert_eq!(peer.privacy_epoch(), before.1 + 1);
+        assert_eq!(peer.settings().privacy_mode, enabled);
+        assert_eq!(peer.settings().volume, Some(37.));
+        assert!(!peer.playback.accept_prepared_load(stale));
+        assert_eq!(std::fs::read(&settings).unwrap(), written);
+        if enabled {
+            peer.clear_queue();
+            assert!(peer.queue_items_snapshot().is_empty());
+        } else {
+            assert_eq!(peer.queue_items_snapshot(), vec![item.clone()]);
+        }
+        assert_eq!(std::fs::read(&queue).unwrap(), original);
+    }
+    peer.shutdown_plugins();
+    source.shutdown_plugins();
+}
+
+#[test]
 fn privacy_startup_and_sibling_sync_restore_the_public_queue() {
     let dir = TempAppDir::new("privacy-startup");
     let (mut app, _, store, media) = build_test_app_model(&dir, Default::default());
