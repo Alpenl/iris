@@ -153,7 +153,9 @@ impl Photo {
 
     /// Structured per-file `loadfile_with_options` key-value pairs.
     pub(crate) fn mpv_options(&self) -> Vec<(&'static str, String)> {
-        let mut opts = Vec::new();
+        // mpv defaults to a checkerboard. Keep transparent fallback images on
+        // the same black canvas as native photos, without changing later videos.
+        let mut opts = vec![("background", "color".into())];
         if let Some(chain) = self.vf_chain(0) {
             opts.push(("vf", chain));
         }
@@ -451,7 +453,10 @@ mod tests {
 
     #[test]
     fn structured_mpv_options_and_mirror_math() {
-        assert!(Photo::default().mpv_options().is_empty());
+        assert_eq!(
+            Photo::default().mpv_options(),
+            vec![("background", "color".into())]
+        );
         let portrait = Photo {
             colour: Some(Colour {
                 primaries: "display-p3",
@@ -465,6 +470,7 @@ mod tests {
         assert_eq!(
             portrait.mpv_options(),
             vec![
+                ("background", "color".into()),
                 (
                     "vf",
                     "scale=w=-2:h=8192,format=primaries=display-p3:gamma=srgb:rotate=90".into()

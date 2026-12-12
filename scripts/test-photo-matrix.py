@@ -84,7 +84,7 @@ def evaluate(item, observation, layout, standard):
     if "alpha" in item:
         actual = colors(observation["alpha"], 2)
         ensure(all(abs(a - b) <= 5 for c, ref in zip(actual, [[0, 0, 0], [20, 50, 100]])
-                   for a, b in zip(c, ref)), "incorrect transparency on black")
+                   for a, b in zip(c, ref)), f"incorrect transparency on black at 0/50% alpha: {actual}")
     ensure(error <= (5 if "profile" in item or "gray" in item or standard else 20),
            f"unexpected colour or orientation (max channel error {error})")
     return error
