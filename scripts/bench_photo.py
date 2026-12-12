@@ -39,6 +39,8 @@ HARNESSES = ("bench_photo.py", "photo_frames.py", "performance.py", "benchmark-p
 DIRECTIONS = {"L": "left", "R": "right"}
 PASSES = ("response", "presentation")
 WINDOW_POLICY = "focus-and-pin"
+WINDOW_STATES = ("visible", "occluded", "shown", "hidden", "minimized", "missing")
+DISPLAYABLE = ("visible", "shown")
 COUNTERS = ("photo_cache_bytes", "photo_cache_hits", "photo_cache_misses",
             "photo_cancelled", "photo_discarded", "photo_evicted")
 STATE_KEYS = ("media_ready", "photo_target_index", "photo_committed_index", "photo_ready_index",
@@ -204,6 +206,16 @@ def snapshot(session, row, start, state, card):
     return frames.layout_matches(colors, card["layout"])
 
 
+def window_state(line):
+    # Older applications provide geometry without reporting occlusion.
+    match = re.search(r"\bvisibility=(\S+)", line)
+    if not match:
+        return None
+    if match[1] not in WINDOW_STATES:
+        raise ValueError("unknown photo window state")
+    return match[1]
+
+
 def wait_for_frame(session, row, card, start, mode):
     # Query only the UI caches during the timed interval. Synchronous mpv
     # property reads while decoding a new file can introduce the stall under test.
@@ -222,6 +234,11 @@ def wait_for_frame(session, row, card, start, mode):
         check.update(geometry_ms=elapsed(start, observed), geometry_reply_ms=elapsed(probe, observed),
                      size=list(map(int, size.groups())) if size else None,
                      renders=int(re.search(r"\brenders=(\d+)", line)[1]))
+        visibility = window_state(line)
+        if visibility is not None:
+            check["visibility"] = visibility
+            if visibility not in DISPLAYABLE:
+                raise RuntimeError("photo test window lost visibility")
         settled = (target_ready(row, state) and check["size"] == [card["width"], card["height"]]
                    and not state.get("photo_upgrading"))
         if mode == "presentation" or settled:
@@ -255,9 +272,6 @@ def path_matches(session, path, state):
         return {"true": True, "false": False}.get(UI["reply"](session, f"photo-path-matches {path}"))
     current = session.get_prop("path")
     return frames.normalized_media_path(current) == frames.normalized_media_path(path) if current else None
-
-
-WINDOW_STATES = ("visible", "occluded", "shown", "hidden", "minimized", "missing")
 
 
 def failed_frame_visibility(session):
@@ -354,6 +368,14 @@ def prepare_window(session, sample):
     if not sample["top_at_start"]:
         raise RuntimeError("test window is not pinned")
 
+    def visibility():
+        sample["visibility_at_start"] = window_state(UI["reply"](session, "state"))
+        return sample["visibility_at_start"]
+
+    # Pinning alone does not prove a window is on the current desktop.
+    UI["wait"](visibility, lambda status: status is None or status in DISPLAYABLE,
+               "visible photo window", interval=0.1)
+
 
 def exercise(session, folder, manifest, sample, smoke, native):
     prepare_window(session, sample)
@@ -383,6 +405,9 @@ def measurements(sample, manifest, smoke, native):
     """Derive metrics from actual replies and frames. Keep failed runs out of comparisons."""
     values = defaultdict(list)
     mode = sample["pass"]
+    initial = sample.get("visibility_at_start")
+    if initial is not None and initial not in DISPLAYABLE:
+        raise ValueError("photo window unavailable before open")
     for row, (kind, seq, delay, target) in zip(sample["rows"], schedule(smoke), strict=True):
         card = manifest[target]
         size = [card["width"], card["height"]]
@@ -411,6 +436,8 @@ def measurements(sample, manifest, smoke, native):
         frame_index = 0
         previous = 0
         for check in row["checks"]:
+            if check.get("visibility") != initial:
+                raise ValueError("photo window visibility changed during capture")
             if not previous <= check["at_ms"] <= check["geometry_ms"] <= TIMEOUT * 1000:
                 raise ValueError("invalid observation order")
             previous = check["geometry_ms"]
@@ -589,7 +616,8 @@ def verify(data):
 def failure_details(sample):
     """Summarize the last attempted step, including incomplete legacy observations."""
     if not sample["rows"]:
-        return f"top_at_start={sample.get('top_at_start')}"
+        return (f"top_at_start={sample.get('top_at_start')}, "
+                f"visibility_at_start={sample.get('visibility_at_start')}")
     row = sample["rows"][-1]
     checks = row["checks"]
     last = next((c for c in reversed(checks) if "renders" in c), {})
@@ -600,6 +628,7 @@ def failure_details(sample):
     path_key = "path_match_after_failure" if "path_match_after_failure" in row else "path_match"
     state = last.get("state", {})
     return (f"generation={state.get('photo_generation')}, viewport_scene={state.get('photo_viewport_scene')}, "
+            f"last_window={last.get('visibility')}, "
             f"visibility={row.get('visibility_after_failure')}, {path_key}={row.get(path_key)}, "
             f"video={last.get('size')}, "
             f"renders(first ready → last)={ready.get('renders')} → {last.get('renders')}, "
@@ -648,6 +677,9 @@ def compare(before, after):
         reason = "different measurement tools"
     elif any(before[k] != after[k] for k in ("formats", "runs", "smoke", "fixtures")):
         reason = "different photo workload"
+    elif [s.get("visibility_at_start") for s in before["samples"]] != [
+            s.get("visibility_at_start") for s in after["samples"]]:
+        reason = "different window visibility policy"
     elif display(before) != display(after):
         reason = "different window or screenshot dimensions"
     result = {}

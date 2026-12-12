@@ -92,6 +92,7 @@ class FakeWindow:
         self.pin_keys = []
         self.toast = False
         self.toast_cleared = True
+        self.visibility_checks = 0
         self.cards = bench.cards("jpg", True)
         self.current = 0
         self.frames = 0
@@ -164,6 +165,11 @@ class FakeWindow:
             width = self.cards[self.current]["width"]
             line = (f"state video=({width}, 900) video_rect=Some([0, 0, 120, 90]) "
                     f"dock=None renders={self.probes} win=(120,90)")
+            self.visibility_checks += 1
+            hidden = ((self.fault == "initially_hidden" and self.visibility_checks == 1)
+                      or (self.fault == "window_lost" and hasattr(self, "folder")))
+            if self.fault != "old_window":
+                line += " visibility=" + ("occluded" if hidden else "visible")
         else:
             line = command + " ok"
         self.queue.append((bench.time.perf_counter(), bench.PREFIX + line))
@@ -269,6 +275,27 @@ class Receipts(unittest.TestCase):
                 self.assertIs(sample["top_before"], pinned)
                 self.assertIs(sample["top_at_start"], True)
                 self.assertTrue(all(t == bench.TIMEOUT for t in window.path_timeouts))
+
+    def test_visibility_must_hold_from_setup_through_each_sample(self):
+        self.fault = "initially_hidden"
+        before = self.capture("visible")
+        for sample in before["samples"]:
+            self.assertEqual(sample["visibility_at_start"], "visible")
+        damaged = copy.deepcopy(before)
+        damaged["samples"][0]["rows"][0]["checks"][0]["visibility"] = "hidden"
+        damaged["receipt_sha256"] = bench.perf.receipt_digest(damaged)
+        with self.assertRaisesRegex(ValueError, "visibility"):
+            bench.verify(damaged)
+        self.fault = "old_window"
+        old = self.capture("old")
+        self.assertEqual(bench.compare(old, before)["reason"], "different window visibility policy")
+        self.fault = "window_lost"
+        lost = self.capture("interrupted", failed=True)
+        for sample in lost["samples"]:
+            row, = sample["rows"]
+            self.assertEqual(row["checks"][-1]["visibility"], "occluded")
+            self.assertFalse(row["frames"])
+        self.assertEqual(bench.compare(before, lost)["reason"], "incomplete capture")
 
     def test_unconfirmed_pin_fails_before_any_media_input(self):
         for fault in ("missing_top", "pin_failed"):

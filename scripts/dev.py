@@ -41,7 +41,7 @@ TEST_GROUPS = {
                                      "ui::contract_tests::photo_", "ui::viewport::tests::",
                                      "ui::viewport_cards::filmstrip_tests::", "ui::info::tests::photo_",
                                      "ui::context_menu::tests::photo_", "ui::native_photo::tests::",
-                                     "platform::photo::tests::"]),
+                                     "ui::chrome::tests::photo_", "platform::photo::tests::"]),
     ],
 }
 

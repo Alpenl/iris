@@ -352,7 +352,10 @@ def _photo_failure(sample, window_states):
     rows = sample["rows"]
     last = rows[-1] if rows else {}
     matched = last.get("path_match_after_failure", last.get("path_match"))
-    visibility = last.get("visibility_after_failure")
+    checks = last.get("checks", [])
+    visibility = (checks[-1].get("visibility") if checks else None)
+    if visibility not in window_states or visibility in ("visible", "shown"):
+        visibility = last.get("visibility_after_failure", sample.get("visibility_at_start"))
     error = sample["error"]
     category = error.split(" ", 1)[0] if isinstance(error, str) else ""
     return dict(format=sample["format"], run=sample["run"], phase=sample["pass"], step=len(rows),
