@@ -408,7 +408,8 @@ fn export_message(loc: UiLocale, report: &CopyReport, cancelled: bool) -> String
             format!("{prefix}已复制 {copied} 张，同名改名 {renamed} 张，失败 {failed} 张")
         }
         UiLocale::En => {
-            format!("{prefix}Copied {copied} photos · {renamed} renamed · {failed} failed")
+            let noun = if *copied == 1 { "photo" } else { "photos" };
+            format!("{prefix}Copied {copied} {noun} · {renamed} renamed · {failed} failed")
         }
     }
 }

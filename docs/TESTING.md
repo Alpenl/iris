@@ -133,6 +133,18 @@ python3 -B scripts/dev.py report --require-pipeline --require-detail --require-c
 
 手动触发 GitHub Actions 的 `Checks` 时，勾选 `photo_desktop` 会在各宿主上先独立探测图形能力。已知缺少必要图形支持的机器在 `photo-desktop-environment.json` 中记为 `blocked`，不会获得实窗通过记录。具备条件时运行以上三组并严格复核。Windows 还会用固定版本和 SHA-256 的 Pillow 生成下节的可移植图册，逐项检查实窗像素，要求 `photo-matrix` 通过。该图册不含 HEIC 和带 ICC 的色块。检查工作流摘要和各架构的 `iris-photo-*` 附件，区分硬件阻塞、测试失败和实际通过。CI 不上传截图或原始日志。
 
+### 复制图片、文件及筛选结果
+
+离线执行 `python3 -B scripts/test_photo_transfer.py` 可检查透明度、元数据、像素格式和验收记录的负例。实窗版必须使用 `iris/devtools` 构建并显式允许打开桌面窗口。以下是 macOS 调试版的命令。
+
+```bash
+python3 -B scripts/test-photo-transfer.py --bin target/debug/iris --allow-desktop
+```
+
+macOS 仅使用本轮独享的 UUID 命名板，由系统 clang 编译的独立接收器分别以 `NSImage` 和文件 `NSURL` 接收，退出时释放命名板。Windows 会替换桌面剪贴板内容，所以只允许在专用的 GitHub 托管 Windows 运行器上启用。另一进程使用 Win32 API 核对剪贴板所有者、PNG、`CF_DIBV5` 和 `CF_HDROP`。运行 release 开发版时指定对应二进制并加 `--release`，脚本会核对应用报告的调试断言状态。
+
+测试用合成素材检查方向、透明度、隐私标签、原生截图、Unicode 文件名、筛选、同名改名、源替换及部分失败。命令由真实右键菜单触发。测试配置把文件夹选择结果固定到临时目录，仍需手动确认系统文件夹选择器及取消交互。测试只输出摘要，验收文件位于 `target/v2-contracts/photo-transfer.json`。本地调试加 `--standalone` 可仅执行验证，不发布验收记录。
+
 ### 可复现的照片图册
 
 完整图册需 macOS 的 Swift、ImageIO、Display P3 和 Adobe RGB 系统描述文件。Pillow 需支持 JPEG、TIFF、WebP、AVIF 和 LittleCMS。选择新的输出目录，生成器拒绝覆盖已有证据。
