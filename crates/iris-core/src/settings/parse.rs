@@ -5,7 +5,8 @@ use std::path::Path;
 
 use crate::fs_util;
 
-use super::types::MAX_SUB_FONT_LEN;
+use super::FIELDS;
+use super::types::{ConfEnum, MAX_SUB_FONT_LEN, UiSize};
 
 pub(super) const WINDOW_WIDTH: std::ops::RangeInclusive<f32> = 480. ..=7680.;
 pub(super) const WINDOW_HEIGHT: std::ops::RangeInclusive<f32> = 300. ..=4320.;
@@ -48,25 +49,21 @@ fn is_valid_unknown_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-pub(super) fn preserved_unknown_entries(
-    path: &Path,
-    is_known_key: impl Fn(&str) -> bool,
-) -> std::io::Result<Vec<(String, String)>> {
+pub(super) fn read_conf(path: &Path) -> std::io::Result<String> {
+    match fs_util::retry_sharing_violation(|| std::fs::read_to_string(path)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        result => result,
+    }
+}
+
+/// Collect borrowed entries from syntactically validated text. Never silently
+/// truncate future data when an older build saves an unrelated preference.
+pub(super) fn preserved_unknown_entries(text: &str) -> Result<Vec<(&str, &str)>, &'static str> {
     const MAX_UNKNOWN_ENTRIES: usize = 256;
     const MAX_UNKNOWN_VALUE_BYTES: usize = 4096;
-    let existing = match fs_util::retry_sharing_violation(|| std::fs::read_to_string(path)) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    };
-    if let Err(reason) = validate_conf_text(&existing) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("refusing to overwrite corrupt settings.conf: {reason}"),
-        ));
-    }
-    let mut entries: Vec<(String, String)> = Vec::new();
-    for line in existing.lines() {
+    let mut entries: Vec<(&str, &str)> = Vec::new();
+    let mut ui_size = None;
+    for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -75,17 +72,35 @@ pub(super) fn preserved_unknown_entries(
             continue;
         };
         let key = raw_k.trim();
-        if !is_valid_unknown_key(key) || is_known_key(key) || RETIRED_KEYS.contains(&key) {
+        let value = raw_v.trim();
+        if key == "ui_size" {
+            ui_size = Some(value);
             continue;
         }
-        let value = sanitize_line_value(raw_v);
-        if value.len() > MAX_UNKNOWN_VALUE_BYTES {
+        if FIELDS.iter().any(|field| field.key == key) || RETIRED_KEYS.contains(&key) {
             continue;
         }
-        if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| k == key) {
+        if !is_valid_unknown_key(key) {
+            return Err("cannot preserve an unsupported settings key");
+        }
+        if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| *k == key) {
             *slot = value;
-        } else if entries.len() < MAX_UNKNOWN_ENTRIES {
-            entries.push((key.to_owned(), value));
+        } else if entries.len() == MAX_UNKNOWN_ENTRIES {
+            return Err("too many unknown settings to preserve");
+        } else {
+            entries.push((key, value));
+        }
+    }
+    // Only the last value of a repeated key is effective, even at capacity.
+    if ui_size.is_some_and(|v| UiSize::from_conf(v).is_none()) {
+        return Err("cannot preserve an unsupported interface size");
+    }
+    for (_, value) in &entries {
+        if value.len() > MAX_UNKNOWN_VALUE_BYTES {
+            return Err("unknown setting exceeds the preservation limit");
+        }
+        if value.chars().any(char::is_control) {
+            return Err("cannot preserve control characters in an unknown setting");
         }
     }
     Ok(entries)
