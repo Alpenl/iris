@@ -24,6 +24,7 @@ use super::window_manager::WindowManager;
 impl WindowShell {
     /// Cancels in-flight remote/plugin media loads without interrupting directory browsing.
     pub(super) fn cancel_media_loads(&mut self) {
+        self.photos.cancel();
         if self.plugins().has_pending_resolve() {
             self.plugin_ui.resolve_timeout = None;
         }
@@ -443,7 +444,12 @@ impl WindowShell {
         self.apply_step_action(action, wrap, cx);
     }
 
-    fn apply_step_action(&mut self, action: StepAction, wrap: bool, cx: &mut Context<Self>) {
+    pub(super) fn apply_step_action(
+        &mut self,
+        action: StepAction,
+        wrap: bool,
+        cx: &mut Context<Self>,
+    ) {
         match action {
             StepAction::OpenMediaUri { uri, title } => {
                 self.open_media_uri(&uri, title, cx);

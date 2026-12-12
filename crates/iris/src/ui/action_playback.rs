@@ -32,6 +32,7 @@ impl WindowShell {
             return;
         }
         if outcome.reset_image_view {
+            self.app.playback_mut().take_pending_photo_actual();
             self.active_mut().image.reset();
             self.apply_image_view(cx);
         } else if let Some(axis) = outcome.flip_pan_axis {
@@ -64,6 +65,10 @@ impl WindowShell {
     }
 
     pub(super) fn toggle_pause(&mut self, _: &TogglePause, _: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        {
+            self.pause_dispatches += 1;
+        }
         let out = self.app.playback_mut().toggle_pause();
         self.apply_playback_action(out, cx);
     }

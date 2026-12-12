@@ -113,8 +113,8 @@ struct InlineSvgSlot {
 ///
 /// Replaces `gpui::img(Arc<Image>)` (which leaks decoded SVGs permanently in GPUI's
 /// `App::loading_assets` map and rasterizes unclamped intrinsic SVG sizes) with a
-/// bounded `Arc<RenderImage>` cache that explicitly drops GPU sprite-atlas textures on
-/// LRU eviction, plugin disable/uninstall/reload, and surface dismissal.
+/// bounded `Arc<RenderImage>` cache. The owning window retires its textures after
+/// painting a replacement frame, using the same rules as local previews.
 #[derive(Default)]
 pub(in crate::ui) struct InlineSvgCache {
     entries: Vec<InlineSvgSlot>,
@@ -122,6 +122,7 @@ pub(in crate::ui) struct InlineSvgCache {
     generations: HashMap<String, u64>,
     global_generation: u64,
     total_bytes: usize,
+    image_revision: u64,
     clock: Cell<u64>,
     frame_scheduled: Cell<usize>,
 }
@@ -169,12 +170,23 @@ impl InlineSvgCache {
         })
     }
 
-    fn remove_entry_at(&mut self, index: usize, dropped: &mut Vec<Arc<RenderImage>>) {
+    fn remove_entry_at(&mut self, index: usize) {
         let old = self.entries.swap_remove(index);
-        if let InlineSvgEntry::Ready { image, bytes } = old.entry {
+        if let InlineSvgEntry::Ready { bytes, .. } = old.entry {
             self.total_bytes = self.total_bytes.saturating_sub(bytes);
-            dropped.push(image);
+            self.image_revision = self.image_revision.wrapping_add(1);
         }
+    }
+
+    pub(super) fn image_revision(&self) -> u64 {
+        self.image_revision
+    }
+
+    pub(super) fn images(&self) -> impl Iterator<Item = &Arc<RenderImage>> {
+        self.entries.iter().filter_map(|slot| match &slot.entry {
+            InlineSvgEntry::Ready { image, .. } => Some(image),
+            InlineSvgEntry::Failed => None,
+        })
     }
 
     pub(super) fn reset_frame_budget(&self) {
@@ -267,22 +279,22 @@ impl InlineSvgCache {
         expected_gen: (u64, u64),
         decoded: Option<(Arc<RenderImage>, usize)>,
         owner_active: bool,
-    ) -> (bool, Vec<Arc<RenderImage>>) {
-        if let Some(pos) = self.in_flight.iter().position(|k| k == &key) {
-            self.in_flight.swap_remove(pos);
+    ) -> bool {
+        // An old completion must not unregister a new request for the same SVG.
+        let owner_gen = self.generations.get(&key.owner).copied().unwrap_or(0);
+        if expected_gen != (self.global_generation, owner_gen) {
+            return false;
         }
-        let cur_owner_gen = self.generations.get(&key.owner).copied().unwrap_or(0);
-        if !owner_active || expected_gen != (self.global_generation, cur_owner_gen) {
-            return (false, Vec::new());
-        }
-        let mut evicted = Vec::new();
-        if let Some(pos) =
-            self.find_entry_index(&key.owner, &key.svg, key.svg_hash, key.width, key.height)
-        {
-            self.remove_entry_at(pos, &mut evicted);
+        let Some(pos) = self.in_flight.iter().position(|k| k == &key) else {
+            return false;
+        };
+        self.in_flight.swap_remove(pos);
+        if !owner_active {
+            return false;
         }
         let entry = match decoded {
             Some((image, bytes)) => {
+                self.image_revision = self.image_revision.wrapping_add(1);
                 self.total_bytes = self.total_bytes.saturating_add(bytes);
                 InlineSvgEntry::Ready { image, bytes }
             }
@@ -307,7 +319,7 @@ impl InlineSvgCache {
             else {
                 break;
             };
-            self.remove_entry_at(idx, &mut evicted);
+            self.remove_entry_at(idx);
         }
         while self.entries.len() > MAX_INLINE_SVG_GLOBAL
             || (self.total_bytes > MAX_INLINE_SVG_TOTAL_BYTES && self.entries.len() > 1)
@@ -320,12 +332,12 @@ impl InlineSvgCache {
             else {
                 break;
             };
-            self.remove_entry_at(idx, &mut evicted);
+            self.remove_entry_at(idx);
         }
-        (true, evicted)
+        true
     }
 
-    pub(super) fn evict_owner(&mut self, owner: &str) -> Vec<Arc<RenderImage>> {
+    pub(super) fn evict_owner(&mut self, owner: &str) {
         let next_gen = self
             .generations
             .get(owner)
@@ -334,26 +346,22 @@ impl InlineSvgCache {
             .wrapping_add(1);
         if self.generations.len() >= 256 && !self.generations.contains_key(owner) {
             self.generations.clear();
+            self.in_flight.clear();
             self.global_generation = self.global_generation.wrapping_add(1);
         }
         self.generations.insert(owner.to_owned(), next_gen);
         self.in_flight.retain(|k| k.owner != owner);
-        let mut dropped = Vec::new();
         let mut i = 0;
         while i < self.entries.len() {
             if self.entries[i].key.owner == owner {
-                self.remove_entry_at(i, &mut dropped);
+                self.remove_entry_at(i);
             } else {
                 i += 1;
             }
         }
-        dropped
     }
 
-    pub(super) fn retain_owners<F: FnMut(&str) -> bool>(
-        &mut self,
-        mut keep: F,
-    ) -> Vec<Arc<RenderImage>> {
+    pub(super) fn retain_owners<F: FnMut(&str) -> bool>(&mut self, mut keep: F) {
         let mut stale_owners: Vec<String> = Vec::new();
         for slot in &self.entries {
             if !keep(&slot.key.owner) && !stale_owners.contains(&slot.key.owner) {
@@ -365,25 +373,18 @@ impl InlineSvgCache {
                 stale_owners.push(key.owner.clone());
             }
         }
-        let mut dropped = Vec::new();
         for owner in stale_owners {
-            dropped.extend(self.evict_owner(&owner));
+            self.evict_owner(&owner);
         }
-        dropped
     }
 
-    pub(super) fn clear_all(&mut self) -> Vec<Arc<RenderImage>> {
+    pub(super) fn clear_all(&mut self) {
         self.global_generation = self.global_generation.wrapping_add(1);
         self.generations.clear();
         self.in_flight.clear();
         self.total_bytes = 0;
-        let mut dropped = Vec::new();
-        for slot in self.entries.drain(..) {
-            if let InlineSvgEntry::Ready { image, .. } = slot.entry {
-                dropped.push(image);
-            }
-        }
-        dropped
+        self.entries.clear();
+        self.image_revision = self.image_revision.wrapping_add(1);
     }
 }
 
@@ -552,35 +553,6 @@ impl WindowShell {
                     .any(|(pid, _)| *pid == owner))
     }
 
-    fn drop_inline_svg_images(
-        &self,
-        images: Vec<Arc<RenderImage>>,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        if images.is_empty() {
-            return;
-        }
-        if let Some(window) = window {
-            for image in images {
-                cx.drop_image(image, Some(window));
-            }
-            return;
-        }
-        for image in &images {
-            cx.drop_image(image.clone(), None);
-        }
-        let window_handle = self.window_handle;
-        cx.spawn(async move |_this, cx| {
-            let _ = window_handle.update(cx, |_, window, app| {
-                for image in images {
-                    app.drop_image(image, Some(window));
-                }
-            });
-        })
-        .detach();
-    }
-
     pub(super) fn schedule_inline_svg_raster(
         &mut self,
         req: InlineSvgRequest,
@@ -623,31 +595,16 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let owner_active = self.plugin_has_widget_surface(&key.owner);
-        let (stored, evicted) =
+        let stored =
             self.plugin_ui
                 .inline_svgs
                 .finish_raster(key, expected_gen, decoded, owner_active);
-        self.drop_inline_svg_images(evicted, None, cx);
         if stored {
             self.notify_ui(cx);
         }
     }
 
-    pub(in crate::ui) fn evict_plugin_inline_svgs(
-        &mut self,
-        owner: &str,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        let dropped = self.plugin_ui.inline_svgs.evict_owner(owner);
-        self.drop_inline_svg_images(dropped, window, cx);
-    }
-
-    pub(in crate::ui) fn prune_inline_svgs(
-        &mut self,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(in crate::ui) fn prune_inline_svgs(&mut self) {
         let active_owners: Vec<String> = {
             let mut owners: Vec<String> = self
                 .plugins()
@@ -664,20 +621,9 @@ impl WindowShell {
             }
             owners
         };
-        let dropped = self
-            .plugin_ui
+        self.plugin_ui
             .inline_svgs
             .retain_owners(|owner| active_owners.iter().any(|active| active == owner));
-        self.drop_inline_svg_images(dropped, window, cx);
-    }
-
-    pub(in crate::ui) fn clear_all_inline_svgs(
-        &mut self,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        let dropped = self.plugin_ui.inline_svgs.clear_all();
-        self.drop_inline_svg_images(dropped, window, cx);
     }
 
     /// Returns the dock's logical available width normalized to 1.0× UI scale (matching
@@ -1607,7 +1553,11 @@ mod tests {
     #[test]
     fn inline_svg_cache_enforces_per_plugin_global_byte_and_owner_eviction() {
         let mut cache = InlineSvgCache::default();
-        // Per-plugin cap evicts oldest entry and returns its GPU handle for dropping.
+        let mut window = crate::ui::state::PresentedImages::default();
+        let video = Default::default();
+        let photos = Default::default();
+        let mut retire = |cache: &InlineSvgCache| window.take_retired(&video, &photos, cache);
+        // Evicted images must leave only this window, once, on its next frame.
         for i in 0..(MAX_INLINE_SVG_PER_PLUGIN + 4) {
             let svg =
                 format!("<svg viewBox=\"0 0 16 16\"><rect width=\"{i}\" height=\"1\"/></svg>");
@@ -1616,9 +1566,9 @@ mod tests {
                 cache.lookup("p.a", &svg, 16, 16),
                 Some(InlineSvgLookup::InFlight)
             ));
-            let (stored, evicted) =
-                cache.finish_raster(key, epoch, Some((dummy_img(1, 1), 64)), true);
+            let stored = cache.finish_raster(key, epoch, Some((dummy_img(1, 1), 64)), true);
             assert!(stored);
+            let evicted = retire(&cache);
             if i < MAX_INLINE_SVG_PER_PLUGIN {
                 assert!(evicted.is_empty());
             } else {
@@ -1631,13 +1581,12 @@ mod tests {
         let (stale_key, stale_epoch) = cache
             .begin_raster("p.a", "<svg viewBox=\"0 0 8 8\"/>", 8, 8)
             .unwrap();
-        let dropped = cache.evict_owner("p.a");
+        cache.evict_owner("p.a");
+        let dropped = retire(&cache);
         assert_eq!(dropped.len(), MAX_INLINE_SVG_PER_PLUGIN);
         assert!(cache.entries.is_empty());
-        let (stored, evicted) =
-            cache.finish_raster(stale_key, stale_epoch, Some((dummy_img(1, 1), 64)), true);
-        assert!(!stored);
-        assert!(evicted.is_empty());
+        assert!(!cache.finish_raster(stale_key, stale_epoch, Some((dummy_img(1, 1), 64)), true));
+        assert!(retire(&cache).is_empty());
         assert!(cache.entries.is_empty());
 
         // Byte budget evicts oldest entries across plugins before exceeding MAX_INLINE_SVG_TOTAL_BYTES.
@@ -1648,9 +1597,9 @@ mod tests {
             let (key, epoch) = cache
                 .begin_raster(&owner, "<svg viewBox=\"0 0 1024 1024\"/>", 1024, 1024)
                 .unwrap();
-            let (stored, evicted) =
-                cache.finish_raster(key, epoch, Some((dummy_img(1, 1), big_bytes)), true);
+            let stored = cache.finish_raster(key, epoch, Some((dummy_img(1, 1), big_bytes)), true);
             assert!(stored);
+            let evicted = retire(&cache);
             if i >= max_fit {
                 assert_eq!(evicted.len(), 1);
             }
@@ -1659,7 +1608,8 @@ mod tests {
         assert!(cache.entries.len() <= max_fit);
 
         // Clear drops everything and bumps generation.
-        let cleared = cache.clear_all();
+        cache.clear_all();
+        let cleared = retire(&cache);
         assert_eq!(cleared.len(), max_fit);
         assert_eq!(cache.total_bytes, 0);
 
@@ -1668,13 +1618,37 @@ mod tests {
             let owner = format!("g.{}", i / 4);
             let svg = format!("<svg viewBox=\"0 0 16 16\" id=\"{i}\"/>");
             let (key, epoch) = cache.begin_raster(&owner, &svg, 16, 16).unwrap();
-            let (stored, _) = cache.finish_raster(key, epoch, Some((dummy_img(1, 1), 64)), true);
+            let stored = cache.finish_raster(key, epoch, Some((dummy_img(1, 1), 64)), true);
             assert!(stored);
         }
         assert_eq!(cache.entries.len(), MAX_INLINE_SVG_GLOBAL);
-        let retained_drop = cache.retain_owners(|owner| owner == "g.0");
+        assert!(retire(&cache).is_empty());
+        cache.retain_owners(|owner| owner == "g.0");
+        let retained_drop = retire(&cache);
         assert!(!retained_drop.is_empty());
         assert!(cache.entries.iter().all(|s| s.key.owner == "g.0"));
+    }
+
+    #[test]
+    fn stale_svg_completion_cannot_cancel_a_raster_requested_after_reload() {
+        let mut cache = InlineSvgCache::default();
+        for global in [false, true] {
+            let request = |cache: &mut InlineSvgCache| cache.begin_raster("a", "icon", 8, 8);
+            let (old, before) = request(&mut cache).unwrap();
+            if global {
+                cache.clear_all();
+            } else {
+                cache.evict_owner("a");
+            }
+            let (new, after) = request(&mut cache).unwrap();
+            assert!(!cache.finish_raster(old, before, None, true));
+            assert!(request(&mut cache).is_none());
+            let image = dummy_img(1, 1);
+            let id = image.id;
+            assert!(cache.finish_raster(new, after, Some((image, 4)), true));
+            assert_eq!(cache.images().next().unwrap().id, id);
+            cache.clear_all();
+        }
     }
 
     #[test]

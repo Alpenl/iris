@@ -9,6 +9,7 @@ use iris_api::v2::{
     enhance::{HeatRange, SkipRange},
 };
 use iris_base::net::http_client::HttpCancel;
+use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 use iris_core::store::{
     AnnotationEdit as StoreAnnotationEdit, AnnotationSnapshot, AnnotationTarget, Store,
@@ -40,14 +41,37 @@ pub fn can_seek_skip_range(
 
 #[derive(Default)]
 pub(super) struct AnnotationJobState {
-    pub cancel: HttpCancel,
-    pub busy: bool,
-    pub refresh_pending: bool,
+    active: Option<ActiveAnnotation>,
+    refresh_pending: bool,
+}
+
+struct ActiveAnnotation {
+    cancel: HttpCancel,
+    local_photo_edit: bool,
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+impl super::PluginController {
+    pub fn host_annotation_in_flight(&self) -> bool {
+        self.annotations.active.is_some()
+    }
 }
 
 impl AnnotationJobState {
-    pub fn cancel_in_flight(&mut self) {
-        std::mem::take(&mut self.cancel).cancel();
+    pub fn cancel_in_flight(&self) {
+        if let Some(job) = &self.active {
+            job.cancel.cancel();
+        }
+    }
+
+    pub fn media_changed(&self) {
+        // A user edit already owns its local file URI. Navigating elsewhere
+        // cannot retarget it. Reads and media-scoped work still expire here.
+        if let Some(job) = &self.active
+            && !job.local_photo_edit
+        {
+            job.cancel.cancel();
+        }
     }
 
     pub fn begin(
@@ -65,7 +89,7 @@ impl AnnotationJobState {
         else {
             return Ok(None);
         };
-        if self.busy {
+        if self.active.is_some() {
             if edit.is_none() {
                 self.refresh_pending = true;
                 return Ok(None);
@@ -87,8 +111,20 @@ impl AnnotationJobState {
         })();
         match setup {
             Ok((target, host_job)) => {
-                self.busy = true;
-                let cancel = self.cancel.clone();
+                let cancel = HttpCancel::default();
+                self.active = Some(ActiveAnnotation {
+                    cancel: cancel.clone(),
+                    local_photo_edit: player.kind() == Some(Kind::Photo)
+                        && matches!(uri, MediaUri::Local(_))
+                        && matches!(
+                            edit,
+                            Some(
+                                StoreAnnotationEdit::Rating { .. }
+                                    | StoreAnnotationEdit::Color { .. }
+                                    | StoreAnnotationEdit::Photo(_)
+                            )
+                        ),
+                });
                 Ok(Some((target, uri, edit, cancel, host_job)))
             }
             Err(error) => {
@@ -113,17 +149,37 @@ impl AnnotationJobState {
         result: Result<AnnotationSnapshot, ErrorCode>,
         locale: iris_core::locale::UiLocale,
     ) -> (bool, PluginBatchOutcome) {
-        self.busy = false;
+        // A completed background write may have been published just before
+        // privacy changed. Never install a snapshot from that previous interval.
+        let cancelled = self
+            .active
+            .take()
+            .is_some_and(|job| job.cancel.is_cancelled());
         let mut out = PluginBatchOutcome::default();
         out.domain.annotations_changed = true;
+        let mut refresh = std::mem::take(&mut self.refresh_pending);
+        if cancelled {
+            return (refresh, out);
+        }
         match result {
             Ok(snapshot) => {
-                let _ = store.apply_annotation_snapshot(snapshot);
+                out.domain.annotations_changed =
+                    store.apply_annotation_snapshot(snapshot).unwrap_or(false);
                 if saving {
                     out.push_toast(locale.pick("个人标记已保存", "Annotations saved"), false);
                 }
             }
             Err(ErrorCode::Cancelled) => {}
+            Err(ErrorCode::StaleHandle) => {
+                refresh = true;
+                out.push_toast(
+                    locale.pick(
+                        "照片标记已在别处更改，正在刷新",
+                        "Photo mark changed elsewhere. Refreshing…",
+                    ),
+                    false,
+                );
+            }
             Err(error) => {
                 let prefix = locale.pick("个人标记未更新", "Annotations not updated");
                 out.push_toast(
@@ -135,14 +191,13 @@ impl AnnotationJobState {
                 );
             }
         }
-        let refresh = std::mem::take(&mut self.refresh_pending);
         (refresh, out)
     }
 }
 
 impl Drop for AnnotationJobState {
     fn drop(&mut self) {
-        self.cancel.cancel();
+        self.cancel_in_flight();
     }
 }
 

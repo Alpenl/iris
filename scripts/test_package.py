@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import types
 import unittest
 from unittest.mock import patch
@@ -21,9 +22,11 @@ import zipfile
 
 sys.dont_write_bytecode = True
 RELEASE_DIR = Path(__file__).resolve().parent / "release"
+sys.path.insert(0, str(RELEASE_DIR.parent))
 sys.path.insert(0, str(RELEASE_DIR))
 
 import package  # noqa: E402
+from release_notes import changes_for_version  # noqa: E402
 
 _verify_spec = spec_from_file_location("verify_media", RELEASE_DIR / "verify-media.py")
 verify_media = module_from_spec(_verify_spec)
@@ -440,8 +443,16 @@ dependencies = ["dep 2.0.0 (registry+https://github.com/rust-lang/crates.io-inde
 
 
 class PluginRuntimeTests(unittest.TestCase):
+    def current_receipt(self):
+        index = json.loads((package.ROOT / "Resources/Plugins/index.json").read_text(encoding="utf-8"))
+        plugins = [
+            {"plugin": row["id"], "content_sha256": row["content_sha256"]}
+            for row in reversed(index["packages"])
+        ]
+        return {"status": "ok", "protocol": 2, "abi": 2, "plugins": plugins}
+
     def test_staged_host_must_execute_both_official_plugins_with_current_abi(self):
-        receipt = {"status": "ok", "protocol": 2, "abi": 2, "plugins": [{"plugin": "iris.guides"}, {"plugin": "iris.webdav"}]}
+        receipt = self.current_receipt()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for windows in (False, True):
@@ -451,15 +462,26 @@ class PluginRuntimeTests(unittest.TestCase):
                     self.assertTrue(run.call_args.kwargs["check"])
                     self.assertEqual(run.call_args.kwargs["timeout"], 180)
             run_plugin_v2_ci.verify_runtime_receipt(receipt)
-            for bad in ({**receipt, "abi": 1}, {**receipt, "protocol": 1}, {**receipt, "plugins": [{"plugin": "iris.guides"}]}, {**receipt, "plugins": [{"plugin": "iris.guides"}] * 2}):
+            a, b = receipt["plugins"]
+            record = root / "plugin-runtime-check.json"
+            for bad in (
+                {**receipt, "abi": 1}, {**receipt, "protocol": 1}, {**receipt, "status": "failed"},
+                {**receipt, "plugins": [a]}, {**receipt, "plugins": [a, a]},
+                {**receipt, "plugins": [a, {"plugin": b["plugin"]}]},
+                {**receipt, "plugins": [a, {**b, "content_sha256": "0" * 64}]},
+                {**receipt, "plugins": [{**a, "content_sha256": b["content_sha256"]},
+                                       {**b, "content_sha256": a["content_sha256"]}]},
+            ):
+                record.write_text(json.dumps(receipt), encoding="utf-8")
                 with patch.object(package.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, json.dumps(bad), "")):
                     with self.assertRaises(RuntimeError):
                         package.check_plugin_runtime(root, True, root)
+                self.assertFalse(record.exists())
                 with self.assertRaises(RuntimeError):
                     run_plugin_v2_ci.verify_runtime_receipt(bad)
 
     def test_check_plugin_runtime_strips_signing_env_secrets(self):
-        receipt = {"status": "ok", "protocol": 2, "abi": 2, "plugins": [{"plugin": "iris.guides"}, {"plugin": "iris.webdav"}]}
+        receipt = self.current_receipt()
         poisoned_env = {key: f"secret-{key}" for key in package.SIGNING_ENV}
         poisoned_env["IRIS_NON_SIGNING_SENTINEL"] = "keep-me"
         with tempfile.TemporaryDirectory() as directory:
@@ -1239,16 +1261,16 @@ class PluginV2CiTests(unittest.TestCase):
             )
 
     def test_parse_workspace_test_executables_extracts_all_host_v2_bins(self):
-        host_manifest = r"D:\a\iris\iris\crates\iris-plugin-host\Cargo.toml"
-        other_manifest = "/repo/crates/iris-app/Cargo.toml"
+        host_manifest = str(run_plugin_v2_ci.ROOT / "crates/iris-plugin-host/Cargo.toml")
+        other_manifest = str(run_plugin_v2_ci.ROOT / "examples/plugins/watch-stats/Cargo.toml")
         lines = [
             "non-json cargo notice",
             json.dumps({
                 "reason": "compiler-artifact",
                 "manifest_path": other_manifest,
-                "target": {"kind": ["lib"], "name": "iris_app"},
+                "target": {"kind": ["cdylib", "rlib"], "name": "iris_example_watch_stats"},
                 "profile": {"test": True},
-                "executable": "/target/debug/deps/iris_app-111",
+                "executable": "/target/debug/deps/iris_example_watch_stats-111",
             }),
             json.dumps({
                 "reason": "compiler-artifact",
@@ -1280,9 +1302,11 @@ class PluginV2CiTests(unittest.TestCase):
             }))
 
         parsed = run_plugin_v2_ci.parse_workspace_test_executables("\n".join(lines))
-        self.assertEqual(parsed["lib"], Path("/target/debug/deps/iris_plugin_host-abc"))
-        self.assertEqual(parsed["plugin_v2_examples"], Path("/target/debug/deps/plugin_v2_examples-xyz"))
-        self.assertEqual(set(parsed.keys()), set(run_plugin_v2_ci.REQUIRED_WORKSPACE_TEST_BINS))
+        self.assertEqual(parsed["iris-plugin-host", "lib"], Path("/target/debug/deps/iris_plugin_host-abc"))
+        self.assertEqual(parsed["iris-plugin-host", "plugin_v2_examples"], Path("/target/debug/deps/plugin_v2_examples-xyz"))
+        self.assertEqual(
+            set(parsed), {("iris-example-watch-stats", "lib")} | {("iris-plugin-host", t) for t in run_plugin_v2_ci.PLUGIN_SUITES}
+        )
 
         with self.assertRaisesRegex(RuntimeError, "plugin_v2_examples"):
             run_plugin_v2_ci.parse_workspace_test_executables("\n".join(lines[:-1]))
@@ -1477,37 +1501,76 @@ class CheckProjectHelperTests(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "iris-plugin-host/clippy.toml"):
                     check_project.check_clippy_disallowed_configs(fake_root)
 
-        check_project.check_no_transitive_gpui("iris-app v0.0.2\n├── iris-core v0.0.2\n└── iris-plugin-host v0.0.2\n")
-        with self.assertRaisesRegex(AssertionError, "gpui"):
-            check_project.check_no_transitive_gpui("iris-app v0.0.2\n└── gpui v0.2.2\n")
+            shutil.copy2(check_project.ROOT / "crates/iris-plugin-host/clippy.toml",
+                         fake_root / "crates/iris-plugin-host/clippy.toml")
+            ui = fake_root / "crates/iris/clippy.toml"
+            original = ui.read_text(encoding="utf-8")
+            for method in ("Settings::save_to", "Store::save", "AnnotationTarget::transact",
+                           "Mpv::get_property_f64", "Session::audio_devices", "VideoAttachSlot::session"):
+                with self.subTest(method=method), self.assertRaisesRegex(AssertionError, method):
+                    ui.write_text(original.replace(f'::{method}"', '::removed"'), encoding="utf-8")
+                    check_project.check_clippy_disallowed_configs(fake_root)
 
-        with tempfile.TemporaryDirectory() as devtools_dir:
-            dt_root = Path(devtools_dir)
-            gated_rels = (
-                "crates/iris/src/debug.rs",
-                "crates/iris-core/src/player/mod.rs",
-                "crates/iris-app/src/model/debug.rs",
-            )
-            for gated_rel in gated_rels:
-                target = dt_root / gated_rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text('#[cfg(any(debug_assertions, feature = "devtools"))]\n', encoding="utf-8")
-            valid_pkgs = {
-                "iris": {"features": {"devtools": ["iris-core/devtools", "iris-app/devtools"]}},
-                "iris-core": {"features": {"devtools": []}},
-                "iris-app": {"features": {"devtools": ["iris-core/devtools"]}},
-            }
-            check_project.check_devtools_gates(valid_pkgs, dt_root)
-            for crate_name in ("iris", "iris-core", "iris-app"):
-                bad_pkgs = {
-                    **valid_pkgs,
-                    crate_name: {"features": {"default": ["devtools"]}},
-                }
-                with self.assertRaisesRegex(AssertionError, "enables devtools by default"):
-                    check_project.check_devtools_gates(bad_pkgs, dt_root)
-            (dt_root / "crates/iris-app/src/model/debug.rs").write_text("pub fn ungated() {}\n", encoding="utf-8")
-            with self.assertRaisesRegex(AssertionError, "missing devtools cfg gate"):
-                check_project.check_devtools_gates(valid_pkgs, dt_root)
+    def test_default_features_cannot_reach_devtools_through_alias_or_normal_dependency(self):
+        pkgs = {
+            "iris": {"features": {"default": ["shell"], "shell": [], "devtools": ["model/devtools"]},
+                     "dependencies": [{"name": "iris-app", "rename": "model", "kind": None}]},
+            "iris-app": {"features": {"diagnostics": ["iris-core/devtools"]},
+                         "dependencies": [{"name": "iris-core"}]},
+            "iris-core": {"features": {"devtools": []}},
+        }
+        check_project.check_devtools_gates(pkgs, check_project.ROOT)
+        for name in pkgs:
+            bad = {**pkgs, name: {"features": {"default": ["devtools"]}}}
+            with self.assertRaisesRegex(AssertionError, "enables devtools by default"):
+                check_project.check_default_devtools(bad)
+        for child in ("devtools", "model/devtools", "model/diagnostics"):
+            pkgs["iris"]["features"]["shell"] = [child]
+            with self.subTest(child=child), self.assertRaisesRegex(AssertionError, "enables devtools by default"):
+                check_project.check_default_devtools(pkgs)
+        dep = pkgs["iris"]["dependencies"][0]
+        pkgs["iris"]["features"]["shell"] = []
+        dep["features"] = ["diagnostics"]
+        with self.assertRaisesRegex(AssertionError, "iris-core enables devtools"):
+            check_project.check_default_devtools(pkgs)
+        dep["kind"] = "dev"
+        check_project.check_default_devtools(pkgs)
+        dep.update(kind=None, optional=True)
+        pkgs["iris"]["features"]["shell"] = ["model?/devtools"]
+        check_project.check_default_devtools(pkgs)
+        pkgs["iris"]["features"]["shell"].append("dep:model")
+        with self.assertRaisesRegex(AssertionError, "enables devtools by default"):
+            check_project.check_default_devtools(pkgs)
+
+    def test_release_profile_cannot_enable_control_via_debug_assertions(self):
+        pkgs = {name: {"features": {}} for name in check_project.CONTROL_CRATES}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for section in ("release", "release.package.iris"):
+                (root / "Cargo.toml").write_text(f"[profile.{section}]\ndebug-assertions = true\n", encoding="utf-8")
+                with self.assertRaisesRegex(AssertionError, "debug assertions"):
+                    check_project.check_devtools_gates(pkgs, root)
+
+    def test_only_non_release_cfg_can_protect_the_control_channel(self):
+        guard = '#[cfg(any(debug_assertions, feature = "devtools"))]'
+        for rel, item in (
+            ("crates/iris/src/main.rs", 'let c = std::env::var_os(r#"IRIS_CONTROL"#);'),
+            ("crates/iris/src/debug.rs", "pub(crate) fn control_channel() {}"),
+            ("crates/iris/src/ui/mod.rs", "mod debug_cmd;"),
+            ("crates/iris/src/ui/window_manager.rs", "if let Some(pipe) = debug::control_channel() {}"),
+            ("crates/iris-core/src/player/mod.rs", "pub fn debug_property() {}"),
+        ):
+            with self.subTest(rel=rel):
+                check_project.check_control_gate(rel, guard + item)
+                check_project.check_control_gate(rel, guard.replace("#[", "#![") + item)
+                check_project.check_control_gate(rel, '#[cfg(test)] mod tests { ' + item + ' }')
+                check_project.check_control_gate(rel, '#[cfg(any(test,debug_assertions))]' + item)
+                check_project.check_control_gate(rel, 'const EXAMPLE: &str = r##"' + item + '"##;')
+                for unsafe in (f"// {guard}\n", guard + "fn unrelated() {}",
+                               '#[cfg(not(feature = "devtools"))]',
+                               '#[cfg(any(feature = "devtools", target_os = "windows"))]'):
+                    with self.assertRaisesRegex(AssertionError, "missing devtools cfg gate"):
+                        check_project.check_control_gate(rel, unsafe + item)
 
     def test_lock_poisoning_gate_checks_production_code_only(self):
         rel = Path("crates/iris-core/src/demo.rs")
@@ -1577,6 +1640,55 @@ class CheckProjectHelperTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(AssertionError, "unregistered OS thread"):
                 check_project.check_thread_spawns(rel_other, bad)
+
+    def test_gpui_gate_reports_only_the_offending_branch(self):
+        tree = (
+            "iris-app v0.0.2 (/src/iris-app)\n"
+            "├── iris-core v0.0.2\n"
+            "│   └── safe v1.0.0\n"
+            "└── iris-plugin-host v0.0.2\n"
+            "    ├── safe v1.0.0 (*)\n"
+            "    └── gpui-tools v1.0.0\n"
+        )
+        check_project.check_no_transitive_gpui(tree)
+        with self.assertRaises(AssertionError) as ctx:
+            check_project.check_no_transitive_gpui(tree + "        └── gpui v0.2.2 (*)\n")
+        self.assertIn("iris-app -> iris-plugin-host -> gpui-tools -> gpui", str(ctx.exception))
+        self.assertNotIn("safe", str(ctx.exception))
+        self.assertNotIn("iris-core", str(ctx.exception))
+        with self.assertRaisesRegex(AssertionError, "iris-app -> gpui"):
+            check_project.check_no_transitive_gpui("iris-app v0.0.2\n└── gpui v0.2.2\n")
+        with self.assertRaisesRegex(AssertionError, "gpui"):
+            check_project.check_no_transitive_gpui("unknown prefix gpui v0.2.2\n")
+
+    def test_gpui_gate_tracks_renames_and_target_specific_dev_and_build_edges(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, deps in (
+                (
+                    "iris-app",
+                    "[target.'cfg(target_os = \"none\")'.dev-dependencies]\n"
+                    'helper = { path = "../helper" }\n',
+                ),
+                ("helper", '[dependencies]\nwidget = { path = "../widget" }\n'),
+                ("widget", '[build-dependencies]\nui = { package = "gpui", path = "../gpui" }\n'),
+                ("gpui", ""),
+            ):
+                crate = root / name
+                (crate / "src").mkdir(parents=True)
+                (crate / "src/lib.rs").touch()
+                (crate / "Cargo.toml").write_text(
+                    f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n{deps}', encoding="utf-8"
+                )
+            tree = subprocess.run(
+                ["cargo", "tree", "--offline", *check_project.IRIS_APP_TREE_ARGS],
+                cwd=root / "iris-app", check=True, capture_output=True, text=True,
+            ).stdout
+            with self.assertRaises(AssertionError) as ctx:
+                check_project.check_no_transitive_gpui(tree)
+            self.assertIn(
+                "iris-app [dev-dependencies] -> helper -> widget [build-dependencies] -> gpui", str(ctx.exception)
+            )
 
     def test_run_cargo_tree_falls_back_when_offline_cache_is_empty(self):
         extra = ["-p", "iris-app", "-e", "normal,build,dev", "--target", "all"]
@@ -2017,6 +2129,28 @@ class MediaFixtureScriptTests(unittest.TestCase):
 
 
 class LatestManifestScriptTests(unittest.TestCase):
+    def test_release_notes_include_only_the_requested_version(self):
+        text = (
+            "# Changelog\n\n## [Unreleased]\n\nPending\n"
+            "## [v0.0.110] — 2026-01-23\n\nAnother release\n"
+            "## [v0.0.11] — 2026-01-22\n\n### Fixed\n\n- Saved queues\n\n---\n\n"
+            "## [v0.0.10] — 2026-01-21\n\nOlder release\n"
+        )
+        self.assertEqual(changes_for_version(text, "0.0.11"), "### Fixed\n\n- Saved queues")
+        self.assertEqual(changes_for_version(text, "0.0.10"), "Older release")
+        for invalid in (text * 2, "## [v0.0.11]\n---\n", "## [Unreleased]\nPending"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                changes_for_version(invalid, "0.0.11")
+
+    def test_release_notes_cover_the_current_workspace_version(self):
+        root = RELEASE_DIR.parents[1]
+        with (root / "Cargo.toml").open("rb") as manifest:
+            version = tomllib.load(manifest)["workspace"]["package"]["version"]
+        self.assertTrue(changes_for_version((root / "CHANGELOG.md").read_text(encoding="utf-8"), version))
+        workflow = (root / ".github/workflows/release-build.yml").read_text(encoding="utf-8")
+        self.assertIn('scripts/release/release_notes.py "$IRIS_VERSION"', workflow)
+        self.assertEqual(workflow.count('--notes-file "$NOTES"'), 2)
+
     def test_build_latest_manifest_filters_binaries_and_verifies_sha256_on_disk(self):
         import importlib.util
         script_path = Path(__file__).resolve().parents[1] / "scripts/release/build-latest-manifest.py"
@@ -2337,7 +2471,9 @@ class DeltaUpdateScriptTests(unittest.TestCase):
                 self.assertFalse(dmg.exists(), "partial DMG must be removed before retry")
                 dmg.write_bytes(b"valid-dmg")
 
-            pkg_mod.create_macos_dmg(stage, dmg, runner=flaky_runner, sleeper=sleeps.append)
+            with contextlib.redirect_stderr(io.StringIO()) as retries:
+                pkg_mod.create_macos_dmg(stage, dmg, runner=flaky_runner, sleeper=sleeps.append)
+            self.assertEqual(len(retries.getvalue().splitlines()), len(sleeps))
             self.assertEqual(attempts, 3)
             self.assertEqual(sleeps, [2.0, 5.0])
             self.assertEqual(dmg.read_bytes(), b"valid-dmg")
@@ -2371,10 +2507,11 @@ class DeltaUpdateScriptTests(unittest.TestCase):
                     1, cmd, output="hdiutil: create failed - Resource busy\n"
                 )
 
-            with self.assertRaises(subprocess.CalledProcessError):
+            with contextlib.redirect_stderr(io.StringIO()) as retries, self.assertRaises(subprocess.CalledProcessError):
                 pkg_mod.create_macos_dmg(
                     stage, dmg, runner=always_busy_runner, sleeper=exhaust_sleeps.append
                 )
+            self.assertEqual(len(retries.getvalue().splitlines()), len(exhaust_sleeps))
             self.assertEqual(exhaust_calls, len(pkg_mod.DMG_CREATE_RETRY_DELAYS) + 1)
             self.assertEqual(exhaust_sleeps, list(pkg_mod.DMG_CREATE_RETRY_DELAYS))
 
@@ -3665,8 +3802,8 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         changes_job = job_block(check_wf, "changes")
         self.assertNotIn("fetch-media-sdk", changes_job)
         self.assertNotIn("verify-media", changes_job)
-        self.assertIn(r"\.cargo/", changes_job)
-        self.assertIn(r"scripts/run-plugin-v2-ci\.py$", changes_job)
+        self.assertIn("EVENT_NAME: ${{ github.event_name }}", changes_job)
+        self.assertIn('python3 -B scripts/ci-changes.py --event "$EVENT_NAME" --github-output "$GITHUB_OUTPUT"', changes_job)
         self.assertIn("iris-official-plugins-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.wasm_deps_hash }}", check_wf)
         self.assertIn("iris-v2-wasm-fixtures-bundle-v1-${{ needs.changes.outputs.wasm_fixtures_hash }}", check_wf)
         self.assertIn("iris-wasm-fixtures-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.wasm_deps_hash }}", check_wf)
@@ -3716,12 +3853,16 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                     self.assertNotIn("${{", rhs, msg=f"{wf_name} line {idx + 1} interpolates GitHub expression inside run:")
                 idx += 1
 
-        for wf_path in sorted((root / ".github/workflows").glob("*.yml")):
-            wf_name = wf_path.name
+        # A local composite comes from this checkout. Its run blocks and
+        # external action references carry the same requirements as the caller.
+        composites = {f"./{path.parent.relative_to(root).as_posix()}": path
+                      for path in (root / ".github/actions").glob("*/action.yml")}
+        for wf_path in sorted([*(root / ".github/workflows").glob("*.yml"), *composites.values()]):
+            wf_name = wf_path.relative_to(root).as_posix()
             wf_text = wf_path.read_text(encoding="utf-8")
             assert_no_run_expr_injection(wf_name, wf_text)
             for uses_match in re.findall(r"(?m)^\s*(?:-\s*)?uses:\s*([^\s#]+)", wf_text):
-                if uses_match.startswith("./.github/workflows/"):
+                if uses_match.startswith("./.github/workflows/") or uses_match in composites:
                     continue
                 self.assertRegex(
                     uses_match,
@@ -3812,14 +3953,34 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             if k not in ("IRIS_VERIFIED_OFFICIAL_PLUGINS", "IRIS_V2_PREBUILT_FIXTURES", "IRIS_V2_REUSE_WORKSPACE_TESTS")
         }
         env["IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD"] = "1"
-        proc = subprocess.run(
-            [sys.executable, "-B", str(script)],
-            cwd=script.parents[1],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        # A new run invalidates old success receipts. Never touch the developer's target/.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts/release").mkdir(parents=True)
+            for name in (script.name, "rust_tests.py", "run_evidence.py", "release/plugin_runtime.py"):
+                shutil.copyfile(script.parent / name, root / "scripts" / name)
+            env = {key: value for key, value in env.items() if not key.startswith(("GIT_", "GITHUB_"))}
+            env["GIT_CONFIG_GLOBAL"] = os.devnull
+            subprocess.run(["git", "init", "-q"], cwd=root, env=env, check=True)
+            subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                            "commit", "-qm", "fixture", "--allow-empty"], cwd=root, env=env, check=True)
+            receipts = root / "target/v2-ci"
+            receipts.mkdir(parents=True)
+            for name in ("jit-smoke", "ignored-tests"):
+                for suffix in (".json", ".evidence.json"):
+                    (receipts / (name + suffix)).write_text('{"status": "stale"}')
+            proc = subprocess.run(
+                [sys.executable, "-B", str(root / "scripts" / script.name)],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual({p.name for p in receipts.iterdir()},
+                             {"jit-smoke.evidence.json", "ignored-tests.evidence.json"})
+            for path in receipts.iterdir():
+                self.assertEqual(json.loads(path.read_bytes())["status"], "failed")
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD=1 requires", proc.stderr)
 
@@ -3919,6 +4080,23 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                 cp_after = json.loads((dist_out / "package-checkpoint.json").read_text(encoding="utf-8"))
                 self.assertNotIn("official_plugins_deferred", cp_after)
 
+                # The resume checkpoint protects the payload, not a loose smoke receipt.
+                stage = dist_out / "stage"
+                payload = stage / "Iris.app"
+                payload.mkdir(parents=True)
+                (payload / "iris").write_bytes(b"staged")
+                cp_after.update(payload=package.tree_hashes(stage), manifest={})
+                package.save_checkpoint(dist_out / "package-checkpoint.json", cp_after)
+                (dist_out / "plugin-runtime-check.json").write_text('{"status":"ok"}', encoding="utf-8")
+                with (patch.dict(os.environ, {k: "fixture" for k in package.SIGNING_ENV[3:5]}),
+                      patch.object(package, "check_plugin_runtime", side_effect=RuntimeError("smoke failed")) as smoke,
+                      self.assertRaisesRegex(RuntimeError, "smoke failed")):
+                    invoke([
+                        "package.py", "--sdk", str(sdk_dir), "--output", str(dist_out),
+                        "--version", "0.0.14", "--mode", "release", "--resume", "--package-only",
+                    ])
+                smoke.assert_called_once_with(payload, False, dist_out)
+
     def test_run_workspace_v2_tests_overlaps_iris_build_and_fails_closed(self):
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory).resolve()
@@ -3928,7 +4106,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             (official_dir / "iris.webdav.irisplugin").write_bytes(b"w")
             (tmp / "crates/iris-plugin-host").mkdir(parents=True)
 
-            fake_bins = {name: tmp / f"bin-{name}" for name in run_plugin_v2_ci.REQUIRED_WORKSPACE_TEST_BINS}
+            fake_bins = {("iris-plugin-host", name): tmp / f"bin-{name}" for name in run_plugin_v2_ci.PLUGIN_SUITES}
             seen_labels = []
 
             def fake_exec(label, cmd, cwd, env):
@@ -3955,7 +4133,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                 labels,
                 {
                     "cargo build -p iris",
-                    "lib::guest_contracts",
+                    "lib",
                     "plugin_v2_contracts",
                     "plugin_v2_read_memory",
                     "plugin_v2_official",

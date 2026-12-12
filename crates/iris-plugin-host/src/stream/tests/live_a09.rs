@@ -188,9 +188,9 @@ fn a09_remote_live_hls_multi_round_rolling_key_rotation_transient_error_and_revo
     let (factory, grant, ledger) = factory();
     let live_url = format!("http://{addr}/live.m3u8");
     let source = resource(&grant, &live_url);
-    let mut initial = convert(&factory, &source, &HttpCancel::default()).unwrap();
+    let initial = convert(&factory, &source, &HttpCancel::default()).unwrap();
     assert!(initial.live);
-    initial.refresh_after = Duration::ZERO;
+    assert_eq!(initial.refresh_after, Duration::from_millis(250));
 
     let bound = BoundRelay::bind().unwrap();
     let sess = session(factory, bound.authority().unwrap());
@@ -199,7 +199,7 @@ fn a09_remote_live_hls_multi_round_rolling_key_rotation_transient_error_and_revo
             .unwrap(),
     )
     .unwrap();
-    live::attach(&sess, source, &initial).unwrap();
+    let advance = live::attach_with_clock(&sess, source, &initial);
 
     // Mount external audio & subtitle attachments that must survive all live refreshes.
     let ext_audio = sess
@@ -253,8 +253,15 @@ fn a09_remote_live_hls_multi_round_rolling_key_rotation_transient_error_and_revo
 
     // Slide across 6 rounds (100..=105), injecting a transient 503 failure before round 4.
     for round in 0..6 {
+        // All key, segment, attachment and revocation checks use real sockets. Their
+        // duration must not affect which side of the refresh deadline we exercise.
+        advance(Duration::from_millis(249));
+        let before = playlist_fetches.load(Ordering::Acquire);
+        let cached = request(&root_url, "GET", "");
+        assert!(cached.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert_eq!(playlist_fetches.load(Ordering::Acquire), before);
+        advance(Duration::from_millis(1));
         if round == 4 {
-            std::thread::sleep(Duration::from_millis(270));
             state.lock().unwrap().fail_playlist = true;
             let failed = request(&root_url, "GET", "");
             assert!(
@@ -264,23 +271,19 @@ fn a09_remote_live_hls_multi_round_rolling_key_rotation_transient_error_and_revo
             );
             // Attachments remain readable even during transient manifest refresh failure.
             assert!(request(&ext_sub, "GET", "").ends_with(b"Live caption\n"));
-            // Advance past the 1s error backoff in `live::Live` so recovery is exercised end-to-end.
+            // The origin has recovered but the 1s error backoff still applies.
             state.lock().unwrap().fail_playlist = false;
-            std::thread::sleep(Duration::from_millis(1050));
-        } else if round > 0 {
-            if round == 1 {
-                // Within the 250ms `refresh_after` window, `live::Live` serves the cached snapshot
-                // without hitting upstream again.
-                let before = playlist_fetches.load(Ordering::Acquire);
-                let cached = request(&root_url, "GET", "");
-                assert!(cached.starts_with(b"HTTP/1.1 200 OK\r\n"));
-                assert_eq!(playlist_fetches.load(Ordering::Acquire), before);
-            }
-            std::thread::sleep(Duration::from_millis(270));
+            advance(Duration::from_millis(999));
+            let requests = playlist_fetches.load(Ordering::Acquire);
+            assert!(request(&root_url, "GET", "").starts_with(b"HTTP/1.1 502 Error\r\n"));
+            assert_eq!(playlist_fetches.load(Ordering::Acquire), requests);
+            advance(Duration::from_millis(1));
         }
 
         state.lock().unwrap().round = round;
+        let requests = playlist_fetches.load(Ordering::Acquire);
         let raw_pl = request(&root_url, "GET", "");
+        assert_eq!(playlist_fetches.load(Ordering::Acquire), requests + 1);
         let (pl_head, pl_body) = split_http(&raw_pl);
         assert!(pl_head.starts_with("HTTP/1.1 200 OK\r\n"), "{pl_head}");
         let pl_text = std::str::from_utf8(pl_body).unwrap();

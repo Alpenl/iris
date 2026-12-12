@@ -419,8 +419,7 @@ impl WindowShell {
                     self.catalog_ui.remote_load = None;
                     self.overlays.close_menus();
                     self.video_preview.clear_hover();
-                    self.active_mut().image.reset();
-                    self.sync_viewport_effects(cx);
+                    self.on_media_open_failed_ui(cx);
                     dirty = true;
                 }
                 PluginSideEffect::PlaybackStopped => {
@@ -449,7 +448,7 @@ impl WindowShell {
                 }
                 PluginSideEffect::ClearOwnerGlyphs(owner) => {
                     self.plugin_ui.glyphs.clear_owner(&owner);
-                    self.evict_plugin_inline_svgs(&owner, window.as_deref_mut(), cx);
+                    self.plugin_ui.inline_svgs.evict_owner(&owner);
                 }
                 PluginSideEffect::ClearAllGlyphs => {
                     self.plugin_ui.glyphs.clear();
@@ -492,13 +491,16 @@ impl WindowShell {
             || outcome.dirty_slots.modal
             || d.modal_changed
         {
-            self.prune_inline_svgs(window.as_deref_mut(), cx);
+            self.prune_inline_svgs();
         }
         if workspace_dirty {
             self.broadcast_workspace_changed_now(window.as_deref_mut(), cx);
         }
         if queue_dirty {
             self.broadcast_queue_changed_now(window.as_deref_mut(), cx);
+            if let Some(warning) = self.queue_save_warning() {
+                self.show_error_toast(warning, cx);
+            }
         }
         if state_dirty {
             let state_out = self.app.broadcast_plugin_state_changed(now);
@@ -512,7 +514,8 @@ impl WindowShell {
         }
 
         let needs_modal_sync = self.plugins().modal().focus_pending() || d.consent_changed;
-        let needs_focus_reconcile = d.consent_changed || d.modal_changed || d.close_overlays;
+        // A deferred modal dismissal may be consumed by a later, unrelated poll.
+        let needs_focus_reconcile = needs_modal_sync || d.modal_changed || d.close_overlays;
         if let Some(window) = window {
             self.chrome.pending_focus_reconcile = false;
             if needs_modal_sync {
@@ -521,7 +524,7 @@ impl WindowShell {
             if needs_focus_reconcile {
                 self.reconcile_input_focus(window, cx);
             }
-        } else if needs_modal_sync || needs_focus_reconcile {
+        } else if needs_focus_reconcile {
             self.chrome.pending_focus_reconcile = true;
             dirty = true;
         }
@@ -631,12 +634,17 @@ impl WindowShell {
         }
         let modal = self.app.plugins().active_modal();
         let focus_input = self.text_inputs.sync_plugin_modal(modal);
-        let current_modal_input = modal.is_some()
-            && self
-                .text_inputs
-                .active_form_key
-                .as_deref()
-                .is_some_and(|key| key.starts_with("modal:"))
+        // Plugin readiness invalidates every slot, including an empty modal.
+        // Clear stale modal fields above, but leave other inputs focused.
+        // reconcile_input_focus restores the viewport for a dismissed form.
+        if modal.is_none() {
+            return;
+        }
+        let current_modal_input = self
+            .text_inputs
+            .active_form_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("modal:"))
             && self.text_inputs.form_focus.is_focused(window);
         if focus_input {
             self.text_inputs.form_focus.focus(window);
@@ -840,14 +848,9 @@ impl WindowShell {
         self.apply_plugin_outcome(out, Some(window), cx);
     }
 
-    pub(super) fn clear_plugin_sidebar_runtime(
-        &mut self,
-        id: &str,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn clear_plugin_sidebar_runtime(&mut self, id: &str) {
         self.text_inputs.clear_plugin_sidebar_fields(id);
-        self.evict_plugin_inline_svgs(id, window, cx);
+        self.plugin_ui.inline_svgs.evict_owner(id);
         if self
             .catalog_ui
             .inline_form
@@ -878,7 +881,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         if !enabled {
-            self.clear_plugin_sidebar_runtime(id, None, cx);
+            self.clear_plugin_sidebar_runtime(id);
         }
         let (out, wb) = self.app.toggle_plugin_enabled(id, enabled, Instant::now());
         self.apply_plugin_outcome(out, None, cx);
@@ -904,7 +907,7 @@ impl WindowShell {
             self.apply_plugin_outcome(out, None, cx);
             return;
         }
-        self.clear_plugin_sidebar_runtime(id, None, cx);
+        self.clear_plugin_sidebar_runtime(id);
         if self.overlays.plugin_detail.as_deref() == Some(id) {
             self.overlays.plugin_detail = None;
         }
@@ -926,7 +929,7 @@ impl WindowShell {
     pub(super) fn reload_plugins(&mut self, cx: &mut Context<Self>) {
         let (enabled_ids, out) = self.app.reload_plugins(Instant::now());
         self.plugin_ui.active_slider_drag = None;
-        self.clear_all_inline_svgs(None, cx);
+        self.plugin_ui.inline_svgs.clear_all();
         self.apply_plugin_outcome(out, None, cx);
         self.reconcile_plugin_presets(None, cx);
         self.text_inputs
@@ -963,10 +966,10 @@ impl WindowShell {
     ) {
         match event {
             PluginLifecycleBroadcast::Disabled(pid) => {
-                self.clear_plugin_sidebar_runtime(pid, Some(window), cx);
+                self.clear_plugin_sidebar_runtime(pid);
             }
             PluginLifecycleBroadcast::Uninstalled(pid) => {
-                self.clear_plugin_sidebar_runtime(pid, Some(window), cx);
+                self.clear_plugin_sidebar_runtime(pid);
                 if self.overlays.plugin_detail.as_deref() == Some(pid.as_str()) {
                     self.overlays.plugin_detail = None;
                     self.overlays.reset_settings_scroll();
@@ -974,13 +977,13 @@ impl WindowShell {
             }
             PluginLifecycleBroadcast::Reloaded(enabled_ids) => {
                 self.plugin_ui.active_slider_drag = None;
-                self.clear_all_inline_svgs(Some(window), cx);
+                self.plugin_ui.inline_svgs.clear_all();
                 self.text_inputs
                     .retain_enabled_sidebar_fields(|pid| enabled_ids.iter().any(|id| id == pid));
             }
             PluginLifecycleBroadcast::ResetAppearance(cleared_ids) => {
                 for pid in cleared_ids {
-                    self.clear_plugin_sidebar_runtime(pid, Some(window), cx);
+                    self.clear_plugin_sidebar_runtime(pid);
                 }
                 self.plugin_ui.active_slider_drag = None;
             }

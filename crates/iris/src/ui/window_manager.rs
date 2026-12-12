@@ -26,8 +26,9 @@ use gpui::{
 use iris_app::{
     AUTO_CHECK_INTERVAL, InitialWindowMode, InitialWindowState, OpenBatchTarget, OpenOrigin,
     OpenRouteDecision, StartupWorkbench, UpdateApplyAction, UpdaterController, UpdaterEvent,
-    WindowOccupancy, classify_open_paths, route_open_request,
+    WindowOccupancy, WorkbenchSyncSnapshot, classify_open_paths, route_open_request,
 };
+use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 use iris_core::player::Session;
 use iris_core::settings::AutoUpdateMode;
@@ -74,6 +75,7 @@ struct ManagedWindow {
     id: u64,
     handle: WindowHandle<IrisWindow>,
     shell: WeakEntity<WindowShell>,
+    pending_workbench_edits: usize,
 }
 
 pub(crate) struct WindowManager {
@@ -358,11 +360,13 @@ impl WindowManager {
         if let Some(mut control) = crate::debug::control_channel() {
             cx.spawn(async move |cx| {
                 while let Some(line) = control.next().await {
-                    if cx
-                        .update(|cx| Self::handle_debug_control_line(&line, cx))
-                        .is_err()
-                    {
+                    let Ok(mouse) = cx.update(|cx| Self::handle_debug_control_line(&line, cx))
+                    else {
                         break;
+                    };
+                    // Native mouse dispatch can synchronously re-enter GPUI. Release App first.
+                    if let Some(send) = mouse {
+                        send();
                     }
                 }
             })
@@ -519,6 +523,7 @@ impl WindowManager {
                     id: window_id,
                     handle,
                     shell,
+                    pending_workbench_edits: 0,
                 },
             );
         }
@@ -546,14 +551,17 @@ impl WindowManager {
             .ok()
     }
 
-    fn secondary_startup_for(anchor_id: Option<u64>, cx: &mut App) -> StartupWorkbench {
+    fn secondary_startup_for(
+        anchor_id: Option<u64>,
+        cx: &mut App,
+    ) -> std::io::Result<StartupWorkbench> {
         let windows = Self::live_windows(cx);
         let source = anchor_id
             .and_then(|id| windows.iter().find(|w| w.id == id))
             .or_else(|| windows.first())
             .and_then(|w| w.shell.upgrade());
         match source {
-            Some(entity) => entity.read(cx).app.clone_workbench_for_secondary_window(),
+            Some(entity) => Ok(entity.read(cx).app.clone_workbench_for_secondary_window()),
             None => StartupWorkbench::load(),
         }
     }
@@ -572,8 +580,10 @@ impl WindowManager {
         if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
             return;
         }
-        let startup = Self::secondary_startup_for(anchor_id, cx);
-        if let Err(err) = Self::open_window_inner(startup, action, anchor_id, true, cx) {
+        let opened = Self::secondary_startup_for(anchor_id, cx)
+            .map_err(anyhow::Error::from)
+            .and_then(|startup| Self::open_window_inner(startup, action, anchor_id, true, cx));
+        if let Err(err) = opened {
             log::error!("spawning new window failed: {err:#}");
             if let Some(mru) = Self::live_windows(cx)
                 .first()
@@ -841,11 +851,9 @@ impl WindowManager {
 
         // Background windows first (flush Store progress only; do not overwrite settings.conf).
         for win in windows.iter().skip(1) {
-            let updated = win.handle.update(cx, |iris, window, cx| {
-                iris.shell_entity().update(cx, |shell, cx| {
-                    shell.clear_all_inline_svgs(Some(window), cx);
-                    shell.shutdown_with_persist(false);
-                });
+            let updated = win.handle.update(cx, |iris, _, cx| {
+                iris.shell_entity()
+                    .update(cx, |shell, _| shell.shutdown_with_persist(false));
             });
             if updated.is_err()
                 && let Some(shell) = win.shell.upgrade()
@@ -859,7 +867,6 @@ impl WindowManager {
             let updated = mru.handle.update(cx, |iris, window, cx| {
                 iris.shell_entity().update(cx, |shell, cx| {
                     shell.snapshot_window_state(window, cx);
-                    shell.clear_all_inline_svgs(Some(window), cx);
                     shell.shutdown_with_persist(true);
                 });
             });
@@ -885,51 +892,141 @@ impl WindowManager {
         mgr.plugin_host.shutdown();
     }
 
-    /// Broadcasts a workbench preference/keymap/preset snapshot from `source_id` to all
-    /// sibling windows so global settings stay in sync and shutdown saves never clobber edits.
-    pub(super) fn broadcast_workbench_sync(source_id: u64, cx: &mut App) {
+    /// Snapshot each edit before deferring. The source may close, or switch privacy
+    /// twice in one turn, before GPUI runs the broadcast.
+    pub(super) fn defer_workbench_sync(source: &WindowShell, cx: &mut App) {
+        if !cx.has_global::<Self>() {
+            return;
+        }
+        let source_id = source.window_id;
+        let mgr = cx.global_mut::<Self>();
+        if mgr.shutting_down_app {
+            return;
+        }
+        if let Some(win) = mgr.windows.iter_mut().find(|w| w.id == source_id) {
+            win.pending_workbench_edits += 1;
+        }
+        let snap = source.app.export_workbench_sync_snapshot();
+        let loc = source.ui_locale();
+        cx.defer(move |cx| Self::broadcast_workbench_sync(source_id, &snap, loc, cx));
+    }
+
+    fn broadcast_workbench_sync(
+        source_id: u64,
+        snap: &WorkbenchSyncSnapshot,
+        loc: UiLocale,
+        cx: &mut App,
+    ) {
         if !cx.has_global::<Self>() {
             return;
         }
         {
             let mgr = cx.global_mut::<Self>();
+            if let Some(win) = mgr.windows.iter_mut().find(|w| w.id == source_id) {
+                win.pending_workbench_edits = win.pending_workbench_edits.saturating_sub(1);
+            }
             if mgr.syncing_workbench || mgr.shutting_down_app {
                 return;
             }
             mgr.syncing_workbench = true;
+            mgr.updater.set_locale(loc);
         }
-        let windows = Self::live_windows(cx);
-        let source_snap = windows
-            .iter()
-            .find(|w| w.id == source_id)
-            .and_then(|w| w.shell.upgrade())
-            .map(|e| {
-                let m = e.read(cx);
-                (m.app.export_workbench_sync_snapshot(), m.ui_locale())
-            });
-        if let Some((snap, loc)) = source_snap {
-            cx.global_mut::<Self>().updater.set_locale(loc);
-            for win in windows {
-                if win.id == source_id {
-                    continue;
-                }
-                let snap_clone = snap.clone();
-                let updated = win.handle.update(cx, |iris, window, cx| {
-                    iris.shell_entity().update(cx, |shell, cx| {
-                        shell.apply_synced_workbench_snapshot(&snap_clone, Some(window), cx);
-                    });
-                });
-                if updated.is_err()
-                    && let Some(shell) = win.shell.upgrade()
-                {
+        for win in Self::live_windows(cx) {
+            if win.id == source_id {
+                continue;
+            }
+            // A sibling with its own later edit queued must not be rolled back.
+            // It still needs write guards and preview invalidation.
+            if win.pending_workbench_edits > 0 {
+                if let Some(shell) = win.shell.upgrade() {
                     shell.update(cx, |shell, cx| {
-                        shell.apply_synced_workbench_snapshot(&snap_clone, None, cx);
+                        let blocked = shell.app.inherit_workbench_write_blocks(snap);
+                        let privacy_changed =
+                            shell.settings().privacy_mode != snap.active_settings.privacy_mode;
+                        if privacy_changed {
+                            shell.clear_history_previews(cx);
+                        }
+                        if blocked || privacy_changed {
+                            shell.notify_ui(cx);
+                        }
                     });
                 }
+                continue;
+            }
+            let updated = win.handle.update(cx, |iris, window, cx| {
+                iris.shell_entity().update(cx, |shell, cx| {
+                    shell.apply_synced_workbench_snapshot(snap, Some(window), cx);
+                });
+            });
+            if updated.is_err()
+                && let Some(shell) = win.shell.upgrade()
+            {
+                shell.update(cx, |shell, cx| {
+                    shell.apply_synced_workbench_snapshot(snap, None, cx);
+                });
             }
         }
         if cx.has_global::<Self>() {
             cx.global_mut::<Self>().syncing_workbench = false;
+        }
+    }
+
+    /// Run synchronously on the UI thread, before any sibling can open a new
+    /// item or flush a pre-clear push. Never reborrow the initiating shell.
+    pub(super) fn broadcast_history_cleared(source_id: u64, cx: &mut App) {
+        let Some(mgr) = cx.try_global::<Self>() else {
+            return;
+        };
+        let siblings: Vec<_> = mgr
+            .windows
+            .iter()
+            .filter(|win| win.id != source_id)
+            .filter_map(|win| win.shell.upgrade())
+            .collect();
+        for sibling in siblings {
+            sibling.update(cx, |shell, cx| {
+                shell.app.observe_recent_clear();
+                shell.clear_history_previews(cx);
+                shell.notify_ui(cx);
+            });
+        }
+    }
+
+    /// Share the immutable committed view without re-reading files on the UI thread.
+    pub(super) fn broadcast_photo_annotations(
+        source_id: u64,
+        snapshot: iris_core::store::AnnotationSnapshot,
+        cx: &mut App,
+    ) {
+        for win in Self::live_windows(cx) {
+            if win.id != source_id
+                && let Some(shell) = win.shell.upgrade()
+            {
+                shell.update(cx, |shell, cx| {
+                    if shell.app.accept_shared_photo_annotations(snapshot.clone()) {
+                        shell.ensure_filmstrip_thumbnails(cx);
+                        if shell.catalog_ui.sidebar_kb_active {
+                            shell.sync_sidebar_kb_cursor();
+                        }
+                        shell.notify_ui(cx);
+                    }
+                });
+            }
+        }
+    }
+
+    /// Apply just the committed folder preference, without rebroadcasting unrelated settings.
+    pub(super) fn broadcast_folder_skip(source_id: u64, cx: &mut App) {
+        for win in Self::live_windows(cx) {
+            if win.id != source_id
+                && let Some(shell) = win.shell.upgrade()
+            {
+                shell.update(cx, |shell, cx| {
+                    if shell.app.refresh_folder_skip() {
+                        shell.notify_ui(cx);
+                    }
+                });
+            }
         }
     }
 
@@ -1349,7 +1446,7 @@ impl WindowManager {
     // ---- App-level debug control pipe dispatch ----
 
     #[cfg(any(debug_assertions, feature = "devtools"))]
-    fn handle_debug_control_line(line: &str, cx: &mut App) {
+    fn handle_debug_control_line(line: &str, cx: &mut App) -> Option<Box<dyn FnOnce()>> {
         let trimmed = line.trim();
         if trimmed == "windows" {
             let windows = Self::live_windows(cx);
@@ -1365,24 +1462,24 @@ impl WindowManager {
                 }
             }
             eprintln!("[iris/control] windows [{}]", entries.join(","));
-            return;
+            return None;
         }
         if trimmed == "new-window" {
             Self::spawn_new_empty_window(None, cx);
             eprintln!("[iris/control] new-window ok");
-            return;
+            return None;
         }
         if let Some(arg) = trimmed.strip_prefix("new-window ") {
             let path = PathBuf::from(arg.trim());
             Self::spawn_window_with_action(None, WindowLaunchAction::Paths(vec![path]), cx);
             eprintln!("[iris/control] new-window ok");
-            return;
+            return None;
         }
         if let Some(arg) = trimmed.strip_prefix("open-external ") {
             let path = PathBuf::from(arg.trim());
             Self::route_external_open(vec![path], cx);
             eprintln!("[iris/control] open-external ok");
-            return;
+            return None;
         }
         if let Some(arg) = trimmed.strip_prefix("focus-window ")
             && let Ok(ix) = arg.trim().parse::<usize>()
@@ -1395,27 +1492,27 @@ impl WindowManager {
                 });
                 eprintln!("[iris/control] focus-window {ix} ok");
             }
-            return;
+            return None;
         }
 
         let windows = Self::live_windows(cx);
-        let Some(mru) = windows.first() else {
-            return;
-        };
+        let mru = windows.first()?;
         if let Some(arg) = trimmed.strip_prefix("key ") {
             let arg = arg.trim().to_string();
-            let _ = mru
-                .handle
-                .update(cx, |_, window, cx| match gpui::Keystroke::parse(&arg) {
+            // Dispatch may borrow IrisWindow again through its action handlers.
+            let _ = cx.update_window(
+                mru.handle.into(),
+                |_, window, cx| match gpui::Keystroke::parse(&arg) {
                     Ok(k) => {
                         let handled = window.dispatch_keystroke(k, cx);
                         eprintln!("[iris/control] key {arg} handled={handled}");
                     }
                     Err(e) => eprintln!("[iris/control] bad keystroke {arg}: {e:?}"),
-                });
-            return;
+                },
+            );
+            return None;
         }
-        if let Some((c, x, y)) = super::debug_cmd::parse_mouse_command(trimmed) {
+        if let Some((action, x, y)) = super::debug_cmd::parse_mouse_command(trimmed) {
             let send = mru
                 .handle
                 .update(cx, |iris, window, cx| {
@@ -1427,7 +1524,7 @@ impl WindowManager {
                             && y >= 0.
                             && x <= f32::from(vp.width)
                             && y <= f32::from(vp.height);
-                        let send = platform::synth_mouse(window, c == "click", x as f64, y as f64);
+                        let send = platform::synth_mouse(window, action, x as f64, y as f64);
                         if send.is_some() {
                             this.chrome.synth_pointer_active = inside;
                         }
@@ -1436,11 +1533,12 @@ impl WindowManager {
                 })
                 .ok()
                 .flatten();
-            if let Some(send) = send {
+            let send = send?;
+            let cmd = trimmed.split_once(' ')?.0.to_owned();
+            return Some(Box::new(move || {
                 send();
-                eprintln!("[iris/control] {c} {x} {y}");
-            }
-            return;
+                eprintln!("[iris/control] {cmd} {x} {y}");
+            }));
         }
         let line_owned = trimmed.to_owned();
         let _ = mru.handle.update(cx, |iris, window, cx| {
@@ -1448,6 +1546,7 @@ impl WindowManager {
                 this.debug_command(&line_owned, window, cx);
             });
         });
+        None
     }
 }
 

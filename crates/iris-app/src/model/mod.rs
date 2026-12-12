@@ -6,6 +6,7 @@
 
 mod catalog_ops;
 mod debug;
+mod photo_edits;
 mod playback_ops;
 mod plugin_ops;
 mod presets_ops;
@@ -20,6 +21,7 @@ use iris_core::keymap::Keymap;
 use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::player::{Command, Session, SessionUpdate};
 use iris_core::settings::{OnEof, Settings};
+use iris_core::store::Store;
 use iris_plugin_host::{PluginHost, PluginUpdaterHandle};
 use iris_updater::{UpdaterEvent, UpdaterState};
 
@@ -35,9 +37,10 @@ use crate::workbench::{
     WorkbenchSyncSnapshot,
 };
 
-pub use catalog_ops::MediaOpenCommit;
+pub use catalog_ops::{LocalOpen, MediaOpenCommit};
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub use debug::{DebugStateSnapshot, DebugUiSnapshot, parse_debug_filter};
+pub use photo_edits::{HostAnnotationCompletion, PhotoHistoryAction};
 pub use presets_ops::{PresetDeleteOutcome, PresetSaveOutcome, PresetSwitchOutcome};
 pub use workbench_ops::{EffectiveShellConfig, ResetAppearanceOutcome, ThemeSelectError};
 
@@ -57,6 +60,8 @@ pub struct AppModel<S = Session> {
     pub(crate) active_locale: UiLocale,
     pub(crate) last_non_loop_on_eof: OnEof,
     pub(crate) queue_stop_after_current: bool,
+    privacy_epoch: u64,
+    photo_edits: photo_edits::PhotoEdits,
 }
 
 impl AppModel<Session> {
@@ -72,7 +77,7 @@ impl AppModel<Session> {
         UnboundedReceiver<()>,
     )> {
         let (playback, session_rx) = PlaybackOrchestrator::open_window(session, now)?;
-        let StartupWorkbench { workbench } = startup;
+        let (workbench, locations) = startup.into_parts();
         let (plugins, plugin_wake_rx) = PluginController::open_window(
             plugin_host,
             &workbench.settings.disabled_plugins,
@@ -84,7 +89,9 @@ impl AppModel<Session> {
             .startup_preset_transition
             .as_ref()
             .and_then(|t| t.sidebar_mode);
-        let mut catalog = CatalogController::load(
+        let mut catalog = CatalogController::with_stores(
+            locations,
+            Store::load(),
             preset_sidebar_mode.unwrap_or(SidebarMode::Browse),
             workbench.settings.sort_by,
             workbench.settings.sort_order,
@@ -115,7 +122,7 @@ impl AppModel<Session> {
         UnboundedReceiver<()>,
     )> {
         let (playback, session_rx) = PlaybackOrchestrator::open_window(session, now)?;
-        let StartupWorkbench { workbench } = startup;
+        let (workbench, locations) = startup.into_parts();
         let (plugins, plugin_wake_rx) = PluginController::open_shared_window(
             plugin_host,
             github_updater,
@@ -128,7 +135,9 @@ impl AppModel<Session> {
             .startup_preset_transition
             .as_ref()
             .and_then(|t| t.sidebar_mode);
-        let mut catalog = CatalogController::load(
+        let mut catalog = CatalogController::with_stores(
+            locations,
+            Store::load(),
             preset_sidebar_mode.unwrap_or(SidebarMode::Browse),
             workbench.settings.sort_by,
             workbench.settings.sort_order,
@@ -154,10 +163,11 @@ impl<S> AppModel<S> {
     /// and headless unit/contract tests).
     pub fn from_parts(
         playback: PlaybackOrchestrator<S>,
-        catalog: CatalogController,
+        mut catalog: CatalogController,
         plugins: PluginController,
         workbench: WorkbenchController,
     ) -> Self {
+        catalog.sync_queue_privacy(workbench.settings.privacy_mode);
         let last_non_loop_on_eof = if workbench.settings.on_eof.is_loop_file() {
             OnEof::Pause
         } else {
@@ -173,6 +183,8 @@ impl<S> AppModel<S> {
             active_locale: UiLocale::default(),
             last_non_loop_on_eof,
             queue_stop_after_current: false,
+            privacy_epoch: 0,
+            photo_edits: Default::default(),
         }
     }
 
@@ -252,11 +264,57 @@ impl<S> AppModel<S> {
     }
 
     pub fn clone_workbench_for_secondary_window(&self) -> StartupWorkbench {
-        self.workbench.clone_for_secondary_window()
+        let mut startup = self.workbench.clone_for_secondary_window();
+        let locations = self.catalog.locations();
+        if locations.has_restore_conflict() {
+            startup.locations = Some(locations.clone());
+        }
+        startup
     }
 
     pub fn export_workbench_sync_snapshot(&self) -> WorkbenchSyncSnapshot {
-        self.workbench.export_sync_snapshot()
+        let mut snap = self.workbench.export_sync_snapshot();
+        let locations = self.catalog.locations();
+        if locations.has_restore_conflict() {
+            snap.blocked_locations_path = locations.persistence_path();
+        }
+        snap
+    }
+
+    /// A sibling can have a newer edit queued. Adopt the source's file protections
+    /// independently of whether the rest of this snapshot can be applied.
+    pub fn inherit_workbench_write_blocks(&mut self, snap: &WorkbenchSyncSnapshot) -> bool {
+        let mut changed = false;
+        let locations = self.catalog.locations();
+        if snap.blocked_locations_path.is_some()
+            && !locations.has_restore_conflict()
+            && locations.persistence_path() == snap.blocked_locations_path
+        {
+            self.catalog.locations_mut().block_writes();
+            changed = true;
+        }
+        if snap.preset_rt.is_settings_write_blocked()
+            && !self.workbench.is_settings_write_blocked()
+            && self.workbench.preset_rt.settings_path() == snap.preset_rt.settings_path()
+        {
+            self.workbench.preset_rt.block_settings_writes();
+            changed = true;
+        }
+        if snap.keymap.is_write_blocked()
+            && !self.workbench.keymap.is_write_blocked()
+            && self.workbench.keymap.persistence_path() == snap.keymap.persistence_path()
+        {
+            self.workbench.keymap.block_writes();
+            changed = true;
+        }
+        if snap.presets.is_write_blocked()
+            && !self.workbench.presets.is_write_blocked()
+            && self.workbench.presets.persistence_path() == snap.presets.persistence_path()
+        {
+            self.workbench.presets.block_writes();
+            changed = true;
+        }
+        changed
     }
 
     pub fn playback(&self) -> &PlaybackOrchestrator<S> {
@@ -398,7 +456,10 @@ impl<S: SessionPort> AppModel<S> {
         &mut self,
         snap: &WorkbenchSyncSnapshot,
     ) -> WorkbenchDomainChanges {
-        let changes = self.workbench.apply_sync_snapshot(snap);
+        let previous_settings = self.workbench.settings.clone();
+        let mut changes = self.workbench.apply_sync_snapshot(snap);
+        changes.changed |= self.inherit_workbench_write_blocks(snap);
+        self.sync_privacy();
         if changes.locale_changed {
             let loc = self.ui_locale(self.system_locale_tag.as_deref());
             self.sync_resolved_locale(loc);
@@ -409,7 +470,9 @@ impl<S: SessionPort> AppModel<S> {
                 let _ = self.plugins.select_theme("graphite");
             }
         }
-        if changes.changed {
+        // Write guards and save retries also redraw the UI. Replaying unchanged
+        // settings would reset session-only choices such as a plugin's loop mode.
+        if self.workbench.settings != previous_settings {
             self.playback
                 .session_mut()
                 .apply_settings(&self.workbench.settings);
@@ -421,6 +484,7 @@ impl<S: SessionPort> AppModel<S> {
     /// any pending local edits safely under lock) and rebuilds catalog rows.
     pub fn refresh_shared_stores(&mut self) -> bool {
         let favs_changed = self.catalog.refresh_shared_stores();
+        self.photo_edits.observe(self.catalog.store());
         self.rebuild_directory_rows();
         favs_changed
     }

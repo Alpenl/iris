@@ -8,7 +8,8 @@ use std::time::Instant;
 
 use iris_api::v2::{ErrorCode, Id};
 use iris_api::{PluginModal, SourceManageAction};
-use iris_core::store::{AnnotationEdit, AnnotationSnapshot};
+use iris_core::library::Kind;
+use iris_core::store::AnnotationEdit;
 use iris_plugin_host::{Event as PluginEvent, PluginDiagnosticsSnapshot, RegistryKind};
 
 use super::AppModel;
@@ -30,6 +31,12 @@ impl<S: SessionPort> AppModel<S> {
         }
         if out.domain.uninstalled_changed && self.reconcile_missing_plugin_theme() {
             out.domain.theme_changed = true;
+        }
+        if out.domain.annotations_changed {
+            self.photo_edits.observe(self.catalog.store());
+            if self.catalog.invalidate_photo_filter() {
+                out.domain.catalog_changed = true;
+            }
         }
         if out.domain.catalog_changed || out.domain.favorites_changed {
             self.rebuild_directory_rows();
@@ -104,6 +111,11 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn announce_plugin_media_if_loaded(&mut self, now: Instant) -> PluginBatchOutcome {
+        // The plugin generation advances before prepare. A late Loaded for
+        // the old entry must not consume the new entry's one MediaOpened.
+        if self.has_media_load_pending() {
+            return PluginBatchOutcome::default();
+        }
         self.run_plugin_outcome(|ctrl, ctx| ctrl.announce_media_if_loaded(ctx, now))
     }
 
@@ -631,32 +643,57 @@ impl<S: SessionPort> AppModel<S> {
         })
     }
 
+    /// The inspector and the filmstrip share this rule with host reads and edits.
+    /// A session-only identity can outlive the privacy setting that created it.
+    pub fn can_access_photo_annotations(&self) -> bool {
+        let player = self.playback.session();
+        player.kind() == Some(Kind::Photo)
+            && !self.settings().privacy_mode
+            && player.may_share_current_identity()
+    }
+
     pub fn begin_host_annotation(
         &mut self,
         edit: Option<AnnotationEdit>,
     ) -> Result<Option<PendingHostAnnotation>, PluginBatchOutcome> {
+        let player = self.playback.session();
+        if player.kind() == Some(Kind::Photo) {
+            let loc = self.plugins.locale();
+            let unavailable = if !self.can_access_photo_annotations() {
+                if edit.is_none() {
+                    return Ok(None);
+                }
+                Some(loc.pick(
+                    "当前照片无法保存标记",
+                    "Annotations are unavailable for this photo",
+                ))
+            } else if edit.is_some() && self.has_media_load_pending() {
+                Some(loc.pick("照片切换中，请稍后标记", "Wait for the next photo to load"))
+            } else if edit.is_some() && (player.is_failed() || !player.state().loaded) {
+                Some(loc.pick("请先成功打开照片再标记", "Load the photo before marking it"))
+            } else {
+                None
+            };
+            if let Some(message) = unavailable {
+                let mut out = PluginBatchOutcome::default();
+                out.push_toast(message, false);
+                return Err(out);
+            }
+        }
         match self
             .catalog
-            .begin_host_annotation(&mut self.plugins, self.playback.session(), edit)
+            .begin_host_annotation(&mut self.plugins, player, edit)
         {
-            Ok(v) => Ok(v),
+            Ok(Some(mut job)) => {
+                self.guard_local_photo_edit(&mut job);
+                Ok(Some(job))
+            }
+            Ok(None) => Ok(None),
             Err(mut out) => {
                 self.reconcile_plugin_outcome(&mut out);
                 Err(out)
             }
         }
-    }
-
-    pub fn finish_host_annotation(
-        &mut self,
-        saving: bool,
-        result: Result<AnnotationSnapshot, ErrorCode>,
-    ) -> (bool, PluginBatchOutcome) {
-        let (refresh, mut out) =
-            self.catalog
-                .finish_host_annotation(&mut self.plugins, saving, result);
-        self.reconcile_plugin_outcome(&mut out);
-        (refresh, out)
     }
 }
 

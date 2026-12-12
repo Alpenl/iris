@@ -11,13 +11,16 @@ use crate::fs_util;
 use crate::media_uri::MediaUri;
 use iris_base::rt::CancelToken;
 mod annotations;
+mod folder_skip;
 mod queue;
 mod recent;
 mod tsv;
 pub use annotations::{
     AnnotationEdit, AnnotationError, AnnotationPage, AnnotationSnapshot, AnnotationTarget,
-    Annotations, ColorLabel, TimeMarker, format_markers_ffmetadata, format_markers_markdown,
+    Annotations, ColorLabel, PhotoMarkChange, TimeMarker, format_markers_ffmetadata,
+    format_markers_markdown,
 };
+pub use folder_skip::FolderSkip;
 pub use queue::{MAX_QUEUE_BYTES, MAX_QUEUE_ITEMS, QueueStore, QueueStoreError};
 use recent::read_recent;
 use tsv::{
@@ -139,6 +142,7 @@ impl RecordEdit {
 
 #[derive(Default, Debug)]
 pub struct Store {
+    suppress_playback_progress: bool,
     annotations: annotations::AnnotationStore,
     records: BTreeMap<String, Record>,
     /// O(1) lookup mirror of `records` for zero-alloc `is_favorite` / `progress_ratio` / `resume`.
@@ -152,7 +156,6 @@ pub struct Store {
     recent_removals: HashSet<MediaUri>,
     recent_title_updates: BTreeMap<String, (String, bool)>,
     clear_all_progress: bool,
-    clear_all_recent: bool,
     refresh_records: bool,
     refresh_recent: bool,
     records_write_blocked: bool,
@@ -237,6 +240,10 @@ impl Store {
     pub fn annotations(&self, uri: &MediaUri) -> Option<&Annotations> {
         self.annotations.get(uri)
     }
+    /// Failed reads cannot be interpreted as an album full of unrated photos.
+    pub fn annotations_available(&self) -> bool {
+        self.annotations.loaded
+    }
     pub fn annotation_target(&self) -> Result<AnnotationTarget, AnnotationError> {
         Ok(AnnotationTarget::new(
             self.target_dir().ok_or(AnnotationError::Io)?,
@@ -245,9 +252,11 @@ impl Store {
     pub fn apply_annotation_snapshot(
         &mut self,
         snapshot: AnnotationSnapshot,
-    ) -> Result<(), AnnotationError> {
-        self.annotations.accept(snapshot);
-        Ok(())
+    ) -> Result<bool, AnnotationError> {
+        if self.target_dir().as_ref() != Some(&snapshot.directory) {
+            return Err(AnnotationError::Denied);
+        }
+        Ok(self.annotations.accept(snapshot))
     }
 
     pub fn favorites(&self) -> Vec<MediaUri> {
@@ -349,7 +358,7 @@ impl Store {
         self.refresh_records = true;
         self.refresh_recent = true;
         self.save();
-        self.annotations = annotations::AnnotationStore::load(&dir);
+        self.annotations.refresh(&dir);
     }
 
     /// Unlike `save()`, waits up to 1 second for `records.lock` for the final save before shutdown.
@@ -388,7 +397,6 @@ impl Store {
             || self.refresh_records
             || self.refresh_recent
             || self.clear_all_progress
-            || self.clear_all_recent
             || !self.recent_pushes.is_empty()
             || !self.recent_removals.is_empty()
             || !self.recent_title_updates.is_empty()
@@ -452,8 +460,7 @@ impl Store {
         }
         if (self.refresh_recent
             || (!self.recent_write_blocked
-                && (self.clear_all_recent
-                    || !self.recent_pushes.is_empty()
+                && (!self.recent_pushes.is_empty()
                     || !self.recent_removals.is_empty()
                     || !self.recent_title_updates.is_empty())))
             && let Err(e) = self.sync_recent(dir)
@@ -467,8 +474,7 @@ impl Store {
             || (!self.records_write_blocked && (self.clear_all_progress || !self.edits.is_empty()));
         let recent_dirty = self.refresh_recent
             || (!self.recent_write_blocked
-                && (self.clear_all_recent
-                    || !self.recent_pushes.is_empty()
+                && (!self.recent_pushes.is_empty()
                     || !self.recent_removals.is_empty()
                     || !self.recent_title_updates.is_empty()));
         records_dirty || recent_dirty
@@ -697,8 +703,19 @@ impl Store {
         self.resume(&MediaUri::from(path))
     }
 
+    /// This window's current media stays private through stop, shutdown and plugin
+    /// handoff, until another media open succeeds outside privacy mode.
+    pub fn suppress_playback_progress(&mut self, suppress: bool) {
+        self.suppress_playback_progress = suppress;
+    }
+
+    pub fn playback_progress_suppressed(&self) -> bool {
+        self.suppress_playback_progress
+    }
+
     pub fn remember(&mut self, uri: &MediaUri, position: f64, duration: f64, eof: bool) -> bool {
-        if !uri.may_share_identity()
+        if self.suppress_playback_progress
+            || !uri.may_share_identity()
             || !position.is_finite()
             || !duration.is_finite()
             || duration <= 0.

@@ -6,6 +6,7 @@ mod exif;
 mod heif;
 pub mod icc;
 mod sparse;
+mod version;
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Cursor, Read, Seek};
@@ -15,6 +16,7 @@ use crate::geometry::OrientationTransform;
 pub use exif::ExifSummary;
 pub use icc::Colour;
 pub use sparse::probe_remote;
+pub use version::FileVersion;
 
 use containers::{ColourTag, Header, PhotoFormat, detect_photo_format};
 
@@ -35,7 +37,7 @@ pub struct Photo {
     pub colour: Option<Colour>,
     /// Stored pixel size, before any rotation.
     pub size: Option<(u32, u32)>,
-    /// HEIF only. Applied as: mirror in source space, then rotate clockwise.
+    /// EXIF or HEIF mirror in source space, before clockwise rotation.
     pub mirror: Option<Mirror>,
     pub rotate_cw: u16,
     /// EXIF value before decoder-owned orientation is applied.
@@ -104,7 +106,7 @@ impl Photo {
         )
     }
 
-    /// Combines user flips expressed in source space with a HEIF source mirror.
+    /// Combines user flips expressed in source space with a file's source mirror.
     /// Keep the format filter last so the mirror filters cannot strip colour metadata.
     pub(crate) fn vf_chain_with_transforms(
         &self,
@@ -131,6 +133,12 @@ impl Photo {
         if net_vflip {
             vf.push("vflip".into());
         }
+        // When the user cancels the file mirror, no flip filter remains.
+        // mpv's format=rotate overwrites rotation but keeps the decoder's
+        // vertical flip. Drop just the display matrix before restoring rotation.
+        if self.mirror.is_some() && !net_hflip && !net_vflip {
+            vf.push("lavfi=[sidedata=mode=delete:type=DISPLAYMATRIX]".into());
+        }
         let colour = self.colour.and_then(|c| c.mpv_format());
         let mut format: Vec<String> = colour.into_iter().collect();
         let rot = (self.rotate_cw + extra_rotate_cw % 360) % 360;
@@ -145,7 +153,9 @@ impl Photo {
 
     /// Structured per-file `loadfile_with_options` key-value pairs.
     pub(crate) fn mpv_options(&self) -> Vec<(&'static str, String)> {
-        let mut opts = Vec::new();
+        // mpv defaults to a checkerboard. Keep transparent fallback images on
+        // the same black canvas as native photos, without changing later videos.
+        let mut opts = vec![("background", "color".into())];
         if let Some(chain) = self.vf_chain(0) {
             opts.push(("vf", chain));
         }
@@ -269,15 +279,41 @@ pub fn exif_orientation(path: &Path) -> u16 {
 
 /// Probes a local photo's header using magic-byte sniffing first and extension fallback.
 pub fn probe(path: &Path) -> Photo {
-    let Ok(file) = File::open(path) else {
-        return Photo::default();
-    };
-    let file_len = file.metadata().ok().map(|m| m.len());
+    probe_local(path, false).unwrap_or_default().0
+}
+
+/// Reject conclusive damage before committing a local media open. Metadata
+/// queries and partial remote responses must still return all available fields.
+pub(crate) fn probe_for_open(path: &Path) -> anyhow::Result<(Photo, Option<FileVersion>)> {
+    probe_local(path, true)
+}
+
+fn probe_local(path: &Path, opening: bool) -> anyhow::Result<(Photo, Option<FileVersion>)> {
+    let file = File::open(path)?;
+    let meta = file.metadata().ok();
+    let file_len = meta.as_ref().map(std::fs::Metadata::len);
+    let version = meta
+        .as_ref()
+        .filter(|_| opening && !crate::library::is_slow_network_path(path))
+        .and_then(|meta| FileVersion::from_file(&file, meta));
     let mut r = BufReader::new(file);
-    let prefix = r.fill_buf().unwrap_or(&[]);
+    let prefix = r.fill_buf()?;
+    let signature = detect_photo_format(prefix, None);
+    // Only reject an empty file or plain words when we have the whole
+    // input. Leave unknown binaries and textual formats (PNM, SVG, XPM)
+    // to the backend, regardless of the filename.
+    if opening
+        && signature.is_none()
+        && file_len == Some(prefix.len() as u64)
+        && prefix
+            .iter()
+            .all(|b| b.is_ascii_alphabetic() || b.is_ascii_whitespace())
+    {
+        anyhow::bail!("empty or invalid image data");
+    }
     let hint = path.file_name().and_then(|n| n.to_str());
-    let Some(fmt) = detect_photo_format(prefix, hint) else {
-        return Photo::default();
+    let Some(fmt) = signature.or_else(|| detect_photo_format(&[], hint)) else {
+        return Ok((Photo::default(), version));
     };
     let h = if fmt == PhotoFormat::Heif
         && let Some(len) = file_len
@@ -288,7 +324,37 @@ pub fn probe(path: &Path) -> Photo {
     } else {
         run_probe(&mut r, fmt)
     };
-    finish_header(h, fmt)
+    if opening
+        && h.jpeg_scan
+        && let Some(len) = file_len
+        && missing_jpeg_end(&mut r, len)
+    {
+        anyhow::bail!("incomplete JPEG scan");
+    }
+    Ok((finish_header(h, fmt), version))
+}
+
+/// Look only after the main SOS, never in an embedded thumbnail. Check
+/// small scans in full: an EOI may precede trailing data or a motion video.
+/// Absence from a sample of a larger scan would prove nothing.
+fn missing_jpeg_end(r: &mut BufReader<File>, file_len: u64) -> bool {
+    const LIMIT: usize = 4096;
+    if r.buffer().len() > LIMIT {
+        return false;
+    }
+    let Some(remaining) = r
+        .stream_position()
+        .ok()
+        .and_then(|pos| file_len.checked_sub(pos))
+    else {
+        return false;
+    };
+    if remaining > LIMIT as u64 {
+        return false;
+    }
+    let mut buf = [0; LIMIT];
+    let scan = &mut buf[..remaining as usize];
+    r.read_exact(scan).is_ok() && !scan.windows(2).any(|m| m == [0xff, 0xd9])
 }
 
 /// Probes a photo header from in-memory bytes (e.g. a Range fetch of a remote photo),
@@ -387,7 +453,10 @@ mod tests {
 
     #[test]
     fn structured_mpv_options_and_mirror_math() {
-        assert!(Photo::default().mpv_options().is_empty());
+        assert_eq!(
+            Photo::default().mpv_options(),
+            vec![("background", "color".into())]
+        );
         let portrait = Photo {
             colour: Some(Colour {
                 primaries: "display-p3",
@@ -401,6 +470,7 @@ mod tests {
         assert_eq!(
             portrait.mpv_options(),
             vec![
+                ("background", "color".into()),
                 (
                     "vf",
                     "scale=w=-2:h=8192,format=primaries=display-p3:gamma=srgb:rotate=90".into()
@@ -439,6 +509,40 @@ mod tests {
                 .as_deref(),
             Some("hflip,format=primaries=display-p3:gamma=srgb")
         );
+    }
+
+    #[test]
+    fn cancelling_a_source_mirror_clears_the_decoder_matrix_but_keeps_rotation_and_colour() {
+        for (orientation, horizontal, rotation) in
+            [(2, true, 0), (4, false, 0), (5, false, 90), (7, false, 270)]
+        {
+            let mut photo = super::finish_header(
+                Header {
+                    exif_orientation: Some(orientation),
+                    ..Header::default()
+                },
+                super::PhotoFormat::Jpeg,
+            );
+            photo.colour = Some(Colour {
+                primaries: "display-p3",
+                gamma: Some("srgb"),
+            });
+            for extra in [0, 90, 180, 270] {
+                let chain = photo
+                    .vf_chain_with_transforms(extra, horizontal, !horizontal, true)
+                    .unwrap();
+                assert_eq!(
+                    chain,
+                    format!(
+                        "lavfi=[sidedata=mode=delete:type=DISPLAYMATRIX],format=primaries=display-p3:gamma=srgb:rotate={}",
+                        (rotation + extra) % 360
+                    )
+                );
+            }
+            // Toggling back must reinstate the source mirror.
+            let source = if horizontal { "hflip," } else { "vflip," };
+            assert!(photo.vf_chain(0).unwrap().starts_with(source));
+        }
     }
 
     #[test]

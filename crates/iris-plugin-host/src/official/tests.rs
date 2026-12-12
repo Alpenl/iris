@@ -186,6 +186,55 @@ impl Drop for Fixture {
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
+
+#[test]
+fn released_guides_api_0_0_1_passes_review_and_identifies_which_side_must_upgrade() {
+    use iris_api::{ApiCompatibility, PLUGIN_API_VERSION};
+    use iris_core::locale::UiLocale;
+
+    // v0.0.27:Resources/Plugins/iris.guides.irisplugin. Reuse the identical embedded
+    // archive until it changes, then retain these released bytes as the fixture.
+    let sha256 = hex("7b357041331f6a2d1afdea9dde4b5969e6bc74965a0e42eb46a5207e52cfc3ff").unwrap();
+    assert_eq!(
+        ring::digest::digest(&ring::digest::SHA256, GUIDES).as_ref(),
+        sha256
+    );
+    let fixture = Fixture::new();
+    let review = Review::from_bundled(
+        GUIDES.to_vec(),
+        &fixture.installer,
+        &fixture.setup.resources,
+        &CancelToken::new(),
+    )
+    .expect("the released Guides archive should pass host review");
+    let manifest = review.manifest();
+    assert_eq!(manifest.id, "iris.guides");
+    assert_eq!(manifest.api_version.as_deref(), Some("0.0.1"));
+    assert_eq!(
+        manifest.check_api_compatibility(PLUGIN_API_VERSION),
+        ApiCompatibility::Compatible
+    );
+
+    for host in ["0.0.0", "0.0.2", "0.1.0"] {
+        let compat = manifest.check_api_compatibility(host);
+        let (en, zh) = if host == "0.0.0" {
+            assert!(matches!(compat, ApiCompatibility::HostTooOld { .. }));
+            ("update Iris", "更新 Iris")
+        } else {
+            assert!(matches!(compat, ApiCompatibility::PluginTooOld { .. }));
+            ("update the plugin", "更新该插件")
+        };
+        for (locale, action) in [(UiLocale::En, en), (UiLocale::ZhHans, zh)] {
+            let message = crate::format_api_incompatibility(&compat, locale).unwrap();
+            assert!(
+                message.contains("0.0.1") && message.contains(host),
+                "{message}"
+            );
+            assert!(message.contains(action), "{message}");
+        }
+    }
+}
+
 #[test]
 fn embedded_bootstrap_preserves_identity_and_migrates_only_official_legacy_data() {
     let fixture = Fixture::new();

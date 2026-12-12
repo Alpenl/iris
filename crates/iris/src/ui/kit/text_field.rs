@@ -222,7 +222,7 @@ fn on_slot_edited(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<Wi
     match slot {
         ActiveSlot::Search => {
             shell.catalog_ui.dir_focus_index = None;
-            shell.filter_directory_rows();
+            shell.filter_directory_rows(cx);
         }
         ActiveSlot::Palette => {
             shell.overlays.palette_index = 0;

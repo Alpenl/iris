@@ -11,17 +11,77 @@ use iris_core::catalog::SidebarMode;
 use iris_core::settings::{DockStyle, WindowFrame, legacy_chrome_style};
 
 use super::WindowShell;
+use super::chrome::ToolbarButtonProbe;
 use super::controls::visible_toolbar_count_for_width;
 use crate::platform;
 use crate::theme::{BUILTIN_THEMES, ThemeTokens, rgba_to_hex};
 
-pub(super) fn parse_mouse_command(line: &str) -> Option<(&str, f32, f32)> {
-    let (cmd, arg) = line.split_once(' ')?;
-    if cmd != "move" && cmd != "click" {
-        return None;
+/// A bounded render workload started explicitly via IRIS_CONTROL. Intervals
+/// measure GPUI's window renders, not monitor presentation or video decoding.
+#[derive(Default)]
+pub(super) struct RenderProbe {
+    previous: Option<std::time::Instant>,
+    intervals_us: Vec<u64>,
+    live: usize,
+    peak: usize,
+    retired: usize,
+    dropped: usize,
+    errors: usize,
+}
+
+impl RenderProbe {
+    pub(super) fn sample(
+        &mut self,
+        now: std::time::Instant,
+        images: usize,
+        retired: usize,
+    ) -> bool {
+        self.live = images;
+        self.peak = self.peak.max(images);
+        self.retired += retired;
+        if self.intervals_us.len() == 180 {
+            return false;
+        }
+        if let Some(previous) = self.previous.replace(now) {
+            self.intervals_us
+                .push(now.duration_since(previous).as_micros() as u64);
+        }
+        self.intervals_us.len() < 180
     }
-    let mut it = arg.split_whitespace().filter_map(|s| s.parse::<f32>().ok());
-    Some((cmd, it.next()?, it.next()?))
+
+    pub(super) fn drop_result(&mut self, success: bool) {
+        if success {
+            self.dropped += 1;
+        } else {
+            self.errors += 1;
+        }
+    }
+
+    fn json(&self) -> String {
+        format!(
+            concat!(
+                "{{\"render_intervals_us\":{:?},\"live_images\":{},\"peak_images\":{},",
+                "\"retired_images\":{},\"dropped_images\":{},\"drop_errors\":{}}}"
+            ),
+            self.intervals_us, self.live, self.peak, self.retired, self.dropped, self.errors,
+        )
+    }
+}
+
+pub(super) fn parse_mouse_command(line: &str) -> Option<(platform::SyntheticMouse, f32, f32)> {
+    use platform::SyntheticMouse;
+    let (cmd, arg) = line.split_once(' ')?;
+    let action = match cmd {
+        "move" => SyntheticMouse::Move,
+        "click" => SyntheticMouse::Click,
+        "double-click" => SyntheticMouse::DoubleClick,
+        "right-click" => SyntheticMouse::RightClick,
+        _ => return None,
+    };
+    let mut it = arg.split_whitespace();
+    let x = it.next()?.parse::<f32>().ok()?;
+    let y = it.next()?.parse::<f32>().ok()?;
+    (x.is_finite() && y.is_finite() && it.next().is_none()).then_some((action, x, y))
 }
 
 fn parse_window_frame(raw: &str) -> Option<WindowFrame> {
@@ -123,16 +183,31 @@ fn json_escape(input: &str) -> String {
 }
 
 fn json_bounds(rect: Option<Bounds<Pixels>>) -> String {
-    match rect {
-        Some(b) => format!(
-            "{{\"x\":{:.2},\"y\":{:.2},\"w\":{:.2},\"h\":{:.2}}}",
-            f32::from(b.origin.x),
-            f32::from(b.origin.y),
-            f32::from(b.size.width),
-            f32::from(b.size.height),
-        ),
-        None => "null".to_owned(),
+    let Some(b) = rect else {
+        return "null".to_owned();
+    };
+    let [x, y, w, h] = [b.origin.x, b.origin.y, b.size.width, b.size.height].map(f32::from);
+    if ![x, y, w, h].into_iter().all(f32::is_finite) {
+        return "null".to_owned();
     }
+    // Keep the exact f32 width: rounding can move a dock across a toolbar breakpoint.
+    format!(r#"{{"x":{x:.2},"y":{y:.2},"w":{w},"h":{h:.2}}}"#)
+}
+
+fn json_toolbar_buttons(buttons: &[ToolbarButtonProbe]) -> String {
+    buttons
+        .iter()
+        .map(|button| {
+            format!(
+                r#"{{"plugin_id":{},"id":{},"action_id":{},"bounds":{}}}"#,
+                json_escape(&button.plugin_id),
+                json_escape(&button.id),
+                json_escape(&button.action_id),
+                json_bounds(Some(button.bounds)),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 struct UiJsonInput<'a> {
@@ -160,9 +235,14 @@ struct UiJsonInput<'a> {
     bounds_sidebar_toggle: Option<Bounds<Pixels>>,
     bounds_dock: Option<Bounds<Pixels>>,
     bounds_more_menu: Option<Bounds<Pixels>>,
+    bounds_plugin_overflow: Option<Bounds<Pixels>>,
+    bounds_info: Option<Bounds<Pixels>>,
     bounds_app_menu: Option<Bounds<Pixels>>,
     toolbar_total: usize,
     toolbar_visible: usize,
+    toolbar_inline: bool,
+    toolbar_buttons: &'a [ToolbarButtonProbe],
+    toolbar_overflow_buttons: &'a [ToolbarButtonProbe],
     status_total: usize,
     overlay_nodes: usize,
     timed_cues: usize,
@@ -190,7 +270,20 @@ fn format_ui_json(input: &UiJsonInput<'_>) -> String {
     let s = input.shell;
     let frameless = s.frame == WindowFrame::Frameless;
     let mut json = format!(
-        "{{\"theme_id\":{},\"active_plugin_theme_loaded\":{},\"window_frame\":{},\"dock_style\":{},\"directory_open\":{},\"sidebar_tabs\":[{}],\"dock_visible\":{},\"chrome_visible\":{},\"consent_open\":{},\"installed_plugins\":[{}],\"renders\":{},\"window\":{{\"w\":{:.2},\"h\":{:.2}}},\"shell\":{{\"frameless\":{},\"titlebar_mode\":{},\"titlebar_hidden\":{},\"titlebar_visible\":{},\"dock_mode\":{},\"hide_dividers\":{},\"sidebar_entries_visible\":{},\"viewport_drag_window\":{},\"fit_window_to_video\":{},\"effective_sidebar_width\":{:.2},\"floating_dock_max_width\":{},\"dock_margin\":{}}},\"colors\":{{\"window_bg\":{},\"dock_bg\":{},\"text\":{},\"text_muted\":{},\"text_dim\":{},\"text_faint\":{},\"accent\":{},\"accent_text\":{},\"danger\":{},\"line\":{},\"line_strong\":{}}},\"bounds\":{{\"settings\":{},\"sidebar_toggle\":{},\"dock\":{},\"more_menu\":{},\"app_menu\":{}}},\"plugins\":{{\"toolbar_total\":{},\"toolbar_visible\":{},\"status_total\":{},\"overlay_nodes\":{},\"timed_cues\":{}}}}}",
+        concat!(
+            r#"{{"theme_id":{},"active_plugin_theme_loaded":{},"window_frame":{},"dock_style":{},"#,
+            r#""directory_open":{},"sidebar_tabs":[{}],"dock_visible":{},"chrome_visible":{},"#,
+            r#""consent_open":{},"installed_plugins":[{}],"renders":{},"window":{{"w":{:.2},"h":{:.2}}},"#,
+            r#""shell":{{"frameless":{},"titlebar_mode":{},"titlebar_hidden":{},"titlebar_visible":{},"#,
+            r#""dock_mode":{},"hide_dividers":{},"sidebar_entries_visible":{},"viewport_drag_window":{},"#,
+            r#""fit_window_to_video":{},"effective_sidebar_width":{:.2},"floating_dock_max_width":{},"dock_margin":{}}},"#,
+            r#""colors":{{"window_bg":{},"dock_bg":{},"text":{},"text_muted":{},"text_dim":{},"text_faint":{},"#,
+            r#""accent":{},"accent_text":{},"danger":{},"line":{},"line_strong":{}}},"#,
+            r#""bounds":{{"settings":{},"sidebar_toggle":{},"dock":{},"more_menu":{},"plugin_overflow":{},"info":{},"app_menu":{}}},"#,
+            r#""plugins":{{"toolbar_total":{},"toolbar_visible":{},"toolbar_inline":{},"#,
+            r#""toolbar_buttons":[{}],"toolbar_overflow_buttons":[{}],"status_total":{},"overlay_nodes":{},"timed_cues":{}}},"#,
+            r#""ui_size":{},"layout_scale":{},"sizes":{{"#,
+        ),
         json_escape(public_theme_id),
         input.active_plugin_theme_loaded,
         json_escape(window_frame_str(input.window_frame)),
@@ -231,18 +324,20 @@ fn format_ui_json(input: &UiJsonInput<'_>) -> String {
         json_bounds(input.bounds_sidebar_toggle),
         json_bounds(input.bounds_dock),
         json_bounds(input.bounds_more_menu),
+        json_bounds(input.bounds_plugin_overflow),
+        json_bounds(input.bounds_info),
         json_bounds(input.bounds_app_menu),
         input.toolbar_total,
         input.toolbar_visible,
+        input.toolbar_inline,
+        json_toolbar_buttons(input.toolbar_buttons),
+        json_toolbar_buttons(input.toolbar_overflow_buttons),
         input.status_total,
         input.overlay_nodes,
         input.timed_cues,
+        json_escape(input.ui_size.as_str()),
+        input.ui_size.layout_scale(),
     );
-    json.pop();
-    json.push_str(&format!(
-        ",\"ui_size\":{},\"sizes\":{{",
-        json_escape(input.ui_size.as_str())
-    ));
     let sizes = [
         ("text_xs", t.text_xs),
         ("text_sm", t.text_sm),
@@ -281,6 +376,30 @@ impl WindowShell {
             parts.next().unwrap_or("").trim(),
         );
         match cmd {
+            // GPUI's public keystroke dispatch covers key-down only. Exercise
+            // our release handler directly, without synthesizing OS input.
+            "key-up" => match gpui::Keystroke::parse(arg) {
+                Ok(keystroke) => {
+                    self.handle_root_key_up(&gpui::KeyUpEvent { keystroke }, window, cx);
+                    eprintln!("[iris/control] key-up ok");
+                }
+                Err(_) => eprintln!("[iris/control] key-up invalid"),
+            },
+            "perf-start" => {
+                self.render_probe = Some(Default::default());
+                cx.notify();
+                eprintln!("[iris/control] perf-start ok");
+            }
+            "perf-json" => match &self.render_probe {
+                Some(probe) => eprintln!("[iris/control] perf {}", probe.borrow().json()),
+                None => eprintln!("[iris/control] perf null"),
+            },
+            "window-visibility" => {
+                eprintln!(
+                    "[iris/control] window-visibility {}",
+                    platform::window_visibility(window)
+                );
+            }
             "snap" => match platform::snapshot_window(window, Path::new(arg)) {
                 Ok(()) => eprintln!("[iris/control] snap {arg} ok"),
                 Err(e) => eprintln!("[iris/control] snap failed: {e:#}"),
@@ -293,6 +412,14 @@ impl WindowShell {
                 }
             }
             "open" => self.open_path(Path::new(arg), cx),
+            "scroll-info-end" => {
+                if self.overlays.info_open {
+                    let scroll = &self.overlays.info_scroll;
+                    scroll.set_offset(gpui::point(px(0.), -scroll.max_offset().height));
+                    self.notify_ui(cx);
+                }
+                eprintln!("[iris/control] scroll-info-end {}", self.overlays.info_open);
+            }
             "sidebar" => {
                 let (mode, page) = match arg {
                     "playlist" => (SidebarMode::Playlist, None),
@@ -320,7 +447,7 @@ impl WindowShell {
                 let snap = self.app.debug_state_snapshot();
                 let vp_size = window.viewport_size();
                 eprintln!(
-                    "[iris/control] state pos={:.2} dur={:.2} paused={} vol={} muted={} speed={:.2} loop={} on_eof={} aspect={:?} sub_delay={:.1} video={:?} hwdec={} dir={} dir_w={:.0} side={:?} popup={} settings={} info={} popover={:?} chrome={} fullscreen={} video_rect={:?} dock={:?} filter={:?} favorite={} renders={} win=({:.1},{:.1})",
+                    "[iris/control] state pos={:.2} dur={:.2} paused={} vol={} muted={} speed={:.2} loop={} on_eof={} aspect={:?} sub_delay={:.1} video={:?} hwdec={} dir={} dir_w={:.0} side={:?} popup={} settings={} info={} popover={:?} chrome={} fullscreen={} video_rect={:?} dock={:?} filter={:?} favorite={} renders={} win=({:.1},{:.1}) visibility={}",
                     snap.time_pos,
                     snap.duration,
                     snap.paused,
@@ -354,6 +481,7 @@ impl WindowShell {
                     self.chrome.render.render_count(),
                     f32::from(vp_size.width),
                     f32::from(vp_size.height),
+                    platform::window_visibility(window),
                 );
             }
             "ui" => {
@@ -389,6 +517,125 @@ impl WindowShell {
                     self.chrome.feedback.toast(),
                 );
             }
+            "photo-path-matches" => {
+                let path = Path::new(arg);
+                if !path.is_absolute() || self.settings().privacy_mode || !self.photo_ready() {
+                    eprintln!("[iris/control] photo-path-matches false");
+                    return;
+                }
+                let current = self.playback_view().current_media_uri();
+                let expected = iris_core::media_uri::MediaUri::from(path);
+                if current.as_ref() == Some(&expected) {
+                    eprintln!("[iris/control] photo-path-matches true");
+                    return;
+                }
+                // Match the identity committed by prepare(), including a
+                // required Windows verbatim prefix for long paths. Compare
+                // the snapshot at command time, without I/O on the UI thread.
+                let path = path.to_owned();
+                cx.background_executor()
+                    .spawn(async move {
+                        let resolved = iris_core::library::safe_resolve_path(&path);
+                        let matches =
+                            current == Some(iris_core::media_uri::MediaUri::from(resolved));
+                        eprintln!("[iris/control] photo-path-matches {matches}");
+                    })
+                    .detach();
+            }
+            "interaction" => {
+                // Do not dump media paths, clipboard data or user-entered text.
+                let (epoch, buckets, thumbnails) = self.video_preview.debug_cache_state();
+                let zoom_label =
+                    if self.playback_view().kind() == Some(iris_core::library::Kind::Photo) {
+                        json_escape(&self.photo_zoom_label(f64::from(window.scale_factor())))
+                    } else {
+                        "null".to_owned()
+                    };
+                let painted = self
+                    .chrome
+                    .probes
+                    .preview_painted
+                    .get()
+                    .map(|(id, sec)| format!("{{\"bucket\":{sec},\"id\":{}}}", id.0));
+                let wb = self.app.workbench();
+                let culling = if self.app.can_cull_photos() && !self.media_load_pending() {
+                    let controls = self
+                        .chrome
+                        .probes
+                        .photo_buttons
+                        .borrow()
+                        .iter()
+                        .map(|(kind, index, rect)| {
+                            format!(r#""{kind}-{index}":{}"#, json_bounds(Some(*rect)))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!(
+                        r#"{{"busy":{},"auto":{},"filter":{},"matches":{},"undo":{},"redo":{},"controls":{{{controls}}}}}"#,
+                        self.plugins().host_annotation_in_flight(),
+                        self.app.photo_auto_advance(),
+                        self.catalog().photo_filter().active(),
+                        self.app.matching_photo_count(),
+                        self.app
+                            .can_replay_photo_edit(iris_app::PhotoHistoryAction::Undo),
+                        self.app
+                            .can_replay_photo_edit(iris_app::PhotoHistoryAction::Redo),
+                    )
+                } else {
+                    "null".to_owned()
+                };
+                let covers = self
+                    .chrome
+                    .probes
+                    .directory_covers
+                    .borrow()
+                    .iter()
+                    .map(|(row, id)| format!("[{row},{id}]"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                eprintln!(
+                    concat!(
+                        "[iris/control] interaction {{\"window_id\":{},\"viewport_focus\":{},",
+                        "\"palette_open\":{},\"palette_focus\":{},\"query_chars\":{},",
+                        "\"pause_dispatches\":{},\"privacy\":{},\"save_pending\":{},",
+                        "\"write_blocked\":{},\"preview_epoch\":{},\"hover_buckets\":{:?},",
+                        "\"video_thumbnails\":{},\"photo_thumbnails\":{},\"media_ready\":{},{}, ",
+                        "\"photo_zoom\":{},\"photo_zoom_label\":{},\"filmstrip\":{},\"slideshow\":{},",
+                        "\"directory_covers\":[{}],\"photo_culling\":{},\"retry_settings\":{},",
+                        "\"painted_preview\":{},\"timeline\":{}}}"
+                    ),
+                    self.window_id,
+                    self.focus.is_focused(window),
+                    self.overlays.palette_open,
+                    self.text_inputs.palette_focus.is_focused(window),
+                    self.text_inputs.palette_input.text().chars().count(),
+                    self.pause_dispatches,
+                    self.settings().privacy_mode,
+                    wb.settings_save_pending(),
+                    wb.is_settings_write_blocked(),
+                    epoch,
+                    buckets,
+                    thumbnails,
+                    self.catalog_ui.thumbs.len(),
+                    if self.playback_view().kind() == Some(iris_core::library::Kind::Photo) {
+                        self.photo_ready()
+                    } else {
+                        !self.media_load_pending()
+                            && self.playback_view().state().loaded
+                            && !self.playback_view().is_failed()
+                    },
+                    self.photo_debug_fields(),
+                    json_bounds(self.chrome.probes.anchor_photo_zoom.get()),
+                    zoom_label,
+                    json_bounds(self.chrome.probes.filmstrip_bounds.get()),
+                    self.catalog_ui.slideshow.is_active(),
+                    covers,
+                    culling,
+                    json_bounds(self.chrome.probes.retry_settings.get()),
+                    painted.as_deref().unwrap_or("null"),
+                    json_bounds(self.chrome.probes.progress_bounds.get()),
+                );
+            }
             "ui_json" => {
                 let snap = self.app.debug_ui_snapshot();
                 let shell = self.effective_shell_config();
@@ -402,6 +649,10 @@ impl WindowShell {
                 let timed_cues = self.plugins().overlay_frame().map_or(0, |f| f.cues.len());
                 let dock_visible =
                     self.dock_is_visible() && (!self.floating_dock_active() || self.chrome_shown());
+                let toolbar_inline = dock_visible
+                    && self
+                        .current_dock_visibility(window)
+                        .is_some_and(|v| v.show_plugin_toolbar);
                 let titlebar_visible = pres.docked_titlebar || self.show_overlay_titlebar();
                 let titlebar_hidden = !titlebar_visible;
                 let has_bottom_entries =
@@ -451,12 +702,21 @@ impl WindowShell {
                     bounds_sidebar_toggle: probes.anchor_sidebar_toggle.get(),
                     bounds_dock: probes.dock_bounds.get(),
                     bounds_more_menu: probes.anchor_more.get(),
+                    bounds_plugin_overflow: probes.anchor_plugin_overflow.get(),
+                    bounds_info: probes.info_bounds.get(),
                     bounds_app_menu,
                     toolbar_total,
-                    toolbar_visible: visible_toolbar_count_for_width(
-                        toolbar_total,
-                        self.plugin_slot_norm_width(Some(window)),
-                    ),
+                    toolbar_inline,
+                    toolbar_visible: if toolbar_inline {
+                        visible_toolbar_count_for_width(
+                            toolbar_total,
+                            self.plugin_slot_norm_width(Some(window)),
+                        )
+                    } else {
+                        0
+                    },
+                    toolbar_buttons: &probes.toolbar_buttons.borrow(),
+                    toolbar_overflow_buttons: &probes.toolbar_overflow_buttons.borrow(),
                     status_total,
                     overlay_nodes,
                     timed_cues,
@@ -528,6 +788,17 @@ impl WindowShell {
                     }
                 }
             }
+            "refresh-plugin-modal" => {
+                // Replay the modal invalidation delivered by plugin discovery
+                // through the same focus and input reconciliation as a poll.
+                self.app.mark_plugin_modal_focus_pending();
+                let mut out = iris_app::PluginBatchOutcome::default();
+                out.dirty_slots.modal = true;
+                out.domain.modal_changed = true;
+                self.apply_plugin_outcome(out, Some(window), cx);
+                let consumed = !self.plugins().modal().focus_pending();
+                eprintln!("[iris/control] refresh-plugin-modal {consumed}");
+            }
             "plugin_dev_open" => {
                 if arg.is_empty() {
                     eprintln!("[iris/control] plugin_dev_open failed: missing path");
@@ -553,7 +824,7 @@ impl WindowShell {
                 if plugin_id.is_empty() {
                     eprintln!("[iris/control] plugin_reload failed: missing plugin_id");
                 } else {
-                    self.evict_plugin_inline_svgs(plugin_id, Some(window), cx);
+                    self.plugin_ui.inline_svgs.evict_owner(plugin_id);
                     let (res, out) = self.app.plugin_dev_reload(plugin_id, path);
                     self.apply_plugin_outcome(out, Some(window), cx);
                     match res {
@@ -572,6 +843,31 @@ impl WindowShell {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pointer_gestures_require_exactly_two_finite_coordinates() {
+        use super::parse_mouse_command;
+        use crate::platform::SyntheticMouse;
+        for (name, action) in [
+            ("move", SyntheticMouse::Move),
+            ("click", SyntheticMouse::Click),
+            ("double-click", SyntheticMouse::DoubleClick),
+            ("right-click", SyntheticMouse::RightClick),
+        ] {
+            let input = format!("{name} 1.25 -2");
+            assert_eq!(parse_mouse_command(&input), Some((action, 1.25, -2.)));
+        }
+        for invalid in [
+            "click NaN 1",
+            "move 2 inf",
+            "double-click 5",
+            "click x 1 2",
+            "right-click 1 2 3",
+            "bogus 0 1",
+        ] {
+            assert!(parse_mouse_command(invalid).is_none());
+        }
+    }
+
     use gpui::{Bounds, point, px, size};
     use iris_app::EffectiveShellConfig;
     use iris_core::catalog::SidebarMode;
@@ -582,6 +878,22 @@ mod tests {
         parse_window_frame,
     };
     use crate::theme::ThemeTokens;
+
+    #[test]
+    fn render_probe_stops_requesting_frames_but_tracks_texture_retirement() {
+        let mut probe = super::RenderProbe::default();
+        let start = std::time::Instant::now();
+        for index in 0..=180 {
+            let now = start + std::time::Duration::from_millis(index * 16);
+            assert_eq!(probe.sample(now, 3, 0), index < 180);
+        }
+        assert!(!probe.sample(start + std::time::Duration::from_secs(4), 1, 2));
+        probe.drop_result(true);
+        probe.drop_result(false);
+        assert_eq!(probe.intervals_us, vec![16000; 180]);
+        assert_eq!((probe.live, probe.peak), (1, 3));
+        assert_eq!((probe.retired, probe.dropped, probe.errors), (2, 1, 1));
+    }
 
     #[test]
     fn debug_theme_and_style_parsers_normalize_harness_arguments() {
@@ -609,6 +921,33 @@ mod tests {
         assert_eq!(parse_dock_style("dual_row"), Some(DockStyle::DualRow));
         assert_eq!(parse_dock_style("dual-row"), Some(DockStyle::DualRow));
         assert_eq!(parse_dock_style("bogus"), None);
+    }
+
+    #[test]
+    fn toolbar_probes_keep_exact_width_and_expire_before_the_next_frame() {
+        use super::super::chrome::{LayoutProbes, ToolbarButtonProbe};
+
+        let probes = LayoutProbes::default();
+        let bounds = Bounds::new(point(px(20.), px(32.)), size(px(1119.9999), px(28.)));
+        assert!(super::json_bounds(Some(bounds)).contains("\"w\":1119.9999"));
+        let invalid = Bounds::new(point(px(0.), px(0.)), size(px(f32::NAN), px(1.)));
+        assert_eq!(super::json_bounds(Some(invalid)), "null");
+        probes.anchor_plugin_overflow.set(Some(bounds));
+        for group in [&probes.toolbar_buttons, &probes.toolbar_overflow_buttons] {
+            group.borrow_mut().push(ToolbarButtonProbe {
+                plugin_id: "example.test".into(),
+                id: "button\"1".into(),
+                action_id: "action\n1".into(),
+                bounds,
+            });
+            let item = super::json_toolbar_buttons(&group.borrow());
+            assert!(item.contains(r#""id":"button\"1","action_id":"action\n1""#));
+            assert!(!item.contains('\n'));
+        }
+        probes.reset_frame_anchors();
+        assert!(probes.anchor_plugin_overflow.get().is_none());
+        assert!(probes.toolbar_buttons.borrow().is_empty());
+        assert!(probes.toolbar_overflow_buttons.borrow().is_empty());
     }
 
     #[test]
@@ -644,9 +983,14 @@ mod tests {
             )),
             bounds_dock: None,
             bounds_more_menu: None,
+            bounds_plugin_overflow: None,
+            bounds_info: None,
             bounds_app_menu: None,
             toolbar_total: 6,
-            toolbar_visible: 4,
+            toolbar_visible: 0,
+            toolbar_inline: false,
+            toolbar_buttons: &[],
+            toolbar_overflow_buttons: &[],
             status_total: 2,
             overlay_nodes: 3,
             timed_cues: 1,
@@ -663,7 +1007,11 @@ mod tests {
         assert!(json.contains("\"consent_open\":true"));
         assert!(json.contains("\"installed_plugins\":[\"example.cinema-ui\",\"iris.guides\"]"));
         assert!(json.contains("\"dock\":null"));
-        assert!(json.contains("\"toolbar_total\":6,\"toolbar_visible\":4"));
+        assert!(
+            json.contains("\"toolbar_total\":6,\"toolbar_visible\":0,\"toolbar_inline\":false")
+        );
+        assert!(json.contains("\"toolbar_buttons\":[],\"toolbar_overflow_buttons\":[]"));
+        assert!(json.contains("\"layout_scale\":1.08333"));
         assert!(json.contains("\"frameless\":false"));
         assert!(json.contains("\"titlebar_mode\":\"docked\""));
         assert!(json.contains("\"dock_mode\":\"floating_auto_hide\""));
@@ -696,9 +1044,14 @@ mod tests {
             bounds_sidebar_toggle: None,
             bounds_dock: None,
             bounds_more_menu: None,
+            bounds_plugin_overflow: None,
+            bounds_info: None,
             bounds_app_menu: Some(Bounds::new(point(px(6.), px(764.)), size(px(28.), px(28.)))),
             toolbar_total: 0,
             toolbar_visible: 0,
+            toolbar_inline: false,
+            toolbar_buttons: &[],
+            toolbar_overflow_buttons: &[],
             status_total: 0,
             overlay_nodes: 0,
             timed_cues: 0,

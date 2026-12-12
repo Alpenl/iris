@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use gpui::{Context, PathPromptOptions, Pixels, Point, Window};
+use gpui::{Context, PathPromptOptions, Window};
 use iris_app::{ActiveSource, OpenOrigin};
 use iris_core::catalog::SidebarMode;
 use iris_core::library::Kind;
@@ -12,11 +12,11 @@ use iris_core::settings::WindowFrame;
 use super::WindowShell;
 use super::actions::{
     ActivatePreset, CycleAspect, CyclePreset, CycleWindowSize, ExitFullscreen, FitImage,
-    JumpToTime, NewWindow, OpenCommandPalette, OpenFile, OpenFolder, OpenSettings, OpenStreamUrl,
-    RefreshDirectory, RotateCcw, RotateCw, TakeScreenshot, ToggleAlwaysOnTop, ToggleDirectory,
-    ToggleFavorite, ToggleFilmstrip, ToggleFullscreen, ToggleHFlip, ToggleImageSize, ToggleInfo,
-    TogglePrivacyMode, ToggleSearch, ToggleVFlip, ToggleWindowFrame, TriggerPluginCommand, ZoomIn,
-    ZoomOut,
+    JumpToTime, NewWindow, NextPhoto, OpenCommandPalette, OpenFile, OpenFolder, OpenSettings,
+    OpenStreamUrl, PreviousPhoto, RefreshDirectory, RotateCcw, RotateCw, TakeScreenshot,
+    ToggleAlwaysOnTop, ToggleDirectory, ToggleFavorite, ToggleFilmstrip, ToggleFullscreen,
+    ToggleHFlip, ToggleImageSize, ToggleInfo, TogglePrivacyMode, ToggleSearch, ToggleVFlip,
+    ToggleWindowFrame, TriggerPluginCommand, ZoomIn, ZoomOut,
 };
 use super::chrome::DirectoryPopup;
 use super::state::{BrowsePage, BuiltinDialog, EscapeStep};
@@ -61,11 +61,12 @@ impl WindowShell {
         }
         let loc = self.ui_locale();
         if !self.playback_view().may_share_current_identity() {
-            self.show_toast(
+            self.show_media_toast(
                 loc.pick(
                     "此链接仅用于本次播放，无法收藏",
                     "This session-only link cannot be favorited",
                 ),
+                false,
                 cx,
             );
             return;
@@ -80,12 +81,13 @@ impl WindowShell {
         let wid = self.window_id;
         cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
         self.notify_ui(cx);
-        self.show_toast(
+        self.show_media_toast(
             if added {
                 loc.pick("已收藏", "Added to Favorites")
             } else {
                 loc.pick("已取消收藏", "Removed from Favorites")
             },
+            false,
             cx,
         );
     }
@@ -233,6 +235,7 @@ impl WindowShell {
     pub(super) fn toggle_info(&mut self, _: &ToggleInfo, _: &mut Window, cx: &mut Context<Self>) {
         self.overlays.info_open = !self.overlays.info_open;
         if self.overlays.info_open {
+            self.overlays.info_scroll.set_offset(Default::default());
             self.app
                 .playback_mut()
                 .refresh_cached_stats(true, Instant::now());
@@ -251,6 +254,16 @@ impl WindowShell {
     ) {
         let session = self.playback_view();
         let loc = self.ui_locale();
+        if session.native_photo_rotation().is_some() {
+            self.show_toast(
+                loc.pick(
+                    "请先退出原生看图或并排比较，再截图",
+                    "Leave native photo view or comparison before taking a screenshot",
+                ),
+                cx,
+            );
+            return;
+        }
         if session.kind() == Some(Kind::Audio) {
             self.show_toast(
                 loc.pick(
@@ -614,6 +627,9 @@ impl WindowShell {
                 self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
+            EscapeStep::ExitFullscreen | EscapeStep::Noop if self.photos.comparing() => {
+                self.toggle_photo_compare(cx);
+            }
             EscapeStep::ExitFullscreen => {
                 self.catalog_ui.sidebar_kb_active = false;
                 self.chrome.geometry.prepare_manual_fullscreen_toggle(true);
@@ -639,41 +655,14 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.image_geometry_ready() {
-            return;
-        }
-        let (viewport, media) = self.image_geometry();
-        self.active_mut()
-            .image
-            .toggle_actual_size(viewport, media, window.scale_factor() as f64);
-        self.apply_image_view(cx);
-    }
-
-    pub(super) fn toggle_image_size_at(
-        &mut self,
-        point: Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.image_geometry_ready() {
-            return;
-        }
-        if self.active().image.zoomed() {
-            self.active_mut().image.reset();
-            self.apply_image_view(cx);
-        } else {
-            let (viewport, media) = self.image_geometry();
-            let cur_scale =
-                self.active()
-                    .image
-                    .pixel_scale(viewport, media, window.scale_factor() as f64);
-            self.zoom_at((1. / cur_scale).log2(), Some(point), cx);
-        }
+        self.toggle_image_size_at(None, window, cx);
     }
 
     pub(super) fn fit_image(&mut self, _: &FitImage, _: &mut Window, cx: &mut Context<Self>) {
+        self.app.playback_mut().take_pending_photo_actual();
+        let previous = self.active().image;
         self.active_mut().image.reset();
-        self.apply_image_view(cx);
+        self.apply_image_change(previous, cx);
     }
 
     pub(super) fn rotate_cw(&mut self, _: &RotateCw, _: &mut Window, cx: &mut Context<Self>) {
@@ -704,12 +693,34 @@ impl WindowShell {
         self.apply_playback_action(out, cx);
     }
 
+    pub(super) fn next_photo(&mut self, _: &NextPhoto, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_photo(1, cx);
+    }
+
+    pub(super) fn prev_photo(&mut self, _: &PreviousPhoto, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_photo(-1, cx);
+    }
+
     pub(super) fn toggle_filmstrip(
         &mut self,
         _: &ToggleFilmstrip,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.photo_filmstrip_available() {
+            self.show_toast(
+                self.ui_locale().pick(
+                    "请在含多张照片的本地列表中打开照片",
+                    "Open a photo in a local list with multiple photos",
+                ),
+                cx,
+            );
+            return;
+        }
+        self.toggle_filmstrip_preference(cx);
+    }
+
+    pub(super) fn toggle_filmstrip_preference(&mut self, cx: &mut Context<Self>) {
         let (_, wb) = self.app.workbench_mut().toggle_photo_filmstrip();
         self.ensure_filmstrip_thumbnails(cx);
         self.apply_workbench_changes(wb, None, cx);
@@ -739,6 +750,7 @@ impl WindowShell {
         self.overlays.close_menus();
         let loc = self.ui_locale();
         let mixed = cx.can_select_mixed_files_and_dirs();
+        let epoch = self.app.privacy_epoch();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: mixed,
@@ -748,6 +760,9 @@ impl WindowShell {
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 let _ = this.update_in(cx, |this, _window, cx| {
+                    if this.app.privacy_epoch() != epoch {
+                        return;
+                    }
                     let wid = this.window_id;
                     cx.defer(move |cx| {
                         WindowManager::route_open_paths_from_window(
@@ -774,6 +789,7 @@ impl WindowShell {
         }
         self.overlays.close_menus();
         let loc = self.ui_locale();
+        let epoch = self.app.privacy_epoch();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -783,6 +799,9 @@ impl WindowShell {
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 let _ = this.update_in(cx, |this, _window, cx| {
+                    if this.app.privacy_epoch() != epoch {
+                        return;
+                    }
                     let wid = this.window_id;
                     cx.defer(move |cx| {
                         WindowManager::route_open_paths_from_window(

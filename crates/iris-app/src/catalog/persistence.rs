@@ -61,6 +61,7 @@ impl StoreFlushReceipt {
 
 #[derive(Default, Debug)]
 pub(super) struct StoreFlushState {
+    queue_error: Option<QueueStoreError>,
     next_id: u64,
     in_flight_id: Option<u64>,
     mutated_during_flush: bool,
@@ -231,14 +232,48 @@ impl CatalogController {
         );
     }
 
+    /// Keep the public queue intact even if a private import replaces every item.
+    pub(crate) fn sync_queue_privacy(&mut self, private: bool) -> bool {
+        if private == self.queue_before_privacy.is_some() {
+            return false;
+        }
+        if private {
+            self.queue_before_privacy = Some(self.queue.clone());
+            self.store.suppress_playback_progress(true);
+        } else if let Some(queue) = self.queue_before_privacy.take() {
+            self.queue = queue;
+            // Previous / Next must not reinsert a private cut-in or playlist.
+            self.queue_played.clear();
+            self.queue_return = None;
+            self.play_source = None;
+        }
+        true
+    }
+
+    /// Keep unsaved edits visible until a successful save or a return to the saved queue.
+    pub fn queue_save_error(&self) -> Option<QueueStoreError> {
+        if self.queue_before_privacy.is_some() {
+            None
+        } else if self.queue_store.is_write_blocked() {
+            Some(QueueStoreError::WriteBlocked)
+        } else {
+            self.flush_state.queue_error
+        }
+    }
+
     /// Atomically persists pending `PlayQueue` changes to `queue.json` (fail-closed if corrupt).
     pub fn save_queue(&mut self) -> Result<bool, QueueStoreError> {
+        if self.queue_before_privacy.is_some() {
+            return Ok(false);
+        }
         let res = self.queue_store.sync_from_queue(&self.queue);
         if let Err(err) = &res
+            && Some(*err) != self.flush_state.queue_error
             && *err != QueueStoreError::WriteBlocked
         {
             log::warn!("saving persistent queue failed: {err}");
         }
+        self.flush_state.queue_error = res.err();
         res
     }
 
@@ -280,6 +315,7 @@ impl CatalogController {
         current_title: Option<&str>,
         privacy_mode: bool,
     ) {
+        self.store.suppress_playback_progress(privacy_mode);
         if privacy_mode {
             return;
         }
@@ -338,9 +374,12 @@ impl CatalogController {
         cleared
     }
 
-    pub fn clear_recent(&mut self) {
-        self.store.clear_recent();
-        self.reconcile_plugin_store_edits();
+    pub fn clear_recent(&mut self) -> std::io::Result<()> {
+        self.store.clear_recent()
+    }
+
+    pub(crate) fn observe_recent_clear(&mut self) {
+        self.store.observe_recent_clear();
     }
 
     pub fn remove_recent(&mut self, uri: &MediaUri) -> bool {
@@ -399,5 +438,11 @@ impl CatalogController {
         let out = plugins.finish_host_annotation(&mut self.store, saving, result);
         self.reconcile_plugin_store_edits();
         out
+    }
+
+    pub(crate) fn accept_shared_annotations(&mut self, snapshot: AnnotationSnapshot) -> bool {
+        self.store
+            .apply_annotation_snapshot(snapshot)
+            .unwrap_or(false)
     }
 }

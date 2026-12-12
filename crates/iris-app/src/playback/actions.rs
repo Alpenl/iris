@@ -69,8 +69,35 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.execute_with_osd(command, None)
     }
 
+    fn execute_transport(&mut self, command: Command) -> anyhow::Result<()> {
+        let seek = matches!(
+            command,
+            Command::SeekRelative(v)
+                | Command::SeekAbsolute(v)
+                | Command::SeekPercent(v)
+                | Command::SeekPercentFast(v) if v.is_finite()
+        );
+        let repositions = seek
+            || matches!(
+                command,
+                Command::FrameStep
+                    | Command::FrameBackStep
+                    | Command::SubSeekNext
+                    | Command::SubSeekPrev
+                    | Command::NextChapter
+                    | Command::PrevChapter
+                    | Command::SelectChapter(_)
+            );
+        self.session.execute(command)?;
+        if repositions && let Some(active) = self.folder_playback.as_mut() {
+            active.interrupt();
+            active.awaiting_seek |= seek;
+        }
+        Ok(())
+    }
+
     fn execute_with_osd(&mut self, command: Command, osd: Option<String>) -> PlaybackActionOutcome {
-        match self.session.execute(command) {
+        match self.execute_transport(command) {
             Ok(()) => PlaybackActionOutcome {
                 osd,
                 ..Default::default()
@@ -675,6 +702,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn rotate_media(&mut self, degrees: i64, label: &'static str) -> PlaybackActionOutcome {
+        if !self.view().can_rotate_or_flip() {
+            return PlaybackActionOutcome::default();
+        }
         match self.session.execute(Command::RotateMedia(degrees)) {
             Ok(()) => PlaybackActionOutcome {
                 osd: Some(label.into()),
@@ -689,6 +719,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn flip_display_axis(&mut self, horizontal: bool) -> PlaybackActionOutcome {
+        if !self.view().can_rotate_or_flip() {
+            return PlaybackActionOutcome::default();
+        }
         let command = if horizontal {
             Command::ToggleHFlip
         } else {
@@ -700,13 +733,8 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 ..Default::default()
             };
         }
-        let source_horizontal = horizontal ^ (self.session.display_rotation() % 180 == 90);
-        let state = self.session.state();
-        let on = if source_horizontal {
-            state.hflip
-        } else {
-            state.vflip
-        };
+        let (hflip, vflip) = self.session.display_flips();
+        let on = if horizontal { hflip } else { vflip };
         let label = match (horizontal, on) {
             (true, true) => self.locale.pick("水平镜像", "Flip Horizontal"),
             (true, false) => self.locale.pick("还原水平镜像", "Unflip Horizontal"),
@@ -731,7 +759,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         } else {
             Command::SeekPercentFast(pct)
         };
-        let res = self.session.execute(cmd);
+        let res = self.execute_transport(cmd);
         if res.is_ok() {
             self.scrub_seek_pending = true;
         }
@@ -762,7 +790,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         let Some(command) = cmd else {
             return MediaKeyOutcome::Ignored;
         };
-        match self.session.execute(command) {
+        match self.execute_transport(command) {
             Ok(()) => MediaKeyOutcome::Executed,
             Err(err) => MediaKeyOutcome::Failed(err),
         }

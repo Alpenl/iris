@@ -219,6 +219,15 @@ impl Session {
         self.machine.source.is_failed()
     }
 
+    pub fn is_native_photo(&self) -> bool {
+        matches!(self.machine.source, MediaSourceState::NativePhoto { .. })
+    }
+
+    /// Native decoders have already applied the file orientation.
+    pub fn native_photo_rotation(&self) -> Option<u16> {
+        self.is_native_photo().then_some(self.visual.extra_rotate)
+    }
+
     pub fn is_actively_playing_video(&self) -> bool {
         self.kind() == Some(Kind::Video)
             && self.machine.state.loaded
@@ -227,6 +236,11 @@ impl Session {
     }
 
     pub fn stop(&mut self) -> Result<()> {
+        if self.is_native_photo() {
+            self.machine.transition_to_idle(false);
+            self.visual.extra_rotate = 0;
+            return Ok(());
+        }
         let ended_now = self.machine.state.ended
             || self
                 .mpv
@@ -273,15 +287,6 @@ impl Session {
         Ok(())
     }
 
-    fn should_unpause_after_eof(&self) -> bool {
-        self.machine.source.eof_paused()
-            || self.machine.state.ended
-            || self
-                .mpv
-                .get_property_string("eof-reached")
-                .is_ok_and(|s| s == "yes")
-    }
-
     /// User-initiated video/audio opens always start playing (unless constructed via
     /// `Session::new_headless(true)`), preventing mpv's global `pause` property from
     /// leaking across tracks. GPU-reset reloads pass `user_open = false` so they
@@ -293,7 +298,11 @@ impl Session {
         if !self.start_paused && matches!(kind, Kind::Video | Kind::Audio) {
             return true;
         }
-        self.should_unpause_after_eof()
+        self.machine.known_eof()
+            || self
+                .mpv
+                .get_property_string("eof-reached")
+                .is_ok_and(|s| s == "yes")
     }
 
     fn prepare_enhancements_for_load(&mut self) {
@@ -328,6 +337,8 @@ impl Session {
             target,
             kind,
             photo,
+            native_photo,
+            ..
         } = prepared;
         let dir = LocalDirectory {
             folder: Some(folder),
@@ -335,6 +346,34 @@ impl Session {
             subfolders,
         };
         match target {
+            Some(path) if native_photo => {
+                let size = photo
+                    .as_ref()
+                    .and_then(|p| p.size)
+                    .ok_or_else(|| anyhow!("missing native photograph dimensions"))?;
+                if !self.is_native_photo() && self.kind().is_some() {
+                    self.stop()?;
+                }
+                self.visual.extra_rotate = 0;
+                self.visual.source_rotation = 0;
+                self.machine.show_native_photo(
+                    MediaIdentity {
+                        uri: MediaUri::Local(path.clone()).to_uri_string(),
+                        local_path: Some(path),
+                        title: None,
+                        private_identity: false,
+                        kind: Kind::Photo,
+                        photo,
+                    },
+                    size,
+                );
+                logging::event(
+                    logging::EventLevel::Info,
+                    "player",
+                    "media_open",
+                    json!({"source":"local", "kind":"Photo", "native":true, "is_live":false, "has_resume":false}),
+                );
+            }
             Some(path) => self.load(&path, kind, photo, resume, true)?,
             None => self.stop()?,
         }
@@ -502,7 +541,14 @@ impl Session {
             owned_opts.push(("demuxer", "lavf".into()));
         }
 
-        let unpause = self.should_unpause_on_open(kind, user_open);
+        // Replacing a local still before its first frame cannot depend on
+        // its playback ending. Reading eof-reached here can block the UI on
+        // the decoder's core lock. Keep any EOF pause we already observed.
+        let unpause = if kind == Kind::Photo && self.machine.opening_local_photo() {
+            user_open && self.machine.known_eof()
+        } else {
+            self.should_unpause_on_open(kind, user_open)
+        };
         self.reset_backend_for_load()?;
         owned_opts.push(("loop-file", self.machine.loop_value(false).into()));
         let opt_refs: Vec<(&str, &str)> =
@@ -578,13 +624,9 @@ impl Session {
     /// Applies current-playback and session-wide events, returning the event
     /// only when the UI should act on it.
     pub fn apply_update<'a>(&mut self, update: &'a SessionUpdate) -> Option<&'a SessionEvent> {
-        if let Some(entry_id) = update.playlist_entry_id
-            && self.machine.source.entry_id() != Some(entry_id)
-        {
-            return None;
-        }
-        self.apply(&update.event);
-        Some(&update.event)
+        let event = self.machine.current_event(update)?;
+        self.apply(event);
+        Some(event)
     }
 
     pub fn flush_deferred(&mut self) {
@@ -621,7 +663,7 @@ mod tests {
     use crate::library::Kind;
     use crate::media_uri::MediaUri;
 
-    use super::machine::{LoadedTransport, MediaIdentity, OpeningTransport};
+    use super::machine::{LoadedTransport, MediaIdentity, MpvOp, OpeningTransport};
     use super::{
         MediaSourceState, PlaybackRelay, RemoteMediaRequest, Session, SessionEvent, SessionUpdate,
     };
@@ -658,7 +700,27 @@ mod tests {
             },
             false,
         );
+        // The visual transform is maintained by Session before the pure reducer.
+        // A stale update must be fenced before *either* state is changed.
+        for update in [
+            SessionUpdate {
+                playlist_entry_id: Some(2),
+                event: SessionEvent::Position(8.),
+            },
+            SessionUpdate {
+                playlist_entry_id: Some(2),
+                event: SessionEvent::SourceRotation(-90),
+            },
+            SessionUpdate {
+                playlist_entry_id: None,
+                event: SessionEvent::Volume(43.),
+            },
+        ] {
+            assert_eq!(session.apply_update(&update), Some(&update.event));
+        }
         for event in [
+            SessionEvent::Position(99.),
+            SessionEvent::SourceRotation(90),
             SessionEvent::Ended(true),
             SessionEvent::Loaded,
             SessionEvent::Error(-13),
@@ -674,6 +736,9 @@ mod tests {
         }
         assert!(!session.state().ended);
         assert!(!session.state().loaded);
+        assert_eq!(session.state().time_pos, 8.);
+        assert_eq!(session.visual.source_rotation, 270);
+        assert_eq!(session.state().volume, 43.);
         assert!(matches!(
             &session.machine.source,
             MediaSourceState::Opening {
@@ -722,6 +787,73 @@ mod tests {
         };
         assert!(!devices.is_empty());
         assert_eq!(devices, session.audio_devices());
+        session.shutdown();
+    }
+
+    #[test]
+    fn photo_restart_preserves_pause_across_same_size_replacements_until_eof() {
+        use std::time::{Duration, Instant};
+
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let dir = crate::test_util::TestDir::new("photo-paused");
+        // Solid 16 x 10 RGB PNG. Use the real libmpv event pump with a null output.
+        let png = STANDARD.decode(
+            "iVBORw0KGgoAAAANSUhEUgAAABAAAAAKCAIAAAAy3EnLAAAAFElEQVR4nGOYkqhKEmIY1TA0NQAA/mKwQdkjVAAAAAAASUVORK5CYII=",
+        ).unwrap();
+        let mut session = Session::new().unwrap();
+        session.mpv.set_property_string("vo", "null").unwrap();
+        session.mpv.set_property_string("ao", "null").unwrap();
+        session.mpv.set_property_string("pause", "yes").unwrap();
+        let mut events = session.events().unwrap();
+        for name in [
+            "a.png",
+            "b.png",
+            "skipped.png",
+            "c.png",
+            "ended.png",
+            "d.png",
+        ] {
+            let file = dir.join(name);
+            std::fs::write(&file, &png).unwrap();
+            session
+                .open(super::prepare(&file, None).unwrap(), 0.)
+                .unwrap();
+            assert!(!session.state().loaded);
+            let entry_id = session.machine.source.entry_id().unwrap();
+            // Replace these entries before consuming their first frame.
+            if name == "skipped.png" {
+                continue;
+            }
+            if name == "ended.png" {
+                session.apply_update(&SessionUpdate {
+                    playlist_entry_id: Some(entry_id),
+                    event: SessionEvent::Ended(true),
+                });
+                assert!(session.machine.known_eof());
+                continue;
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                assert!(Instant::now() < deadline, "{name} did not become ready");
+                let Ok(update) = events.try_recv() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                if matches!(session.apply_update(&update), Some(SessionEvent::Loaded)) {
+                    assert!(matches!(update.event, SessionEvent::PlaybackRestart));
+                    assert_eq!(update.playlist_entry_id, Some(entry_id));
+                    break;
+                }
+            }
+            assert!(session.state().loaded);
+            assert_eq!(
+                session.mpv.get_property_string("pause").unwrap(),
+                if name == "d.png" { "no" } else { "yes" },
+                "{name}"
+            );
+            assert_eq!(session.state().video_size, (16, 10));
+        }
         session.shutdown();
     }
 
@@ -789,49 +921,83 @@ mod tests {
         );
         // Load directly into mpv so mpv still has a live `active_playlist_entry_id`,
         // while `session.machine.source` remains `Idle` (`entry_id() == None`).
-        session
+        let active_id = session
             .mpv
             .loadfile_with_options(&clip, "replace", &[("pause", "yes")])
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while session.mpv.get_property_f64("duration").is_err() {
+        let duration = loop {
+            if let Ok(duration) = session.mpv.get_property_f64("duration")
+                && duration.is_finite()
+                && duration > 0.
+                && super::backend::active_playlist_entry_id(&session.mpv) == Some(active_id)
+            {
+                break duration;
+            }
             assert!(Instant::now() < deadline, "mpv clip never loaded");
             std::thread::sleep(Duration::from_millis(10));
-        }
+        };
+        // The pump emits overflow without an ID. The adapter must compare the
+        // current backend entry against the machine before copying properties.
+        let overflow = SessionUpdate {
+            playlist_entry_id: None,
+            event: SessionEvent::QueueOverflow,
+        };
+        let begin = |session: &mut Session, id| {
+            session.machine.begin_load(
+                id,
+                MediaIdentity {
+                    local_path: None,
+                    uri: "memory://clip".into(),
+                    title: None,
+                    private_identity: false,
+                    kind: Kind::Video,
+                    photo: None,
+                },
+                false,
+                OpeningTransport::Local,
+                false,
+            );
+        };
 
         assert!(matches!(
             session.machine.source,
             MediaSourceState::Idle { .. }
         ));
-        session.apply(&SessionEvent::QueueOverflow);
+        assert_eq!(session.apply_update(&overflow), Some(&overflow.event));
+        assert_eq!(session.state().duration, 0.);
         assert!(
             !session.state().loaded,
             "QueueOverflow in Idle must not mark session loaded"
         );
 
-        // Repeat in Failed state.
-        session.machine.begin_load(
-            99,
-            MediaIdentity {
-                local_path: None,
-                uri: "memory://failed".into(),
-                title: None,
-                private_identity: false,
-                kind: Kind::Video,
-                photo: None,
-            },
-            false,
-            OpeningTransport::Local,
-            false,
-        );
+        begin(&mut session, active_id + 1);
+        assert_eq!(session.apply_update(&overflow), Some(&overflow.event));
+        assert_eq!(session.machine.source.entry_id(), Some(active_id + 1));
+        assert_eq!(session.state().duration, 0.);
+        assert!(!session.state().loaded);
+
         session.machine.transition_to_failed(Default::default());
         assert!(session.is_failed());
-        session.apply(&SessionEvent::QueueOverflow);
+        assert_eq!(session.apply_update(&overflow), Some(&overflow.event));
         assert!(
             !session.state().loaded,
             "QueueOverflow in Failed must not mark session loaded"
         );
         assert!(session.is_failed());
+
+        // Lost FILE_LOADED: a matching entry must promote the opening session.
+        begin(&mut session, active_id);
+        assert_eq!(session.apply_update(&overflow), Some(&overflow.event));
+        assert!(session.state().loaded);
+        assert_eq!(session.state().duration, duration);
+        let refresh = [MpvOp::RefreshTracks, MpvOp::RefreshChapters];
+        assert_eq!(session.machine.take_deferred_refresh_ops(), refresh);
+        assert!(session.machine.take_deferred_refresh_ops().is_empty());
+        // A later overflow while loaded must refresh tracks and chapters too.
+        assert_eq!(session.apply_update(&overflow), Some(&overflow.event));
+        assert_eq!(session.machine.take_deferred_refresh_ops(), refresh);
+        assert!(session.machine.take_deferred_refresh_ops().is_empty());
         session.shutdown();
     }
 }

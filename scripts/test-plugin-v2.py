@@ -8,21 +8,10 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
+
+from rust_tests import configure_mpv_env, run_plugin_suite
+
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def configure_mpv_env(env: dict[str, str], windows: bool | None = None) -> dict[str, str]:
-    is_windows = (os.name == "nt") if windows is None else windows
-    if is_windows:
-        if "MPV_LIB_DIR" not in env or not env["MPV_LIB_DIR"].strip():
-            env["MPV_LIB_DIR"] = str(ROOT / "target/deps/mpv")
-        mpv_dir = Path(env["MPV_LIB_DIR"])
-        path_entries = [str(mpv_dir)]
-        sibling_bin = mpv_dir.parent / "bin"
-        if mpv_dir.name.lower() == "lib" and sibling_bin.is_dir():
-            path_entries.insert(0, str(sibling_bin))
-        env["PATH"] = os.pathsep.join([*path_entries, env.get("PATH", "")])
-    return env
 
 
 def main():
@@ -46,11 +35,8 @@ def main():
     env = configure_mpv_env(dict(os.environ))
     env["IRIS_V2_C_GUEST"] = str(target / "contract-c.wasm")
     env["IRIS_V2_RUST_GUEST"] = str(target / "rust/wasm32-unknown-unknown/release/iris_v2_contract_guest.wasm")
-    subprocess.run(["cargo", "test", "--locked", "-p", "iris-plugin-host", "--lib",
-                    "tests::guest_contracts::", "--", "--ignored", "--nocapture"], cwd=ROOT, env=env, check=True)
-    subprocess.run(["cargo", "test", "--locked", "-p", "iris-plugin-host", "--test", "plugin_v2_contracts",
-                    "--test", "plugin_v2_read_memory",
-                    "--", "--include-ignored", "--test-threads=1", "--nocapture"], cwd=ROOT, env=env, check=True)
+    for suite in ("lib", "plugin_v2_contracts", "plugin_v2_read_memory"):
+        run_plugin_suite(suite, env)
 
 
 if __name__ == "__main__":

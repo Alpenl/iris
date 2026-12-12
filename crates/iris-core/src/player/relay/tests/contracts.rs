@@ -61,14 +61,16 @@ fn body_writes_survive_pause_longer_than_client_timeout_with_so_sndtimeo_cleared
         .map(|i| ((i.wrapping_mul(37) ^ (i >> 8) ^ (i >> 16)) & 0xff) as u8)
         .collect();
 
-    for chunked_upstream in [false, true] {
+    // An upstream response without a length is delimited by connection close.
+    // It is the relay that adds HTTP chunk framing on the client side.
+    for chunked in [false, true] {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let expected = payload.clone();
         let upstream = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
             let _ = read_request(&mut sock, Duration::from_secs(5), MAX_REQUEST).unwrap();
-            if chunked_upstream {
+            if chunked {
                 sock.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
                     .unwrap();
             } else {
@@ -80,6 +82,7 @@ fn body_writes_survive_pause_longer_than_client_timeout_with_so_sndtimeo_cleared
                 .unwrap();
             }
             sock.write_all(&expected).unwrap();
+            sock.shutdown(std::net::Shutdown::Write).unwrap();
         });
 
         let url = Url::parse(&format!("http://{addr}/stream.mp4")).unwrap();
@@ -107,12 +110,37 @@ fn body_writes_survive_pause_longer_than_client_timeout_with_so_sndtimeo_cleared
         )
         .unwrap();
 
-        // Pause 3x longer than `client_timeout` while the relay worker fills the
-        // loopback send buffer. If SO_SNDTIMEO had remained set on body writes,
-        // the worker would abort or corrupt chunks before the client drains.
-        thread::sleep(Duration::from_millis(450));
-
+        // Start the pause only after body delivery begins. A pause immediately
+        // after GET can be entirely consumed by listener or upstream startup.
+        let mut client = BufReader::with_capacity(64 * 1024, client);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert!(client.read_line(&mut head).expect("response header") > 0);
+            assert!(head.len() <= MAX_REQUEST);
+        }
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
         let mut raw = Vec::with_capacity(total + 16384);
+        if chunked {
+            assert!(head.contains("Transfer-Encoding: chunked\r\n"), "{head}");
+            client
+                .read_until(b'\n', &mut raw)
+                .expect("first chunk header");
+            assert!(raw.ends_with(b"\r\n"));
+        } else {
+            assert!(
+                head.contains(&format!("content-length: {total}\r\n")),
+                "{head}"
+            );
+        }
+        let first = client.fill_buf().expect("first media bytes");
+        assert_eq!(first.first(), payload.first());
+        thread::sleep(client_timeout * 3);
+        assert_eq!(
+            relay.service.workers.load(Ordering::Relaxed),
+            1,
+            "worker left during pause"
+        );
+
         let mut buf = vec![0u8; 64 * 1024];
         let mut reads = 0usize;
         loop {
@@ -125,26 +153,29 @@ fn body_writes_survive_pause_longer_than_client_timeout_with_so_sndtimeo_cleared
                         thread::sleep(Duration::from_millis(10));
                     }
                 }
-                Err(err) => panic!("slow read failed (chunked={chunked_upstream}): {err}"),
+                Err(err) => {
+                    let awaiting_close = if chunked {
+                        raw.ends_with(b"\r\n0\r\n\r\n")
+                    } else {
+                        raw.len() == total
+                    };
+                    panic!(
+                        "slow read failed (chunked={chunked}, wire_body_bytes={}, awaiting_close={awaiting_close}, workers={}): {err}",
+                        raw.len(),
+                        relay.service.workers.load(Ordering::Relaxed)
+                    );
+                }
             }
         }
         upstream.join().unwrap();
 
-        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
-        let head = std::str::from_utf8(&raw[..split]).unwrap();
-        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
-        if chunked_upstream {
-            assert!(head.contains("Transfer-Encoding: chunked\r\n"), "{head}");
-            let decoded = decode_chunked_body(&raw[split..]);
+        if chunked {
+            let decoded = decode_chunked_body(&raw);
             assert_eq!(decoded.len(), payload.len());
             assert_eq!(decoded, payload);
         } else {
-            assert!(
-                head.contains(&format!("content-length: {total}\r\n")),
-                "{head}"
-            );
-            assert_eq!(raw.len() - split, payload.len());
-            assert_eq!(&raw[split..], payload.as_slice());
+            assert_eq!(raw.len(), payload.len());
+            assert_eq!(raw, payload);
         }
 
         wait_until(Duration::from_secs(2), || {

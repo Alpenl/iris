@@ -1,3 +1,5 @@
+mod coalescing;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -69,6 +71,116 @@ fn scoped_playback(
         chapters: None,
         stream,
     })
+}
+
+#[test]
+fn photo_load_waits_for_its_own_restart_before_reading_backend_properties() {
+    let mut machine = PlayerMachine::new(CommandReceipts::new());
+    let deliver = |machine: &mut PlayerMachine, id, event| {
+        machine.reduce_update(
+            &SessionUpdate {
+                playlist_entry_id: id,
+                event,
+            },
+            EnhancementView::default(),
+        )
+    };
+    for id in [4, 5] {
+        machine.begin_load(
+            id,
+            identity("file:///frame.jpg", Kind::Photo),
+            false,
+            OpeningTransport::Local,
+            false,
+        );
+        for event in [SessionEvent::Loaded, SessionEvent::Reconfigured] {
+            assert!(deliver(&mut machine, Some(id), event).is_none());
+        }
+        assert!(machine.opening_local_photo());
+        assert!(!machine.state.loaded);
+        assert!(machine.take_deferred_refresh_ops().is_empty());
+    }
+    for id in [None, Some(4)] {
+        assert!(deliver(&mut machine, id, SessionEvent::PlaybackRestart).is_none());
+        assert!(!machine.state.loaded);
+    }
+    let (ops, _) = deliver(&mut machine, Some(5), SessionEvent::PlaybackRestart).unwrap();
+    assert!(machine.state.loaded);
+    assert!(!machine.opening_local_photo());
+    assert!(ops.contains(&MpvOp::SyncVideoParams));
+    assert!(ops.contains(&MpvOp::LogLoaded));
+    assert_eq!(
+        machine.take_deferred_refresh_ops(),
+        [MpvOp::RefreshTracks, MpvOp::RefreshChapters]
+    );
+    assert!(deliver(&mut machine, Some(5), SessionEvent::PlaybackRestart).is_none());
+    assert!(machine.take_deferred_refresh_ops().is_empty());
+    let (ops, _) = deliver(&mut machine, Some(5), SessionEvent::Reconfigured).unwrap();
+    assert_eq!(ops, [MpvOp::SyncVideoParams]);
+
+    machine.begin_load(
+        6,
+        identity("file:///bad.png", Kind::Photo),
+        false,
+        OpeningTransport::Local,
+        false,
+    );
+    let (ops, _) = deliver(&mut machine, Some(6), SessionEvent::Error(-13)).unwrap();
+    assert_eq!(ops, [MpvOp::LogError(-13)]);
+    assert!(!machine.opening_local_photo());
+    assert!(deliver(&mut machine, Some(6), SessionEvent::PlaybackRestart).is_none());
+    assert!(matches!(machine.source, MediaSourceState::Failed { .. }));
+}
+
+#[test]
+fn reduce_update_fences_scoped_properties_and_effects_but_keeps_session_events() {
+    let mut machine = PlayerMachine::new(CommandReceipts::new());
+    let deliver = |machine: &mut PlayerMachine, playlist_entry_id, event| {
+        machine.reduce_update(
+            &SessionUpdate {
+                playlist_entry_id,
+                event,
+            },
+            EnhancementView::default(),
+        )
+    };
+    assert!(deliver(&mut machine, Some(4), SessionEvent::Loaded).is_none());
+    assert!(deliver(&mut machine, None, SessionEvent::Muted(true)).is_some());
+    assert!(machine.state.muted);
+
+    machine.begin_load(
+        5,
+        identity("file:///new.mp4", Kind::Video),
+        false,
+        OpeningTransport::Local,
+        false,
+    );
+    assert!(deliver(&mut machine, Some(5), SessionEvent::Loaded).is_some());
+    assert_eq!(
+        machine.take_deferred_refresh_ops(),
+        [MpvOp::RefreshTracks, MpvOp::RefreshChapters]
+    );
+    assert!(deliver(&mut machine, Some(5), SessionEvent::Position(8.)).is_some());
+    for stale in [
+        SessionEvent::Position(99.),
+        SessionEvent::ChaptersChanged,
+        SessionEvent::TracksChanged,
+        SessionEvent::Reconfigured,
+        SessionEvent::Error(-1),
+    ] {
+        assert!(deliver(&mut machine, Some(4), stale).is_none());
+    }
+    assert_eq!(machine.source.entry_id(), Some(5));
+    assert!(machine.state.loaded);
+    assert_eq!(machine.state.time_pos, 8.);
+    assert!(machine.take_deferred_refresh_ops().is_empty());
+    assert!(deliver(&mut machine, None, SessionEvent::Muted(false)).is_some());
+    assert!(!machine.state.muted);
+    let (ops, _) = deliver(&mut machine, Some(5), SessionEvent::Reconfigured).unwrap();
+    assert_eq!(ops, [MpvOp::SyncVideoParams]);
+    assert!(deliver(&mut machine, Some(5), SessionEvent::TracksChanged).is_some());
+    assert_eq!(machine.take_deferred_refresh_ops(), [MpvOp::RefreshTracks]);
+    assert!(machine.take_deferred_refresh_ops().is_empty());
 }
 
 #[test]

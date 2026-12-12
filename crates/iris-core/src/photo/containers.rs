@@ -71,6 +71,8 @@ pub(super) struct Header {
     pub mirror: Option<Mirror>,
     pub rotate_cw: u16,
     pub exif_orientation: Option<u16>,
+    /// The JPEG reader stopped just after the first main-image SOS marker.
+    pub jpeg_scan: bool,
     pub exif: Option<ExifSummary>,
 }
 
@@ -118,7 +120,11 @@ pub(super) fn jpeg<R: Read + Seek>(
         match marker {
             0xD8 | 0x01 | 0xD0..=0xD7 => continue,
             0x00 => break,
-            0xDA | 0xD9 => break,
+            0xDA => {
+                h.jpeg_scan = true;
+                break;
+            }
+            0xD9 => break,
             _ => {}
         }
         let len = be16(&read_exact_array::<2, _>(r)?) as usize;
@@ -207,6 +213,7 @@ pub(super) fn png<R: Read + Seek>(r: &mut R, h: &mut Header, orientation_only: b
         return None;
     }
     let mut saw_exif = false;
+    let mut saw_icc = false;
     for _ in 0..MAX_CHUNKS {
         let head = read_exact_array::<8, _>(r)?;
         let len_u32 = be32(&head);
@@ -217,7 +224,14 @@ pub(super) fn png<R: Read + Seek>(r: &mut R, h: &mut Header, orientation_only: b
                 h.size = Some((be32(&d), be32(&d[4..])));
                 r.seek(SeekFrom::Current((len - 8 + 4) as i64)).ok()?;
             }
-            b"iCCP" if !orientation_only && len <= MAX_ICC && h.colour.is_none() => {
+            b"iCCP" if !orientation_only && !saw_icc => {
+                // PNG permits a single profile. A failed decode must not give
+                // every duplicate chunk a fresh decompression budget.
+                saw_icc = true;
+                if len > MAX_ICC {
+                    r.seek(SeekFrom::Current(i64::from(len_u32) + 4)).ok()?;
+                    continue;
+                }
                 let data = read_n(r, len)?;
                 r.seek(SeekFrom::Current(4)).ok()?;
                 if let Some(name_end) = data.iter().position(|&b| b == 0)

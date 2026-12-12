@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::fs_util;
 
-pub use catalog::{ACTIONS, ActionCategory, ActionEntry, KeymapScheme, actions, find_action};
+pub use catalog::{
+    ACTIONS, ActionCategory, ActionEntry, KeymapScheme, PHOTO_RATING_ACTIONS, actions, find_action,
+};
 
 /// Fixed application shortcuts shared by runtime registration and conflict detection.
 pub const RESERVED_SHORTCUTS: [(&str, &str); 4] = [
@@ -569,7 +571,10 @@ impl Keymap {
     pub fn load() -> Self {
         keymap_path()
             .map(|p| Self::load_from(&p))
-            .unwrap_or_default()
+            .unwrap_or_else(|| Self {
+                write_blocked: true,
+                ..Self::default()
+            })
     }
 
     pub fn load_from(path: &Path) -> Self {
@@ -624,12 +629,22 @@ impl Keymap {
         self.write_blocked
     }
 
+    /// Protect a disk file after an incomplete backup rollback.
+    pub fn block_writes(&mut self) {
+        self.write_blocked = true;
+    }
+
+    /// Only stores loaded from disk have a destination. A default keymap is in-memory.
+    pub fn persistence_path(&self) -> Option<PathBuf> {
+        self.backing_path.clone()
+    }
+
     pub fn save(&self) {
         if self.write_blocked {
             log::warn!("refusing to overwrite unreadable or corrupt keymap.json");
             return;
         }
-        let Some(p) = self.backing_path.clone().or_else(keymap_path) else {
+        let Some(p) = self.persistence_path() else {
             return;
         };
         if let Err(e) = self.save_to(&p) {
@@ -644,13 +659,8 @@ impl Keymap {
                 "keymap.json is write-blocked",
             ));
         }
-        let payload = PersistedKeymap {
-            scheme: self.scheme,
-            overrides: self.overrides.clone(),
-        };
-        let json = serde_json::to_string_pretty(&payload)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs_util::atomic_write(path, json.as_bytes())
+        let _guard = crate::profile_restore::guard_save(path)?;
+        fs_util::atomic_write(path, self.export_json()?)
     }
 
     pub fn set_scheme(&mut self, scheme: KeymapScheme) {
@@ -669,8 +679,36 @@ impl Keymap {
             return custom.clone();
         }
         find_action(action_id)
-            .map(|a| a.key_for_scheme(self.scheme).to_string())
+            .filter(|entry| !self.photo_default_shadowed(entry, cfg!(target_os = "macos")))
+            .map(|entry| entry.key_for_scheme(self.scheme).to_owned())
             .unwrap_or_default()
+    }
+
+    // A culling default yields to existing custom bindings, including the one
+    // being re-recorded. Check overrides only, never recurse into other defaults.
+    fn photo_default_shadowed(&self, entry: &ActionEntry, is_macos: bool) -> bool {
+        if self.overrides.is_empty()
+            || !(PHOTO_RATING_ACTIONS.contains(&entry.id)
+                || matches!(
+                    entry.id,
+                    "photo_undo"
+                        | "photo_redo"
+                        | "photo_compare"
+                        | "photo_keep_view"
+                        | "photo_peek"
+                ))
+            || self.is_overridden(entry.id)
+        {
+            return false;
+        }
+        let Some(chord) = canonicalize_for_host(entry.key_for_scheme(self.scheme), is_macos) else {
+            return false;
+        };
+        self.overrides.iter().any(|(id, key)| {
+            !key.is_empty()
+                && canonicalize_for_host(key, is_macos).as_ref() == Some(&chord)
+                && find_action(id).is_none_or(|other| other.scope_mask() & entry.scope_mask() != 0)
+        })
     }
 
     pub fn set_binding(&mut self, target_id: &str, keystroke: String) {
@@ -740,6 +778,16 @@ impl Keymap {
     }
 
     pub fn export_json(&self) -> std::io::Result<String> {
+        self.to_persisted_json(None)
+    }
+
+    /// Validate the original with the on-disk parser. Import quotas apply
+    /// only to the incoming shortcut bundle.
+    pub fn to_persisted_json(&self, original: Option<&str>) -> std::io::Result<String> {
+        if let Some(text) = original {
+            serde_json::from_str::<PersistedKeymap>(text)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        }
         let payload = PersistedKeymap {
             scheme: self.scheme,
             overrides: self.overrides.clone(),
@@ -796,7 +844,7 @@ impl Keymap {
             backing_path: self.backing_path.clone(),
             write_blocked: false,
         };
-        if let Some(path) = next.backing_path.clone().or_else(keymap_path)
+        if let Some(path) = next.persistence_path()
             && let Err(err) = next.save_to(&path)
         {
             log::error!("saving keymap to {} failed: {err}", path.display());
@@ -860,13 +908,6 @@ impl Keymap {
         self.find_conflict_for_os(context, keystroke, ignore_id, cfg!(target_os = "macos"))
     }
 
-    fn effective_key_str<'a>(&'a self, entry: &'static ActionEntry) -> &'a str {
-        self.overrides
-            .get(entry.id)
-            .map(String::as_str)
-            .unwrap_or_else(|| entry.key_for_scheme(self.scheme))
-    }
-
     fn find_conflict_for_os(
         &self,
         context: &str,
@@ -892,9 +933,13 @@ impl Keymap {
             if entry.id == ignore_id || (scope_mask_for_action(entry) & target_mask) == 0 {
                 continue;
             }
-            let effective = self.effective_key_str(entry);
-            if !effective.is_empty()
-                && canonicalize_for_host(effective, is_macos).as_ref() == Some(&needle)
+            let key = self
+                .overrides
+                .get(entry.id)
+                .map_or_else(|| entry.key_for_scheme(self.scheme), String::as_str);
+            if !key.is_empty()
+                && canonicalize_for_host(key, is_macos).as_ref() == Some(&needle)
+                && !self.photo_default_shadowed(entry, is_macos)
             {
                 return Some(ConflictTarget::Action(entry.id));
             }
@@ -930,8 +975,57 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn photo_rating_defaults_respect_existing_custom_bindings_and_actual_size() {
+        let mut km = Keymap::default();
+        assert_eq!(km.effective_key("rate_photo_1"), "1");
+        let image = "Viewport && media == image";
+        for (owner, key, rating) in [
+            ("photo_next", "1", "rate_photo_1"),
+            ("preset:test", "2", "rate_photo_2"),
+            ("plugin:demo:pick", "3", "rate_photo_3"),
+            ("photo_prev", "secondary-z", "photo_undo"),
+            ("photo_next", "secondary-shift-z", "photo_redo"),
+            ("photo_prev", "c", "photo_compare"),
+            ("photo_prev", "k", "photo_keep_view"),
+            ("photo_prev", "z", "photo_peek"),
+        ] {
+            km.overrides.insert(owner.into(), key.into());
+            assert!(km.effective_key(rating).is_empty());
+            assert!(km.find_conflict(image, key, owner).is_none());
+            assert!(km.force_set_binding(owner, image, key.into()));
+            assert!(!km.is_overridden(rating));
+            km.unbind(owner);
+            assert_eq!(km.effective_key(rating), key);
+            assert_eq!(
+                km.find_conflict(image, key, owner),
+                Some(ConflictTarget::Action(rating))
+            );
+        }
+        km.set_binding("toggle_pause", "1".into()); // Disjoint audio/video scope.
+        assert_eq!(km.effective_key("rate_photo_1"), "1");
+        km.unbind("rate_photo_1");
+        assert!(km.find_conflict(image, "1", "photo_next").is_none());
+        km.reset_binding("rate_photo_1");
+        assert_eq!(km.effective_key("rate_photo_1"), "1");
+        km.overrides.insert("rate_photo_4".into(), "u".into());
+        assert_eq!(km.effective_key("rate_photo_4"), "u");
+        assert_eq!(km.effective_key("clear_photo_rating"), "x");
+        km.overrides.clear();
+        km.scheme = KeymapScheme::MpvClassic;
+        assert_eq!(km.effective_key("toggle_image_size"), "1");
+        assert_eq!(km.effective_key("rate_photo_1"), "secondary-1");
+        for (is_macos, key) in [(true, "cmd-1"), (false, "ctrl-1")] {
+            km.overrides.insert("photo_next".into(), key.into());
+            assert!(
+                km.find_conflict_for_os(image, key, "photo_next", is_macos)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn builtin_schemes_have_zero_conflicts_and_lock_text_input_firewall() {
-        assert_eq!(ACTIONS.len(), 72);
+        assert_eq!(ACTIONS.len(), 83);
         for &scheme in KeymapScheme::ALL {
             let km = Keymap {
                 scheme,

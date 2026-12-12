@@ -154,6 +154,7 @@ pub struct PlaybackOrchestrator<S = Session> {
     pub(super) scrub_seek_pending: bool,
     /// Armed by forward `frame_step` so stepping onto the final frame never auto-advances.
     pub(super) frame_step_pending: bool,
+    pub(super) folder_playback: Option<super::folder_skip::FolderPlayback>,
 }
 
 impl PlaybackOrchestrator<Session> {
@@ -204,6 +205,7 @@ impl<S> PlaybackOrchestrator<S> {
             locale: UiLocale::default(),
             scrub_seek_pending: false,
             frame_step_pending: false,
+            folder_playback: None,
         }
     }
 
@@ -232,6 +234,12 @@ impl<S> PlaybackOrchestrator<S> {
         self.pending_path.as_deref()
     }
 
+    /// A superseded prepare must not borrow the newer target.
+    pub fn pending_path_for(&self, generation: u64) -> Option<&Path> {
+        self.pending_path()
+            .filter(|_| self.load_generation == generation)
+    }
+
     pub const fn loading_visible(&self) -> bool {
         self.loading_visible
     }
@@ -254,6 +262,19 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// Read-only, non-blocking view of the session for renderers.
     pub fn view(&self) -> PlaybackView<'_, S> {
         PlaybackView::new(&self.session)
+    }
+
+    /// Only repeated local photo turns contend with an earlier still decode.
+    /// The first turn, other media and remote opens stay immediate.
+    pub fn should_coalesce_photo_open(&self, target: &Path) -> bool {
+        let view = self.view();
+        view.kind() == Some(Kind::Photo)
+            && view.current().is_some()
+            && (view.photo_decode_pending()
+                || self
+                    .pending_path()
+                    .is_some_and(|p| library::kind_of(p) == Some(Kind::Photo)))
+            && library::kind_of(target) == Some(Kind::Photo)
     }
 
     /// Target state for the platform display sleep preventer.

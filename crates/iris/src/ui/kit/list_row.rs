@@ -670,6 +670,34 @@ pub(in crate::ui) fn interactive_scrollbar(
     }
 }
 
+/// Non-interactive position indicator for variable-height, wheel-scrolled panels.
+/// Read the handle at paint time so the first frame and resizes use live bounds.
+pub(in crate::ui) fn scroll_indicator(
+    scroll: gpui::ScrollHandle,
+    t: ThemeTokens,
+) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            let view = scroll.bounds();
+            if let Some((top, height)) = scrollbar_geometry(
+                f32::from(view.size.height),
+                f32::from(scroll.max_offset().height),
+                f32::from(scroll.offset().y),
+            ) {
+                let thumb = gpui::Bounds::new(
+                    point(view.right() - px(4.), view.origin.y + px(top)),
+                    gpui::size(px(3.), px(height)),
+                );
+                window.paint_quad(gpui::fill(thumb, t.text_faint));
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+}
+
 pub(in crate::ui) fn scrollbar_geometry(
     view_h: f32,
     max_y: f32,

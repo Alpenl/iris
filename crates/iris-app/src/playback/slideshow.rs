@@ -1,7 +1,7 @@
 //! Pure, thread-free photo slideshow state machine (`3s` / `5s` / `10s` intervals)
 //! with automatic pause guards on zoom/pan, blocking overlays, or non-photo media.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iris_core::library::Kind;
 use iris_core::locale::UiLocale;
@@ -71,8 +71,8 @@ pub enum SlideshowTick {
     Inactive,
     /// Active media changed away from [`Kind::Photo`]; slideshow stops itself.
     StopNonPhoto,
-    /// Temporarily held while zoomed/panned, overlay open, or loading the next photo.
-    Hold,
+    /// Time until the next tick while blocked or still displaying this photo.
+    Hold(Duration),
     /// Advance to the next photo now.
     Advance,
 }
@@ -83,6 +83,7 @@ pub struct SlideshowState {
     active: bool,
     interval: SlideshowInterval,
     generation: u64,
+    ready_at: Option<Instant>,
 }
 
 impl SlideshowState {
@@ -91,6 +92,7 @@ impl SlideshowState {
             active: false,
             interval: SlideshowInterval::Sec5,
             generation: 0,
+            ready_at: None,
         }
     }
 
@@ -109,6 +111,7 @@ impl SlideshowState {
     /// Toggles active state and bumps `generation` so superseded async timers exit.
     pub fn toggle(&mut self) -> bool {
         self.active = !self.active;
+        self.ready_at = None;
         self.generation = self.generation.wrapping_add(1);
         self.active
     }
@@ -119,6 +122,7 @@ impl SlideshowState {
             return false;
         }
         self.active = false;
+        self.ready_at = None;
         self.generation = self.generation.wrapping_add(1);
         true
     }
@@ -135,17 +139,21 @@ impl SlideshowState {
         true
     }
 
-    /// Returns `true` iff slideshow is active and unobstructed under `ctx`.
-    pub const fn should_advance(&self, ctx: SlideshowContext) -> bool {
-        self.active
-            && matches!(ctx.media_kind, Some(Kind::Photo))
-            && !ctx.zoomed_or_panned
-            && !ctx.overlay_open
-            && !ctx.load_pending
+    /// A manual page turn or slow decode may finish just before the old tick.
+    /// Keep the running timer and its original folder / queue scope.
+    pub fn photo_ready(&mut self, now: Instant) {
+        if self.active {
+            self.ready_at = Some(now);
+        }
     }
 
     /// Evaluates one elapsed interval tick for `generation`.
-    pub fn on_tick(&mut self, generation: u64, ctx: SlideshowContext) -> SlideshowTick {
+    pub fn on_tick(
+        &mut self,
+        generation: u64,
+        ctx: SlideshowContext,
+        now: Instant,
+    ) -> SlideshowTick {
         if !self.active || generation != self.generation {
             return SlideshowTick::Inactive;
         }
@@ -153,8 +161,15 @@ impl SlideshowState {
             self.stop();
             return SlideshowTick::StopNonPhoto;
         }
+        let interval = self.interval.duration();
         if ctx.zoomed_or_panned || ctx.overlay_open || ctx.load_pending {
-            return SlideshowTick::Hold;
+            return SlideshowTick::Hold(interval);
+        }
+        if let Some(ready) = self.ready_at {
+            let remaining = interval.saturating_sub(now.saturating_duration_since(ready));
+            if !remaining.is_zero() {
+                return SlideshowTick::Hold(remaining);
+            }
         }
         SlideshowTick::Advance
     }
@@ -162,7 +177,7 @@ impl SlideshowState {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use iris_core::library::Kind;
 
@@ -179,25 +194,28 @@ mod tests {
 
     #[test]
     fn slideshow_toggle_intervals_and_generation_fencing() {
+        let now = Instant::now();
         let mut s = SlideshowState::new();
         assert!(!s.is_active());
         assert_eq!(s.interval(), SlideshowInterval::Sec5);
         assert_eq!(s.interval().duration(), Duration::from_secs(5));
-        assert!(!s.should_advance(photo_ctx()));
+        assert_eq!(
+            s.on_tick(s.generation(), photo_ctx(), now),
+            SlideshowTick::Inactive
+        );
 
         assert!(s.toggle());
         let g1 = s.generation();
         assert!(s.is_active());
-        assert!(s.should_advance(photo_ctx()));
-        assert_eq!(s.on_tick(g1, photo_ctx()), SlideshowTick::Advance);
+        assert_eq!(s.on_tick(g1, photo_ctx(), now), SlideshowTick::Advance);
 
         // Changing interval bumps generation so stale timers are ignored.
         assert!(s.set_interval(SlideshowInterval::Sec3));
         assert_eq!(s.interval().duration(), Duration::from_secs(3));
         let g2 = s.generation();
         assert_ne!(g1, g2);
-        assert_eq!(s.on_tick(g1, photo_ctx()), SlideshowTick::Inactive);
-        assert_eq!(s.on_tick(g2, photo_ctx()), SlideshowTick::Advance);
+        assert_eq!(s.on_tick(g1, photo_ctx(), now), SlideshowTick::Inactive);
+        assert_eq!(s.on_tick(g2, photo_ctx(), now), SlideshowTick::Advance);
 
         assert!(!s.set_interval(SlideshowInterval::Sec3));
         assert_eq!(s.generation(), g2);
@@ -212,7 +230,65 @@ mod tests {
     }
 
     #[test]
+    fn every_ready_photo_gets_a_full_interval_without_changing_the_timer_scope() {
+        let mut s = SlideshowState::new();
+        s.toggle();
+        let g = s.generation();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let tick = |s: &mut SlideshowState, ms| s.on_tick(g, photo_ctx(), at(ms));
+
+        // A manual turn finished a fraction before the old five-second tick.
+        s.photo_ready(at(4800));
+        assert_eq!(
+            tick(&mut s, 5000),
+            SlideshowTick::Hold(Duration::from_millis(4800))
+        );
+        // The user advanced again while that shorter timer was running.
+        s.photo_ready(at(7300));
+        assert_eq!(
+            tick(&mut s, 9800),
+            SlideshowTick::Hold(Duration::from_millis(2500))
+        );
+        assert_eq!(tick(&mut s, 12300), SlideshowTick::Advance);
+        assert_eq!(s.generation(), g);
+
+        // A stop and restart must not inherit the previous slide's deadline.
+        s.photo_ready(at(13000));
+        assert!(s.stop());
+        assert!(s.toggle());
+        assert_eq!(tick(&mut s, 13100), SlideshowTick::Inactive);
+        assert_eq!(
+            s.on_tick(s.generation(), photo_ctx(), at(13100)),
+            SlideshowTick::Advance
+        );
+    }
+
+    #[test]
+    fn remaining_time_follows_the_selected_slideshow_interval() {
+        for &interval in SlideshowInterval::ALL {
+            let mut s = SlideshowState::new();
+            s.set_interval(interval);
+            s.toggle();
+            let ready = Instant::now();
+            s.photo_ready(ready);
+            let generation = s.generation();
+            let end = ready + interval.duration();
+            let last_ms = Duration::from_millis(1);
+            assert_eq!(
+                s.on_tick(generation, photo_ctx(), end - last_ms),
+                SlideshowTick::Hold(last_ms)
+            );
+            assert_eq!(
+                s.on_tick(generation, photo_ctx(), end),
+                SlideshowTick::Advance
+            );
+        }
+    }
+
+    #[test]
     fn slideshow_pauses_on_zoom_overlay_pending_and_stops_on_non_photo() {
+        let now = Instant::now();
         let mut s = SlideshowState::new();
         s.toggle();
         let g = s.generation();
@@ -221,24 +297,30 @@ mod tests {
             zoomed_or_panned: true,
             ..photo_ctx()
         };
-        assert!(!s.should_advance(zoomed));
-        assert_eq!(s.on_tick(g, zoomed), SlideshowTick::Hold);
+        assert_eq!(
+            s.on_tick(g, zoomed, now),
+            SlideshowTick::Hold(Duration::from_secs(5))
+        );
         assert!(s.is_active());
 
         let overlay = SlideshowContext {
             overlay_open: true,
             ..photo_ctx()
         };
-        assert!(!s.should_advance(overlay));
-        assert_eq!(s.on_tick(g, overlay), SlideshowTick::Hold);
+        assert_eq!(
+            s.on_tick(g, overlay, now),
+            SlideshowTick::Hold(Duration::from_secs(5))
+        );
         assert!(s.is_active());
 
         let pending = SlideshowContext {
             load_pending: true,
             ..photo_ctx()
         };
-        assert!(!s.should_advance(pending));
-        assert_eq!(s.on_tick(g, pending), SlideshowTick::Hold);
+        assert_eq!(
+            s.on_tick(g, pending, now),
+            SlideshowTick::Hold(Duration::from_secs(5))
+        );
         assert!(s.is_active());
 
         // Switching to video (or idle) stops the slideshow automatically.
@@ -246,8 +328,7 @@ mod tests {
             media_kind: Some(Kind::Video),
             ..photo_ctx()
         };
-        assert!(!s.should_advance(video));
-        assert_eq!(s.on_tick(g, video), SlideshowTick::StopNonPhoto);
+        assert_eq!(s.on_tick(g, video, now), SlideshowTick::StopNonPhoto);
         assert!(!s.is_active());
 
         s.toggle();
@@ -256,7 +337,7 @@ mod tests {
             media_kind: None,
             ..photo_ctx()
         };
-        assert_eq!(s.on_tick(g_idle, idle), SlideshowTick::StopNonPhoto);
+        assert_eq!(s.on_tick(g_idle, idle, now), SlideshowTick::StopNonPhoto);
         assert!(!s.is_active());
     }
 }

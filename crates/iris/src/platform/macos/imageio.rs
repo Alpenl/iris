@@ -35,6 +35,7 @@ struct CGRect {
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     static kCGColorSpaceSRGB: *const c_void;
+    fn CGImageGetBytesPerRow(image: *mut c_void) -> usize;
     fn CGImageGetWidth(image: *mut c_void) -> usize;
     fn CGImageGetHeight(image: *mut c_void) -> usize;
     fn CGImageGetAlphaInfo(image: *mut c_void) -> u32;
@@ -65,6 +66,8 @@ unsafe extern "C" {
 #[link(name = "ImageIO", kind = "framework")]
 unsafe extern "C" {
     fn CGImageSourceCreateWithURL(url: *const c_void, options: *const c_void) -> *mut c_void;
+    fn CGImageSourceGetCount(src: *mut c_void) -> usize;
+    fn CGImageSourceGetStatusAtIndex(src: *mut c_void, index: usize) -> i32;
     fn CGImageSourceCopyPropertiesAtIndex(
         src: *mut c_void,
         index: usize,
@@ -86,6 +89,9 @@ unsafe extern "C" {
     fn CGImageDestinationAddImage(dest: *mut c_void, image: *mut c_void, props: *const c_void);
     #[cfg(any(debug_assertions, feature = "devtools"))]
     fn CGImageDestinationFinalize(dest: *mut c_void) -> bool;
+    static kCGImageSourceShouldCacheImmediately: *const c_void;
+    static kCGImageSourceCreateThumbnailFromImageAlways: *const c_void;
+    static kCGImagePropertyOrientation: *const c_void;
     static kCGImagePropertyPixelWidth: *const c_void;
     static kCGImagePropertyPixelHeight: *const c_void;
     static kCGImageSourceCreateThumbnailFromImageIfAbsent: *const c_void;
@@ -93,11 +99,11 @@ unsafe extern "C" {
     static kCGImageSourceThumbnailMaxPixelSize: *const c_void;
 }
 
-fn source_dimensions_valid(src: *mut c_void) -> bool {
+fn oriented_dimensions(src: *mut c_void) -> Option<(u32, u32)> {
     unsafe {
         let props = CGImageSourceCopyPropertiesAtIndex(src, 0, ptr::null());
         if props.is_null() {
-            return false;
+            return None;
         }
         let dimension = |key| -> u64 {
             let value = CFDictionaryGetValue(props, key);
@@ -111,19 +117,56 @@ fn source_dimensions_valid(src: *mut c_void) -> bool {
             }
             n as u64
         };
-        let valid = valid_thumbnail_source(
-            dimension(kCGImagePropertyPixelWidth),
-            dimension(kCGImagePropertyPixelHeight),
-        );
+        let w = dimension(kCGImagePropertyPixelWidth);
+        let h = dimension(kCGImagePropertyPixelHeight);
+        let orientation = dimension(kCGImagePropertyOrientation);
         CFRelease(props);
-        valid
+        if !valid_thumbnail_source(w, h) {
+            return None;
+        }
+        Some(if matches!(orientation, 5..=8) {
+            (h as u32, w as u32)
+        } else {
+            (w as u32, h as u32)
+        })
     }
 }
 
-pub(in crate::platform) fn decode_thumbnail_imageio(
-    path: &Path,
-    max_dim: u32,
-) -> Option<Arc<RenderImage>> {
+/// A retained, immutable CGImage. No GPUI conversion or loss of its color space.
+pub(crate) struct PhotoPixels {
+    pub(crate) source: (u32, u32),
+    pub(crate) size: (u32, u32),
+    pub(crate) bytes: u64,
+    image: *mut c_void,
+}
+
+// SAFETY: ImageIO creates a non-mutable CGImage. No source or drawing context
+// escapes the worker. Consumers only retain it as CALayer contents.
+unsafe impl Send for PhotoPixels {}
+unsafe impl Sync for PhotoPixels {}
+
+impl PhotoPixels {
+    pub(crate) fn cg_image(&self) -> *mut c_void {
+        self.image
+    }
+}
+
+impl Drop for PhotoPixels {
+    fn drop(&mut self) {
+        unsafe { CGImageRelease(self.image) };
+    }
+}
+
+pub(crate) fn decode_photo(path: &Path, max_edge: u32) -> Option<PhotoPixels> {
+    if !(1..=8192).contains(&max_edge) {
+        return None;
+    }
+    objc::rc::autoreleasepool(|| imageio_pixels(path, max_edge, true))
+}
+
+// Filmstrip decoding can use an embedded thumbnail. A viewport must always
+// sample the original, otherwise an embedded JPEG can silently limit zoom.
+fn imageio_pixels(path: &Path, max_dim: u32, viewport: bool) -> Option<PhotoPixels> {
     let bytes = path.as_os_str().as_bytes();
     unsafe {
         let url = CFURLCreateFromFileSystemRepresentation(
@@ -140,7 +183,11 @@ pub(in crate::platform) fn decode_thumbnail_imageio(
         if src.is_null() {
             return None;
         }
-        if !source_dimensions_valid(src) {
+        let Some(source) = oriented_dimensions(src) else {
+            CFRelease(src);
+            return None;
+        };
+        if viewport && CGImageSourceGetCount(src) != 1 {
             CFRelease(src);
             return None;
         }
@@ -152,16 +199,21 @@ pub(in crate::platform) fn decode_thumbnail_imageio(
             return None;
         }
         let keys = [
-            kCGImageSourceCreateThumbnailFromImageIfAbsent,
+            if viewport {
+                kCGImageSourceCreateThumbnailFromImageAlways
+            } else {
+                kCGImageSourceCreateThumbnailFromImageIfAbsent
+            },
             kCGImageSourceCreateThumbnailWithTransform,
             kCGImageSourceThumbnailMaxPixelSize,
+            kCGImageSourceShouldCacheImmediately,
         ];
-        let vals = [kCFBooleanTrue, kCFBooleanTrue, num];
+        let vals = [kCFBooleanTrue, kCFBooleanTrue, num, kCFBooleanTrue];
         let opts = CFDictionaryCreate(
             ptr::null(),
             keys.as_ptr(),
             vals.as_ptr(),
-            3,
+            keys.len() as isize,
             &kCFTypeDictionaryKeyCallBacks as *const c_void,
             &kCFTypeDictionaryValueCallBacks as *const c_void,
         );
@@ -173,16 +225,42 @@ pub(in crate::platform) fn decode_thumbnail_imageio(
         let cg_img = CGImageSourceCreateThumbnailAtIndex(src, 0, opts);
         CFRelease(opts);
         CFRelease(num);
+        let complete = !viewport || CGImageSourceGetStatusAtIndex(src, 0) == 0;
         CFRelease(src);
         if cg_img.is_null() {
             return None;
         }
         let w = CGImageGetWidth(cg_img);
         let h = CGImageGetHeight(cg_img);
-        if w == 0 || h == 0 || w > 2048 || h > 2048 {
+        let bytes = CGImageGetBytesPerRow(cg_img).saturating_mul(h);
+        let limit = if viewport { max_dim as usize } else { 2048 };
+        if !complete
+            || w == 0
+            || h == 0
+            || w.max(h) > limit
+            || bytes == 0
+            || bytes > 200 * 1024 * 1024
+        {
             CGImageRelease(cg_img);
             return None;
         }
+        Some(PhotoPixels {
+            source,
+            size: (w as u32, h as u32),
+            bytes: bytes as u64,
+            image: cg_img,
+        })
+    }
+}
+
+pub(in crate::platform) fn decode_thumbnail_imageio(
+    path: &Path,
+    max_dim: u32,
+) -> Option<Arc<RenderImage>> {
+    let image = imageio_pixels(path, max_dim, false)?;
+    let cg_img = image.cg_image();
+    let (w, h) = (image.size.0 as usize, image.size.1 as usize);
+    unsafe {
         // kCGImageAlphaNone (0), kCGImageAlphaNoneSkipLast (5), kCGImageAlphaNoneSkipFirst (6)
         // are guaranteed opaque; skip the post-draw unpremultiply pass for JPEG/HEIC/opaque photos.
         let alpha_info = CGImageGetAlphaInfo(cg_img);
@@ -193,7 +271,6 @@ pub(in crate::platform) fn decode_thumbnail_imageio(
             cs = CGColorSpaceCreateDeviceRGB();
         }
         if cs.is_null() {
-            CGImageRelease(cg_img);
             return None;
         }
         // kCGBitmapByteOrder32Little (2<<12) | kCGImageAlphaPremultipliedFirst (2) => BGRA8 premul.
@@ -221,7 +298,6 @@ pub(in crate::platform) fn decode_thumbnail_imageio(
             CGContextRelease(ctx);
         }
         CGColorSpaceRelease(cs);
-        CGImageRelease(cg_img);
         if !drawn {
             return None;
         }

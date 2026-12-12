@@ -522,8 +522,10 @@ pub(super) fn render_sidebar_entries(
     let hide_dividers = m.hide_shell_dividers();
     let modal_open = m.has_active_modal();
     let show_app_menu = !platform::IS_MACOS && !floating;
-    let show_pin =
-        floating || (!m.shell_presentation().docked_titlebar && !m.show_minimal_window_controls());
+    // macOS keeps Pin exclusively beside the native lights, including in narrow windows.
+    let show_pin = !platform::IS_MACOS
+        && (floating
+            || (!m.shell_presentation().docked_titlebar && !m.show_minimal_window_controls()));
     let show_presets = !m.shell_presentation().docked_titlebar;
     let show_frameless = !m.shell_presentation().docked_titlebar;
     let right_inset = scrollbar_right_inset.max(0.);

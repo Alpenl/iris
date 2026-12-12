@@ -40,6 +40,24 @@ pub(in crate::ui) struct ShellPresentation {
     pub(in crate::ui) hide_dividers: bool,
 }
 
+impl ShellPresentation {
+    /// Relative to the video. A docked titlebar has already moved the video down.
+    /// Reserve the entire hover area so the inspector never moves under the pointer.
+    pub(in crate::ui) fn inspector_top(
+        self,
+        fullscreen: bool,
+        t: &crate::theme::ThemeTokens,
+    ) -> f32 {
+        if fullscreen {
+            crate::theme::FLOAT_GAP + (f32::from(t.control_h_md) + 8.).max(36.)
+        } else if self.windowed_titlebar_hidden || self.overlay_titlebar_enabled {
+            f32::from(t.titlebar_h) + 12.
+        } else {
+            12.
+        }
+    }
+}
+
 /// Vertical anchor edge for the Windows in-window App Menu popup.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::ui) enum AppMenuVerticalAnchor {
@@ -170,7 +188,7 @@ pub(in crate::ui) fn should_show_macos_traffic_lights(
 }
 
 /// Returns whether `hide_check` needs to keep polling `platform::is_cursor_inside_window` while
-/// `titlebar_hover` is active in frameless / overlay titlebar modes (`Minimal` / `Floating`):
+/// `titlebar_hover` is active in an overlay or the macOS window control group:
 /// - macOS: GPUI 0.2.2 normal `NSWindow` has no `NSTrackingArea` for `mouseExited:`.
 /// - Windows: `WindowControlArea` caption buttons are Win32 non-client areas (`HTMINBUTTON` /
 ///   `HTMAXBUTTON` / `HTCLOSE`), and GPUI 0.2.2's single `hovered` flag flips on client↔NC
@@ -181,7 +199,9 @@ pub(super) fn should_poll_titlebar_hover(
     titlebar_hover: bool,
 ) -> bool {
     titlebar_hover
-        && (presentation.windowed_titlebar_hidden || presentation.overlay_titlebar_enabled)
+        && (presentation.windowed_titlebar_hidden
+            || presentation.overlay_titlebar_enabled
+            || (crate::platform::IS_MACOS && presentation.docked_titlebar))
 }
 
 /// Computes the usable horizontal width available to the dock controls row.
@@ -428,12 +448,22 @@ impl WindowShell {
         )
     }
 
+    // A windowed side drawer reserves the same header as a docked sidebar.
+    // Keep the macOS lights mounted when the pointer leaves that header.
+    fn sidebar_holds_window_controls(&self) -> bool {
+        if crate::platform::IS_MACOS {
+            self.sidebar_is_visible() && !self.sidebar_is_bottom_drawer()
+        } else {
+            self.docked_sidebar_open()
+        }
+    }
+
     pub(in crate::ui) fn show_minimal_window_controls(&self) -> bool {
         should_show_minimal_window_controls(
             self.shell_presentation(),
             self.is_fullscreen(),
             self.chrome.titlebar_hover && !self.has_blocking_overlay(),
-            self.docked_sidebar_open(),
+            self.sidebar_holds_window_controls(),
         )
     }
 
@@ -443,7 +473,7 @@ impl WindowShell {
             self.is_fullscreen(),
             self.show_overlay_titlebar(),
             self.chrome.titlebar_hover && !self.has_blocking_overlay(),
-            self.docked_sidebar_open(),
+            self.sidebar_holds_window_controls(),
         )
     }
 }
@@ -464,6 +494,36 @@ mod tests {
         should_show_minimal_window_controls,
     };
     use crate::ui::controls::FLOATING_DOCK_MAX_W;
+
+    #[test]
+    fn inspector_clears_the_caption_strip_at_double_display_scale() {
+        use crate::theme::ThemeTokens;
+        use iris_core::settings::UiSize;
+
+        // #245: Windows 200% scale, Daylight, floating dock. The right-hand
+        // caption strip is anchored at y=0, even with a docked sidebar.
+        for size in UiSize::ALL {
+            let tokens = ThemeTokens::resolve_scaled("daylight", None, size);
+            let caption_bottom = f32::from(tokens.titlebar_h) * 2.;
+            for open in [false, true] {
+                for frame in [WindowFrame::Frameless, WindowFrame::Standard] {
+                    let config = EffectiveShellConfig::preset(frame, DockStyle::Floating);
+                    let pres = resolve_shell_presentation(config, false, true, open);
+                    let video_y = if pres.docked_titlebar {
+                        caption_bottom
+                    } else {
+                        0.
+                    };
+                    let top = video_y + pres.inspector_top(false, &tokens) * 2.;
+                    assert_eq!(
+                        top,
+                        caption_bottom + 24.,
+                        "{size:?} {frame:?} sidebar={open}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn minimal_top_bar_requires_windowed_hidden_hover_and_title() {
@@ -599,7 +659,10 @@ mod tests {
         assert!(should_show_macos_traffic_lights(
             std_pres, false, false, false, false
         ));
-        assert!(!should_poll_titlebar_hover(std_pres, true));
+        assert_eq!(
+            should_poll_titlebar_hover(std_pres, true),
+            crate::platform::IS_MACOS
+        );
 
         let dual_row = EffectiveShellConfig::preset(WindowFrame::Standard, DockStyle::DualRow);
         let dual_pres = resolve_shell_presentation(dual_row, false, true, false);
@@ -621,7 +684,10 @@ mod tests {
         let std_flt_pres = resolve_shell_presentation(std_floating, false, true, false);
         assert!(std_flt_pres.docked_titlebar);
         assert!(!std_flt_pres.windowed_titlebar_hidden);
-        assert!(!should_poll_titlebar_hover(std_flt_pres, true));
+        assert_eq!(
+            should_poll_titlebar_hover(std_flt_pres, true),
+            crate::platform::IS_MACOS
+        );
     }
 
     #[test]

@@ -51,7 +51,7 @@ crates/
   - `vault.rs`：系统安全凭据库 `CredentialVault`（macOS Keychain / Windows Credential Manager，单条上限 2048B，失败显式报错）。v2 插件按安装身份 `plugin-v2.<installation_id>` 隔离（兼容读取迁移期 `builtin.<id>` 与 `ext.<id>`），Windows 下采用 `app.iris.vault.v2:` 小写十六进制编码目标名以消除大小写不敏感碰撞并保护作用域/键名边界。`credential_index.json` 只保存作用域与键名，测试可用 `in_memory()`。
 - `crates/iris-plugin-host/src/`：显式 `PluginHost` 与 `WindowSession` 根部窄门面（`lib.rs` 顶层实现模块全部私有并开启 `#![deny(unreachable_pub, unnameable_types, private_interfaces, private_bounds)]` 由编译器守卫公开面；零全局单例，零 `Session` 依赖，支持同进程多宿主并行测试）、有界 Wasmtime Pulley64 字节码运行时（`Init.features` 广播含 `preset_v1`、`Init.api_version` 与安装/审核/加载/自动更新阶段 `check_api_compatibility(PLUGIN_API_VERSION)` 校验、opt-in `subscribe_events` 过滤、`decode_exact_with_open_keys` `&["theme", "preset"]` 前向容错、`user_initiated` 剪贴板与 `ActivatePreset { active }` 门禁、`WindowSession::clear_all_overlays` 与大面积不透明遮罩检测）、安装/能力授权（含 `UiTheme` 主题激活鉴权与 3 态覆盖槽位 `OverrideSlot<T>::{Manifest, Runtime, Cleared}`、单元事件 `PresetActivated`/`PresetDeactivated`、`SetStatuses` 多徽标槽位、递归深度 ≤ 4 的 512 控件树校验）、发现目录（不限仓库 owner，收口在 `registry.json` 审核，默认拉取 `iris-plugins/.github/main/registry.json` 并校验可选 `api_version`）、网络（私网精确源 CookieJar + 公网受限 RFC 6265 子域 Cookie、`OriginStore` 64 槽位）、三模流（`DirectHttp` / `RandomAccess` / `VirtualHls`）、1 MiB / 512 键 / 48 KiB 状态存储与 `StateList`（按 `(window, generation.context)` 隔离，切集不中止）、轻量私有文件产物与哈希（`FileExecutor`）、媒体增强（含内联 `EnhancementResource::Blob` 字幕）、受 `NetHttp` + `UiSidebar|UiModal` 门禁的组件缩略图拉取（`ui/overlay_rt.rs`）、每插件 64 条单路径脱敏日志环与实时 `Ledger` 配额快照（`diagnostics.rs` + `ui/diagnostics.rs`），以及本地开发目录侧载/热重载（`installation/dev.rs` + `hub/dev_ops.rs`，权限扩张自动升级为 `Review`；正式版入口由 `iris-app` 的 `AppModel::plugin_developer_mode_enabled` 按设置 `plugin_developer_mode` 放行，debug / `devtools` 构建始终放行）；`iris-plugin-sdk` 和两个官方插件 crate（独立版本 `0.1.0`）使用同一套公开 Guest 入口。
 - `crates/iris-app/src/{catalog,model,playback,plugins,workbench}/`：无头应用编排层——`playback/`（`PlaybackController` + 无 OS 线程纯状态机 `playback/slideshow.rs` `SlideshowState`）单一拥有 `Session`、`load_generation`、`PendingSubtitles`、加载态、统计缓存、延后 OSD 播报标志、NowPlaying 节流快照、一次性窄 `VideoAttachSlot` 令牌与幂等两阶段停机协调器 `WindowShutdownCoordinator`；`catalog/`（`CatalogController`）单一拥有本地与远程目录条目、筛选/排序/搜索状态、单调递增异步请求代数栅栏、跨源 `PlayQueue`（含 `QueueOrder`、重排与插队）、`LocationStore` 书签以及 `Store` 周期落盘意图/完成回执与退出同步刷盘状态机；`plugins/`（`PluginController` + `plugins/{diagnostics,presets}.rs`）单一拥有 `PluginHost`、`WindowSession`、插件预设聚合与能力鉴权（`UiTheme`/`MediaSource`）、模态框提交/错误状态、远程目录浏览与流解析请求表、全字段去重 `StateChanged` 与 opt-in `WorkspaceChanged`/`QueueChanged`/`MediaClosed`/`MediaEnded`/`Seeked`/`SourceEntryAction`/`PresetActivated`/`PresetDeactivated` 派发、加固的 `ResetAppearance`（清空全部静/动态叠层并自动禁用大面积不透明遮罩循环插件）、插件播放列表与清晰度元数据、安装审核/Origin 授权状态、媒体增强/时间轴叠层、插件诊断快照/报告转发与共享 LRU 远程缩略图缓存（兼管数据源与 `Widget::{ListItem, Image}` 缩略图）；`workbench/`（`WorkbenchController` + 启动期 `StartupWorkbench` + `workbench/{presets,settings_ops,backup}.rs`）单一拥有 `Settings`（含 `active_preset`、`ResetAppearance` 与独立正交的 `WindowFrame × DockStyle`）、`PresetManager` / `PresetRuntime`（稀疏覆盖与干净基线写回隔离）与 `Keymap`；`model/`（`AppModel<S>`，内部 4 个子控制器字段全部为 `pub(crate)` 禁止外部越界直改）统一收敛跨领域命令、内置/插件/自定义三类预设生命周期编排（`model/presets_ops.rs`）、权威壳层配置真源 `EffectiveShellConfig`（结构由用户 `WindowFrame × DockStyle × FitWindowToVideoPreference` 决定，插件主题仅贡献外观提示与 `theme_suggested_layout` 一键建议）、侧栏「播放列表 / 浏览」两页（`SidebarMode`；页面数据由 `sidebar_pages.rs` `PlaylistPage` 纯函数组装）、`set_theme_id` 未授权错误反馈、两阶段停机（`shutdown_with_coordinator`）与受 `#[cfg(any(debug_assertions, feature = "devtools"))]` 保护的窄诊断快照（`DebugUiSnapshot`）及开发插件热重载入口（`model/debug.rs`）。全 crate 对外仅输出纯领域变化摘要与最小平台副作用描述（不接收窗口可见性、不感知 GPUI 重绘策略）。
-- `crates/iris-core/src/photo/{mod,containers,heif,exif,icc}.rs`：魔数优先单遍照片头解析（JPEG/PNG/WebP/HEIF/TIFF 尺寸、方向、EXIF 摘要与内嵌 ICC 原色匹配）。
+- `crates/iris-core/src/photo/{mod,containers,heif,exif,icc,version}.rs`：魔数优先单遍照片头解析（JPEG/PNG/WebP/HEIF/TIFF 尺寸、方向、EXIF 摘要与内嵌 ICC 原色匹配）。
 - `crates/iris-core/src/{keymap/,preset/,settings/{mod,types,parse}.rs,backup.rs,bookmarks,legacy/,logging/,input,geometry,library}.rs`：四方案键位目录与结构化 `ConflictTarget`（含 `cycle_preset` 与 `preset:*` 直达热键，保留 `reset_appearance`）、稀疏覆盖型工作区预设模型（`preset/{mod,runtime}.rs`：`WorkspacePreset`、`PresetOrigin::{Builtin, Custom, Plugin}`、`PresetManager` Fail-Closed 持久化与旧版 `presets.json` 迁移、`PresetRuntime` 基线保护与 `u64` 位图脏追踪）、拆分为读写/解析与类型常量的持久化 `Settings`（`settings/{mod,types,parse}.rs`，含 `active_preset`、`WindowFrame` / `DockStyle` 与退役 `chrome_style` 一次性迁移、`DEFAULT_WINDOW_SIZE`、`directory_open` 默认 `false`、字幕位置、截图格式/目录、软音量增益、变速变调校正，以及用于零报错前向兼容旧配置的 `RETIRED_KEYS`）、四段式便携备份 `backup.rs`（`settings_conf` / `keymap_json` / `presets` / `bookmarks`）、常驻位置书签与旧版数据兼容、单一集中脱敏日志与结构化事件流（`iris.log` + `events.jsonl`）、支持缩放后视频与照片一致拖拽平移的指针手势策略（`input.rs`）、几何变换与慢速共享盘优化扫描（并重新导出 `iris_base::{bounded_json, fs_util, semver}`）。
 - `crates/iris-updater/src/{lib,manifest,signature,apply}.rs`：客户端自动更新引擎——基于编译期内嵌 Ed25519 公钥（`update-signing.pub`）校验 `latest.json.sig` 清单签名（支持 GitHub Releases CDN 与 REST API 双通道验签回退；无有效签名仅提醒不自动下载安装）、流式 `SHA-256` 校验下载、安全解压暂存与跨平台原地无感替换。
 - `crates/iris/src/video/{mod,mac,windows}.rs`：跨平台共享的 `VideoSurfaceBackend` trait（`attach`、`set_bounds`、`set_scale`、`set_visible`），在 macOS（`MacVideoSurface`）与 Windows（`WinVideoSurface`）上由编译器验证统一签名，并通过 `VideoSurface` 新类型对窗口层隐藏平台差异。
@@ -60,9 +60,30 @@ crates/
 - `crates/iris/src/platform/{mod.rs,macos/{mod,imageio}.rs,windows.rs}`：按 OS 拆分的原生系统桥接——自实现窗口拖动、窗口置顶、播放期防休眠 `SleepPreventer`、双指捏合缩放 `PinchMonitor`（macOS 触控板 `NSEvent` / Windows `WM_GESTURE` `GID_ZOOM` 安全子类化）、媒体键与系统播放中心桥接 `MediaKeyBridge`（macOS `MediaPlayer.framework` / Windows WinRT `SystemMediaTransportControls`，Windows 统一使用 `windows 0.61` 绑定）、默认截图目录与照片内存缩略图解码 `decode_thumbnail`。
 - `crates/iris/src/debug.rs`：调试控制管道（`IRIS_CONTROL`），见第 8 节。
 
+### 一次设置修改从哪里生效
+
+1. `WorkbenchController.settings` 是本窗当前值，`PresetRuntime` 保存个人基线、预设覆盖和 `settings.conf` 的写入状态。用户编辑某个预设字段时，只有实际修改的字段脱离预设。重试保存、关窗和备份导出都从个人基线出发。
+2. 在本窗接受修改时取得 `WorkbenchSyncSnapshot`。接收方保留本窗的音量、速度、置顶和几何信息，同步有效值与预设运行时。接收不会再次写盘或广播。发送方在延迟派发前关闭也不会丢失已取得的快照。
+3. 普通保存遇到 I/O 失败时，本次修改仍生效。设置页显示重试入口，后续修改和退出也会重试。读取失败、未知配置无法无损写回或导入后无法还原原件时，保护受影响的文件。编辑成功与写盘成功分别判断。
+4. 备份导入在配置目录持有 `.iris-profile-restore.lock`，写入首个文件前先保存私有撤销记录 `.iris-profile-restore`。记录按设置、快捷键、书签、预设四个固定位置绑定目标，保存原始字节或原先缺失的状态，以及待写内容的摘要。导入逐项校验实际内容，删除记录才算提交。只有提交后才应用新的内存状态。普通保存、退出、书签迁移也受同一把锁和未完成记录约束。
+5. 导入时退出进程后，启动代码在读取配置、应用快捷键、加载插件和处理系统最近记录之前先尝试恢复。已经还原的文件可重复核对。目标改变、内容与原件及导入结果都不符，或记录损坏时，保留现场并停止启动。不要把记录作为缓存清理。记录仅用于本机恢复，含原始配置，不应上传到诊断报告。
+6. 这里保证的是进程中断后的恢复流程。摘要用于发现意外损坏。未参与锁定的外部程序仍可能在最后一次比对与系统替换之间修改文件。未承诺断电时的跨文件原子性，也未承诺还原原始 ACL。
+
+### 本地目录的片头片尾
+
+`iris-core::store` 在配置目录的 `folder-skips.json` 中按所在目录保存秒数。每次编辑在专用文件锁内重读，只合并一个目录，拒绝覆盖同一目录的过时值。未知字段留在原处。清除两个秒数后，若该项没有扩展字段就移除路径。这些本机路径不进入便携备份。
+
+`iris-app::playback` 只把规则绑定到当前加载代次的本地视频。片头只处理一次，已有更靠后的续播位置优先。自然播放跨过片尾起点时请求跳到结尾，下一步交给真实的后端结束事件和既有播完策略。手动定位、单曲循环、A-B 循环、隐私模式、直播和未确认可用的时长都限制自动跳转。两个切点之间不足一秒时整条规则不生效。设置页编辑只影响当前目录，其他窗口收到通知后重读各自的规则。
+
+### 隐私切换与图片资源
+
+- 隐私模式的两个切换方向都要让旧预览失效。本地开关、备份导入和接收其他窗口的设置共用同一清理入口。隐私模式仍可以为当前媒体生成新预览。清除历史只在最近记录成功清空后通知其他窗口丢弃旧的待写记录和本窗预览，保留书签和播放进度。
+- 视频工作线程负责解码和有界队列。取任务和交付结果在同一把锁内核对请求代次，解码在锁外。换片只使悬停请求失效，保留目录封面工作。隐私切换或清空历史使两类请求都失效，并允许同一地址立即重新请求。过期的成功、失败和延迟批次都不能改变新请求的结果。
+- `VideoPreviewUiState`、`ThumbCache` 和 `InlineSvgCache` 分别持有视频预览、照片缩略图和插件 SVG。`IrisWindow` 按图像 ID 对上次和本次使用的缓存取差集。替代画面绘制后，下一帧仅在所属窗口调用一次 `Window::drop_image`。同一图像还用于最近预览、封面或相片列表时继续保留。插件重载后，迟到的旧回调不能移除同键的新请求。缓存项数、图集纹理和进程物理内存是三种不同的测量。
+
 ### 播放器加载、切换与挂载状态机
 
-`PlayerMachine` 将会话状态建模为显式变体，任何带有过期 `playlist_entry_id` 的底层事件在入口处即被丢弃，无法污染新媒体的生命周期或误消费待挂载轨道：
+`PlayerMachine` 在入口丢弃带有过期 `playlist_entry_id` 的事件。打开本地照片时，`FILE_LOADED` 可以早于首帧解码。此时同步查询轨道、尺寸和信息面板统计会让界面等候 mpv。状态机等到当前条目的第一次 `PLAYBACK_RESTART` 才交付 `SessionEvent::Loaded`，并忽略此前的输出重配通知。同尺寸切换也会各自就绪，后续重配照常生效。视频、音频和远程媒体沿用 `FILE_LOADED`。
 
 ```mermaid
 stateDiagram-v2
@@ -141,9 +162,28 @@ NSWindow contentView
 | 换屏 | 无需额外处理（当前方案） | 显示器转换由 Core Animation 按窗口所在屏幕完成。如果以后改成把显示器 ICC 交给 mpv（`MPV_RENDER_PARAM_ICC_PROFILE = 6`，`sys.rs` 里尚未声明），就必须在窗口换屏时重新读取。|
 | HDR / EDR | 未开始 | 需要换到支持 EDR 的图层（如 `CAMetalLayer`）和 mpv 的对应输出，属于后续版本。|
 
-### 长期：照片管线
+### 照片显示与标记
 
-照片主视图走 mpv 时，内嵌 ICC、HEIC 方向和超大图都由 `photo.rs` 读文件头后用单文件选项补上：HEIF 的 `irot` / `imir` 写进 `format=rotate=…`（GPU 旋转；`video-rotate` 对分块 HEIC 无效）和 `hflip` / `vflip`；长边超过 8192 的图先经 `vf=scale` 在 CPU 上缩小。底部可选的缩略图底条仅用于小图预览导航（160px 内存缓存），不替代主视口的色彩准确管线。长期方案仍是独立的原生照片主视图层：macOS 上用 ImageIO 解码，把 `CGImage` 设为一个 `CALayer` 的内容，系统自动做色彩管理；看图时隐藏 mpv 视频层。**不要**用 GPUI 的图片元素替代主视口照片显示：它是 8 位 sRGB、没有色彩管理，会丢掉 P3 色域。Windows 上对应 WIC + 原生层，尚未调研。
+- 默认主视口由 mpv 绘制。`iris-core/src/photo/` 从文件头提取方向、颜色和尺寸。`hflip` / `vflip` 和 `format=rotate=…` 组合文件方向与用户操作。用户翻转恰好抵消源文件镜像时，先移除解码器遗留的显示矩阵，再恢复旋转和颜色参数。分块 HEIC 不能只靠 `video-rotate` 处理。
+- 在 mpv 路径上，长边超过 8192 像素时，`scale` 先生成缩小的预览。缩放百分比和双击锚点按原图尺寸计算，详情面板标明预览已缩小。拍摄时间只取有效的 `DateTimeOriginal`。
+- 单次翻页立即准备文件。上一张本地照片尚在准备或解码时，方向键每次都移动胶片条选中框，停下后只准备最后一个目标。mpv 默认等待 150 毫秒，原生路径等待 32 毫秒。后台准备前和提交前各核对一次加载代次。准备失败时恢复原图的选中框和缩略图请求。
+- 本地照片等当前条目的首次 `PlaybackRestart` 再同步读取属性。首帧前又切换到本地照片时，只沿用已收到的 EOF 状态，避免同步查询 `eof-reached` 等待解码。幻灯片从每张照片就绪时计算停留时间，计时任务仍绑定启动时的目录或队列。加载时的选中框只表示浏览目标，评分和插件仍绑定实际播放的文件。切换结果确定前，旧图迟到的解码事件不能占用新一代的 `MediaOpened` 通知。
+- 胶片条只做导航。每个窗口最多缓存 80 张 160 px 缩略图，同时解码不超过 3 张。翻页时沿用仍在可见范围内的任务。清空后，旧任务占用的名额在回调时释放，旧图不会重新进入缓存。
+- 胶片条和详情面板共用 `AppModel::can_access_photo_annotations`。隐私模式或不可共享的媒体身份会隐藏照片标记，并拒绝读取和写入。加载过程中不接受新标记。已经接收的本地照片评分和色标绑定原文件 URI，普通翻页保留这次保存，切换隐私模式和关闭窗口会请求取消在途任务。
+
+评分、色标筛选和自动前进属于当前窗口。`iris-app/src/model/photo_edits.rs` 按 URI 和编辑字段分别管理历史。在文件锁内先比对旧值再写入，保留不相关字段。其他窗口或磁盘刷新已观察到的同字段修改会使旧步骤失效，即使值随后又改回来。未观察到中间变化时，字段值本身无法证明有没有人改过它。自动前进还要确认保存成功、原媒体和候选项仍匹配，不能把用户从后来的选择带走。
+
+### 原生照片显示（实验）
+
+用户可从缩放菜单切换当前窗口，或通过 `IRIS_NATIVE_PHOTOS=1` 启动。并排比较临时借用原生显示。A 固定当前像素和方向，B 是活动媒体，承接翻页、标记和播放事件。进入比较前检查队列实际下一项是否同目录本地照片。两边共享缩放和平移，按各自朝向和裁剪矩形投影。退出时恢复窗口原来的显示选择。
+
+1. `ui/events.rs` 通过既有后台执行器准备文件，`ui/native_photo.rs` 在读取文件头前、解码前后核对文件版本。除长度和修改时间外，还核对文件标识和变更时间。旧请求排队时被取消，已进入系统解码器的调用可能跑完，提交前需再核对代次。UI 不同步读文件。
+2. `MediaSourceState::NativePhoto` 持有当前媒体身份，不绑定 mpv 播放列表条目。旧条目的解码事件无法接管新图。`LocalOpen::SwitchPhotoBackend` 只重载当前文件，保留用户方向、镜像、缩放和隐私身份，避免重复记入历史。原生模式拒绝 mpv 截图和监视器 LUT。
+3. `platform/photo.rs` 在分配前预留解码预算，按实际行字节修正。单张最高 200 MiB，所有窗口共用 400 MiB。最后一个像素所有者释放后返还额度。这些数字约束解码表面和预留量，不包含系统解码器的工作区或 GPU 副本。`iris-app/src/catalog/photo_prefetch.rs` 另以 150 MiB 规划当前图及前后邻图，优先翻页方向。大图补充细节时先让邻图让出预算。隐私模式取消预取，清除邻图和参考图，保留的可见帧不能回填缓存。
+4. 首次原生请求的长边上限为 1024 像素。后续请求按物理显示比例和源图尺寸决定，长边最多 8192 像素。主视口在 macOS 始终采样原图，ImageIO 处理文件方向，`CALayer` 保留 `CGImage` 的色彩空间。Windows 对受支持的单帧 JPEG 和 PNG 使用 WIC。无内嵌色彩配置、解码后不超过 32 MiB 的透明静态 WebP 由内置解码器先预乘再缩放。DirectComposition 在渲染线程组合方向和位置。显示器 ICC 不可确认或不受支持时回退到 mpv。切换显示器和静帧期间都要重新检查。
+5. 打开文件夹时，先选出实际目标，再从读取文件头的同一文件句柄获取版本。缓存命中、解码前后和清晰度升级均复核版本，避免同名替换后复用旧表面的方向与像素。
+6. macOS 将遮住未就绪媒体的纯色层放在媒体表面上，与照片图层一起交给 Core Animation 管理。就绪时移除遮罩，避免 GPUI 的 Metal 浮层停留在旧帧时仍遮住照片。若最后一帧由 mpv 在遮罩下绘制，撤下遮罩时唤醒渲染线程重交当前帧。Windows 沿用 GPUI 视口背景。
+7. 应用报告的选中项、已提交项和解码就绪项各自有明确含义。实际呈现要靠[实窗像素检查](TESTING.md#照片实测脚本)确认。原图超出预算或只得到缩小的预览时，100% 仍表示视图的几何比例。
 
 ## 4. Windows 原生视频层
 
@@ -159,7 +199,7 @@ NSWindow contentView
 
 ### mpv render API 的 D3D11 事实（mpv 0.42，`/opt/homebrew/include/mpv/render_d3d11.h`）
 
-- 后端是 `MPV_RENDER_API_TYPE_D3D11`，参数是 `MPV_RENDER_PARAM_D3D11_INIT_PARAMS`（21）和 `MPV_RENDER_PARAM_D3D11_FBO`（22）。0.42 **没有**选择 gpu-next 的参数，OpenGL 和 D3D11 都只能用旧 `gpu` 渲染器，它不处理杜比视界映射（见 [DECISIONS.md](DECISIONS.md) 6.7）。不需要 ANGLE。
+- 后端是 `MPV_RENDER_API_TYPE_D3D11`，参数是 `MPV_RENDER_PARAM_D3D11_INIT_PARAMS`（21）和 `MPV_RENDER_PARAM_D3D11_FBO`（22）。0.42 **没有**选择 gpu-next 的参数，OpenGL 和 D3D11 都只能用旧 `gpu` 渲染器，它不处理杜比视界映射（见 [DECISIONS.md](DECISIONS.md) 6.8）。不需要 ANGLE。
 - mpv 用设备的 immediate context 渲染，**不恢复**设备上下文状态。
 - 用 `D3D11_CREATE_DEVICE_SINGLETHREADED` 创建的设备不支持 d3d11va 直接硬解（只能 copy-back）。
 
@@ -260,7 +300,7 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 
 ## 8. 调试控制管道
 
-`crates/iris/src/{debug.rs,ui/debug_cmd.rs,ui/window_manager.rs}`与 `crates/iris-app/src/model/debug.rs`：仅在 debug 或显式 `--features devtools` 构建中编译启用（普通 `--release` 构建彻底剥离），`IRIS_CONTROL` 由应用级 `WindowManager` 持有单条监听（`ControlPipe` 上限 1），指向本地流端点（macOS Unix socket、Windows `\\.\pipe\iris-...`）。除支持全局窗口管理指令 `windows`、`new-window [path]`、`focus-window <ix>`、`open-external <path>` 外，其余 `key`、`move`、`click`、`snap`、`resize`、`open`、`sidebar`、`filter`、`state`、`ui`、`ui_json`、`set_theme`、`set_chrome_style`、`get`、`mpv`、`sim_device_reset`、`plugin_dev_open`、`plugin_reload`、`quit` 均路由至当前 MRU 焦点窗口。客户端为 `scripts/control-client.py`（实窗外观与插件 UI 回归可由 `scripts/plugin-ui-harness.py` 驱动，插件热重载也可由 `scripts/iris-plugin.py open|reload` 调用）；回复保留在 stderr，运行日志另外走 `log`。
+`crates/iris/src/{debug.rs,ui/debug_cmd.rs,ui/window_manager.rs}`与 `crates/iris-app/src/model/debug.rs`：仅在 debug 或显式 `--features devtools` 构建中编译启用（普通 `--release` 构建彻底剥离），`IRIS_CONTROL` 由应用级 `WindowManager` 持有单条监听（`ControlPipe` 上限 1），指向本地流端点（macOS Unix socket、Windows `\\.\pipe\iris-...`）。除支持全局窗口管理指令 `windows`、`new-window [path]`、`focus-window <ix>`、`open-external <path>` 外，其余 `key`、`move`、`click`、`snap`、`resize`、`open`、`sidebar`、`filter`、`state`、`ui`、`ui_json`、`interaction`、`set_theme`、`set_chrome_style`、`get`、`mpv`、`sim_device_reset`、`plugin_dev_open`、`plugin_reload`、`quit` 均路由至当前 MRU 焦点窗口。客户端为 `scripts/control-client.py`（实窗外观与插件 UI 回归可由 `scripts/plugin-ui-harness.py` 驱动，插件热重载也可由 `scripts/iris-plugin.py open|reload` 调用）；回复保留在 stderr，运行日志另外走 `log`。
 
 - 合成鼠标事件必须在 GPUI update 之外发出：macOS 发送 NSEvent，Windows 发送原生窗口消息，均经 GPUI 正常命中测试。
 - `snap`：macOS 用 `CGWindowListCreateImage`；Windows 捕获窗口占据的可见桌面区域，不能用于被遮挡窗口的自动像素对比。

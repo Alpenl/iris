@@ -30,8 +30,10 @@ mod dialogs;
 mod events;
 mod info;
 mod kit;
+mod native_photo;
 mod nav;
 mod palette;
+mod photo_controls;
 mod plugin_ctrl;
 mod plugin_runtime;
 mod plugin_ui;
@@ -92,10 +94,15 @@ use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
 /// non-`pub`) with window-local focus handles, `VideoSurface`, overlays, and async executor tasks.
 pub(in crate::ui) struct WindowShell {
     pub(in crate::ui) window_id: u64,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pause_dispatches: u64,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    render_probe: Option<std::rc::Rc<std::cell::RefCell<debug_cmd::RenderProbe>>>,
     pub(in crate::ui) app: AppModel,
     window_handle: AnyWindowHandle,
     focus: FocusHandle,
     viewport: Viewport,
+    photos: native_photo::NativePhotos,
     catalog_ui: CatalogUiState,
     overlays: OverlayState,
     text_inputs: TextInputHub,
@@ -115,6 +122,16 @@ pub(in crate::ui) struct WindowShell {
 }
 
 impl WindowShell {
+    fn handle_root_key_up(
+        &mut self,
+        event: &gpui::KeyUpEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.end_photo_peek(Some(&event.keystroke.key), cx);
+        self.app.playback_mut().reset_speed_shortcut_ramp();
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new_shared(
         window_id: u64,
@@ -155,6 +172,15 @@ impl WindowShell {
         if let Some(mut reset_rx) = video_reset_rx {
             cx.spawn(async move |this, cx| {
                 while let Some(reset) = reset_rx.next().await {
+                    if reset.photo_failed {
+                        if this
+                            .update(cx, |this, cx| this.sync_native_photo(cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
                     let Ok((is_photo, load_gen)) = this.update(cx, |this, _| {
                         (
                             this.playback_view().kind() == Some(Kind::Photo),
@@ -226,7 +252,6 @@ impl WindowShell {
         window.on_window_should_close(cx, move |window, cx| {
             let _ = weak_for_close.update(cx, |this, cx| {
                 this.snapshot_window_state(window, cx);
-                this.clear_all_inline_svgs(Some(window), cx);
                 this.shutdown_with_persist(true);
             });
             WindowManager::on_window_closed(window_id, cx);
@@ -242,6 +267,10 @@ impl WindowShell {
                     let wid = this.window_id;
                     cx.defer(move |cx| WindowManager::on_window_activated(wid, cx));
                 } else {
+                    if platform::IS_MACOS {
+                        this.chrome.titlebar_hover = false;
+                    }
+                    this.end_photo_peek(None, cx);
                     this.app.playback_mut().reset_speed_shortcut_ramp();
                 }
                 this.sync_window_and_viewport(window, cx);
@@ -299,6 +328,11 @@ impl WindowShell {
                 while let Some(ev) = pinch_rx.next().await {
                     let ok = this.update(cx, |this, cx| {
                         let pt = Point::new(px(ev.position[0] as f32), px(ev.position[1] as f32));
+                        if this.playback_view().kind() == Some(Kind::Photo)
+                            && !this.photo_pinch_allowed(pt, cx)
+                        {
+                            return;
+                        }
                         if let Some(PointerCommand::Zoom(delta)) = input::resolve_pointer_input(
                             PointerInput::Pinch(ev.delta),
                             this.input_context(),
@@ -340,10 +374,15 @@ impl WindowShell {
 
         Self {
             window_id,
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            pause_dispatches: 0,
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            render_probe: None,
             app,
             window_handle,
             focus,
             viewport: Viewport::new(video),
+            photos: native_photo::NativePhotos::default(),
             catalog_ui: CatalogUiState::default(),
             overlays: OverlayState::default(),
             text_inputs,
@@ -586,19 +625,27 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn sync_viewport_effects(&mut self, cx: &mut Context<Self>) {
-        if self.playback_view().kind() == Some(Kind::Photo)
-            && self.image_geometry_ready()
-            && self.app.playback_mut().take_pending_photo_actual()
-        {
+        if self.playback_view().kind() == Some(Kind::Photo) && self.image_geometry_ready() {
             let (viewport, media) = self.image_geometry();
-            let scale = self.chrome.geometry.last_scale();
-            self.active_mut()
-                .image
-                .toggle_actual_size(viewport, media, scale);
-            let (zoom, pan) = (self.active().image.zoom, self.active().image.pan);
-            let _ = self.app.playback_mut().transform_view(zoom, pan);
-            self.notify_ui(cx);
+            let scale = self.photo_backing_scale();
+            let previous = self.active().image;
+            // Consume the preference even during a slideshow. Its next photo
+            // starts at fit so only an explicit user zoom holds the timer.
+            if self.app.playback_mut().take_pending_photo_actual()
+                && !self.catalog_ui.slideshow.is_active()
+                && self.photo_fits_window()
+            {
+                self.active_mut()
+                    .image
+                    .toggle_actual_size(viewport, media, scale);
+            } else {
+                self.active_mut()
+                    .image
+                    .sync_photo_viewport(viewport, media, scale);
+            }
+            self.apply_image_change(previous, cx);
         }
+        self.sync_native_photo(cx);
         let t = ThemeTokens::of(cx);
         let pres = self.shell_presentation();
         let inset = if pres.dock_floating && self.chrome.chrome_visible {
@@ -792,15 +839,38 @@ impl WindowShell {
         self.sync_viewport_effects(cx);
     }
 
-    /// Captures final window geometry/mode, drops per-window SVG textures, runs graceful
+    /// Captures final window geometry/mode, runs graceful
     /// shutdown, unregisters from `WindowManager`, and closes only this window.
     pub(super) fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.snapshot_window_state(window, cx);
-        self.clear_all_inline_svgs(Some(window), cx);
         self.shutdown_with_persist(true);
         let wid = self.window_id;
         cx.defer(move |cx| WindowManager::on_window_closed(wid, cx));
         window.remove_window();
+    }
+
+    fn install_preview_wake_task(
+        &mut self,
+        wake_rx: Option<futures::channel::mpsc::Receiver<()>>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(mut rx) = wake_rx {
+            let task = cx.spawn(async move |this, cx| {
+                while rx.next().await.is_some() {
+                    if this
+                        .update(cx, |this, cx| {
+                            if this.video_preview.drain_ready_events() {
+                                this.notify_ui(cx);
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            self.video_preview.set_wake_task(task);
+        }
     }
 
     pub(in crate::ui) fn cached_timeline_preview(
@@ -848,23 +918,7 @@ impl WindowShell {
             return;
         };
         let immediate = svc.request_hover(path, bucket);
-        if let Some(mut rx) = wake_rx {
-            let task = cx.spawn(async move |this, cx| {
-                while rx.next().await.is_some() {
-                    if this
-                        .update(cx, |this, cx| {
-                            if this.video_preview.drain_ready_events() {
-                                this.notify_ui(cx);
-                            }
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            });
-            self.video_preview.set_wake_task(task);
-        }
+        self.install_preview_wake_task(wake_rx, cx);
         if let Some(frame) = immediate
             && let Some(img) = state::preview_frame_to_render_image(frame)
         {
@@ -903,23 +957,7 @@ impl WindowShell {
                 svc.request_thumbnail(path);
             }
         }
-        if let Some(mut rx) = wake_rx {
-            let task = cx.spawn(async move |this, cx| {
-                while rx.next().await.is_some() {
-                    if this
-                        .update(cx, |this, cx| {
-                            if this.video_preview.drain_ready_events() {
-                                this.notify_ui(cx);
-                            }
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            });
-            self.video_preview.set_wake_task(task);
-        }
+        self.install_preview_wake_task(wake_rx, cx);
         let mut updated = false;
         for (path, frame) in ready_now {
             if let Some(img) = state::preview_frame_to_render_image(frame) {
@@ -943,7 +981,9 @@ impl WindowShell {
             platform::clear_os_recent_documents();
         }
         self.catalog_ui.store_flush.take();
+        self.photos.clear_history();
         self.video_preview.shutdown();
+        self.plugin_ui.inline_svgs.clear_all();
         let window_state_to_save =
             persist_settings.then(|| self.chrome.geometry.shutdown_snapshot());
         let sleep_preventer = &mut self.sleep_preventer;
@@ -971,9 +1011,11 @@ impl Drop for WindowShell {
 
 pub(crate) struct IrisWindow {
     model: Entity<WindowShell>,
+    presented_images: state::PresentedImages,
     last_window_title: String,
     last_window_dark: Option<bool>,
     last_macos_traffic_lights: Option<(bool, bool, f32, u64)>,
+    light_hover: titlebar::LightHover,
     drag_exit_watch: Option<Task<()>>,
     _appearance_subscription: Subscription,
 }
@@ -1025,9 +1067,11 @@ impl IrisWindow {
         });
         Self {
             model,
+            presented_images: state::PresentedImages::default(),
             last_window_title: "Iris".to_string(),
             last_window_dark: None,
             last_macos_traffic_lights: None,
+            light_hover: Default::default(),
             drag_exit_watch: None,
             _appearance_subscription: appearance_subscription,
         }
@@ -1150,6 +1194,38 @@ pub(super) fn fields_match_query_tokens(tokens: &[String], fields: &[&str]) -> b
 
 impl Render for IrisWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let shell = self.model.read(cx);
+        let retired = self.presented_images.take_retired(
+            &shell.video_preview,
+            &shell.catalog_ui.thumbs,
+            &shell.plugin_ui.inline_svgs,
+        );
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        if let Some(probe) = &shell.render_probe
+            && probe
+                .borrow_mut()
+                .sample(Instant::now(), self.presented_images.len(), retired.len())
+        {
+            window.request_animation_frame();
+        }
+        if !retired.is_empty() {
+            // Schedule from the replacement render. An eviction callback can
+            // run before GPUI has stopped replaying the previous scene.
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            let probe = shell.render_probe.clone();
+            window.on_next_frame(move |window, _| {
+                for image in retired {
+                    let result = window.drop_image(image);
+                    #[cfg(any(debug_assertions, feature = "devtools"))]
+                    if let Some(probe) = &probe {
+                        probe.borrow_mut().drop_result(result.is_ok());
+                    }
+                    if let Err(err) = result {
+                        log::warn!("could not retire image texture: {err:#}");
+                    }
+                }
+            });
+        }
         let live_vp = window.viewport_size();
         let live_vw = f32::from(live_vp.width);
         let live_vh = f32::from(live_vp.height);
@@ -1229,7 +1305,7 @@ impl Render for IrisWindow {
             platform::sync_window_appearance(window, is_dark);
             self.last_window_dark = Some(is_dark);
         }
-        if platform::IS_MACOS {
+        let pin_opacity = if platform::IS_MACOS {
             platform::sync_app_menus();
             let tb_h = f32::from(t.titlebar_h);
             let desired = (
@@ -1242,7 +1318,15 @@ impl Render for IrisWindow {
                 platform::sync_traffic_lights(window, show_traffic_lights, tb_h);
                 self.last_macos_traffic_lights = Some(desired);
             }
-        }
+            // The first move onto a hidden frameless titlebar mounts the controls.
+            // Sync after AppKit unhides its buttons, even without another mouse move.
+            let hoverable = show_traffic_lights
+                && !window.is_fullscreen()
+                && self.model.read(cx).chrome.titlebar_hover;
+            self.light_hover.update(window, hoverable)
+        } else {
+            0.
+        };
 
         let has_active_drag = cx.has_active_drag();
         if !has_active_drag {
@@ -1311,12 +1395,7 @@ impl Render for IrisWindow {
                 &self.model,
                 WindowShell::handle_root_key_down,
             ))
-            .on_key_up(model_listener(
-                &self.model,
-                |this, _: &gpui::KeyUpEvent, _, _| {
-                    this.app.playback_mut().reset_speed_shortcut_ramp();
-                },
-            ))
+            .on_key_up(model_listener(&self.model, WindowShell::handle_root_key_up))
             .on_any_mouse_down(model_listener(
                 &self.model,
                 |this, ev: &gpui::MouseDownEvent, window, cx| {
@@ -1381,7 +1460,13 @@ impl Render for IrisWindow {
                 .size(px(0.)),
             )
             .when(pres.docked_titlebar, |d| {
-                d.child(titlebar::render_titlebar(&self.model, false, window, cx))
+                d.child(titlebar::render_titlebar(
+                    &self.model,
+                    false,
+                    pin_opacity,
+                    window,
+                    cx,
+                ))
             })
             .child({
                 let sidebar = (!fullscreen && dir_open).then(|| {
@@ -1409,19 +1494,14 @@ impl Render for IrisWindow {
             // Layer 1.5: frameless overlay titlebar or Minimal-mode corner window controls
             // (always below anchored overlays & modals)
             .when(show_overlay_tb, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .occlude()
-                        .child(titlebar::render_titlebar(&self.model, true, window, cx)),
-                )
+                d.child(div().absolute().top_0().left_0().right_0().occlude().child(
+                    titlebar::render_titlebar(&self.model, true, pin_opacity, window, cx),
+                ))
             })
             .when(self.model.read(cx).show_minimal_window_controls(), |d| {
                 d.child(titlebar::render_minimal_window_controls(
                     &self.model,
+                    pin_opacity,
                     window,
                     cx,
                 ))

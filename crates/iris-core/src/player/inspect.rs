@@ -294,6 +294,21 @@ impl Session {
             .filter(|p| !crate::library::is_slow_network_path(p))
             .and_then(|p| std::fs::metadata(p).ok())
             .map_or(0, |m| m.len());
+        if self.is_native_photo() {
+            return MediaStats {
+                file_name,
+                file_size,
+                resolution: Some(self.source_pixel_size()),
+                photo_colour: self.machine.state.photo_colour,
+                photo_exif: self.machine.state.photo_exif.clone(),
+                file_format: path
+                    .and_then(Path::extension)
+                    .and_then(|ext| ext.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase(),
+                ..Default::default()
+            };
+        }
         let prop_str = |name: &str| self.mpv.get_property_string(name).unwrap_or_default();
         let prop_f64 = |name: &str| {
             self.mpv
@@ -334,6 +349,9 @@ impl Session {
 
     /// Refreshes only the live-changing playback metrics on an existing `MediaStats` snapshot.
     pub fn refresh_dynamic_stats(&self, stats: &mut MediaStats) {
+        if self.is_native_photo() {
+            return;
+        }
         let prop_f64 = |name: &str| {
             self.mpv
                 .get_property_f64(name)
@@ -523,6 +541,35 @@ mod tests {
         MediaStats, Session, TrackKind, VideoColorSummary, audio_devices_or_auto,
         parse_audio_device_list_json, parse_chapter_list_json, parse_track_list_json,
     };
+
+    #[test]
+    fn downscaled_photo_uses_oriented_source_pixels_only_after_the_surface_is_ready() {
+        let mut session = Session::new().unwrap();
+        session.machine.begin_load(
+            1,
+            MediaIdentity {
+                local_path: None,
+                uri: "file:///panorama.jpg".into(),
+                title: None,
+                private_identity: false,
+                kind: Kind::Photo,
+                photo: Some(crate::photo::Photo {
+                    size: Some((40000, 4000)),
+                    exif_orientation: Some(6),
+                    ..Default::default()
+                }),
+            },
+            false,
+            OpeningTransport::Local,
+            false,
+        );
+        assert_eq!(session.display_size(), (0, 0));
+        session.machine.state.video_size = (8200, 820);
+        assert_eq!(session.display_size(), (4000, 40000));
+        session.visual.extra_rotate = 90;
+        assert_eq!(session.display_size(), (40000, 4000));
+        assert_eq!(session.machine.state.video_size, (8200, 820));
+    }
 
     #[test]
     fn heif_resolution_and_mirrors_follow_display_axes() {

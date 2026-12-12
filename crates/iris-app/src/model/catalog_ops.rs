@@ -23,6 +23,14 @@ use crate::playback::{NowPlayingSnapshot, SessionPort};
 use crate::plugins::PluginBatchOutcome;
 use crate::workbench::WorkbenchDomainChanges;
 
+/// Replacing the renderer for the current photo must not replay history,
+/// queue selection, folder scanning results or plugin media-open side effects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalOpen {
+    Select,
+    SwitchPhotoBackend,
+}
+
 /// Outcome of committing an asynchronous local, multi-queue, or direct remote media open.
 #[derive(Debug)]
 pub enum MediaOpenCommit {
@@ -112,14 +120,16 @@ impl<S: SessionPort> AppModel<S> {
             .on_media_open_succeeded(self.workbench.settings.photo_default);
     }
 
-    pub fn begin_local_path_open(&mut self, path: &Path) -> (u64, Option<(PathBuf, ScanResult)>) {
-        self.plugins.clear_active_stream_meta();
-        let cached = self.catalog.cached_parent_scan(path);
-        let generation = self.playback.begin_local_load(Some(path.to_path_buf()));
-        (generation, cached)
+    pub(super) fn finish_local_media_open(&mut self, resume: f64) {
+        self.finish_media_open();
+        if !self.settings().privacy_mode {
+            self.playback.bind_folder_skip(resume, |folder| {
+                self.catalog.store().folder_skip(folder).ok()
+            });
+        }
     }
 
-    pub fn begin_local_batch_open(&mut self, first: Option<PathBuf>) -> u64 {
+    pub fn begin_local_open(&mut self, first: Option<PathBuf>) -> u64 {
         self.plugins.clear_active_stream_meta();
         self.playback.begin_local_load(first)
     }
@@ -229,6 +239,7 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn cycle_sort(&mut self) -> (Option<(SortBy, SortOrder)>, WorkbenchDomainChanges) {
+        self.photo_edits.cancel_advance();
         let cur_uri = self.playback.session().current_media_uri();
         let cur_local = self.playback.session().current();
         let is_local = self.catalog.active_source().is_local();
@@ -243,11 +254,17 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn set_filter(&mut self, filter: MediaFilter) {
+        if self.catalog.filter() != filter || self.catalog.photo_filter().active() {
+            self.photo_edits.cancel_advance();
+        }
         let cur_uri = self.playback.session().current_media_uri();
         self.catalog.set_filter(filter, cur_uri.as_ref());
     }
 
     pub fn set_search_query(&mut self, query: String) {
+        if self.catalog.search_query() != query {
+            self.photo_edits.cancel_advance();
+        }
         let cur_uri = self.playback.session().current_media_uri();
         self.catalog.set_search_query(query, cur_uri.as_ref());
     }
@@ -262,8 +279,8 @@ impl<S: SessionPort> AppModel<S> {
         query: String,
         now: Instant,
     ) -> Option<(bool, PluginBatchOutcome)> {
+        self.set_search_query(query);
         let cur_uri = self.playback.session().current_media_uri();
-        self.catalog.set_search_query(query, cur_uri.as_ref());
         let (started, mut out) =
             self.catalog
                 .submit_directory_search(&mut self.plugins, cur_uri.as_ref(), now)?;
@@ -272,6 +289,9 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn clear_directory_search(&mut self, now: Instant) -> Option<(bool, PluginBatchOutcome)> {
+        if !self.catalog.search_query().is_empty() {
+            self.photo_edits.cancel_advance();
+        }
         let cur_uri = self.playback.session().current_media_uri();
         let (started, mut out) =
             self.catalog
@@ -416,8 +436,13 @@ impl<S: SessionPort> AppModel<S> {
         self.catalog.reset_progress(uri);
     }
 
-    pub fn clear_recent(&mut self) {
-        self.catalog.clear_recent();
+    pub fn clear_recent(&mut self) -> std::io::Result<()> {
+        self.catalog.clear_recent()
+    }
+
+    /// Discard this window's pre-clear recent edits after a sibling committed the clear.
+    pub fn observe_recent_clear(&mut self) {
+        self.catalog.observe_recent_clear();
     }
 
     pub fn remove_recent(&mut self, uri: &MediaUri) -> bool {
@@ -452,7 +477,9 @@ impl<S: SessionPort> AppModel<S> {
         self.catalog.prepare_open_bookmark(bm)
     }
 
-    fn save_queue_if_allowed(&mut self) {
+    /// Saves current edits, including an explicit retry after a transient I/O error.
+    /// The UI reads the result via `CatalogController::queue_save_error`.
+    pub fn save_queue_if_allowed(&mut self) {
         let _ = self
             .catalog
             .save_queue_if_allowed(self.workbench.settings.privacy_mode);
@@ -581,10 +608,93 @@ impl<S: SessionPort> AppModel<S> {
         default_playlist_export_dir(self.catalog.local_dir().folder())
     }
 
+    /// Follow a pending selection only within the current album. Keep the
+    /// committed playback identity for annotations and for failed opens.
+    pub fn selected_photo_index(&self) -> Option<usize> {
+        let session = self.playback.session();
+        if session.kind() != Some(Kind::Photo)
+            || (!self.catalog.queue().is_empty()
+                && self
+                    .catalog
+                    .is_queue_active(session.current_media_uri().as_ref()))
+        {
+            return None;
+        }
+        if self.catalog.photo_filter().active()
+            && let Some(path) = self.playback.pending_path()
+            && let Some(index) = self.catalog.photo_index(path)
+        {
+            return Some(index);
+        }
+        let playing = self.catalog.filmstrip_index();
+        if self.catalog.photo_paths().get(playing)?.as_path() != session.current()? {
+            return None;
+        }
+        self.playback
+            .pending_path()
+            .and_then(|path| self.catalog.photo_index(path))
+            .or(Some(playing))
+    }
+
+    pub fn photo_filmstrip_available(&self) -> bool {
+        self.catalog.photo_paths().len() >= 2 && self.selected_photo_index().is_some()
+    }
+
     pub fn prioritized_filmstrip_window(&self) -> Vec<PathBuf> {
-        let is_photo = self.playback.session().kind() == Some(Kind::Photo);
+        self.catalog.prioritized_filmstrip_window(
+            self.selected_photo_index(),
+            self.workbench.settings.photo_filmstrip,
+        )
+    }
+
+    fn current_photo_uri(&self) -> Option<MediaUri> {
+        let session = self.playback.session();
+        if session.kind() != Some(Kind::Photo)
+            || (self.playback.pending_path().is_none() && self.has_media_load_pending())
+        {
+            return None;
+        }
+        self.playback
+            .pending_path()
+            .map(|path| MediaUri::Local(path.to_path_buf()))
+            .or_else(|| session.current_media_uri())
+    }
+
+    pub fn can_step_photo(&self, delta: isize) -> bool {
+        let Some(current) = self.current_photo_uri() else {
+            return false;
+        };
+        if self.catalog.is_queue_active(Some(&current)) {
+            return delta != 0 && self.catalog.has_other_queue_photo(&current);
+        }
+        if current.as_local_path().is_some()
+            && self.playback.pending_path().is_none()
+            && !self.catalog.photo_filter().active()
+        {
+            return delta != 0 && self.photo_filmstrip_available();
+        }
+        self.catalog.photo_step_target(&current, delta).is_some()
+    }
+
+    pub fn photo_step_target(&self, delta: isize) -> Option<StepAction> {
         self.catalog
-            .prioritized_filmstrip_window(is_photo, self.workbench.settings.photo_filmstrip)
+            .photo_step_target(&self.current_photo_uri()?, delta)
+    }
+
+    /// Compare pins pixels only within one local album. Ordinary navigation
+    /// can cross directories or invoke a plugin, even in a photo-only queue.
+    pub fn photo_compare_target(&self) -> Option<StepAction> {
+        let current = self.current_photo_uri()?;
+        let parent = current.as_local_path()?.parent()?;
+        let action = self.catalog.photo_step_target(&current, 1)?;
+        match &action {
+            StepAction::OpenMediaUri { uri, .. }
+                if *uri != current && uri.as_local_path()?.parent()? == parent =>
+            {
+                Some(action)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -593,27 +703,32 @@ impl AppModel<Session> {
         &mut self,
         generation: u64,
         prepared: Result<Prepared>,
+        intent: LocalOpen,
         now: Instant,
     ) -> MediaOpenCommit {
         if !self.playback.accept_prepared_load(generation) {
             return MediaOpenCommit::StaleGeneration;
         }
         let result = prepared.and_then(|prepared| {
+            if intent == LocalOpen::SwitchPhotoBackend {
+                self.playback.session_mut().switch_photo_backend(prepared)?;
+                self.playback
+                    .on_media_open_succeeded(self.workbench.settings.photo_default);
+                return Ok(());
+            }
             let resume = self
                 .catalog
                 .resume_for_local(self.workbench.settings.resume_playback, prepared.target());
             let dir = self.playback.session_mut().open(prepared, resume)?;
             self.catalog.install_local_directory(dir);
+            self.finish_local_media_open(resume);
             Ok(())
         });
         match result {
-            Ok(()) => {
-                self.finish_media_open();
-                MediaOpenCommit::Opened {
-                    queued_count: None,
-                    flush_idle_subtitles: self.playback.session().kind().is_none(),
-                }
-            }
+            Ok(()) => MediaOpenCommit::Opened {
+                queued_count: None,
+                flush_idle_subtitles: self.playback.session().kind().is_none(),
+            },
             Err(error) => {
                 let now_playing = self.playback.on_media_open_failed(now);
                 self.rebuild_directory_rows();
@@ -664,7 +779,7 @@ impl AppModel<Session> {
         {
             Ok(dir) => {
                 self.catalog.install_local_directory(dir);
-                self.finish_media_open();
+                self.finish_local_media_open(resume);
                 MediaOpenCommit::Opened {
                     queued_count: Some(count),
                     flush_idle_subtitles: false,

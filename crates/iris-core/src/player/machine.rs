@@ -73,7 +73,8 @@ pub(in crate::player) struct MediaIdentity {
     pub photo: Option<Photo>,
 }
 
-/// Transport owned while mpv is opening the file (`StartFile` .. `FileLoaded`).
+/// Transport owned until the current entry is ready. Local photos wait
+/// for the first playback restart, other media use file loaded.
 pub(in crate::player) enum OpeningTransport {
     Local,
     DirectRemote {
@@ -88,7 +89,7 @@ pub(in crate::player) enum OpeningTransport {
     },
 }
 
-/// Transport owned once `FileLoaded` has fired and initial tracks were dispatched.
+/// Transport owned once the entry is ready and initial tracks were dispatched.
 pub(in crate::player) enum LoadedTransport {
     Local,
     DirectRemote {
@@ -133,6 +134,11 @@ pub(in crate::player) enum MediaSourceState {
     Idle {
         eof_paused: bool,
     },
+    /// A local still owned by the window compositor. It has no mpv entry.
+    NativePhoto {
+        identity: MediaIdentity,
+        eof_paused: bool,
+    },
     Opening {
         entry_id: i64,
         identity: MediaIdentity,
@@ -167,6 +173,7 @@ impl MediaSourceState {
     pub fn eof_paused(&self) -> bool {
         match self {
             Self::Idle { eof_paused }
+            | Self::NativePhoto { eof_paused, .. }
             | Self::Opening { eof_paused, .. }
             | Self::Loaded { eof_paused, .. }
             | Self::Failed { eof_paused, .. } => *eof_paused,
@@ -176,6 +183,7 @@ impl MediaSourceState {
     pub fn set_eof_paused(&mut self, value: bool) {
         match self {
             Self::Idle { eof_paused }
+            | Self::NativePhoto { eof_paused, .. }
             | Self::Opening { eof_paused, .. }
             | Self::Loaded { eof_paused, .. }
             | Self::Failed { eof_paused, .. } => *eof_paused = value,
@@ -185,13 +193,14 @@ impl MediaSourceState {
     pub fn entry_id(&self) -> Option<i64> {
         match self {
             Self::Opening { entry_id, .. } | Self::Loaded { entry_id, .. } => Some(*entry_id),
-            Self::Idle { .. } | Self::Failed { .. } => None,
+            Self::Idle { .. } | Self::NativePhoto { .. } | Self::Failed { .. } => None,
         }
     }
 
     pub fn identity(&self) -> Option<&MediaIdentity> {
         match self {
             Self::Opening { identity, .. }
+            | Self::NativePhoto { identity, .. }
             | Self::Loaded { identity, .. }
             | Self::Failed { identity, .. } => Some(identity),
             Self::Idle { .. } => None,
@@ -201,6 +210,7 @@ impl MediaSourceState {
     pub fn identity_mut(&mut self) -> Option<&mut MediaIdentity> {
         match self {
             Self::Opening { identity, .. }
+            | Self::NativePhoto { identity, .. }
             | Self::Loaded { identity, .. }
             | Self::Failed { identity, .. } => Some(identity),
             Self::Idle { .. } => None,
@@ -401,6 +411,20 @@ impl PlayerMachine {
         self.source.identity().map(|id| id.kind)
     }
 
+    pub fn opening_local_photo(&self) -> bool {
+        matches!(
+            self.source,
+            MediaSourceState::Opening {
+                transport: OpeningTransport::Local,
+                ..
+            }
+        ) && self.kind() == Some(Kind::Photo)
+    }
+
+    pub fn known_eof(&self) -> bool {
+        self.source.eof_paused() || self.state.ended
+    }
+
     pub fn photo_meta(&self) -> Option<&Photo> {
         self.source.identity().and_then(|id| id.photo.as_ref())
     }
@@ -488,13 +512,7 @@ impl PlayerMachine {
             self.source.stop_active_transports();
         }
 
-        let photo_colour = identity
-            .photo
-            .as_ref()
-            .and_then(|p| p.colour)
-            .map(|c| c.display_name());
-        let photo_exif = identity.photo.as_ref().and_then(|p| p.exif.clone());
-
+        self.reset_media_state(&identity, is_live);
         self.source = MediaSourceState::Opening {
             entry_id,
             identity,
@@ -502,6 +520,31 @@ impl PlayerMachine {
             reattach_on_load: Vec::new(),
             eof_paused: false,
         };
+
+        let mut ops = Vec::new();
+        if unpause_after_eof {
+            self.state.paused = false;
+            ops.push(MpvOp::SetPropertyString {
+                name: "pause".into(),
+                value: "no".into(),
+            });
+        }
+        ops
+    }
+
+    pub fn show_native_photo(&mut self, identity: MediaIdentity, size: (u32, u32)) {
+        let eof_paused = self.known_eof();
+        self.reset_media_state(&identity, false);
+        self.source = MediaSourceState::NativePhoto {
+            identity,
+            eof_paused,
+        };
+        self.state.video_size = (size.0.into(), size.1.into());
+        self.state.loaded = true;
+    }
+
+    fn reset_media_state(&mut self, identity: &MediaIdentity, is_live: bool) {
+        let photo = identity.photo.as_ref();
         self.state.is_live = is_live;
         self.state.loop_file = !is_live && self.on_eof.is_loop_file();
         self.seekable = None;
@@ -509,8 +552,8 @@ impl PlayerMachine {
         self.state.ab_end = None;
         self.state.buffering = false;
         self.state.cache_duration = 0.;
-        self.state.photo_colour = photo_colour;
-        self.state.photo_exif = photo_exif;
+        self.state.photo_colour = photo.and_then(|p| p.colour).map(|c| c.display_name());
+        self.state.photo_exif = photo.and_then(|p| p.exif.clone());
         self.state.aspect = AspectMode::Original;
         self.state.hflip = false;
         self.state.vflip = false;
@@ -526,21 +569,11 @@ impl PlayerMachine {
         self.state.tracks.clear();
         self.state.chapters.clear();
         self.state.current_chapter = -1;
-
-        let mut ops = Vec::new();
-        if unpause_after_eof {
-            self.state.paused = false;
-            ops.push(MpvOp::SetPropertyString {
-                name: "pause".into(),
-                value: "no".into(),
-            });
-        }
-        ops
     }
 
     /// Transitions the state machine to [`MediaSourceState::Idle`] on explicit stop.
     pub fn transition_to_idle(&mut self, ended_now: bool) {
-        let eof_paused = ended_now || self.state.ended || self.source.eof_paused();
+        let eof_paused = ended_now || self.known_eof();
         self.source.stop_active_transports();
         self.source = MediaSourceState::Idle { eof_paused };
         self.state.ab_start = None;
@@ -648,6 +681,15 @@ impl PlayerMachine {
             } => MediaSourceState::Failed {
                 identity,
                 transport,
+                enhancements,
+                eof_paused,
+            },
+            MediaSourceState::NativePhoto {
+                identity,
+                eof_paused,
+            } => MediaSourceState::Failed {
+                identity,
+                transport: FailedTransport::Local,
                 enhancements,
                 eof_paused,
             },

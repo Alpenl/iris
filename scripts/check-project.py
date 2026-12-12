@@ -1,21 +1,33 @@
 #!/usr/bin/env python3
 """Fast, zero-network architectural & security invariant gates for Iris."""
+import argparse
 import ast
 from concurrent.futures import ThreadPoolExecutor
 import difflib
+from importlib import import_module
 import json
 import re
+import shlex
 import subprocess
 import threading
 from pathlib import Path
 import sys
 import tomllib
+import unittest
 
 sys.dont_write_bytecode = True
 if not __debug__:
     raise RuntimeError("Optimization (-O / PYTHONOPTIMIZE) disables project invariant gates")
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# Additional scripts/test_*.py modules run automatically. Losing an established
+# suite must not silently shrink the gate.
+REQUIRED_PYTHON_SUITES = {
+    "scripts/test_package.py",
+    "scripts/test_iris_plugin_cli.py",
+    "scripts/test_plugin_ui_harness.py",
+}
 
 
 def _require(condition: bool, message: str):
@@ -85,7 +97,7 @@ _BRACE_RE = re.compile(r"[{}]")
 _STDERR_LOCK = threading.Lock()
 
 
-def _strip_rust(rust_src: str, *, blank_literals: bool) -> str:
+def _strip_rust(rust_src: str, *, blank_literals: bool, keep: frozenset[str] = frozenset()) -> str:
     """Strip Rust // and nested /* ... */ comments, optionally blanking string/char literals."""
     out: list[str] = []
     append = out.append
@@ -143,7 +155,9 @@ def _strip_rust(rust_src: str, *, blank_literals: bool) -> str:
                     append('""' if blank_literals else rust_src[raw_start:])
                     break
                 end_pos = end + len(end_marker)
-                if blank_literals:
+                if keep and rust_src[start + 1:end] in keep:
+                    append(rust_src[start:end + 1])
+                elif blank_literals:
                     append('""')
                     nl = rust_src.count("\n", raw_start, end_pos)
                     if nl:
@@ -156,7 +170,9 @@ def _strip_rust(rust_src: str, *, blank_literals: bool) -> str:
                     append(rust_src[pos:start])
                 tm = tail_match(rust_src, start + 1)
                 end_pos = tm.end() if tm is not None else n
-                if blank_literals:
+                if keep and rust_src[start + 1:end_pos - 1] in keep:
+                    append(rust_src[start:end_pos])
+                elif blank_literals:
                     append('""')
                     nl = rust_src.count("\n", start, end_pos)
                     if nl:
@@ -205,7 +221,11 @@ _CFG_ITEM_DELIM_RE = re.compile(r"[{};]")
 
 def strip_cfg_test_items(sanitized_src: str) -> str:
     """Remove all `#[cfg(test)]`-annotated items/blocks from comment-and-literal-stripped Rust code."""
-    match = CFG_TEST_ATTR_RE.search(sanitized_src)
+    return _strip_cfg_items(sanitized_src, CFG_TEST_ATTR_RE)
+
+
+def _strip_cfg_items(sanitized_src: str, attr: re.Pattern) -> str:
+    match = attr.search(sanitized_src)
     if match is None:
         return sanitized_src
     chunks: list[str] = []
@@ -238,7 +258,7 @@ def strip_cfg_test_items(sanitized_src: str) -> str:
                 end = delim.start() + 1
                 break
         cursor = end
-        match = CFG_TEST_ATTR_RE.search(sanitized_src, cursor)
+        match = attr.search(sanitized_src, cursor)
     chunks.append(sanitized_src[cursor:])
     return "".join(chunks)
 
@@ -513,7 +533,7 @@ def check_thread_spawns(rel: Path, text: str, *, prod_code: str | None = None):
 
 
 def check_clippy_disallowed_configs(root: Path):
-    """Validate workspace and per-crate `clippy.toml` libmpv/Session boundary rules."""
+    """Keep the workspace lints and crate boundaries active."""
     root_cargo = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
     clippy_lints = root_cargo.get("workspace", {}).get("lints", {}).get("clippy", {})
     for lint in ("disallowed_methods", "disallowed_types"):
@@ -558,6 +578,20 @@ def check_clippy_disallowed_configs(root: Path):
             _require(required_type in types, f"{rel_toml} must disallow type `{required_type}`")
         for required_method in required_mpv_methods:
             _require(required_method in methods, f"{rel_toml} must disallow method `{required_method}`")
+
+    # Guard representative entry points. Clippy resolves the full per-crate
+    # policy by DefId, including methods with the same name on UI cache types.
+    ui = "crates/iris/clippy.toml"
+    methods = configured_section_paths(ui, "disallowed-methods")
+    for required in (
+        "iris_core::settings::Settings::load_checked", "iris_core::settings::Settings::save_to",
+        "iris_core::store::Store::load", "iris_core::store::Store::save",
+        "iris_core::store::QueueStore::sync_from_queue", "iris_core::store::AnnotationTarget::transact",
+        "iris_mpv::Mpv::get_property_string", "iris_mpv::Mpv::get_property_f64",
+        "iris_core::player::Session::audio_devices", "iris_core::player::Session::media_stats",
+        "iris_app::SessionPort::refresh_dynamic_stats", "iris_app::VideoAttachSlot::session",
+    ):
+        _require(required in methods, f"{ui} must disallow method `{required}`")
 
     core_paths = configured_paths("crates/iris-core/clippy.toml")
     _require(
@@ -619,25 +653,105 @@ def run_cargo_tree(extra_args: list[str], *, cwd: Path = ROOT) -> str:
     return online.stdout
 
 
+# Cargo's {p} prints the original package name even when a manifest renames the dependency.
+IRIS_APP_TREE_ARGS = [
+    "-p", "iris-app", "-e", "normal,build,dev", "--target", "all",
+    "--color", "never", "--charset", "ascii", "--format", "{p}",
+]
+
+
 def check_no_transitive_gpui(tree_output: str):
-    """Reject any transitive `gpui` dependency in `cargo tree -p iris-app -e normal,build,dev --target all`."""
-    hit = re.search(r"(?m)(?:^|\s)gpui\s+v[0-9]", tree_output)
-    _require(
-        hit is None,
-        f"iris-app transitive dependency graph must never contain `gpui`:\n{tree_output}",
-    )
+    """Reject GPUI and show the offending branch, including build and dev edges."""
+    path: list[str] = []
+    for line in tree_output.splitlines():
+        # Both Cargo charsets use four columns per level. Headers belong to
+        # the parent at that depth, and apply until its next dependency group.
+        item = line.lstrip(" |`-│├└─")
+        depth = (len(line) - len(item)) // 4
+        if item in ("[build-dependencies]", "[dev-dependencies]"):
+            if depth < len(path):
+                path[depth] = f"{path[depth].split()[0]} {item}"
+            continue
+        if not item:
+            continue
+        package = item.split(maxsplit=1)[0]
+        path[depth:] = [package]
+
+        # Keep the actual ban independent of the indentation used for diagnostics.
+        if re.search(r"(?:^|\s)gpui\s+v[0-9]", line):
+            detail = " -> ".join(path) if package == "gpui" else line.strip()
+            raise AssertionError(f"iris-app transitive dependency graph must never contain `gpui`: {detail}")
+
+
+CONTROL_CRATES = ("iris", "iris-core", "iris-app")
+
+
+def check_default_devtools(pkgs: dict):
+    """Follow default feature aliases and normal workspace dependencies, including renamed edges."""
+    active = {name: {"default"} for name in CONTROL_CRATES}
+    while True:
+        previous = {name: features.copy() for name, features in active.items()}
+        for name, enabled in previous.items():
+            pkg = pkgs[name]
+            edges = {item for feature in enabled for item in pkg["features"].get(feature, [])}
+            active[name].update(item for item in edges if "/" not in item and not item.startswith("dep:"))
+            for dep in pkg.get("dependencies", []):
+                if dep.get("kind") is not None or dep["name"] not in pkgs:
+                    continue
+                alias = dep.get("rename") or dep["name"]
+                if (dep.get("optional") and f"dep:{alias}" not in edges
+                        and not any(e.startswith(alias + "/") for e in edges)):
+                    continue
+                target = active.setdefault(dep["name"], set())
+                if dep.get("uses_default_features", True):
+                    target.add("default")
+                target.update(dep.get("features", []))
+                target.update(e.split("/", 1)[1] for e in edges if e.startswith((alias + "/", alias + "?/")))
+        if active == previous:
+            break
+    for name in CONTROL_CRATES:
+        _require("devtools" not in active[name], f"{name} enables devtools by default")
+
+
+# These are the actual edges of the private command channel. Keep the check
+# local to them, not every debug helper, render method or feature annotation.
+CONTROL_ENTRIES = {
+    "crates/iris/src/debug.rs": r"\b(?:control_channel|ControlPipe)\b",
+    "crates/iris/src/ui/mod.rs": r"\bmod\s+debug_cmd\b",
+    "crates/iris/src/ui/window_manager.rs": r"\b(?:control_channel|handle_debug_control_line)\b",
+    "crates/iris-core/src/player/mod.rs": r"\bfn\s+debug_(?:property|command)\b",
+    "crates/iris-app/src/model/debug.rs": r"\bfn\s+debug_mpv_(?:property|command)\b",
+}
+
+# Only strip predicates known to be false in a normal release. An extra
+# alternative in any(...) or an inverted predicate must not make the gate pass.
+_NON_RELEASE = r'(?:debug_assertions|test|feature\s*=\s*"devtools")'
+_DISABLED = rf"(?:{_NON_RELEASE}|any\s*\(\s*{_NON_RELEASE}(?:\s*,\s*{_NON_RELEASE})*\s*,?\s*\))"
+_DISABLED_CFG = re.compile(
+    rf"#\s*\[\s*cfg\s*\(\s*(?:{_DISABLED}|all\s*\(\s*{_DISABLED}\s*,[^\]]*\))\s*\)\s*\]"
+)
+
+
+def check_control_gate(rel: str, src: str):
+    code = _strip_rust(src, blank_literals=True, keep=frozenset(("devtools", "IRIS_CONTROL")))
+    # A file-level inner cfg applies to the entire module.
+    if code.lstrip().startswith("#!") and _DISABLED_CFG.match(code.lstrip().replace("#!", "#", 1)):
+        return
+    release = _strip_cfg_items(code, _DISABLED_CFG)
+    entry = CONTROL_ENTRIES.get(rel)
+    _require('"IRIS_CONTROL"' not in release and (not entry or not re.search(entry, release)),
+             f"{rel} missing devtools cfg gate on the release control path")
 
 
 def check_devtools_gates(pkgs: dict, root: Path):
-    """Reject `devtools` default features and missing `feature = \"devtools\"` source gates."""
-    for crate_name in ("iris", "iris-core", "iris-app"):
-        default_feats = pkgs[crate_name]["features"].get("default", [])
-        _require("devtools" not in default_feats, f"{crate_name} enables devtools by default: {default_feats}")
-    gated_rels = [
-        "crates/iris/src/debug.rs",
-        "crates/iris-core/src/player/mod.rs",
-        "crates/iris-app/src/model/debug.rs",
-    ]
+    check_default_devtools(pkgs)
+    # Line tables are harmless. Release debug assertions would switch on the
+    # same control code as the opt-in feature, even with an empty feature set.
+    release = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8")).get("profile", {}).get("release", {})
+    for name in CONTROL_CRATES:
+        override = release.get("package", {}).get(name, {})
+        _require(not override.get("debug-assertions", release.get("debug-assertions", False)),
+                 f"{name} enables debug assertions in the release profile")
     # Plugin dev-folder sideload is a runtime setting (DECISIONS 4.18), not a build
     # feature: iris-plugin-host must not grow a devtools feature again.
     if "iris-plugin-host" in pkgs:
@@ -646,12 +760,9 @@ def check_devtools_gates(pkgs: dict, root: Path):
             "iris-plugin-host must not define a devtools feature; gate dev sideload on "
             "Settings::plugin_developer_mode in iris-app",
         )
-    for gated_rel in gated_rels:
-        gated_file = root / gated_rel
-        _require(
-            gated_file.is_file() and 'feature = "devtools"' in gated_file.read_text(encoding="utf-8"),
-            f"{Path(gated_rel)} missing devtools cfg gate",
-        )
+    for rel in CONTROL_ENTRIES:
+        _require((root / rel).is_file(), f"{rel} missing devtools cfg gate")
+        check_control_gate(rel, (root / rel).read_text(encoding="utf-8"))
 
 
 def _rust_str_list(src: str, const_name: str) -> list[str]:
@@ -767,29 +878,60 @@ def check_bounded_json_in_sync(base_src: str, sdk_src: str, api_wire: str):
         _require(False, f"bounded JSON validators drifted between iris-base and iris-plugin-sdk:\n{diff}")
 
 
+def discover_python_unit_suites(root: Path) -> list[str]:
+    """Only direct test_*.py files are unit suites. test-*.py scripts drive external tools or UI."""
+    return sorted(
+        path.relative_to(root).as_posix()
+        for path in (root / "scripts").glob("test_*.py")
+        if path.is_file() and not path.is_symlink()
+    )
+
+
+def _run_selected_suite(unit_suite: str):
+    # Match python -m unittest scripts/test_name.py, including relative imports.
+    sys.path[0] = str(ROOT)
+    try:
+        module = import_module(f"scripts.{Path(unit_suite).stem}")
+        if Path(module.__file__).resolve() != ROOT / unit_suite:
+            raise ImportError(f"Expected {unit_suite}, imported {module.__file__}")
+        suite = unittest.defaultTestLoader.loadTestsFromModule(module)
+        # Python 3.11's unittest CLI exits successfully for an empty suite.
+        if not suite.countTestCases():
+            raise RuntimeError(f"No unittest cases found in {unit_suite}")
+        result = unittest.TextTestRunner().run(suite)
+    except SystemExit as exc:
+        raise RuntimeError(f"{unit_suite} exited before unittest finished") from exc
+    if not result.wasSuccessful():
+        raise SystemExit(1)
+
+
+def _rerun_command(command: list[str]) -> str:
+    return subprocess.list2cmdline(command) if sys.platform == "win32" else shlex.join(command)
+
+
 def run_python_unit_suite(unit_suite: str, *, cwd: Path = ROOT):
-    """Run a Python unittest module, emitting captured output to stderr on failure."""
+    """Run one suite in isolation and keep each process's output together."""
+    command = [sys.executable, "-B", "scripts/check-project.py", "--python-unit-suite", unit_suite]
     completed = subprocess.run(
-        [sys.executable, "-B", "-m", "unittest", unit_suite],
+        command,
         cwd=cwd,
         check=False,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        errors="backslashreplace",
     )
-    if completed.returncode != 0:
+    stream = sys.stderr if completed.returncode else sys.stdout
+    status = f" failed (exit={completed.returncode})" if completed.returncode else ""
+    with _STDERR_LOCK:
+        print(f"=== {unit_suite}{status} ===", file=stream)
+        print(f"Rerun: {_rerun_command(command)}", file=stream)
         if completed.stdout:
-            with _STDERR_LOCK:
-                sys.stderr.write(f"=== {unit_suite} failed (exit={completed.returncode}) ===\n")
-                sys.stderr.write(completed.stdout)
-                if not completed.stdout.endswith("\n"):
-                    sys.stderr.write("\n")
-                sys.stderr.flush()
-        raise subprocess.CalledProcessError(
-            completed.returncode,
-            completed.args,
-            output=completed.stdout,
-        )
+            stream.write(completed.stdout)
+            if not completed.stdout.endswith("\n"):
+                stream.write("\n")
+        stream.flush()
+    completed.check_returncode()
 
 
 def _run_cargo_metadata(cwd: Path) -> dict:
@@ -832,9 +974,29 @@ def _check_official_plugins_bundle(cwd: Path):
 
 
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] == "--future-incompat-report":
-        check_future_incompatibilities(Path(sys.argv[2]))
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--future-incompat-report", metavar="PATH", help="Only check the Cargo report")
+    mode.add_argument("--python-unit-suite", metavar="FILE", help="Only run one scripts/test_*.py suite")
+    args = parser.parse_args()
+    if args.future_incompat_report is not None:
+        if not args.future_incompat_report.strip():
+            parser.error("--future-incompat-report requires a path")
+        check_future_incompatibilities(Path(args.future_incompat_report))
         return
+
+    unit_suites = discover_python_unit_suites(ROOT)
+    if args.python_unit_suite is not None:
+        if args.python_unit_suite not in unit_suites:
+            parser.error("--python-unit-suite requires an existing scripts/test_*.py file")
+        _run_selected_suite(args.python_unit_suite)
+        return
+
+    print("Discovered Python unit suites: " + (", ".join(unit_suites) or "(none)"), flush=True)
+    missing = sorted(REQUIRED_PYTHON_SUITES.difference(unit_suites))
+    if missing:
+        rerun = _rerun_command([sys.executable, "-B", "scripts/check-project.py"])
+        raise SystemExit(f"Missing required Python unit suites: {', '.join(missing)}\nRerun: {rerun}")
 
     raw_cache: dict[Path, str] = {}
     comments_cache: dict[Path, str] = {}
@@ -869,20 +1031,14 @@ def main():
             prod_cache[path] = text
         return text
 
-    unit_suites = (
-        "scripts/test_package.py",
-        "scripts/test_iris_plugin_cli.py",
-        "scripts/test_plugin_ui_harness.py",
-    )
-
     # Pre-warm rustup serially so concurrent `cargo metadata` and `cargo tree` never race on rust-toolchain.toml.
     subprocess.run(["cargo", "--version"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
 
     with ThreadPoolExecutor(max_workers=6) as pool:
-        suite_futs = [pool.submit(run_python_unit_suite, suite, cwd=ROOT) for suite in unit_suites]
         metadata_fut = pool.submit(_run_cargo_metadata, ROOT)
-        tree_fut = pool.submit(run_cargo_tree, ["-p", "iris-app", "-e", "normal,build,dev", "--target", "all"])
+        tree_fut = pool.submit(run_cargo_tree, IRIS_APP_TREE_ARGS)
         official_fut = pool.submit(_check_official_plugins_bundle, ROOT)
+        suite_futs = [pool.submit(run_python_unit_suite, suite, cwd=ROOT) for suite in unit_suites]
 
         # 1. Python syntax across scripts/ and examples/
         for directory in ("scripts", "examples"):
@@ -905,6 +1061,9 @@ def main():
                 for path in sorted(subdir.rglob("*.rs")):
                     rel = path.relative_to(ROOT)
                     posix = rel.as_posix()
+                    if (posix.startswith("crates/iris/src/") and posix not in CONTROL_ENTRIES
+                            and "IRIS_CONTROL" in read_raw(path) and not is_standalone_test_file(path, rel)):
+                        check_control_gate(posix, read_raw(path))
                     if any(posix == prefix or posix.startswith(prefix) for prefix in DISALLOWED_LINT_EXEMPT_PREFIXES):
                         continue
                     check_disallowed_lint_suppressions(rel, read_raw(path), sanitized=read_no_literals(path))
@@ -1231,8 +1390,14 @@ def main():
         # 8. Collect background verification gates
         check_no_transitive_gpui(tree_fut.result())
         official_fut.result()
-        for fut in suite_futs:
-            fut.result()
+        failed = []
+        for suite, fut in zip(unit_suites, suite_futs):
+            try:
+                fut.result()
+            except subprocess.CalledProcessError:
+                failed.append(suite)
+        if failed:
+            raise SystemExit(f"Failed Python unit suites: {', '.join(failed)}")
 
     print(
         "All checks passed: Python syntax, libmpv/clippy boundary, devtools gate, "

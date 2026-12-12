@@ -20,20 +20,52 @@ fn poll(session: &mut WindowSession) -> PollReport {
     report
 }
 
+/// Host readiness can precede WebDAV's asynchronous read of the server list.
+/// Only an open add dialog acknowledges that the guest can accept a submission.
+pub(super) fn open_add_dialog(session: &mut WindowSession) -> String {
+    let mut opening = false;
+    wait(|| {
+        let report = poll(session);
+        if let Some((plugin, modal)) = session.active_modal() {
+            assert_eq!((plugin, modal.id.as_str()), ("iris.webdav", "webdav.add"));
+            return true;
+        }
+        for action in report.actions {
+            if let ActionKind::ShowToast { message } = action.kind {
+                // A still-loading response consumes the open command. Never
+                // repeat a submit, or queue a second command while one is pending.
+                assert!(
+                    opening && message.contains("还在读取"),
+                    "unexpected toast: {message}"
+                );
+                opening = false;
+            }
+        }
+        if !opening && session.is_synced("iris.webdav") && session.is_ready("iris.webdav") {
+            let sent = session.send_to(
+                "iris.webdav",
+                HostEvent::Command {
+                    id: "add_server".into(),
+                    snapshot: None,
+                },
+            );
+            assert!(
+                sent.notices.is_empty(),
+                "could not open the WebDAV add dialog"
+            );
+            opening = true;
+        }
+        false
+    });
+    session.active_modal().unwrap().1.id.clone()
+}
+
 #[test]
 #[ignore = "build official packages with scripts/test-plugin-v2-official.py"]
 fn official_webdav_long_named_connection_can_be_saved_and_edited() {
     let fixture = Fixture::load("IRIS_V2_WEBDAV_PACKAGE");
     let mut session = fixture.open_window();
-    wait(|| {
-        let ready = session.is_ready("iris.webdav");
-        poll(&mut session);
-        ready
-            && session
-                .list()
-                .iter()
-                .any(|p| p.id == "iris.webdav" && p.status == PluginStatus::Ready)
-    });
+    let id = open_add_dialog(&mut session);
     let name = "abcdefghijklmnopqrstuvwxyz123456";
     let mut values = BTreeMap::from([
         ("name".into(), name.into()),
@@ -45,7 +77,7 @@ fn official_webdav_long_named_connection_can_be_saved_and_edited() {
     let sent = session.send_to(
         "iris.webdav",
         HostEvent::ModalSubmit {
-            id: "webdav.add".into(),
+            id,
             values: values.clone(),
         },
     );

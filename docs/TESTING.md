@@ -10,11 +10,95 @@ python3 scripts/check-project.py           # 仓库约束：Python 单测、clip
 cargo deny --locked check         # RustSec、许可证、依赖选型和来源检查
 ```
 
-libmpv 可通过 `MPV_LIB_DIR` 指定。Windows x64 MSVC 默认查找工作区 `target/deps/mpv/mpv.lib`。验证自建 SDK 时，把 `prefix/lib` 设为 `MPV_LIB_DIR`，并将 `prefix/bin` 加入 `PATH`。Windows 与 macOS 的 PR 检查均执行 `cargo test --locked --workspace`。
+libmpv 可通过 `MPV_LIB_DIR` 指定。Windows x64 MSVC 默认查找工作区 `target/deps/mpv/mpv.lib`。验证自建 SDK 时，把 `prefix/lib` 设为 `MPV_LIB_DIR`，并将 `prefix/bin` 加入 `PATH`。
 
 发行工作流在编译作业运行 `package.py --prepare-only`。签名作业在独立 runner 接收产物，导入签名凭据后运行 `package.py --resume --package-only`。用同一输出目录和参数可继续已完成准备的打包任务。默认将许可和对应源码作为发行附件；本地流程可通过 `--mode local` 运行。
 
 播放列表探测耗时可用 `RUST_LOG=iris_core::player::relay=debug` 查看；仅在探测完成（成功或失败）后输出，跳过探测时不输出。
+
+## 提交前如何确认检查范围
+
+日常入口见[本地开发与验收](DEVELOPMENT.md)。`scripts/dev.py check --dry-run` 列出将执行的命令，`scripts/dev.py report` 将本次测试证据与历史记录分开列出。性能采样和版本比较见[性能测量](PERFORMANCE.md)。
+
+在仓库根目录使用 Python 3.12，与 Checks 一致。前两条命令只预览选测，第三条执行仓库检查。
+
+```bash
+python3 -B scripts/ci-changes.py --local
+python3 -B scripts/ci-changes.py --base origin/main --head HEAD
+python3 -B scripts/check-project.py
+```
+
+`--local` 合并已暂存、未暂存和未被 Git 忽略的新文件。即使工作区撤回了某项暂存改动，预览仍会包含它。`--base` 直接比较两棵已提交的树，省略 `--head` 时使用 HEAD。PR 运行同一个脚本，比较合并结果与第一父提交。基线不同可能导致本地与 PR 范围不同。重命名同时考虑旧路径和新路径。
+
+| 选测结果 | Checks 在 PR 上执行的工作 |
+|---|---|
+| `docs_only=true` | 普通根目录或 `docs/` Markdown，跳过平台构建与测试 |
+| `scripts_only=true` | 核对内嵌插件，在 macOS ARM 和 Windows 跑仓库检查与 Python 测试。两份 README、`docs/DECISIONS.md`、`CHANGELOG.md` 和验收表所在的 `docs/TESTING.md`、`docs/PLUGIN_V2_ARCHITECTURE.md` 也走这条路径 |
+| 两项均为 `false` | macOS ARM 和 Windows 跑工作区测试、插件专项及构建检查。Intel Mac 的原生运行时验证在主线和其他非 PR 运行中执行 |
+
+`official_plugins_changed=true` 表示需要重建官方包。非 PR 事件、空差异、缺少父提交或无法解析构建输入时，默认执行全量检查和官方重建。改选测规则时，在 [test_ci_changes.py](../scripts/test_ci_changes.py) 补上应触发和应跳过的场景。PR 预览不能替代发版所需的主线 Checks。
+
+### 新增或复跑 Python 测试
+
+将离线 `unittest` 文件直接放在 `scripts/test_*.py`。仓库检查逐文件启动独立进程，汇总失败，并为每个文件打印单独复跑命令。空模块、导入失败和导入时提前退出都会导致失败。平台条件跳过的测试单独计数。需要窗口、设备、媒体工具或编译夹具的 `test-*.py` 由专项入口运行。
+
+```bash
+python3 -B scripts/check-project.py --python-unit-suite scripts/test_ci_changes.py
+```
+
+### 核对默认跳过的 Rust 用例
+
+```bash
+python3 -B scripts/run-plugin-v2-ci.py --list-ignored
+IRIS_V2_REUSE_WORKSPACE_TESTS=1 python3 -B scripts/run-plugin-v2-ci.py
+```
+
+第一条用 Cargo 编译当前平台的测试目标并读取清单，不执行测试。第二条是完整专项检查，需要 Rust 的 `wasm32-unknown-unknown` 目标、固定版本 Zig 和[官方包构建环境](../scripts/build-official-plugins.py)。CI 可以传入已验证的官方包和预编译 Wasm 夹具。直接运行脚本的默认模式仅跑独立专项和宿主自检，不核对整个工作区。
+
+完整模式按 Cargo 包名、测试目标、用例名，把 `#[ignore]` 清单与实际通过的用例核对。新增忽略用例时，优先让相应专项真正执行它。只有确实依赖额外环境或耗时较长的检查，才在 [MANUAL_TESTS](../scripts/run-plugin-v2-ci.py) 逐项登记并说明运行方法。筛选结果为空、只跑了部分忽略用例且没有对应说明，都会失败。宿主自检和打包检查还会逐一核对实际加载插件的内容摘要。
+
+成功后查看 `target/v2-ci/ignored-tests.json` 和 `target/v2-ci/jit-smoke.json`。前者的 `suite` 表示已执行通过，`manual` 表示这次专项未执行。Actions 摘要也列出手动项。当前的额外验证可按需运行。
+
+```bash
+python3 -B scripts/test-plugin-v2-playback.py --ffmpeg "$(command -v ffmpeg)"
+python3 -B scripts/test-plugin-v2-transport.py --ffmpeg "$(command -v ffmpeg)" --ffprobe "$(command -v ffprobe)"
+cargo test --locked -p iris-core --lib loopback_relay_synthetic_throughput_baseline -- --ignored --nocapture
+cargo test --locked -p iris-plugin-host --lib loopback_relay_synthetic_throughput_baseline -- --ignored --nocapture
+cargo test --locked -p iris-plugin-host --lib compare_pulley64_vs_cranelift_dispatch_and_plugins -- --ignored --nocapture
+```
+
+前两项需要含 libx264 的 FFmpeg，分别验证本机 HLS 解码与跳转、十分钟 4K 样本回环传输。传输测试不验证解码、显示或公网播放。结果写到 `target/v2-contracts/` 下的 `adaptive-receipt.json` 与 `transport-receipt.json`。只有本次命令成功且对应记录的 `exit_code` 为零，才计为通过。
+
+## 备份中断与目录跳过
+
+```bash
+cargo test --locked -p iris-app --lib workbench::backup::
+cargo test --locked -p iris-plugin-host --lib official::migration::
+python3 -B scripts/dev.py test playback
+cargo build --locked -p iris --features iris/devtools
+python3 -B scripts/test-folder-skips.py --bin target/debug/iris
+```
+
+备份测试在临时配置目录中启动独立子进程，分别在替换各个文件之后直接退出，再用新进程启动。检查原文件字节、原先不存在的文件、隐私设置、未完成恢复的写保护和外部编辑。磁盘满和权限故障通过注入模拟。锁竞争使用实际文件锁，Windows 另测禁止共享删除的占用句柄。不要在个人配置目录里制造故障。
+
+实窗脚本需要可见桌面及带 libx264 的 FFmpeg，Windows 路径为 `target/debug/iris.exe`。脚本在独立配置里生成本地视频并检查实际播放时间、后端 EOF 和暂停状态。核对用户回拉、手动跳进片尾、子目录和隐私模式，并对照媒体文件清单和哈希。结果与运行信息分别写入 `target/v2-contracts/folder-skips.json` 和同名 `.evidence.json`。手动补测时，在设置 → 播放 → 视频修改秒数，确认其他窗口同步、重启保留、清除后不再跳过。
+
+## 发行包与旧客户端
+
+以下命令只读访问已有发行版。使用含发布标签和完整历史的签出、Python 3.12、Cargo、GitHub CLI 和支持 Ed25519 的 OpenSSL。macOS 可用 `--openssl "$(brew --prefix openssl@3)/bin/openssl"` 指定程序。公开附件审计会逐个下载整个发行版，注意流量。
+
+```bash
+python3 -B scripts/release/publish_release.py audit --repo Alpenl/iris \
+  --version 0.0.35 --sha "$(git rev-parse 'v0.0.35^{commit}')"
+python3 -B scripts/release/verify_upgrade.py replay --repo Alpenl/iris \
+  --from-version 0.0.34 --version 0.0.35
+```
+
+- `audit` 对照标签、发布说明、签名清单和 GitHub 附件清单，匿名下载核对长度和 SHA-256。三个完整 ZIP 内的源码摘要也必须对应同版本附件。
+- `replay` 在临时目录里编译前一标签中的更新器，验证两个签名清单、四种安装类型的选包和所有已声明的增量。对照完整包核对重建后的路径、内容、删除清单和 Mac 可执行位。Windows 安装版另测安装目录不可用时选择完整安装程序。此项不替换本机应用。
+- 打包作业分别挂载只读 DMG、在干净的 Windows runner 静默安装并卸载。要求实际安装目录与对应 ZIP 相符，Windows 只排除安装器生成的 `unins000.exe` 和 `unins000.dat`。核对源码附件摘要、媒体锁及 Iris 源码内容。
+- 选择 `mode=local`、`publish_release=false` 时，工作流回放最近两个签名发行版。候选包只执行本机打包检查，不签署新的更新清单。正式发布会把旧客户端校验放在签署候选清单之后、发布之前。旧版本或基础包不可用时停止。
+- 重试发布时已存在的附件必须与本次暂存结果一致。草稿绑定整套附件摘要，公开版本必须已有可验证的清单和签名，才能补传有证据的缺项。内容冲突时保留原件，禁止以同一版本替换不同内容。
 
 ## 测试素材
 
@@ -27,19 +111,77 @@ libmpv 可通过 `MPV_LIB_DIR` 指定。Windows x64 MSVC 默认查找工作区 `
 
 ## 照片实测脚本
 
+### 分开验证状态与画面
+
+`python3 -B scripts/dev.py test photo` 测试无桌面的核心与应用逻辑。能编译 GPUI 时加 `--workspace`，一并运行窗口和平台模块的单元测试。PR 的照片专项在这一层运行。通过这些检查仍需实窗验证，特别是同尺寸翻图、色彩和缩放。
+
+实窗测试使用同一干净提交构建的开发版和独立配置。请在有 Pillow 的 Python 环境、可见且不受打扰的图形桌面运行。Windows 的截图会采集屏幕矩形，请仅在隔离桌面给 `test photo --desktop` 加 `--allow-desktop-capture`。不要在屏幕上放私人信息。要测 release 优化的开发版，构建和实窗命令都加 `--release`，保留 `iris/devtools`。
+
+```bash
+cargo build --locked -p iris --features iris/devtools
+python3 -B scripts/dev.py test photo --desktop
+python3 -B scripts/dev.py report --require-pipeline --require-detail --require-culling
+```
+
+即使某一组失败，命令也会继续运行后面的组，最后汇总失败项并返回非零。每组在 `target/v2-contracts/` 写入独立记录。`report` 会复核提交、二进制、素材摘要和观测值。
+
+| 组 | 实际检查 |
+|---|---|
+| `pipeline` | 在默认 mpv 和实验性原生路径核对目标像素、快速反向翻页、同名替换、访问中断、隐私与多窗口行为。macOS 还检查隐藏期间换图和重新显示。 |
+| `detail` | 将 4096 × 3072 测试图从适应窗口切到 1:1。核对中心单像素交替条纹和四处定位色块，避免把预览放大当成原图。 |
+| `culling` | 核对筛选、自动前进、撤销与重做，包含另一窗口改写标记和隐私模式。 |
+
+手动触发 GitHub Actions 的 `Checks` 时，勾选 `photo_desktop` 会在各宿主上先独立探测图形能力。已知缺少必要图形支持的机器在 `photo-desktop-environment.json` 中记为 `blocked`，不会获得实窗通过记录。具备条件时运行以上三组并严格复核。Windows 还会用固定版本和 SHA-256 的 Pillow 生成下节的可移植图册，逐项检查实窗像素，要求 `photo-matrix` 通过。该图册不含 HEIC 和带 ICC 的色块。检查工作流摘要和各架构的 `iris-photo-*` 附件，区分硬件阻塞、测试失败和实际通过。CI 不上传截图或原始日志。
+
+### 可复现的照片图册
+
+完整图册需 macOS 的 Swift、ImageIO、Display P3 和 Adobe RGB 系统描述文件。Pillow 需支持 JPEG、TIFF、WebP、AVIF 和 LittleCMS。选择新的输出目录，生成器拒绝覆盖已有证据。
+
+```bash
+python3 -B scripts/photo_matrix.py generate target/photo-cases
+python3 -B scripts/photo_matrix.py verify target/photo-cases
+python3 -B scripts/dev.py test photo --desktop --matrix target/photo-cases
+python3 -B scripts/dev.py report --require-matrix
+```
+
+生成与复核会检查素材和清单的一致性。实窗再核对 EXIF 八种方向、旋转与镜像、ICC、透明和半透明合成、灰度与 CMYK、巨幅长图、48 MP、特殊文件名，以及打开损坏或不存在的文件之后的画面和恢复。报告分别计数原生展示和 mpv 回退。元数据损坏样本与无法解码的文件分开验证。若需要保留抽样截图，可直接运行 `scripts/test-photo-matrix.py --bin target/debug/iris --matrix target/photo-cases --screenshots target/photo-shots`。仅当截图无色彩标签且已确定显示器配置时，才为该脚本指定 `--display-profile`。
+
+在其他系统用 `generate --portable` 省略 HEIC 和带 ICC 的色块。区分大小写的卷会多测仅大小写不同的同名文件。报告标出实际图册范围，缺少的样本不算通过。翻页时间和细节时间见[测量方法](PERFORMANCE.md#照片翻页与原图细节)。
+
+### 混合媒体与幻灯片
+
+安装 FFmpeg 后给 `test photo --desktop` 加 `--mixed-media`，也可以与 `--matrix` 合用。用 `report --require-photo` 要求 `mode` 这组通过。
+
+脚本使用独立配置和临时图册，连续发出 `4` 和 `→`，等下一张打开后再查原图的评分。回到原图清除评分，原有色标和时间标记都要保留。用另一个隐私配置重新打开同一张照片，对照详情面板高度，确认评分被拒绝且标记文件逐字节不变。另测缩略图条、菜单、窗口大小、混合媒体翻页和幻灯片。
+
+图册里有三张尺寸相同、四角色块排列不同的 3600 × 2400 图片。脚本核对首次显示、评分翻页、返回原图、幻灯片停止后连按 `→ → ←` 的实际窗口截图。报告保留每帧左上、右上、左下、右下的 RGB 读数，复核时会拒绝黑屏、错位和上一帧残影。截图只在临时配置目录中使用。
+
+幻灯片开始 1 秒后手动回到上一张，核对自动翻页仍跳过视频。`manual_to_next_ms` 从手动按键计到观测到下一条路径，短于默认 5 秒即可判定过早翻页。`ready_to_next_ms` 从观测到就绪开始计时，受轮询和解码影响。精确的剩余时间和旧计时器失效由 `SlideshowState` 单测用固定时间点验证。
+
+报告由 mpv 输出表面、原图尺寸和缩放值反算像素比例。双击点偏离两个中心轴，记录视口、点击坐标及平移量，逐轴复算双击前后指针下的源像素，误差不得超过 1 个源像素。32 × 32 图标和 400 × 40000 长图都要达到 1:1。长图会额外检查降采样后的输出宽高，避免误读上一张图的尺寸。
+
+`target/v2-contracts/photo-mode.json` 记录观测值。同名 `.evidence.json` 记录提交、宿主与素材摘要。用 `report` 查看该项是否有效。需要验证 EXIF 方向、HEIC、色彩和翻页延迟时再运行下面的专项脚本。
+
 `scripts/photo-harness.py` 启动独立的 Iris 测试实例，使用私有 Unix socket 或 Windows 命名管道，并通过 `IRIS_SETTINGS`、`IRIS_LOG_DIR` 隔离设置和日志。它把窗口调成 1440×900，通过 `open` / `get` / `state` / `snap` / `key` 驱动测试。运行中不要操作测试窗口。
 
 ```bash
 cargo build --release --features devtools
 scripts/make-photo-test-media.sh
-python3 scripts/photo-harness.py out/ exif heic icc huge flip
+python3 scripts/photo-harness.py out/ exif heic icc huge flip ui-flip
 python3 scripts/icc-report.py out/
 ```
 
-- 测试项：`probe`（冒烟）、`exif`、`heic`、`icc`、`huge`、`flip`，可任选几个。
+- 测试项可以单独运行。使用 `probe` 核对首张照片的尺寸、方向和画面色块，保存截图与媒体属性。
+- `python3 -B scripts/photo-harness.py --bin target/debug/iris out/ transforms` 只需启用 WebP 的 Pillow 和可截图的桌面，跳过上面的素材生成步骤。它为 JPEG、PNG、WebP、TIFF 各生成 8 种 EXIF 方向，逐次核对开图、翻转、旋转后的四个角及输出角度。只看一个角无法区分部分旋转和镜像。
+- `exif` 校验 JPEG 方向 1、3、6、8 和 HEIC 方向 6。等待滤镜输出角度和截图的四个象限同时符合测试图案，黑屏、上一张残影或错误方向会使检查失败。安装 Pillow 可加快截图解码。
+- `heic` 用小图和 48 MP 分块图核对窗口尺寸与画面色块。切换到大图时，上一张残留的色块读数不能作为成功证据。
 - 输出：`out/results.json`（每次运行追加一行 JSON）、`out/<测试>-<文件>.png` 截图、`out/iris-stderr.log`。
 - `--bin PATH` 可以换一个二进制，用来对比改动前后（例如先把旧版复制出来）。
-- 翻页延迟的计时截止到 mpv 报出新文件的 `video-params` 为止，不含大纹理上传和上屏，真实延迟只会更长。
+- `huge` 按图像在留黑边视口内的位置采样，核对灰底、网格及右下角红块。`icc` 在同色样本间插入不同色块，避免把旧画面当作新结果。精确对色前还会核对源图及截图的 SHA-256。
+- `flip` 要求每种格式的 20 个文件齐全。首帧、19 次单步、回退和连按 10 次后的路径及尺寸都要匹配。翻页计时截止到 mpv 报出目标文件的 `video-params`，不含纹理上传和上屏。
+- `ui-flip` 使用同一批图片，记录 19 次单步和一次间隔 50 毫秒的 10 次连按。`ack_ms` 是按键发出到确认的最长时间，连按时先全部发送，再逐条核对并保存 `key_replies_ms`。`ready_ms` 从最后一次按键算到目标就绪。`worst_reply_ms` 是按键确认后最慢一次界面查询的往返时间，`probes` 是查询次数。
+  - 每轮查询后间隔 10 毫秒，只读 `state` 和 `interaction` 缓存，直到宽度匹配且 `media_ready` 为真。计时结束后再用 mpv 核对路径和宽度，避免同步读属性本身阻塞界面。
+  - 指标包含进程间通信和调度，不能推断像素上屏时间。比较时请使用相同机器、媒体、窗口和构建配置，分别查看两种格式的分布，保留 `results.json` 原始行。
 - `scripts/icc-report.py out/` 使用 Pillow / LittleCMS（`python3 -m pip install Pillow`）将源配置文件转换到显示器色域，与截图内视频区中心最多 100×100 像素的平均值比较。默认允许 3 个色阶误差。脚本优先使用截图内嵌的 ICC，未标记截图需传 `--display-profile 路径`，确认显示器以 sRGB 输出时可传 `--assume-srgb`。
 - Windows 的 `snap` 截取可见桌面矩形。确保窗口置顶且无遮挡，并在校验未标记截图时指定采集所用的显示器配置文件。
 
@@ -57,7 +199,7 @@ python3 scripts/icc-report.py out/
 
 - **主题对比度与示例主题无损回归**（`crates/iris/src/theme/{mod,contrast}.rs`）：直接解析 5 套示例主题（`examples/plugins/{cinema-ui,daylight-studio,nordic-glass,pot-studio,slate-minimal}/plugin.json`）喂入 `ThemeTokens::resolve_scaled()`，断言 `danger` 保持红相（`r > g && r > b`）、`accent` 保色相不被洗成灰白/纯黑、前景亮度单调保序、`cinema-ui` / `nordic-glass` / `slate-minimal` 保留半透明 `dock_bg`（`0.78..0.99`），以及 `slate-minimal` 的无边框透明线 `#00000000`、零圆角、`preferred_chrome_style: Minimal` 与 `UiShellSpec` 字段完整生效；并断言空 `UiThemeSpec::default()` 覆写默认 `"graphite"` 时 `accent` / `danger` / `text_dim` / `text_faint` 100% 无损。
 - **插件宿主主题与槽位契约**（`crates/iris-plugin-host/src/ui/tests.rs`、`tests/plugin_v2_examples.rs`）：断言非选中插件 `SetTheme` 产生 `dirty.theme == false`；选中插件 `SetTheme { theme: None }` 进入 `Cleared` 返回 `None`（不回滚至 `manifest.theme`）；未授 `Capability::UiTheme` 调用 `select_theme` 返回 `Err(ErrorCode::Denied)`；多插件并发（2 主题 + 3 工具栏共 6 钮 + 2 状态 + 2 叠层）槽位与含 `plugin_id` 稳定元素 ID 一致。
-- **壳层布局、叠层与配置兼容契约**（`crates/iris/src/ui/contract_tests.rs`、`controls/fields/tests.rs`、`plugin_ui/mod.rs`、`assets.rs`、`crates/iris-app/src/plugins/tests/`、`crates/iris-core/src/settings/{mod,parse}.rs`）：覆盖分隔线首尾/连续自动折叠、`DockVisibility::for_width` + `MoreMenu` 窄窗溢出完备性（`480/600/960/1440` × `Video/Audio/Photo` × 4 风格）、宽度响应式插件槽位上限（`UiStatus` `2..=6`、`UiToolbar` `4/8/12`）、`ResetAppearance` 清空全部静/动态叠层并自动禁用大面积不透明视口遮罩（`w * h > 0.65 && fill && opacity > 0.75`）的非主题插件、大小写不敏感 `<SVG>...</SVG>` 图标解析，以及含 6 个退役键的旧 `settings.conf` 无报错读盘、保存剥离退役键且保留真正未知未来键。
+- **壳层布局、叠层与配置兼容契约**（`crates/iris/src/ui/contract_tests.rs`、`controls/fields/tests.rs`、`plugin_ui/mod.rs`、`assets.rs`、`crates/iris-app/src/plugins/tests/`、`crates/iris-core/src/settings/{mod,parse}.rs`）：覆盖分隔线首尾/连续自动折叠、`DockVisibility::for_width` + `MoreMenu` 窄窗溢出完备性（`480/600/960/1440` × `Video/Audio/Photo` × 4 风格）、宽度响应式插件槽位上限（`UiStatus` `2..=6`、`UiToolbar` `2/4/8/12`）、`ResetAppearance` 清空全部静/动态叠层并自动禁用大面积不透明视口遮罩（`w * h > 0.65 && fill && opacity > 0.75`）的非主题插件、大小写不敏感 `<SVG>...</SVG>` 图标解析，以及含 6 个退役键的旧 `settings.conf` 无报错读盘、保存剥离退役键且保留真正未知未来键。
 
 ### Layer 2 · 实窗几何与视觉回归（`debug_cmd.rs` + `scripts/plugin-ui-harness.py`）
 
@@ -72,8 +214,43 @@ cargo build --release --features devtools
 python3 -B scripts/plugin-ui-harness.py --bin target/release/iris
 ```
 
-- **`ui_json` 契约**：输出单行 JSON，包含 `theme_id`、`active_plugin_theme_loaded`、`chrome_style_pref`、`effective_chrome_style`、`directory_open`、`sidebar_tabs`、`dock_visible`、`chrome_visible`、`consent_open`、`installed_plugins`、`renders`、`window`、`shell`（`minimal`/`titlebar_mode`/`titlebar_hidden`/`titlebar_visible`/`dock_mode`/`hide_dividers`/`sidebar_entries`/`sidebar_entries_visible`/`viewport_drag_window`/`effective_sidebar_width`/`floating_dock_max_width`/`dock_margin`）、`colors`（`window_bg`/`dock_bg`/`text`/`text_muted`/`text_dim`/`text_faint`/`accent`/`accent_text`/`danger`/`line`/`line_strong`）、`bounds`（`settings`/`sidebar_toggle`/`dock`/`more_menu`/`app_menu`）与 `plugins`（`toolbar_total`/`toolbar_visible`/`status_total`/`overlay_nodes`/`timed_cues`）。
+- **`ui_json` 契约**：输出单行 JSON，包含 `theme_id`、`active_plugin_theme_loaded`、`chrome_style_pref`、`effective_chrome_style`、`directory_open`、`sidebar_tabs`、`dock_visible`、`chrome_visible`、`consent_open`、`installed_plugins`、`renders`、`window`、`shell`（`minimal`/`titlebar_mode`/`titlebar_hidden`/`titlebar_visible`/`dock_mode`/`hide_dividers`/`sidebar_entries`/`sidebar_entries_visible`/`viewport_drag_window`/`effective_sidebar_width`/`floating_dock_max_width`/`dock_margin`）、`colors`（`window_bg`/`dock_bg`/`text`/`text_muted`/`text_dim`/`text_faint`/`accent`/`accent_text`/`danger`/`line`/`line_strong`）、`bounds`（`settings`/`sidebar_toggle`/`dock`/`more_menu`/`app_menu`）与 `plugins`（`toolbar_total`/`toolbar_visible`/`toolbar_inline`/`toolbar_buttons`/`toolbar_overflow_buttons`/`status_total`/`overlay_nodes`/`timed_cues`）。
 - **回归矩阵**：在 `1440×900`、`960×640`、`560×320` 下遍历空态、6 套内置主题 + 5 个示例主题（`cinema-ui`、`daylight-studio`、`nordic-glass`、`pot-studio`、`slate-minimal`）、`ChromeStyle`（`auto`/`standard`/`floating`/`dual_row`/`minimal`）及 `iris.guides` / `watch-stats`，断言 `bounds.settings` 与 `bounds.sidebar_toggle` 始终在窗口内可见且互不重叠、`slate-minimal` 下 `ui_json.shell.*` 与无边框 `#00000000` `line` 符合契约、空态 `dock_visible == false` 且 `bounds.dock == null`、`colors.danger` 保持红相且亮度单调、`ResetAppearance` 前后 `snap` 色块恢复一致且清空全部叠层与时间轴 cue，以及隐藏插件侧栏后 2 秒内 `renders` 增量为 `0`。
+
+### 键盘、工具栏和跨窗口预览
+
+使用可显示窗口的桌面会话、`ffmpeg`（含 `libx264`）和 Rust 的 `wasm32-unknown-unknown` 目标。实窗测试创建临时配置、独立控制端点、本地测试插件和无声视频。把窗口留在屏幕上，依次运行，避免其他窗口遮挡或抢焦点。无头 CI 可以测试快照和规则，实际点击、切换窗口及截图仍需要桌面。
+
+```bash
+cargo build --locked -p iris --features devtools
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --output-report target/windows.json
+# macOS 上交换关闭顺序，确认剩下的窗口仍能使用原图并生成新预览
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --close-first --output-report target/windows-first.json
+```
+
+- 在命令面板输入 `p a`。核对焦点、缓冲区和暂停命令计数。退出面板后按两次空格，播放器应各收到一次切换，实际暂停状态先关再开。
+- `scripts/tests/toolbar_fixture.py` 编译只有工具栏权限的测试插件。底栏实宽 1440 时，四档字号应分别容纳 8、4、4、2 个按钮。宽 960、标准字号时应为 2 个。逐组点击最后一个内联按钮和第一个溢出项，核对插件回传的动作编号。独立的快照反例见 `scripts/test_plugin_ui_harness.py`。`TOOLBAR_BASELINE_BUTTONS` 只用于估算可收回的宽度。
+- 两个窗口各自保留音量、暂停状态和预览。把临时保存目标改成目录，开启隐私模式，确认两窗运行时生效且显示待保存。打开设置，点击「重试保存」，验证写入仍失败时保留提示。恢复原路径后再次点击，核对文件已保存隐私选择，两窗都解除待保存状态。关掉隐私模式再读一次文件。每次切换都应使各窗的旧预览失效一次，当前视频仍可生成新帧。另用 `iris-app` 的双窗测试导入两份隐私选项相反的备份，重复投递同一快照，核对旧任务不会回填或改写公共队列。
+- `interaction` 仅在调试或 `devtools` 构建可用。观察实际绘制的悬停图像 ID 和时间桶、滚动区域内已绘制的目录封面以及缓存项数。只有命中目标桶的画面才算通过。相邻桶占位、请求已发出、仅仅进入缓存都不够。
+
+### 对比预览资源
+
+```bash
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --sweep 5 --output-report target/timeline.json
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --covers 4 --output-report target/covers.json
+```
+
+时间轴先反复访问 8 个桶，再逐轮访问 72 个桶，超过 64 张的上限。目录测试创建 112 个本地硬链接，使用键盘逐行滚动，超过 96 张的上限。每轮核对实际绘制的 ID 和缓存容量。macOS 上可用 `vmmap` 时还采集进程物理占用和 `IOAccelerator (graphics)` 的驻留量。比较同一台机器、相同构建模式、相同工作集的多轮趋势。它们无法直接给出图集键数、显存总量或像素擦除保证。报告旁的 `.log` 包含调试命令和临时路径，分享前应检查内容。
+
+### 确定性故障回归
+
+```bash
+cargo test --locked -p iris-core --lib -- player::machine::tests::coalescing player::preview:: settings:: logging:: store::tests::
+cargo test --locked -p iris-app --lib -- workbench:: model::tests::
+cargo test --locked -p iris --bin iris -- ui::state:: ui::plugin_ui::
+```
+
+事件合并测试用正向参考模型对照生产实现。短序列穷举并检查幂等性，长批次固定种子覆盖位图边界及堆分配。重现时保留批次和种子。三个独立用例分别阻止将 `Paused` 当作可合并属性、忽略条目 ID 和复用第一个位图字。真实会话、队列溢出和过期回调另有测试。图片测试按“取出任务、切换、交付旧结果、完成新请求”的顺序驱动队列，无需用延时猜测线程进度。
 
 ### Layer 3 · 提交前全量门禁与 macOS / Windows 实机点验清单
 
@@ -94,7 +271,7 @@ python3 -B scripts/build-official-plugins.py --check --output Resources/Plugins
 | `Floating` 避让侧栏与自动隐藏 | `Floating` 下收起侧栏支持顶缘悬浮唤醒与底栏静置自动隐藏（字幕安全区同步）；展开侧栏自动切换顶部常规停靠，窗控与侧栏无遮挡 | 未执行（以 CI 为准） | 通过（v0.0.29 实窗 harness） |
 | 窄窗溢出与分隔线折叠 | 缩窄窗口至 `560×320` / `480px`，验证底栏无 `\| \|` 冗余分隔线、隐藏控件完整收纳进 `MoreMenu` 顶部且弹窗坐标不偏移 | 未执行（以 CI 为准） | 通过（v0.0.29 实窗 harness 560×320） |
 | 主题对比度、字体与叠层护栏 | 5 套示例主题下 `danger` 保持红相、`cinema-ui`/`nordic-glass`/`slate-minimal` 保留半透明底栏、全局字体受 `ThemeFonts` 控制、`iris.guides` 斜线参考线正常，且 `ResetAppearance` 清空全部静/动态叠层并自动禁用大面积不透明遮罩循环插件 | 未执行（以 CI 为准） | 部分通过（v0.0.29 色彩/对比度/极简壳层通过；本机桌面会话 `snap` 返回 `0x80070005`，未执行像素差对拍） |
-| 多插件槽位封顶与零空转 | 并发挂载多插件时 `UiStatus` 宽度响应式 `2..=6`、`UiToolbar` 宽度响应式 `4/8/12` + `+N` 溢出浮层正常；隐藏插件侧栏静置 2s `renders` 增量为 `0` | 未执行（以 CI 为准） | 部分通过（v0.0.29 隐藏侧栏静置 2.0s `renders` 增量为 `0`；未构建 `watch-stats` Wasm 槽位压测） |
+| 多插件槽位封顶与零空转 | 并发挂载多插件时 `UiStatus` 宽度响应式 `2..=6`、`UiToolbar` 宽度响应式 `2/4/8/12` + `+N` 溢出浮层正常；隐藏插件侧栏静置 2s `renders` 增量为 `0` | 未执行（以 CI 为准） | 部分通过（v0.0.29 隐藏侧栏静置 2.0s `renders` 增量为 `0`；未构建 `watch-stats` Wasm 槽位压测） |
 | 旧配置兼容与 `ResetAppearance` | 载入含 6 个退役旧键的 `settings.conf` 无报错且保留未知键；`⌘⌥⇧R` / `Ctrl+Alt+Shift+R` 一键恢复默认外观，便携备份仅含 3 段配置 | 未执行（以 CI 为准） | 通过（v0.0.29 `Ctrl+Alt+Shift+R` 恢复 + 损坏 `settings.conf` Fail-Closed 字节零改写） |
 
 ## 解析器语料回放与回环 Relay 合成吞吐基线（R-01）

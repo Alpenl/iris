@@ -18,11 +18,14 @@ use super::super::kit::{ghost, icon, icon_button, icon_on_ghost, tip};
 use super::super::plugin_ui::MAX_VISIBLE_STATUS_BADGES;
 use super::super::state::PopoverKind;
 use super::super::views::model_listener;
-use super::fields::MAX_VISIBLE_TOOLBAR_BUTTONS;
 use super::timeline::render_timeline_inline;
 use super::{anchor_wrap, dock_row_pad_x, dock_sep};
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
+
+/// Width reclamation starts from four occupied button slots. The inline limit
+/// is calculated separately by the responsive toolbar and ranges from 2 to 12.
+const TOOLBAR_BASELINE_BUTTONS: usize = 4;
 
 /// Live occupancy of optional plugin/stream slots on the bottom dock so empty slots do not
 /// reserve phantom width and starve core controls (`Volume`, `Speed`, `Audio`, `Loop`).
@@ -38,7 +41,7 @@ impl DockSlotOccupancy {
     /// Conservative worst-case slot occupancy used by static baseline `for_width`.
     #[cfg(test)]
     pub(in crate::ui) const WORST_CASE: Self = Self {
-        toolbar_buttons: MAX_VISIBLE_TOOLBAR_BUTTONS,
+        toolbar_buttons: TOOLBAR_BASELINE_BUTTONS,
         status_badges: MAX_VISIBLE_STATUS_BADGES,
         has_stream_variant: true,
         has_dock_sidebar_toggle: false,
@@ -48,8 +51,7 @@ impl DockSlotOccupancy {
     /// Zero hidden slack: every occupied toolbar button, status badge, or stream variant
     /// immediately reduces reclaimed width, and `Kind::Photo` never claims stream-variant credit.
     pub(in crate::ui) fn reclaimed_width_for_kind(self, kind: Kind) -> f32 {
-        let free_tb =
-            MAX_VISIBLE_TOOLBAR_BUTTONS.saturating_sub(self.toolbar_buttons) as f32 * 24.0;
+        let free_tb = TOOLBAR_BASELINE_BUTTONS.saturating_sub(self.toolbar_buttons) as f32 * 24.0;
         let free_status =
             MAX_VISIBLE_STATUS_BADGES.saturating_sub(self.status_badges) as f32 * 32.0;
         let free_variant = if kind != Kind::Photo && !self.has_stream_variant {
@@ -79,6 +81,7 @@ pub(in crate::ui) enum DockOverflowControl {
     Favorite,
     MediaInfo,
     PluginToolbar,
+    PhotoZoom,
     PhotoFit,
     PhotoActualSize,
     PhotoRotateCw,
@@ -104,6 +107,7 @@ pub(in crate::ui) struct DockVisibility {
     pub(in crate::ui) show_plugin_toolbar: bool,
     pub(in crate::ui) show_stream_variant: bool,
     pub(in crate::ui) show_photo_zoom_pct: bool,
+    pub(in crate::ui) show_photo_slideshow: bool,
     pub(in crate::ui) show_photo_fit: bool,
     pub(in crate::ui) show_photo_actual: bool,
     pub(in crate::ui) show_photo_rotate: bool,
@@ -234,6 +238,7 @@ impl DockVisibility {
                 show_plugin_toolbar,
                 show_stream_variant: w >= 560.,
                 show_photo_zoom_pct: false,
+                show_photo_slideshow: false,
                 show_photo_fit: false,
                 show_photo_actual: false,
                 show_photo_rotate: false,
@@ -256,6 +261,7 @@ impl DockVisibility {
                 show_plugin_toolbar,
                 show_stream_variant: w >= 540.,
                 show_photo_zoom_pct: false,
+                show_photo_slideshow: false,
                 show_photo_fit: false,
                 show_photo_actual: false,
                 show_photo_rotate: false,
@@ -278,6 +284,7 @@ impl DockVisibility {
                 show_plugin_toolbar,
                 show_stream_variant: false,
                 show_photo_zoom_pct: w >= 540.,
+                show_photo_slideshow: w >= 800.,
                 show_photo_fit: w >= 560.,
                 show_photo_actual: w >= 600.,
                 show_photo_rotate: w >= 640.,
@@ -326,6 +333,7 @@ impl DockVisibility {
                 (self.show_plugin_toolbar, DockOverflowControl::PluginToolbar),
             ],
             Kind::Photo => &[
+                (self.show_photo_zoom_pct, DockOverflowControl::PhotoZoom),
                 (self.show_photo_fit, DockOverflowControl::PhotoFit),
                 (self.show_photo_actual, DockOverflowControl::PhotoActualSize),
                 (self.show_photo_rotate, DockOverflowControl::PhotoRotateCw),
@@ -452,7 +460,7 @@ pub(super) fn render_floating_timeline_row(
     let state = m.playback_view().state();
     let mono_font = ThemeFonts::of(cx).mono;
     let pad_x = dock_row_pad_x(compact);
-    let row_h = (20. * t.ui_scale).round().max(20.);
+    let row_h = super::floating_timeline_height(t.ui_scale);
     if state.is_live {
         return div()
             .flex_none()
@@ -684,13 +692,9 @@ pub(super) fn render_info_button(
     m: &WindowShell,
     t: ThemeTokens,
 ) -> AnyElement {
-    let loc = m.ui_locale();
     let open = m.overlays.info_open;
     icon_button(("info", usize::from(open)), Icon::Info, open, t)
-        .tooltip(tip(
-            super::super::strings::chrome::media_info_label(loc),
-            m.key_hint("toggle_info"),
-        ))
+        .tooltip(tip(m.info_label(), m.key_hint("toggle_info")))
         .on_click(model_listener(model, |this, _, w, cx| {
             this.toggle_info(&ToggleInfo, w, cx);
         }))

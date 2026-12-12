@@ -1,0 +1,157 @@
+use super::*;
+use futures::executor::block_on;
+use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+use std::fs::{self, File};
+
+struct Album(PathBuf);
+
+impl Album {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("iris-album-{}-{label}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path.canonicalize().unwrap())
+    }
+
+    fn add(&self, name: &str, value: u8) -> PathBuf {
+        let path = self.0.join(name);
+        PngEncoder::new(File::create_new(&path).unwrap())
+            .write_image(&[value; 6], 2, 1, ExtendedColorType::Rgb8)
+            .unwrap();
+        path
+    }
+
+    fn replace(&self, path: &Path) {
+        let original = fs::metadata(path).unwrap();
+        let other = self.add("other.png", 2);
+        let modified = original.modified().unwrap();
+        File::options()
+            .write(true)
+            .open(&other)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        fs::remove_file(path).unwrap();
+        fs::rename(other, path).unwrap();
+        let current = fs::metadata(path).unwrap();
+        assert_eq!(current.len(), original.len());
+        assert_eq!(current.modified().unwrap(), modified);
+    }
+}
+
+impl Drop for Album {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn load(photos: &NativePhotos, path: &Path) -> (Frame, bool) {
+    let request = photos.request(path);
+    let mut prepared = iris_core::player::prepare(path, None).unwrap();
+    let result = block_on(request.resolve(&prepared)).unwrap();
+    assert!(result.0.select(&mut prepared));
+    result
+}
+
+#[test]
+fn opening_a_folder_uses_the_first_photos_header_and_native_pixels() {
+    let album = Album::new("open-folder");
+    let first = album.add("a.png", 1);
+    album.add("b.png", 2);
+    let photos = NativePhotos::default();
+    let (frame, hit) = load(&photos, &album.0);
+    assert!(!hit);
+    assert_eq!(frame.version, FileVersion::read(&first).unwrap());
+    assert_eq!(frame.pixels.source, (2, 1));
+    let prepared = iris_core::player::prepare(&album.0, None).unwrap();
+    album.replace(&first);
+    assert!(block_on(photos.request(&album.0).resolve(&prepared)).is_none());
+}
+
+#[test]
+fn a_replaced_or_removed_photo_never_promotes_the_old_pixels() {
+    let album = Album::new("replace");
+    let path = album.add("one.png", 1);
+    let mut photos = NativePhotos::default();
+    photos.install(load(&photos, &path), true);
+    let old = photos.current.as_ref().unwrap().pixels.clone();
+    assert!(load(&photos, &path).1);
+    let request = photos.request(&path);
+    let prepared = iris_core::player::prepare(&path, None).unwrap();
+    album.replace(&path);
+    assert!(block_on(request.resolve(&prepared)).is_none());
+    let (fresh, hit) = load(&photos, &path);
+    assert!(!hit && !Arc::ptr_eq(&fresh.pixels, &old));
+    let request = photos.request(&path);
+    fs::remove_file(&path).unwrap();
+    assert!(block_on(request.resolve(&prepared)).is_none());
+}
+
+#[test]
+fn privacy_preserves_only_visible_pixels_and_never_reinserts_them_as_a_neighbour() {
+    let album = Album::new("private");
+    let a = album.add("a.png", 10);
+    let b = album.add("b.png", 11);
+    let mut photos = NativePhotos::default();
+    photos.install(load(&photos, &a), true);
+    photos.reference = photos.pin(Some(OrientationTransform::IDENTITY));
+    let pending = photos.request(&a);
+    photos.clear_history();
+    assert!(!pending.scope.live());
+    assert!(photos.current.is_some() && !photos.comparing());
+    assert!(photos.request(&a).cached.is_none());
+    photos.install(load(&photos, &b), true);
+    assert!(photos.cached.is_empty() && photos.request(&a).cached.is_none());
+    photos.install(load(&photos, &a), false);
+    assert!(photos.cached.is_empty() && photos.request(&a).cached.is_none());
+}
+
+#[test]
+fn cancel_while_a_reference_sharpens_allows_the_next_page_to_retry() {
+    let album = Album::new("pin");
+    let mut photos = NativePhotos::default();
+    photos.install(load(&photos, &album.add("one.png", 8)), true);
+    photos.reference = photos.pin(Some(OrientationTransform::IDENTITY));
+    let pending = photos.scope.clone();
+    let pin = photos.reference.as_mut().unwrap();
+    assert!(needs_upgrade(4096, 1024, &mut pin.requested));
+    assert!(!needs_upgrade(4096, 1024, &mut pin.requested));
+    photos.cancel();
+    assert!(!pending.live());
+    let pin = photos.reference.as_mut().unwrap();
+    assert!(needs_upgrade(4096, 1024, &mut pin.requested));
+    assert!(!needs_upgrade(1024, 1024, &mut pin.requested));
+    assert!(needs_upgrade(4096, 1024, &mut pin.requested));
+    let next = Album::new("unrelated");
+    photos.install(load(&photos, &next.add("one.png", 9)), true);
+    assert!(!photos.comparing());
+}
+
+#[test]
+fn a_hundred_superseded_requests_and_window_drop_fence_queued_decodes() {
+    let album = Album::new("burst");
+    let path = album.add("test.png", 7);
+    let mut photos = NativePhotos::default();
+    let lock = photos.scope.lock.clone();
+    let held = block_on(lock.lock());
+    block_on(async {
+        let mut queued = Vec::new();
+        for i in 0..=100 {
+            let worker = photos.scope.clone();
+            let target = path.clone();
+            let mut job = Box::pin(async move { worker.decode(target, PREVIEW, None, None).await });
+            assert!(futures::poll!(&mut job).is_pending());
+            queued.push(job);
+            if i < 100 {
+                photos.cancel();
+            }
+        }
+        assert_eq!(photos.cancelled, 100);
+        assert!(photos.scope.live());
+        drop(photos);
+        drop(held);
+        // Even in reverse completion order no old page can publish a frame.
+        for job in queued.into_iter().rev() {
+            assert!(job.await.is_none());
+        }
+    });
+}

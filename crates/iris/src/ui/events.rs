@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, Window};
 use iris_app::{
-    EofOutcome, MediaOpenCommit, NowPlayingSnapshot, OpenMediaBatchAction, SAVE_EVERY,
+    EofOutcome, LocalOpen, MediaOpenCommit, NowPlayingSnapshot, OpenMediaBatchAction, SAVE_EVERY,
     StoreFlushIntent, SubtitleFlushOutcome, plan_open_paths,
 };
 use iris_core::library::Kind;
@@ -19,10 +19,12 @@ use super::window_manager::WindowManager;
 use crate::platform;
 
 const MIN_BAR_TICK_INTERVAL: Duration = Duration::from_millis(250);
+const LOCAL_LOAD_DELAY: Duration = Duration::from_millis(150);
 
 impl WindowShell {
     pub(super) fn on_events(&mut self, batch: Vec<SessionUpdate>, cx: &mut Context<Self>) {
         let now = Instant::now();
+        let was_decoding_photo = self.playback_view().photo_decode_pending();
         let report = self
             .app
             .process_session_updates(batch, self.chrome.scrub.seeking, now);
@@ -40,6 +42,9 @@ impl WindowShell {
             self.apply_plugin_outcome(seek_out, None, cx);
         }
         if changes.loaded_or_reconfigured {
+            if was_decoding_photo && self.playback_view().state().loaded {
+                self.catalog_ui.slideshow.photo_ready(now);
+            }
             self.announce_plugin_media_if_loaded(cx);
         }
         if changes.seeked || changes.loaded_or_reconfigured {
@@ -187,7 +192,7 @@ impl WindowShell {
                 iris_core::locale::UiLocale::ZhHans => format!("{msg}（错误 {code}）"),
                 iris_core::locale::UiLocale::En => format!("{msg} (code {code})"),
             };
-            self.show_error_toast(text, cx);
+            self.show_media_toast(text, true, cx);
         }
 
         if should_repaint_playback(
@@ -230,9 +235,20 @@ impl WindowShell {
     /// Synchronizes window-local chrome/thumbnail/annotation UI state after `AppModel` has
     /// already committed a media open.
     pub(super) fn on_media_opened_ui(&mut self, cx: &mut Context<Self>) {
+        self.photos.peek = None;
+        if self.playback_view().native_photo_rotation().is_some() {
+            self.catalog_ui.slideshow.photo_ready(Instant::now());
+            self.schedule_sync_window_fit(cx);
+        }
+        self.overlays.info_scroll.set_offset(Default::default());
+        if self.playback_view().kind() != Some(Kind::Photo) {
+            self.stop_slideshow();
+        }
+        self.chrome.feedback.dismiss_media_toast();
         self.refresh_annotations(cx);
         {
             let vp = self.active_mut();
+            vp.drag_origin = None;
             vp.pending_win_drag_origin = None;
             vp.pending_click_origin = None;
         }
@@ -245,7 +261,7 @@ impl WindowShell {
         self.sync_favorite_scan_handle();
         self.scan_visible_favorites(cx);
         self.scroll_directory_to_current();
-        self.ensure_filmstrip_thumbnails(cx);
+        self.sync_photo_load_ui(cx);
         self.sync_now_playing(true, cx);
         self.announce_plugin_media_if_loaded(cx);
         let wid = self.window_id;
@@ -262,11 +278,50 @@ impl WindowShell {
             platform::clear_os_recent_documents();
         }
         self.sync_viewport_effects(cx);
+        self.photos.reusable = !self.settings().privacy_mode;
+    }
+
+    fn sync_photo_load_ui(&mut self, cx: &mut Context<Self>) {
+        self.ensure_filmstrip_thumbnails(cx);
+        if self.playback_view().current().is_some() && self.playback_view().photo_decode_pending() {
+            self.schedule_loading_indicator(self.playback().load_generation(), cx);
+        }
+    }
+
+    pub(super) fn on_media_open_failed_ui(&mut self, cx: &mut Context<Self>) {
+        let session = self.playback_view();
+        let keep_visual =
+            matches!(session.kind(), Some(Kind::Photo | Kind::Video)) && !session.is_failed();
+        if !keep_visual {
+            self.app.playback_mut().take_pending_photo_actual();
+        }
+        let had_transform = self.active_mut().finish_failed_open(keep_visual);
+        let view = self.active().image;
+        self.sync_viewport_effects(cx);
+        // Preparation can fail before loadfile, or loadfile itself can fail
+        // after the backend has already reset zoom and pan. Restore either
+        // outcome once, unless viewport sync already submitted a new transform.
+        if had_transform && self.active().image == view {
+            self.apply_image_view(cx);
+        }
+        // The pending selection may have displaced the current thumbnail
+        // window. A late decode can also have finished during preparation.
+        self.sync_photo_load_ui(cx);
+        self.announce_plugin_media_if_loaded(cx);
     }
 
     pub(in crate::ui) fn finish_media_open_commit(
         &mut self,
         commit: MediaOpenCommit,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_open_with_view(commit, None, cx);
+    }
+
+    fn finish_open_with_view(
+        &mut self,
+        commit: MediaOpenCommit,
+        previous: Option<iris_core::geometry::ImageView>,
         cx: &mut Context<Self>,
     ) {
         match commit {
@@ -275,8 +330,14 @@ impl WindowShell {
                 queued_count,
                 flush_idle_subtitles,
             } => {
-                self.active_mut().image.reset();
+                if previous.is_some() {
+                    self.app.playback_mut().take_pending_photo_actual();
+                }
+                self.active_mut().image = previous.unwrap_or_default();
                 self.on_media_opened_ui(cx);
+                if previous.is_some() && self.playback_view().native_photo_rotation().is_none() {
+                    self.apply_image_view(cx);
+                }
                 if flush_idle_subtitles {
                     self.flush_pending_subtitles(cx);
                     let closed_out = self.app.broadcast_plugin_media_closed(Instant::now());
@@ -293,7 +354,7 @@ impl WindowShell {
                             format!("Added {count} files to queue")
                         }
                     };
-                    self.show_toast(msg, cx);
+                    self.show_queue_update(msg, cx);
                 }
             }
             MediaOpenCommit::Failed {
@@ -301,18 +362,14 @@ impl WindowShell {
                 is_error_toast,
                 now_playing,
             } => {
+                self.stop_slideshow();
                 if let Some(snapshot) = now_playing {
                     self.apply_now_playing_snapshot(snapshot, cx);
                 }
                 self.sync_favorite_scan_handle();
                 self.video_preview.clear_hover();
-                self.active_mut().image.reset();
-                self.sync_viewport_effects(cx);
-                if is_error_toast {
-                    self.show_error_toast(message, cx);
-                } else {
-                    self.show_toast(message, cx);
-                }
+                self.on_media_open_failed_ui(cx);
+                self.show_media_toast(message, is_error_toast, cx);
             }
         }
         if self.catalog_ui.sidebar_kb_active {
@@ -405,9 +462,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(150))
-                .await;
+            cx.background_executor().timer(LOCAL_LOAD_DELAY).await;
             let _ = this.update(cx, |this, cx| {
                 if this
                     .app
@@ -422,31 +477,140 @@ impl WindowShell {
     }
 
     pub(crate) fn open_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let native = self.photos.enabled() && self.active().video.borrow().is_some();
+        self.start_local_open(path, native, LocalOpen::Select, cx);
+    }
+
+    pub(super) fn switch_photo_backend(&mut self, native: bool, cx: &mut Context<Self>) {
+        if let Some(path) = self.playback_view().current().map(Path::to_owned) {
+            self.start_local_open(&path, native, LocalOpen::SwitchPhotoBackend, cx);
+        }
+    }
+
+    fn start_local_open(
+        &mut self,
+        path: &Path,
+        native: bool,
+        intent: LocalOpen,
+        cx: &mut Context<Self>,
+    ) {
+        self.end_photo_peek(None, cx);
+        let coalesce = self.playback().should_coalesce_photo_open(path);
         if self.settings().privacy_mode {
             platform::clear_os_recent_documents();
         }
         self.cancel_media_loads();
-        self.close_plugin_browse();
-        self.save_progress_sync();
-        if !self.advance_plugin_media(cx) {
-            return;
+        if intent == LocalOpen::Select {
+            self.close_plugin_browse();
+            self.save_progress_sync();
+            if !self.advance_plugin_media(cx) {
+                return;
+            }
         }
         self.overlays.close_menus();
-        let (generation, cached) = self.app.begin_local_path_open(path);
-        let target_path = path.to_path_buf();
-        let task = cx
-            .background_executor()
-            .spawn(async move { player::prepare(&target_path, cached) });
-
-        self.schedule_loading_indicator(generation, cx);
+        let generation = self.app.begin_local_open(Some(path.to_path_buf()));
+        if coalesce {
+            self.ensure_filmstrip_thumbnails(cx);
+            self.notify_ui(cx);
+        }
 
         cx.spawn(async move |this, cx| {
-            let prepared = task.await;
+            // A second loadfile during decode can block on mpv's core lock.
+            // Give repeated keys one loading-indicator interval to settle.
+            if coalesce {
+                let delay = if native {
+                    Duration::from_millis(32)
+                } else {
+                    LOCAL_LOAD_DELAY
+                };
+                cx.background_executor().timer(delay).await;
+            }
+            // Check before cloning the directory listing or probing the file.
+            // Commit checks again in case navigation continued during prepare.
+            let Ok(Some((path, cached, request))) = this.update(cx, |this, cx| {
+                let path = this.playback().pending_path_for(generation)?;
+                this.schedule_loading_indicator(generation, cx);
+                Some((
+                    path.to_owned(),
+                    this.catalog().cached_parent_scan(path),
+                    native.then(|| this.photos.request(path)),
+                ))
+            }) else {
+                return;
+            };
+            let decode_scope = request.as_ref().map(|req| req.scope.clone());
+            let (mut prepared, decoded) = cx
+                .background_executor()
+                .spawn(async move {
+                    let prepared = player::prepare(&path, cached);
+                    let decoded = match (request, &prepared) {
+                        (Some(req), Ok(item)) => req.resolve(item).await,
+                        _ => None,
+                    };
+                    (prepared, decoded)
+                })
+                .await;
             let _ = this.update(cx, |this, cx| {
-                let commit =
-                    this.app
-                        .commit_prepared_local_open(generation, prepared, Instant::now());
-                this.finish_media_open_commit(commit, cx);
+                if this.playback().pending_path_for(generation).is_none() {
+                    return;
+                }
+                let decoded = decoded
+                    .filter(|_| decode_scope.as_ref().is_some_and(|scope| scope.live()))
+                    .filter(|(frame, _)| prepared.as_mut().is_ok_and(|item| frame.select(item)));
+                let view = if intent == LocalOpen::SwitchPhotoBackend {
+                    Some(this.active().image)
+                } else {
+                    prepared
+                        .as_ref()
+                        .ok()
+                        .and_then(|item| this.view_for_photo_turn(item))
+                };
+                let compare = this.photos.compare_pending.take() == Some(generation);
+                let was_comparing = this.photos.comparing();
+                let commit = this.app.commit_prepared_local_open(
+                    generation,
+                    prepared,
+                    intent,
+                    Instant::now(),
+                );
+                let opened = matches!(commit, MediaOpenCommit::Opened { .. });
+                let reusable = !this.settings().privacy_mode
+                    && (intent == LocalOpen::Select || this.photos.reusable);
+                if opened && let Some(frame) = decoded {
+                    this.photos.install(frame, reusable);
+                }
+                this.finish_open_with_view(commit, view, cx);
+                if opened && intent == LocalOpen::SwitchPhotoBackend {
+                    this.photos.reusable = reusable;
+                }
+                if compare && !opened {
+                    this.show_toast(
+                        this.ui_locale()
+                            .pick("此照片无法并排比较", "This photo cannot be compared"),
+                        cx,
+                    );
+                }
+                if opened
+                    && this.playback_view().kind() == Some(Kind::Photo)
+                    && (compare || was_comparing)
+                {
+                    if this.playback_view().native_photo_rotation().is_none() {
+                        this.show_toast(
+                            this.ui_locale().pick(
+                                "此照片不支持并排比较，已恢复单图",
+                                "Comparison unavailable for this photo",
+                            ),
+                            cx,
+                        );
+                    } else if compare {
+                        this.toggle_photo_compare(cx);
+                    }
+                }
+                if this.playback_view().native_photo_rotation().is_some()
+                    && !this.media_load_pending()
+                {
+                    this.prefetch_photos(cx);
+                }
             });
         })
         .detach();
@@ -463,7 +627,7 @@ impl WindowShell {
             return;
         }
         self.overlays.close_menus();
-        let generation = self.app.begin_local_batch_open(paths.first().cloned());
+        let generation = self.app.begin_local_open(paths.first().cloned());
         let task = cx
             .background_executor()
             .spawn(async move { player::prepare_queue(paths) });
@@ -483,23 +647,20 @@ impl WindowShell {
 
     pub(super) fn ensure_filmstrip_thumbnails(&mut self, cx: &mut Context<Self>) {
         let prioritized = self.app.prioritized_filmstrip_window();
-        let has_work = !prioritized.is_empty();
         self.catalog_ui.thumbs.enqueue_window(prioritized);
-        if has_work {
-            self.pump_thumbnail_queue(cx);
-        }
+        self.pump_thumbnail_queue(cx);
     }
 
     fn pump_thumbnail_queue(&mut self, cx: &mut Context<Self>) {
-        for (batch_gen, path) in self.catalog_ui.thumbs.pop_next_batch() {
-            let p_decode = path.clone();
-            let task = cx
-                .background_executor()
-                .spawn(async move { platform::decode_thumbnail(&p_decode, 160) });
+        for (job_id, path) in self.catalog_ui.thumbs.pop_next_batch() {
+            let task = cx.background_executor().spawn(async move {
+                let decoded = platform::decode_thumbnail(&path, 160);
+                (path, decoded)
+            });
             cx.spawn(async move |this, cx| {
-                let decoded = task.await;
+                let (path, decoded) = task.await;
                 let _ = this.update(cx, |this, cx| {
-                    let changed = this.catalog_ui.thumbs.finish(batch_gen, path, decoded);
+                    let changed = this.catalog_ui.thumbs.finish(job_id, path, decoded);
                     this.pump_thumbnail_queue(cx);
                     if changed && this.chrome_shown() && this.settings().photo_filmstrip {
                         this.notify_ui(cx);

@@ -22,6 +22,33 @@ use super::{MediaKey, NativeLightSlot, NowPlaying, PinchEvent};
 pub(super) use imageio::decode_thumbnail_imageio;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub(crate) use imageio::snapshot_window;
+pub(crate) use imageio::{PhotoPixels, decode_photo};
+
+pub(super) fn show_profile_error(message: &str) {
+    // SAFETY: AppKit runs on the main thread. The alert owns its strings
+    // through the synchronous modal loop, before GPUI has created a window.
+    objc::rc::autoreleasepool(|| unsafe {
+        let main: BOOL = msg_send![class!(NSThread), isMainThread];
+        if main == NO {
+            return;
+        }
+        let app: id = msg_send![class!(NSApplication), sharedApplication];
+        let screen: id = msg_send![class!(NSScreen), mainScreen];
+        if app == nil || screen == nil {
+            return;
+        }
+        let alert: id = msg_send![class!(NSAlert), new];
+        let title = NSString::alloc(nil).init_str("Iris");
+        let detail = NSString::alloc(nil).init_str(message);
+        let _: () = msg_send![alert, setMessageText: title];
+        let _: () = msg_send![alert, setInformativeText: detail];
+        let _: () = msg_send![app, activateIgnoringOtherApps: YES];
+        let _: isize = msg_send![alert, runModal];
+        let _: () = msg_send![detail, release];
+        let _: () = msg_send![title, release];
+        let _: () = msg_send![alert, release];
+    });
+}
 
 pub(super) fn system_locale_tag() -> Option<String> {
     unsafe {
@@ -77,6 +104,28 @@ fn ns_window(window: &gpui::Window) -> Option<id> {
     let view = ns_view(window)?;
     let win: id = unsafe { msg_send![view, window] };
     (win != nil).then_some(win)
+}
+
+/// Query only this test window. Its backing store may contain a valid image
+/// while the window is minimized or fully covered.
+#[cfg(any(debug_assertions, feature = "devtools"))]
+pub(crate) fn window_visibility(window: &gpui::Window) -> &'static str {
+    let Some(win) = ns_window(window) else {
+        return "missing";
+    };
+    // SAFETY: Called from the GPUI window callback on AppKit's main thread.
+    unsafe {
+        let minimized: BOOL = msg_send![win, isMiniaturized];
+        let occlusion: usize = msg_send![win, occlusionState];
+        if minimized == YES {
+            "minimized"
+        } else if occlusion & (1 << 1) != 0 {
+            // NSWindowOcclusionStateVisible
+            "visible"
+        } else {
+            "occluded"
+        }
+    }
 }
 
 #[link(name = "AppKit", kind = "framework")]
@@ -136,8 +185,100 @@ pub(crate) fn next_traffic_light_slot(window: &gpui::Window) -> Option<NativeLig
                 center_x,
                 center_y,
                 diameter,
+                spacing: spacing as f32,
+                // Only the older plain buttons have frames taller than wide.
+                flat: zoom.size.height > zoom.size.width,
             },
         )
+    }
+}
+
+/// AppKit keys rollover by the identity of its own NSTrackingArea. A second
+/// area with the same owner doesn't light up the buttons. Only deliver the
+/// enter/exit to that view, synchronously, without posting a system event.
+fn pin_rollover_event_class() -> Option<&'static Class> {
+    extern "C" fn area(event: &Object, _: Sel) -> id {
+        unsafe { *event.get_ivar("irisArea") }
+    }
+    extern "C" fn kind(event: &Object, _: Sel) -> u64 {
+        unsafe { *event.get_ivar("irisKind") }
+    }
+    static CLASS: std::sync::OnceLock<Option<&Class>> = std::sync::OnceLock::new();
+    *CLASS.get_or_init(|| {
+        let mut decl = ClassDecl::new("IrisLightRolloverEvent", class!(NSEvent))?;
+        decl.add_ivar::<id>("irisArea");
+        decl.add_ivar::<u64>("irisKind");
+        unsafe {
+            decl.add_method(
+                sel!(trackingArea),
+                area as extern "C" fn(&Object, Sel) -> id,
+            );
+            decl.add_method(sel!(type), kind as extern "C" fn(&Object, Sel) -> u64);
+        }
+        Some(decl.register())
+    })
+}
+
+fn is_lights_area(rect: NSRect, close: NSRect, zoom: NSRect) -> bool {
+    // Only match the group, never the green button's separate zoom menu.
+    (rect.origin.x - close.origin.x).abs() <= 0.5
+        && (rect.origin.y - close.origin.y).abs() <= 0.5
+        && (rect.size.height - close.size.height).abs() <= 0.5
+        && (rect.size.width - (zoom.origin.x + zoom.size.width - close.origin.x)).abs() <= 0.5
+}
+
+pub(crate) fn sync_pin_hover(window: &gpui::Window, inside: bool) {
+    if window.is_fullscreen() {
+        return;
+    }
+    let Some(win) = ns_window(window) else { return };
+    unsafe {
+        let close: id = msg_send![win, standardWindowButton: 0u64];
+        let zoom: id = msg_send![win, standardWindowButton: 2u64];
+        if close == nil || zoom == nil {
+            return;
+        }
+        let bar: id = msg_send![close, superview];
+        let zoom_bar: id = msg_send![zoom, superview];
+        if bar == nil || zoom_bar != bar {
+            return;
+        }
+        let first: NSRect = msg_send![close, frame];
+        let last: NSRect = msg_send![zoom, frame];
+        // AppKit can retain the pre-resize tracking rect after GPUI moves
+        // the buttons. Refresh on entry instead of guessing at stale bounds.
+        if inside {
+            let _: () = msg_send![bar, updateTrackingAreas];
+        }
+        let areas: id = msg_send![bar, trackingAreas];
+        let count: usize = msg_send![areas, count];
+        for i in 0..count {
+            let area: id = msg_send![areas, objectAtIndex: i];
+            let owner: id = msg_send![area, owner];
+            let options: usize = msg_send![area, options];
+            let rect: NSRect = msg_send![area, rect];
+            if owner != bar || options & 1 == 0 || !is_lights_area(rect, first, last) {
+                continue;
+            }
+            let Some(cls) = pin_rollover_event_class() else {
+                return;
+            };
+            let event: id = msg_send![cls, new];
+            if event == nil {
+                return;
+            }
+            let _guard = objc::rc::StrongPtr::new(event);
+            let _area_guard = objc::rc::StrongPtr::retain(area);
+            (*event).set_ivar("irisArea", area);
+            (*event).set_ivar("irisKind", if inside { 8u64 } else { 9u64 });
+            if inside {
+                let _: () = msg_send![bar, mouseEntered: event];
+            } else {
+                let _: () = msg_send![bar, mouseExited: event];
+            }
+            (*event).set_ivar("irisArea", nil);
+            break;
+        }
     }
 }
 
@@ -182,6 +323,10 @@ pub(crate) fn sync_traffic_lights(window: &gpui::Window, visible: bool, titlebar
             let _: () = msg_send![close_btn, setFrame: close_f];
             let _: () = msg_send![min_btn, setFrame: min_f];
             let _: () = msg_send![zoom_btn, setFrame: zoom_f];
+            let bar: id = msg_send![close_btn, superview];
+            if bar != nil {
+                let _: () = msg_send![bar, updateTrackingAreas];
+            }
         }
     }
 }
@@ -1083,12 +1228,12 @@ pub(crate) fn titlebar_double_click(window: &gpui::Window) {
     window.titlebar_double_click();
 }
 
-/// Debug tooling: feeds GPUI's view a synthetic mouse move (and optional left click)
+/// Debug tooling: feeds GPUI's view a synthetic mouse move and optional clicks
 /// at `(x, y)` in GPUI's top-left window points.
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub(crate) fn synth_mouse(
     window: &gpui::Window,
-    click: bool,
+    action: super::SyntheticMouse,
     x: f64,
     y: f64,
 ) -> Option<Box<dyn FnOnce()>> {
@@ -1110,9 +1255,42 @@ pub(crate) fn synth_mouse(
                 clickCount: clicks pressure: 1.0f32]
         };
         let _: () = msg_send![view, mouseMoved: make(5, 0)];
-        if click {
-            let _: () = msg_send![view, mouseDown: make(1, 1)];
-            let _: () = msg_send![view, mouseUp: make(2, 1)];
+        use super::SyntheticMouse;
+        match action {
+            SyntheticMouse::Move => {}
+            SyntheticMouse::Click | SyntheticMouse::DoubleClick => {
+                let count = if action == SyntheticMouse::DoubleClick {
+                    2
+                } else {
+                    1
+                };
+                for i in 1..=count {
+                    let _: () = msg_send![view, mouseDown: make(1, i)];
+                    let _: () = msg_send![view, mouseUp: make(2, i)];
+                }
+            }
+            SyntheticMouse::RightClick => {
+                // AppKit's synthetic event initializer reports buttonNumber 0
+                // even for rightMouseDown. GPUI reads the field, not the type.
+                unsafe extern "C" {
+                    fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
+                }
+                let right = |ty| -> id {
+                    let event = make(ty, 1);
+                    let cg: *mut c_void = msg_send![event, CGEvent];
+                    if cg.is_null() {
+                        return nil;
+                    }
+                    // kCGMouseEventButtonNumber = 3, kCGMouseButtonRight = 1.
+                    CGEventSetIntegerValueField(cg, 3, 1);
+                    msg_send![class!(NSEvent), eventWithCGEvent: cg]
+                };
+                let (down, up) = (right(3), right(4));
+                if down != nil && up != nil {
+                    let _: () = msg_send![view, rightMouseDown: down];
+                    let _: () = msg_send![view, rightMouseUp: up];
+                }
+            }
         }
     }))
 }
@@ -1120,6 +1298,20 @@ pub(crate) fn synth_mouse(
 #[cfg(test)]
 mod tests {
     use super::{floating_collection_behavior, should_strip_menu_key_equivalent, traffic_light_y};
+
+    #[test]
+    fn rollover_matches_only_the_native_three_button_tracking_area() {
+        use cocoa::foundation::{NSPoint, NSRect, NSSize};
+        let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+        let close = rect(12., 7., 14., 14.);
+        let zoom = rect(58., 7., 14., 14.);
+        let matches = |area| super::is_lights_area(area, close, zoom);
+        assert!(matches(rect(12., 7., 60., 14.)));
+        assert!(!matches(rect(12., 8., 60., 14.)));
+        assert!(!matches(zoom));
+        assert!(!matches(rect(50., -1., 30., 30.)));
+        assert!(!matches(rect(0., 0., 900., 32.)));
+    }
 
     #[test]
     fn native_light_diameter_matches_square_and_legacy_frames() {

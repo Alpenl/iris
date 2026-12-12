@@ -19,6 +19,12 @@ pub struct PlaybackView<'a, S = Session> {
     session: &'a S,
 }
 
+impl PlaybackView<'_> {
+    pub fn native_photo_rotation(&self) -> Option<u16> {
+        self.session.native_photo_rotation()
+    }
+}
+
 impl<S> Clone for PlaybackView<'_, S> {
     fn clone(&self) -> Self {
         *self
@@ -42,6 +48,17 @@ impl<'a, S: SessionPort> PlaybackView<'a, S> {
 
     pub fn is_failed(&self) -> bool {
         self.session.is_failed()
+    }
+
+    /// Preparation may have finished while the first frame is still decoding.
+    /// A failed photo will never deliver that frame.
+    pub fn photo_decode_pending(&self) -> bool {
+        self.kind() == Some(Kind::Photo) && !self.state().loaded && !self.is_failed()
+    }
+
+    /// A failed source retains its media kind but no longer accepts transforms.
+    pub fn can_rotate_or_flip(&self) -> bool {
+        matches!(self.kind(), Some(Kind::Photo | Kind::Video)) && !self.is_failed()
     }
 
     pub fn current(&self) -> Option<&'a Path> {

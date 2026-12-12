@@ -17,6 +17,7 @@ pub fn annotation_error_code(error: AnnotationError) -> ErrorCode {
         AnnotationError::QuotaExceeded => ErrorCode::QuotaExceeded,
         AnnotationError::Backpressure => ErrorCode::Backpressure,
         AnnotationError::RangeInvalid => ErrorCode::RangeInvalid,
+        AnnotationError::Conflict => ErrorCode::StaleHandle,
         AnnotationError::Cancelled => ErrorCode::Cancelled,
         AnnotationError::Io => ErrorCode::IoError,
     }

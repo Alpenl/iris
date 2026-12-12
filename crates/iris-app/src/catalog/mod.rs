@@ -8,6 +8,7 @@
 
 mod navigation;
 mod persistence;
+mod photo_filter;
 mod photo_prefetch;
 mod playlist;
 mod sync;
@@ -36,6 +37,7 @@ pub use navigation::{
     resolve_queue_paths,
 };
 pub use persistence::{SAVE_EVERY, StoreFlushIntent, StoreFlushReceipt};
+pub use photo_filter::{PhotoColorFilter, PhotoFilter, PhotoRatingFilter};
 pub use photo_prefetch::{
     CachedPhotoEntry, DEFAULT_PHOTO_CACHE_BYTES, PhotoPrefetchPlan, PhotoPrefetchRole,
     PhotoPrefetchSlot, compute_photo_prefetch_plan,
@@ -144,6 +146,7 @@ pub struct CatalogController {
     active_source: ActiveSource,
     local_dir: LocalDirectory,
     filter: MediaFilter,
+    photo_filter: PhotoFilter,
     sort_by: SortBy,
     sort_order: SortOrder,
     plugin_sort_override: Option<(SortBy, SortOrder)>,
@@ -176,6 +179,7 @@ pub struct CatalogController {
     remote_load: Option<RemoteLoadCancel>,
     remote_work_slot: Arc<futures::lock::Mutex<()>>,
     queue: PlayQueue,
+    queue_before_privacy: Option<PlayQueue>,
     queue_store: QueueStore,
     locations: LocationStore,
     store: Store,
@@ -225,6 +229,7 @@ impl CatalogController {
             active_source: ActiveSource::Local,
             local_dir: LocalDirectory::default(),
             filter: MediaFilter::All,
+            photo_filter: PhotoFilter::default(),
             sort_by,
             sort_order,
             plugin_sort_override: None,
@@ -260,6 +265,7 @@ impl CatalogController {
             remote_load: None,
             remote_work_slot: Arc::new(futures::lock::Mutex::new(())),
             queue,
+            queue_before_privacy: None,
             queue_store,
             locations,
             store,
@@ -300,12 +306,8 @@ impl CatalogController {
     }
 
     pub fn cycle_sidebar_mode(&mut self) -> SidebarMode {
-        let next = match self.sidebar_mode {
-            SidebarMode::Playlist => SidebarMode::Browse,
-            SidebarMode::Browse => SidebarMode::Playlist,
-        };
-        self.sidebar_mode = next;
-        self.sidebar_mode_explicit = true;
+        let next = self.sidebar_mode.cycled();
+        self.set_sidebar_mode(next);
         next
     }
 
@@ -478,6 +480,7 @@ impl CatalogController {
     pub fn refresh_shared_stores(&mut self) -> bool {
         self.locations.reload();
         self.store.refresh_from_disk();
+        self.invalidate_photo_filter();
         self.reconcile_plugin_store_edits();
         let next_favs = self.store.favorites();
         let favs_changed = self.favorite_uris != next_favs;

@@ -290,35 +290,24 @@ class IrisPluginCliTests(unittest.TestCase):
         )
 
     def test_check_devtools_gates_keeps_dev_sideload_a_runtime_setting(self):
-        dt_root = self.root / "repo"
-        gated = (
-            "crates/iris/src/debug.rs",
-            "crates/iris-core/src/player/mod.rs",
-            "crates/iris-app/src/model/debug.rs",
-        )
-        for rel in gated:
-            p = dt_root / rel
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text('#![cfg(any(debug_assertions, feature = "devtools"))]\n', encoding="utf-8")
-
         valid_pkgs = {
             "iris": {"features": {"devtools": ["iris-core/devtools", "iris-app/devtools"]}},
             "iris-core": {"features": {"devtools": []}},
             "iris-app": {"features": {"devtools": ["iris-core/devtools"]}},
             "iris-plugin-host": {"features": {"test-support": []}},
         }
-        check_project.check_devtools_gates(valid_pkgs, dt_root)
+        check_project.check_devtools_gates(valid_pkgs, check_project.ROOT)
 
         bad_host = {
             **valid_pkgs,
             "iris-plugin-host": {"features": {"devtools": []}},
         }
         with self.assertRaisesRegex(AssertionError, "iris-plugin-host must not define a devtools feature"):
-            check_project.check_devtools_gates(bad_host, dt_root)
+            check_project.check_devtools_gates(bad_host, check_project.ROOT)
 
-        (dt_root / "crates/iris-app/src/model/debug.rs").write_text("pub fn ungated() {}\n", encoding="utf-8")
         with self.assertRaisesRegex(AssertionError, "missing devtools cfg gate"):
-            check_project.check_devtools_gates(valid_pkgs, dt_root)
+            check_project.check_control_gate("crates/iris-app/src/model/debug.rs",
+                                             "impl AppModel<Session> { pub fn debug_mpv_command() {} }")
 
     def test_validate_manifest_allows_declarative_preset_only_package(self):
         preset_only = {

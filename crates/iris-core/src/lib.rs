@@ -21,6 +21,7 @@ pub mod player;
 pub mod playlist;
 pub mod plugin_ids;
 pub mod preset;
+pub mod profile_restore;
 pub mod settings;
 pub mod store;
 pub mod vault;

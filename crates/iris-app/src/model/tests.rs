@@ -26,7 +26,7 @@ use iris_core::player::{
 use iris_core::settings::{
     DockStyle, Hwdec, OnEof, OsdAnchor, Settings, SubLang, UiSize, WindowFrame,
 };
-use iris_core::store::Store;
+use iris_core::store::{AnnotationEdit, ColorLabel, Store};
 use iris_core::vault::CredentialVault;
 use iris_plugin_host::{PluginHost, PluginStatus};
 
@@ -41,6 +41,8 @@ use crate::plugins::{
     should_record_progress, should_suppress_playback_error_toast,
 };
 use crate::workbench::{StartupWorkbench, WindowStateSnapshot};
+
+mod photo_edits;
 
 struct TempAppDir {
     path: PathBuf,
@@ -343,6 +345,335 @@ fn build_test_app_model(
     let mut app = AppModel::from_parts(playback, catalog, plugins, startup.workbench);
     app.apply_startup_session_settings();
     (app, settings_file, store_dir, media_file)
+}
+
+#[test]
+fn photo_selection_tracks_an_in_flight_turn_without_retargeting_the_player() {
+    use iris_core::catalog::LocalDirectory;
+    use iris_core::library::entry_from_path;
+
+    let dir = TempAppDir::new("photo-selection");
+    let (mut app, _, _, video) = build_test_app_model(&dir, Rc::default());
+    let [a, b, c] = ["a.jpg", "b.jpg", "c.jpg"].map(|name| dir.join(name));
+    let current = MediaUri::Local(a.clone());
+    app.playback.session_mut().kind = Some(Kind::Photo);
+    app.playback.session_mut().local_path = Some(a.clone());
+    app.workbench.settings.photo_filmstrip = true;
+    app.catalog.set_local_directory(
+        LocalDirectory {
+            folder: Some(dir.path.clone()),
+            entries: [a.clone(), b.clone(), c.clone(), video.clone()]
+                .into_iter()
+                .map(|path| entry_from_path(path).unwrap())
+                .collect(),
+            subfolders: vec![],
+        },
+        &app.plugins,
+        Some(&current),
+        Some(&a),
+    );
+    assert_eq!(app.selected_photo_index(), Some(0));
+    let first = app.begin_local_open(Some(b.clone()));
+    assert_eq!(app.selected_photo_index(), Some(1));
+    assert_eq!(app.prioritized_filmstrip_window()[0], b);
+    let Some(StepAction::OpenMediaUri { uri, .. }) = app.photo_step_target(1) else {
+        panic!("expected third photo");
+    };
+    assert_eq!(uri.as_local_path(), Some(c.as_path()));
+    app.begin_local_open(Some(c.clone()));
+    assert!(!app.playback.accept_prepared_load(first));
+    assert_eq!(app.selected_photo_index(), Some(2));
+    assert_eq!(app.prioritized_filmstrip_window()[0], c);
+    assert_eq!(app.playback.view().current(), Some(a.as_path()));
+    app.cancel_in_flight_media_loads();
+    assert_eq!(app.selected_photo_index(), Some(0));
+    assert_eq!(app.prioritized_filmstrip_window()[0], a);
+    let failed = app.begin_local_open(Some(b));
+    assert!(app.playback.accept_prepared_load(failed));
+    app.playback.on_media_open_failed(Instant::now());
+    assert_eq!(app.prioritized_filmstrip_window()[0], a);
+    for outside in [video, dir.join("different-folder/image.jpg")] {
+        app.begin_local_open(Some(outside));
+        assert_eq!(app.selected_photo_index(), Some(0));
+        app.cancel_in_flight_media_loads();
+    }
+    assert!(app.push_queue_item(QueueItem::new(current, "a", Kind::Photo)));
+    assert_eq!(app.selected_photo_index(), None);
+    assert!(app.prioritized_filmstrip_window().is_empty());
+}
+
+#[test]
+fn photo_comparison_cannot_leave_the_local_album_in_a_mixed_queue() {
+    let dir = TempAppDir::new("photo-compare-queue");
+    let path = dir.join("a.jpg");
+    let current = MediaUri::from(path.clone());
+    for (other, supported) in [
+        (MediaUri::from(dir.join("b.jpg")), true),
+        (MediaUri::from(dir.join("other/b.jpg")), false),
+        (
+            MediaUri::HttpUrl("https://example.invalid/b.jpg".into()),
+            false,
+        ),
+        (
+            MediaUri::Plugin {
+                plugin_id: "sample".into(),
+                source_id: "photos".into(),
+                entry_id: "b".into(),
+            },
+            false,
+        ),
+    ] {
+        let profile = TempAppDir::new("photo-compare-profile");
+        let (mut app, _, _, _) = build_test_app_model(&profile, Rc::default());
+        app.playback.session_mut().kind = Some(Kind::Photo);
+        app.playback.session_mut().local_path = Some(path.clone());
+        assert!(app.push_queue_item(QueueItem::new(current.clone(), "a", Kind::Photo)));
+        assert!(app.push_queue_item(QueueItem::new(other.clone(), "b", Kind::Photo)));
+        assert!(
+            matches!(app.photo_step_target(1), Some(StepAction::OpenMediaUri { uri, .. }) if uri == other)
+        );
+        assert_eq!(app.photo_compare_target().is_some(), supported, "{other}");
+    }
+}
+
+#[test]
+fn photo_rating_and_colour_follow_the_original_file_across_navigation() {
+    let dir = TempAppDir::new("photo-annotations");
+    let (mut app, _, store_dir, _) = build_test_app_model(&dir, Rc::default());
+    let a = dir.join("A.jpg");
+    let b = dir.join("B.jpg");
+    std::fs::write(&a, b"original").unwrap();
+    app.playback.session_mut().kind = Some(Kind::Photo);
+    app.playback.session_mut().state.loaded = true;
+    for edit in [
+        AnnotationEdit::Color {
+            color: Some(ColorLabel::Green),
+        },
+        AnnotationEdit::Rating { rating: 4 },
+        AnnotationEdit::Rating { rating: 0 },
+    ] {
+        app.playback.session_mut().local_path = Some(a.clone());
+        let expected = if let AnnotationEdit::Rating { rating } = &edit {
+            *rating
+        } else {
+            0
+        };
+        let (target, uri, edit, cancel, job) =
+            app.begin_host_annotation(Some(edit)).unwrap().unwrap();
+        assert!(app.advance_plugin_media().0);
+        app.playback.session_mut().local_path = Some(b.clone());
+        // Start the actual storage transaction only *after* changing the session.
+        let (result, _lease) = job.run(&target, &uri, edit.as_ref(), &cancel);
+        assert!(result.is_ok(), "navigation cancelled a confirmed edit");
+        app.finish_host_annotation(true, result);
+        let disk = Store::load_from_dir(&store_dir);
+        for store in [&disk, app.catalog.store()] {
+            let saved = store.annotations(&MediaUri::Local(a.clone())).unwrap();
+            assert_eq!(
+                (saved.rating, saved.color),
+                (expected, Some(ColorLabel::Green))
+            );
+            assert!(store.annotations(&MediaUri::Local(b.clone())).is_none());
+        }
+    }
+    assert_eq!(std::fs::read(a).unwrap(), b"original");
+}
+
+#[test]
+fn photo_edits_are_rejected_during_local_and_remote_loads_and_before_decode() {
+    let dir = TempAppDir::new("photo-not-ready");
+    let (mut app, _, store_dir, _) = build_test_app_model(&dir, Rc::default());
+    app.playback.session_mut().kind = Some(Kind::Photo);
+    let rate = Some(AnnotationEdit::Rating { rating: 4 });
+    app.playback.session_mut().state.loaded = false;
+    assert!(app.begin_host_annotation(rate.clone()).is_err());
+    app.playback.session_mut().state.loaded = true;
+    app.begin_local_open(Some(dir.join("B.jpg")));
+    assert!(app.begin_host_annotation(rate.clone()).is_err());
+    app.cancel_in_flight_media_loads();
+    let _remote = app.begin_remote_stream_open();
+    assert!(app.playback.pending_path().is_none());
+    assert!(app.begin_host_annotation(rate).is_err());
+    assert!(
+        app.begin_host_annotation(Some(AnnotationEdit::Color { color: None }))
+            .is_err()
+    );
+    assert!(!store_dir.join("annotations.json").exists());
+}
+
+#[test]
+fn photo_annotation_visibility_and_access_follow_privacy_and_session_identity() {
+    let dir = TempAppDir::new("photo-private");
+    let (mut app, _, store_dir, _) = build_test_app_model(&dir, Rc::default());
+    app.playback.session_mut().kind = Some(Kind::Photo);
+    assert!(app.can_access_photo_annotations());
+    for (privacy, private_identity) in [(true, false), (true, true), (false, true)] {
+        app.set_privacy_mode(privacy);
+        app.playback.session_mut().private_identity = private_identity;
+        assert!(!app.can_access_photo_annotations());
+        assert!(app.begin_host_annotation(None).unwrap().is_none());
+        assert!(
+            app.begin_host_annotation(Some(AnnotationEdit::Rating { rating: 4 }))
+                .is_err()
+        );
+    }
+    app.playback.session_mut().private_identity = false;
+    assert!(app.can_access_photo_annotations());
+    assert!(!store_dir.join("annotations.json").exists());
+}
+
+#[test]
+fn photo_navigation_cancels_reads_and_privacy_and_shutdown_still_cancel_writes() {
+    for boundary in ["refresh", "privacy", "shutdown", "video"] {
+        let dir = TempAppDir::new("photo-cancel");
+        let (mut app, _, store_dir, _) = build_test_app_model(&dir, Rc::default());
+        if boundary != "video" {
+            app.playback.session_mut().kind = Some(Kind::Photo);
+        }
+        app.playback.session_mut().state.loaded = true;
+        let edit = (boundary != "refresh").then_some(AnnotationEdit::Rating { rating: 4 });
+        let (target, uri, edit, cancel, job) = app.begin_host_annotation(edit).unwrap().unwrap();
+        match boundary {
+            "refresh" | "video" => assert!(app.advance_plugin_media().0),
+            "privacy" => {
+                app.set_privacy_mode(true);
+            }
+            "shutdown" => app.shutdown_plugins(),
+            _ => unreachable!(),
+        }
+        let (result, _lease) = job.run(&target, &uri, edit.as_ref(), &cancel);
+        assert!(matches!(result, Err(ErrorCode::Cancelled)), "{boundary}");
+        assert!(!store_dir.join("annotations.json").exists());
+    }
+}
+
+#[test]
+fn failed_restore_guards_survive_sibling_refresh_pending_edits_and_new_windows() {
+    let dir = TempAppDir::new("restore-source");
+    let (mut source, settings, _, _) = build_test_app_model(&dir, Rc::default());
+    let locations = dir.join("locations.json");
+    let old = source.export_workbench_sync_snapshot();
+    source.catalog.locations_mut().block_writes();
+    source.workbench.keymap.block_writes();
+    source.workbench.presets.block_writes();
+    source.workbench.preset_rt.block_settings_writes();
+    let guarded = source.export_workbench_sync_snapshot();
+    let independent = r#"{ "bookmarks" : [] }"#;
+    for pending in [false, true] {
+        let peer_dir = TempAppDir::new("restore-peer");
+        let (mut peer, _, _, _) = build_test_app_model(&peer_dir, Rc::default());
+        assert!(
+            !peer.inherit_workbench_write_blocks(&guarded),
+            "other profiles are independent"
+        );
+        peer.workbench =
+            StartupWorkbench::from_paths(settings.clone(), dir.join("keymap.json")).workbench;
+        *peer.catalog.locations_mut() = LocationStore::load_from(&locations);
+        std::fs::write(&locations, independent).unwrap();
+        peer.playback.session_mut().commands.clear();
+        if pending {
+            peer.workbench.settings.privacy_mode = true;
+            assert!(peer.inherit_workbench_write_blocks(&guarded));
+            assert!(peer.settings().privacy_mode);
+        } else {
+            assert!(peer.apply_workbench_sync_snapshot(&guarded).changed);
+        }
+        assert!(peer.playback.session().commands.is_empty());
+        peer.apply_workbench_sync_snapshot(&old);
+        peer.refresh_shared_stores();
+        assert!(peer.workbench().is_settings_write_blocked());
+        assert!(peer.keymap().is_write_blocked());
+        assert!(peer.workbench().is_presets_write_blocked());
+        assert!(peer.catalog().locations().is_write_blocked());
+        assert!(!LocationStore::load_from(&locations).is_write_blocked());
+        let startup = peer.clone_workbench_for_secondary_window();
+        let (workbench, mut fresh) = startup.into_parts();
+        assert!(workbench.is_settings_write_blocked());
+        assert!(workbench.keymap().is_write_blocked());
+        assert!(workbench.is_presets_write_blocked());
+        fresh.reload();
+        assert!(fresh.replace_bookmarks(Vec::new()).is_err());
+        assert_eq!(std::fs::read_to_string(&locations).unwrap(), independent);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_restore_protects_a_new_keymap_symlink_from_edits_in_both_windows() {
+    use iris_core::backup::{BackupError, BackupSelection};
+    use iris_core::keymap::KeymapScheme;
+
+    let dir = TempAppDir::new("restore-link");
+    let (mut source, _, _, _) = build_test_app_model(&dir, Rc::default());
+    let peer_dir = TempAppDir::new("restore-link-peer");
+    let (mut peer, _, _, _) = build_test_app_model(&peer_dir, Rc::default());
+    peer.workbench = source.clone_workbench_for_secondary_window().workbench;
+    let selection = BackupSelection {
+        settings: false,
+        keymap: true,
+        bookmarks: false,
+        presets: false,
+    };
+    let bundle = source
+        .export_profile_bundle_json("1.0.0", selection)
+        .unwrap();
+    let keymap = dir.join("keymap.json");
+    let target = dir.join("independent.json");
+    std::fs::write(&target, "{}").unwrap();
+    std::os::unix::fs::symlink(&target, &keymap).unwrap();
+
+    let err = source
+        .import_profile_bundle_bytes(bundle.as_bytes(), selection, Instant::now())
+        .unwrap_err();
+    assert_eq!(err, BackupError::WriteBlocked(vec!["keymap.json"]));
+    assert!(
+        peer.apply_workbench_sync_snapshot(&source.export_workbench_sync_snapshot())
+            .changed
+    );
+    for window in [&mut source, &mut peer] {
+        assert_eq!(window.write_blocked_configs(), vec!["keymap.json"]);
+        window.workbench_mut().set_keymap_scheme(KeymapScheme::Iina);
+        assert_eq!(std::fs::read_link(&keymap).unwrap(), target);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{}");
+    }
+}
+
+#[test]
+fn sibling_settings_retry_redraws_without_resetting_session_overrides() {
+    let dir = TempAppDir::new("sync-save-status");
+    let (mut peer, settings, _, _) = build_test_app_model(&dir, Rc::default());
+    let mut source = peer.clone_workbench_for_secondary_window().workbench;
+    peer.workbench.settings.volume = Some(37.);
+    peer.playback.session_mut().commands.clear();
+
+    // A changed setting still reaches the player even when saving failed.
+    std::fs::create_dir(&settings).unwrap();
+    source.set_on_eof(OnEof::Next);
+    assert!(source.settings_save_pending());
+    assert!(
+        peer.apply_workbench_sync_snapshot(&source.export_sync_snapshot())
+            .changed
+    );
+    assert_eq!(peer.settings().on_eof, OnEof::Next);
+    assert_eq!(peer.playback.session().commands, ["apply_settings"]);
+    assert!(peer.workbench().settings_save_pending());
+
+    // A plugin may override loop-file without changing the user's preference.
+    peer.playback
+        .session_mut()
+        .execute(Command::SetLoop(true))
+        .unwrap();
+    peer.playback.session_mut().commands.clear();
+    std::fs::remove_dir(&settings).unwrap();
+    assert!(source.retry_settings_save());
+    assert!(
+        peer.apply_workbench_sync_snapshot(&source.export_sync_snapshot())
+            .changed
+    );
+    assert!(!peer.workbench().settings_save_pending());
+    assert_eq!(peer.settings().volume, Some(37.));
+    assert!(peer.playback.session().commands.is_empty());
+    assert!(peer.playback.session().state.loop_file);
 }
 
 #[test]
@@ -2644,6 +2975,223 @@ fn unified_playback_modes_cycle_toggle_loop_queue_stop_after_current_and_snapsho
 }
 
 #[test]
+fn missing_source_suggests_install_without_interrupting_playback() {
+    let dir = TempAppDir::new("recent-source");
+    let (mut app, _, _, media) = build_test_app_model(&dir, Default::default());
+    let pid = "example.uninstalled";
+    let action = app.plugins().source_setup_action(pid).unwrap();
+    assert!(matches!(action, "安装插件" | "Install plugin"));
+    let out = app.resolve_plugin_entry(pid, "videos", "a", None, None, Instant::now());
+    assert!(out.effects.iter().any(|effect| matches!(effect,
+        crate::plugins::PluginSideEffect::ShowToast { message, is_error: true } if message.contains(action) && message.contains(pid)
+    )));
+    assert!(!app.has_media_load_pending());
+    assert_eq!(
+        app.playback.session().current_media_uri(),
+        Some(MediaUri::Local(media))
+    );
+    app.shutdown_plugins();
+}
+
+#[test]
+fn privacy_round_trip_restores_queue_and_fences_late_work_and_progress() {
+    let dir = TempAppDir::new("privacy-round-trip");
+    let (mut app, _, store, media) = build_test_app_model(&dir, Default::default());
+    let path = store.join("queue.json");
+    let item = |name: &str| {
+        let file = dir.join(&format!("{name}.mp4"));
+        std::fs::write(&file, b"stub").unwrap();
+        QueueItem::new(MediaUri::Local(file), name, Kind::Video)
+    };
+    assert!(app.push_queue_item(item("before")));
+    let public = std::fs::read(&path).unwrap();
+    let epoch = app.privacy_epoch();
+    app.toggle_privacy_mode();
+    app.clear_queue();
+    assert!(app.push_queue_item(item("private")));
+    app.finish_media_open();
+    let generation = app.begin_local_open(Some(media.clone()));
+    assert!(!app.catalog.save_queue().unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), public);
+    app.set_privacy_mode(false);
+    assert_ne!(app.privacy_epoch(), epoch);
+    assert!(!app.playback.accept_prepared_load(generation));
+    assert!(app.push_queue_item(item("after")));
+    app.persist_shutdown_state(None, Instant::now());
+    let saved = iris_core::store::QueueStore::load_from(&path);
+    assert_eq!(saved.items(), &[item("before"), item("after")]);
+    assert_eq!(Store::load_from_dir(&store).resume_path(&media), 0.);
+    app.finish_media_open();
+    app.save_current_progress_sync(Instant::now());
+    assert!(Store::load_from_dir(&store).resume_path(&media) > 60.);
+    app.shutdown_plugins();
+    drop(app);
+    let (reopened, _, _, _) = build_test_app_model(&dir, Default::default());
+    assert_eq!(reopened.queue_items_snapshot().len(), 2);
+    reopened.shutdown_plugins();
+}
+
+#[test]
+fn privacy_toggle_preserves_stop_after_current_on_the_same_queue_item() {
+    let dir = TempAppDir::new("privacy-queue-stop");
+    let (mut app, _, _, media) = build_test_app_model(&dir, Default::default());
+    app.push_queue_item(QueueItem::new(
+        MediaUri::Local(media),
+        "Current",
+        Kind::Video,
+    ));
+    app.set_playback_mode(OnEof::Pause);
+    for private in [true, false] {
+        app.set_privacy_mode(private);
+        assert_eq!(app.effective_playback_mode(), OnEof::Pause);
+    }
+    app.shutdown_plugins();
+}
+
+#[test]
+fn privacy_backup_switch_does_not_make_private_playback_a_public_return_target() {
+    use iris_core::backup::BackupSelection;
+    let dir = TempAppDir::new("privacy-backup");
+    let (mut app, _, store, _) = build_test_app_model(&dir, Default::default());
+    let public = QueueItem::new(
+        MediaUri::HttpUrl("https://example.com/public.mp4".into()),
+        "Public",
+        Kind::Video,
+    );
+    app.push_queue_item(public.clone());
+    let export = app
+        .export_profile_bundle_json("0.0.34", BackupSelection::default())
+        .unwrap();
+    app.set_privacy_mode(true);
+    app.finish_media_open();
+    app.begin_queue_cut_in();
+    assert!(app.catalog.queue_return_anchor().is_some());
+    app.clear_queue();
+    app.import_profile_bundle_bytes(
+        export.as_bytes(),
+        BackupSelection::default(),
+        Instant::now(),
+    )
+    .unwrap();
+    assert!(!app.settings().privacy_mode);
+    assert_eq!(app.queue_items_snapshot(), vec![public.clone()]);
+    app.begin_queue_cut_in();
+    assert!(app.catalog.queue_return_anchor().is_none());
+    assert!(
+        matches!(app.step_media(1, false, Instant::now()), StepAction::OpenMediaUri { uri, .. } if uri == public.uri)
+    );
+    assert!(app.catalog.queue_return_anchor().is_none());
+    app.persist_shutdown_state(None, Instant::now());
+    assert_eq!(
+        iris_core::store::QueueStore::load_from(&store.join("queue.json")).items(),
+        &[public]
+    );
+    app.shutdown_plugins();
+}
+
+#[test]
+fn importing_privacy_settings_fences_both_windows_once_and_preserves_the_public_queue() {
+    use iris_core::backup::BackupSelection;
+    let dir = TempAppDir::new("privacy-import-sync");
+    let (mut source, settings, store, media) = build_test_app_model(&dir, Default::default());
+    let selection = BackupSelection::default();
+    let public = source
+        .export_profile_bundle_json("0.0.34", selection)
+        .unwrap();
+    source.set_privacy_mode(true);
+    let private = source
+        .export_profile_bundle_json("0.0.34", selection)
+        .unwrap();
+    source.set_privacy_mode(false);
+
+    let item = QueueItem::new(MediaUri::Local(media.clone()), "public", Kind::Video);
+    assert!(source.push_queue_item(item.clone()));
+    let queue = store.join("queue.json");
+    let original = std::fs::read(&queue).unwrap();
+    let now = Instant::now();
+    let wb = source.clone_workbench_for_secondary_window().workbench;
+    let (plugins, _wake) = PluginController::open_shared_window(
+        source.plugins().shared_host(),
+        Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled()),
+        &wb.settings().disabled_plugins,
+        &wb.settings().theme_id,
+        Vec::new(),
+        now,
+    );
+    let mut peer = AppModel::from_parts(
+        PlaybackOrchestrator::new(MockAppSession::new(media.clone(), Default::default()), now),
+        CatalogController::with_stores(
+            LocationStore::load_from(&dir.join("locations.json")),
+            Store::load_from_dir(&store),
+            SidebarMode::Browse,
+            SortBy::Name,
+            SortOrder::Asc,
+            now,
+        ),
+        plugins,
+        wb,
+    );
+    peer.workbench.settings.volume = Some(37.);
+    for (bundle, enabled) in [(private, true), (public, false)] {
+        let before = (source.privacy_epoch(), peer.privacy_epoch());
+        let stale = peer.begin_local_open(Some(media.clone()));
+        source
+            .import_profile_bundle_bytes(bundle.as_bytes(), selection, Instant::now())
+            .unwrap();
+        let written = std::fs::read(&settings).unwrap();
+        let snap = source.export_workbench_sync_snapshot();
+        peer.apply_workbench_sync_snapshot(&snap);
+        peer.apply_workbench_sync_snapshot(&snap);
+        assert_eq!(source.privacy_epoch(), before.0 + 1);
+        assert_eq!(peer.privacy_epoch(), before.1 + 1);
+        assert_eq!(peer.settings().privacy_mode, enabled);
+        assert_eq!(peer.settings().volume, Some(37.));
+        assert!(!peer.playback.accept_prepared_load(stale));
+        assert_eq!(std::fs::read(&settings).unwrap(), written);
+        if enabled {
+            peer.clear_queue();
+            assert!(peer.queue_items_snapshot().is_empty());
+        } else {
+            assert_eq!(peer.queue_items_snapshot(), vec![item.clone()]);
+        }
+        assert_eq!(std::fs::read(&queue).unwrap(), original);
+    }
+    peer.shutdown_plugins();
+    source.shutdown_plugins();
+}
+
+#[test]
+fn privacy_startup_and_sibling_sync_restore_the_public_queue() {
+    let dir = TempAppDir::new("privacy-startup");
+    let (mut app, _, store, media) = build_test_app_model(&dir, Default::default());
+    app.push_queue_item(QueueItem::new(
+        MediaUri::Local(media),
+        "before",
+        Kind::Video,
+    ));
+    let normal = app.export_workbench_sync_snapshot();
+    app.set_privacy_mode(true);
+    let private = app.export_workbench_sync_snapshot();
+    app.shutdown_plugins();
+    drop(app);
+    let (mut app, _, _, _) = build_test_app_model(&dir, Default::default());
+    assert!(app.settings().privacy_mode);
+    for _ in 0..2 {
+        app.apply_workbench_sync_snapshot(&private);
+        app.clear_queue();
+        app.apply_workbench_sync_snapshot(&normal);
+        assert!(!app.settings().privacy_mode);
+        assert_eq!(app.queue_items_snapshot().len(), 1);
+    }
+    assert!(
+        std::fs::read_to_string(store.join("queue.json"))
+            .unwrap()
+            .contains("before")
+    );
+    app.shutdown_plugins();
+}
+
+#[test]
 fn privacy_mode_keeps_queue_json_memory_only_across_mutations_and_shutdown() {
     let dir = TempAppDir::new("privacy-queue");
     let trace = Rc::new(RefCell::new(Vec::new()));
@@ -2810,4 +3358,122 @@ fn write_blocked_configs_reports_corrupt_queue_records_recent_and_import_guards_
 
     app.shutdown_plugins();
     host.shutdown();
+}
+
+#[test]
+fn folder_skip_sibling_edits_are_scoped_and_private_opens_leave_no_trace() {
+    use iris_core::store::FolderSkip;
+    let dir = TempAppDir::new("folder-skip-private");
+    let (mut app, _, profile, media) = build_test_app_model(&dir, Default::default());
+    let folder = media.parent().unwrap();
+    let zero = FolderSkip::default();
+    let skip = FolderSkip {
+        intro_seconds: 30,
+        outro_seconds: 12,
+    };
+    let path = profile.join("folder-skips.json");
+    app.finish_local_media_open(0.);
+    assert_eq!(app.current_folder_skip(), Some((folder, Some(zero))));
+    assert!(!app.set_folder_skip(&folder.join("other"), zero, skip));
+    assert!(!path.exists());
+    assert!(app.set_folder_skip(folder, zero, skip));
+    let peer = Store::load_from_dir(&profile);
+    assert_eq!(peer.folder_skip(folder).unwrap(), skip);
+    peer.save_folder_skip(folder, skip, zero).unwrap();
+    assert!(app.refresh_folder_skip());
+    assert_eq!(app.current_folder_skip(), Some((folder, Some(zero))));
+    assert!(!app.set_folder_skip(folder, skip, zero));
+    assert!(app.set_folder_skip(folder, zero, skip));
+    let original = std::fs::read(&path).unwrap();
+
+    app.set_privacy_mode(true);
+    assert_eq!(app.current_folder_skip(), None);
+    app.finish_local_media_open(0.);
+    app.playback.session_mut().commands.clear();
+    app.process_session_updates(vec![SessionEvent::Position(0.)], false, Instant::now());
+    assert!(app.playback.session().commands.is_empty());
+    assert!(!app.set_folder_skip(folder, skip, zero));
+    assert!(!app.refresh_folder_skip());
+    app.set_privacy_mode(false);
+    assert_eq!(app.current_folder_skip(), None);
+    assert!(!app.set_folder_skip(folder, skip, zero));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    app.finish_local_media_open(0.);
+    assert_eq!(app.current_folder_skip(), Some((folder, Some(skip))));
+    std::fs::write(&path, b"malformed").unwrap();
+    assert!(!app.set_folder_skip(folder, skip, zero));
+    assert_eq!(app.current_folder_skip(), Some((folder, None)));
+    assert_eq!(std::fs::read(&path).unwrap(), b"malformed");
+    app.shutdown_plugins();
+}
+
+#[test]
+fn folder_skip_single_and_batch_preserve_resume_until_a_real_eof() {
+    use iris_core::store::FolderSkip;
+    let dir = TempAppDir::new("folder-skip-resume");
+    let (mut app, _, profile, media) = build_test_app_model(&dir, Default::default());
+    let folder = media.parent().unwrap();
+    let rule = FolderSkip {
+        intro_seconds: 35,
+        outro_seconds: 10,
+    };
+    app.catalog
+        .store()
+        .save_folder_skip(folder, FolderSkip::default(), rule)
+        .unwrap();
+    let now = Instant::now();
+    let generation = app.begin_local_open(Some(media.clone()));
+    assert!(app.playback.accept_prepared_load(generation));
+    app.finish_local_media_open(0.);
+    app.playback.session_mut().commands.clear();
+    app.process_session_updates(vec![SessionEvent::Position(0.)], false, now);
+    assert_eq!(app.playback.session().commands, ["SeekAbsolute(35.0)"]);
+    app.playback.session_mut().state.time_pos = 67.;
+    app.save_current_progress_sync(now);
+    let resume = app.catalog.resume_for_local(true, Some(&media));
+    assert_eq!(resume, 67.);
+
+    let generation = app.begin_local_open(Some(media.clone()));
+    assert!(app.playback.accept_prepared_load(generation));
+    assert!(app.push_queue_item(QueueItem::new(
+        MediaUri::Local(media.clone()),
+        "01",
+        Kind::Video
+    )));
+    let next = dir.join("episode-02.mp4");
+    std::fs::write(&next, b"stub").unwrap();
+    assert!(app.push_queue_item(QueueItem::new(
+        MediaUri::Local(next.clone()),
+        "02",
+        Kind::Video
+    )));
+    app.finish_local_media_open(resume);
+    app.playback.session_mut().commands.clear();
+    for p in [0., 67., 229.8, 230.1] {
+        app.playback.session_mut().state.time_pos = p;
+        let report = app.process_session_updates(vec![SessionEvent::Position(p)], false, now);
+        assert_eq!(report.eof_outcome, EofOutcome::None);
+    }
+    assert_eq!(app.playback.session().commands, ["SeekAbsolute(240.0)"]);
+    assert_eq!(Store::load_from_dir(&profile).resume_path(&media), 67.);
+    let report = app.process_session_updates(vec![SessionEvent::Ended(true)], false, now);
+    assert_eq!(
+        report.eof_outcome,
+        EofOutcome::SaveAndStepNext {
+            wrap: false,
+            shuffle: false
+        }
+    );
+    app.save_current_progress_sync(now);
+    assert_eq!(Store::load_from_dir(&profile).resume_path(&media), 0.);
+    assert!(matches!(
+        app.step_media_with_mode(1, false, false, now),
+        StepAction::OpenMediaUri { uri: MediaUri::Local(path), .. } if path == next
+    ));
+    assert_eq!(
+        app.process_session_updates(vec![SessionEvent::Ended(true)], false, now)
+            .eof_outcome,
+        EofOutcome::None
+    );
+    app.shutdown_plugins();
 }

@@ -151,6 +151,202 @@ pub(super) fn page_json_with_req_echo(page: &SourcePage) -> String {
 }
 
 #[test]
+fn filmstrip_decodes_every_visible_thumbnail_even_at_the_edges() {
+    use iris_core::library::{Entry, Kind};
+
+    let mut rig = CatalogRig::new("filmstrip-edges");
+    let folder = rig.dir.0.join("Photos");
+    let entries = (0..27)
+        .map(|i| {
+            let name = format!("image-{i:02}.jpg");
+            Entry {
+                path: folder.join(&name),
+                name,
+                kind: Kind::Photo,
+                size: 1,
+                modified_secs: 0,
+            }
+        })
+        .collect();
+    rig.catalog.set_local_directory(
+        LocalDirectory {
+            folder: Some(folder),
+            entries,
+            subfolders: vec![],
+        },
+        &rig.plugins,
+        None,
+        None,
+    );
+    for pos in 0usize..27 {
+        let current = MediaUri::Local(rig.catalog.photo_paths()[pos].clone());
+        rig.catalog.sync_current_selection(Some(&current));
+        let photos = rig.catalog.photo_paths();
+        let work = rig.catalog.prioritized_filmstrip_window(Some(pos), true);
+        assert_eq!(work.len(), 13);
+        assert_eq!(work[0], photos[pos]);
+        let start = pos.saturating_sub(6).min(photos.len() - 13);
+        assert!(photos[start..start + 13].iter().all(|p| work.contains(p)));
+        if pos > 0 && pos + 1 < photos.len() {
+            assert_eq!(work[1], photos[pos + 1]);
+            assert_eq!(work[2], photos[pos - 1]);
+        }
+    }
+}
+
+#[test]
+fn photo_navigation_follows_filtered_order_and_leaves_queue_cut_ins_alone() {
+    use crate::catalog::StepAction;
+    use iris_core::catalog::QueueItem;
+    use iris_core::library::{Entry, Kind};
+
+    let mut rig = CatalogRig::new("photo-navigation");
+    let folder = rig.dir.0.join("Mixed");
+    let entries = ["a_trip.jpg", "b.mp4", "c.jpg", "d.mp3", "e_trip.png"]
+        .into_iter()
+        .map(|name| {
+            let path = folder.join(name);
+            Entry {
+                kind: library::kind_of(&path).unwrap(),
+                path,
+                name: name.to_owned(),
+                size: 1,
+                modified_secs: 0,
+            }
+        })
+        .collect();
+    let a = MediaUri::Local(folder.join("a_trip.jpg"));
+    let c = MediaUri::Local(folder.join("c.jpg"));
+    let e = MediaUri::Local(folder.join("e_trip.png"));
+    rig.catalog.set_local_directory(
+        LocalDirectory {
+            folder: Some(folder),
+            entries,
+            subfolders: vec![],
+        },
+        &rig.plugins,
+        Some(&a),
+        a.as_local_path(),
+    );
+    let target = |catalog: &CatalogController, current: &MediaUri, delta| {
+        catalog
+            .photo_step_target(current, delta)
+            .map(|action| match action {
+                StepAction::OpenMediaUri { uri, .. } => uri,
+                other => panic!("unexpected photo step {other:?}"),
+            })
+    };
+    let movie = MediaUri::Local(rig.dir.0.join("queued.mp4"));
+    rig.catalog
+        .push_queue_item(QueueItem::new(movie, "Movie", Kind::Video));
+    let queued = rig.catalog.queue().clone();
+    assert_eq!(target(&rig.catalog, &a, 1), Some(c.clone()));
+    // Second key repeat arrives while C is being prepared and A is still displayed.
+    assert_eq!(target(&rig.catalog, &c, 1), Some(e.clone()));
+    assert_eq!(target(&rig.catalog, &a, -1), Some(e.clone()));
+    assert_eq!(target(&rig.catalog, &a, 0), None);
+    assert_eq!(rig.catalog.queue(), &queued);
+    assert!(rig.catalog.queue_return_anchor().is_none());
+    rig.catalog.set_sort(
+        SortBy::Name,
+        SortOrder::Desc,
+        &rig.plugins,
+        Some(&a),
+        a.as_local_path(),
+    );
+    assert_eq!(target(&rig.catalog, &a, 1), Some(e.clone()));
+    rig.catalog.set_search_query("trip", Some(&a));
+    assert_eq!(target(&rig.catalog, &a, -1), Some(e.clone()));
+    assert_eq!(target(&rig.catalog, &c, 1), None);
+    rig.catalog.set_search_query("a_trip", Some(&a));
+    assert_eq!(target(&rig.catalog, &a, 1), None);
+
+    // Explicit queue wins over the browsed folder, skipping non-photos without consuming them.
+    rig.catalog
+        .push_queue_item(QueueItem::new(a.clone(), "A", Kind::Photo));
+    // The same photo is 1 / 1 in the filtered folder and 2 / 2 in the active queue.
+    assert_eq!(
+        rig.catalog.photo_counter_strings(Some(&a), true, true),
+        ("2".to_owned(), "2".to_owned())
+    );
+    assert_eq!(target(&rig.catalog, &a, 1), None);
+    rig.catalog
+        .push_queue_item(QueueItem::new(c.clone(), "C", Kind::Photo));
+    let before = rig.catalog.queue().clone();
+    assert_eq!(target(&rig.catalog, &a, -1), Some(c.clone()));
+    assert_eq!(target(&rig.catalog, &c, 1), Some(a.clone()));
+    assert_eq!(rig.catalog.queue(), &before);
+    rig.catalog.sync_queue_privacy(true);
+    rig.catalog
+        .push_queue_item(QueueItem::new(e.clone(), "Private", Kind::Photo));
+    assert_eq!(target(&rig.catalog, &c, 1), Some(e));
+    rig.catalog.sync_queue_privacy(false);
+    assert_eq!(target(&rig.catalog, &c, 1), Some(a));
+    assert_eq!(rig.catalog.queue(), &before);
+}
+
+#[test]
+fn photo_queue_counters_use_absolute_positions_and_repeated_steps_follow_pending_targets() {
+    use crate::catalog::StepAction;
+    use iris_core::catalog::QueueItem;
+    use iris_core::library::Kind;
+
+    let mut rig = CatalogRig::new("photo-queue-repeat");
+    let a = MediaUri::Local(rig.dir.0.join("a.jpg"));
+    let b = MediaUri::Local(rig.dir.0.join("b.jpg"));
+    let c = MediaUri::Local(rig.dir.0.join("c.jpg"));
+    let remote = MediaUri::HttpUrl("https://example.org/remote.jpg".into());
+    for (uri, title, kind) in [
+        (a.clone(), "A", Kind::Photo),
+        (
+            MediaUri::Local(rig.dir.0.join("movie.mp4")),
+            "Clip",
+            Kind::Video,
+        ),
+        (b.clone(), "B", Kind::Photo),
+        (c.clone(), "C", Kind::Photo),
+        (remote.clone(), "Remote", Kind::Photo),
+    ] {
+        assert!(
+            rig.catalog
+                .push_queue_item(QueueItem::new(uri, title, kind))
+        );
+    }
+    let counter = |catalog: &CatalogController, uri: &MediaUri| {
+        catalog.photo_counter_strings(Some(uri), uri.as_local_path().is_some(), true)
+    };
+    assert_eq!(counter(&rig.catalog, &b), ("3".to_owned(), "5".to_owned()));
+    rig.catalog
+        .set_filter(MediaFilter::FavoritesOnly, Some(&remote));
+    assert_eq!(
+        counter(&rig.catalog, &remote),
+        ("5".to_owned(), "5".to_owned())
+    );
+
+    // A is still displayed. Each key arrives before the previous local open commits.
+    let before = rig.catalog.queue().clone();
+    let mut pending = a.clone();
+    for (dir, expected) in [(1, &b), (1, &c), (-1, &b), (-1, &a), (-1, &remote)] {
+        let Some(StepAction::OpenMediaUri { uri, .. }) =
+            rig.catalog.photo_step_target(&pending, dir)
+        else {
+            panic!("missing queued photo after {pending:?}");
+        };
+        assert_eq!(&uri, expected);
+        pending = uri;
+    }
+    assert_eq!(rig.catalog.queue(), &before);
+    assert!(rig.catalog.remove_queue_uri(&b));
+    assert_eq!(counter(&rig.catalog, &b), ("—".to_owned(), "4".to_owned()));
+    assert!(
+        matches!(rig.catalog.photo_step_target(&b, 1), Some(StepAction::OpenMediaUri { uri, .. }) if uri == c)
+    );
+    assert!(
+        matches!(rig.catalog.photo_step_target(&b, -1), Some(StepAction::OpenMediaUri { uri, .. }) if uri == a)
+    );
+}
+
+#[test]
 fn local_directory_browsing_sorting_filtering_filmstrip_and_cached_parent_scan() {
     let mut rig = CatalogRig::new("catalog-local-browse");
     let media_root = rig.dir.0.join("Library").join("SummerTrip");
@@ -245,17 +441,17 @@ fn local_directory_browsing_sorting_filtering_filmstrip_and_cached_parent_scan()
     );
     assert_eq!(rig.catalog.filmstrip_index(), 0);
     assert_eq!(
-        rig.catalog.prioritized_filmstrip_window(true, true),
+        rig.catalog.prioritized_filmstrip_window(Some(0), true),
         vec![pic_m.clone(), pic_y.clone(), pic_z.clone()]
     );
     assert!(
         rig.catalog
-            .prioritized_filmstrip_window(false, true)
+            .prioritized_filmstrip_window(None, true)
             .is_empty()
     );
     assert!(
         rig.catalog
-            .prioritized_filmstrip_window(true, false)
+            .prioritized_filmstrip_window(Some(0), false)
             .is_empty()
     );
 
@@ -354,9 +550,8 @@ fn local_directory_browsing_sorting_filtering_filmstrip_and_cached_parent_scan()
     );
 }
 
-#[test]
-fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local() {
-    let mut rig = CatalogRig::new("catalog-plugin-browse");
+fn open_cloud_root(label: &str) -> CatalogRig {
+    let mut rig = CatalogRig::new(label);
     let local_folder = rig.dir.0.join("LocalVideos");
     std::fs::create_dir_all(&local_folder).unwrap();
     let local_file = local_folder.join("local_ep.mkv");
@@ -665,6 +860,91 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
         rig.catalog.rows().last(),
         Some(DirRow::LoadMore { next_page, .. }) if next_page == "token_p2"
     ));
+    rig
+}
+
+#[test]
+fn photo_queue_filter_does_not_hide_plugin_entries_or_navigation() {
+    use crate::catalog::{PhotoColorFilter, PhotoFilter, PhotoRatingFilter, StepAction};
+    use iris_core::catalog::QueueItem;
+    use iris_core::library::Kind;
+    use iris_core::store::ColorLabel;
+
+    let mut rig = open_cloud_root("catalog-photo-queue-browse");
+    let [a, b] = ["a.jpg", "b.jpg"].map(|name| MediaUri::Local(rig.dir.0.join(name)));
+    for uri in [&a, &b] {
+        assert!(
+            rig.catalog
+                .push_queue_item(QueueItem::new(uri.clone(), "Photo", Kind::Photo))
+        );
+    }
+    rig.player.uri = Some(a.clone());
+    rig.player.local_path = a.as_local_path().map(ToOwned::to_owned);
+    let original = rig.catalog.rows().to_vec();
+    assert!(matches!(
+        original.as_slice(),
+        [DirRow::Item(folder), DirRow::Item(media), DirRow::LoadMore { .. }]
+            if folder.is_folder() && media.media_kind() == Some(Kind::Video)
+    ));
+    let unrated = PhotoFilter {
+        rating: PhotoRatingFilter::Unrated,
+        ..Default::default()
+    };
+    rig.catalog.set_photo_filter(unrated, Some(&a));
+    assert_eq!(rig.catalog.rows(), original);
+    assert!(matches!(
+        rig.catalog.photo_step_target(&a, 1),
+        Some(StepAction::OpenMediaUri { uri, .. }) if uri == b
+    ));
+
+    rig.catalog.set_filter(MediaFilter::Video, Some(&a));
+    assert_eq!(rig.catalog.photo_filter(), unrated);
+    let red = PhotoFilter {
+        color: PhotoColorFilter::Label(ColorLabel::Red),
+        ..unrated
+    };
+    rig.catalog.set_photo_filter(red, Some(&a));
+    assert_eq!(rig.catalog.filter(), MediaFilter::Video);
+    assert_eq!(rig.catalog.playable_count(), 1);
+    assert!(rig.catalog.photo_step_target(&a, 1).is_none());
+    rig.catalog.set_filter(MediaFilter::All, Some(&a));
+    assert_eq!(rig.catalog.rows(), original);
+
+    let (started, _) = rig.catalog.browse_plugin_source(
+        &mut rig.plugins,
+        "demo.cloud",
+        "drive",
+        Some("sub1".into()),
+        None,
+        None,
+        Instant::now(),
+    );
+    assert!(started);
+    wait_until("subfolder loaded while culling the queue", || {
+        let _ = rig.poll(Instant::now());
+        matches!(
+            rig.catalog.active_source(),
+            ActiveSource::Plugin(ps) if !ps.loading && ps.folder_id.as_deref() == Some("sub1")
+        )
+    });
+    assert!(matches!(
+        rig.catalog.rows(),
+        [DirRow::Up { parent_plugin: Some(_), .. }, DirRow::Item(item)] if item.name == "S01E01.mkv"
+    ));
+    assert_eq!(rig.catalog.photo_filter(), red);
+    assert_eq!(rig.catalog.matching_queue_photos(), 0);
+
+    rig.catalog.set_filter(MediaFilter::Video, Some(&a));
+    rig.catalog
+        .browse_local_source(&mut rig.plugins, Some(&a), a.as_local_path());
+    assert_eq!(rig.catalog.items().len(), 1);
+    assert_eq!(rig.catalog.items()[0].name, "local_ep.mkv");
+    assert_eq!(rig.catalog.matching_queue_photos(), 0);
+}
+
+#[test]
+fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local() {
+    let mut rig = open_cloud_root("catalog-plugin-browse");
 
     // Paginate across 3 consecutive next_page requests (`token_p2` -> `token_p3` -> `token_p4` -> None).
     let gen_before_page2 = rig.catalog.dir_generation();

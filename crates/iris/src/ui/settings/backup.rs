@@ -10,9 +10,10 @@ use std::time::Instant;
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, IntoElement, ParentElement, PathPromptOptions,
-    RenderOnce, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    PromptButton, PromptLevel, RenderOnce, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
 };
-use iris_core::backup::{BackupSelection, MAX_BACKUP_BYTES};
+use iris_core::backup::{BackupError, BackupSelection, MAX_BACKUP_BYTES, prepare_v011_restore};
 use iris_core::fs_util;
 use iris_core::locale::UiLocale;
 
@@ -61,8 +62,18 @@ impl WindowShell {
     }
 
     fn apply_imported_backup(&mut self, bytes: &[u8], window: &mut Window, cx: &mut Context<Self>) {
-        let was_privacy = self.settings().privacy_mode;
         let sel = backup_selection(self.backup_include_bookmarks());
+        self.restore_selected_backup(bytes, sel, window, cx);
+    }
+
+    fn restore_selected_backup(
+        &mut self,
+        bytes: &[u8],
+        sel: BackupSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_privacy = self.settings().privacy_mode;
         match self
             .app
             .import_profile_bundle_bytes(bytes, sel, Instant::now())
@@ -73,9 +84,8 @@ impl WindowShell {
                 if settings_keys::clear_font_drafts(&mut self.text_inputs) {
                     self.focus.focus(window);
                 }
+                self.apply_privacy_transition(was_privacy, cx);
                 if !was_privacy && self.settings().privacy_mode {
-                    self.catalog_ui.hovered_recent_row = None;
-                    self.video_preview.clear_caches();
                     crate::platform::clear_os_recent_documents();
                 }
                 self.apply_workbench_changes(outcome.workbench, Some(window), cx);
@@ -88,7 +98,53 @@ impl WindowShell {
                 let loc = self.ui_locale();
                 self.show_toast(s_bk::restored_summary_toast(loc, &outcome.summary), cx);
             }
+            Err(BackupError::InvalidJson) if sel.presets => {
+                let loc = self.ui_locale();
+                let converted = match prepare_v011_restore(bytes) {
+                    Ok(candidate) => candidate,
+                    Err(err) => {
+                        self.show_error_toast(s_bk::backup_error_message(loc, &err), cx);
+                        return;
+                    }
+                };
+                // No file or clipboard re-read after consent. Only the explicit
+                // second button authorizes writing the exact validated candidate.
+                let reply = window.prompt(
+                    PromptLevel::Warning,
+                    s_bk::legacy_restore_title(loc),
+                    Some(s_bk::legacy_restore_detail(loc, sel.bookmarks)),
+                    &[
+                        PromptButton::cancel(s_str::cancel_label(loc)),
+                        PromptButton::new(s_bk::legacy_restore_button(loc)),
+                    ],
+                    cx,
+                );
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Ok(1) = reply.await {
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.restore_selected_backup(
+                                converted.as_bytes(),
+                                BackupSelection {
+                                    presets: false,
+                                    ..sel
+                                },
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                })
+                .detach();
+            }
             Err(err) => {
+                if matches!(
+                    err,
+                    BackupError::RollbackIncomplete(_) | BackupError::WriteBlocked(_)
+                ) {
+                    // Propagate the write guards even though no imported values were applied.
+                    super::super::window_manager::WindowManager::defer_workbench_sync(self, cx);
+                    self.notify_ui(cx);
+                }
                 let loc = self.ui_locale();
                 self.show_error_toast(s_bk::backup_error_message(loc, &err), cx);
             }

@@ -4,18 +4,22 @@
 use super::kit::{IconSize, icon_px};
 
 use gpui::{
-    AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton, ObjectFit,
+    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ObjectFit,
     ParentElement, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage,
     Window, canvas, div, img, prelude::FluentBuilder, px,
 };
 use iris_core::catalog::SidebarMode;
 use iris_core::library::{self, Kind};
+use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 use iris_core::player::format_time;
+use iris_core::store::Annotations;
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::WindowShell;
 use super::actions::{OpenCommandPalette, OpenFile, OpenFolder};
-use super::kit::{badge_pill, bordered_button, ellipsis_text, hstack, icon};
+use super::kit::{badge_pill, bordered_button, ellipsis_text, hstack, icon, tip};
+use super::plugin_runtime::annotations::{color_label_opt_name, label_swatch};
 use super::state::{BrowsePage, BuiltinDialog};
 use super::views::model_listener;
 use crate::assets::Icon;
@@ -589,11 +593,6 @@ pub(super) fn render_empty_state(
                                                                 this.clear_recent_and_os_history(
                                                                     cx,
                                                                 );
-                                                                let loc = this.ui_locale();
-                                                                this.show_toast(
-                                                                    super::strings::settings::cleared_recent_and_taskbar_toast(loc),
-                                                                    cx,
-                                                                );
                                                             }
                                                         },
                                                     )),
@@ -604,6 +603,11 @@ pub(super) fn render_empty_state(
                                             let uri = item.uri;
                                             let stored_title = item.title;
                                             let label = item.display_name;
+                                            let setup = match &uri {
+                                                MediaUri::Plugin { plugin_id, .. } => m.plugins().source_setup_action(plugin_id),
+                                                _ => None,
+                                            };
+                                            let uri_remove = uri.clone();
                                             let (glyph, badge, remote) = match &uri {
                                                 MediaUri::Local(p) => {
                                                     let g = match library::kind_of(p) {
@@ -649,12 +653,28 @@ pub(super) fn render_empty_state(
                                                     t,
                                                 ))
                                                 .child(ellipsis_text(label).flex_1())
-                                                .when_some(badge, |r, b| {
+                                                .when_some(setup.map(SharedString::from).or(badge), |r, b| {
                                                     r.child(badge_pill(b, false, t, cx))
                                                 })
+                                                .when(setup.is_some(), |row| row
+                                                    .tooltip(super::kit::tip(loc.pick("管理插件", "Manage plugins"), None))
+                                                    .child(super::kit::list_row::row_action_icon(("recent-remove", i), Icon::Close, false, true, t)
+                                                        .tooltip(super::kit::tip(loc.pick("从最近播放移除", "Remove from Recent"), None))
+                                                        .on_click(model_listener(model, move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            if this.app.remove_recent(&uri_remove) {
+                                                                let wid = this.window_id;
+                                                                cx.defer(move |cx| super::window_manager::WindowManager::broadcast_store_sync(wid, cx));
+                                                                this.notify_ui(cx);
+                                                            }
+                                                        }))))
                                                 .on_click(model_listener(
                                                     model,
-                                                    move |this, _, _, cx| {
+                                                    move |this, _, w, cx| {
+                                                        if setup.is_some() && let MediaUri::Plugin { plugin_id, .. } = &uri {
+    this.open_recent_plugin_settings(plugin_id, w, cx);
+    return;
+                                                        }
                                                         this.open_media_uri(
                                                             &uri,
                                                             stored_title.clone(),
@@ -671,11 +691,90 @@ pub(super) fn render_empty_state(
         .into_any_element()
 }
 
+impl WindowShell {
+    pub(in crate::ui) fn photo_filmstrip_available(&self) -> bool {
+        self.app.photo_filmstrip_available()
+    }
+
+    pub(in crate::ui) fn can_step_photo(&self, delta: isize) -> bool {
+        self.app.can_step_photo(delta)
+    }
+
+    pub(in crate::ui) fn step_photo(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+        let Some(action) = self.app.photo_step_target(delta) else {
+            return false;
+        };
+        self.photos.direction = delta.signum();
+        self.apply_step_action(action, true, cx);
+        true
+    }
+}
+
 pub(super) fn photo_filmstrip_window_len(avail_w: f32) -> usize {
     if !avail_w.is_finite() {
-        return 3;
+        return 0;
     }
-    ((avail_w - 32.) / 60.).floor().clamp(3., 11.) as usize
+    // 56 px per card, 4 px between cards, 10 px for the frame. Allow a smaller
+    // margin in narrow windows, but never put a card past the viewport edge.
+    let fit = ((avail_w - 6.) / 60.).floor() as usize;
+    (((avail_w - 32.) / 60.).floor().clamp(3., 11.) as usize).min(fit)
+}
+
+fn filmstrip_file_label(name: &str, budget: usize) -> String {
+    let name = name.replace(['\r', '\n', '\t'], " ");
+    let graphemes: Vec<_> = name.graphemes(true).collect();
+    if graphemes.len() <= budget {
+        return name;
+    }
+    let tail = budget.saturating_sub(1) / 2;
+    let head = budget / 2;
+    format!(
+        "{}…{}",
+        graphemes[..head].concat(),
+        graphemes[graphemes.len() - tail..].concat()
+    )
+}
+
+fn filmstrip_position(
+    index: usize,
+    total: usize,
+    mark: Option<&Annotations>,
+    loc: UiLocale,
+) -> String {
+    let mut hint = format!("{index} / {total}");
+    if let Some(mark) = mark {
+        if mark.rating > 0 {
+            hint.push_str(&format!(" · {}★", mark.rating));
+        }
+        if mark.color.is_some() {
+            hint.push_str(" · ");
+            hint.push_str(color_label_opt_name(loc, mark.color));
+        }
+    }
+    hint
+}
+
+fn filmstrip_mark(mark: &Annotations) -> gpui::Div {
+    // Keep a single small, high-contrast corner over arbitrary image colours.
+    hstack(2.)
+        .absolute()
+        .bottom(px(1.))
+        .left(px(1.))
+        .h(px(13.))
+        .px(px(3.))
+        .rounded(px(3.))
+        .bg(gpui::rgba(0x0C0D11D9))
+        .when_some(mark.color, |badge, color| {
+            badge.child(div().size(px(7.)).rounded_full().bg(label_swatch(color)))
+        })
+        .when(mark.rating > 0, |badge| {
+            badge
+                .text_size(px(10.))
+                .line_height(px(12.))
+                .text_color(gpui::white())
+                .child(icon_px(Icon::StarFill, px(9.), gpui::rgb(0xFFCF67)))
+                .child(mark.rating.to_string())
+        })
 }
 
 pub(super) fn render_photo_filmstrip(
@@ -689,8 +788,7 @@ pub(super) fn render_photo_filmstrip(
     if photos.len() < 2 {
         return None;
     }
-    let current = m.playback_view().current();
-    let cur_ix = m.catalog().filmstrip_index();
+    let cur_ix = m.app.selected_photo_index()?;
     let vp_w = f32::from(window.viewport_size().width);
     let pres = m.shell_presentation();
     let sidebar_w = if m.docked_sidebar_open() {
@@ -699,6 +797,9 @@ pub(super) fn render_photo_filmstrip(
         0.
     };
     let window_len = photo_filmstrip_window_len((vp_w - sidebar_w).max(0.));
+    if window_len == 0 {
+        return None;
+    }
     let start = cur_ix
         .saturating_sub(window_len / 2)
         .min(photos.len().saturating_sub(window_len));
@@ -714,6 +815,11 @@ pub(super) fn render_photo_filmstrip(
         10.
     };
     let strip_slot = m.chrome.probes.filmstrip_bounds.clone();
+    // Look up only the visible files in the existing in-memory snapshot.
+    let marks = m
+        .app
+        .can_access_photo_annotations()
+        .then(|| m.catalog().store());
     Some(
         div()
             .absolute()
@@ -735,6 +841,7 @@ pub(super) fn render_photo_filmstrip(
                     .border_1()
                     .border_color(t.line)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .on_scroll_wheel(model_listener(
                         model,
                         |this, ev: &ScrollWheelEvent, _, cx| {
@@ -762,7 +869,7 @@ pub(super) fn render_photo_filmstrip(
                                 0
                             };
                             if step != 0 {
-                                this.step(step, true, cx);
+                                this.step_photo(step, cx);
                             }
                             cx.stop_propagation();
                         },
@@ -774,26 +881,48 @@ pub(super) fn render_photo_filmstrip(
                             .size_full(),
                     )
                     .children(slice.iter().enumerate().map(|(offset, path)| {
-                        let is_cur = Some(path.as_path()) == current;
+                        let is_cur = start + offset == cur_ix;
                         let p_open = path.clone();
                         let thumb = m.catalog_ui.thumbs.get(path);
+                        let mark = marks
+                            .and_then(|store| store.annotations(&MediaUri::from(path.as_path())))
+                            .filter(|a| a.rating != 0 || a.color.is_some());
+                        let position = filmstrip_position(
+                            start + offset + 1,
+                            photos.len(),
+                            mark,
+                            m.ui_locale(),
+                        );
+                        let name_w =
+                            vp_w - 56. - position.chars().count() as f32 * f32::from(t.text_sm);
+                        let budget = (name_w / f32::from(t.text_md)).clamp(4., 64.) as usize;
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        let label = filmstrip_file_label(&name, budget);
                         div()
                             .id(("thumb", start + offset))
+                            .relative()
                             .w(px(56.))
                             .h(px(38.))
                             .flex_none()
                             .rounded(t.radius_sm)
                             .overflow_hidden()
                             .bg(t.window_bg)
-                            .border_1()
+                            .border(px(if is_cur { 2. } else { 1. }))
                             .border_color(if is_cur { t.accent } else { t.line })
+                            .tooltip(tip(label, Some(position.into())))
                             .cursor_pointer()
                             .hover(|s| s.border_color(if is_cur { t.accent } else { t.text_dim }))
                             .flex()
                             .items_center()
                             .justify_center()
                             .on_click(model_listener(model, move |this, _, _, cx| {
-                                this.open_path(&p_open, cx);
+                                let selected = this
+                                    .playback()
+                                    .pending_path()
+                                    .or_else(|| this.playback_view().current());
+                                if selected != Some(p_open.as_path()) {
+                                    this.open_path(&p_open, cx);
+                                }
                             }))
                             .when_some(thumb.clone(), |d, im| {
                                 d.child(img(im).size_full().object_fit(ObjectFit::Cover))
@@ -801,6 +930,7 @@ pub(super) fn render_photo_filmstrip(
                             .when(thumb.is_none(), |d| {
                                 d.child(icon(Icon::Photo, IconSize::Sm, t.text_faint, t))
                             })
+                            .children(mark.map(filmstrip_mark))
                     })),
             ),
     )
@@ -809,4 +939,33 @@ pub(super) fn render_photo_filmstrip(
 /// Command titles carry the menu-style trailing "…"; on a plain button it reads as noise.
 fn button_title(loc: iris_core::locale::UiLocale, id: &str) -> &'static str {
     super::strings::actions::action_title(loc, id).trim_end_matches('…')
+}
+
+#[cfg(test)]
+mod filmstrip_tests {
+    use super::{Annotations, UiLocale, filmstrip_file_label, filmstrip_position};
+    use iris_core::store::ColorLabel;
+
+    #[test]
+    fn filmstrip_position_includes_only_saved_marks_and_names_the_colour() {
+        let mut mark = Annotations::default();
+        let hint = |a: &Annotations, loc| filmstrip_position(3, 15, Some(a), loc);
+        assert_eq!(filmstrip_position(3, 15, None, UiLocale::En), "3 / 15");
+        assert_eq!(hint(&mark, UiLocale::ZhHans), "3 / 15");
+        mark.rating = 4;
+        assert_eq!(hint(&mark, UiLocale::En), "3 / 15 · 4★");
+        mark.color = Some(ColorLabel::Green);
+        assert_eq!(hint(&mark, UiLocale::En), "3 / 15 · 4★ · Green");
+        mark.rating = 0;
+        assert_eq!(hint(&mark, UiLocale::ZhHans), "3 / 15 · 绿");
+    }
+
+    #[test]
+    fn filmstrip_label_keeps_graphemes_and_extension_on_one_line() {
+        assert_eq!(filmstrip_file_label("风景\n03.jpg", 12), "风景 03.jpg");
+        assert_eq!(
+            filmstrip_file_label("🌅e\u{301}海边的夕阳.jpg", 9),
+            "🌅e\u{301}海边….jpg"
+        );
+    }
 }

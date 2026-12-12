@@ -116,7 +116,7 @@ fn windows_sharing_violation(e: &io::Error) -> bool {
 /// cleaning up the temp file on failure and retrying briefly on Windows
 /// transient sharing locks.
 pub fn atomic_write(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
-    write_impl(path, bytes.as_ref(), false)
+    write_impl(path, bytes.as_ref(), false, || Ok(()))
 }
 
 /// Atomically writes sensitive `bytes` to `path` with owner-only `0600` permissions
@@ -126,10 +126,26 @@ pub fn atomic_write(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()>
 /// inherits the parent directory's DACL (user-private under `%APPDATA%\Iris`, or the
 /// overridden directory's ACL when `IRIS_SETTINGS` / `IRIS_TEST_VAULT` is configured).
 pub fn atomic_write_private(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
-    write_impl(path, bytes.as_ref(), true)
+    write_impl(path, bytes.as_ref(), true, || Ok(()))
 }
 
-fn write_impl(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
+/// Like [`atomic_write_private`], but recheck the destination after syncing
+/// the temporary file, immediately before each rename attempt. Callers must
+/// still serialize cooperating writers. This is not a filesystem compare-and-swap.
+pub fn atomic_write_private_checked(
+    path: &Path,
+    bytes: impl AsRef<[u8]>,
+    check: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    write_impl(path, bytes.as_ref(), true, check)
+}
+
+fn write_impl(
+    path: &Path,
+    bytes: &[u8],
+    private: bool,
+    mut check: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
     let Some(base_name) = path.file_name().filter(|n| !n.is_empty()) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -174,7 +190,12 @@ fn write_impl(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
         }
     });
     drop(file);
-    let result = write.and_then(|()| retry_sharing_violation(|| std::fs::rename(&tmp, path)));
+    let result = write.and_then(|()| {
+        retry_sharing_violation(|| {
+            check()?;
+            std::fs::rename(&tmp, path)
+        })
+    });
     if result.is_err() {
         let _ = retry_sharing_violation(|| std::fs::remove_file(&tmp));
     }
@@ -267,6 +288,32 @@ mod tests {
             let mode = std::fs::metadata(&priv_file).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn checked_private_write_rechecks_after_staging_and_cleans_up_on_conflict() {
+        let dir = TestDir::new("fs-checked");
+        let path = dir.join("settings.conf");
+        std::fs::write(&path, "before").unwrap();
+        let mut attempts = 0;
+        let err = super::atomic_write_private_checked(&path, "replacement", || {
+            attempts += 1;
+            let staged = std::fs::read_dir(&dir.0)?
+                .map(|entry| entry.unwrap().path())
+                .find(|p| p != &path)
+                .expect("new bytes already staged");
+            assert_eq!(std::fs::read(staged)?, b"replacement");
+            if cfg!(windows) && attempts == 1 {
+                return Err(io::Error::from_raw_os_error(32));
+            }
+            std::fs::write(&path, "external edit")?;
+            Err(io::ErrorKind::InvalidData.into())
+        })
+        .unwrap_err();
+        assert_eq!(attempts, if cfg!(windows) { 2 } else { 1 });
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(path).unwrap(), b"external edit");
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
     }
 
     #[test]

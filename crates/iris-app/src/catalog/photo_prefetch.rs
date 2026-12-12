@@ -41,11 +41,12 @@ pub struct PhotoPrefetchPlan {
     pub evict: Vec<PathBuf>,
 }
 
-/// Computes a bounded 3-slot `[Current, Next, Prev]` prefetch plan and LRU eviction list.
+/// Computes a bounded direction-aware 3-slot prefetch plan and LRU eviction list.
 pub fn compute_photo_prefetch_plan(
     generation: u64,
     photo_paths: &[PathBuf],
     filmstrip_index: usize,
+    direction: isize,
     budget_bytes: u64,
     cached: &[CachedPhotoEntry],
 ) -> PhotoPrefetchPlan {
@@ -67,6 +68,9 @@ pub fn compute_photo_prefetch_plan(
         }
         if cur_ix > 0 {
             candidates.push((cur_ix - 1, PhotoPrefetchRole::Prev));
+        }
+        if direction < 0 {
+            candidates[1..].reverse();
         }
         for (ix, role) in candidates {
             let path = &photo_paths[ix];
@@ -102,21 +106,16 @@ pub fn compute_photo_prefetch_plan(
             evict.push(entry.path.clone());
         }
 
-        // If pinned neighbors alone exceed budget, shed Prev first, then Next; keep Current unless budget == 0.
-        for shed_role in [
-            PhotoPrefetchRole::Prev,
-            PhotoPrefetchRole::Next,
-            PhotoPrefetchRole::Current,
-        ] {
+        // Shed the least likely neighbor first. A nonzero budget protects
+        // only the visible current surface; the shared allocator caps it.
+        for slot in targets.iter_mut().rev() {
             if total_bytes <= budget_bytes {
                 break;
             }
-            if shed_role == PhotoPrefetchRole::Current && budget_bytes > 0 {
+            if slot.role == PhotoPrefetchRole::Current && budget_bytes > 0 {
                 break;
             }
-            if let Some(slot) = targets.iter_mut().find(|t| t.role == shed_role)
-                && let Some(entry) = cached_unique.iter().copied().find(|e| e.path == slot.path)
-            {
+            if let Some(entry) = cached_unique.iter().copied().find(|e| e.path == slot.path) {
                 total_bytes = total_bytes.saturating_sub(entry.bytes);
                 slot.already_cached = false;
                 evict.push(entry.path.clone());
@@ -132,10 +131,11 @@ pub fn compute_photo_prefetch_plan(
 }
 
 impl CatalogController {
-    /// Returns the deterministic 3-slot `[Current, Next, Prev]` prefetch and LRU eviction plan
+    /// Returns the direction-aware 3-slot prefetch and LRU eviction plan
     /// fenced by [`Self::dir_generation`].
     pub fn photo_prefetch_plan(
         &self,
+        direction: isize,
         budget_bytes: u64,
         cached: &[CachedPhotoEntry],
     ) -> PhotoPrefetchPlan {
@@ -143,6 +143,7 @@ impl CatalogController {
             self.dir_generation(),
             &self.photo_paths,
             self.filmstrip_index,
+            direction,
             budget_bytes,
             cached,
         )
@@ -165,18 +166,20 @@ mod tests {
     fn prioritizes_current_next_prev_and_handles_edges() {
         assert_eq!(DEFAULT_PHOTO_CACHE_BYTES, 150 * 1024 * 1024);
 
-        let empty = compute_photo_prefetch_plan(7, &[], 0, DEFAULT_PHOTO_CACHE_BYTES, &[]);
+        let empty = compute_photo_prefetch_plan(7, &[], 0, 1, DEFAULT_PHOTO_CACHE_BYTES, &[]);
         assert_eq!(empty.generation, 7);
         assert!(empty.targets.is_empty());
         assert!(empty.evict.is_empty());
 
-        let single = compute_photo_prefetch_plan(8, &[p("a")], 99, DEFAULT_PHOTO_CACHE_BYTES, &[]);
+        let single =
+            compute_photo_prefetch_plan(8, &[p("a")], 99, 1, DEFAULT_PHOTO_CACHE_BYTES, &[]);
         assert_eq!(single.targets.len(), 1);
         assert_eq!(single.targets[0].role, PhotoPrefetchRole::Current);
         assert_eq!(single.targets[0].path, p("a"));
 
         let folder = vec![p("0"), p("1"), p("2"), p("3")];
-        let at_start = compute_photo_prefetch_plan(9, &folder, 0, DEFAULT_PHOTO_CACHE_BYTES, &[]);
+        let at_start =
+            compute_photo_prefetch_plan(9, &folder, 0, 1, DEFAULT_PHOTO_CACHE_BYTES, &[]);
         assert_eq!(
             at_start
                 .targets
@@ -193,6 +196,7 @@ mod tests {
             10,
             &folder,
             2,
+            1,
             DEFAULT_PHOTO_CACHE_BYTES,
             &[CachedPhotoEntry {
                 path: p("3"),
@@ -210,6 +214,29 @@ mod tests {
         assert!(mid.targets[1].already_cached);
         assert_eq!(mid.targets[2].role, PhotoPrefetchRole::Prev);
         assert_eq!(mid.targets[2].path, p("1"));
+    }
+
+    #[test]
+    fn reverse_changes_both_request_and_shedding_order() {
+        let paths = vec![p("a"), p("b"), p("c")];
+        let cached = paths
+            .iter()
+            .map(|path| CachedPhotoEntry {
+                path: path.clone(),
+                bytes: 4,
+                last_used_seq: 0,
+            })
+            .collect::<Vec<_>>();
+        for (direction, keep, shed) in [(1, 2, 0), (-1, 0, 2)] {
+            let plan = compute_photo_prefetch_plan(9, &paths, 1, direction, 8, &cached);
+            assert_eq!(plan.targets[0].path, paths[1]);
+            assert_eq!(plan.targets[1].path, paths[keep]);
+            assert_eq!(plan.evict, [paths[shed].clone()]);
+            assert!(!plan.targets[2].already_cached);
+        }
+        let none = compute_photo_prefetch_plan(10, &paths, 1, -1, 0, &cached);
+        assert_eq!(none.evict.len(), 3);
+        assert!(none.targets.iter().all(|slot| !slot.already_cached));
     }
 
     #[test]
@@ -241,7 +268,8 @@ mod tests {
         // Total = 220 MiB > 150 MiB budget; index=2 window is {2 (Current), 3 (Next), 1 (Prev)}.
         // Non-window cached entries are p("4") (seq=2) and p("0") (seq=10).
         // Evicting p("4") (60 MiB) -> 160 MiB; evicting p("0") (60 MiB) -> 100 MiB <= 150 MiB.
-        let plan = compute_photo_prefetch_plan(42, &folder, 2, DEFAULT_PHOTO_CACHE_BYTES, &cached);
+        let plan =
+            compute_photo_prefetch_plan(42, &folder, 2, 1, DEFAULT_PHOTO_CACHE_BYTES, &cached);
         assert_eq!(plan.evict, vec![p("4"), p("0")]);
         assert!(
             plan.targets
@@ -259,7 +287,7 @@ mod tests {
         );
 
         // Tight 80 MiB budget sheds Prev (`p("1")`) while keeping Current (`p("2")`).
-        let tight = compute_photo_prefetch_plan(43, &folder, 2, 80 * mb, &cached);
+        let tight = compute_photo_prefetch_plan(43, &folder, 2, 1, 80 * mb, &cached);
         assert_eq!(tight.evict, vec![p("4"), p("0"), p("1")]);
         assert!(
             tight

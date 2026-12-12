@@ -159,6 +159,10 @@ REQUIRED_PLUGIN_KEYS: tuple[str, ...] = (
     "timed_cues",
 )
 
+# Logical text sizes relative to the 12px dock design. Derive the expected
+# scale from the selected setting independently of the renderer's reported scale.
+UI_LAYOUT_SCALES = {"small": 1.0, "standard": 13 / 12, "large": 15 / 12, "xlarge": 17 / 12}
+
 _HEX_COLOR_RE = re.compile(r"^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 _LOG_TIMESTAMP_PREFIX_RE = re.compile(r"^\s*(?:\d+(?:\.\d+)?\s+)?$")
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -170,7 +174,10 @@ def _load_control_client_class():
 
 
 def _is_real_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    try:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _is_non_negative_int(value: Any) -> bool:
@@ -178,10 +185,7 @@ def _is_non_negative_int(value: Any) -> bool:
 
 
 def visible_toolbar_limit(width: float) -> int:
-    """Return the width-responsive visible toolbar button cap (``2`` / ``4`` / ``8`` / ``12``).
-
-    Matches ``crates/iris/src/ui/plugin_ui/mod.rs::visible_toolbar_limit``.
-    """
+    """Return the button cap for a dock width normalized to 1.0× UI scale."""
     if not _is_real_number(width) or width < 0.0:
         return 2
     w = float(width)
@@ -509,6 +513,107 @@ def check_luminance_monotonicity(colors: dict[str, Any]) -> list[str]:
                     f"light theme text_faint darker than text_dim: dim={lum_dim:.4f}, faint={lum_faint:.4f}"
                 )
 
+    return errors
+
+
+def _f32(value: float) -> float:
+    # GPUI measures in f32. A double-only division at a fractional scale can
+    # cross a breakpoint even when the JSON width round-trips exactly.
+    return struct.unpack("f", struct.pack("f", value))[0]
+
+
+def _toolbar_cap(snapshot: dict[str, Any], errors: list[str]) -> int | None:
+    size = snapshot.get("ui_size")
+    scale = UI_LAYOUT_SCALES.get(size) if isinstance(size, str) else None
+    measured = "toolbar_inline" in snapshot["plugins"]
+    if scale is None and ("ui_size" in snapshot or measured or "layout_scale" in snapshot):
+        errors.append(f"missing or invalid ui_size for toolbar measurement: {size!r}")
+        return None
+    if "layout_scale" in snapshot or measured:
+        actual = snapshot.get("layout_scale")
+        if not _is_real_number(actual) or not math.isclose(actual, scale, abs_tol=1e-6):
+            errors.append(f"layout_scale={actual!r} disagrees with ui_size={size!r}")
+    if snapshot["dock_visible"] is not True:
+        return None
+    bounds = snapshot["bounds"]
+    try:
+        dock = normalize_rect(bounds.get("dock")) if isinstance(bounds, dict) else None
+        if dock is None or dock[2] <= 0 or dock[3] <= 0:
+            raise ValueError("missing or non-positive dock bounds")
+        # Legacy snapshots without ui_size can only prove the most permissive
+        # cap. A floating dock or docked sidebar is already reflected in dock.w.
+        normalized = _f32(_f32(dock[2]) / _f32(scale or 1.0))
+        if not math.isfinite(normalized) or normalized <= 0:
+            raise ValueError("dock width outside the f32 range")
+    except (OverflowError, ValueError) as exc:
+        errors.append(f"toolbar width unmeasured: {exc}")
+        return None
+    return visible_toolbar_limit(normalized)
+
+
+def _validate_toolbar(snapshot: dict[str, Any], tolerance: float) -> list[str]:
+    errors: list[str] = []
+    plugins = snapshot["plugins"]
+    total, visible = plugins["toolbar_total"], plugins["toolbar_visible"]
+    cap = _toolbar_cap(snapshot, errors)
+    if visible > total:
+        errors.append(f"plugins.toolbar_visible={visible} > toolbar_total={total}")
+    if cap is not None and visible > cap:
+        errors.append(f"plugins.toolbar_visible={visible} exceeds cap {cap} for measured dock")
+    if "toolbar_inline" not in plugins:
+        # Earlier devtools reported a theoretical slot count even when hidden.
+        if "toolbar_buttons" in plugins or "toolbar_overflow_buttons" in plugins:
+            errors.append("plugins.toolbar_inline missing from measured toolbar snapshot")
+        if cap is None and visible > 12:
+            errors.append(f"plugins.toolbar_visible={visible} exceeds global cap 12")
+        return errors
+
+    inline = plugins["toolbar_inline"]
+    if not isinstance(inline, bool):
+        return errors + ["plugins.toolbar_inline must be a bool"]
+    if inline and snapshot["dock_visible"] is not True:
+        errors.append("plugins.toolbar_inline cannot be true with a hidden dock")
+    if not inline and visible:
+        errors.append("plugins.toolbar_visible must be zero when the toolbar slot is hidden")
+    if inline and cap is not None and visible < min(total, cap):
+        errors.append(f"plugins.toolbar_visible={visible} below expected inline count {min(total, cap)}")
+
+    bounds = snapshot["bounds"] if isinstance(snapshot["bounds"], dict) else {}
+    dock = bounds.get("dock")
+    trigger = bounds.get("plugin_overflow")
+    has_overflow = inline and total > visible
+    if has_overflow and not bounds_within_rect(trigger, dock, tolerance=tolerance):
+        errors.append("bounds.plugin_overflow is missing or outside the dock")
+    if not has_overflow and trigger is not None:
+        errors.append("unexpected bounds.plugin_overflow without inline overflow")
+
+    seen: set[tuple[str, str]] = set()
+    for field in ("toolbar_buttons", "toolbar_overflow_buttons"):
+        buttons = plugins.get(field)
+        if not isinstance(buttons, list):
+            errors.append(f"plugins.{field} must be a list of measured buttons")
+            continue
+        if field == "toolbar_buttons":
+            if len(buttons) != visible:
+                errors.append(f"measured {len(buttons)} inline buttons, expected toolbar_visible={visible}")
+        elif buttons and (not has_overflow or len(buttons) > total - visible):
+            errors.append("measured toolbar overflow buttons exceed available overflow")
+        for index, button in enumerate(buttons):
+            label = f"plugins.{field}[{index}]"
+            if not isinstance(button, dict) or not all(
+                isinstance(button.get(key), str) and button[key] for key in ("plugin_id", "id", "action_id")
+            ):
+                errors.append(f"{label} missing button identity")
+                continue
+            key = (button["plugin_id"], button["id"])
+            if key in seen:
+                errors.append(f"duplicate toolbar button {key!r}")
+            seen.add(key)
+            rect = button.get("bounds")
+            if not bounds_within_window(rect, snapshot["window"], tolerance=tolerance):
+                errors.append(f"{label}.bounds missing or outside window")
+            elif field == "toolbar_buttons" and not bounds_within_rect(rect, dock, tolerance=tolerance):
+                errors.append(f"{label}.bounds outside dock")
     return errors
 
 
@@ -897,17 +1002,7 @@ def validate_ui_snapshot(
             _is_non_negative_int(plugins.get("toolbar_visible"))
             and _is_non_negative_int(plugins.get("toolbar_total"))
         ):
-            if window_size is not None:
-                toolbar_cap = visible_toolbar_limit(window_size[0])
-                if plugins["toolbar_visible"] > toolbar_cap:
-                    errors.append(
-                        f"plugins.toolbar_visible={plugins['toolbar_visible']} exceeds cap {toolbar_cap} "
-                        f"for window width {window_size[0]:.0f}"
-                    )
-            if plugins["toolbar_visible"] > plugins["toolbar_total"]:
-                errors.append(
-                    f"plugins.toolbar_visible={plugins['toolbar_visible']} > toolbar_total={plugins['toolbar_total']}"
-                )
+            errors.extend(_validate_toolbar(snapshot, bounds_tolerance))
         if (
             min_status_total is not None
             and _is_non_negative_int(plugins.get("status_total"))
@@ -1334,6 +1429,8 @@ def verify_visual_recovery(
 def normalized_media_path(path: str | os.PathLike[str]) -> str:
     """Normalize a media file path for cross-platform comparison with mpv ``path``."""
     text = os.path.normcase(os.path.normpath(os.fspath(path)))
+    if sys.platform == "darwin" and os.path.isabs(text):
+        return os.path.realpath(text)
     if os.name == "nt":
         if text.startswith("\\\\?\\unc\\"):
             text = "\\\\" + text[8:]
@@ -1467,21 +1564,33 @@ class IrisHarnessSession:
         *,
         timeout: float = 20.0,
         log_path: Path | None = None,
+        profile: tempfile.TemporaryDirectory[str] | None = None,
+        native_photos: bool = False,
     ) -> None:
+        # Path.name drops all parent directories. Reject that mistake before
+        # launching Iris with a profile relative to the caller's checkout.
+        if profile is not None:
+            if not isinstance(profile, tempfile.TemporaryDirectory):
+                raise TypeError("profile must be a tempfile.TemporaryDirectory")
+            if not Path(profile.name).is_dir():
+                raise ValueError("profile directory no longer exists")
         self.binary = binary
         self.timeout = timeout
         self.private = tempfile.TemporaryDirectory(
             prefix="iris-plugin-ui-",
             dir="/tmp" if sys.platform == "darwin" else None,
         )
-        self.private_dir = Path(self.private.name)
+        # A benchmark can relaunch with one disposable profile. Each process
+        # still owns a fresh control endpoint, reader and stderr log.
+        session_dir = Path(self.private.name)
+        self.private_dir = Path(profile.name).absolute() if profile is not None else session_dir
         self.plugins_v2_dir = self.private_dir / "plugins-v2"
         self.endpoint = (
-            r"\\.\pipe\iris-" + self.private_dir.name
+            r"\\.\pipe\iris-" + session_dir.name
             if os.name == "nt"
-            else str(self.private_dir / "control.sock")
+            else str(session_dir / "control.sock")
         )
-        self.log_path = log_path or (self.private_dir / "iris-stderr.log")
+        self.log_path = log_path or (session_dir / "iris-stderr.log")
         self.control: Any = None
         self.proc: subprocess.Popen[str] | None = None
         self.reader: threading.Thread | None = None
@@ -1491,8 +1600,11 @@ class IrisHarnessSession:
         try:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
             self._log_fh = open(self.log_path, "a", encoding="utf-8", newline="\n")
+            base = os.environ if profile is None else {
+                k: v for k, v in os.environ.items() if not k.startswith("IRIS_")
+            }
             env = dict(
-                os.environ,
+                base,
                 IRIS_CONTROL=self.endpoint,
                 IRIS_SETTINGS=str(self.private_dir / "settings.conf"),
                 IRIS_LOG_DIR=str(self.private_dir / "logs"),
@@ -1508,6 +1620,13 @@ class IrisHarnessSession:
                 "GPUI_DISABLE_DIRECT_COMPOSITION",
             ):
                 env.pop(stale_var, None)
+            # Keep this experimental backend opt-in even for sessions without
+            # a reusable profile. A caller's shell must not change the baseline.
+            if native_photos:
+                env["IRIS_NATIVE_PHOTOS"] = "1"
+            else:
+                env.pop("IRIS_NATIVE_PHOTOS", None)
+            self.launch_started_ns = time.perf_counter_ns()
             self.proc = subprocess.Popen(
                 [str(self.binary)],
                 env=env,
@@ -1520,7 +1639,10 @@ class IrisHarnessSession:
             self.reader = threading.Thread(target=self._read_stderr, daemon=True)
             self.reader.start()
             control_cls = _load_control_client_class()
-            self.control = control_cls(self.endpoint, timeout=max(self.timeout, 5.0), process=self.proc)
+            self.control = control_cls(
+                self.endpoint, timeout=max(self.timeout, 5.0), process=self.proc,
+                retry_interval=0.002 if profile is not None else 0.05,
+            )
         except BaseException:
             self.close()
             raise
@@ -1831,8 +1953,19 @@ class IrisHarnessSession:
     def __enter__(self) -> IrisHarnessSession:
         return self
 
-    def __exit__(self, *_: object) -> None:
+    def __exit__(self, exc_type: object, *_: object) -> None:
         self.close()
+        # A surface initialization failure can quit GPUI with exit code zero
+        # before the next control reply. Never copy arbitrary stderr to CI.
+        if exc_type is not None:
+            for marker in (
+                "CGLChoosePixelFormat failed", "CGLCreateContext failed",
+                "could not activate the video CGL context", "creating mpv render context",
+                "video surface failed", "opening initial window",
+            ):
+                if any(marker in line for line in self.stderr_tail):
+                    print(f"Iris startup diagnostic: {marker}", file=sys.stderr)
+                    break
 
 
 # ---------------------------------------------------------------------------
@@ -1913,6 +2046,11 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         snap_root = snapshots_dir or (iris.private_dir / "snaps")
         snap_root.mkdir(parents=True, exist_ok=True)
 
+        # An occluded macOS window can stop presenting frames. Its settings
+        # still change via IPC while the layout probes retain the previous frame.
+        if sys.platform == "darwin":
+            iris.send("focus-window 0")
+            iris.wait_for("[iris/control] focus-window 0 ok")
         # Wait briefly for initial window paint.
         if settle_s > 0:
             time.sleep(min(0.6, settle_s * 5.0))
@@ -1981,15 +2119,29 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         _select_theme_with_retry(iris, "graphite", timeout=args.timeout, settle_s=settle_s)
         iris.set_window_frame("standard", settle_s=0.0)
         iris.set_dock_style("standard", settle_s=settle_s)
-        iris.resize(1440, 900, settle_s=resize_settle_s)
-        iris.move_mouse(720.0, 450.0)
-        iris.wait_for_toast_clear(max_wait=2.0)
+        actual = iris.resize(1440, 900, settle_s=resize_settle_s)
+        baseline_w, baseline_h = normalize_window_size(actual["window"])
+
+        def snap_with_dock(path: Path) -> bool:
+            # Frameless refits video. Keep all three captures at the desktop-
+            # clamped baseline size and show the same chrome after toasts expire.
+            iris.resize(round(baseline_w), round(baseline_h), settle_s=resize_settle_s)
+            iris.wait_for_toast_clear(max_wait=4.0)
+            iris.move_mouse(baseline_w / 2 - 12, baseline_h - 10)
+            iris.move_mouse(baseline_w / 2, baseline_h - 10)
+            deadline = time.perf_counter() + args.timeout
+            while time.perf_counter() < deadline:
+                snap = iris.query_ui_json()
+                if snap["dock_visible"] and snap["bounds"]["dock"] is not None:
+                    return iris.snap(path)
+                time.sleep(0.05)
+            return False
 
         baseline_img: ImageBuffer | None = None
         changed_img: ImageBuffer | None = None
         if not args.skip_snap:
             baseline_path = snap_root / "baseline-graphite.png"
-            if iris.snap(baseline_path):
+            if snap_with_dock(baseline_path):
                 baseline_img = load_image_rgb(baseline_path)
             else:
                 report["failures"].append("visual_recovery: failed to capture baseline graphite snapshot")
@@ -2097,8 +2249,11 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     if not ok_dock:
                         cell_errors.append(f"set_dock_style {dock_style!r} rejected: {reply_dock}")
                     # Wake bottom-hover / floating dock inside the bottom reveal zone with >2px travel.
-                    cx = max(20.0, width / 2.0)
-                    cy_bot = max(20.0, height - 10.0)
+                    # Frame changes may fit a video to its aspect ratio, and the OS
+                    # may clamp the requested size to the visible desktop.
+                    win_w, win_h = normalize_window_size(iris.query_ui_json()["window"])
+                    cx = max(20.0, win_w / 2.0)
+                    cy_bot = max(20.0, win_h - 10.0)
                     iris.move_mouse(max(20.0, cx - 12.0), cy_bot)
                     iris.move_mouse(cx, cy_bot)
                     if settle_s > 0:
@@ -2134,8 +2289,10 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                         and dock_style == "standard"
                     ):
                         changed_path = snap_root / "changed-daylight.png"
-                        if iris.snap(changed_path):
+                        if snap_with_dock(changed_path):
                             changed_img = load_image_rgb(changed_path)
+                        else:
+                            cell_errors.append("failed to capture daylight snapshot with dock")
                     if cell_errors:
                         sweep_failures.append(
                             {
@@ -2177,8 +2334,9 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         )
         iris.set_window_frame("frameless", settle_s=0.0)
         iris.set_dock_style("standard", settle_s=settle_s)
-        iris.move_mouse(708.0, 890.0)
-        iris.move_mouse(720.0, 890.0)
+        win_w, win_h = normalize_window_size(iris.query_ui_json()["window"])
+        iris.move_mouse(win_w / 2 - 12, win_h - 10)
+        iris.move_mouse(win_w / 2, win_h - 10)
         if settle_s > 0:
             time.sleep(settle_s)
         minimal_closed = iris.query_ui_json()
@@ -2186,8 +2344,8 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             iris.send_key("tab")
             if settle_s > 0:
                 time.sleep(settle_s)
-            iris.move_mouse(708.0, 890.0)
-            iris.move_mouse(720.0, 890.0)
+            iris.move_mouse(win_w / 2 - 12, win_h - 10)
+            iris.move_mouse(win_w / 2, win_h - 10)
             minimal_closed = iris.query_ui_json()
         minimal_contract = expected_shell_contract(minimal_theme, "frameless", "standard")
         minimal_errors.extend(
@@ -2217,8 +2375,9 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         if settle_s > 0:
             time.sleep(max(settle_s, 0.12))
         # Probe 1: hover video bottom reveal zone -> window bottom dock visible alongside open sidebar.
-        iris.move_mouse(708.0, 890.0)
-        iris.move_mouse(720.0, 890.0)
+        win_w, win_h = normalize_window_size(iris.query_ui_json()["window"])
+        iris.move_mouse(win_w / 2 - 12, win_h - 10)
+        iris.move_mouse(win_w / 2, win_h - 10)
         if settle_s > 0:
             time.sleep(settle_s)
         minimal_open = iris.query_ui_json()
@@ -2255,8 +2414,8 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             else 256.0
         )
         sb_x = max(24.0, min(sb_w * 0.5, 120.0))
-        iris.move_mouse(max(10.0, sb_x - 12.0), 890.0)
-        iris.move_mouse(sb_x, 890.0)
+        iris.move_mouse(max(10.0, sb_x - 12.0), win_h - 10)
+        iris.move_mouse(sb_x, win_h - 10)
         if settle_s > 0:
             time.sleep(settle_s)
         minimal_open_sidebar = iris.query_ui_json()
@@ -2283,6 +2442,29 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 bounds_tolerance=bounds_tolerance,
             )
         )
+        # Issue #245: the top controls must never cover the inspector close button.
+        # Check the rendered geometry both before and after revealing the titlebar.
+        if iris.send_key("i"):
+            try:
+                inspector_y = []
+                for y in (win_h / 2, 8.0):
+                    iris.move_mouse(win_w / 2, y)
+                    time.sleep(settle_s)
+                    snap = iris.query_ui_json()
+                    hover = "true" if y == 8.0 else "false"
+                    if f"tb_hover={hover}" not in iris.query_ui_line():
+                        minimal_errors.append(f"expected titlebar hover={hover} at y={y}")
+                    rect = normalize_rect(snap["bounds"].get("info"))
+                    if rect is None or rect[1] < snap["sizes"]["titlebar_h"]:
+                        minimal_errors.append(f"inspector overlaps top controls or is missing: {rect}")
+                    else:
+                        inspector_y.append(rect[1])
+                if len(set(inspector_y)) > 1:
+                    minimal_errors.append(f"inspector moved during top hover: {inspector_y}")
+            finally:
+                iris.send_key("i")
+        else:
+            minimal_errors.append("could not open inspector in frameless mode")
         if minimal_open_sidebar.get("directory_open") is True:
             iris.send_key("tab")
             if settle_s > 0:
@@ -2305,8 +2487,9 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         handled_reset = iris.send_key("secondary-alt-shift-r")
         if resize_settle_s > 0:
             time.sleep(resize_settle_s)
-        iris.move_mouse(708.0, 890.0)
-        iris.move_mouse(720.0, 890.0)
+        win_w, win_h = normalize_window_size(iris.query_ui_json()["window"])
+        iris.move_mouse(win_w / 2 - 12, win_h - 10)
+        iris.move_mouse(win_w / 2, win_h - 10)
         if settle_s > 0:
             time.sleep(settle_s)
         restored_snap = iris.query_ui_json()
@@ -2320,12 +2503,10 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             )
         )
         if not args.skip_snap:
-            iris.move_mouse(720.0, 450.0)
-            iris.wait_for_toast_clear(max_wait=4.0)
             restored_path = snap_root / "restored-graphite.png"
             if baseline_img is None:
                 reset_errors.append("cannot verify pixel recovery because baseline snapshot was missing")
-            elif not iris.snap(restored_path):
+            elif not snap_with_dock(restored_path):
                 reset_errors.append("failed to capture post-reset graphite snapshot")
             else:
                 restored_img = load_image_rgb(restored_path)
@@ -2347,16 +2528,17 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         # Stage 6: Plugin counts & hidden-panel redraw-storm check (2s idle renders delta == 0).
         iris.set_window_frame("standard", settle_s=0.0)
         iris.set_dock_style("standard", settle_s=settle_s)
-        iris.move_mouse(708.0, 890.0)
-        iris.move_mouse(720.0, 890.0)
+        win_w, win_h = normalize_window_size(iris.query_ui_json()["window"])
+        iris.move_mouse(win_w / 2 - 12, win_h - 10)
+        iris.move_mouse(win_w / 2, win_h - 10)
         if settle_s > 0:
             time.sleep(settle_s)
         plugin_check_snap = iris.query_ui_json()
         if plugin_check_snap.get("directory_open") is True:
             iris.send_key("tab")
             time.sleep(0.25)
-            iris.move_mouse(708.0, 890.0)
-            iris.move_mouse(720.0, 890.0)
+            iris.move_mouse(win_w / 2 - 12, win_h - 10)
+            iris.move_mouse(win_w / 2, win_h - 10)
             if settle_s > 0:
                 time.sleep(settle_s)
             plugin_check_snap = iris.query_ui_json()
@@ -2369,7 +2551,7 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             min_status_total=1 if watch_stats_loaded else None,
             bounds_tolerance=bounds_tolerance,
         )
-        iris.move_mouse(720.0, 450.0)
+        iris.move_mouse(win_w / 2, win_h / 2)
         iris.wait_for_toast_clear(max_wait=3.0)
         if settle_s > 0:
             time.sleep(min(0.4, settle_s * 3.5))

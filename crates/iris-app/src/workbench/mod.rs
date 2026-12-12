@@ -9,8 +9,10 @@ mod settings_ops;
 mod shortcuts;
 mod window_fit;
 
+use std::io;
 use std::path::PathBuf;
 
+use iris_core::bookmarks::LocationStore;
 use iris_core::keymap::Keymap;
 use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::preset::{
@@ -121,11 +123,11 @@ impl WorkbenchDomainChanges {
 /// a user edits global settings, keymaps, or presets.
 #[derive(Clone, Debug)]
 pub struct WorkbenchSyncSnapshot {
-    pub baseline: Settings,
     pub active_settings: Settings,
     pub preset_rt: PresetRuntime,
     pub keymap: Keymap,
     pub presets: PresetManager,
+    pub(crate) blocked_locations_path: Option<PathBuf>,
 }
 
 /// Snapshot of the host window's normal geometry and presentation mode captured for shutdown persistence.
@@ -198,24 +200,27 @@ pub fn initial_window_size(settings: &Settings) -> (f32, f32) {
 /// Pre-window startup workbench bundle loaded before opening `PluginHost` and the GPUI window.
 pub struct StartupWorkbench {
     pub(crate) workbench: WorkbenchController,
+    /// Loaded under the same restore lock as settings, keymap and presets.
+    /// Secondary windows may instead inherit their sibling's write block.
+    pub(crate) locations: Option<LocationStore>,
 }
 
 impl StartupWorkbench {
-    /// Loads `Keymap`, `Settings`, and `PresetManager` from default user config paths
-    /// with Fail-Closed protection.
-    pub fn load() -> Self {
+    /// A failed recovery must stop cold startup before enabling plugins, applying
+    /// key bindings, or triggering any other effect of an uncommitted profile.
+    pub fn load() -> io::Result<Self> {
+        if let Some(settings) = iris_core::settings::path() {
+            let keymap = iris_core::keymap::keymap_path().ok_or(io::ErrorKind::InvalidInput)?;
+            let presets = iris_core::preset::presets_path().ok_or(io::ErrorKind::InvalidInput)?;
+            return Self::load_from_paths(settings, keymap, presets);
+        }
         let keymap = Keymap::load();
         let loaded_settings = Settings::load_checked();
-        let settings_path = iris_core::settings::path();
         let presets = PresetManager::load();
-        Self {
-            workbench: WorkbenchController::from_loaded(
-                loaded_settings,
-                keymap,
-                presets,
-                settings_path,
-            ),
-        }
+        Ok(Self {
+            locations: None,
+            workbench: WorkbenchController::from_loaded(loaded_settings, keymap, presets, None),
+        })
     }
 
     /// Deterministic constructor using explicit backing paths (`presets.json` co-located
@@ -233,21 +238,72 @@ impl StartupWorkbench {
         keymap_path: PathBuf,
         presets_path: PathBuf,
     ) -> Self {
+        Self::load_from_paths(settings_path, keymap_path, presets_path).unwrap_or_else(|err| {
+            // Keep explicit-path headless consumers inert without opening any
+            // unverified section (even if it is a symlink or special file).
+            log::error!("profile recovery failed: {:?}", err.kind());
+            let settings = Settings {
+                privacy_mode: true,
+                auto_update: iris_core::settings::AutoUpdateMode::Off,
+                ..Settings::default()
+            };
+            let mut workbench = WorkbenchController::new(settings, Keymap::default());
+            workbench.preset_rt.block_settings_writes();
+            workbench.keymap.block_writes();
+            workbench.presets.block_writes();
+            let mut locations = LocationStore::default();
+            locations.block_writes();
+            Self {
+                workbench,
+                locations: Some(locations),
+            }
+        })
+    }
+
+    fn load_from_paths(
+        settings_path: PathBuf,
+        keymap_path: PathBuf,
+        presets_path: PathBuf,
+    ) -> io::Result<Self> {
+        if settings_path.file_name().is_none() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // A first launch should not create a profile just to read defaults.
+        let parent = settings_path.parent().filter(|p| !p.as_os_str().is_empty());
+        let missing = parent.map(|p| p.try_exists()).transpose()? == Some(false);
+        let _guard = if missing {
+            None
+        } else {
+            backup::recover_before_load(&settings_path, &keymap_path, &presets_path)?
+        };
         let keymap = Keymap::load_from(&keymap_path);
         let loaded_settings = Settings::load_from_checked(&settings_path);
         let presets = PresetManager::load_from(&presets_path);
-        Self {
+        let locations = LocationStore::load_from(&settings_path.with_file_name("locations.json"));
+        // Another process may have created the profile between unguarded reads.
+        if missing && parent.map(|p| p.try_exists()).transpose()? == Some(true) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(Self {
+            locations: Some(locations),
             workbench: WorkbenchController::from_loaded(
                 loaded_settings,
                 keymap,
                 presets,
                 Some(settings_path),
             ),
-        }
+        })
     }
 
     pub fn settings(&self) -> &Settings {
         self.workbench.settings()
+    }
+
+    pub(crate) fn into_parts(self) -> (WorkbenchController, LocationStore) {
+        (
+            self.workbench,
+            self.locations.unwrap_or_else(LocationStore::load),
+        )
     }
 
     pub fn keymap(&self) -> &Keymap {
@@ -275,8 +331,6 @@ impl StartupWorkbench {
 /// Single authoritative owner of `Settings`, `PresetManager`, `PresetRuntime`, and `Keymap`.
 pub struct WorkbenchController {
     pub(crate) settings: Settings,
-    pub(crate) settings_path: Option<PathBuf>,
-    pub(crate) settings_write_blocked: bool,
     pub(crate) presets: PresetManager,
     pub(crate) preset_rt: PresetRuntime,
     /// Deferred `"plugin:<pid>:<id>"` preset persisted in `settings.conf` awaiting plugin ready.
@@ -295,8 +349,6 @@ impl WorkbenchController {
         let preset_rt = PresetRuntime::new(settings.clone(), None, false);
         Self {
             settings,
-            settings_path: None,
-            settings_write_blocked: false,
             presets: PresetManager::in_memory(),
             preset_rt,
             pending_startup_preset: None,
@@ -314,11 +366,10 @@ impl WorkbenchController {
         settings_path: Option<PathBuf>,
     ) -> Self {
         let mut settings = loaded.settings;
-        let mut preset_rt = PresetRuntime::new(
-            settings.clone(),
-            settings_path.clone(),
-            loaded.write_blocked,
-        );
+        // Only new() explicitly requests an in-memory workbench. A live
+        // profile without a resolvable destination cannot report a saved edit.
+        let blocked = loaded.write_blocked || settings_path.is_none();
+        let mut preset_rt = PresetRuntime::new(settings.clone(), settings_path.clone(), blocked);
         let mut pending_startup_preset = None;
         let mut startup_preset_transition = None;
         let mut pending_startup_open_source = None;
@@ -342,19 +393,13 @@ impl WorkbenchController {
                 // Preserve the user's frameless frame without keeping a dangling preset ID.
                 settings.active_preset = "default".into();
                 settings.window_frame = WindowFrame::Frameless;
-                preset_rt = PresetRuntime::new(
-                    settings.clone(),
-                    settings_path.clone(),
-                    loaded.write_blocked,
-                );
+                preset_rt = PresetRuntime::new(settings.clone(), settings_path, blocked);
             } else {
                 settings.active_preset = "default".into();
             }
         }
         Self {
             settings,
-            settings_path,
-            settings_write_blocked: loaded.write_blocked,
             presets,
             preset_rt,
             pending_startup_preset,
@@ -375,7 +420,15 @@ impl WorkbenchController {
     }
 
     pub fn is_settings_write_blocked(&self) -> bool {
-        self.settings_write_blocked
+        self.preset_rt.is_settings_write_blocked()
+    }
+
+    pub fn settings_save_pending(&self) -> bool {
+        self.preset_rt.settings_save_pending()
+    }
+
+    pub fn retry_settings_save(&mut self) -> bool {
+        self.preset_rt.retry_settings_save()
     }
 
     pub fn is_presets_write_blocked(&self) -> bool {
@@ -435,7 +488,7 @@ impl WorkbenchController {
     /// by Fail-Closed write blocking.
     pub fn write_blocked_configs(&self) -> Vec<&'static str> {
         let mut blocked = Vec::new();
-        if self.settings_write_blocked {
+        if self.is_settings_write_blocked() {
             blocked.push("settings.conf");
         }
         if self.keymap.is_write_blocked() {
@@ -447,15 +500,15 @@ impl WorkbenchController {
         blocked
     }
 
-    /// Exports a snapshot of shared preferences (`baseline`, `active_settings`, `preset_rt`,
-    /// `keymap`, and `presets`) so sibling windows can synchronize without writing to disk.
+    /// The runtime carries the personal baseline and write status. Receiving
+    /// windows apply this snapshot without saving it again.
     pub fn export_sync_snapshot(&self) -> WorkbenchSyncSnapshot {
         WorkbenchSyncSnapshot {
-            baseline: self.preset_rt.baseline().clone(),
             active_settings: self.settings.clone(),
             preset_rt: self.preset_rt.clone(),
             keymap: self.keymap.clone(),
             presets: self.presets.clone(),
+            blocked_locations_path: None,
         }
     }
 
@@ -468,10 +521,9 @@ impl WorkbenchController {
         settings.window_fullscreen = false;
         settings.window_maximized = false;
         StartupWorkbench {
+            locations: None,
             workbench: Self {
                 settings,
-                settings_path: self.settings_path.clone(),
-                settings_write_blocked: self.settings_write_blocked,
                 presets: self.presets.clone(),
                 preset_rt: self.preset_rt.clone(),
                 pending_startup_preset: None,
@@ -498,10 +550,14 @@ impl WorkbenchController {
         merged.volume = self.settings.volume;
         merged.speed = self.settings.speed;
 
+        let pending = self.settings_save_pending();
+        let blocked = self.is_settings_write_blocked();
         self.preset_rt
             .sync_external_runtime(&snap.preset_rt, &merged);
 
         let mut changes = WorkbenchDomainChanges::empty();
+        changes.changed =
+            pending != self.settings_save_pending() || blocked != self.is_settings_write_blocked();
         if self.settings.theme_id != merged.theme_id
             || self.settings.ui_size != merged.ui_size
             || self.settings.ui_font != merged.ui_font
@@ -533,12 +589,20 @@ impl WorkbenchController {
             changes.changed = true;
         }
         if self.keymap != snap.keymap {
+            let blocked = self.keymap.is_write_blocked();
             self.keymap = snap.keymap.clone();
+            if blocked {
+                self.keymap.block_writes();
+            }
             changes.keymap_changed = true;
             changes.changed = true;
         }
         if self.presets.list() != snap.presets.list() {
+            let blocked = self.presets.is_write_blocked();
             self.presets = snap.presets.clone();
+            if blocked {
+                self.presets.block_writes();
+            }
             changes.changed = true;
         }
         changes

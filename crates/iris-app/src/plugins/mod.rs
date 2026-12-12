@@ -260,9 +260,14 @@ impl PluginController {
         self.locale
     }
 
+    pub(crate) fn cancel_host_annotations(&self) {
+        self.annotations.cancel_in_flight();
+    }
+
     /// Shuts down the active window session, and tears down the underlying `PluginHost`
     /// and `PluginUpdaterHandle` only when exclusively owned by this controller.
     pub fn shutdown(&self) {
+        self.cancel_host_annotations();
         if self.owns_github_updater {
             self.github.handle.shutdown();
         }
@@ -911,7 +916,7 @@ impl PluginController {
     /// Advances the media generation, releasing any active `ScopedStream` and resetting
     /// timed overlays while preserving context-scoped `Origin` consent prompts.
     pub fn advance_media<P: SessionPort>(&mut self, player: &mut P) -> (bool, PluginBatchOutcome) {
-        self.annotations.cancel_in_flight();
+        self.annotations.media_changed();
         self.clear_last_state_snapshot();
         let mut out = PluginBatchOutcome::default();
         let had_scoped = player.has_scoped_stream();

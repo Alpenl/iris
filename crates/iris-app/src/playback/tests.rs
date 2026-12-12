@@ -134,7 +134,11 @@ impl SessionPort for FakeSession {
     }
 
     fn display_flips(&self) -> (bool, bool) {
-        (self.state.hflip, self.state.vflip)
+        if self.display_rotation % 180 == 90 {
+            (self.state.vflip, self.state.hflip)
+        } else {
+            (self.state.hflip, self.state.vflip)
+        }
     }
 
     fn tracks_of(&self, kind: TrackKind) -> Vec<&Track> {
@@ -471,6 +475,209 @@ fn speed_ab_loop_seek_sub_delay_and_transform_actions_cover_success_and_failure_
     ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
     assert!(ctrl.adjust_volume_by(5.0, t0).is_err());
     assert!(ctrl.announce_volume.is_none());
+}
+
+#[test]
+fn visual_actions_recheck_the_source_before_sending_or_announcing_any_command() {
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+    // A valid selection in an open palette can outlive the source it was built for.
+    assert!(ctrl.view().can_rotate_or_flip());
+    ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
+    for (kind, failed) in [
+        (None, false),
+        (Some(Kind::Audio), false),
+        (Some(Kind::Video), true),
+    ] {
+        ctrl.session_mut().kind = kind;
+        ctrl.session_mut().failed = failed;
+        assert!(!ctrl.view().can_rotate_or_flip());
+        for outcome in [
+            ctrl.rotate_media(90, "Rotate"),
+            ctrl.rotate_media(-90, "Rotate"),
+            ctrl.flip_display_axis(true),
+            ctrl.flip_display_axis(false),
+        ] {
+            assert!(outcome.error.is_none());
+            assert!(outcome.osd.is_none());
+            assert!(!outcome.reset_image_view);
+            assert_eq!(outcome.flip_pan_axis, None);
+        }
+        assert!(ctrl.session().commands.is_empty());
+        assert!(ctrl.session().fail_next.is_some());
+    }
+}
+
+#[test]
+fn photo_repeats_skip_stale_preparation_without_delaying_first_or_mixed_opens() {
+    let mut ctrl = PlaybackOrchestrator::new(
+        FakeSession {
+            kind: Some(Kind::Photo),
+            local_path: Some("a.jpg".into()),
+            ..Default::default()
+        },
+        Instant::now(),
+    );
+    let next = Path::new("next.heic");
+    let video = Path::new("clip.mp4");
+    assert!(!ctrl.should_coalesce_photo_open(next));
+    let first = ctrl.begin_local_load(Some("b.jpg".into()));
+    assert!(ctrl.should_coalesce_photo_open(next));
+    assert!(!ctrl.should_coalesce_photo_open(video));
+    let last = ctrl.begin_local_load(Some(next.to_path_buf()));
+    assert!(ctrl.pending_path_for(first).is_none());
+    assert_eq!(ctrl.pending_path_for(last), Some(next));
+    assert!(!ctrl.accept_prepared_load(first));
+    assert_eq!(ctrl.pending_path_for(last), Some(next));
+    assert!(ctrl.accept_prepared_load(last));
+    assert!(ctrl.pending_path_for(last).is_none());
+    ctrl.session_mut().state.loaded = false;
+    assert!(ctrl.should_coalesce_photo_open(next));
+    assert!(!ctrl.should_coalesce_photo_open(video));
+    ctrl.session_mut().local_path = None;
+    assert!(!ctrl.should_coalesce_photo_open(next));
+    ctrl.session_mut().kind = Some(Kind::Video);
+    ctrl.session_mut().local_path = Some(video.to_path_buf());
+    assert!(!ctrl.should_coalesce_photo_open(next));
+    let cancelled = ctrl.begin_local_load(Some(next.to_path_buf()));
+    assert!(ctrl.cancel_in_flight_load(false));
+    assert!(ctrl.pending_path_for(cancelled).is_none());
+}
+
+#[test]
+fn photo_loading_indicator_survives_decode_and_cannot_leak_between_generations() {
+    let now = Instant::now();
+    let mut ctrl = PlaybackOrchestrator::new(
+        FakeSession {
+            kind: Some(Kind::Photo),
+            local_path: Some("a.heic".into()),
+            ..Default::default()
+        },
+        now,
+    );
+    let prepare = ctrl.begin_local_load(Some("a.heic".into()));
+    assert!(ctrl.accept_prepared_load(prepare));
+    ctrl.session_mut().state.loaded = false;
+    let opening = ctrl.load_generation();
+    assert!(!ctrl.maybe_show_loading_indicator(prepare));
+    assert!(!ctrl.loading_visible());
+    assert!(ctrl.maybe_show_loading_indicator(opening));
+    let deliver = |ctrl: &mut PlaybackOrchestrator<FakeSession>, event, pending| {
+        ctrl.process_session_updates(vec![event], pending, false, false, OnEof::Pause, now);
+    };
+    deliver(&mut ctrl, SessionEvent::Width(8064), false);
+    assert!(ctrl.loading_visible());
+    deliver(&mut ctrl, SessionEvent::Loaded, false);
+    assert!(!ctrl.loading_visible());
+    assert!(!ctrl.maybe_show_loading_indicator(opening));
+
+    let next = ctrl.begin_local_load(Some("b.heic".into()));
+    assert!(ctrl.maybe_show_loading_indicator(next));
+    deliver(&mut ctrl, SessionEvent::Loaded, true);
+    assert!(ctrl.loading_visible());
+    assert!(ctrl.accept_prepared_load(next));
+    ctrl.session_mut().state.loaded = false;
+    assert!(!ctrl.maybe_show_loading_indicator(opening));
+    assert!(ctrl.maybe_show_loading_indicator(ctrl.load_generation()));
+    ctrl.session_mut().failed = true;
+    deliver(&mut ctrl, SessionEvent::Error(-13), false);
+    assert!(!ctrl.loading_visible());
+    assert!(!ctrl.maybe_show_loading_indicator(ctrl.load_generation()));
+}
+
+#[test]
+fn photo_slideshow_holds_through_decode_but_can_pass_a_failed_photo() {
+    use super::{SlideshowContext, SlideshowState, SlideshowTick};
+
+    let mut slides = SlideshowState::new();
+    assert!(slides.toggle());
+    let mut tick = |session: &FakeSession| {
+        let view = super::PlaybackView::new(session);
+        slides.on_tick(
+            slides.generation(),
+            SlideshowContext {
+                media_kind: view.kind(),
+                zoomed_or_panned: false,
+                overlay_open: false,
+                load_pending: view.photo_decode_pending(),
+            },
+            Instant::now(),
+        )
+    };
+    let mut session = FakeSession {
+        kind: Some(Kind::Photo),
+        ..Default::default()
+    };
+    session.state.loaded = false;
+    assert_eq!(tick(&session), SlideshowTick::Hold(Duration::from_secs(5)));
+    session.state.loaded = true;
+    assert_eq!(tick(&session), SlideshowTick::Advance);
+    session.state.loaded = false;
+    session.failed = true;
+    assert_eq!(tick(&session), SlideshowTick::Advance);
+}
+
+#[test]
+fn photo_stats_wait_for_the_new_local_image_and_discard_the_old_cache() {
+    let now = Instant::now();
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), now);
+    ctrl.refresh_cached_stats(true, now);
+    assert_eq!(ctrl.cached_stats().unwrap().video_codec, "hevc");
+
+    let session = ctrl.session_mut();
+    session.kind = Some(Kind::Photo);
+    session.local_path = Some("large.jpg".into());
+    session.state.loaded = false;
+    session.stats.video_codec = "mjpeg".into();
+    ctrl.refresh_cached_stats(true, now);
+    assert!(ctrl.cached_stats().is_none());
+    ctrl.refresh_stats_if_due(now + STATS_REFRESH_INTERVAL);
+    assert!(ctrl.cached_stats().is_none());
+    assert_eq!(ctrl.session().full_refreshes.get(), 1);
+
+    ctrl.session_mut().state.loaded = true;
+    ctrl.refresh_cached_stats(true, now + STATS_REFRESH_INTERVAL);
+    assert_eq!(ctrl.cached_stats().unwrap().video_codec, "mjpeg");
+    assert_eq!(ctrl.session().full_refreshes.get(), 2);
+}
+
+#[test]
+fn photo_and_video_transforms_follow_display_axes_and_only_announce_success() {
+    for kind in [Kind::Photo, Kind::Video] {
+        let session = FakeSession {
+            kind: Some(kind),
+            ..Default::default()
+        };
+        let mut ctrl = PlaybackOrchestrator::new(session, Instant::now());
+        assert!(ctrl.view().can_rotate_or_flip());
+        let rotation = ctrl.rotate_media(-90, "逆时针旋转 90°");
+        assert_eq!(rotation.osd.as_deref(), Some("逆时针旋转 90°"));
+        assert!(rotation.reset_image_view);
+        assert_eq!(rotation.flip_pan_axis, None);
+        assert_eq!(ctrl.view().display_rotation(), 270);
+        let vertical = ctrl.flip_display_axis(false);
+        assert_eq!(vertical.osd.as_deref(), Some("垂直镜像"));
+        assert_eq!(vertical.flip_pan_axis, Some(1));
+        assert!(!vertical.reset_image_view);
+        assert!(ctrl.view().state().hflip);
+        assert!(!ctrl.view().state().vflip);
+        assert_eq!(ctrl.view().display_flips(), (false, true));
+        assert_eq!(ctrl.session().commands, ["RotateMedia(-90)", "ToggleVFlip"]);
+
+        for rotate in [true, false] {
+            ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
+            let rejected = if rotate {
+                ctrl.rotate_media(90, "Rotate")
+            } else {
+                ctrl.flip_display_axis(false)
+            };
+            assert!(rejected.error.is_some());
+            assert!(rejected.osd.is_none());
+            assert!(!rejected.reset_image_view);
+            assert_eq!(rejected.flip_pan_axis, None);
+            assert_eq!(ctrl.view().display_rotation(), 270);
+            assert_eq!(ctrl.view().display_flips(), (false, true));
+        }
+    }
 }
 
 #[test]
@@ -1729,4 +1936,266 @@ fn eof_outcome_covers_all_five_modes_scrub_seek_live_duration_guards_and_replay_
     );
     assert_eq!(r_frame_eof.eof_outcome, EofOutcome::SaveAndSettle);
     assert!(!r_frame_eof.eof_natural_settle);
+}
+
+fn episode(resume: f64) -> PlaybackOrchestrator<FakeSession> {
+    let mut session = FakeSession {
+        local_path: Some(std::env::temp_dir().join("season/01.mp4")),
+        ..Default::default()
+    };
+    session.state.time_pos = 0.;
+    let mut ctrl = PlaybackOrchestrator::new(session, Instant::now());
+    ctrl.on_media_open_succeeded(PhotoDefault::Fit);
+    ctrl.bind_folder_skip(resume, |_| {
+        Some(iris_core::store::FolderSkip {
+            intro_seconds: 10,
+            outro_seconds: 15,
+        })
+    });
+    ctrl
+}
+
+fn episode_tick(
+    ctrl: &mut PlaybackOrchestrator<FakeSession>,
+    mode: OnEof,
+    events: Vec<SessionEvent>,
+) -> super::PlaybackEventReport {
+    ctrl.process_session_updates(events, false, false, false, mode, ctrl.last_stats_refresh)
+}
+
+#[test]
+fn folder_skip_intro_once_with_later_resume_and_manual_rewind_respected() {
+    for resume in [0., 5., 10., 75.] {
+        let mut ctrl = episode(resume);
+        // mpv can report zero before applying its requested start position.
+        episode_tick(
+            &mut ctrl,
+            OnEof::Next,
+            vec![SessionEvent::Loaded, SessionEvent::Position(0.)],
+        );
+        episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(resume)]);
+        episode_tick(
+            &mut ctrl,
+            OnEof::Next,
+            vec![SessionEvent::Reconfigured, SessionEvent::Position(1.)],
+        );
+        let expected = usize::from(resume < 10.);
+        assert_eq!(ctrl.session().commands.len(), expected);
+        if expected == 1 {
+            assert_eq!(ctrl.session().commands, ["SeekAbsolute(10)"]);
+        }
+        ctrl.seek_absolute(2.);
+        for pos in [2., 2.2, 3.] {
+            episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(pos)]);
+        }
+        assert_eq!(ctrl.session().commands.len(), expected + 1);
+    }
+    let mut ctrl = episode(0.);
+    ctrl.seek_absolute(3.);
+    episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(3.)]);
+    assert_eq!(ctrl.session().commands, ["SeekAbsolute(3)"]);
+    let mut ctrl = episode(0.);
+    ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
+    for p in [0., 0.2] {
+        episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(p)]);
+    }
+    assert!(ctrl.session().fail_next.is_none() && ctrl.session().commands.is_empty());
+}
+
+#[test]
+fn folder_skip_outro_waits_for_real_eof_and_obeys_every_mode_once() {
+    for mode in OnEof::ALL {
+        let mut ctrl = episode(0.);
+        ctrl.session_mut().state.loop_file = mode.is_loop_file();
+        for p in [164.8, 165., 165.1, 164.9, 165.3] {
+            let report = episode_tick(&mut ctrl, mode, vec![SessionEvent::Position(p)]);
+            assert_eq!(report.eof_outcome, EofOutcome::None);
+            assert!(!report.ended && !report.changes.ended_settled);
+        }
+        if mode.is_loop_file() {
+            assert!(ctrl.session().commands.is_empty());
+            continue;
+        }
+        assert_eq!(ctrl.session().commands, ["SeekAbsolute(180)"]);
+        let report = episode_tick(
+            &mut ctrl,
+            mode,
+            vec![SessionEvent::Seek, SessionEvent::Position(180.)],
+        );
+        assert_eq!(report.eof_outcome, EofOutcome::None);
+        let report = episode_tick(&mut ctrl, mode, vec![SessionEvent::Ended(true)]);
+        let expected = if mode == OnEof::Pause {
+            assert!(report.eof_natural_settle);
+            EofOutcome::SaveAndSettle
+        } else {
+            EofOutcome::SaveAndStepNext {
+                wrap: mode.wraps_on_eof(),
+                shuffle: mode == OnEof::Shuffle,
+            }
+        };
+        assert_eq!(report.eof_outcome, expected);
+        let repeated = episode_tick(&mut ctrl, mode, vec![SessionEvent::Ended(true)]);
+        assert_eq!(repeated.eof_outcome, EofOutcome::None);
+    }
+}
+
+#[test]
+fn folder_skip_user_seek_scrub_pause_step_and_ab_loop_never_force_the_outro() {
+    for action in 0..10 {
+        let mut ctrl = episode(0.);
+        episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(164.9)]);
+        match action {
+            0 => {
+                ctrl.seek_absolute(165.1);
+            }
+            1 => {
+                ctrl.seek_relative_step(1., true);
+            }
+            2 => {
+                ctrl.seek_percent(92., true).unwrap();
+            }
+            3 => {
+                ctrl.handle_media_key(MediaKeyInput::Seek(165.1));
+            }
+            4 => {
+                ctrl.frame_step(true);
+            }
+            5 => {
+                ctrl.session_mut().state.paused = true;
+            }
+            6 => {
+                ctrl.session_mut().state.ab_start = Some(20.);
+            }
+            7 => {
+                episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Seek]);
+            }
+            8 => {
+                ctrl.session_mut().state.buffering = true;
+            }
+            _ => {}
+        }
+        for p in [165.1, 165.2, 166.] {
+            let report = ctrl.process_session_updates(
+                vec![SessionEvent::Position(p)],
+                false,
+                false,
+                action == 9,
+                OnEof::Next,
+                Instant::now(),
+            );
+            assert_eq!(report.eof_outcome, EofOutcome::None);
+        }
+        assert!(
+            !ctrl
+                .session()
+                .commands
+                .iter()
+                .any(|c| c == "SeekAbsolute(180)"),
+            "action {action}"
+        );
+    }
+}
+
+#[test]
+fn folder_skip_rejects_unknown_live_remote_audio_private_and_unusable_ranges() {
+    for setup in [
+        &(|s: &mut FakeSession| s.kind = None) as &dyn Fn(&mut FakeSession),
+        &|s| s.kind = Some(Kind::Photo),
+        &|s| s.kind = Some(Kind::Audio),
+        &|s| s.local_path = None,
+        &|s| s.local_path = Some(std::env::temp_dir().join("unknown.xyz")),
+        &|s| s.state.is_live = true,
+        &|s| s.share_identity = false,
+    ] {
+        let mut ctrl = episode(0.);
+        setup(ctrl.session_mut());
+        ctrl.bind_folder_skip(0., |_| panic!("ineligible media must not read preferences"));
+        assert!(ctrl.current_folder_skip().is_none());
+    }
+    for duration in [f64::NAN, f64::INFINITY, -1., 0., 3., 24., 25., 25.99] {
+        let mut ctrl = episode(0.);
+        for p in [0., 9.9, 10.1] {
+            episode_tick(
+                &mut ctrl,
+                OnEof::Next,
+                vec![SessionEvent::Duration(duration), SessionEvent::Position(p)],
+            );
+        }
+        assert!(ctrl.session().commands.is_empty(), "duration {duration}");
+    }
+    let mut ctrl = episode(0.);
+    episode_tick(
+        &mut ctrl,
+        OnEof::Next,
+        vec![SessionEvent::Seekable(false), SessionEvent::Position(0.)],
+    );
+    assert!(ctrl.session().commands.is_empty());
+}
+
+#[test]
+fn folder_skip_adjacent_episodes_do_not_share_crossings_or_late_positions() {
+    let mut ctrl = episode(0.);
+    episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(164.9)]);
+    let stale = ctrl.begin_local_load(Some(std::env::temp_dir().join("season/other.mp4")));
+    let next = std::env::temp_dir().join("season/02.mp4");
+    let generation = ctrl.begin_local_load(Some(next.clone()));
+    assert!(!ctrl.accept_prepared_load(stale));
+    episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(165.1)]);
+    assert!(ctrl.session().commands.is_empty());
+    assert!(ctrl.accept_prepared_load(generation));
+    ctrl.session_mut().local_path = Some(next.clone());
+    ctrl.session_mut().state.loaded = false;
+    ctrl.on_media_open_succeeded(PhotoDefault::Fit);
+    ctrl.bind_folder_skip(0., |folder| {
+        assert_eq!(Some(folder), next.parent());
+        Some(iris_core::store::FolderSkip {
+            intro_seconds: 6,
+            outro_seconds: 15,
+        })
+    });
+    episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(165.2)]);
+    episode_tick(
+        &mut ctrl,
+        OnEof::Next,
+        vec![SessionEvent::Loaded, SessionEvent::Position(0.)],
+    );
+    for p in [6., 6.2, 165.3, 6.4] {
+        episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(p)]);
+    }
+    assert_eq!(ctrl.session().commands, ["SeekAbsolute(6)"]);
+    for p in [164.8, 165.1] {
+        episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(p)]);
+    }
+    assert_eq!(
+        ctrl.session().commands,
+        ["SeekAbsolute(6)", "SeekAbsolute(180)"]
+    );
+}
+
+#[test]
+fn folder_skip_waits_for_seek_barrier_before_accepting_new_crossings() {
+    let mut ctrl = episode(0.);
+    let tick = |ctrl: &mut PlaybackOrchestrator<FakeSession>, pos| {
+        episode_tick(ctrl, OnEof::Next, vec![SessionEvent::Position(pos)]);
+    };
+    tick(&mut ctrl, 164.6);
+    ctrl.seek_absolute(168.);
+    // Two already queued ticks for the same file arrive before mpv acknowledges the seek.
+    tick(&mut ctrl, 164.9);
+    tick(&mut ctrl, 165.1);
+    episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Seek]);
+    tick(&mut ctrl, 168.);
+    assert_eq!(ctrl.session().commands, ["SeekAbsolute(168)"]);
+    ctrl.seek_absolute(160.);
+    episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Seek]);
+    tick(&mut ctrl, 164.9);
+    tick(&mut ctrl, 165.1);
+    assert_eq!(
+        ctrl.session().commands,
+        [
+            "SeekAbsolute(168)",
+            "SeekAbsolute(160)",
+            "SeekAbsolute(180)"
+        ]
+    );
 }

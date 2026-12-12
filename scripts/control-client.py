@@ -19,7 +19,7 @@ import time
 class ControlClient:
     MAX_LINE = 16 * 1024
 
-    def __init__(self, endpoint, timeout=10, process=None):
+    def __init__(self, endpoint, timeout=10, process=None, *, retry_interval=0.05):
         self._socket = None
         self._handle = None
         self._kernel = None
@@ -69,7 +69,7 @@ class ControlClient:
             except (FileNotFoundError, ConnectionRefusedError, TimeoutError) as error:
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f"control endpoint not ready: {endpoint}") from error
-                time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+                time.sleep(min(retry_interval, max(0, deadline - time.monotonic())))
 
     def send(self, command):
         if "\n" in command or "\r" in command:

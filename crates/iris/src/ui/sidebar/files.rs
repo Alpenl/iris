@@ -964,6 +964,7 @@ fn filter_chips(
                         .on_click(model_listener(model, move |this, _, _, cx| {
                             this.catalog_ui.dir_focus_index = None;
                             this.app.set_filter(f);
+                            this.ensure_filmstrip_thumbnails(cx);
                             this.reset_directory_scroll();
                             this.scan_visible_favorites(cx);
                             this.notify_ui(cx);
@@ -1284,6 +1285,8 @@ fn media_item_row(
             .child(star_btn)
             .into_any_element()
     };
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let cover = thumbnail.as_ref().map(|image| image.id.0);
     let spec = MediaRowSpec {
         thumbnail,
         kind,
@@ -1298,8 +1301,28 @@ fn media_item_row(
     };
     let on_menu =
         context_menu_listener(model, item.uri.clone(), item.name.clone(), Some(kind), None);
-    media_row(("dir-media", ix), spec, ctx.t, cx)
-        .when_some(entry_desc, |d, desc| d.tooltip(tip(desc, None)))
+    let row = media_row(("dir-media", ix), spec, ctx.t, cx);
+    // A virtualized list can prepare rows outside its viewport. Count only
+    // painted rows that intersect the scroll mask and have a decoded image.
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let row = row.when_some(cover, |row, id| {
+        let covers = m.chrome.probes.directory_covers.clone();
+        row.child(
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let visible = bounds.intersect(&window.content_mask().bounds);
+                    if visible.size.width > px(0.) && visible.size.height > px(0.) {
+                        covers.borrow_mut().push((ix, id));
+                    }
+                },
+            )
+            .absolute()
+            .inset_0()
+            .size_full(),
+        )
+    });
+    row.when_some(entry_desc, |d, desc| d.tooltip(tip(desc, None)))
         .on_mouse_down(MouseButton::Right, on_menu)
         .on_click(model_listener(model, move |this, _, _, cx| {
             this.catalog_ui.sidebar_kb_active = false;
@@ -1589,13 +1612,14 @@ pub(super) fn render_sidebar_files(
 
             if !missing_thumbs.is_empty() || !missing_local_video_thumbs.is_empty() {
                 let weak = win.model.downgrade();
+                let videos = m.video_preview.defer_thumbnails(missing_local_video_thumbs);
                 window.on_next_frame(move |_, cx| {
                     let _ = weak.update(cx, |this, cx| {
                         if !missing_thumbs.is_empty() {
                             this.request_plugin_thumbnails(missing_thumbs, cx);
                         }
-                        if !missing_local_video_thumbs.is_empty() {
-                            this.request_local_video_thumbnails(missing_local_video_thumbs, cx);
+                        if let Some(paths) = videos.into_current_paths(&this.video_preview) {
+                            this.request_local_video_thumbnails(paths, cx);
                         }
                     });
                 });
@@ -1895,7 +1919,10 @@ pub(super) fn render_sidebar_files(
                         Some(cta),
                         t,
                     )
-                } else if filter != MediaFilter::All || has_search {
+                } else if filter != MediaFilter::All
+                    || has_search
+                    || m.catalog().photo_filter().active()
+                {
                     empty_list_box(
                         loc.pick("暂无匹配的目录条目", "No matching items"),
                         false,
@@ -1945,6 +1972,24 @@ pub(super) fn render_sidebar_files(
                     )
                 })
                 .children(filters)
+                .when(m.catalog().photo_filter().active(), |d| {
+                    d.child(
+                        hstack(4.).px(px(10.)).pb(px(4.)).child(
+                            bordered_button(
+                                "dir-clear-photo-filter",
+                                loc.pick("清除照片筛选", "Clear photo filters"),
+                                true,
+                                t,
+                            )
+                            .on_click(model_listener(
+                                model,
+                                |this, _, _, cx| {
+                                    this.change_photo_filter(Default::default(), cx);
+                                },
+                            )),
+                        ),
+                    )
+                })
                 .child(
                     div()
                         .relative()

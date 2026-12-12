@@ -3,17 +3,17 @@
 //! layouts and media kinds.
 //!
 //! macOS (`IS_MACOS`):
-//! - Left: runtime-sized native `NSWindow` traffic-light spacer → (`SidebarToggle` when `Side::Left`)
+//! - Left: runtime-sized native `NSWindow` traffic lights + blue Pin light → (`SidebarToggle` when `Side::Left`)
 //! - Middle: pointer-threshold drag area with `IRIS` (responsive `vX.Y.Z`) + filename-prioritized breadcrumb
-//! - Right: `[UpdatePill?]` `[PresetPill]` `[Frameless]` `[Pin]` `[Settings]` (`[SidebarToggle]` when `Side::Right`)
+//! - Right: `[UpdatePill?]` `[PresetPill]` `[Frameless]` `[Settings]` (`[SidebarToggle]` when `Side::Right`)
 //!
 //! Windows (`!IS_MACOS`):
 //! - Left: compact `☰` in-window App Menu → (`SidebarToggle` when `Side::Left`)
 //! - Middle: `WindowControlArea::Drag` (leaving top 4px unobstructed for `HTTOP` when windowed)
 //!   containing `IRIS` (responsive `vX.Y.Z`) + divider + filename-prioritized breadcrumb
 //! - Right: `[UpdatePill?]` `[PresetPill]` `[Frameless]` `[Settings]` (`[SidebarToggle]` when `Side::Right`) |
-//!   `[Pin]` + compact 40px Win11 OS caption trio (`WindowControlArea::{Min, Max, Close}` with
-//!   inactive dimming & `#C42B1C` Close hover)
+//!   compact 40px Win11 caption strip: `[Pin]` + OS trio (`WindowControlArea::{Min, Max, Close}`)
+//!   with shared inactive dimming & `#C42B1C` Close hover
 
 use super::kit::icon_px;
 use crate::ui::kit::IconSize;
@@ -53,9 +53,68 @@ const MACOS_FALLBACK_LIGHT_SLOT: NativeLightSlot = NativeLightSlot {
     // Default 36px titlebar center; overridden at runtime.
     center_y: 18.0,
     diameter: 14.0,
+    spacing: 23.0,
+    flat: false,
 };
 const MACOS_LIGHTS_TRAILING_PAD: f32 = 12.0;
-const MAC_LIGHTS_GROUP: &str = "mac-traffic-lights";
+
+/// The gap after green belongs to the extended hit area. Moving within the
+/// group must not restart the glyph animation or dismiss the native rollover.
+fn light_hit(slot: NativeLightSlot, x: f32, y: f32) -> (bool, bool) {
+    let right = slot.center_x + slot.diameter / 2.;
+    let top = slot.center_y - slot.diameter / 2.;
+    let left = right - 3. * slot.spacing - slot.diameter;
+    let group = (left..right).contains(&x) && (top..top + slot.diameter).contains(&y);
+    (group, group && x >= right - slot.spacing)
+}
+
+#[derive(Default)]
+pub(super) struct LightHover {
+    extension: bool,
+    hovered: bool,
+    transition: Option<(std::time::Instant, f32)>,
+}
+
+impl LightHover {
+    pub(super) fn update(&mut self, window: &mut Window, enabled: bool) -> f32 {
+        let pos = window.mouse_position();
+        let (hovered, extension) = enabled
+            .then(|| platform::next_traffic_light_slot(window))
+            .flatten()
+            .map(|slot| light_hit(slot, pos.x.into(), pos.y.into()))
+            .unwrap_or_default();
+        if std::mem::replace(&mut self.extension, extension) != extension && (extension || !hovered)
+        {
+            platform::sync_pin_hover(window, extension);
+        }
+        let now = std::time::Instant::now();
+        let opacity = self.opacity(now);
+        if hovered != self.hovered {
+            self.hovered = hovered;
+            self.transition = Some((now, opacity));
+        }
+        if self.transition.is_some() {
+            window.request_animation_frame();
+        }
+        opacity
+    }
+
+    fn opacity(&mut self, now: std::time::Instant) -> f32 {
+        let target = f32::from(self.hovered);
+        let Some((start, from)) = self.transition else {
+            return target;
+        };
+        // Match AppKit's brief hover delay and fast exponential fade measured
+        // on macOS 27. A rapid reversal starts from the currently visible alpha.
+        let ms = now.duration_since(start).as_secs_f32() * 1000.;
+        if ms >= 170. || from == target {
+            self.transition = None;
+            return target;
+        }
+        let delay = if self.hovered { 27. } else { 42. };
+        target + (from - target) * (-(ms - delay).max(0.) / 17.).exp2()
+    }
+}
 
 fn macos_light_slot(window: &Window, titlebar_h: f32) -> NativeLightSlot {
     platform::next_traffic_light_slot(window).unwrap_or(NativeLightSlot {
@@ -73,7 +132,6 @@ const WIN_CAPTION_BTN_W: f32 = 40.;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RightToolKind {
     Frameless,
-    Pin,
     Settings,
     SidebarToggle,
 }
@@ -126,19 +184,19 @@ fn resolve_minimal_controls_backdrop(
     }
 }
 
-fn titlebar_right_tool_order(is_macos: bool, directory_side: Side) -> &'static [RightToolKind] {
-    use RightToolKind::{Frameless, Pin, Settings, SidebarToggle};
-    match (is_macos, directory_side) {
-        (true, Side::Left) => &[Frameless, Pin, Settings],
-        (true, Side::Right) => &[Frameless, Pin, Settings, SidebarToggle],
-        (false, Side::Left) => &[Frameless, Settings],
-        (false, Side::Right) => &[Frameless, Settings, SidebarToggle],
+// Pin always belongs to the platform's window controls, never to this toolbar.
+fn titlebar_right_tool_order(directory_side: Side) -> &'static [RightToolKind] {
+    use RightToolKind::{Frameless, Settings, SidebarToggle};
+    match directory_side {
+        Side::Left => &[Frameless, Settings],
+        Side::Right => &[Frameless, Settings, SidebarToggle],
     }
 }
 
 pub(super) fn render_titlebar(
     model: &Entity<WindowShell>,
     overlay_mode: bool,
+    pin_opacity: f32,
     window: &Window,
     cx: &App,
 ) -> impl IntoElement {
@@ -157,7 +215,6 @@ pub(super) fn render_titlebar(
     let mut settings_btn = Some(render_settings_button(model, m, modal_open, t).into_any_element());
     let mut frameless_btn =
         Some(render_frameless_button(model, m, modal_open, t).into_any_element());
-    let mut pin_btn = Some(render_pin_button(model, m, modal_open, t).into_any_element());
     let update_pill = render_update_pill(model, m, modal_open, t);
     let compact_preset = win_w / t.ui_scale.max(1.0) < 680.;
     let preset_pill = render_preset_pill(model, m, modal_open, compact_preset, t);
@@ -177,16 +234,14 @@ pub(super) fn render_titlebar(
         })
         .when(!hide_dividers, |d| d.border_b_1().border_color(t.line));
 
-    let right_tool_elements: Vec<AnyElement> =
-        titlebar_right_tool_order(platform::IS_MACOS, dir_side)
-            .iter()
-            .filter_map(|tool| match tool {
-                RightToolKind::Frameless => frameless_btn.take(),
-                RightToolKind::Pin => pin_btn.take(),
-                RightToolKind::Settings => settings_btn.take(),
-                RightToolKind::SidebarToggle => sidebar_btn.take(),
-            })
-            .collect();
+    let right_tool_elements: Vec<AnyElement> = titlebar_right_tool_order(dir_side)
+        .iter()
+        .filter_map(|tool| match tool {
+            RightToolKind::Frameless => frameless_btn.take(),
+            RightToolKind::Settings => settings_btn.take(),
+            RightToolKind::SidebarToggle => sidebar_btn.take(),
+        })
+        .collect();
 
     if platform::IS_MACOS {
         let slot = macos_light_slot(window, f32::from(t.titlebar_h));
@@ -201,12 +256,14 @@ pub(super) fn render_titlebar(
             .child(preset_pill)
             .children(right_tool_elements);
 
-        bar.child(
-            div()
-                .w(px(slot.center_x - slot.diameter / 2.0))
-                .h_full()
-                .flex_none(),
-        )
+        bar.child(macos_window_controls(
+            model,
+            m,
+            slot,
+            pin_opacity,
+            window,
+            t,
+        ))
         .children(sidebar_btn)
         .child(
             mac_drag_region(model)
@@ -231,15 +288,6 @@ pub(super) fn render_titlebar(
             .children(update_pill)
             .child(preset_pill)
             .children(right_tool_elements);
-        let win_control_group = div()
-            .flex_none()
-            .h_full()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .children(pin_btn.take())
-            .child(win_controls(m, window, false, true, t));
-
         bar.child(
             div()
                 .flex_none()
@@ -261,7 +309,7 @@ pub(super) fn render_titlebar(
         ))
         .child(right_tools)
         .child(titlebar_divider(hide_dividers, t, 2.))
-        .child(win_control_group)
+        .child(win_controls(model, m, window, false, true, t))
     }
 }
 
@@ -275,6 +323,7 @@ pub(super) fn render_titlebar(
 ///   seamless over an open right sidebar.
 pub(super) fn render_minimal_window_controls(
     model: &Entity<WindowShell>,
+    pin_opacity: f32,
     window: &Window,
     cx: &App,
 ) -> impl IntoElement {
@@ -295,14 +344,10 @@ pub(super) fn render_minimal_window_controls(
     if platform::IS_MACOS {
         let slot = macos_light_slot(window, f32::from(t.titlebar_h));
         let pill = floating_backdrop && !m.show_minimal_top_bar();
-        div()
-            .id("minimal-mac-controls")
-            .group(MAC_LIGHTS_GROUP)
+        macos_window_controls(model, m, slot, pin_opacity, window, t)
             .absolute()
             .top_0()
-            .h(t.titlebar_h)
             .left_0()
-            .w(px(macos_lights_cluster_width(slot)))
             .when(pill, |d| {
                 d.occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -315,15 +360,6 @@ pub(super) fn render_minimal_window_controls(
                         d.border_b_1().border_r_1().border_color(t.line)
                     })
             })
-            .child(render_pin_light(
-                model,
-                m,
-                slot,
-                modal_open,
-                blocking_overlay,
-                window,
-                t,
-            ))
     } else {
         div()
             .id("minimal-win-controls")
@@ -343,15 +379,14 @@ pub(super) fn render_minimal_window_controls(
                         d.border_b_1().border_l_1().border_color(t.line)
                     })
             })
-            .child(render_win_minimal_pin_button(
+            .child(win_controls(
                 model,
                 m,
-                modal_open,
-                blocking_overlay,
                 window,
+                modal_open,
+                !blocking_overlay,
                 t,
             ))
-            .child(win_controls(m, window, modal_open, !blocking_overlay, t))
     }
 }
 
@@ -1043,71 +1078,141 @@ pub(in crate::ui) fn render_minimal_top_bar(
         )
 }
 
-// Colors measured from macOS 27 native traffic lights: bright dark-mode edges, darker light-mode edges, and darker tops fading to lighter bottoms in both.
-fn pin_light_shade(dark: bool) -> (Rgba, gpui::Background) {
-    use gpui::{linear_color_stop, linear_gradient};
+/// Disc colors measured from both native traffic light styles on macOS 27.
+struct PinLightShade {
+    fill: (Rgba, Rgba),
+    rim: Rgba,
+    /// Shaded rims only catch light at two opposite ends: bright top and bottom
+    /// in dark mode, dark left and right in light mode. Flat rims are even.
+    rim_angle: Option<f32>,
+    glyph: Rgba,
+}
 
-    if dark {
-        (
-            rgb(0x99C4FF),
-            linear_gradient(
-                180.,
-                linear_color_stop(rgb(0x3388FF), 0.35),
-                linear_color_stop(rgb(0x5CA0FF), 1.),
-            ),
-        )
-    } else {
-        (
-            rgb(0x2B74D9),
-            linear_gradient(
-                180.,
-                linear_color_stop(rgb(0x4794FF), 0.),
-                linear_color_stop(rgb(0x7AB2FF), 1.),
-            ),
-        )
+fn pin_light_shade(flat: bool, dark: bool, colored: bool) -> PinLightShade {
+    let (top, bottom, rim) = match (flat, dark, colored) {
+        (false, true, true) => (0x3388FF, 0x5CA0FF, 0xB4D2FF),
+        (false, false, true) => (0x4794FF, 0x7AB2FF, 0x1E5FBF),
+        (false, true, false) => (0x3C3D3F, 0x323334, 0xB3B3B3),
+        (false, false, false) => (0xE9EAEF, 0xEFF1F3, 0xA7A8AD),
+        (true, true, true) => (0x3D8FFF, 0x3D8FFF, 0x3D8FFF),
+        (true, false, true) => (0x3D8FFF, 0x3D8FFF, 0x2C73DB),
+        (true, true, false) => (0x303133, 0x303133, 0x303133),
+        (true, false, false) => (0xE0E0E1, 0xE0E0E1, 0xBFC0C1),
+    };
+    let glyph = match (dark, colored) {
+        (_, true) => 0x092F67,
+        (true, false) => 0x9A9A9C,
+        (false, false) => 0x8A8B8F,
+    };
+    PinLightShade {
+        fill: (rgb(top), rgb(bottom)),
+        rim: rgb(rim),
+        rim_angle: (!flat).then_some(if dark { 180. } else { 90. }),
+        glyph: rgb(glyph),
     }
+}
+
+/// Both window frames mount exactly the same cluster. Keep the trailing spacer and
+/// titlebar padding outside the hover rectangle, just like AppKit's three lights.
+fn macos_window_controls(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    slot: NativeLightSlot,
+    pin_opacity: f32,
+    window: &Window,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    let d = slot.diameter;
+    let span = 3. * slot.spacing;
+    let group = div()
+        .id("mac-traffic-lights")
+        .absolute()
+        .left(px(slot.center_x - span - d / 2.))
+        .top(px(slot.center_y - d / 2.))
+        .w(px(span + d))
+        .h(px(d))
+        // Repaint on enter and leave so `LightHover` can start its fade.
+        .hover(|s| s);
+    // Also invalidate on transitions between green and the extended area,
+    // where the group itself stays hovered.
+    let extension = div()
+        .id("mac-pin-slot")
+        .absolute()
+        .right_0()
+        .h_full()
+        .w(px(slot.spacing))
+        .hover(|s| s);
+    let mut controls = div()
+        .id("mac-window-controls")
+        .relative()
+        .flex_none()
+        .h(t.titlebar_h)
+        .w(px(macos_lights_cluster_width(slot)));
+    // The slot is measured from the window top. Centering inside the bar's
+    // bottom border would lift the pin half a point above the native lights.
+    controls.style().align_self = Some(gpui::AlignSelf::FlexStart);
+    controls.child(group.child(extension.child(render_pin_light(
+        model,
+        m,
+        slot,
+        pin_opacity,
+        window,
+        t,
+    ))))
 }
 
 fn render_pin_light(
     model: &Entity<WindowShell>,
     m: &WindowShell,
     slot: NativeLightSlot,
-    modal_open: bool,
-    disabled: bool,
+    pin_opacity: f32,
     window: &Window,
     t: ThemeTokens,
 ) -> Stateful<Div> {
-    let pinned = m.settings().always_on_top;
-    let colored = pinned || window.is_window_active();
-    let (blue_border, blue_fill) = pin_light_shade(t.is_dark());
-    let (border, fill) = if colored {
-        (blue_border, blue_fill)
-    } else if t.is_dark() {
-        // Measured against native inactive traffic lights on the default dark theme titlebar.
-        (rgb(0x7A7A7C), rgb(0x3A3D3E).into())
-    } else {
-        // Measured against native inactive traffic lights on the default light theme titlebar.
-        (rgb(0xB5B6BA), rgb(0xE4E5E7).into())
-    };
     let d = slot.diameter;
+    let pinned = m.settings().always_on_top;
+    // Native lights regain their color while the group is hovered.
+    let shade = pin_light_shade(
+        slot.flat,
+        t.is_dark(),
+        window.is_window_active() || pin_opacity > 0.,
+    );
+    let clear = Rgba { a: 0., ..shade.rim };
+    let fill = gpui::linear_gradient(
+        180.,
+        gpui::linear_color_stop(shade.fill.0, if t.is_dark() { 0.35 } else { 0. }),
+        gpui::linear_color_stop(shade.fill.1, 1.),
+    );
+    let disc = |inset: f32, bg: gpui::Background| {
+        div()
+            .absolute()
+            .top(px(inset))
+            .left(px(inset))
+            .size(px(d - 2. * inset))
+            .rounded_full()
+            .bg(bg)
+    };
+    let rim = |angle: f32, from: Rgba, to: Rgba, start: f32| {
+        gpui::linear_gradient(
+            angle,
+            gpui::linear_color_stop(from, start),
+            gpui::linear_color_stop(to, start + 0.5),
+        )
+    };
     let loc = m.ui_locale();
     div()
         .id(("mac-pin-light", usize::from(pinned)))
         .absolute()
-        .left(px(slot.center_x - d / 2.))
-        .top(px(slot.center_y - d / 2.))
+        .right_0()
+        .top_0()
         .size(px(d))
-        .rounded_full()
         .flex()
         .items_center()
         .justify_center()
-        .bg(border)
-        .group_hover(MAC_LIGHTS_GROUP, |s| s.bg(blue_border))
         // Do not occlude: blocking hit tests here prevents the parent group's hover state.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .when(modal_open, |d| d.opacity(0.45))
-        .when(!modal_open && !disabled, |d| {
+        .when(!m.has_blocking_overlay(), |d| {
             d.tooltip(tip(
                 if pinned {
                     loc.pick("取消窗口置顶", "Disable Always on Top")
@@ -1120,95 +1225,23 @@ fn render_pin_light(
                 this.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
             }))
         })
-        .child(
-            div()
-                .size(px(d - 1.))
-                .rounded_full()
-                .bg(fill)
-                .group_hover(MAC_LIGHTS_GROUP, |s| s.bg(blue_fill))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    icon_px(Icon::Pin, px((d * 0.7).round()), rgb(0xFFFFFF)).when(!pinned, |ic| {
-                        ic.opacity(0.)
-                            .group_hover(MAC_LIGHTS_GROUP, |s| s.opacity(1.))
-                    }),
-                ),
-        )
-}
-
-/// Native-style Windows Minimal caption cell for Always-on-Top `Pin`, matching the
-/// 40px flush geometry and inactive-window dimming of `Min` / `Max` / `Close`.
-fn render_win_minimal_pin_button(
-    model: &Entity<WindowShell>,
-    m: &WindowShell,
-    modal_open: bool,
-    disabled: bool,
-    window: &Window,
-    t: ThemeTokens,
-) -> Stateful<Div> {
-    const GROUP: &str = "win-minimal-pin";
-    let loc = m.ui_locale();
-    let pinned = m.settings().always_on_top;
-    let interactive = !modal_open && !disabled;
-    let rest_fg = if pinned {
-        t.accent
-    } else if window.is_window_active() {
-        t.text_muted
-    } else {
-        t.text_faint
-    };
-    let hover_fg = if pinned { t.accent } else { t.text };
-    let tip_label = if pinned {
-        loc.pick("取消窗口置顶", "Disable Always on Top")
-    } else {
-        loc.pick("窗口置顶", "Always on Top")
-    };
-    // Omit `WindowControlArea` so GPUI's `WM_NCHITTEST` falls through to `HTTOP` on the
-    // unmaximized top 4px resize edge while handling normal clicks below it (and full
-    // height when maximized).
-    div()
-        .id(("win-pin", usize::from(pinned)))
-        .group(GROUP)
-        .relative()
-        .w(px(WIN_CAPTION_BTN_W))
-        .h_full()
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(pinned, |d| d.bg(t.selected))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .when(modal_open, |d| d.opacity(0.45))
-        .when(!interactive, |d| d.cursor_default())
-        .when(interactive, |d| {
-            d.cursor_pointer()
-                .tooltip(tip(tip_label, m.key_hint("toggle_always_on_top")))
-                .hover(move |s| s.bg(t.hover))
-                .active(move |s| s.bg(t.selected))
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
-                }))
+        .map(|el| match shade.rim_angle {
+            Some(angle) => el
+                .child(disc(0., fill))
+                .child(disc(0., rim(angle, shade.rim, clear, 0.)))
+                .child(disc(0., rim(angle, clear, shade.rim, 0.5))),
+            None => el.child(disc(0., shade.rim.into())),
         })
+        .child(disc(0.5, fill))
+        // Like the native close button's unsaved dot: the disc never changes,
+        // and a pinned window just keeps its symbol visible.
         .child(
-            icon_px(Icon::Pin, px(12.), rest_fg).when(interactive, |ic| {
-                ic.group_hover(GROUP, move |s| s.text_color(hover_fg))
+            icon_px(Icon::PinFill, px((d * 0.7).round()), shade.glyph).opacity(if pinned {
+                1.
+            } else {
+                pin_opacity
             }),
         )
-        .when(pinned, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .bottom(px(1.))
-                    .left(px(12.))
-                    .right(px(12.))
-                    .h(px(2.))
-                    .rounded(px(1.))
-                    .bg(t.accent),
-            )
-        })
 }
 
 fn render_frameless_button(
@@ -1269,72 +1302,6 @@ fn render_frameless_button(
                 Icon::Frameless,
                 IconSize::Sm,
                 if frameless { t.accent } else { t.text_dim },
-                t,
-            )
-            .when(interactive, |ic| {
-                ic.group_hover(GROUP, move |s| s.text_color(t.text))
-            }),
-        )
-}
-
-fn render_pin_button(
-    model: &Entity<WindowShell>,
-    m: &WindowShell,
-    modal_open: bool,
-    t: ThemeTokens,
-) -> Stateful<Div> {
-    const GROUP: &str = "win-pin";
-    let loc = m.ui_locale();
-    let pinned = m.settings().always_on_top;
-    let pin_hint = m.key_hint("toggle_always_on_top");
-    let tip_label = if pinned {
-        loc.pick("取消窗口置顶", "Disable Always on Top")
-    } else {
-        loc.pick("窗口置顶", "Always on Top")
-    };
-    let interactive = !modal_open;
-    let btn_h = if platform::IS_MACOS {
-        t.control_h_md
-    } else {
-        t.control_h_sm
-    };
-    div()
-        .id((GROUP, usize::from(pinned)))
-        .group(GROUP)
-        .h(btn_h)
-        .min_w(btn_h)
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(t.radius_sm)
-        .when(pinned, |d| {
-            d.bg(t.selected).border_1().border_color(t.accent)
-        })
-        .when(interactive, |d| d.tooltip(tip(tip_label, pin_hint)))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .when(modal_open, |d| d.opacity(0.45))
-        .when(!interactive, |d| d.cursor_default())
-        .when(interactive, |d| {
-            d.cursor_pointer()
-                .hover(move |s| {
-                    if pinned {
-                        s.bg(t.hover).border_color(t.accent)
-                    } else {
-                        s.bg(t.hover)
-                    }
-                })
-                .active(move |s| s.bg(t.selected))
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
-                }))
-        })
-        .child(
-            icon(
-                Icon::Pin,
-                IconSize::Sm,
-                if pinned { t.accent } else { t.text_dim },
                 t,
             )
             .when(interactive, |ic| {
@@ -1714,13 +1681,13 @@ struct WinCaptionStyle {
 fn win_caption_btn(
     id: impl Into<ElementId>,
     group: &'static str,
-    area: WindowControlArea,
+    area: Option<WindowControlArea>,
     glyph: Icon,
     style: WinCaptionStyle,
     tooltip_label: Option<&'static str>,
 ) -> Stateful<Div> {
-    // Do NOT call `stop_propagation()` or attach `on_click`: GPUI's Win32 NC handlers
-    // dispatch SW_MINIMIZE, SW_MAXIMIZE/SW_NORMAL, Win11 Snap Layouts, and WM_CLOSE natively.
+    // With an `area`, do NOT call `stop_propagation()` or attach `on_click`: GPUI's Win32 NC
+    // handlers dispatch SW_MINIMIZE, SW_MAXIMIZE/SW_NORMAL, Win11 Snap Layouts, and WM_CLOSE natively.
     // Inset the `WindowControlArea` top by 4px when unmaximized so Win32 `HTTOP`/`HTTOPRIGHT`
     // top-edge resize works over the caption strip while keeping maximized `(max_x, 0)` flush.
     div()
@@ -1739,15 +1706,17 @@ fn win_caption_btn(
             d.hover(move |s| s.bg(style.hover_bg))
                 .active(move |s| s.bg(style.active_bg))
                 .when_some(tooltip_label, |d, label| d.tooltip(tip(label, None)))
-                .child(
-                    div()
-                        .absolute()
-                        .top(if style.maximized { px(0.) } else { px(4.) })
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .window_control_area(area),
-                )
+                .when_some(area, |d, area| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(if style.maximized { px(0.) } else { px(4.) })
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .window_control_area(area),
+                    )
+                })
         })
         .child(
             icon_px(glyph, px(11.), style.rest_fg).when(style.interactive, |ic| {
@@ -1756,9 +1725,11 @@ fn win_caption_btn(
         )
 }
 
-/// Windows 11 compact 40px OS caption trio (`Minimize`, `Maximize/Restore`, `Close`)
-/// bound to GPUI `WindowControlArea` with inactive-window glyph dimming.
+/// Windows 11 compact 40px caption strip shared by both window frames: `Pin`, then the OS
+/// trio (`Minimize`, `Maximize/Restore`, `Close`) bound to GPUI `WindowControlArea`.
+/// All four share size, hover and inactive-window dimming; pinning only fills the symbol.
 fn win_controls(
+    model: &Entity<WindowShell>,
     m: &WindowShell,
     window: &Window,
     dimmed: bool,
@@ -1791,10 +1762,43 @@ fn win_controls(
         interactive,
     };
 
+    let pinned = m.settings().always_on_top;
+    let modal_open = m.has_active_modal();
+    let pin_style = WinCaptionStyle {
+        dimmed: modal_open,
+        interactive: interactive && !modal_open,
+        ..neutral
+    };
+    // No `WindowControlArea`: `WM_NCHITTEST` then still yields `HTTOP` on the unmaximized
+    // top 4px resize edge, and GPUI handles clicks below it.
+    let pin_btn = win_caption_btn(
+        ("win-pin", usize::from(pinned)),
+        "win-pin",
+        None,
+        if pinned { Icon::PinFill } else { Icon::Pin },
+        pin_style,
+        None,
+    )
+    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+    .when(pin_style.interactive, |d| {
+        d.tooltip(tip(
+            if pinned {
+                loc.pick("取消窗口置顶", "Disable Always on Top")
+            } else {
+                loc.pick("窗口置顶", "Always on Top")
+            },
+            m.key_hint("toggle_always_on_top"),
+        ))
+        .on_click(model_listener(model, |this, _, w, cx| {
+            this.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
+        }))
+    });
+
     let min_btn = win_caption_btn(
         "win-min",
         "win-min",
-        WindowControlArea::Min,
+        Some(WindowControlArea::Min),
         Icon::Minimize,
         neutral,
         Some(loc.pick("最小化", "Minimize")),
@@ -1803,7 +1807,7 @@ fn win_controls(
     let max_btn = win_caption_btn(
         ("win-max", usize::from(maximized)),
         "win-max",
-        WindowControlArea::Max,
+        Some(WindowControlArea::Max),
         if maximized {
             Icon::Restore
         } else {
@@ -1816,7 +1820,7 @@ fn win_controls(
     let close_btn = win_caption_btn(
         "win-close",
         "win-close",
-        WindowControlArea::Close,
+        Some(WindowControlArea::Close),
         Icon::Close,
         close_style,
         Some(loc.pick("关闭", "Close")),
@@ -1827,6 +1831,7 @@ fn win_controls(
         .flex_none()
         .flex()
         .items_center()
+        .child(pin_btn)
         .child(min_btn)
         .child(max_btn)
         .child(close_btn)
@@ -1843,24 +1848,46 @@ mod tests {
     };
 
     #[test]
+    fn pin_rollover_is_contiguous_and_excludes_padding() {
+        let hit = |x, y| super::light_hit(super::MACOS_FALLBACK_LIGHT_SLOT, x, y);
+        assert_eq!(hit(11., 18.), (false, false));
+        assert_eq!(hit(12., 18.), (true, false));
+        assert_eq!(hit(71., 18.), (true, false));
+        assert_eq!(hit(72., 18.), (true, true));
+        assert_eq!(hit(88., 11.), (true, true));
+        assert_eq!(hit(95., 18.), (false, false));
+        assert_eq!(hit(88., 25.), (false, false));
+    }
+
+    #[test]
+    fn pin_fade_starts_hidden_and_reverses_without_flashing() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut hover = super::LightHover::default();
+        assert_eq!(hover.opacity(start), 0.);
+        hover.hovered = true;
+        hover.transition = Some((start, 0.));
+        let mid = start + Duration::from_millis(75);
+        let opacity = hover.opacity(mid);
+        assert!(opacity > 0. && opacity < 1.);
+        hover.hovered = false;
+        hover.transition = Some((mid, opacity));
+        assert_eq!(hover.opacity(mid), opacity);
+        assert_eq!(hover.opacity(mid + Duration::from_millis(200)), 0.);
+        assert!(hover.transition.is_none());
+    }
+
+    #[test]
     fn sidebar_toggle_moves_to_right_tool_edge_when_directory_is_on_right() {
-        use RightToolKind::{Frameless, Pin, Settings, SidebarToggle};
+        use RightToolKind::{Frameless, Settings, SidebarToggle};
         assert_eq!(
-            titlebar_right_tool_order(true, Side::Left),
-            &[Frameless, Pin, Settings]
+            titlebar_right_tool_order(Side::Left),
+            &[Frameless, Settings]
         );
         assert_eq!(
-            titlebar_right_tool_order(true, Side::Right),
-            &[Frameless, Pin, Settings, SidebarToggle]
+            titlebar_right_tool_order(Side::Right),
+            &[Frameless, Settings, SidebarToggle]
         );
-        // On Windows, Pin lives inside the dedicated 4-control caption cluster so
-        // SidebarToggle or the divider never splits Pin from [Min, Max, Close].
-        let win_left = titlebar_right_tool_order(false, Side::Left);
-        let win_right = titlebar_right_tool_order(false, Side::Right);
-        assert_eq!(win_left, &[Frameless, Settings]);
-        assert_eq!(win_right, &[Frameless, Settings, SidebarToggle]);
-        assert!(!win_left.contains(&Pin));
-        assert!(!win_right.contains(&Pin));
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! directly and detach those fields from the revert mask.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::catalog::SidebarMode;
 use crate::player::AspectMode;
@@ -35,6 +35,15 @@ struct PresetRevert {
     plugin_overrides: BTreeMap<String, bool>,
 }
 
+/// A retry is safe for a failed write. An unreadable or unrecovered original
+/// stays protected until the profile is loaded again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveState {
+    Clean,
+    Pending,
+    Blocked,
+}
+
 /// Holds the user's clean daily `baseline` (`settings.conf`) and active revert state.
 #[derive(Clone, Debug)]
 pub struct PresetRuntime {
@@ -44,7 +53,7 @@ pub struct PresetRuntime {
     has_active_preset: bool,
     initial_plugins: BTreeMap<String, bool>,
     settings_path: Option<PathBuf>,
-    settings_write_blocked: bool,
+    save_state: SaveState,
     observed_plugins: Vec<String>,
 }
 
@@ -241,7 +250,11 @@ impl PresetRuntime {
             has_active_preset: false,
             initial_plugins: BTreeMap::new(),
             settings_path,
-            settings_write_blocked,
+            save_state: if settings_write_blocked {
+                SaveState::Blocked
+            } else {
+                SaveState::Clean
+            },
             observed_plugins: observed,
         }
     }
@@ -256,6 +269,9 @@ impl PresetRuntime {
     /// subsequent edits in this window never bake temporary preset overrides into `settings.conf`
     /// and switching back to `"default"` reverts cleanly.
     pub fn sync_external_runtime(&mut self, source: &Self, local_active_settings: &Settings) {
+        if self.settings_path == source.settings_path && !self.is_settings_write_blocked() {
+            self.save_state = source.save_state;
+        }
         self.baseline = source.baseline.clone();
         self.plugin_capture_baseline = source.plugin_capture_baseline.clone();
         self.observed_plugins = source.observed_plugins.clone();
@@ -285,14 +301,35 @@ impl PresetRuntime {
     pub fn commit_shutdown_fields(&mut self, apply: impl FnOnce(&mut Settings)) {
         let mut next = self.baseline.clone();
         apply(&mut next);
-        if self.baseline != next {
+        if self.baseline != next || self.settings_save_pending() {
             self.baseline = next;
             self.persist_baseline();
         }
     }
 
     pub fn is_settings_write_blocked(&self) -> bool {
-        self.settings_write_blocked
+        self.save_state == SaveState::Blocked
+    }
+
+    pub fn settings_path(&self) -> Option<&Path> {
+        self.settings_path.as_deref()
+    }
+
+    pub fn settings_save_pending(&self) -> bool {
+        self.save_state == SaveState::Pending
+    }
+
+    pub fn block_settings_writes(&mut self) {
+        self.save_state = SaveState::Blocked;
+    }
+
+    /// Persist only the clean personal baseline, never an active preset's overrides.
+    pub fn retry_settings_save(&mut self) -> bool {
+        if !self.settings_save_pending() {
+            return false;
+        }
+        self.persist_baseline();
+        self.save_state == SaveState::Clean
     }
 
     pub fn has_active_preset(&self) -> bool {
@@ -316,8 +353,9 @@ impl PresetRuntime {
         self.has_active_preset && (self.revert.active_mask & mask::SPEED) != 0
     }
 
-    /// Replaces the clean personal baseline after an atomic backup import.
+    /// Replaces the personal baseline once all selected backup sections were saved.
     pub fn reset_baseline_from_import(&mut self, imported: &Settings) {
+        self.save_state = SaveState::Clean;
         self.baseline = imported.clone();
         normalize_legacy_active_preset(&mut self.baseline);
         self.plugin_capture_baseline = imported.disabled_plugins.clone();
@@ -619,7 +657,7 @@ impl PresetRuntime {
             .clone_from(&active_settings.disabled_plugins);
         let changed = self.baseline != next;
         self.baseline = next;
-        if changed {
+        if changed || self.settings_save_pending() {
             self.persist_baseline();
         }
     }
@@ -727,8 +765,8 @@ impl PresetRuntime {
                     .any(|(id, &dis)| active_settings.disabled_plugins.contains(id) != dis))
     }
 
-    fn persist_baseline(&self) {
-        if self.settings_write_blocked {
+    fn persist_baseline(&mut self) {
+        if self.is_settings_write_blocked() {
             return;
         }
         let Some(ref path) = self.settings_path else {
@@ -738,9 +776,17 @@ impl PresetRuntime {
         if !to_save.directory_width.is_finite() {
             to_save.directory_width = default_directory_width();
         }
-        if let Err(e) = to_save.save_to(path) {
-            log::error!("saving baseline settings to {} failed: {e}", path.display());
-        }
+        self.save_state = match to_save.save_to(path) {
+            Ok(()) => SaveState::Clean,
+            Err(e) => {
+                log::error!("could not save settings.conf: {e}");
+                if e.kind() == std::io::ErrorKind::InvalidData {
+                    SaveState::Blocked
+                } else {
+                    SaveState::Pending
+                }
+            }
+        };
     }
 }
 

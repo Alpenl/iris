@@ -14,10 +14,10 @@ use crate::fs_util;
 use crate::library::{self, Kind};
 use crate::media_uri::MediaUri;
 
-/// Hard upper bound on playlist file size (2 MiB).
-pub const MAX_PLAYLIST_BYTES: usize = 2 * 1024 * 1024;
+/// Hard upper bound on playlist file size (8 MiB).
+pub const MAX_PLAYLIST_BYTES: usize = 8 * 1024 * 1024;
 /// Hard upper bound on accepted playlist entries.
-pub const MAX_PLAYLIST_ENTRIES: usize = 2000;
+pub const MAX_PLAYLIST_ENTRIES: usize = 10_000;
 const MAX_TITLE_BYTES: usize = 256;
 const MAX_ENTRY_LINE_BYTES: usize = 8192;
 
@@ -626,6 +626,27 @@ mod tests {
             Err(PlaylistError::TooManyEntries {
                 limit: MAX_PLAYLIST_ENTRIES
             })
+        );
+    }
+
+    #[test]
+    fn large_queue_can_be_exported_and_imported_again() {
+        let entries: Vec<_> = (0..2001)
+            .map(|i| {
+                QueueItem::new(
+                    MediaUri::HttpUrl(format!("https://example.org/{i}.mp4")),
+                    format!("Clip {i}"),
+                    Kind::Video,
+                )
+            })
+            .collect();
+        let playlist = serialize_m3u8(&entries, None);
+        let parsed = parse_local_playlist(playlist.as_bytes(), Path::new(".")).unwrap();
+        assert_eq!(parsed.skipped_count, 0);
+        assert_eq!(parsed.entries.len(), entries.len());
+        assert_eq!(
+            parsed.entries.last().cloned().unwrap().into_queue_item(),
+            entries[2000]
         );
     }
 

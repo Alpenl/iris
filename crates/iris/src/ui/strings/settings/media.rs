@@ -30,6 +30,66 @@ pub(in crate::ui) const fn video_playback_section(loc: UiLocale) -> &'static str
     loc.pick("播放行为", "Playback")
 }
 
+pub(in crate::ui) const fn folder_skip_title(loc: UiLocale) -> &'static str {
+    loc.pick("按文件夹跳过片头与片尾", "Skip Intro and Outro by Folder")
+}
+
+pub(in crate::ui) fn folder_skip_value(loc: UiLocale, seconds: u16) -> String {
+    if seconds == 0 {
+        loc.pick("关闭", "Off").to_owned()
+    } else {
+        format!("{seconds}{}", loc.pick(" 秒", "s"))
+    }
+}
+
+pub(in crate::ui) const fn folder_skip_unavailable(loc: UiLocale, private: bool) -> &'static str {
+    if private {
+        loc.pick("隐私模式下停用", "Disabled in private mode")
+    } else {
+        loc.pick(
+            "打开本地视频后，可为它所在的文件夹设置跳过秒数。",
+            "Open a local video to set skip times for its folder.",
+        )
+    }
+}
+
+pub(in crate::ui) const fn folder_skip_blocked(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "无法读取此设置，已保留原文件。",
+        "Could not read these settings. The original file is unchanged.",
+    )
+}
+
+pub(in crate::ui) const fn folder_skip_save_failed(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "未能保存，请检查当前文件夹和设置文件。",
+        "Could not save. Check the current folder and settings file.",
+    )
+}
+
+pub(in crate::ui) const fn folder_skip_copy(
+    loc: UiLocale,
+    intro: bool,
+) -> (&'static str, &'static str) {
+    if intro {
+        (
+            loc.pick("跳过片头", "Skip Intro"),
+            loc.pick(
+                "下次打开视频时生效，保留更靠后的续播进度。",
+                "On next open, a later resume point takes priority.",
+            ),
+        )
+    } else {
+        (
+            loc.pick("跳过片尾", "Skip Outro"),
+            loc.pick(
+                "正常播放到片尾时，按播放模式结束或连播。",
+                "When playback reaches the outro, follow the selected end mode.",
+            ),
+        )
+    }
+}
+
 pub(in crate::ui) const fn video_decoding_section(loc: UiLocale) -> &'static str {
     loc.pick("解码与画面", "Decoding")
 }
@@ -611,8 +671,8 @@ pub(in crate::ui) const fn photo_dbl_copy(loc: UiLocale) -> (&'static str, &'sta
     (
         loc.pick("看图双击行为", "Photo Double-Click Action"),
         loc.pick(
-            "双击照片时切换原始大小 1:1 或切换全屏",
-            "Toggle 1:1 actual size or fullscreen when double-clicking a photo",
+            "双击照片时在原始大小与适应窗口间切换，或使用视频的双击设置",
+            "Double-click a photo to switch between actual size and fit, or use the video double-click action",
         ),
     )
 }
@@ -620,7 +680,7 @@ pub(in crate::ui) const fn photo_dbl_copy(loc: UiLocale) -> (&'static str, &'sta
 pub(in crate::ui) const fn photo_dbl_options(loc: UiLocale) -> [(&'static str, bool); 2] {
     [
         (loc.pick("切换 1:1", "Toggle 1:1"), true),
-        (loc.pick("切换全屏", "Fullscreen"), false),
+        (loc.pick("跟随视频", "Use Video Setting"), false),
     ]
 }
 

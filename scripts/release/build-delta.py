@@ -19,6 +19,7 @@ import json
 import multiprocessing
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import stat
 import struct
 import subprocess
@@ -609,6 +610,7 @@ def generate_release_deltas(
     output_meta: Path,
     public_keys_path: Path,
     max_ratio: float = DEFAULT_MAX_RATIO,
+    retain_base: Path | None = None,
 ) -> list[dict]:
     cur_sem = parse_semver(version)
     if cur_sem is None:
@@ -672,6 +674,8 @@ def generate_release_deltas(
             return []
 
         prior_doc = json.loads(prior_manifest_bytes.decode("utf-8"))
+        if prior_doc.get("version") != clean_prev or prior_doc.get("tag") != prev_tag:
+            raise ValueError("prior signed manifest does not match the selected stable release")
         prior_assets = {
             a["name"]: a
             for a in prior_doc.get("assets", [])
@@ -719,6 +723,13 @@ def generate_release_deltas(
             dl_futs = [dl_pool.submit(_download_and_verify, platform) for platform in platforms]
             prepared_list = [dl_fut.result() for dl_fut in dl_futs]
             inno_ok = inno_fut.result()
+
+        if retain_base is not None:
+            if None in prepared_list:
+                raise ValueError("prior updater verification requires every signed base archive")
+            retain_base.mkdir(parents=True, exist_ok=False)
+            for item in [prior_manifest_path, prior_sig_path, *(p[1] for p in prepared_list)]:
+                shutil.copyfile(item, retain_base / item.name)
 
         tasks = []
         for prepared in prepared_list:
@@ -785,6 +796,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rel.add_argument("--assets-dir", type=Path, required=True)
     p_rel.add_argument("--sums-file", type=Path, required=True)
     p_rel.add_argument("--output-meta", type=Path, required=True)
+    p_rel.add_argument("--retain-base", type=Path, help="new directory for verified prior client inputs")
     p_rel.add_argument("--public-keys", type=Path, default=ROOT / "crates/iris-updater/update-signing.pub")
     p_rel.add_argument("--max-ratio", type=float, default=DEFAULT_MAX_RATIO)
 
@@ -812,6 +824,7 @@ def main(argv: list[str] | None = None) -> int:
             output_meta=args.output_meta.resolve(),
             public_keys_path=args.public_keys.resolve(),
             max_ratio=args.max_ratio,
+            retain_base=args.retain_base,
         )
         return 0
     return 1

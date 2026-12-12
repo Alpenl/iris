@@ -116,6 +116,17 @@ pub(crate) fn action_title(locale: UiLocale, id: &str) -> &'static str {
         "toggle_vflip" => locale.pick("垂直镜像翻转", "Flip Vertically"),
         "photo_prev" => locale.pick("上一张照片", "Previous Photo"),
         "photo_next" => locale.pick("下一张照片", "Next Photo"),
+        "photo_compare" => locale.pick("并排比较照片", "Compare Photos Side by Side"),
+        "photo_keep_view" => locale.pick("翻页保持缩放和位置", "Keep Zoom and Position"),
+        "photo_peek" => locale.pick("按住临时查看原图或全图", "Hold for Actual Size or Fit"),
+        "photo_undo" => locale.pick("撤销照片标记", "Undo Photo Mark"),
+        "photo_redo" => locale.pick("重做照片标记", "Redo Photo Mark"),
+        "clear_photo_rating" => locale.pick("清除照片评分", "Clear Photo Rating"),
+        "rate_photo_1" => locale.pick("照片评为 1 星", "Rate Photo 1 Star"),
+        "rate_photo_2" => locale.pick("照片评为 2 星", "Rate Photo 2 Stars"),
+        "rate_photo_3" => locale.pick("照片评为 3 星", "Rate Photo 3 Stars"),
+        "rate_photo_4" => locale.pick("照片评为 4 星", "Rate Photo 4 Stars"),
+        "rate_photo_5" => locale.pick("照片评为 5 星", "Rate Photo 5 Stars"),
         "toggle_image_size" => locale.pick("切换 1:1 原始尺寸", "Toggle 1:1 Actual Size"),
         "fit_image" => locale.pick("适应窗口大小", "Fit to Window"),
         "zoom_in" => locale.pick("放大画面", "Zoom In"),
@@ -211,12 +222,26 @@ pub(in crate::ui) fn action_search_keywords(id: &str) -> &'static str {
         "toggle_vflip" => "flip vertical fz fanzhuan",
         "photo_prev" => "photo image prev syz shangyizhang",
         "photo_next" => "photo image next xyz xiayizhang",
-        "toggle_image_size" => "photo actual 1:1 original ys yuanshi",
-        "fit_image" => "photo fit window sy shiying",
-        "zoom_in" => "zoom in fd fangda",
-        "zoom_out" => "zoom out sx suoxiao",
-        "toggle_filmstrip" => "filmstrip thumbnail slt suolvetu",
-        "toggle_slideshow" => "slideshow photo auto play hdp huandengpian zhaopian",
+        "photo_compare" => "photo compare reference side by side 对比 参考图",
+        "photo_keep_view" => "photo preserve zoom position 保持缩放",
+        "photo_peek" => "photo hold peek preview 临时 原图 适应",
+        "photo_undo" => "photo image mark rating undo chexiao",
+        "photo_redo" => "photo image mark rating redo chongzuo",
+        id if iris_core::keymap::PHOTO_RATING_ACTIONS.contains(&id) => {
+            "photo image rate rating stars 照片 图片 评分 星级 pingfen xingji"
+        }
+        "toggle_image_size" => {
+            "photo image actual size 1:1 100% original pixels 照片 图片 原图 原始大小 实际尺寸 原尺寸 ys yuanshi"
+        }
+        "fit_image" => "photo image fit window reset zoom 照片 图片 适应窗口 还原缩放 sy shiying",
+        "zoom_in" => "photo image zoom in 照片 图片 放大 fd fangda",
+        "zoom_out" => "photo image zoom out 照片 图片 缩小 sx suoxiao",
+        "toggle_filmstrip" => {
+            "photo image filmstrip thumbnails 照片 图片 缩略图 胶片条 slt suolvetu"
+        }
+        "toggle_slideshow" => {
+            "slideshow photo image auto play 照片 图片 幻灯片 自动播放 hdp huandengpian zhaopian"
+        }
         "open_prev" => "prev media item syg shangyige",
         "open_next" => "next media item xyg xiayige",
         "open_file" => "open file folder dk dakai wenjian",
@@ -231,6 +256,9 @@ pub(in crate::ui) fn action_search_keywords(id: &str) -> &'static str {
         "new_window" => "new window multi open xjck xinjian chuangkou",
         "toggle_directory" => "sidebar directory panel cl celan mulu",
         "toggle_fullscreen" => "fullscreen qp quanping",
+        "ui_size_up" => "ui scale zoom in larger 界面 缩放 放大 字号 jiemian fangda",
+        "ui_size_down" => "ui scale zoom out smaller 界面 缩放 缩小 字号 jiemian suoxiao",
+        "ui_size_reset" => "ui scale zoom reset default 界面 缩放 重置 恢复 标准 jiemian huifu",
         "cycle_window_size" => {
             "window size cycle default custom fullscreen enter ck chuangkou daxiao quanping huiche"
         }
@@ -238,7 +266,9 @@ pub(in crate::ui) fn action_search_keywords(id: &str) -> &'static str {
         "toggle_window_frame" => {
             "frameless borderless window frame titlebar wbk wubiankuang wubiaotilan chuangkou"
         }
-        "toggle_info" => "info stats media codec fps xq xiangqing tongji",
+        "toggle_info" => {
+            "info stats media codec fps photo image exif metadata camera lens exposure aperture shutter focal length iso 照片信息 图片详情 拍摄参数 相机 镜头 光圈 快门 焦距 感光度 拍摄时间 元数据 xq xiangqing tongji"
+        }
         "cycle_preset" => "preset workspace mode layout cycle ys yushe gongzuoqu moshi",
         "toggle_privacy_mode" => "privacy incognito private history clear ys yinsi wuhen lishi",
         "open_palette" => "command palette ml minglingmianban",
@@ -274,5 +304,34 @@ pub(in crate::ui) fn describe_conflict(locale: UiLocale, target: &ConflictTarget
             UiLocale::En => format!("Workspace Preset ({preset_id})"),
         },
         ConflictTarget::Other(id) => id.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{action_search_keywords, action_title};
+    use crate::ui::fields_match_query_tokens;
+    use iris_core::locale::UiLocale;
+
+    #[test]
+    fn photo_search_terms_find_the_same_actions_in_both_languages() {
+        for loc in [UiLocale::ZhHans, UiLocale::En] {
+            for (id, queries) in [
+                ("toggle_info", ["EXIF", "photo metadata", "拍摄参数"]),
+                ("toggle_image_size", ["100%", "actual size", "原图"]),
+                ("fit_image", ["fit window", "reset zoom", "适应窗口"]),
+                ("toggle_filmstrip", ["thumbnails", "filmstrip", "缩略图"]),
+                ("toggle_slideshow", ["slideshow", "auto play", "幻灯片"]),
+            ] {
+                let fields = [action_title(loc, id), action_search_keywords(id)];
+                for query in queries {
+                    let tokens = query
+                        .split_whitespace()
+                        .map(str::to_lowercase)
+                        .collect::<Vec<_>>();
+                    assert!(fields_match_query_tokens(&tokens, &fields), "{id} {query}");
+                }
+            }
+        }
     }
 }

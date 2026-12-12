@@ -3,23 +3,32 @@
 
 Starts its own devtools Iris instance with a private Unix socket (macOS) or
 named pipe (Windows) and settings file; existing user windows are never touched.
-Run scripts/make-photo-test-media.sh first; the media goes to test-media/photo.
+Run scripts/make-photo-test-media.sh first, except for the self-contained transforms test.
 
 usage: python3 scripts/photo-harness.py [--repo DIR] [--bin PATH] OUTDIR TEST...
 tests:
-  probe  open one JPEG, print state and a few mpv properties
+  probe  verify a rendered JPEG and report the player state and mpv properties
   exif   JPEG orientation 1/3/6/8 and a HEIC with orientation 6
+  transforms   EXIF 1-8, mirror and rotate in JPEG, PNG, WebP and TIFF (requires Pillow)
   heic   small HEIC and a 48 MP grid HEIC
-  icc    untagged / sRGB / P3 / Adobe RGB swatches (analyse with icc-report.py)
-  huge   images past the 16384 px texture limit, with RSS before/after
+  icc    check swatch changes (measure profile accuracy with icc-report.py)
+  huge   check fitted grid and corner marker after scaling, with RSS before/after
   flip   ~48 MP JPEG and HEIC flip latency (key right), plus a 10-press burst
+  ui-flip  UI reply times and cached readiness for single steps and a 10-press burst
 
 Writes OUTDIR/results.json (one JSON line appended per run), snapshots
 OUTDIR/<test>-<file>.png and Iris's stderr in OUTDIR/iris-stderr.log.
-Latency is measured until mpv reports video-params for the new file; texture
-upload and presentation are not included.
+flip measures mpv video-params availability. ui-flip polls only the UI cache
+until it reports the target ready. Neither measures screen presentation.
 """
 import argparse, json, os, queue, re, runpy, subprocess, sys, tempfile, threading, time
+from pathlib import Path
+
+from photo_frames import (
+    huge_matches, huge_samples, icc_fixtures, icc_hashes, icc_matches, icc_samples,
+    layout_matches, measure_flip, measure_ui_flip, quadrants, transform_fixtures, transform_steps,
+    video_rect, wait_for_photo, window_width,
+)
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ControlClient = runpy.run_path(os.path.join(_SCRIPT_DIR, "control-client.py"))["ControlClient"]
@@ -30,7 +39,7 @@ _ap.add_argument("--repo", default=os.path.dirname(os.path.dirname(os.path.abspa
                  help="repository root (default: the parent of scripts/)")
 _ap.add_argument("--bin", help="Iris debug/devtools binary (default: REPO/target/release/iris[.exe])")
 _ap.add_argument("outdir")
-_ap.add_argument("tests", nargs="+", choices=["probe", "exif", "heic", "icc", "huge", "flip"])
+_ap.add_argument("tests", nargs="+", choices=["probe", "exif", "transforms", "heic", "icc", "huge", "flip", "ui-flip"])
 _args = _ap.parse_args()
 
 REPO, OUT = _args.repo, os.path.abspath(_args.outdir)
@@ -40,19 +49,9 @@ BIN = os.path.abspath(_args.bin or os.path.join(REPO, "target", "release",
 MEDIA = os.path.abspath(os.path.join(REPO, "test-media/photo"))
 if not os.path.isfile(BIN):
     sys.exit(f"no Iris binary at {BIN}; run `cargo build --release --features devtools` first")
-if not os.path.isdir(MEDIA):
+if set(TESTS) - {"transforms"} and not os.path.isdir(MEDIA):
     sys.exit(f"no test media at {MEDIA}; run scripts/make-photo-test-media.sh first")
 os.makedirs(OUT, exist_ok=True)
-
-
-def normalized_media_path(path):
-    path = os.path.normcase(os.path.normpath(path))
-    if os.name == "nt":
-        if path.startswith("\\\\?\\unc\\"):
-            path = "\\\\" + path[8:]
-        elif path.startswith("\\\\?\\"):
-            path = path[4:]
-    return path
 
 
 class Iris:
@@ -136,20 +135,12 @@ class Iris:
         _, line = self.wait_for("[iris/control] snap")
         return line.endswith("ok")
 
-    def open_and_wait(self, path, timeout=30):
+    def open_and_wait(self, path, timeout=30, width=None):
         """Opens a file; returns seconds until mpv reports video params for it."""
         self.mpv_msgs.clear()
         t0 = time.perf_counter()
         self.send(f"open {path}")
-        end = t0 + timeout
-        while time.perf_counter() < end:
-            p, _ = self.get("path")
-            if p is not None and normalized_media_path(p) == normalized_media_path(path):
-                w, t = self.get("video-params/w")
-                if w is not None:
-                    return t - t0
-            time.sleep(0.002)
-        return None
+        return wait_for_photo(self, path, t0, timeout, width)
 
     def rss_mb(self):
         ws, _, _ = _sample_process_metrics(self.proc)
@@ -183,69 +174,123 @@ class Iris:
             self.private.cleanup()
 
 
-def video_rect(state_line):
-    m = re.search(r"video_rect=Some\((.*?)\) dock=", state_line)
-    if not m:
-        return None
-    nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", m.group(1))]
-    return nums[:4]  # x, y, w, h in window points
-
-
-def window_width(state_line):
-    m = re.search(r"win=\((-?\d+(?:\.\d+)?),", state_line)
-    if m:
-        return float(m.group(1))
-    # Fallback to docked full-width bar bounds when present.
-    m = re.search(r"dir=false .*? dock=Some\(\(0(?:\.0+)?,\s*-?\d+(?:\.\d+)?,\s*(\d+(?:\.\d+)?)", state_line)
-    return float(m.group(1)) if m else None
-
-
 def props(iris, names):
     return {n: iris.get(n)[0] for n in names}
+
+
+def orientation_matches(colors, angle):
+    r, g, b = colors[angle]
+    return (r > 150 and r - max(g, b) > 80
+            and all(65 < min(rgb) and max(rgb) - min(rgb) < 35
+                    for other, rgb in colors.items() if other != angle))
+
+
+def color_bars_changed(colors, previous):
+    # Both HEIC fixtures have testsrc2 color bars, but the 48 MP grid adds noise.
+    # The title and even the output size can change before the new image is on screen.
+    return (colors != previous and colors[0][1] > 150 and colors[270][1] > 150
+            and colors[90][2] > 150 and colors[180][2] > 150
+            and colors[0][2] < 140 and colors[90][0] < 140)
+
+
+def pattern_snapshot(iris, path, matches, *, sample=quadrants, rotation=0, size=None):
+    """Wait for output metadata and pixels inside the picture, excluding all window chrome."""
+    deadline = time.monotonic() + 30
+    colors = {}
+    while True:
+        state = iris.state()
+        rect, width = video_rect(state), window_width(state)
+        if (rect and len(rect) == 4 and min(rect[2:]) > 0 and width and width > 0
+                and (size is None or f"video={size} " in state)
+                and iris.get("video-out-params/rotate")[0] == str(rotation)):
+            if not iris.snap(path):
+                raise RuntimeError(f"Cannot capture {path}")
+            image = load_image(Path(path))
+            colors = sample(image, rect, width)
+            if matches(colors):
+                return rect, width, colors
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Could not verify {path}, observed samples {colors}, last state {state}")
+        time.sleep(0.03)
+
+
+def append_results(results):
+    with open(os.path.join(OUT, "results.json"), "a", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(results, ensure_ascii=False) + "\n")
 
 
 results = {}
 iris = Iris()
 
 try:
-    time.sleep(1.0)
     iris.send("resize 1440 900")
-    time.sleep(0.5)
+    iris.wait_for("[iris/control] resize ")
+
+    if {"probe", "exif", "transforms", "heic", "icc", "huge"}.intersection(TESTS):
+        codec = runpy.run_path(os.path.join(_SCRIPT_DIR, "plugin-ui-harness.py"))
+        load_image = codec["load_image_rgb"]
 
     if "probe" in TESTS:
-        print(iris.state())
         f = os.path.join(MEDIA, "exif/exif-o1.jpg")
-        print("load", iris.open_and_wait(f))
-        time.sleep(0.4)
-        print(iris.state())
-        print(iris.snap(os.path.join(OUT, "probe.png")))
-        print(props(iris, ["current-vo", "video-params", "video-out-params", "gpu-api", "vo-configured"]))
+        load = iris.open_and_wait(f, width=3000)
+        if load is None:
+            raise RuntimeError(f"Could not load probe fixture {f}")
+        snap = os.path.join(OUT, "probe.png")
+        rect, width, colors = pattern_snapshot(
+            iris, snap, lambda colors: orientation_matches(colors, 0), size=(3000, 2000))
+        results["probe"] = dict(
+            load=load, state=iris.state(), rect=rect, window_width=width, snap=snap, quadrants=colors,
+            **props(iris, ["current-vo", "video-params", "video-out-params", "gpu-api", "vo-configured"]))
 
     if "exif" in TESTS:
         r = {}
-        for name in ["exif-o1.jpg", "exif-o3.jpg", "exif-o6.jpg", "exif-o8.jpg", "heic-o6.heic"]:
+        for name, angle in [("exif-o1.jpg", 0), ("exif-o3.jpg", 180), ("exif-o6.jpg", 90),
+                            ("exif-o8.jpg", 270), ("heic-o6.heic", 90)]:
             f = os.path.join(MEDIA, "exif", name)
             load = iris.open_and_wait(f)
-            time.sleep(0.4)
-            st = iris.state()
+            if load is None:
+                raise RuntimeError(f"Could not load EXIF fixture {f}")
             snap = os.path.join(OUT, f"exif-{name}.png")
-            iris.snap(snap)
-            r[name] = dict(load=load, rect=video_rect(st), snap=snap,
+            rect, _, colors = pattern_snapshot(
+                iris, snap, lambda colors: orientation_matches(colors, angle), rotation=angle)
+            r[name] = dict(load=load, rect=rect, snap=snap, quadrants=colors,
                            **props(iris, ["video-params/rotate", "video-params/w", "video-params/h",
-                                          "video-out-params/dw", "video-out-params/dh"]),
+                                          "video-out-params/rotate", "video-out-params/dw", "video-out-params/dh"]),
                            mpv=list(iris.mpv_msgs))
         results["exif"] = r
 
+    if "transforms" in TESTS:
+        r = {}
+        iris.send("focus-window 0")
+        iris.wait_for("[iris/control] focus-window 0 ok")
+        for path, orientation in transform_fixtures(Path(iris.private.name)):
+            if iris.open_and_wait(path, width=1152) is None:
+                raise RuntimeError(f"Could not load orientation fixture {path}")
+            for stroke, layout, rotation in transform_steps(orientation):
+                if stroke:
+                    iris.send(f"key {stroke}")
+                    if not iris.wait_for(f"[iris/control] key {stroke} ")[1].endswith("handled=true"):
+                        raise RuntimeError(f"Unhandled key {stroke} for {path.name}")
+                case = f"{path.name}-{stroke or 'open'}"
+                snap = os.path.join(OUT, f"transforms-{case}.png")
+                rect, width, samples = pattern_snapshot(
+                    iris, snap, lambda colors: layout_matches(colors, layout), rotation=rotation)
+                r[case] = dict(rect=rect, window_width=width, snap=snap, quadrants=samples,
+                               layout=layout, rotation=rotation, vf=iris.get("vf")[0])
+        results["transforms"] = r
+
     if "heic" in TESTS:
         r = {}
-        for name in ["heic-small-1000x750.heic", "heic-48mp-8064x6048.heic"]:
+        previous = None
+        for name, size in [("heic-small-1000x750.heic", (1000, 750)), ("heic-48mp-8064x6048.heic", (8064, 6048))]:
             f = os.path.join(MEDIA, "heic", name)
             load = iris.open_and_wait(f)
-            time.sleep(0.4)
-            st = iris.state()
+            if load is None:
+                raise RuntimeError(f"Could not load HEIC fixture {f}")
             snap = os.path.join(OUT, f"heic-{name}.png")
-            iris.snap(snap)
-            r[name] = dict(load=load, rect=video_rect(st), snap=snap,
+            rect, _, previous = pattern_snapshot(
+                iris, snap, lambda colors: color_bars_changed(colors, previous), size=size)
+            r[name] = dict(load=load, rect=rect, snap=snap, quadrants=previous,
                            **props(iris, ["video-params/w", "video-params/h", "video-params/pixelformat",
                                           "hwdec-current", "estimated-frame-count"]),
                            mpv=list(iris.mpv_msgs))
@@ -253,84 +298,56 @@ try:
 
     if "icc" in TESTS:
         r = {}
-        for name in sorted(os.listdir(os.path.join(MEDIA, "icc"))):
-            if os.path.splitext(name)[1].lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
+        folder = Path(MEDIA) / "icc"
+        private = Path(iris.private.name)
+        for f in icc_fixtures(folder, private, codec["encode_rgb_png"]):
+            name = f.name
+            load = iris.open_and_wait(f, width=600)
+            if load is None:
+                raise RuntimeError(f"Could not load ICC fixture {f}")
+            snap = os.path.join(OUT if f.parent == folder else private, f"icc-{name}.png")
+            rect, width, colors = pattern_snapshot(
+                iris, snap, lambda colors: icc_matches(colors, name), sample=icc_samples, size=(600, 400))
+            if f.parent != folder:
                 continue
-            f = os.path.join(MEDIA, "icc", name)
-            load = iris.open_and_wait(f)
-            time.sleep(0.4)
-            st = iris.state()
-            snap = os.path.join(OUT, f"icc-{name}.png")
-            if load is None or not iris.snap(snap):
-                raise RuntimeError(f"Could not load or capture ICC fixture {f}")
-            r[name] = dict(load=load, rect=video_rect(st), window_width=window_width(st), snap=snap, source=f,
+            r[name] = dict(load=load, rect=rect, window_width=width, snap=snap, source=str(f),
+                           samples=colors, **icc_hashes(f, snap),
                            **props(iris, ["video-params/primaries", "video-params/gamma",
                                           "video-params/colormatrix"]),
                            mpv=list(iris.mpv_msgs))
-        if not r:
-            raise RuntimeError("No ICC fixtures found")
         results["icc"] = r
 
     if "huge" in TESTS:
         r = {}
-        for name in ["huge-20000x3000.png", "huge-4000x40000.png", "huge-12000x12000.jpg"]:
+        for w, h, ext in [(20000, 3000, "png"), (4000, 40000, "png"), (12000, 12000, "jpg")]:
+            name = f"huge-{w}x{h}.{ext}"
             f = os.path.join(MEDIA, "huge", name)
             before = iris.rss_mb()
-            load = iris.open_and_wait(f, timeout=60)
-            time.sleep(1.0)
-            st = iris.state()
+            load = iris.open_and_wait(f, timeout=60, width=w)
+            if load is None:
+                raise RuntimeError(f"Could not load large fixture {f}")
             snap = os.path.join(OUT, f"huge-{name}.png")
-            iris.snap(snap)
-            r[name] = dict(load=load, rect=video_rect(st), snap=snap, rss_before=before,
-                           rss_after=iris.rss_mb(),
+            rect, width, samples = pattern_snapshot(
+                iris, snap, huge_matches,
+                sample=lambda image, rect, width: huge_samples(image, rect, width, (w, h)))
+            r[name] = dict(load=load, rect=rect, window_width=width, snap=snap, samples=samples,
+                           rss_before=before, rss_after=iris.rss_mb(),
                            **props(iris, ["video-params/w", "video-params/h", "video-out-params/dw",
                                           "video-out-params/dh"]),
                            mpv=list(iris.mpv_msgs))
         results["huge"] = r
 
-    if "flip" in TESTS:
-        r = {}
-        for folder, ext in [("flip-jpg", "jpg"), ("flip-heic", "heic")]:
-            files = sorted(os.listdir(os.path.join(MEDIA, folder)))
-            first = os.path.join(MEDIA, folder, files[0])
-            first_load = iris.open_and_wait(first, timeout=60)
-            time.sleep(0.5)
-            iris.mpv_msgs.clear()
-            lat = []
-            for name in files[1:]:
-                want = re.search(r"-w(\d+)\.", name).group(1)
-                t0 = time.perf_counter()
-                iris.send("key right")
-                while True:
-                    w, t = iris.get("video-params/w")
-                    if w == want:
-                        lat.append(round((t - t0) * 1000))
-                        break
-                    if time.perf_counter() - t0 > 30:
-                        lat.append(None)
-                        break
-                time.sleep(0.3)
-            # Burst: 10 presses 50 ms apart from the last image back to the first ones.
-            iris.send("key left")
-            time.sleep(1.5)
-            target = files[-2 - 10] if len(files) > 12 else files[0]
-            want = re.search(r"-w(\d+)\.", target).group(1)
-            t0 = time.perf_counter()
-            for _ in range(10):
-                iris.send("key left")
-                time.sleep(0.05)
-            burst = None
-            while time.perf_counter() - t0 < 60:
-                w, t = iris.get("video-params/w")
-                if w == want:
-                    burst = round((t - t0) * 1000)
-                    break
-            r[folder] = dict(first_load=first_load, latencies_ms=lat, burst_10_ms=burst,
-                             rss=iris.rss_mb(), mpv=list(iris.mpv_msgs)[:20])
-        results["flip"] = r
+    for name, measure in [("flip", measure_flip), ("ui-flip", measure_ui_flip)]:
+        if name in TESTS:
+            results[name] = {folder: measure(iris, Path(MEDIA) / folder, ext)
+                             for folder, ext in [("flip-jpg", "jpg"), ("flip-heic", "heic")]}
+except (Exception, KeyboardInterrupt):
+    if "icc" in TESTS:
+        # Never analyse the previous run with partially replaced screenshots.
+        append_results({"icc": results.get("icc")})
+    raise
 finally:
     iris.quit()
 
-with open(os.path.join(OUT, "results.json"), "a", encoding="utf-8", newline="\n") as fh:
-    fh.write(json.dumps(results, ensure_ascii=False) + "\n")
+append_results(results)
 print(json.dumps(results, ensure_ascii=False, indent=1))

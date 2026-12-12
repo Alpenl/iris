@@ -253,13 +253,13 @@ impl WindowShell {
             let (result, _lease) = job.await;
             let ok = result.is_ok();
             let _ = this.update(cx, |this, cx| {
-                let (refresh, outcome) = this.app.finish_host_annotation(true, result);
-                this.apply_plugin_outcome(outcome, None, cx);
+                let completed = this.app.finish_host_annotation(true, result);
+                this.apply_plugin_outcome(completed.outcome, None, cx);
                 if ok {
                     let prefix = this.ui_locale().pick("已添加标记", "Marker Added");
                     this.show_osd(format!("{prefix} · {label}"), cx);
                 }
-                if refresh {
+                if completed.refresh {
                     this.refresh_annotations(cx);
                 }
             });
@@ -707,6 +707,11 @@ fn render_timeline_impl(
                     )
                 });
             let content = if let Some((image, card_w, card_h)) = preview_card {
+                #[cfg(any(debug_assertions, feature = "devtools"))]
+                let sample = m
+                    .video_preview
+                    .debug_hover_bucket(image.id)
+                    .map(|sec| (image.id, sec));
                 let thumb_box = div()
                     .w(px(card_w.min(box_w)))
                     .h(px(card_h))
@@ -720,6 +725,16 @@ fn render_timeline_impl(
                             .size_full()
                             .object_fit(gpui::ObjectFit::Contain),
                     );
+                #[cfg(any(debug_assertions, feature = "devtools"))]
+                let thumb_box = {
+                    let painted = m.chrome.probes.preview_painted.clone();
+                    thumb_box.relative().child(
+                        canvas(|_, _, _| (), move |_, _, _, _| painted.set(sample))
+                            .absolute()
+                            .inset_0()
+                            .size_full(),
+                    )
+                };
                 let col = div().max_w(px(box_w)).flex().flex_col().gap(px(4.));
                 let col = match align {
                     BubbleAlign::Start => col.items_start(),

@@ -253,10 +253,65 @@ impl DirectoryPopup {
     }
 }
 
+#[cfg(any(debug_assertions, feature = "devtools"))]
+pub(super) struct ToolbarButtonProbe {
+    pub(super) plugin_id: String,
+    pub(super) id: String,
+    pub(super) action_id: String,
+    pub(super) bounds: Bounds<Pixels>,
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+type ToolbarButtonProbes = Rc<std::cell::RefCell<Vec<ToolbarButtonProbe>>>;
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+type PhotoButtonProbes = Rc<std::cell::RefCell<Vec<(&'static str, usize, Bounds<Pixels>)>>>;
+
+/// Measure the button itself, clipped to the current dock or scroll viewport.
+/// The absolute canvas contributes no width and does not register a hit target.
+#[cfg(any(debug_assertions, feature = "devtools"))]
+pub(super) fn toolbar_button_probe(
+    probes: &ToolbarButtonProbes,
+    plugin_id: &str,
+    button: &iris_api::ToolbarButton,
+) -> impl gpui::IntoElement + use<> {
+    use gpui::Styled;
+
+    let probes = probes.clone();
+    let plugin_id = plugin_id.to_owned();
+    let id = button.id.clone();
+    let action_id = button.action_id.clone();
+    gpui::canvas(
+        move |rect, window, _| {
+            let bounds = rect.intersect(&window.content_mask().bounds);
+            if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
+                probes.borrow_mut().push(ToolbarButtonProbe {
+                    plugin_id,
+                    id,
+                    action_id,
+                    bounds,
+                });
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+}
+
 /// Shared layout probes written during GPUI prepaint for hit-testing, popovers, and devtools.
 #[derive(Clone, Default)]
 pub(super) struct LayoutProbes {
     pub(super) progress_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) preview_painted: Rc<Cell<Option<(gpui::ImageId, u32)>>>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) directory_covers: Rc<std::cell::RefCell<Vec<(usize, usize)>>>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) photo_buttons: PhotoButtonProbes,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) retry_settings: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) vol_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) dock_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) sidebar_bottom_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -265,10 +320,15 @@ pub(super) struct LayoutProbes {
     pub(super) anchor_sub: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_audio: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_speed: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(super) anchor_photo_zoom: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_loop: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_more: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_variants: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_plugin_overflow: Rc<Cell<Option<Bounds<Pixels>>>>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) toolbar_buttons: ToolbarButtonProbes,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) toolbar_overflow_buttons: ToolbarButtonProbes,
     pub(super) anchor_presets: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_settings: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_sidebar_toggle: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -281,6 +341,8 @@ impl LayoutProbes {
     /// hidden controls (empty-state dock, collapsed popovers, etc.) never leave stale rectangles.
     pub(super) fn reset_frame_anchors(&self) {
         self.progress_bounds.set(None);
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        self.preview_painted.set(None);
         self.vol_bounds.set(None);
         self.dock_bounds.set(None);
         self.sidebar_bottom_bounds.set(None);
@@ -289,10 +351,19 @@ impl LayoutProbes {
         self.anchor_sub.set(None);
         self.anchor_audio.set(None);
         self.anchor_speed.set(None);
+        self.anchor_photo_zoom.set(None);
         self.anchor_loop.set(None);
         self.anchor_more.set(None);
         self.anchor_variants.set(None);
         self.anchor_plugin_overflow.set(None);
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        {
+            self.directory_covers.borrow_mut().clear();
+            self.photo_buttons.borrow_mut().clear();
+            self.retry_settings.set(None);
+            self.toolbar_buttons.borrow_mut().clear();
+            self.toolbar_overflow_buttons.borrow_mut().clear();
+        }
         self.anchor_presets.set(None);
         self.anchor_settings.set(None);
         self.anchor_sidebar_toggle.set(None);
@@ -305,6 +376,7 @@ impl LayoutProbes {
             PopoverKind::Subtitles => self.anchor_sub.get(),
             PopoverKind::Audio => self.anchor_audio.get(),
             PopoverKind::Speed => self.anchor_speed.get(),
+            PopoverKind::PhotoZoom => self.anchor_photo_zoom.get(),
             PopoverKind::PlaybackMode => self.anchor_loop.get(),
             PopoverKind::More => self.anchor_more.get(),
             PopoverKind::Variants => self.anchor_variants.get(),
@@ -320,12 +392,14 @@ pub(in crate::ui) struct FeedbackState {
     toast: Option<SharedString>,
     toast_is_error: bool,
     toast_seq: u64,
+    toast_for_media: bool,
     osd: Option<SharedString>,
     osd_seq: u64,
 }
 
 impl FeedbackState {
     pub(super) fn set_toast(&mut self, msg: SharedString, is_error: bool) -> u64 {
+        self.toast_for_media = false;
         self.toast = Some(msg);
         self.toast_is_error = is_error;
         self.toast_seq = self.toast_seq.wrapping_add(1);
@@ -342,7 +416,14 @@ impl FeedbackState {
         }
     }
 
+    pub(super) fn dismiss_media_toast(&mut self) {
+        if self.toast_for_media {
+            self.dismiss_toast();
+        }
+    }
+
     pub(super) fn dismiss_toast(&mut self) {
+        self.toast_for_media = false;
         self.toast = None;
         self.toast_is_error = false;
         self.toast_seq = self.toast_seq.wrapping_add(1);
@@ -389,6 +470,10 @@ pub(in crate::ui) struct RenderThrottleState {
     last_cache_tick: Instant,
     last_bar_tick: Instant,
     render_count: Cell<u64>,
+    /// Last GPUI scene's generation and whether it left the media surface exposed.
+    /// This records the scene decision, not a presentation acknowledgment.
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) viewport_scene: Cell<Option<(u64, bool)>>,
 }
 
 impl RenderThrottleState {
@@ -400,6 +485,8 @@ impl RenderThrottleState {
             last_cache_tick: now,
             last_bar_tick: now,
             render_count: Cell::new(0),
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            viewport_scene: Cell::new(None),
         }
     }
 
@@ -410,6 +497,8 @@ impl RenderThrottleState {
     }
 
     pub(in crate::ui) fn record_render(&self) {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        self.viewport_scene.set(None);
         self.render_count
             .set(self.render_count.get().saturating_add(1));
     }
@@ -762,26 +851,20 @@ impl WindowShell {
         })
     }
 
-    /// Returns whether `cur` is part of the current catalog's photo filmstrip, using the
-    /// O(1) tracked `filmstrip_index` fast path before falling back to a linear scan.
-    pub(in crate::ui) fn catalog_contains_current_photo(&self, cur: &std::path::Path) -> bool {
-        let photos = self.catalog().photo_paths();
-        photos
-            .get(self.catalog().filmstrip_index())
-            .is_some_and(|p| p == cur)
-            || photos.iter().any(|p| p == cur)
-    }
-
     /// True when the bottom photo thumbnail filmstrip is currently rendered inside `#video`.
     pub(in crate::ui) fn photo_filmstrip_visible(&self) -> bool {
-        let session = self.playback_view();
-        session.kind() == Some(Kind::Photo)
-            && self.settings().photo_filmstrip
+        self.settings().photo_filmstrip
             && (!self.auto_hide_chrome_active() || self.chrome.chrome_visible)
-            && self.catalog().photo_paths().len() >= 2
-            && session
-                .current()
-                .is_some_and(|cur| self.catalog_contains_current_photo(cur))
+            && self.photo_filmstrip_available()
+    }
+
+    pub(in crate::ui) fn info_label(&self) -> &'static str {
+        let loc = self.ui_locale();
+        if self.playback_view().kind() == Some(Kind::Photo) {
+            loc.pick("照片详情", "Photo Details")
+        } else {
+            super::strings::chrome::media_info_label(loc)
+        }
     }
 
     pub(in crate::ui) fn active_video_display_size(&self) -> Option<(f32, f32)> {
@@ -1612,6 +1695,20 @@ impl WindowShell {
         self.push_toast(msg.into(), true, Duration::from_millis(3500), cx);
     }
 
+    pub(super) fn show_media_toast(
+        &mut self,
+        msg: impl Into<SharedString>,
+        is_error: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if is_error {
+            self.show_error_toast(msg, cx);
+        } else {
+            self.show_toast(msg, cx);
+        }
+        self.chrome.feedback.toast_for_media = true;
+    }
+
     fn push_toast(
         &mut self,
         msg: SharedString,
@@ -1904,6 +2001,17 @@ mod tests {
             fb.active_banner().map(|(m, t, e)| (m.to_string(), t, e)),
             Some(("Volume 80%".into(), false, false))
         );
+
+        let stale = fb.set_toast("Playback failed".into(), true);
+        fb.toast_for_media = true;
+        fb.dismiss_media_toast();
+        assert!(fb.toast.is_none());
+        assert!(!fb.clear_toast_if_seq(stale));
+        fb.set_toast("Added to favorites".into(), false);
+        fb.toast_for_media = true;
+        fb.set_toast("Settings saved".into(), false);
+        fb.dismiss_media_toast();
+        assert_eq!(fb.toast, Some("Settings saved".into()));
 
         // Toast supersedes OSD while active, and stale toast seq cannot clear newer toast.
         let t1 = fb.set_toast("Saved".into(), false);

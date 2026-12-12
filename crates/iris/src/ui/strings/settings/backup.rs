@@ -52,6 +52,34 @@ pub(in crate::ui) const fn confirm_restore_warning(
     }
 }
 
+pub(in crate::ui) const fn legacy_restore_title(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "仅还原 Iris 0.0.11 备份中的兼容项？",
+        "Restore compatible items from Iris 0.0.11?",
+    )
+}
+
+pub(in crate::ui) const fn legacy_restore_detail(loc: UiLocale, bookmarks: bool) -> &'static str {
+    if bookmarks {
+        loc.pick(
+            "旧版预设和工具栏布局已停用，将跳过这两项并保留现有自定义预设。备份中的设置、快捷键和书签会覆盖对应的当前配置。",
+            "Legacy presets and toolbar layouts are no longer supported. Iris will skip them and keep your custom presets. Settings, shortcuts, and bookmarks in the backup will replace their current values.",
+        )
+    } else {
+        loc.pick(
+            "旧版预设和工具栏布局已停用，将跳过这两项并保留现有自定义预设和书签。备份中的设置和快捷键会覆盖对应的当前配置。",
+            "Legacy presets and toolbar layouts are no longer supported. Iris will skip them and keep your custom presets and bookmarks. Settings and shortcuts in the backup will replace their current values.",
+        )
+    }
+}
+
+pub(in crate::ui) const fn legacy_restore_button(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "跳过旧预设与布局并还原",
+        "Skip Legacy Presets and Layouts and Restore",
+    )
+}
+
 pub(in crate::ui) const fn import_dialog_prompt(loc: UiLocale) -> &'static str {
     loc.pick(
         "选择 Iris 配置备份文件 (.json)",
@@ -148,10 +176,23 @@ pub(in crate::ui) fn backup_error_message(loc: UiLocale, err: &BackupError) -> S
             let names = files.join(loc.pick("、", ", "));
             match loc {
                 UiLocale::ZhHans => {
-                    format!("已中止还原：{names} 处于损坏保护锁定状态，未改动任何配置")
+                    format!(
+                        "已中止还原。{names} 受写保护或在还原过程中发生了变化。请检查原件后重启 Iris。"
+                    )
                 }
                 UiLocale::En => format!(
-                    "Restore aborted: {names} are write-protected; no configuration was modified"
+                    "Restore stopped. Check {names} for write protection or changes made during the restore, then restart Iris."
+                ),
+            }
+        }
+        BackupError::RollbackIncomplete(files) => {
+            let names = files.join(loc.pick("、", ", "));
+            match loc {
+                UiLocale::ZhHans => {
+                    format!("还原失败，未能恢复 {names} 的原件。当前设置未切换，请先检查磁盘文件。")
+                }
+                UiLocale::En => format!(
+                    "Restore failed. Could not revert {names}. Current settings are unchanged. Check the files on disk."
                 ),
             }
         }

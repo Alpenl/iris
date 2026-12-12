@@ -250,21 +250,34 @@ pub(super) const PAPER_PALETTE: ThemePalette = ThemePalette {
 
 impl ThemePalette {
     pub(super) fn for_id(id: &str) -> Self {
-        let key = id.trim();
-        if key.eq_ignore_ascii_case("oled") {
-            OLED_PALETTE
-        } else if key.eq_ignore_ascii_case("studio") {
-            STUDIO_PALETTE
-        } else if key.eq_ignore_ascii_case("glacier") {
-            GLACIER_PALETTE
-        } else if key.eq_ignore_ascii_case("daylight") {
-            DAYLIGHT_PALETTE
-        } else if key.eq_ignore_ascii_case("paper") {
-            PAPER_PALETTE
-        } else {
-            GRAPHITE_PALETTE
+        match builtin_theme_id(id) {
+            Some("oled") => OLED_PALETTE,
+            Some("studio") => STUDIO_PALETTE,
+            Some("glacier") => GLACIER_PALETTE,
+            Some("daylight") => DAYLIGHT_PALETTE,
+            Some("paper") => PAPER_PALETTE,
+            _ => GRAPHITE_PALETTE,
         }
     }
+}
+
+/// Resolves a stored theme ID to its [`BUILTIN_THEMES`] ID; `None` for plugin or unknown themes.
+///
+/// The published plugin preset API names Glacier `nord` and Studio `warm`. Duplicating such a
+/// preset also writes those names to disk, so they are resolved on read.
+pub(crate) fn builtin_theme_id(id: &str) -> Option<&'static str> {
+    let key = id.trim();
+    let key = if key.eq_ignore_ascii_case("nord") {
+        "glacier"
+    } else if key.eq_ignore_ascii_case("warm") {
+        "studio"
+    } else {
+        key
+    };
+    BUILTIN_THEMES
+        .iter()
+        .map(|t| t.id)
+        .find(|id| id.eq_ignore_ascii_case(key))
 }
 
 /// Returns `(window_bg_rgb, accent_rgb)` for theme card swatches from the single palette table.
@@ -715,6 +728,30 @@ mod tests {
         assert!(ThemeTokens::resolve("glacier", None).is_dark());
         assert!(!ThemeTokens::resolve("daylight", None).is_dark());
         assert!(!ThemeTokens::resolve("paper", None).is_dark());
+    }
+
+    /// Every theme ID `iris-api` lets plugin presets name must reach its own palette, and every
+    /// built-in theme must stay reachable; an unmapped ID would silently render as Graphite.
+    #[test]
+    fn every_api_builtin_theme_id_reaches_a_distinct_host_palette() {
+        let previews: std::collections::BTreeSet<_> = iris_api::BUILTIN_THEME_IDS
+            .iter()
+            .map(|id| super::theme_preview_colors(id))
+            .collect();
+        let host: std::collections::BTreeSet<_> = BUILTIN_THEMES
+            .iter()
+            .map(|t| super::theme_preview_colors(t.id))
+            .collect();
+        assert_eq!(previews, host);
+        assert_eq!(previews.len(), iris_api::BUILTIN_THEME_IDS.len());
+        assert_eq!(
+            ThemeTokens::resolve("nord", None),
+            ThemeTokens::resolve("glacier", None)
+        );
+        assert_eq!(
+            ThemeTokens::resolve("warm", None),
+            ThemeTokens::resolve("studio", None)
+        );
     }
 
     #[test]

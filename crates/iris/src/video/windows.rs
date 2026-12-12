@@ -1,6 +1,8 @@
 //! Independent D3D11 device, composed below GPUI on the same HWND.
 //! Only the render worker touches its immediate context and mpv render API.
 
+mod photo;
+
 use std::cell::Cell;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
@@ -8,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::{VideoReset, VideoSurfaceBackend};
 use anyhow::{Context, Result, anyhow};
-use futures::channel::mpsc::{UnboundedReceiver, unbounded};
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use iris_core::logging::{self, EventLevel};
 use iris_core::player::{ActiveVideoTrack, VideoRecoveryHandle};
 use iris_mpv::render::{RenderContext, RenderHandle};
@@ -42,6 +44,18 @@ const MONITOR_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const VID_CAPTURE_TIMEOUT: Duration = Duration::from_millis(150);
 const MAX_TEXTURE_DIM: f64 = 16_384.;
 
+// A still can outlive the last mpv or window event. Keep the existing
+// minimized/error retry cadence, and let idle video continue to block.
+fn render_timeout(retry: bool, photo: bool, elapsed: Duration) -> Option<Duration> {
+    if retry {
+        Some(Duration::from_millis(100))
+    } else if photo {
+        Some(MONITOR_POLL_INTERVAL.saturating_sub(elapsed))
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct Layout {
     rect: [f64; 4],
@@ -54,6 +68,7 @@ struct Layout {
 
 pub(super) struct WinVideoSurface {
     layout: Arc<Mutex<Layout>>,
+    photos: Arc<Mutex<photo::Requests>>,
     wake: mpsc::SyncSender<()>,
     worker: Option<JoinHandle<()>>,
     scale: Cell<f64>,
@@ -77,8 +92,8 @@ impl VideoSurfaceBackend for WinVideoSurface {
         // intentionally not inferred from a 10-bit source or an HDR desktop.
         mpv.set_display_color_target("bt.709", "srgb")?;
         let initial_monitor = monitor_of(HWND(hwnd as *mut _));
-        let mut initial_icc = None;
-        update_display_profile(initial_monitor, &mpv, &mut initial_icc);
+        let mut profile = DisplayProfile::default();
+        profile.refresh(initial_monitor, &mpv);
         let render_mpv = mpv.clone();
         let raw_scale = window.scale_factor() as f64;
         let scale = if raw_scale.is_finite() && raw_scale > 0. {
@@ -98,6 +113,8 @@ impl VideoSurfaceBackend for WinVideoSurface {
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (reset_tx, reset_rx) = unbounded();
         let shared = layout.clone();
+        let photos = Arc::new(Mutex::new(photo::Requests::default()));
+        let pending = photos.clone();
         let callback_wake = wake.clone();
         let worker =
             iris_base::rt::spawn_thread(iris_base::rt::ThreadRole::VideoSurface, move || {
@@ -111,16 +128,20 @@ impl VideoSurfaceBackend for WinVideoSurface {
                         let _ = ready_tx.send(Ok(()));
                         let mut renderer = initial_renderer;
                         let mut current_monitor = initial_monitor;
-                        let mut applied_icc = initial_icc;
+                        let mut checked = Instant::now();
                         let mut last_check_gen = 0u64;
                         let mut retry_frame = false;
                         let mut minimized = false;
                         let mut logged_frame_error = false;
                         let mut consecutive_frame_errors = 0u32;
                         loop {
-                            // A paused frame may have no mpv wake when the window returns.
-                            if retry_frame || minimized {
-                                match rx.recv_timeout(Duration::from_millis(100)) {
+                            let photo_visible = renderer.photos.is_some();
+                            if let Some(timeout) = render_timeout(
+                                retry_frame || minimized,
+                                photo_visible,
+                                checked.elapsed(),
+                            ) {
+                                match rx.recv_timeout(timeout) {
                                     Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                                 }
@@ -145,26 +166,30 @@ impl VideoSurfaceBackend for WinVideoSurface {
                                 break;
                             }
                             minimized = unsafe { IsIconic(raw_hwnd).as_bool() };
-                            // Read the monitor's profile off the UI thread, then queue the mpv update.
-                            if layout.monitor_check != last_check_gen {
+                            let due = checked.elapsed() >= MONITOR_POLL_INTERVAL;
+                            if layout.monitor_check != last_check_gen || (due && photo_visible) {
                                 last_check_gen = layout.monitor_check;
-                                let m = monitor_of(raw_hwnd);
-                                if m != current_monitor {
-                                    current_monitor = m;
-                                    update_display_profile(m, &render_mpv, &mut applied_icc);
+                                let monitor = monitor_of(raw_hwnd);
+                                if due || monitor != current_monitor {
+                                    current_monitor = monitor;
+                                    profile.refresh(monitor, &render_mpv);
+                                    checked = Instant::now();
                                 }
                             }
+                            let srgb = profile.srgb;
                             let draw_res = {
                                 #[cfg(any(debug_assertions, feature = "devtools"))]
                                 if layout.force_reset {
                                     Err(windows::core::Error::from(DXGI_ERROR_DEVICE_REMOVED)
                                         .into())
                                 } else {
-                                    unsafe { renderer.draw(layout, minimized) }
+                                    unsafe {
+                                        renderer.draw(layout, minimized, &pending, srgb, &reset_tx)
+                                    }
                                 }
                                 #[cfg(not(any(debug_assertions, feature = "devtools")))]
                                 unsafe {
-                                    renderer.draw(layout, minimized)
+                                    renderer.draw(layout, minimized, &pending, srgb, &reset_tx)
                                 }
                             };
                             match draw_res {
@@ -212,12 +237,9 @@ impl VideoSurfaceBackend for WinVideoSurface {
                                         break;
                                     };
                                     current_monitor = monitor_of(raw_hwnd);
-                                    applied_icc = None;
-                                    update_display_profile(
-                                        current_monitor,
-                                        &render_mpv,
-                                        &mut applied_icc,
-                                    );
+                                    profile.queued = None;
+                                    profile.refresh(current_monitor, &render_mpv);
+                                    checked = Instant::now();
                                     let restored_vid = match saved_vid {
                                         Some(track) => match recovery.restore_vid(track) {
                                             Ok(restored) => restored,
@@ -234,7 +256,10 @@ impl VideoSurfaceBackend for WinVideoSurface {
                                         "surface_rebuilt",
                                         &[("backend", "d3d11")],
                                     );
-                                    let _ = reset_tx.unbounded_send(VideoReset { restored_vid });
+                                    let _ = reset_tx.unbounded_send(VideoReset {
+                                        restored_vid,
+                                        photo_failed: false,
+                                    });
                                     renderer = rebuilt;
                                     retry_frame = false;
                                     logged_frame_error = false;
@@ -275,6 +300,7 @@ impl VideoSurfaceBackend for WinVideoSurface {
             Ok(()) => Ok((
                 Self {
                     layout,
+                    photos,
                     wake,
                     worker: Some(worker),
                     scale: Cell::new(scale),
@@ -287,6 +313,31 @@ impl VideoSurfaceBackend for WinVideoSurface {
                 Err(e)
             }
         }
+    }
+
+    fn set_photos(&mut self, planes: &[super::PhotoPlane]) -> bool {
+        let (accepted, changed) = self
+            .photos
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .update(planes);
+        if changed && accepted && !planes.is_empty() {
+            // A new still may arrive long after the last window event.
+            self.update_display(None);
+        }
+        if changed
+            && matches!(
+                self.wake.try_send(()),
+                Err(mpsc::TrySendError::Disconnected(()))
+            )
+        {
+            return false;
+        }
+        accepted
+            && self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| !worker.is_finished())
     }
 
     fn request_redraw(&self) {
@@ -317,24 +368,26 @@ impl VideoSurfaceBackend for WinVideoSurface {
     fn set_scale(&mut self, scale: f64) {
         let scale_valid = scale.is_finite() && scale > 0.;
         let scale_changed = scale_valid && self.scale.replace(scale) != scale;
-        let poll_monitor = self.last_monitor_check.elapsed() >= MONITOR_POLL_INTERVAL;
-        if !scale_changed && !poll_monitor {
-            return;
+        if self.update_display(scale_changed.then_some(scale)) {
+            self.request_redraw();
         }
-        if poll_monitor {
-            self.last_monitor_check = Instant::now();
-        }
-        let mut layout = self.layout.lock().unwrap_or_else(PoisonError::into_inner);
-        if scale_changed {
-            layout.scale = scale;
-        }
-        layout.monitor_check = layout.monitor_check.wrapping_add(1);
-        drop(layout);
-        self.request_redraw();
     }
 }
 
 impl WinVideoSurface {
+    fn update_display(&mut self, scale: Option<f64>) -> bool {
+        if scale.is_none() && self.last_monitor_check.elapsed() < MONITOR_POLL_INTERVAL {
+            return false;
+        }
+        self.last_monitor_check = Instant::now();
+        let mut layout = self.layout.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(scale) = scale {
+            layout.scale = scale;
+        }
+        layout.monitor_check = layout.monitor_check.wrapping_add(1);
+        true
+    }
+
     fn shutdown(&mut self) {
         if let Some(worker) = self.worker.take() {
             self.layout
@@ -486,6 +539,7 @@ struct Renderer {
     _device: ID3D11Device,
     _context: ID3D11DeviceContext,
     layout: Option<Layout>,
+    photos: Option<photo::Scene>,
     size: (u32, u32),
     has_frame: bool,
 }
@@ -584,12 +638,20 @@ impl Renderer {
             _device: device,
             _context: context,
             layout: None,
+            photos: None,
             size: (1, 1),
             has_frame: false,
         })
     }
 
-    unsafe fn draw(&mut self, layout: Layout, minimized: bool) -> Result<()> {
+    unsafe fn draw(
+        &mut self,
+        layout: Layout,
+        minimized: bool,
+        pending: &Mutex<photo::Requests>,
+        srgb: bool,
+        reset: &UnboundedSender<VideoReset>,
+    ) -> Result<()> {
         let valid_geometry = layout.rect.iter().all(|v| v.is_finite())
             && layout.scale.is_finite()
             && layout.scale > 0.
@@ -600,6 +662,9 @@ impl Renderer {
             // the restored geometry even if no new frame arrives.
             self.layout = None;
             self.has_frame |= skip_render_update(&self.render)?;
+            return Ok(());
+        }
+        if self.draw_photos(layout, pending, srgb, reset)? {
             return Ok(());
         }
         let geometry_changed = self
@@ -748,32 +813,43 @@ impl Drop for Renderer {
     }
 }
 
-fn should_apply_icc_profile(applied: &Option<String>, next: &str) -> bool {
-    applied.as_deref() != Some(next)
+#[derive(Default)]
+struct DisplayProfile {
+    // The empty string clears mpv's previous ICC. It is never evidence that
+    // Windows assigned the standard sRGB profile to this display.
+    queued: Option<String>,
+    srgb: bool,
+    unavailable: bool,
 }
 
-fn update_display_profile(monitor: isize, mpv: &RenderHandle, applied_icc: &mut Option<String>) {
-    let result = monitor_profile(monitor).and_then(|path| {
-        if !should_apply_icc_profile(applied_icc, &path) {
-            return Ok(());
-        }
-        mpv.set_display_icc_profile(&path)?;
-        if !path.is_empty() {
-            log::info!("display ICC queued: {path}");
-        }
-        *applied_icc = Some(path);
-        Ok(())
-    });
-    if let Err(e) = result {
-        log::warn!("display ICC unavailable, using SDR sRGB: {e:#}");
-        if should_apply_icc_profile(applied_icc, "") {
-            match mpv.set_display_icc_profile("") {
-                Ok(()) => *applied_icc = Some(String::new()),
-                Err(e) => {
-                    *applied_icc = None;
-                    log::warn!("clearing display ICC profile: {e}");
-                }
+impl DisplayProfile {
+    fn refresh(&mut self, monitor: isize, mpv: &RenderHandle) {
+        self.update(monitor_profile(monitor), |path| {
+            mpv.set_display_icc_profile(path).map_err(Into::into)
+        });
+    }
+
+    fn update(&mut self, profile: Result<String>, mut queue: impl FnMut(&str) -> Result<()>) {
+        let result = profile.and_then(|path| {
+            anyhow::ensure!(!path.is_empty(), "missing display ICC profile");
+            if self.queued.as_ref() != Some(&path) {
+                queue(&path)?;
+                self.queued = Some(path);
             }
+            Ok(())
+        });
+        if let Err(error) = result {
+            self.srgb = false;
+            if !self.unavailable {
+                log::warn!("display ICC unavailable, disabling native photos: {error:#}");
+            }
+            self.unavailable = true;
+            if self.queued.as_deref() != Some("") {
+                self.queued = queue("").ok().map(|()| String::new());
+            }
+        } else {
+            self.unavailable = false;
+            self.srgb = photo::supports_display(self.queued.as_deref());
         }
     }
 }
@@ -800,34 +876,87 @@ fn monitor_profile(monitor: isize) -> Result<String> {
         let found = length > 0
             && GetICMProfileW(dc, &mut length, Some(PWSTR(profile.as_mut_ptr()))).as_bool();
         let _ = DeleteDC(dc);
-        if found {
-            let end = profile
-                .iter()
-                .position(|c| *c == 0)
-                .unwrap_or(profile.len());
-            Ok(String::from_utf16(&profile[..end])?)
-        } else {
-            Ok(String::new())
-        }
+        anyhow::ensure!(found, "reading the display ICC profile failed");
+        let end = profile
+            .iter()
+            .position(|c| *c == 0)
+            .context("incomplete display ICC path")?;
+        Ok(String::from_utf16(&profile[..end])?)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{physical_rect, should_apply_icc_profile};
+    use super::{DisplayProfile, MONITOR_POLL_INTERVAL, physical_rect, render_timeout};
+    use std::time::Duration;
+
+    #[test]
+    fn photo_poll_does_not_restart_on_each_render_wake_or_wake_idle_video() {
+        let interval = MONITOR_POLL_INTERVAL;
+        assert_eq!(render_timeout(false, false, interval), None);
+        assert_eq!(render_timeout(false, true, Duration::ZERO), Some(interval));
+        assert_eq!(
+            render_timeout(false, true, interval / 2),
+            Some(interval / 2)
+        );
+        assert_eq!(
+            render_timeout(false, true, interval * 2),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            render_timeout(true, true, interval),
+            Some(Duration::from_millis(100))
+        );
+    }
 
     #[test]
     fn icc_profile_update_deduplicates_identical_paths() {
-        let mut applied = None;
-        let srgb = r"C:\WINDOWS\system32\spool\drivers\color\sRGB Color Space Profile.icm";
-        assert!(should_apply_icc_profile(&applied, srgb));
-        applied = Some(srgb.to_owned());
-        assert!(!should_apply_icc_profile(&applied, srgb));
-        assert!(should_apply_icc_profile(&applied, ""));
-        assert!(should_apply_icc_profile(
-            &applied,
-            r"C:\color\wide-gamut.icm"
-        ));
+        let mut profile = DisplayProfile::default();
+        let mut queued = Vec::new();
+        let mut queue = |path: &str| {
+            queued.push(path.to_owned());
+            Ok(())
+        };
+        for path in ["first.icm", "first.icm", "second.icm", "second.icm"] {
+            profile.update(Ok(path.to_owned()), &mut queue);
+        }
+        assert_eq!(queued, ["first.icm", "second.icm"]);
+        assert!(!profile.srgb);
+    }
+
+    #[test]
+    fn photo_display_query_failure_clears_mpv_once_and_revokes_native_until_recovery() {
+        let mut profile = DisplayProfile {
+            queued: Some("first.icm".into()),
+            srgb: true,
+            unavailable: false,
+        };
+        let mut queued = Vec::new();
+        let mut queue = |path: &str| {
+            queued.push(path.to_owned());
+            Ok(())
+        };
+        for failure in [Err(anyhow::anyhow!("missing monitor")), Ok(String::new())] {
+            profile.update(failure, &mut queue);
+            assert!(!profile.srgb && profile.unavailable);
+        }
+        profile.update(Ok("first.icm".to_owned()), &mut queue);
+        assert!(!profile.unavailable);
+        assert_eq!(queued, ["", "first.icm"]);
+    }
+
+    #[test]
+    fn photo_display_submission_failure_retries_a_failed_clear() {
+        let mut profile = DisplayProfile::default();
+        profile.update(Ok("monitor.icm".into()), |_| {
+            Err(anyhow::anyhow!("mpv unavailable"))
+        });
+        assert!(!profile.srgb && profile.queued.is_none());
+        profile.update(Err(anyhow::anyhow!("unavailable")), |path| {
+            assert!(path.is_empty());
+            Ok(())
+        });
+        assert!(!profile.srgb && profile.queued.as_deref() == Some(""));
     }
 
     #[test]

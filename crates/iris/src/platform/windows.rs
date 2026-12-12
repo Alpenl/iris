@@ -1,6 +1,9 @@
 //! Windows native window, sleep prevention, WIC thumbnail, GDI capture, and
 //! same-user named pipe helpers.
 
+mod photo;
+pub(crate) use photo::{PhotoPixels, decode_photo};
+
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -65,6 +68,22 @@ unsafe extern "system" {
     fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
 }
 
+pub(super) fn show_profile_error(message: &str) {
+    let text = HSTRING::from(message);
+    // SAFETY: Both UTF-16 strings are NUL-terminated and live until the
+    // synchronous dialog returns. No owner window exists before GPUI starts.
+    unsafe {
+        if GetSystemMetrics(SM_CMONITORS) > 0 {
+            let _ = MessageBoxW(
+                None,
+                PCWSTR(text.as_ptr()),
+                windows::core::w!("Iris"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+}
+
 pub(super) fn system_locale_tag() -> Option<String> {
     // `LOCALE_NAME_MAX_LENGTH` is 85 UTF-16 code units including the NUL terminator.
     let mut buf = [0u16; 128];
@@ -100,6 +119,8 @@ pub(super) fn known_screenshot_dir() -> Option<PathBuf> {
 pub(crate) fn next_traffic_light_slot(_window: &gpui::Window) -> Option<super::NativeLightSlot> {
     None
 }
+
+pub(crate) fn sync_pin_hover(_window: &gpui::Window, _inside: bool) {}
 
 pub(crate) fn sync_traffic_lights(_window: &gpui::Window, _visible: bool, _titlebar_h: f32) {}
 
@@ -201,6 +222,51 @@ pub(super) fn clear_os_recent_documents() {
     }
 }
 
+#[cfg(any(debug_assertions, feature = "devtools"))]
+pub(crate) fn window_visibility(window: &gpui::Window) -> &'static str {
+    let Some(hwnd) = hwnd(window) else {
+        return "missing";
+    };
+    // SAFETY: The GPUI callback owns the window for the duration of both
+    // queries. A shown window may still be covered by another application.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            "minimized"
+        } else if IsWindowVisible(hwnd).as_bool() {
+            "shown"
+        } else {
+            "hidden"
+        }
+    }
+}
+
+/// GPUI's viewport uses the client area. GetWindowRect also includes invisible
+/// resize borders, so using it as a pixel origin shifts 1:1 photo samples.
+fn client_screen_rect(hwnd: HWND) -> Option<RECT> {
+    let mut client = RECT::default();
+    // SAFETY: both points and the RECT are writable stack storage. No handles escape.
+    unsafe {
+        GetClientRect(hwnd, &mut client).ok()?;
+        let mut tl = POINT {
+            x: client.left,
+            y: client.top,
+        };
+        let mut br = POINT {
+            x: client.right,
+            y: client.bottom,
+        };
+        if !ClientToScreen(hwnd, &mut tl).as_bool() || !ClientToScreen(hwnd, &mut br).as_bool() {
+            return None;
+        }
+        Some(RECT {
+            left: tl.x,
+            top: tl.y,
+            right: br.x,
+            bottom: br.y,
+        })
+    }
+}
+
 /// Returns whether the live Win32 cursor currently lies within `window`'s visible client
 /// bounds (covering the GPUI viewport, `WindowControlArea` caption buttons, and 4px `HTTOP`
 /// edge without invisible DWM shadow margins) and is not obscured by another window.
@@ -216,22 +282,14 @@ pub(crate) fn is_cursor_inside_window(window: &gpui::Window) -> bool {
         if GetCursorPos(&mut cursor).is_err() {
             return window.is_window_hovered();
         }
-        let mut client = RECT::default();
-        if GetClientRect(hwnd, &mut client).is_err() {
+        let Some(rect) = client_screen_rect(hwnd) else {
             return window.is_window_hovered();
-        }
-        let mut tl = POINT {
-            x: client.left,
-            y: client.top,
         };
-        let mut br = POINT {
-            x: client.right,
-            y: client.bottom,
-        };
-        if !ClientToScreen(hwnd, &mut tl).as_bool() || !ClientToScreen(hwnd, &mut br).as_bool() {
-            return window.is_window_hovered();
-        }
-        if cursor.x < tl.x || cursor.x >= br.x || cursor.y < tl.y || cursor.y >= br.y {
+        if cursor.x < rect.left
+            || cursor.x >= rect.right
+            || cursor.y < rect.top
+            || cursor.y >= rect.bottom
+        {
             return false;
         }
         let hit = WindowFromPoint(cursor);
@@ -972,7 +1030,7 @@ pub(super) fn decode_thumbnail_wic(path: &Path, max_dim: u32) -> Option<Arc<Rend
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub(crate) fn synth_mouse(
     window: &gpui::Window,
-    click: bool,
+    action: super::SyntheticMouse,
     x: f64,
     y: f64,
 ) -> Option<Box<dyn FnOnce()>> {
@@ -983,9 +1041,25 @@ pub(crate) fn synth_mouse(
     Some(Box::new(move || unsafe {
         let hwnd = HWND(handle as *mut _);
         let _ = PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), pos);
-        if click {
-            let _ = PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(1), pos);
-            let _ = PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), pos);
+        use super::SyntheticMouse;
+        match action {
+            SyntheticMouse::Move => {}
+            SyntheticMouse::Click | SyntheticMouse::DoubleClick => {
+                // GPUI counts consecutive down messages itself on Windows.
+                let count = if action == SyntheticMouse::DoubleClick {
+                    2
+                } else {
+                    1
+                };
+                for _ in 0..count {
+                    let _ = PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(1), pos);
+                    let _ = PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), pos);
+                }
+            }
+            SyntheticMouse::RightClick => {
+                let _ = PostMessageW(Some(hwnd), WM_RBUTTONDOWN, WPARAM(2), pos);
+                let _ = PostMessageW(Some(hwnd), WM_RBUTTONUP, WPARAM(0), pos);
+            }
         }
     }))
 }
@@ -1297,7 +1371,7 @@ pub(crate) fn titlebar_double_click(window: &gpui::Window) {
     toggle_maximize(window);
 }
 
-/// Captures the visible desktop rectangle of this window, including both
+/// Captures the visible client rectangle of this window, including both
 /// DComp targets. The window must be unobscured and on-screen; unlike GDI
 /// window capture this also sees NOREDIRECTIONBITMAP composition surfaces.
 #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -1305,8 +1379,8 @@ pub(crate) fn snapshot_window(window: &gpui::Window, path: &Path) -> anyhow::Res
     use windows::Win32::Graphics::Gdi::*;
     let hwnd = hwnd(window).ok_or_else(|| anyhow::anyhow!("missing HWND"))?;
     unsafe {
-        let mut rect = RECT::default();
-        GetWindowRect(hwnd, &mut rect)?;
+        let rect =
+            client_screen_rect(hwnd).ok_or_else(|| anyhow::anyhow!("missing client bounds"))?;
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
         anyhow::ensure!(w > 0 && h > 0, "window is not visible");
         let screen = GetDC(None);

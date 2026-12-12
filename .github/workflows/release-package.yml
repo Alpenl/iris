@@ -208,12 +208,19 @@ jobs:
         run: |
           rm -f "$RUNNER_TEMP/signing.p12"
           if [[ -f "$RUNNER_TEMP/iris-signing.keychain-db" ]]; then security delete-keychain "$RUNNER_TEMP/iris-signing.keychain-db"; fi
+      - name: Verify source sidecars and compare each macOS disk image to its ZIP
+        shell: bash
+        env:
+          IRIS_TARGET: ${{ inputs.target }}
+        run: |
+          python -B scripts/release/verify_payload.py --dist "$RUNNER_TEMP/iris-dist" \
+            --version "$IRIS_PACKAGE_VERSION" --target "$IRIS_TARGET"
       - name: Verify Windows Open With registration and uninstall
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $installer = Get-Item "$env:RUNNER_TEMP/iris-dist/*-setup.exe"
-          $params = @($installer.FullName)
+          $params = @($installer.FullName, "--portable", "$env:RUNNER_TEMP/iris-dist/Iris-$env:IRIS_PACKAGE_VERSION-windows-x86_64.zip")
           if ($env:IRIS_PACKAGE_MODE -eq "release") { $params += "--signed" }
           python scripts/check-windows-installer.py @params
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

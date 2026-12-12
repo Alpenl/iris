@@ -5,6 +5,7 @@ use gpui::{
     Action, App, Context, Div, Entity, InteractiveElement, KeyBinding, Menu, MenuItem, OsAction,
     SharedString, Stateful, SystemMenuType, Window, actions,
 };
+use iris_app::{PhotoHistoryAction, WorkbenchDomainChanges};
 use iris_core::keymap::{self, Keymap};
 use iris_core::locale::UiLocale;
 
@@ -77,6 +78,13 @@ actions!(
         ToggleSlideshow,
         OpenNextMedia,
         OpenPreviousMedia,
+        NextPhoto,
+        PreviousPhoto,
+        ComparePhotos,
+        KeepPhotoView,
+        PeekPhoto,
+        UndoPhotoMark,
+        RedoPhotoMark,
         NewWindow,
         OpenFile,
         OpenFolder,
@@ -109,6 +117,19 @@ pub(super) struct TriggerPluginCommand {
 #[action(namespace = iris, no_json)]
 pub(super) struct ActivatePreset {
     pub(super) id: String,
+}
+
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = iris, no_json)]
+pub(super) struct RatePhoto(pub(super) u8);
+
+impl RatePhoto {
+    fn from_id(id: &str) -> Option<Self> {
+        keymap::PHOTO_RATING_ACTIONS
+            .iter()
+            .position(|&action| action == id)
+            .map(|stars| Self(stars as u8))
+    }
 }
 
 fn push_action_binding(out: &mut Vec<KeyBinding>, action_id: &str, key: &str, ctx: &'static str) {
@@ -169,8 +190,15 @@ fn push_action_binding(out: &mut Vec<KeyBinding>, action_id: &str, key: &str, ct
         "add_time_marker" => KeyBinding::new(key, AddTimeMarker, Some(ctx)),
         "prev_time_marker" => KeyBinding::new(key, PrevTimeMarker, Some(ctx)),
         "next_time_marker" => KeyBinding::new(key, NextTimeMarker, Some(ctx)),
-        "photo_prev" | "open_prev" => KeyBinding::new(key, OpenPreviousMedia, Some(ctx)),
-        "photo_next" | "open_next" => KeyBinding::new(key, OpenNextMedia, Some(ctx)),
+        "photo_prev" => KeyBinding::new(key, PreviousPhoto, Some(ctx)),
+        "photo_next" => KeyBinding::new(key, NextPhoto, Some(ctx)),
+        "photo_compare" => KeyBinding::new(key, ComparePhotos, Some(ctx)),
+        "photo_keep_view" => KeyBinding::new(key, KeepPhotoView, Some(ctx)),
+        "photo_peek" => KeyBinding::new(key, PeekPhoto, Some(ctx)),
+        "photo_undo" => KeyBinding::new(key, UndoPhotoMark, Some(ctx)),
+        "photo_redo" => KeyBinding::new(key, RedoPhotoMark, Some(ctx)),
+        "open_prev" => KeyBinding::new(key, OpenPreviousMedia, Some(ctx)),
+        "open_next" => KeyBinding::new(key, OpenNextMedia, Some(ctx)),
         "toggle_image_size" => KeyBinding::new(key, ToggleImageSize, Some(ctx)),
         "fit_image" => KeyBinding::new(key, FitImage, Some(ctx)),
         "zoom_in" => KeyBinding::new(key, ZoomIn, Some(ctx)),
@@ -192,7 +220,12 @@ fn push_action_binding(out: &mut Vec<KeyBinding>, action_id: &str, key: &str, ct
         "ui_size_down" => KeyBinding::new(key, UiSizeDown, Some(ctx)),
         "ui_size_reset" => KeyBinding::new(key, UiSizeReset, Some(ctx)),
         "reset_appearance" => KeyBinding::new(key, ResetAppearance, Some(ctx)),
-        _ => return,
+        _ => {
+            let Some(rating) = RatePhoto::from_id(action_id) else {
+                return;
+            };
+            KeyBinding::new(key, rating, Some(ctx))
+        }
     };
     out.push(b);
 }
@@ -337,23 +370,21 @@ impl WindowShell {
     }
 
     fn ui_size_up(&mut self, _: &UiSizeUp, _: &mut Window, cx: &mut Context<Self>) {
-        self.change_ui_size(1, cx);
+        let changes = self.app.workbench_mut().step_ui_size(1);
+        self.finish_ui_size_change(changes, cx);
     }
 
     fn ui_size_down(&mut self, _: &UiSizeDown, _: &mut Window, cx: &mut Context<Self>) {
-        self.change_ui_size(-1, cx);
+        let changes = self.app.workbench_mut().step_ui_size(-1);
+        self.finish_ui_size_change(changes, cx);
     }
 
     fn ui_size_reset(&mut self, _: &UiSizeReset, _: &mut Window, cx: &mut Context<Self>) {
-        self.change_ui_size(0, cx);
+        let changes = self.app.workbench_mut().reset_ui_size();
+        self.finish_ui_size_change(changes, cx);
     }
 
-    fn change_ui_size(&mut self, delta: i32, cx: &mut Context<Self>) {
-        let changes = if delta == 0 {
-            self.app.workbench_mut().reset_ui_size()
-        } else {
-            self.app.workbench_mut().step_ui_size(delta)
-        };
+    fn finish_ui_size_change(&mut self, changes: WorkbenchDomainChanges, cx: &mut Context<Self>) {
         self.apply_workbench_changes(changes, None, cx);
         let loc = self.ui_locale();
         let mut message = super::strings::presets::ui_size_label(self.settings().ui_size, loc);
@@ -443,8 +474,15 @@ impl WindowShell {
             "toggle_vflip" => self.toggle_vflip(&ToggleVFlip, window, cx),
             "toggle_filmstrip" => self.toggle_filmstrip(&ToggleFilmstrip, window, cx),
             "toggle_slideshow" => self.toggle_slideshow(&ToggleSlideshow, window, cx),
-            "photo_prev" | "open_prev" => self.prev_item(&OpenPreviousMedia, window, cx),
-            "photo_next" | "open_next" => self.next_item(&OpenNextMedia, window, cx),
+            "photo_prev" => self.prev_photo(&PreviousPhoto, window, cx),
+            "photo_next" => self.next_photo(&NextPhoto, window, cx),
+            "photo_compare" => self.toggle_photo_compare(cx),
+            "photo_keep_view" => self.toggle_keep_photo_view(cx),
+            "photo_peek" => self.toggle_image_size(&ToggleImageSize, window, cx),
+            "photo_undo" => self.replay_photo_edit(PhotoHistoryAction::Undo, cx),
+            "photo_redo" => self.replay_photo_edit(PhotoHistoryAction::Redo, cx),
+            "open_prev" => self.prev_item(&OpenPreviousMedia, window, cx),
+            "open_next" => self.next_item(&OpenNextMedia, window, cx),
             "open_file" => self.open_file(&OpenFile, window, cx),
             "open_folder" => self.open_folder(&OpenFolder, window, cx),
             "open_url" | "open_stream_url" => {
@@ -462,6 +500,10 @@ impl WindowShell {
             "toggle_favorite" => self.toggle_favorite(&ToggleFavorite, window, cx),
             "quit" => cx.quit(),
             _ => {
+                if let Some(rating) = RatePhoto::from_id(action_id) {
+                    self.rate_photo(&rating, window, cx);
+                    return true;
+                }
                 if let Some(preset_id) = action_id.strip_prefix("preset:")
                     && !preset_id.is_empty()
                 {
@@ -560,6 +602,24 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::toggle_slideshow))
         .on_action(model_listener(model, WindowShell::next_item))
         .on_action(model_listener(model, WindowShell::prev_item))
+        .on_action(model_listener(model, WindowShell::next_photo))
+        .on_action(model_listener(model, WindowShell::prev_photo))
+        .on_action(model_listener(model, WindowShell::rate_photo))
+        .on_action(model_listener(model, |this, _: &ComparePhotos, _, cx| {
+            this.toggle_photo_compare(cx);
+        }))
+        .on_action(model_listener(model, |this, _: &KeepPhotoView, _, cx| {
+            this.toggle_keep_photo_view(cx);
+        }))
+        .on_action(model_listener(model, |this, _: &PeekPhoto, window, cx| {
+            this.begin_photo_peek(window, cx);
+        }))
+        .on_action(model_listener(model, |this, _: &UndoPhotoMark, _, cx| {
+            this.replay_photo_edit(PhotoHistoryAction::Undo, cx);
+        }))
+        .on_action(model_listener(model, |this, _: &RedoPhotoMark, _, cx| {
+            this.replay_photo_edit(PhotoHistoryAction::Redo, cx);
+        }))
         .on_action(model_listener(model, WindowShell::new_window))
         .on_action(model_listener(model, WindowShell::open_file))
         .on_action(model_listener(model, WindowShell::open_folder))
@@ -738,4 +798,37 @@ pub(crate) fn app_menus(locale: UiLocale) -> Vec<Menu> {
     }
 
     menus
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::strings::actions::{action_search_keywords, action_title};
+    use super::*;
+
+    #[test]
+    fn catalog_actions_bind_and_supply_localized_titles_and_search_terms() {
+        for action in keymap::actions() {
+            let id = action.id;
+            let mut bindings = Vec::new();
+            push_action_binding(&mut bindings, id, "a", "Workspace");
+            assert_eq!(bindings.len(), 1, "{id}");
+            assert!(!action_search_keywords(id).is_empty(), "{id}");
+            for loc in [UiLocale::ZhHans, UiLocale::En] {
+                assert_ne!(action_title(loc, id), action_title(loc, ""), "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn size_bindings_select_the_corresponding_actions() {
+        for (id, expected) in [
+            ("ui_size_up", &UiSizeUp as &dyn Action),
+            ("ui_size_down", &UiSizeDown),
+            ("ui_size_reset", &UiSizeReset),
+        ] {
+            let mut bindings = Vec::new();
+            push_action_binding(&mut bindings, id, "a", "Workspace");
+            assert!(expected.partial_eq(bindings[0].action()), "{id}");
+        }
+    }
 }

@@ -2,10 +2,21 @@
 //! isolated by operating system.
 
 mod file_associations;
+mod photo;
+pub(crate) use photo::{PhotoPixels, decode_photo, forecast_bytes as photo_forecast_bytes};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SyntheticMouse {
+    Move,
+    Click,
+    DoubleClick,
+    RightClick,
+}
 
 pub(crate) use file_associations::{
     FileAssociationStatus, FileAssociationSupport, file_association_status,
@@ -18,25 +29,25 @@ pub(crate) use macos::{
     MediaKeyBridge, PinchMonitor, SleepPreventer, active_display_bounds, begin_window_drag,
     exit_fullscreen_unmaximized, is_cursor_inside_window, is_window_maximized,
     mark_app_menus_dirty, next_traffic_light_slot, prepare_set_window_bounds, set_always_on_top,
-    sync_app_menus, sync_fullscreen_shell, sync_traffic_lights, sync_window_appearance,
-    sync_window_aspect_lock, sync_window_icon, titlebar_double_click, toggle_fullscreen,
-    toggle_maximize,
+    sync_app_menus, sync_fullscreen_shell, sync_pin_hover, sync_traffic_lights,
+    sync_window_appearance, sync_window_aspect_lock, sync_window_icon, titlebar_double_click,
+    toggle_fullscreen, toggle_maximize,
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{snapshot_window, synth_mouse};
+pub(crate) use macos::{snapshot_window, synth_mouse, window_visibility};
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{
     MediaKeyBridge, PinchMonitor, SleepPreventer, active_display_bounds, begin_window_drag,
     exit_fullscreen_unmaximized, is_cursor_inside_window, is_window_maximized,
     mark_app_menus_dirty, next_traffic_light_slot, pipe, prepare_set_window_bounds,
-    set_always_on_top, sync_app_menus, sync_fullscreen_shell, sync_traffic_lights,
+    set_always_on_top, sync_app_menus, sync_fullscreen_shell, sync_pin_hover, sync_traffic_lights,
     sync_window_appearance, sync_window_aspect_lock, sync_window_icon, titlebar_double_click,
     toggle_fullscreen, toggle_maximize,
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[cfg(target_os = "windows")]
-pub(crate) use windows::{snapshot_window, synth_mouse};
+pub(crate) use windows::{snapshot_window, synth_mouse, window_visibility};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -52,6 +63,10 @@ pub(crate) struct NativeLightSlot {
     pub(crate) center_x: f32,
     pub(crate) center_y: f32,
     pub(crate) diameter: f32,
+    pub(crate) spacing: f32,
+    /// AppKit draws plain discs, not shaded ones, for apps linked against an SDK
+    /// older than macOS 26. Release builds currently are.
+    pub(crate) flat: bool,
 }
 
 pub(crate) const IS_MACOS: bool = cfg!(target_os = "macos");
@@ -64,12 +79,43 @@ pub(crate) const fn reveal_in_file_manager_label(locale: UiLocale) -> &'static s
     }
 }
 
+fn interactive_startup(test: bool, has: impl Fn(&str) -> bool) -> bool {
+    if test || has("CI") || has("IRIS_HEADLESS") || has("SSH_CONNECTION") {
+        return false;
+    }
+    #[cfg(any(test, debug_assertions, feature = "devtools"))]
+    if has("IRIS_CONTROL") && has("IRIS_TEST_VAULT") && has("IRIS_SETTINGS") {
+        return false;
+    }
+    true
+}
+
+/// A double-click launch has no visible stderr and GPUI is not yet initialized.
+/// Only pass the fixed localized message, never a path or an OS error.
+pub(crate) fn show_profile_error(message: &'static str) {
+    if !interactive_startup(cfg!(test), |key| std::env::var_os(key).is_some()) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    macos::show_profile_error(message);
+    #[cfg(target_os = "windows")]
+    windows::show_profile_error(message);
+}
+
 /// Clears only Iris's own OS-level recent documents / taskbar Jump List entries.
 ///
 /// - Windows: clears Iris's Automatic & Custom Jump List destinations scoped to the current
 ///   process / AppUserModelID without touching other applications' global Recent Documents.
 /// - macOS: clears `[[NSDocumentController sharedDocumentController] clearRecentDocuments:nil]`.
 pub(crate) fn clear_os_recent_documents() {
+    // A disposable devtools profile must not clear the user's OS recent list.
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    if std::env::var_os("IRIS_CONTROL").is_some()
+        && std::env::var_os("IRIS_TEST_VAULT").is_some()
+        && std::env::var_os("IRIS_SETTINGS").is_some()
+    {
+        return;
+    }
     #[cfg(target_os = "macos")]
     macos::clear_os_recent_documents();
     #[cfg(target_os = "windows")]
@@ -416,6 +462,23 @@ mod tests {
         ComInitAction, classify_com_init_hr, decode_remote_thumbnail, macos_cocoa_frame,
         render_image_from_bgra, step_sleep_preventer_refcount, win32_outer_rect_for_client,
     };
+
+    #[test]
+    fn profile_error_dialog_is_only_for_interactive_launches() {
+        assert!(!super::interactive_startup(true, |_| false));
+        let interactive =
+            |vars: &[&str]| super::interactive_startup(false, |key| vars.contains(&key));
+        assert!(interactive(&[]));
+        assert!(interactive(&["IRIS_SETTINGS"]));
+        assert!(!interactive(&["CI"]));
+        assert!(!interactive(&["IRIS_HEADLESS"]));
+        assert!(!interactive(&["SSH_CONNECTION"]));
+        assert!(!interactive(&[
+            "IRIS_CONTROL",
+            "IRIS_TEST_VAULT",
+            "IRIS_SETTINGS"
+        ]));
+    }
 
     #[test]
     fn com_init_hresult_classification_preserves_existing_apartment_refcount() {

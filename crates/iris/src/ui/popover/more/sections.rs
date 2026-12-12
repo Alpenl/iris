@@ -192,7 +192,7 @@ pub(super) fn build_overflow_nodes(
                 &mut nodes,
                 "ov-info".into(),
                 Some(Icon::Info),
-                crate::ui::strings::chrome::media_info_label(loc).into(),
+                m.info_label().into(),
                 m.key_hint("toggle_info"),
                 m.overlays.info_open,
                 PopoverAction::ToggleInfo,
@@ -218,32 +218,33 @@ pub(super) fn build_overflow_nodes(
                     );
                 }
             }
+            DockOverflowControl::PhotoZoom => push_menu(
+                &mut nodes,
+                "ov-photo-zoom".into(),
+                None,
+                loc.pick("缩放比例", "Photo Zoom").into(),
+                Some(m.photo_zoom_label(f64::from(window.scale_factor())).into()),
+                false,
+                PopoverAction::OpenPopover(PopoverKind::PhotoZoom),
+            ),
             DockOverflowControl::PhotoFit => push_menu(
                 &mut nodes,
                 "ov-fit".into(),
                 Some(Icon::Fit),
                 loc.pick("适应窗口", "Fit to Window").into(),
                 m.key_hint("fit_image"),
-                !m.active().image.zoomed(),
+                m.photo_fits_window(),
                 PopoverAction::FitImage,
             ),
-            DockOverflowControl::PhotoActualSize => {
-                let scale_factor = window.scale_factor() as f64;
-                let (viewport, media) = m.image_geometry();
-                let is_actual =
-                    (viewport[0] > 0. && state.video_size.0 > 0 && media[0] > 0. && media[1] > 0.)
-                        .then(|| m.active().image.pixel_scale(viewport, media, scale_factor))
-                        .is_some_and(|s| (s - 1.0).abs() < 0.02);
-                push_menu(
-                    &mut nodes,
-                    "ov-actual".into(),
-                    None,
-                    loc.pick("原始大小 (1:1)", "Actual Size (1:1)").into(),
-                    m.key_hint("toggle_image_size"),
-                    is_actual,
-                    PopoverAction::ToggleImageSize,
-                );
-            }
+            DockOverflowControl::PhotoActualSize => push_menu(
+                &mut nodes,
+                "ov-actual".into(),
+                None,
+                loc.pick("原始大小 (1:1)", "Actual Size (1:1)").into(),
+                m.key_hint("toggle_image_size"),
+                m.photo_at_actual_size(f64::from(window.scale_factor())),
+                PopoverAction::ToggleImageSize,
+            ),
             DockOverflowControl::PhotoRotateCw => push_menu(
                 &mut nodes,
                 "ov-rot".into(),
@@ -263,6 +264,9 @@ pub(super) fn build_overflow_nodes(
                 PopoverAction::ToggleHFlip,
             ),
             DockOverflowControl::PhotoFilmstrip => {
+                if !m.photo_filmstrip_available() {
+                    continue;
+                }
                 let on = m.settings().photo_filmstrip;
                 push_menu(
                     &mut nodes,

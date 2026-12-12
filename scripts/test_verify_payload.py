@@ -1,0 +1,114 @@
+"""Check native distribution verification without installing or mounting anything."""
+
+import hashlib
+import io
+from pathlib import Path
+import stat
+import sys
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "release"))
+import verify_payload as payload
+
+
+class VerifyPayload(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.zip = self.root / "Iris.zip"
+
+    def test_inno_must_match_portable_except_for_its_generated_uninstaller(self):
+        folder = self.root / "Iris"
+        folder.mkdir()
+        with zipfile.ZipFile(self.zip, "w") as z:
+            z.writestr("Iris/iris.exe", b"app")
+            z.writestr("Iris/mpv.dll", b"media")
+        for f, body in (("iris.exe", b"app"), ("mpv.dll", b"media"),
+                        ("unins000.exe", b"u"), ("unins000.dat", b"u")):
+            (folder / f).write_bytes(body)
+        payload.verify_installed(self.zip, folder, windows=True)
+        (folder / "unins000-other.exe").write_bytes(b"unexpected")
+        with self.assertRaisesRegex(ValueError, "extra=.*unins000-other.exe"):
+            payload.verify_installed(self.zip, folder, windows=True)
+        (folder / "unins000-other.exe").unlink()
+        (folder / "mpv.dll").write_bytes(b"other")
+        with self.assertRaisesRegex(ValueError, "changed=.*mpv.dll"):
+            payload.verify_installed(self.zip, folder, windows=True)
+        (folder / "mpv.dll").unlink()
+        with self.assertRaisesRegex(ValueError, "missing=.*mpv.dll"):
+            payload.verify_installed(self.zip, folder, windows=True)
+
+    def test_no_alias_or_traversal_or_links(self):
+        for name in ("Iris/../a", "Iris//a", "Iris/./a", "Iris\\a", "Iris/A", "Iris/file:stream", "Other/a"):
+            with self.subTest(name), zipfile.ZipFile(self.zip, "w") as z:
+                z.writestr("Iris/a", b"a")
+                z.writestr(name, b"x")
+            with zipfile.ZipFile(self.zip) as z, self.assertRaises(ValueError):
+                payload.zip_files(z, "Iris")
+        with zipfile.ZipFile(self.zip, "w") as z:
+            link = zipfile.ZipInfo("Iris/app")
+            link.external_attr = (stat.S_IFLNK | 0o777) << 16
+            z.writestr(link, b"/outside")
+        with zipfile.ZipFile(self.zip) as z, self.assertRaisesRegex(ValueError, "link"):
+            payload.zip_files(z, "Iris")
+
+    @unittest.skipIf(sys.platform == "win32", "Unix executable bits")
+    def test_mac_executable_mode_matches(self):
+        folder = self.root / "Iris.app"
+        binary = folder / "Contents/MacOS/iris"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"app")
+        binary.chmod(0o755)
+        with zipfile.ZipFile(self.zip, "w") as z:
+            z.write(binary, "Iris.app/Contents/MacOS/iris")
+            z.writestr("__MACOSX/._metadata", b"fork")
+        payload.verify_installed(self.zip, folder, windows=False)
+        binary.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "changed=.*MacOS/iris"):
+            payload.verify_installed(self.zip, folder, windows=False)
+
+    def test_disk_image_detaches_even_on_failed_validation(self):
+        with (patch.object(payload.subprocess, "run") as run,
+              patch.object(Path, "is_mount", return_value=True),
+              patch.object(payload, "verify_installed", side_effect=ValueError("bad payload"))):
+            with self.assertRaisesRegex(ValueError, "bad payload"):
+                payload.verify_dmg(self.root / "image.dmg", self.zip)
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual([cmd[1] for cmd in commands], ["verify", "attach", "detach"])
+        self.assertIn("-readonly", commands[1])
+        self.assertEqual(commands[1][-2], commands[-1][-1])
+
+    def test_sidecars_are_bound_to_both_package_and_checkout(self):
+        stem = "Iris-0.0.35-macos-arm64"
+        prefix = "Iris.app/Contents/Resources/compliance/"
+        media = self.root / f"{stem}.corresponding-source.tar.gz"
+        rust = self.root / f"{stem}.rust-corresponding-source.tar.gz"
+        app = self.root / f"{stem}.iris-corresponding-source.tar.gz"
+        media.write_bytes(b"media")
+        rust.write_bytes(b"rust")
+        with tarfile.open(app, "w:gz") as tar:
+            entry = tarfile.TarInfo("Cargo.toml")
+            entry.size = 4
+            tar.addfile(entry, io.BytesIO(b"iris"))
+        refs = "".join(f"{payload.sha256(p)}  {p.name}\n" for p in (media, rust, app))
+        expected = {"Cargo.toml": hashlib.sha256(b"iris").hexdigest()}
+        with zipfile.ZipFile(self.root / (stem + ".zip"), "w") as z:
+            z.writestr(prefix + "sources.lock.json", b"lock")
+            z.writestr(prefix + "CORRESPONDING-SOURCE.txt", refs)
+        payload.verify_sources(self.root, stem, expected, b"lock")
+        with self.assertRaisesRegex(ValueError, "media lock"):
+            payload.verify_sources(self.root, stem, expected, b"new")
+        with self.assertRaisesRegex(ValueError, "changed=.*Cargo.toml"):
+            payload.verify_sources(self.root, stem, {"Cargo.toml": "wrong"}, b"lock")
+        rust.write_bytes(b"else")
+        with self.assertRaisesRegex(ValueError, "changed=.*rust-corresponding"):
+            payload.verify_sources(self.root, stem, expected, b"lock")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -6,6 +6,8 @@ use iris_core::locale::UiLocale;
 use iris_core::preset::{PresetOrigin, WorkspacePreset};
 use iris_core::settings::{DockStyle, WindowFrame};
 
+use crate::theme::builtin_theme_id;
+
 pub(in crate::ui) const fn default_preset_name(loc: UiLocale) -> &'static str {
     loc.pick("默认工作区", "Default")
 }
@@ -318,11 +320,11 @@ pub(in crate::ui) fn preset_summary_tags(loc: UiLocale, preset: &WorkspacePreset
     let mut tags = Vec::new();
     if let Some(layout) = &preset.layout {
         if let Some(theme_id) = &layout.theme_id {
-            let label = match theme_id.as_str() {
+            let label = match builtin_theme_id(theme_id).unwrap_or(theme_id) {
                 "graphite" => loc.pick("石墨", "Graphite").to_owned(),
                 "oled" => "OLED".to_owned(),
-                "nord" => loc.pick("冰川", "Glacier").to_owned(),
-                "warm" => loc.pick("工作室", "Studio").to_owned(),
+                "glacier" => loc.pick("冰川", "Glacier").to_owned(),
+                "studio" => loc.pick("工作室", "Studio").to_owned(),
                 "daylight" => loc.pick("日光", "Daylight").to_owned(),
                 "paper" => loc.pick("纸张", "Paper").to_owned(),
                 id if id.starts_with("plugin:") => loc.pick("插件主题", "Plugin Theme").to_owned(),
@@ -548,6 +550,27 @@ mod tests {
         s.chars().any(|c| {
             ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3000}'..='\u{303F}').contains(&c)
         })
+    }
+
+    #[test]
+    fn every_builtin_theme_tag_is_labelled_under_both_host_and_api_ids() {
+        let tags = |id: &str| {
+            let mut preset = PresetManager::builtin_presets().remove(0);
+            preset.layout = Some(LayoutPatch {
+                theme_id: Some(id.into()),
+                ..Default::default()
+            });
+            preset_summary_tags(UiLocale::En, &preset)
+        };
+        for id in crate::theme::BUILTIN_THEMES
+            .iter()
+            .map(|t| t.id)
+            .chain(iris_api::BUILTIN_THEME_IDS.iter().copied())
+        {
+            assert_ne!(tags(id), [id], "{id} shows its raw ID");
+        }
+        assert_eq!(tags("nord"), tags("glacier"));
+        assert_eq!(tags("warm"), tags("studio"));
     }
 
     #[test]

@@ -1,8 +1,8 @@
 use super::super::{installation::Installed, services::Setup, storage::Storage};
 use iris_api::v2::ErrorCode;
 use iris_base::net::http_client::HttpCancel;
-use iris_core::fs_util;
 use iris_core::media_uri::{MediaUri, WEBDAV_PLUGIN_ID};
+use iris_core::{fs_util, profile_restore};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -516,12 +516,19 @@ fn remap_tsv_file(path: &Path, remapped: &BTreeMap<String, String>) -> Result<()
     }
     Ok(())
 }
-fn remap_persisted_webdav_references(
-    root: &Path,
-    remapped: &BTreeMap<String, String>,
-) -> Result<(), ErrorCode> {
-    let locations_path = root.join("locations.json");
-    if let Some(bytes) = read_bounded(&locations_path, 4 << 20)?
+fn remap_bookmarks(path: &Path, remapped: &BTreeMap<String, String>) -> Result<(), ErrorCode> {
+    // Take the restore lock before the read. Locking only the final save
+    // could replace a just-committed restore with an older bookmark list.
+    let _guard = profile_restore::lock(path).map_err(|_| ErrorCode::Backpressure)?;
+    if profile_restore::pending(path).map_err(|_| ErrorCode::IoError)? {
+        return Err(ErrorCode::Backpressure);
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        _ => return Err(ErrorCode::IoError),
+    }
+    if let Some(bytes) = read_bounded(path, 4 << 20)?
         && let Ok(mut locations) =
             serde_json::from_slice::<iris_core::bookmarks::LocationStore>(&bytes)
     {
@@ -533,11 +540,29 @@ fn remap_persisted_webdav_references(
             }
         }
         if changed {
-            locations
-                .save_to(&locations_path)
+            let next = locations
+                .to_persisted_json(None)
                 .map_err(|_| ErrorCode::IoError)?;
+            fs_util::atomic_write_private_checked(path, next, || {
+                if std::fs::symlink_metadata(path)?.is_file()
+                    && matches!(read_bounded(path, 4 << 20), Ok(Some(current)) if current == bytes)
+                {
+                    Ok(())
+                } else {
+                    Err(ErrorKind::InvalidData.into())
+                }
+            })
+            .map_err(|_| ErrorCode::IoError)?;
         }
     }
+    Ok(())
+}
+
+fn remap_persisted_webdav_references(
+    root: &Path,
+    remapped: &BTreeMap<String, String>,
+) -> Result<(), ErrorCode> {
+    remap_bookmarks(&root.join("locations.json"), remapped)?;
     let tsv_names = [
         "records.tsv",
         "uri_records.tsv",
@@ -593,4 +618,35 @@ fn remap_persisted_webdav_references(
         }
     }
     Ok(())
+}
+
+#[test]
+fn bookmark_migration_waits_for_restore_before_reading_the_collection() {
+    let dir = std::env::temp_dir().join(format!(
+        "iris-bookmark-restore-{}-{}",
+        std::process::id(),
+        super::super::instance::next_id().unwrap()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("locations.json");
+    let guard = profile_restore::lock(&path).unwrap();
+    let remap = BTreeMap::from([("old".to_owned(), "dav-1".to_owned())]);
+    // Even an empty mid-restore snapshot must not count as a completed migration.
+    assert_eq!(remap_bookmarks(&path, &remap), Err(ErrorCode::Backpressure));
+    let restored =
+        br#"{"bookmarks":[{"id":"restored","name":"Movies","uri":"webdav://old/Movies"}]}"#;
+    std::fs::write(&path, restored).unwrap();
+    let journal = profile_restore::journal_path(&path);
+    std::fs::write(&journal, b"pending").unwrap();
+    drop(guard);
+    assert_eq!(remap_bookmarks(&path, &remap), Err(ErrorCode::Backpressure));
+    assert_eq!(std::fs::read(&path).unwrap(), restored);
+    std::fs::remove_file(&journal).unwrap();
+    remap_bookmarks(&path, &remap).unwrap();
+    let bookmarks = iris_core::bookmarks::LocationStore::load_from(&path).bookmarks;
+    assert_eq!(bookmarks[0].id, "restored");
+    assert!(
+        matches!(&bookmarks[0].uri, MediaUri::Plugin { source_id, .. } if source_id == "dav-1")
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }

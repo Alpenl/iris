@@ -146,8 +146,6 @@ fn privacy_mode_section(
     .on_click(model_listener(model, |this, _, _, cx| {
         if this.confirm_destructive("clear-recent", cx) {
             this.clear_recent_and_os_history(cx);
-            let cur = this.ui_locale();
-            this.show_toast(s_str::cleared_recent_and_taskbar_toast(cur), cx);
         }
     }));
 
@@ -175,12 +173,15 @@ fn privacy_mode_section(
 fn reveal_path_row(
     btn_id: &'static str,
     title: &'static str,
-    display_path: String,
     target: Option<PathBuf>,
     loc: UiLocale,
     t: ThemeTokens,
     cx: &App,
-) -> AnyElement {
+) -> Div {
+    let display_path = target
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| s_str::unknown_value(loc).into());
     let mono = ThemeFonts::of(cx).mono;
     vstack(4.)
         .w_full()
@@ -220,7 +221,6 @@ fn reveal_path_row(
                     .text_color(t.text_faint),
             ),
         )
-        .into_any_element()
 }
 
 /// Two-click destructive button: the first click arms it, the second confirms.
@@ -248,23 +248,37 @@ fn data_section(
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
-    let cfg_path = settings_path();
-    let cfg_text = cfg_path
-        .as_ref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| s_str::unknown_value(loc).into());
     let log_files = [
         (
             "reveal-log",
             s_str::runtime_log_title(loc),
             logging::log_path(),
+            logging::log_write_status(),
         ),
         (
             "reveal-events-log",
             s_str::events_log_title(loc),
             logging::events_log_path(),
+            logging::events_log_write_status(),
         ),
     ];
+
+    let log_rows = log_files
+        .into_iter()
+        .filter_map(|(id, title, path, status)| {
+            let path = path?;
+            let row = reveal_path_row(id, title, Some(path), loc, t, cx);
+            let notice = s_str::log_write_notice(loc, status);
+            Some(row.when_some(notice, |row, message| {
+                let active = status.is_none_or(|s| s.last_write_failed);
+                row.child(
+                    div()
+                        .text_size(t.text_xs)
+                        .text_color(if active { t.danger } else { t.text_faint })
+                        .child(message),
+                )
+            }))
+        });
 
     let prune_missing = confirm_button(
         "prune-missing-btn",
@@ -297,8 +311,6 @@ fn data_section(
     .on_click(model_listener(model, |this, _, _, cx| {
         if this.confirm_destructive("clear-recent", cx) {
             this.clear_recent_and_os_history(cx);
-            let cur = this.ui_locale();
-            this.show_toast(s_str::cleared_recent_and_taskbar_toast(cur), cx);
         }
     }));
     let clear_progress = confirm_button(
@@ -335,17 +347,12 @@ fn data_section(
                 .child(reveal_path_row(
                     "reveal-cfg",
                     s_str::config_dir_title(loc),
-                    cfg_text,
-                    cfg_path,
+                    settings_path(),
                     loc,
                     t,
                     cx,
                 ))
-                .children(log_files.into_iter().filter_map(|(id, title, path)| {
-                    path.map(|p| {
-                        reveal_path_row(id, title, p.display().to_string(), Some(p), loc, t, cx)
-                    })
-                })),
+                .children(log_rows),
         )
         .child(
             vstack(10.)

@@ -6,6 +6,73 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [Unreleased]
+
+### Photos
+
+- Browse photos with the arrow keys, filmstrip or slideshow without jumping into videos. Use Page Up and Page Down to include other media. A slideshow fits each photo to the window and waits while you zoom in.
+- Double-click a detail to see it at 1:1 under the pointer. Click the zoom percentage to pick a scale, or right-click it to fit the photo. The selected scale survives window and sidebar changes.
+- Zoom uses the original pixel dimensions, even for tiny icons and tall panoramas. Photo details flag a reduced preview when the image exceeds the texture limit.
+- Press I for dimensions, camera and exposure details where available. Set stars and a color label without changing the original file.
+- Rate photos with 1–5 or clear the rating with X. The filmstrip shows saved ratings and color labels. In mpv Classic, use Cmd or Ctrl with the number keys.
+- You can move to the next photo immediately after rating a local file. Privacy mode hides personal photo marks and blocks edits.
+- When paging quickly through large local photos, the filmstrip follows your selection and skips intermediate loads. Each slideshow interval starts when the photo is ready, even after a manual turn.
+- Flipping a mirrored photo back to its original orientation now preserves all four corners through further rotations. Photo details no longer use file modification time as capture time.
+- Filter a local selection by rating and color, optionally advance after a saved rating, and undo or redo individual changes. An edit already observed in another window can no longer be overwritten by stale undo history.
+- Press C to compare neighboring photos from the same folder with linked zoom and pan. Hold Z to inspect a detail or press K to keep the view across turns.
+- The zoom menu offers experimental native photo viewing with directional prefetch and larger decodes when zooming. Normal playback still uses mpv. The inspector shows lens and exposure information when present.
+- Reject empty files, plain text disguised as a photo and identifiable truncated JPEGs before replacing the displayed photo.
+
+### Playback and backups
+
+- Set intro and outro lengths for local videos in the same folder under Settings → Playback → Video ([#250](https://github.com/Alpenl/iris/issues/250)). You can rewind into the intro or seek into the credits. The rules stay in your profile and are inactive in privacy mode.
+- If Iris quits during a backup import, the next launch attempts to restore the original settings, shortcuts, bookmarks and presets before using them. If recovery cannot safely finish, Iris preserves the files and explains why startup stopped.
+
+### Development and release checks
+
+- Compare the installed Windows and macOS payloads with their ZIPs. Before publishing, exercise the previous updater against the signed candidate. A retry checks existing assets before filling any verified gaps.
+- Use `scripts/dev.py` to inspect prerequisites, run relevant checks, reproduce playback tests, compare performance runs and review which acceptance checks still lack evidence.
+- Run `scripts/dev.py test photo` for focused Rust tests. Use `report --require-photo` to check a desktop photo run against the current build.
+- Run `scripts/dev.py test photo --desktop` on an isolated desktop to check the active window, original-size detail and two-window culling. Add a generated image corpus with `--matrix`.
+- Compare photo runs with `bench photo` and `compare --photo`. Export verified results with `report --bundle` and check archive integrity with `verify-bundle`.
+- Check available build space with `scripts/dev.py disk` and preview unused incremental caches with `scripts/dev.py clean`.
+
+### Fixed
+
+- On macOS, the always-on-top button now matches the three native window buttons in size, position and shading. A pinned window keeps the pin symbol visible instead of drawing a ring.
+- On Windows, the always-on-top button now matches the minimize, maximize and close buttons in size, hover and inactive dimming, in both standard and frameless windows. A pinned window shows a filled pin instead of an accent-colored box or underline.
+- Plugin presets that set `theme` to `nord` or `warm` now show the Glacier and Studio themes instead of Graphite. Settings and the command palette mark the matching theme as active.
+
+## [v0.0.35] — 2026-12-12
+
+### Queues and privacy
+
+- Queues and local playlists now support up to 10,000 items and 8 MiB. Iris warns when changes cannot be saved.
+- Saving the shared queue preserves edits and Play Next insertions from other windows.
+- Leaving privacy mode restores the previous queue. Folder scans, playback progress and pending history edits respect privacy changes across windows. Old preview jobs can no longer bring back cleared images.
+
+### Settings, backups and updates
+
+- Iris protects settings it cannot safely rewrite, offers a retry after a failed save and warns when a privacy change applies only to the current session. Settings also shows when log writes fail or recover.
+- If a backup import fails, Iris restores the original files and identifies any sections it could not recover. Iris asks for confirmation before recovering supported sections of v0.0.11 backups and keeps your current custom presets.
+- On macOS, the updater restores the previous app if installation fails or macOS rejects the new app at launch.
+
+### Playback and windows
+
+- Media details and the close button stay below the top controls on hover ([#245](https://github.com/Alpenl/iris/issues/245)). The bottom controls now fit at larger interface sizes. Frameless windows show the sidebar hint only when the sidebar is hidden.
+- On macOS, the blue always-on-top button sits beside the three native window buttons. All four reveal their symbols together in standard and frameless windows.
+- Plugin media streams continue reading after short HTTP 206 responses. Unavailable recent items now offer plugin setup and removal actions.
+- Switching media clears old playback errors and favorite notifications. Iris reports the correct dimensions on load. Rotation and mirroring skip audio and empty windows and preserve the previous orientation if the player rejects the command.
+- Iris frees preview textures as they leave the cache and avoids duplicate cleanup of plugin SVG images. The command palette finds interface sizes and runs the correct sidebar commands.
+
+### Development and release checks
+
+- Local checks and CI share one set of file selection rules. CI discovers Python tests and reports which ignored Rust tests ran and which still need manual verification.
+- Plugin checks reject empty test runs and compare the plugins loaded by Iris with the published content digests. GitHub Releases and signed update manifests now share the same changelog entry.
+- Fixed reentrant input dispatch in devtools, improved window size and inspector checks, and recorded clean shutdowns before macOS exits.
+
+---
+
 ## [v0.0.34] — 2026-12-12
 
 ### Added

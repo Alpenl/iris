@@ -253,6 +253,7 @@ pub struct BackendDiagnostics {
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone, PartialEq))]
 pub enum SessionEvent {
     Seek,
     CommandReply {
@@ -291,6 +292,9 @@ pub enum SessionEvent {
     /// The output device list changed (hotplug), or its initial value on startup.
     AudioDevices(Vec<AudioDevice>),
     Loaded,
+    /// Backend barrier after initial buffering or a seek. Only the first
+    /// restart of a local photo becomes a public load notification.
+    PlaybackRestart,
     Reconfigured,
     QueueOverflow,
     Error(i32),
@@ -298,6 +302,7 @@ pub enum SessionEvent {
 
 /// Event metadata retained from mpv's ordered event stream.
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone, PartialEq))]
 pub struct SessionUpdate {
     pub(super) playlist_entry_id: Option<i64>,
     pub(super) event: SessionEvent,

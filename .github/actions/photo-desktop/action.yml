@@ -1,0 +1,55 @@
+name: Iris photo desktop checks
+description: Sample the display on disposable hosted desktops and retain only redacted receipts.
+runs:
+  using: composite
+  steps:
+    - name: Identify missing desktop hardware independently of the application
+      id: graphics
+      shell: bash
+      run: python -B .github/actions/photo-desktop/probe.py
+    - name: Create the portable orientation, colour and recovery corpus
+      if: ${{ steps.graphics.outputs.available == 'true' && runner.os == 'Windows' }}
+      shell: bash
+      run: |
+        python -m pip --disable-pip-version-check install --only-binary=:all: --no-deps --require-hashes -r .github/actions/photo-desktop/requirements-windows.txt
+        python -B scripts/photo_matrix.py generate --portable target/photo-cases
+    # The plugin step already built this exact debug executable. A manual
+    # desktop run must not change it or grant GUI credit to a headless run.
+    - name: Check native photos, original-size pixels and two-window culling
+      id: photo_windows
+      env:
+        PYTHONUTF8: '1'
+      if: ${{ !cancelled() && steps.graphics.outputs.available == 'true' }}
+      shell: bash
+      run: |
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          python -B scripts/dev.py test photo --desktop --allow-desktop-capture --matrix target/photo-cases
+        else
+          python -B scripts/dev.py test photo --desktop
+        fi
+    - name: Report real desktop coverage and failures
+      if: ${{ !cancelled() && (steps.photo_windows.outcome == 'success' || steps.photo_windows.outcome == 'failure') }}
+      env:
+        IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}/verified-official-plugins
+        IRIS_V2_PREBUILT_FIXTURES: ${{ runner.temp }}/v2-wasm-fixtures
+      shell: bash
+      run: |
+        required=(--require-pipeline --require-detail --require-culling)
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          required+=(--require-matrix)
+        fi
+        python -B scripts/dev.py report "${required[@]}" --github-summary --format json --output target/v2-ci/photo-desktop.json
+    - name: Preserve desktop receipts without uploading screenshots or logs
+      if: ${{ !cancelled() && steps.graphics.outcome == 'success' }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: iris-photo-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: |
+          target/v2-ci/photo-desktop-environment.json
+          target/v2-contracts/photo-culling*.json
+          target/v2-contracts/photo-pipeline*.json
+          target/v2-contracts/photo-detail*.json
+          target/v2-contracts/photo-matrix*.json
+          target/v2-ci/photo-desktop.json
+        if-no-files-found: error
+        retention-days: 7

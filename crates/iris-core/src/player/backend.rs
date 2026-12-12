@@ -338,6 +338,9 @@ impl Session {
     }
 
     pub fn transform(&mut self, zoom: f64, pan: [f64; 2]) -> Result<()> {
+        if self.is_native_photo() {
+            return Ok(());
+        }
         self.mpv.set_property_f64_async("video-zoom", zoom)?;
         self.mpv.set_property_f64_async("video-pan-x", pan[0])?;
         self.mpv.set_property_f64_async("video-pan-y", pan[1])?;
@@ -359,6 +362,39 @@ impl Session {
                 .command_async(&["set", "sub-margin-y-offset", &offset.round().to_string()])
         {
             log::error!("subtitle safe area: {e}");
+        }
+    }
+
+    /// Change presentation without treating the displayed photograph as a
+    /// newly selected file. A failed native probe must leave mpv untouched.
+    pub fn switch_photo_backend(&mut self, prepared: super::Prepared) -> Result<()> {
+        if self.kind() != Some(Kind::Photo)
+            || prepared.kind != Some(Kind::Photo)
+            || prepared.target().is_none()
+            || prepared.target() != self.current()
+            || self.is_native_photo() == prepared.native_photo
+            || self.enhancements.monitor_lut.is_some()
+        {
+            return Err(PlayerActionError::NoVisualMedia.into());
+        }
+        let private = self.machine.private_identity();
+        let (h, v) = (self.machine.state.hflip, self.machine.state.vflip);
+        let rotation = self.visual.extra_rotate;
+        self.open(prepared, 0.)?;
+        self.machine.set_private_identity(private);
+        self.restore_user_orientation(h, v, rotation);
+        Ok(())
+    }
+
+    // Photo filters are file-local. Loaded restores them after StartFile.
+    fn restore_user_orientation(&mut self, h: bool, v: bool, rotate: u16) {
+        self.machine.state.hflip = h;
+        self.machine.state.vflip = v;
+        self.visual.extra_rotate = rotate;
+        if !self.is_native_photo() && !self.uses_filter_orientation() && rotate != 0 {
+            let _ = self
+                .mpv
+                .command_async(&["set", "video-rotate", &rotate.to_string()]);
         }
     }
 
@@ -389,6 +425,19 @@ impl Session {
 
     pub fn display_size(&self) -> (i64, i64) {
         let (w, h) = self.machine.state.video_size;
+        // mpv reports the post-filter size. The texture ceiling on oversized
+        // photos must not redefine 1:1. Still wait for this load's first frame.
+        if w > 0
+            && h > 0
+            && let Some((width, height)) = self
+                .machine
+                .photo_meta()
+                .and_then(|photo| photo.display_dimensions(self.visual.extra_rotate))
+            && width > 0
+            && height > 0
+        {
+            return (i64::from(width), i64::from(height));
+        }
         // The HEIF format filter writes rotation metadata, leaving the frame axes unchanged.
         if self.display_axes_swapped() {
             (h, w)
@@ -415,7 +464,8 @@ impl Session {
     /// This is a CPU preview transform; color-managed output is a separate stage.
     pub fn set_monitor_lut(&mut self, lut: Option<Arc<dyn MonitorLutFilter>>) -> Result<()> {
         if lut.is_some()
-            && (!self.machine.state.loaded
+            && (self.is_native_photo()
+                || !self.machine.state.loaded
                 || !matches!(self.kind(), Some(Kind::Photo | Kind::Video)))
         {
             return Err(PlayerActionError::NoVisualMedia.into());
@@ -499,6 +549,9 @@ impl Session {
         zoom: f64,
         pan: [f64; 2],
     ) {
+        if self.is_native_photo() {
+            return;
+        }
         if self.kind() != Some(Kind::Photo) {
             let has_path = self
                 .mpv
@@ -656,9 +709,7 @@ impl Session {
             return;
         }
         self.machine.set_private_identity(private_identity);
-        self.machine.state.hflip = hflip;
-        self.machine.state.vflip = vflip;
-        self.visual.extra_rotate = extra_rotate;
+        self.restore_user_orientation(hflip, vflip, extra_rotate);
         self.enhancements.monitor_lut = monitor_lut;
         if let MediaSourceState::Opening {
             reattach_on_load, ..
@@ -678,11 +729,6 @@ impl Session {
             && (hflip || vflip || self.enhancements.monitor_lut.is_some())
         {
             let _ = self.apply_vf_filters();
-        }
-        if !self.uses_filter_orientation() && extra_rotate != 0 {
-            let _ = self
-                .mpv
-                .command_async(&["set", "video-rotate", &extra_rotate.to_string()]);
         }
         if aspect != AspectMode::Original {
             let _ = self.execute(Command::SetAspect(aspect));

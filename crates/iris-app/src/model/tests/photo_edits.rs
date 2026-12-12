@@ -1,0 +1,642 @@
+use super::*;
+use crate::{
+    HostAnnotationCompletion, PendingHostAnnotation,
+    PhotoHistoryAction::{Redo, Undo},
+};
+use crate::{PhotoColorFilter as Color, PhotoFilter, PhotoRatingFilter as Rating};
+use iris_core::{catalog::LocalDirectory, library::entry_from_path, store::AnnotationSnapshot};
+
+type App = AppModel<MockAppSession>;
+
+fn album(dir: &TempAppDir) -> App {
+    let (mut app, _, _, video) = build_test_app_model(dir, Rc::default());
+    let [a, b, c] = ["a.jpg", "b.jpg", "c.jpg"].map(|name| dir.join(name));
+    let current = MediaUri::Local(a.clone());
+    std::fs::write(&a, b"unchanged").unwrap();
+    app.playback.session_mut().kind = Some(Kind::Photo);
+    app.playback.session_mut().local_path = Some(a.clone());
+    app.playback.session_mut().state.loaded = true;
+    app.catalog.set_local_directory(
+        LocalDirectory {
+            folder: Some(dir.path.clone()),
+            entries: [a.clone(), b, c, video]
+                .into_iter()
+                .map(|path| entry_from_path(path).unwrap())
+                .collect(),
+            subfolders: vec![],
+        },
+        &app.plugins,
+        Some(&current),
+        Some(&a),
+    );
+    app
+}
+
+fn run(job: PendingHostAnnotation) -> Result<AnnotationSnapshot, ErrorCode> {
+    let (target, uri, edit, cancel, job) = job;
+    job.run(&target, &uri, edit.as_ref(), &cancel).0
+}
+
+fn save(app: &mut App, edit: AnnotationEdit) -> HostAnnotationCompletion {
+    let job = app.begin_host_annotation(Some(edit)).unwrap().unwrap();
+    let snapshot = run(job).unwrap();
+    app.finish_host_annotation(true, Ok(snapshot))
+}
+
+fn rate(app: &mut App, rating: u8) -> HostAnnotationCompletion {
+    save(app, AnnotationEdit::Rating { rating })
+}
+
+fn label(app: &mut App, color: Option<ColorLabel>) -> HostAnnotationCompletion {
+    save(app, AnnotationEdit::Color { color })
+}
+
+fn replay(app: &mut App, action: crate::PhotoHistoryAction) {
+    let job = app.begin_photo_history(action).unwrap().unwrap();
+    let snapshot = run(job).unwrap();
+    let done = app.finish_host_annotation(true, Ok(snapshot));
+    assert!(done.shared.is_some());
+    assert!(done.advance.is_none());
+}
+
+fn destination(action: Option<StepAction>) -> Option<MediaUri> {
+    action.map(|step| match step {
+        StepAction::OpenMediaUri { uri, .. } => uri,
+        other => panic!("expected a photo, got {other:?}"),
+    })
+}
+
+#[test]
+fn photo_history_keeps_the_original_uri_and_only_committed_changes() {
+    let dir = TempAppDir::new("photo-history");
+    let mut app = album(&dir);
+    let a = MediaUri::Local(dir.join("a.jpg"));
+    let b = MediaUri::Local(dir.join("b.jpg"));
+    assert!(!app.photo_auto_advance());
+    assert!(rate(&mut app, 4).advance.is_none());
+    rate(&mut app, 4); // a no-op has no history entry
+    label(&mut app, Some(ColorLabel::Green));
+    app.playback.session_mut().local_path = Some(dir.join("b.jpg"));
+    app.rebuild_directory_rows();
+    app.set_photo_auto_advance(true);
+    replay(&mut app, Undo);
+    let mark = app.catalog.store().annotations(&a).unwrap();
+    assert_eq!((mark.rating, mark.color), (4, None));
+    replay(&mut app, Undo);
+    assert!(!app.can_replay_photo_edit(Undo));
+    assert!(app.catalog.store().annotations(&a).is_none());
+    replay(&mut app, Redo);
+    assert!(app.can_replay_photo_edit(Redo));
+    let job = app
+        .begin_host_annotation(Some(AnnotationEdit::Rating { rating: 5 }))
+        .unwrap()
+        .unwrap();
+    assert!(app.begin_photo_history(Redo).unwrap().is_none());
+    job.3.cancel();
+    assert!(app.finish_host_annotation(true, run(job)).advance.is_none());
+    assert!(app.can_replay_photo_edit(Redo));
+    replay(&mut app, Redo);
+    let mark = app.catalog.store().annotations(&a).unwrap();
+    assert_eq!((mark.rating, mark.color), (4, Some(ColorLabel::Green)));
+    assert!(app.catalog.store().annotations(&b).is_none());
+    replay(&mut app, Undo);
+    label(&mut app, Some(ColorLabel::Blue));
+    assert!(!app.can_replay_photo_edit(Redo));
+    assert_eq!(std::fs::read(dir.join("a.jpg")).unwrap(), b"unchanged");
+}
+
+#[test]
+fn photo_auto_advance_requires_success_and_the_same_selection_generation() {
+    let dir = TempAppDir::new("photo-auto");
+    let mut app = album(&dir);
+    app.set_photo_auto_advance(true);
+    assert_eq!(
+        destination(rate(&mut app, 5).advance),
+        Some(MediaUri::Local(dir.join("b.jpg")))
+    );
+    assert!(label(&mut app, Some(ColorLabel::Red)).advance.is_none());
+    assert!(rate(&mut app, 0).advance.is_none());
+    let job = app
+        .begin_host_annotation(Some(AnnotationEdit::Rating { rating: 2 }))
+        .unwrap()
+        .unwrap();
+    app.begin_local_open(Some(dir.join("b.jpg")));
+    app.cancel_in_flight_media_loads();
+    let snapshot = run(job).unwrap();
+    assert!(
+        app.finish_host_annotation(true, Ok(snapshot))
+            .advance
+            .is_none()
+    );
+    let job = app
+        .begin_host_annotation(Some(AnnotationEdit::Rating { rating: 3 }))
+        .unwrap()
+        .unwrap();
+    std::fs::write(dir.join("store/annotations.json"), b"bad input").unwrap();
+    let error = run(job);
+    assert!(error.is_err());
+    let failed = app.finish_host_annotation(true, error);
+    assert!(failed.advance.is_none() && failed.shared.is_none());
+    assert_eq!(
+        std::fs::read(dir.join("store/annotations.json")).unwrap(),
+        b"bad input"
+    );
+}
+
+#[test]
+fn photo_auto_advance_cannot_retarget_a_slow_save_to_a_new_selection() {
+    for changed in ["search", "category", "sort", "queue", "peer"] {
+        let dir = TempAppDir::new("photo-auto-retarget");
+        let mut app = album(&dir);
+        if changed == "queue" {
+            for name in ["a.jpg", "b.jpg", "c.jpg"] {
+                let item = QueueItem::new(MediaUri::Local(dir.join(name)), name, Kind::Photo);
+                assert!(app.push_queue_item(item));
+            }
+            app.set_queue_order(QueueOrder::Sequential);
+        }
+        filter(&mut app, Rating::Unrated, Color::Any);
+        app.set_photo_auto_advance(true);
+        assert_eq!(
+            destination(app.photo_step_target(1)),
+            Some(MediaUri::Local(dir.join("b.jpg")))
+        );
+        let job = app
+            .begin_host_annotation(Some(AnnotationEdit::Rating { rating: 4 }))
+            .unwrap()
+            .unwrap();
+        match changed {
+            "search" => app.set_search_query("c.jpg".into()),
+            "category" => app.set_filter(iris_core::catalog::MediaFilter::Photo),
+            "sort" => {
+                app.cycle_sort();
+            }
+            "queue" => assert!(app.move_queue_item(2, 1)),
+            "peer" => {
+                let mut peer = album(&dir);
+                show(&mut peer, &dir.join("b.jpg"));
+                assert!(app.accept_shared_photo_annotations(rate(&mut peer, 3).shared.unwrap()));
+            }
+            _ => unreachable!(),
+        }
+        let done = app.finish_host_annotation(true, run(job));
+        assert!(done.advance.is_none(), "{changed}");
+        assert!(done.shared.is_some() && app.can_replay_photo_edit(Undo));
+        let a = MediaUri::Local(dir.join("a.jpg"));
+        assert_eq!(app.catalog.store().annotations(&a).unwrap().rating, 4);
+    }
+}
+
+#[test]
+fn photo_history_does_not_reappear_after_an_in_flight_privacy_transition() {
+    let dir = TempAppDir::new("photo-private-history");
+    let mut app = album(&dir);
+    let peer = rate(&mut app, 1).shared.unwrap();
+    app.set_photo_auto_advance(true);
+    let job = app
+        .begin_host_annotation(Some(AnnotationEdit::Rating { rating: 4 }))
+        .unwrap()
+        .unwrap();
+    let already_published = run(job).unwrap();
+    app.set_privacy_mode(true);
+    assert!(!app.accept_shared_photo_annotations(peer));
+    assert!(app.begin_photo_history(Undo).unwrap().is_none());
+    app.set_privacy_mode(false);
+    let done = app.finish_host_annotation(true, Ok(already_published));
+    assert!(done.shared.is_none() && done.advance.is_none());
+    assert!(!app.photo_auto_advance());
+    assert!(!app.can_replay_photo_edit(Undo));
+    assert!(!app.can_replay_photo_edit(Redo));
+    assert_eq!(
+        app.catalog
+            .store()
+            .annotations(&MediaUri::Local(dir.join("a.jpg")))
+            .unwrap()
+            .rating,
+        1
+    );
+}
+
+#[test]
+fn photo_history_keeps_both_sides_of_a_conflicting_rating_and_rejects_busy_edits() {
+    let dir = TempAppDir::new("photo-mixed-conflict");
+    let mut app = album(&dir);
+    let a = MediaUri::Local(dir.join("a.jpg"));
+    label(&mut app, Some(ColorLabel::Red));
+    let job = app
+        .begin_host_annotation(Some(AnnotationEdit::Rating { rating: 4 }))
+        .unwrap()
+        .unwrap();
+    assert!(
+        app.begin_host_annotation(Some(AnnotationEdit::Color {
+            color: Some(ColorLabel::Green)
+        }))
+        .is_err()
+    );
+    assert!(app.begin_photo_history(Undo).unwrap().is_none());
+    assert!(app.finish_host_annotation(true, run(job)).shared.is_some());
+    let mark = app.catalog.store().annotations(&a).unwrap();
+    assert_eq!((mark.rating, mark.color), (4, Some(ColorLabel::Red)));
+    label(&mut app, Some(ColorLabel::Blue));
+    replay(&mut app, Undo);
+
+    let mut peer = album(&dir);
+    let newer = rate(&mut peer, 2).shared.unwrap();
+    let job = app.begin_photo_history(Undo).unwrap().unwrap();
+    let conflict = run(job);
+    assert!(matches!(conflict, Err(ErrorCode::StaleHandle)));
+    assert!(app.finish_host_annotation(true, conflict).refresh);
+    assert!(app.accept_shared_photo_annotations(newer));
+    assert!(app.can_replay_photo_edit(Undo) && app.can_replay_photo_edit(Redo));
+    replay(&mut app, Undo);
+    let mark = app.catalog.store().annotations(&a).unwrap();
+    assert_eq!((mark.rating, mark.color), (2, None));
+    assert!(!app.can_replay_photo_edit(Undo));
+    replay(&mut app, Redo);
+    replay(&mut app, Redo);
+    let mark = app.catalog.store().annotations(&a).unwrap();
+    assert_eq!((mark.rating, mark.color), (2, Some(ColorLabel::Blue)));
+    assert!(!app.can_replay_photo_edit(Redo));
+}
+
+#[test]
+fn two_windows_share_marks_but_conflicts_never_overwrite_or_copy_history() {
+    let dir = TempAppDir::new("photo-two-windows");
+    let mut app = album(&dir);
+    let mut peer = album(&dir);
+    let original = rate(&mut app, 3).shared.unwrap();
+    let other = TempAppDir::new("photo-other-profile");
+    assert!(!album(&other).accept_shared_photo_annotations(original.clone()));
+    assert!(peer.accept_shared_photo_annotations(original.clone()));
+    assert!(!peer.can_replay_photo_edit(Undo));
+    let color = label(&mut peer, Some(ColorLabel::Red)).shared.unwrap();
+    assert!(app.accept_shared_photo_annotations(color));
+    let a = MediaUri::Local(dir.join("a.jpg"));
+    let pending = app.begin_photo_history(Undo).unwrap().unwrap();
+    let newer = rate(&mut peer, 5).shared.unwrap();
+    let result = run(pending);
+    assert!(matches!(result, Err(ErrorCode::StaleHandle)));
+    let done = app.finish_host_annotation(true, result);
+    assert!(done.refresh && done.shared.is_none());
+    assert!(!app.can_replay_photo_edit(Undo));
+    assert!(app.accept_shared_photo_annotations(newer));
+    app.accept_shared_photo_annotations(original);
+    let mark = app.catalog.store().annotations(&a).unwrap();
+    assert_eq!((mark.rating, mark.color), (5, Some(ColorLabel::Red)));
+    let disk = Store::load_from_dir(&dir.join("store"));
+    assert_eq!(disk.annotations(&a).unwrap(), mark);
+}
+
+#[test]
+fn photo_history_remembers_a_peer_rating_round_trip_without_losing_fresh_edits() {
+    let dir = TempAppDir::new("photo-peer-round-trip");
+    let mut app = album(&dir);
+    let a = MediaUri::Local(dir.join("a.jpg"));
+    let b = MediaUri::Local(dir.join("b.jpg"));
+    show(&mut app, &dir.join("b.jpg"));
+    rate(&mut app, 2);
+    show(&mut app, &dir.join("a.jpg"));
+    rate(&mut app, 3);
+    label(&mut app, Some(ColorLabel::Red));
+    let mut peer = album(&dir);
+    for rating in [5, 3] {
+        assert!(app.accept_shared_photo_annotations(rate(&mut peer, rating).shared.unwrap()));
+    }
+    replay(&mut app, Undo); // independent color
+    rate(&mut app, 4);
+    replay(&mut app, Undo); // new rating based on the peer's 3
+    assert!(app.begin_photo_history(Undo).is_err());
+    let disk = Store::load_from_dir(&dir.join("store"));
+    let mark = disk.annotations(&a).unwrap();
+    assert_eq!((mark.rating, mark.color), (3, None));
+    assert_eq!(disk.annotations(&b).unwrap().rating, 2);
+    replay(&mut app, Redo);
+    assert_eq!(app.catalog.store().annotations(&a).unwrap().rating, 4);
+    replay(&mut app, Undo);
+    replay(&mut app, Undo);
+    assert!(app.catalog.store().annotations(&b).is_none());
+}
+
+#[test]
+fn photo_redo_rejects_a_color_round_trip_seen_through_a_read_or_disk_refresh() {
+    for host_read in [false, true] {
+        let dir = TempAppDir::new("photo-peer-color");
+        let mut app = album(&dir);
+        label(&mut app, Some(ColorLabel::Green));
+        replay(&mut app, Undo);
+        let mut peer = album(&dir);
+        label(&mut peer, Some(ColorLabel::Blue));
+        if host_read {
+            let snapshot = run(app.begin_host_annotation(None).unwrap().unwrap());
+            assert!(
+                app.finish_host_annotation(false, snapshot)
+                    .outcome
+                    .domain
+                    .annotations_changed
+            );
+        } else {
+            app.refresh_shared_stores();
+        }
+        assert!(app.accept_shared_photo_annotations(label(&mut peer, None).shared.unwrap()));
+        assert!(app.begin_photo_history(Redo).is_err());
+        assert!(!app.can_replay_photo_edit(Redo));
+        let a = MediaUri::Local(dir.join("a.jpg"));
+        assert!(
+            Store::load_from_dir(&dir.join("store"))
+                .annotations(&a)
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn photo_history_cancels_a_queued_undo_even_if_the_peer_temporarily_set_its_target() {
+    for intermediate in [5, 0] {
+        let dir = TempAppDir::new("photo-queued-undo");
+        let mut app = album(&dir);
+        rate(&mut app, 3);
+        let job = app.begin_photo_history(Undo).unwrap().unwrap();
+        let mut peer = album(&dir);
+        for rating in [intermediate, 3] {
+            assert!(app.accept_shared_photo_annotations(rate(&mut peer, rating).shared.unwrap()));
+        }
+        assert!(job.3.is_cancelled());
+        let result = run(job);
+        assert!(matches!(result, Err(ErrorCode::Cancelled)));
+        let done = app.finish_host_annotation(true, result);
+        assert!(done.refresh && done.shared.is_none() && done.advance.is_none());
+        assert!(!app.can_replay_photo_edit(Undo));
+        let a = MediaUri::Local(dir.join("a.jpg"));
+        let disk = Store::load_from_dir(&dir.join("store"));
+        assert_eq!(disk.annotations(&a).unwrap().rating, 3);
+    }
+}
+
+#[test]
+fn photo_history_does_not_republish_a_late_save_after_a_peer_restores_the_old_rating() {
+    let dir = TempAppDir::new("photo-late-save");
+    let mut app = album(&dir);
+    rate(&mut app, 3);
+    app.set_photo_auto_advance(true);
+    let job = app
+        .begin_host_annotation(Some(AnnotationEdit::Rating { rating: 4 }))
+        .unwrap()
+        .unwrap();
+    let result = run(job).unwrap();
+    let mut peer = album(&dir);
+    // Same value as the cached 3, but newer than the queued receipt for 4.
+    assert!(!app.accept_shared_photo_annotations(rate(&mut peer, 3).shared.unwrap()));
+    let done = app.finish_host_annotation(true, Ok(result));
+    assert!(done.refresh && done.shared.is_none() && done.advance.is_none());
+    assert!(!app.can_replay_photo_edit(Undo));
+    let a = MediaUri::Local(dir.join("a.jpg"));
+    assert_eq!(app.catalog.store().annotations(&a).unwrap().rating, 3);
+}
+
+#[test]
+fn photo_history_accepts_its_own_publication_before_the_receipt_across_repeated_edits() {
+    let dir = TempAppDir::new("photo-own-receipts");
+    let mut app = album(&dir);
+    let a = MediaUri::Local(dir.join("a.jpg"));
+    let old = rate(&mut app, 1).shared.unwrap();
+    rate(&mut app, 2);
+    let save = app
+        .begin_host_annotation(Some(AnnotationEdit::Rating { rating: 4 }))
+        .unwrap()
+        .unwrap();
+    let result = run(save).unwrap();
+    let mut peer = album(&dir);
+    assert!(
+        app.accept_shared_photo_annotations(
+            label(&mut peer, Some(ColorLabel::Red)).shared.unwrap()
+        )
+    );
+    assert!(
+        app.finish_host_annotation(true, Ok(result))
+            .shared
+            .is_some()
+    );
+    assert!(!app.accept_shared_photo_annotations(old));
+    for (action, expected) in [
+        (Undo, 2),
+        (Undo, 1),
+        (Undo, 0),
+        (Redo, 1),
+        (Redo, 2),
+        (Redo, 4),
+    ] {
+        let job = app.begin_photo_history(action).unwrap().unwrap();
+        let result = run(job).unwrap();
+        app.refresh_shared_stores();
+        assert!(
+            app.finish_host_annotation(true, Ok(result))
+                .shared
+                .is_some()
+        );
+        let mark = app.catalog.store().annotations(&a).unwrap();
+        assert_eq!((mark.rating, mark.color), (expected, Some(ColorLabel::Red)));
+    }
+}
+
+fn show(app: &mut App, file: &Path) {
+    app.playback.session_mut().local_path = Some(file.to_path_buf());
+    app.rebuild_directory_rows();
+}
+
+fn filter(app: &mut App, rating: Rating, color: Color) {
+    assert!(app.set_photo_filter(PhotoFilter { rating, color }));
+}
+
+#[test]
+fn photo_filters_intersect_search_and_keep_the_current_sort_anchor() {
+    let dir = TempAppDir::new("photo-filter");
+    let mut app = album(&dir);
+    let [a, b, c] = ["a.jpg", "b.jpg", "c.jpg"].map(|name| dir.join(name));
+    let red = Color::Label(ColorLabel::Red);
+    rate(&mut app, 3);
+    label(&mut app, Some(ColorLabel::Red));
+    show(&mut app, &c);
+    rate(&mut app, 5);
+    label(&mut app, Some(ColorLabel::Red));
+    show(&mut app, &b);
+    filter(&mut app, Rating::Unrated, Color::Any);
+    assert_eq!(app.catalog.photo_paths(), std::slice::from_ref(&b));
+    assert_eq!(app.selected_photo_index(), Some(0));
+    assert!(!app.can_step_photo(1));
+    filter(&mut app, Rating::Exact(3), red);
+    assert_eq!(app.catalog.photo_paths(), std::slice::from_ref(&a));
+    assert!(app.can_step_photo(1));
+    assert_eq!(app.selected_photo_index(), None);
+    filter(&mut app, Rating::AtLeast(3), red);
+    assert_eq!(app.catalog.photo_paths(), &[a.clone(), c.clone()]);
+    assert_eq!(
+        destination(app.photo_step_target(-1)),
+        Some(MediaUri::Local(a.clone()))
+    );
+    assert_eq!(
+        destination(app.photo_step_target(1)),
+        Some(MediaUri::Local(c.clone()))
+    );
+    app.begin_local_open(Some(c.clone()));
+    assert_eq!(app.selected_photo_index(), Some(1));
+    assert_eq!(
+        destination(app.photo_step_target(1)),
+        Some(MediaUri::Local(a.clone()))
+    );
+    assert!(!app.set_photo_filter(PhotoFilter {
+        rating: Rating::Unrated,
+        color: Color::Any
+    }));
+    app.cancel_in_flight_media_loads();
+    app.cycle_sort();
+    assert_eq!(
+        destination(app.photo_step_target(1)),
+        Some(MediaUri::Local(a.clone()))
+    );
+    app.set_search_query("c.jpg".into());
+    assert_eq!(app.catalog.photo_paths(), std::slice::from_ref(&c));
+    assert_eq!(app.matching_photo_count(), 1);
+    filter(&mut app, Rating::AtLeast(3), Color::Unlabelled);
+    assert_eq!(app.matching_photo_count(), 0);
+    assert!(app.photo_step_target(1).is_none());
+    assert!(app.catalog.rows().is_empty());
+    app.set_photo_filter(PhotoFilter::default());
+    assert_eq!(app.catalog.photo_paths(), std::slice::from_ref(&c));
+    app.set_search_query(String::new());
+    assert_eq!(app.catalog.playable_count(), 4);
+}
+
+#[test]
+fn photo_filter_reacts_to_save_history_peer_edits_and_privacy() {
+    let dir = TempAppDir::new("photo-filter-edits");
+    let mut app = album(&dir);
+    let mut peer = album(&dir);
+    let [a, b, c] = ["a.jpg", "b.jpg", "c.jpg"].map(|name| dir.join(name));
+    show(&mut app, &b);
+    filter(&mut app, Rating::Unrated, Color::Any);
+    app.set_photo_auto_advance(true);
+    let saved = rate(&mut app, 4);
+    assert_eq!(destination(saved.advance), Some(MediaUri::Local(c.clone())));
+    assert_eq!(app.catalog.photo_paths(), &[a.clone(), c.clone()]);
+    assert!(app.selected_photo_index().is_none());
+    replay(&mut app, Undo);
+    assert_eq!(app.selected_photo_index(), Some(1));
+    assert_eq!(app.matching_photo_count(), 3);
+    replay(&mut app, Redo);
+    assert_eq!(app.matching_photo_count(), 2);
+    let reviewed = rate(&mut peer, 1).shared.unwrap();
+    assert!(app.accept_shared_photo_annotations(reviewed));
+    assert_eq!(app.catalog.photo_paths(), std::slice::from_ref(&c));
+    assert_eq!(
+        destination(app.photo_step_target(1)),
+        Some(MediaUri::Local(c))
+    );
+    app.set_privacy_mode(true);
+    assert!(!app.catalog.photo_filter().active());
+    assert_eq!(app.catalog.playable_count(), 4);
+    assert_eq!(app.matching_photo_count(), 0);
+    assert!(!app.set_photo_filter(PhotoFilter {
+        rating: Rating::Unrated,
+        color: Color::Any
+    }));
+    app.set_privacy_mode(false);
+    assert!(!app.catalog.photo_filter().active());
+    app.playback.session_mut().private_identity = true;
+    assert!(!app.set_photo_filter(PhotoFilter {
+        rating: Rating::Any,
+        color: Color::Unlabelled
+    }));
+}
+
+#[test]
+fn photo_filter_steps_the_queue_without_consuming_it_or_falling_through_to_the_folder() {
+    let dir = TempAppDir::new("photo-filter-queue");
+    let mut app = album(&dir);
+    let [a, b, c] = ["a.jpg", "b.jpg", "c.jpg"].map(|name| dir.join(name));
+    rate(&mut app, 1);
+    for (path, kind) in [
+        (a.clone(), Kind::Photo),
+        (dir.join("movie.mp4"), Kind::Video),
+        (b.clone(), Kind::Photo),
+        (c.clone(), Kind::Photo),
+    ] {
+        assert!(app.push_queue_item(QueueItem::new(MediaUri::Local(path), "item", kind)));
+    }
+    show(&mut app, &b);
+    filter(&mut app, Rating::Unrated, Color::Any);
+    assert_eq!(app.matching_photo_count(), 2);
+    assert_eq!(app.selected_photo_index(), None);
+    let before = app.queue_items_snapshot();
+    for order in [
+        QueueOrder::Sequential,
+        QueueOrder::RepeatAll,
+        QueueOrder::Shuffle,
+    ] {
+        app.set_queue_order(order);
+        assert_eq!(
+            destination(app.photo_step_target(1)),
+            Some(MediaUri::Local(c.clone()))
+        );
+        assert_eq!(
+            destination(app.photo_step_target(-1)),
+            Some(MediaUri::Local(c.clone()))
+        );
+    }
+    app.set_photo_auto_advance(true);
+    assert_eq!(
+        destination(rate(&mut app, 3).advance),
+        Some(MediaUri::Local(c.clone()))
+    );
+    show(&mut app, &c);
+    assert!(!app.can_step_photo(1));
+    assert!(rate(&mut app, 2).advance.is_none());
+    assert_eq!(app.matching_photo_count(), 0);
+    assert_eq!(app.queue_items_snapshot(), before);
+    filter(&mut app, Rating::Exact(1), Color::Any);
+    assert_eq!(
+        destination(app.photo_step_target(1)),
+        Some(MediaUri::Local(a))
+    );
+}
+
+#[test]
+fn photo_filter_ignores_reads_older_than_a_shared_store_refresh() {
+    let dir = TempAppDir::new("photo-refresh-revision");
+    let mut app = album(&dir);
+    let mut peer = album(&dir);
+    filter(&mut app, Rating::Unrated, Color::Any);
+    let stale = run(app.begin_host_annotation(None).unwrap().unwrap()).unwrap();
+    let newer = rate(&mut peer, 4).shared.unwrap();
+    assert!(app.accept_shared_photo_annotations(newer));
+    assert_eq!(app.matching_photo_count(), 2);
+    app.refresh_shared_stores();
+    let completed = app.finish_host_annotation(false, Ok(stale));
+    assert!(!completed.outcome.domain.annotations_changed);
+    assert_eq!(app.matching_photo_count(), 2);
+    let a = MediaUri::Local(dir.join("a.jpg"));
+    assert_eq!(app.catalog.store().annotations(&a).unwrap().rating, 4);
+}
+
+#[test]
+fn photo_filter_rejects_invalid_values_and_never_calls_unreadable_data_unrated() {
+    let dir = TempAppDir::new("photo-filter-corrupt");
+    let mut app = album(&dir);
+    filter(&mut app, Rating::Exact(3), Color::Any);
+    for invalid in [Rating::Exact(6), Rating::AtLeast(0)] {
+        assert!(!app.set_photo_filter(PhotoFilter {
+            rating: invalid,
+            color: Color::Any
+        }));
+        assert_eq!(app.catalog.photo_filter().rating, Rating::Exact(3));
+    }
+    let path = dir.join("store/annotations.json");
+    std::fs::write(&path, b"corrupt").unwrap();
+    app.refresh_shared_stores();
+    assert!(!app.can_cull_photos());
+    assert!(!app.catalog.photo_filter().active());
+    assert!(!app.set_photo_filter(PhotoFilter {
+        rating: Rating::Unrated,
+        color: Color::Any
+    }));
+    assert_eq!(std::fs::read(path).unwrap(), b"corrupt");
+}

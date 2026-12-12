@@ -237,6 +237,7 @@ icons! {
     Frameless => "frameless",
     Check => "check",
     Pin => "pin",
+    PinFill => "pin-fill",
     Search => "search",
     Sort => "sort",
     Camera => "camera",

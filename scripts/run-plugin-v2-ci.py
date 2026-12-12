@@ -5,9 +5,11 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -18,6 +20,12 @@ import urllib.request
 import zipfile
 
 sys.dont_write_bytecode = True
+
+from release.plugin_runtime import verify_runtime_receipt
+from run_evidence import RunEvidence, file_sha256 as _file_sha256, host, record_run
+from rust_tests import (LIBTEST_FORMAT, PLUGIN_SUITES, Target, configure_mpv_env, parse_workspace_test_executables,
+                        passed_tests, plugin_test_args, resolve_workspace_test_executables)
+
 if not __debug__:
     raise RuntimeError("Optimization (-O / PYTHONOPTIMIZE) disables plugin v2 CI checks")
 
@@ -39,25 +47,6 @@ def cargo_target_dir(env: dict[str, str] | None = None) -> Path:
         return ROOT / "target"
     path = Path(raw)
     return path if path.is_absolute() else (ROOT / path)
-
-
-def configure_mpv_env(env: dict[str, str], windows: bool | None = None) -> dict[str, str]:
-    is_windows = (os.name == "nt") if windows is None else windows
-    if is_windows:
-        if "MPV_LIB_DIR" not in env or not env["MPV_LIB_DIR"].strip():
-            env["MPV_LIB_DIR"] = str(ROOT / "target/deps/mpv")
-        mpv_dir = Path(env["MPV_LIB_DIR"])
-        path_entries = [str(mpv_dir)]
-        sibling_bin = mpv_dir.parent / "bin"
-        if mpv_dir.name.lower() == "lib" and sibling_bin.is_dir():
-            path_entries.insert(0, str(sibling_bin))
-        env["PATH"] = os.pathsep.join([*path_entries, env.get("PATH", "")])
-    return env
-
-
-def _file_sha256(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def _zig_binary_valid(zig: Path) -> bool:
@@ -196,26 +185,6 @@ def ensure_zig(directory: Path, target: str) -> Path:
     return zig
 
 
-def verify_runtime_receipt(receipt: dict):
-    identities = [row.get("plugin") for row in receipt.get("plugins", [])]
-    if (
-        receipt.get("status") != "ok"
-        or receipt.get("protocol") != 2
-        or receipt.get("abi") != 2
-        or sorted(identities) != ["iris.guides", "iris.webdav"]
-    ):
-        raise RuntimeError(f"Plugin runtime smoke test failed: {receipt!r}")
-
-
-REQUIRED_WORKSPACE_TEST_BINS = (
-    "lib",
-    "plugin_v2_contracts",
-    "plugin_v2_read_memory",
-    "plugin_v2_official",
-    "plugin_v2_examples",
-)
-
-
 def host_zig_target() -> str:
     arch = "aarch64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
     if os.name == "nt":
@@ -308,45 +277,81 @@ def build_fixtures_bundle(output_dir: Path):
     shutil.copy2(rust_guest, contracts_out / "iris_v2_contract_guest.wasm")
 
 
-def parse_workspace_test_executables(json_lines: str) -> dict[str, Path]:
-    """Extract compiled `iris-plugin-host` test executable paths from Cargo `--message-format=json`."""
-    found: dict[str, Path] = {}
-    for line in json_lines.splitlines():
-        if not line.startswith("{"):
-            continue
-        msg = json.loads(line)
-        if msg.get("reason") != "compiler-artifact":
-            continue
-        executable = msg.get("executable")
-        if not executable:
-            continue
-        manifest = str(msg.get("manifest_path", "")).replace("\\", "/")
-        if not manifest.endswith("/crates/iris-plugin-host/Cargo.toml"):
-            continue
-        target = msg.get("target") or {}
-        kinds = set(target.get("kind") or ())
-        name = str(target.get("name", ""))
-        profile = msg.get("profile") or {}
-        if "lib" in kinds and profile.get("test") is True:
-            found["lib"] = Path(executable)
-        elif "test" in kinds and name in REQUIRED_WORKSPACE_TEST_BINS:
-            found[name] = Path(executable)
-    missing = [name for name in REQUIRED_WORKSPACE_TEST_BINS if name not in found]
+def ignored_names(label: str, listing: str) -> set[str]:
+    lines = [line for line in listing.splitlines() if line]
+    footer = re.fullmatch(r"(\d+) tests?, 0 benchmarks", lines[-1]) if lines else None
+    names = {line.removesuffix(": test") for line in lines[:-1] if line.endswith(": test")}
+    if not footer or int(footer[1]) != len(names) or len(names) != len(lines) - 1:
+        raise RuntimeError(f"{label}: invalid libtest --ignored --list output: {listing[:500]!r}")
+    return names
+
+
+def list_ignored(bins: dict[Target, Path], env: dict[str, str]) -> dict[Target, set[str]]:
+    def inventory(item):
+        key, binary = item
+        result = subprocess.run(
+            [str(binary), "--ignored", "--list", *LIBTEST_FORMAT],
+            cwd=ROOT, env=env, stdout=subprocess.PIPE, encoding="utf-8", check=True,
+        )
+        return key, ignored_names("/".join(key), result.stdout)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return dict(pool.map(inventory, bins.items()))
+
+
+# Only the exceptions need to be named. The Wasm suites account for their
+# ignored cases directly from successful results, without a test-count baseline.
+MANUAL_TESTS = {
+    ("iris-app", "player_scoped_plugin", "real_hls_decode_through_scoped_rewritten_manifest"):
+        "scripts/test-plugin-v2-playback.py --ffmpeg <ffmpeg>",
+    ("iris-app", "player_scoped_plugin", "sustained_4k_scoped_transport"):
+        "scripts/test-plugin-v2-transport.py --ffmpeg <ffmpeg> --ffprobe <ffprobe>",
+    ("iris-core", "lib", "player::relay::tests::bench::loopback_relay_synthetic_throughput_baseline"):
+        "relay benchmark",
+    ("iris-plugin-host", "lib", "stream::tests::bench::loopback_relay_synthetic_throughput_baseline"):
+        "relay benchmark",
+    ("iris-plugin-host", "lib", "engine::tests::compare_pulley64_vs_cranelift_dispatch_and_plugins"):
+        "engine benchmark",
+}
+
+
+def audit_ignored(
+    inventory: dict[Target, set[str]], passed: dict[str, set[str]]
+) -> list[dict[str, str]]:
+    records = []
+    missing = []
+    for (crate, target), tests in sorted(inventory.items()):
+        for test in sorted(tests):
+            if not all(re.fullmatch(r"[\w:-]+", name) for name in (crate, target, test)):
+                raise RuntimeError("Invalid ignored test identity")
+            row = {"crate": crate, "target": target, "test": test}
+            if crate == "iris-plugin-host" and test in passed.get(target, ()):
+                row["suite"] = target
+            elif manual := MANUAL_TESTS.get((crate, target, test)):
+                row["manual"] = manual
+            else:
+                missing.append(f"  {crate}/{target} {test}")
+            records.append(row)
     if missing:
-        raise RuntimeError(f"Missing compiled iris-plugin-host test executables: {', '.join(missing)}")
-    return found
+        raise RuntimeError(
+            "Ignored tests were not executed by any suite:\n" + "\n".join(missing)
+            + "\nRun them with the required fixtures, or document a specific manual check in MANUAL_TESTS."
+        )
+    return records
 
 
-def resolve_workspace_test_executables(env: dict[str, str]) -> dict[str, Path]:
-    result = subprocess.run(
-        ["cargo", "test", "--locked", "--workspace", "--no-run", "--message-format=json"],
-        cwd=ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return parse_workspace_test_executables(result.stdout)
+def print_inventory(records: list[dict[str, str]]) -> None:
+    n = sum("suite" in row for row in records)
+    counts = f"{n} passed in plugin suites, {len(records) - n} manual (not run)."
+    print(f"Workspace #[ignore]: {counts}")
+    manual = [f"{r['crate']}/{r['target']} {r['test']} ({r['manual']})" for r in records if "manual" in r]
+    for line in manual:
+        print(f"  Manual: {line}")
+    if path := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(path, "a", encoding="utf-8", newline="\n") as summary:
+            summary.write(f"### Workspace tests marked `#[ignore]`\n\n{counts}\n\n")
+            for line in manual:
+                summary.write(f"    {line}\n")
 
 
 def _run_buffered_command(
@@ -377,6 +382,7 @@ def run_workspace_v2_tests(
     *,
     official_dir: Path | None = None,
     build_iris_binary: bool = False,
+    evidence: RunEvidence | None = None,
 ):
     bins = resolve_workspace_test_executables(base_env)
     resolved_official_dir = (ROOT / "target/plugin-v2/official") if official_dir is None else official_dir
@@ -384,6 +390,20 @@ def run_workspace_v2_tests(
     webdav = resolved_official_dir / "iris.webdav.irisplugin"
     if not guides.is_file() or not webdav.is_file():
         raise SystemExit(f"Official packages missing in {resolved_official_dir}")
+
+    if evidence is not None:
+        examples = []
+        for manifest in sorted((ROOT / "examples/plugins").glob("*/plugin.json")):
+            name = json.loads(manifest.read_text(encoding="utf-8"))["id"]
+            if not re.fullmatch(r"example\.[a-z0-9-]+", name):
+                raise ValueError("Invalid example package identifier")
+            examples.append(examples_dir / f"{name}.irisplugin")
+        fixtures = {p.name: evidence.watch(p) for p in (guides, webdav, c_guest, rust_guest, *examples)}
+        # --ignored --list inspects every workspace harness, not just the five suites.
+        for (crate, target), binary in sorted(bins.items()):
+            if not all(re.fullmatch(r"[\w:-]+", name) for name in (crate, target)):
+                raise RuntimeError("Invalid test target")
+            fixtures[f"harness.{crate}.{target}"] = evidence.watch(binary)
 
     host_dir = ROOT / "crates/iris-plugin-host"
     common_env = dict(base_env, CARGO_MANIFEST_DIR=str(host_dir))
@@ -396,13 +416,16 @@ def run_workspace_v2_tests(
         # Overlap building the non-test `iris` binary with the 5 already-compiled
         # test binaries (which never invoke Cargo and use isolated PID dirs & :0 ports).
         tasks.append(("cargo build -p iris", ["cargo", "build", "--locked", "-p", "iris"], ROOT, base_env))
-    tasks.extend([
-        ("lib::guest_contracts", [str(bins["lib"]), "tests::guest_contracts::", "--ignored", "--nocapture"], host_dir, contract_env),
-        ("plugin_v2_contracts", [str(bins["plugin_v2_contracts"]), "--include-ignored", "--test-threads=1", "--nocapture"], host_dir, contract_env),
-        ("plugin_v2_read_memory", [str(bins["plugin_v2_read_memory"]), "--include-ignored", "--test-threads=1", "--nocapture"], host_dir, contract_env),
-        ("plugin_v2_official", [str(bins["plugin_v2_official"]), "--ignored", "--test-threads=1", "--nocapture"], host_dir, official_env),
-        ("plugin_v2_examples", [str(bins["plugin_v2_examples"]), "--ignored", "--nocapture"], host_dir, examples_env),
-    ])
+    environments = {
+        "lib": contract_env,
+        "plugin_v2_contracts": contract_env,
+        "plugin_v2_read_memory": contract_env,
+        "plugin_v2_official": official_env,
+        "plugin_v2_examples": examples_env,
+    }
+    for suite in PLUGIN_SUITES:
+        cmd = [str(bins["iris-plugin-host", suite]), *plugin_test_args(suite)]
+        tasks.append((suite, cmd, host_dir, environments[suite]))
 
     workers = min(len(tasks), max(2, os.cpu_count() or 4))
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -420,10 +443,43 @@ def run_workspace_v2_tests(
         cmd, completed = failed
         raise subprocess.CalledProcessError(completed.returncode, cmd, output=completed.stdout)
 
+    # Preserve original process failures first. A successful exit alone cannot
+    # tell us which ignored tests ran, or even whether a filter matched.
+    passed = {label: passed_tests(label, run.stdout) for label, _, run in results if label in PLUGIN_SUITES}
+    records = audit_ignored(list_ignored(bins, base_env), passed)
+    print_inventory(records)
+    if evidence is not None:
+        evidence.passed("ignored-tests", records, None, fixtures)
+    return records
+
+
+def verify_smoke_output(receipt: dict) -> dict[str, str]:
+    """Only the runtime measurements and official identities belong in public CI artifacts."""
+    verify_runtime_receipt(receipt)
+    system, arch = host()
+    if (set(receipt) != {"status", "protocol", "abi", "api_version", "engine", "os", "arch", "debug", "plugins"}
+            or receipt["os"] != system or receipt["arch"] != {"arm64": "aarch64"}.get(arch, arch)
+            or receipt["debug"] is not True or receipt["engine"] != "pulley64"
+            or not re.fullmatch(r"\d+\.\d+\.\d+", receipt["api_version"])):
+        raise ValueError("Unexpected plugin runtime identity")
+    measurements = {"compile_ms", "cache_hit_ms", "instantiate_ms", "callback_ms"}
+    for row in receipt["plugins"]:
+        if (set(row) != measurements | {"plugin", "content_sha256", "wasm_bytes"}
+                or type(row["wasm_bytes"]) is not int or row["wasm_bytes"] <= 0
+                or any(type(row[key]) not in (int, float) or not math.isfinite(row[key]) or row[key] < 0
+                       for key in measurements)):
+            raise ValueError("Unexpected plugin runtime measurements")
+    return {item["plugin"]: item["content_sha256"] for item in receipt["plugins"]}
+
 
 def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--list-ignored", action="store_true",
+        help="List ignored tests from this build without executing tests or building guest fixtures",
+    )
+    mode.add_argument(
         "--build-fixtures-only",
         type=Path,
         default=None,
@@ -434,13 +490,32 @@ def main(argv: list[str] | None = None):
         build_fixtures_bundle(args.build_fixtures_only)
         return
 
+    if args.list_ignored:
+        env = configure_mpv_env(os.environ.copy())
+        inventory = list_ignored(resolve_workspace_test_executables(env), env)
+        for (crate, target), names in sorted(inventory.items()):
+            for name in sorted(names):
+                print(f"{crate}/{target} {name}")
+        print(f"{sum(map(len, inventory.values()))} ignored tests in {len(inventory)} targets. No tests executed.")
+        return
+
     directory = ROOT / "target/v2-ci"
-    directory.mkdir(parents=True, exist_ok=True)
+    paths = {kind: directory / f"{kind}.json" for kind in ("jit-smoke", "ignored-tests")}
+    with record_run(ROOT, paths) as evidence:
+        run_checks(directory, evidence)
+
+
+def run_checks(directory: Path, evidence: RunEvidence):
+    env = configure_mpv_env(os.environ.copy())
     prebuilt_raw = os.environ.get("IRIS_V2_PREBUILT_FIXTURES", "").strip()
     reuse_workspace_tests = os.environ.get("IRIS_V2_REUSE_WORKSPACE_TESTS", "").strip() == "1"
-    env = configure_mpv_env(os.environ.copy())
 
-    verified_official_raw = os.environ.get("IRIS_VERIFIED_OFFICIAL_PLUGINS", "").strip()
+    # Verification runs in ROOT, but the native test processes run in the host
+    # crate. Resolve the caller's inputs before changing working directories.
+    verified_official_raw = env.get("IRIS_VERIFIED_OFFICIAL_PLUGINS", "").strip()
+    if verified_official_raw:
+        verified_official_raw = str(Path(verified_official_raw).resolve())
+        env["IRIS_VERIFIED_OFFICIAL_PLUGINS"] = verified_official_raw
     skip_native_official = os.environ.get("IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD", "").strip() == "1"
     build_official_cmd = [
         sys.executable,
@@ -459,11 +534,11 @@ def main(argv: list[str] | None = None):
     else:
         official_dir = ROOT / "target/plugin-v2/official"
 
-    subprocess.run(build_official_cmd, cwd=ROOT, check=True)
+    subprocess.run(build_official_cmd, cwd=ROOT, env=env, check=True)
 
     iris_built = False
     if prebuilt_raw:
-        prebuilt = Path(prebuilt_raw)
+        prebuilt = Path(prebuilt_raw).resolve()
         examples_dir = prebuilt / "examples"
         c_guest = prebuilt / "contracts/contract-c.wasm"
         rust_guest = prebuilt / "contracts/iris_v2_contract_guest.wasm"
@@ -478,6 +553,7 @@ def main(argv: list[str] | None = None):
             examples_dir,
             official_dir=official_dir,
             build_iris_binary=True,
+            evidence=evidence,
         )
         iris_built = True
     elif reuse_workspace_tests:
@@ -489,9 +565,15 @@ def main(argv: list[str] | None = None):
             ROOT / "target/plugin-v2/examples",
             official_dir=official_dir,
             build_iris_binary=True,
+            evidence=evidence,
         )
         iris_built = True
     else:
+        print(
+            "Running standalone plugin suites without a workspace inventory. "
+            "Set IRIS_V2_REUSE_WORKSPACE_TESTS=1 to audit all ignored tests.",
+            flush=True,
+        )
         zig = ensure_zig(directory, host_zig_target())
         for script, script_args in [
             ("build-example-plugins.py", []),
@@ -502,12 +584,13 @@ def main(argv: list[str] | None = None):
             subprocess.run([sys.executable, "-B", str(ROOT / "scripts" / script), *script_args], cwd=ROOT, check=True)
 
     if not iris_built:
+        evidence.skip_inventory()
         subprocess.run(["cargo", "build", "--locked", "-p", "iris"], cwd=ROOT, env=env, check=True)
     executable = cargo_target_dir(env) / "debug" / ("iris.exe" if os.name == "nt" else "iris")
+    executable_digest = evidence.watch(executable)
     result = subprocess.run([str(executable), "--check-plugin-runtime"], cwd=ROOT, env=env, check=True, capture_output=True, text=True, timeout=180)
     receipt = json.loads(result.stdout)
-    verify_runtime_receipt(receipt)
-    (directory / "jit-smoke.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8", newline="\n")
+    evidence.passed("jit-smoke", receipt, executable_digest, verify_smoke_output(receipt))
 
 
 if __name__ == "__main__":
