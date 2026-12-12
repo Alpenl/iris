@@ -254,6 +254,16 @@ impl WindowShell {
     ) {
         let session = self.playback_view();
         let loc = self.ui_locale();
+        if session.native_photo_rotation().is_some() {
+            self.show_toast(
+                loc.pick(
+                    "请先退出原生看图或并排比较，再截图",
+                    "Leave native photo view or comparison before taking a screenshot",
+                ),
+                cx,
+            );
+            return;
+        }
         if session.kind() == Some(Kind::Audio) {
             self.show_toast(
                 loc.pick(

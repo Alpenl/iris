@@ -288,6 +288,16 @@ mod tests {
         assert_eq!(session.display_size(), (4000, 3000));
         assert_eq!(session.media_stats().resolution, Some((4000, 3000)));
         assert!(session.mpv.get_property_string("path").is_err());
+        let screenshot = dir.join("shot.png");
+        assert!(
+            session
+                .execute(Command::Screenshot {
+                    path: screenshot.clone(),
+                    with_subs: false,
+                })
+                .is_err()
+        );
+        assert!(!screenshot.exists());
         let video = dir.join("clip.mp4");
         std::fs::write(&video, b"stub").unwrap();
         let mut next = prepare(&video, None).unwrap();

@@ -626,6 +626,9 @@ fn viewport_context_entries(
             false,
             ContextAction::RotateCw,
         ));
+    }
+    if matches!(kind, Some(Kind::Video | Kind::Photo)) && session.native_photo_rotation().is_none()
+    {
         out.push(ContextEntry::item(
             "cm-vp-shot",
             Some(Icon::Camera),
