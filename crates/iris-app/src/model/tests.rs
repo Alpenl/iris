@@ -368,6 +368,7 @@ fn failed_restore_guards_survive_sibling_refresh_pending_edits_and_new_windows()
             StartupWorkbench::from_paths(settings.clone(), dir.join("keymap.json")).workbench;
         *peer.catalog.locations_mut() = LocationStore::load_from(&locations);
         std::fs::write(&locations, independent).unwrap();
+        peer.playback.session_mut().commands.clear();
         if pending {
             peer.workbench.settings.privacy_mode = true;
             assert!(peer.inherit_workbench_write_blocks(&guarded));
@@ -375,6 +376,7 @@ fn failed_restore_guards_survive_sibling_refresh_pending_edits_and_new_windows()
         } else {
             assert!(peer.apply_workbench_sync_snapshot(&guarded).changed);
         }
+        assert!(peer.playback.session().commands.is_empty());
         peer.apply_workbench_sync_snapshot(&old);
         peer.refresh_shared_stores();
         assert!(peer.workbench().is_settings_write_blocked());
@@ -392,6 +394,44 @@ fn failed_restore_guards_survive_sibling_refresh_pending_edits_and_new_windows()
         assert!(fresh.replace_bookmarks(Vec::new()).is_err());
         assert_eq!(std::fs::read_to_string(&locations).unwrap(), independent);
     }
+}
+
+#[test]
+fn sibling_settings_retry_redraws_without_resetting_session_overrides() {
+    let dir = TempAppDir::new("sync-save-status");
+    let (mut peer, settings, _, _) = build_test_app_model(&dir, Rc::default());
+    let mut source = peer.clone_workbench_for_secondary_window().workbench;
+    peer.workbench.settings.volume = Some(37.);
+    peer.playback.session_mut().commands.clear();
+
+    // A changed setting still reaches the player even when saving failed.
+    std::fs::create_dir(&settings).unwrap();
+    source.set_on_eof(OnEof::Next);
+    assert!(source.settings_save_pending());
+    assert!(
+        peer.apply_workbench_sync_snapshot(&source.export_sync_snapshot())
+            .changed
+    );
+    assert_eq!(peer.settings().on_eof, OnEof::Next);
+    assert_eq!(peer.playback.session().commands, ["apply_settings"]);
+    assert!(peer.workbench().settings_save_pending());
+
+    // A plugin may override loop-file without changing the user's preference.
+    peer.playback
+        .session_mut()
+        .execute(Command::SetLoop(true))
+        .unwrap();
+    peer.playback.session_mut().commands.clear();
+    std::fs::remove_dir(&settings).unwrap();
+    assert!(source.retry_settings_save());
+    assert!(
+        peer.apply_workbench_sync_snapshot(&source.export_sync_snapshot())
+            .changed
+    );
+    assert!(!peer.workbench().settings_save_pending());
+    assert_eq!(peer.settings().volume, Some(37.));
+    assert!(peer.playback.session().commands.is_empty());
+    assert!(peer.playback.session().state.loop_file);
 }
 
 #[test]

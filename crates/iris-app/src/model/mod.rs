@@ -449,6 +449,7 @@ impl<S: SessionPort> AppModel<S> {
         &mut self,
         snap: &WorkbenchSyncSnapshot,
     ) -> WorkbenchDomainChanges {
+        let previous_settings = self.workbench.settings.clone();
         let mut changes = self.workbench.apply_sync_snapshot(snap);
         changes.changed |= self.inherit_workbench_write_blocks(snap);
         self.sync_privacy();
@@ -462,7 +463,9 @@ impl<S: SessionPort> AppModel<S> {
                 let _ = self.plugins.select_theme("graphite");
             }
         }
-        if changes.changed {
+        // Write guards and save retries also redraw the UI. Replaying unchanged
+        // settings would reset session-only choices such as a plugin's loop mode.
+        if self.workbench.settings != previous_settings {
             self.playback
                 .session_mut()
                 .apply_settings(&self.workbench.settings);
