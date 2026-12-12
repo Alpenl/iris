@@ -303,6 +303,8 @@ pub(super) struct LayoutProbes {
     pub(super) progress_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) preview_painted: Rc<Cell<Option<gpui::ImageId>>>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) directory_covers: Rc<std::cell::RefCell<Vec<(usize, usize)>>>,
     pub(super) vol_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) dock_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) sidebar_bottom_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -347,6 +349,7 @@ impl LayoutProbes {
         self.anchor_plugin_overflow.set(None);
         #[cfg(any(debug_assertions, feature = "devtools"))]
         {
+            self.directory_covers.borrow_mut().clear();
             self.toolbar_buttons.borrow_mut().clear();
             self.toolbar_overflow_buttons.borrow_mut().clear();
         }

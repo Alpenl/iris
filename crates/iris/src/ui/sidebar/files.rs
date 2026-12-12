@@ -1284,6 +1284,8 @@ fn media_item_row(
             .child(star_btn)
             .into_any_element()
     };
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let cover = thumbnail.as_ref().map(|image| image.id.0);
     let spec = MediaRowSpec {
         thumbnail,
         kind,
@@ -1298,8 +1300,28 @@ fn media_item_row(
     };
     let on_menu =
         context_menu_listener(model, item.uri.clone(), item.name.clone(), Some(kind), None);
-    media_row(("dir-media", ix), spec, ctx.t, cx)
-        .when_some(entry_desc, |d, desc| d.tooltip(tip(desc, None)))
+    let row = media_row(("dir-media", ix), spec, ctx.t, cx);
+    // A virtualized list can prepare rows outside its viewport. Count only
+    // painted rows that intersect the scroll mask and have a decoded image.
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let row = row.when_some(cover, |row, id| {
+        let covers = m.chrome.probes.directory_covers.clone();
+        row.child(
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let visible = bounds.intersect(&window.content_mask().bounds);
+                    if visible.size.width > px(0.) && visible.size.height > px(0.) {
+                        covers.borrow_mut().push((ix, id));
+                    }
+                },
+            )
+            .absolute()
+            .inset_0()
+            .size_full(),
+        )
+    });
+    row.when_some(entry_desc, |d, desc| d.tooltip(tip(desc, None)))
         .on_mouse_down(MouseButton::Right, on_menu)
         .on_click(model_listener(model, move |this, _, _, cx| {
             this.catalog_ui.sidebar_kb_active = false;

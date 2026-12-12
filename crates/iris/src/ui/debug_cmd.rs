@@ -434,6 +434,15 @@ impl WindowShell {
                         .map(|sec| format!("{{\"bucket\":{sec},\"id\":{}}}", id.0))
                 });
                 let wb = self.app.workbench();
+                let covers = self
+                    .chrome
+                    .probes
+                    .directory_covers
+                    .borrow()
+                    .iter()
+                    .map(|(row, id)| format!("[{row},{id}]"))
+                    .collect::<Vec<_>>()
+                    .join(",");
                 eprintln!(
                     concat!(
                         "[iris/control] interaction {{\"window_id\":{},\"viewport_focus\":{},",
@@ -441,6 +450,7 @@ impl WindowShell {
                         "\"pause_dispatches\":{},\"privacy\":{},\"save_pending\":{},",
                         "\"write_blocked\":{},\"preview_epoch\":{},\"hover_buckets\":{:?},",
                         "\"video_thumbnails\":{},\"photo_thumbnails\":{},",
+                        "\"directory_covers\":[{}],",
                         "\"painted_preview\":{},\"timeline\":{}}}"
                     ),
                     self.window_id,
@@ -456,6 +466,7 @@ impl WindowShell {
                     buckets,
                     thumbnails,
                     self.catalog_ui.thumbs.len(),
+                    covers,
                     painted.as_deref().unwrap_or("null"),
                     json_bounds(self.chrome.probes.progress_bounds.get()),
                 );
