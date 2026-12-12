@@ -770,7 +770,7 @@ def main(argv=None):
         data = capture(args)
         verify(data)
         with raw.open("x", encoding="utf-8") as file:
-            file.write(json.dumps(data, indent=2, allow_nan=False) + "\n")
+            file.write(json.dumps(data, separators=(",", ":"), allow_nan=False) + "\n")
         with report.open("x", encoding="utf-8") as file:
             file.write(markdown(data))
         print(f"Saved {raw} and {report}")

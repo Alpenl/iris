@@ -593,7 +593,10 @@ def _package(data, attachments):
     for number, path in enumerate(attachments, 1):
         suffix = path.suffix.lower()
         _require(suffix in (".png", ".jpg", ".jpeg", ".json"), "Expected a PNG, JPEG or JSON attachment")
-        raw = _read(path, min(FILE_LIMIT, remaining))
+        # Repeated 48 MP runs can record thousands of checks on a timeout.
+        # Raw JSON is never exported. Keep the aggregate input budget while
+        # bounding both screenshots and each published member individually.
+        raw = _read(path, remaining if suffix == ".json" else min(FILE_LIMIT, remaining))
         remaining -= len(raw)
         if suffix == ".json":
             item = _attachment(_parse(raw), runs)
@@ -609,6 +612,7 @@ def _package(data, attachments):
     files["report.json"] = _json(report)
     files["index.html"] = _html(_parse(files["report.json"]))
     files["SHA256SUMS"] = _manifest(files)
+    _require(all(len(member) <= FILE_LIMIT for member in files.values()), "Oversized bundle member")
     _require(sum(map(len, files.values())) <= TOTAL_LIMIT, "Bundle exceeds the size limit")
     return files
 

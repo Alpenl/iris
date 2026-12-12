@@ -246,6 +246,17 @@ class BundleTests(unittest.TestCase):
         self.assertTrue(all(m["reason"] == "different window visibility policy"
                             for m in mixed["performance"][0]["metrics"].values()))
 
+    def test_large_raw_runs_are_projected_within_the_total_input_and_member_limits(self):
+        large = self.file("large.json", json.dumps(capture("a", 22)).encode() + b" " * (1 << 16))
+        with patch.object(bundle, "FILE_LIMIT", 1 << 15):
+            bundle.write_bundle(self.output, report(), [large])
+            self.assertEqual(bundle.verify_bundle(self.output)["attachments"][0]["kind"], "performance")
+        self.assertLess(self.output.stat().st_size, large.stat().st_size)
+        with patch.object(bundle, "TOTAL_LIMIT", large.stat().st_size * 2 - 1), self.assertRaises(ValueError):
+            bundle.write_bundle(self.root / "too-much.zip", report(), [large, large])
+        with patch.object(bundle, "FILE_LIMIT", 512), self.assertRaises(ValueError):
+            bundle.write_bundle(self.root / "too-large.zip", report(), [large])
+
     def test_checksum_and_resealed_false_summary_are_both_rejected(self):
         tampered = capture("a", 22)
         tampered["metrics"]["runtime.wall_ms"]["p50"] = 44
