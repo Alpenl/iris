@@ -1,7 +1,7 @@
 //! Size-bounded rotating file writer that preserves prior sessions and degrades gracefully on I/O errors.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -19,6 +19,31 @@ pub struct LogWriteStatus {
 struct RotatingState {
     file: Option<File>,
     written: u64,
+    partial_line: bool,
+}
+
+/// Only probe the last byte on open or recovery. Never truncate a damaged
+/// entry, which could contain the only diagnostics from a previous session.
+fn open_append(path: &Path, previous: Option<&RotatingState>) -> io::Result<(File, u64, bool)> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    let mut file = options
+        .read(true)
+        .open(path)
+        .or_else(|_| options.read(false).open(path))?;
+    let written = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut tail = [0];
+    let partial_line = written > 0
+        && match file
+            .seek(SeekFrom::End(-1))
+            .and_then(|_| file.read_exact(&mut tail))
+        {
+            Ok(()) => tail[0] != b'\n',
+            // Append-only files remain usable. Growth during a failed write is
+            // evidence of a short write even when the tail cannot be read.
+            Err(_) => previous.is_some_and(|state| state.partial_line || written > state.written),
+        };
+    Ok((file, written, partial_line))
 }
 
 /// Thread-safe size-bounded rotating file sink (`name.ext` -> `name.1.ext` .. `name.N.ext`).
@@ -39,8 +64,7 @@ impl RotatingFile {
         if existing_len >= max_bytes {
             rotate_backups(&path, max_backups);
         }
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
-        let written = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let (file, written, partial_line) = open_append(&path, None)?;
         Ok(Self {
             path,
             max_bytes: max_bytes.max(1024),
@@ -49,6 +73,7 @@ impl RotatingFile {
             state: Mutex::new(RotatingState {
                 file: Some(file),
                 written,
+                partial_line,
             }),
         })
     }
@@ -83,15 +108,15 @@ impl RotatingFile {
         let mut file = match state.file.take() {
             Some(file) => file,
             None => {
-                let file = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&self.path)?;
-                state.written = file.metadata().map(|m| m.len()).unwrap_or(0);
+                let (file, written, partial_line) = open_append(&self.path, Some(state))?;
+                state.written = written;
+                state.partial_line = partial_line;
                 file
             }
         };
-        if state.written > 0 && state.written.saturating_add(bytes.len() as u64) > self.max_bytes {
+        let separate = state.partial_line && bytes.ends_with(b"\n");
+        let size = bytes.len().saturating_add(usize::from(separate)) as u64;
+        if state.written > 0 && state.written.saturating_add(size) > self.max_bytes {
             file.flush()?;
             drop(file);
             let rotated = rotate_backups(&self.path, self.max_backups);
@@ -109,6 +134,11 @@ impl RotatingFile {
                 file.metadata().map(|m| m.len()).unwrap_or(state.written)
             };
         }
+        if separate && state.written > 0 {
+            file.write_all(b"\n")?;
+            state.written = state.written.saturating_add(1);
+        }
+        state.partial_line = false;
         file.write_all(bytes)?;
         if flush {
             file.flush()?;

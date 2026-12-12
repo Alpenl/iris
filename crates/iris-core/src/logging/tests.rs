@@ -105,6 +105,54 @@ fn failed_writes_and_reopens_are_counted_until_a_real_write_recovers() {
 }
 
 #[test]
+fn reopening_a_log_only_separates_unterminated_lines() {
+    let dir = TestDir::new("log-line-boundary");
+    let path = dir.join("iris.log");
+    for (before, after) in [
+        ("", "new\nnext\n"),
+        ("complete\n", "complete\nnew\nnext\n"),
+        ("complete\npartial", "complete\npartial\nnew\nnext\n"),
+    ] {
+        std::fs::write(&path, before).unwrap();
+        let writer = RotatingFile::open(path.clone(), 1024, 1).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        writer.write_bytes(b"new\n", true);
+        writer.write_bytes(b"next\n", true);
+        assert_eq!(writer.status(), LogWriteStatus::default());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
+    }
+}
+
+#[test]
+fn separating_a_partial_line_counts_toward_rotation_without_prefixing_the_new_file() {
+    let dir = TestDir::new("log-line-rotation");
+    let path = dir.join("events.jsonl");
+    let fragment = [b'x'; 1021];
+    std::fs::write(&path, fragment).unwrap();
+    let writer = RotatingFile::open(path.clone(), 1024, 1).unwrap();
+    writer.write_bytes(b"{}\n", true);
+    assert_eq!(writer.status(), LogWriteStatus::default());
+    assert_eq!(std::fs::read(backup_path(&path, 1)).unwrap(), fragment);
+    assert_eq!(std::fs::read(path).unwrap(), b"{}\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn append_only_log_still_accepts_writes_when_tail_inspection_is_unavailable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TestDir::new("log-write-only");
+    let path = dir.join("iris.log");
+    std::fs::write(&path, b"before\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+    let writer = RotatingFile::open(path.clone(), 1024, 1).unwrap();
+    writer.write_bytes(b"after\n", true);
+    assert_eq!(writer.status(), LogWriteStatus::default());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"before\nafter\n");
+}
+
+#[test]
 fn redaction_strips_user_paths_url_tokens_and_secret_fields() {
     assert_eq!(
         url_host("https://user:pass@upos-hz.bilivideo.com:8443/path/video.m4s?sign=secret"),
@@ -390,6 +438,52 @@ fn jsonl_failure_keeps_redacted_sink_delivery_and_never_replays_failed_events() 
     );
     let written: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert_eq!(written, serde_json::to_value(recovered).unwrap());
+}
+
+#[test]
+fn jsonl_partial_write_cannot_swallow_the_first_recovered_event() {
+    let dir = TestDir::new("log-jsonl-partial");
+    let path = dir.join("events.jsonl");
+    let file = Arc::new(RotatingFile::open(path.clone(), 4096, 1).unwrap());
+    let bus = EventBus::new();
+    bus.set_jsonl_file(file.clone());
+    let first = bus.emit(EventLevel::Info, "test", "before", json!({}));
+    let mut prefix = std::fs::read(&path).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&prefix).unwrap(),
+        serde_json::to_value(first).unwrap()
+    );
+
+    // Force an I/O failure and leave the same bytes a short write followed
+    // by ENOSPC would have left, including a truncated multibyte character.
+    file.reopen_read_only();
+    let _ = bus.emit(EventLevel::Info, "test", "dropped", json!({}));
+    prefix.extend_from_slice(b"{\"event\":\"\xe4\xb8");
+    std::fs::write(&path, &prefix).unwrap();
+    assert_eq!(
+        file.status(),
+        LogWriteStatus {
+            failures: 1,
+            last_write_failed: true
+        }
+    );
+    let recovered = bus.emit(EventLevel::Info, "test", "after", json!({}));
+    assert_eq!(
+        file.status(),
+        LogWriteStatus {
+            failures: 1,
+            last_write_failed: false
+        }
+    );
+    let bytes = std::fs::read(path).unwrap();
+    prefix.push(b'\n');
+    let line = bytes
+        .strip_prefix(prefix.as_slice())
+        .expect("preserve the damaged line");
+    assert_eq!(
+        serde_json::from_slice::<Value>(line).unwrap(),
+        serde_json::to_value(recovered).unwrap()
+    );
 }
 
 #[test]
