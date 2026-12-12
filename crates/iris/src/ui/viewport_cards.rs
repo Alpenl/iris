@@ -823,6 +823,9 @@ fn filmstrip_position(
         if mark.rating > 0 {
             hint.push_str(&format!(" · {}★", mark.rating));
         }
+        if mark.rejected {
+            hint.push_str(loc.pick(" · 已淘汰", " · Rejected"));
+        }
         if mark.color.is_some() {
             hint.push_str(" · ");
             hint.push_str(color_label_opt_name(loc, mark.color));
@@ -841,6 +844,9 @@ pub(super) fn filmstrip_mark(mark: &Annotations) -> gpui::Div {
         .px(px(3.))
         .rounded(px(3.))
         .bg(gpui::rgba(0x0C0D11D9))
+        .when(mark.rejected, |badge| {
+            badge.child(icon_px(Icon::Close, px(10.), gpui::rgb(0xFF8578)))
+        })
         .when_some(mark.color, |badge, color| {
             badge.child(div().size(px(7.)).rounded_full().bg(label_swatch(color)))
         })
@@ -963,7 +969,7 @@ pub(super) fn render_photo_filmstrip(
                         let thumb = m.catalog_ui.thumbs.get(path);
                         let mark = marks
                             .and_then(|store| store.annotations(&MediaUri::from(path.as_path())))
-                            .filter(|a| a.rating != 0 || a.color.is_some());
+                            .filter(|a| a.rejected || a.rating != 0 || a.color.is_some());
                         let position = filmstrip_position(
                             start + offset + 1,
                             photos.len(),
@@ -1035,6 +1041,10 @@ mod filmstrip_tests {
         assert_eq!(hint(&mark, UiLocale::En), "3 / 15 · 4★ · Green");
         mark.rating = 0;
         assert_eq!(hint(&mark, UiLocale::ZhHans), "3 / 15 · 绿");
+        mark.color = None;
+        mark.rejected = true;
+        assert_eq!(hint(&mark, UiLocale::ZhHans), "3 / 15 · 已淘汰");
+        assert_eq!(hint(&mark, UiLocale::En), "3 / 15 · Rejected");
     }
 
     #[test]

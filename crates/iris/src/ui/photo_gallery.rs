@@ -287,7 +287,7 @@ fn gallery_row(
             let thumb = m.catalog_ui.thumbs.get(path);
             let mark = marks
                 .and_then(|store| store.annotations(&MediaUri::from(path.as_path())))
-                .filter(|a| a.rating != 0 || a.color.is_some());
+                .filter(|a| a.rejected || a.rating != 0 || a.color.is_some());
             let revision = grid.revision;
             slot.child(
                 div()
