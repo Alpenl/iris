@@ -813,13 +813,20 @@ fn render_timeline_impl(
                     return;
                 }
                 this.chrome.scrub.seek_preview_timeout = None;
+                this.chrome.scrub.queued_click = None;
                 this.chrome.scrub.seeking = true;
                 this.chrome.scrub.seek_dragged = false;
                 this.chrome.scrub.last_seek_drag = Instant::now();
                 this.reveal_dock(cx);
-                this.update_seek_preview(ev.position.x);
+                let ratio = this.update_seek_preview(ev.position.x);
                 this.request_timeline_preview_at(ev.position.x, cx);
-                this.seek_to_x(ev.position.x, true);
+                // Video commits exactly on release. Starting an accurate
+                // decode on press would race the first keyframe drag move.
+                if this.playback_view().kind() != Some(Kind::Video)
+                    && let Some(ratio) = ratio
+                {
+                    this.seek_to_ratio(ratio, true);
+                }
                 cx.stop_propagation();
                 this.notify_ui(cx);
             }),

@@ -25,9 +25,10 @@ impl WindowShell {
     pub(super) fn on_events(&mut self, batch: Vec<SessionUpdate>, cx: &mut Context<Self>) {
         let now = Instant::now();
         let was_decoding_photo = self.playback_view().photo_decode_pending();
-        let report = self
-            .app
-            .process_session_updates(batch, self.chrome.scrub.seeking, now);
+        // A rapid click awaiting the next seek slot still owns the position
+        // through an intermediate EOF, just like a held scrub.
+        let scrubbing = self.chrome.scrub.seeking || self.chrome.scrub.queued_click.is_some();
+        let report = self.app.process_session_updates(batch, scrubbing, now);
         let changes = report.changes;
         let mut tick_dirty = false;
         let mut stats_refreshed = false;
@@ -121,7 +122,7 @@ impl WindowShell {
 
         if let (Some(position), Some(ratio)) =
             (report.position, self.chrome.scrub.seek_preview_ratio)
-            && !self.chrome.scrub.seeking
+            && !scrubbing
             && (position - f64::from(ratio) * report.duration).abs() <= 0.5
         {
             self.chrome.scrub.seek_preview_ratio = None;
@@ -254,6 +255,8 @@ impl WindowShell {
         }
         self.chrome.render.reset();
         self.chrome.scrub.seeking = false;
+        self.chrome.scrub.queued_click = None;
+        self.chrome.scrub.last_exact_seek = None;
         self.chrome.scrub.seek_preview_ratio = None;
         self.chrome.scrub.seek_preview_timeout = None;
         self.chrome.scrub.timeline_hover = false;

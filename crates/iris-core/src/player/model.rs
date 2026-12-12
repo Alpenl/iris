@@ -311,6 +311,9 @@ pub struct SessionUpdate {
 #[derive(Clone, Debug)]
 pub struct PlaybackState {
     pub time_pos: f64,
+    /// Changes when a new command takes ownership of playback position, even
+    /// before the backend has reported its first position for that command.
+    pub seek_revision: u64,
     pub duration: f64,
     pub paused: bool,
     pub volume: f64,
@@ -357,6 +360,7 @@ impl Default for PlaybackState {
     fn default() -> Self {
         Self {
             time_pos: 0.,
+            seek_revision: 0,
             duration: 0.,
             paused: false,
             volume: 100.,
