@@ -53,6 +53,9 @@ pub(crate) struct NativeLightSlot {
     pub(crate) center_y: f32,
     pub(crate) diameter: f32,
     pub(crate) spacing: f32,
+    /// AppKit draws plain discs, not shaded ones, for apps linked against an SDK
+    /// older than macOS 26. Release builds currently are.
+    pub(crate) flat: bool,
 }
 
 pub(crate) const IS_MACOS: bool = cfg!(target_os = "macos");

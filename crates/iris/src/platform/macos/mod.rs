@@ -137,6 +137,8 @@ pub(crate) fn next_traffic_light_slot(window: &gpui::Window) -> Option<NativeLig
                 center_y,
                 diameter,
                 spacing: spacing as f32,
+                // Only the older plain buttons have frames taller than wide.
+                flat: zoom.size.height > zoom.size.width,
             },
         )
     }
