@@ -1,0 +1,127 @@
+"""Offline checks for the corpus recipe. The generate and verify commands run the real codecs."""
+
+from contextlib import nullcontext
+import json
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+if __package__:
+    from . import photo_matrix as matrix
+else:
+    import photo_matrix as matrix
+
+
+def swatches(layout):
+    def pixel(point):
+        x, y = point
+        return matrix.frames.SWATCHES[layout[int(x >= 50) + 2 * int(y >= 75)]]
+
+    return SimpleNamespace(size=(100, 150), width=100, height=150, getpixel=pixel)
+
+
+class Recipe(unittest.TestCase):
+    def test_exif_matrix_keeps_encoded_and_oriented_dimensions_separate(self):
+        entries = list(matrix.cases(False, False))
+        self.assertEqual(len({s["path"] for s in entries}), len(entries))
+        for ext in ("jpg", "png", "webp", "tiff", "avif", "heic"):
+            folder = "heic" if ext == "heic" else "exif"
+            for tag, layout in enumerate(("RGBY", "GRYB", "YBGR", "BYRG", "RBGY", "BRYG", "YGBR", "GYRB"), 1):
+                spec = next(s for s in entries if s["path"] == f"valid/{folder}/o{tag}.{ext}")
+                self.assertEqual(spec["orientation"], tag)
+                self.assertEqual(spec["layout"], layout)
+                self.assertEqual(spec["size"], [1152, 768])
+                self.assertEqual(spec["display_size"], [1152, 768] if tag < 5 else [768, 1152])
+                matrix.check_pixels(swatches(layout), layout)
+
+    def test_portable_scope_and_filename_controls(self):
+        subset = list(matrix.cases(True, True))
+        self.assertFalse(any("profile" in s or "embedded" in s for s in subset))
+        self.assertEqual({s["mode"] for s in subset}, {"RGBA", "L", "CMYK", "RGB"})
+        self.assertIn([400, 40000], [s["size"] for s in subset])
+        names = {s["path"] for s in subset}
+        self.assertTrue(all(name.startswith("valid/") for name in names))
+        self.assertGreater(max(map(len, names)), 260)
+        self.assertTrue(any(not name.isascii() for name in names))
+        self.assertEqual(len(names) - len({name.casefold() for name in names}), 1)
+        folded = [s["path"].casefold() for s in matrix.cases(True, False)]
+        self.assertEqual(len(folded), len(set(folded)))
+        self.assertTrue(all(name.startswith("negative/") for name in matrix.NEGATIVE))
+
+    def test_heic_main_cannot_substitute_for_an_absent_or_wrong_thumbnail(self):
+        spec = matrix.card("heic/o6.heic", orientation=6, embedded=True)
+        info = {"size": [1152, 768], "orientation": 6, "embedded": True}
+        embedded = swatches("BRYG")
+
+        def open_image(path):
+            image = embedded if "embedded" in path.name else swatches("BRYG")
+            return nullcontext(SimpleNamespace(width=image.width, height=image.height, size=image.size,
+                                               convert=lambda mode: image))
+
+        pillow = SimpleNamespace(Image=SimpleNamespace(open=open_image))
+        with patch.dict(sys.modules, {"PIL": pillow}), patch.object(matrix.subprocess, "run") as swift:
+            def inspect():
+                swift.return_value.stdout = json.dumps([info])
+                return matrix.heic_evidence(Path("fixtures"), [spec], encode=False)
+
+            self.assertEqual(inspect()[spec["path"]]["thumbnail_size"], [100, 150])
+            self.assertIsNone(json.loads(swift.call_args.kwargs["input"])[0]["source"])
+            embedded = swatches("RGBY")
+            with self.assertRaisesRegex(ValueError, "swatches"):
+                inspect()
+            info["embedded"] = False
+            with self.assertRaisesRegex(ValueError, "embedded item"):
+                inspect()
+
+
+class Evidence(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_corruption_preserves_jpeg_payload_and_truncation_keeps_scan_header(self):
+        folder = self.root / "valid/exif"
+        folder.mkdir(parents=True)
+        clean = b"\xff\xd8Exif\0\0MM\0*\0\0\0\x08data\xff\xda\x00\x06abcd" + b"p" * 80 + b"\xff\xd9"
+        image = folder / "o1.jpg"
+        image.write_bytes(clean)
+        samples = matrix.broken_bytes(self.root)
+        offset = clean.index(b"Exif") + 10
+        damaged = samples["negative/damaged-exif.jpg"]
+        self.assertEqual(damaged[:offset], clean[:offset])
+        self.assertNotEqual(damaged[offset:offset + 4], clean[offset:offset + 4])
+        self.assertEqual(damaged[offset + 4:], clean[offset + 4:])
+        self.assertEqual(samples["negative/truncated.jpg"], clean[:clean.index(b"p" * 80)] + b"p" * 32)
+        self.assertEqual(image.read_bytes(), clean)
+
+    def test_existing_evidence_is_never_replaced_and_absent_fixture_must_stay_absent(self):
+        with self.assertRaisesRegex(ValueError, "new directory"):
+            matrix.generate(self.root, True)
+        (self.root / "negative").mkdir()
+        for path, kind in matrix.NEGATIVE.items():
+            if kind != "missing":
+                (self.root / path).touch()
+        matrix.inventory(self.root, [])
+        (self.root / "negative/missing.png").touch()
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            matrix.inventory(self.root, [])
+
+    def test_verifier_uses_the_recipe_for_paths_and_rejects_rewritten_hashes(self):
+        original = dict(schema=matrix.SCHEMA, portable=True, case_pair=False,
+                        cases=[{"path": "valid/one.jpg", "sha256": "a" * 64}])
+        with patch.object(matrix, "prerequisites"), patch.object(matrix, "inspect", return_value=original) as inspect:
+            path = self.root / "manifest.json"
+            path.write_text(json.dumps(original), encoding="utf-8")
+            self.assertEqual(matrix.verify(self.root), original)
+            for field, value in (("path", "../escape"), ("sha256", "b" * 64)):
+                changed = dict(original, cases=[dict(original["cases"][0], **{field: value})])
+                path.write_text(json.dumps(changed), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "manifest"):
+                    matrix.verify(self.root)
+                inspect.assert_called_with(self.root, True, False, generate=False)
+
+
+if __name__ == "__main__":
+    unittest.main()
