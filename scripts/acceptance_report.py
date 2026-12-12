@@ -374,7 +374,8 @@ def markdown(data: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def report(output: Path | None, fmt: str | None, github_summary: bool, require_plugins: bool) -> int:
+def report(output: Path | None, fmt: str | None, github_summary: bool, require_plugins: bool,
+           require_photo: bool = False) -> int:
     data = collect(ROOT / "target")
     md = markdown(data)
     if fmt is None:
@@ -399,5 +400,6 @@ def report(output: Path | None, fmt: str | None, github_summary: bool, require_p
             stream.write(md)
     records = data["records"]
     failed = any(row["status"] in ("failed", "invalid") for row in records.values())
-    missing = require_plugins and any(records[name]["status"] != "passed" for name in PLUGINS)
-    return int(failed or missing)
+    missing_plugins = require_plugins and any(records[name]["status"] != "passed" for name in PLUGINS)
+    missing_photo = require_photo and records["photo-mode"]["status"] != "passed"
+    return int(failed or missing_plugins or missing_photo)

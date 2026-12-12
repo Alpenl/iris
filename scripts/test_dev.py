@@ -20,6 +20,13 @@ import dev  # noqa: E402
 import run_evidence as evidence  # noqa: E402
 
 
+def libtest(*names, code=0):
+    log = f"running {len(names)} tests\n" + "".join(f"test {name} ... ok\n" for name in names)
+    log += (f"test result: ok. {len(names)} passed; 0 failed; 0 ignored; 0 measured; "
+            "1 filtered out; finished in 0.02s\n")
+    return subprocess.CompletedProcess([], code, log)
+
+
 class Commands(unittest.TestCase):
     def setUp(self):
         self.out = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
@@ -92,12 +99,6 @@ class Commands(unittest.TestCase):
             self.assertIn("scripts/check-project.py", run.call_args.args[0])
 
     def test_playback_rejects_empty_filters_partial_coverage_and_failing_processes(self):
-        def libtest(*names, code=0):
-            log = f"running {len(names)} tests\n" + "".join(f"test {name} ... ok\n" for name in names)
-            log += (f"test result: ok. {len(names)} passed; 0 failed; 0 ignored; 0 measured; "
-                    "1 filtered out; finished in 0.02s\n")
-            return subprocess.CompletedProcess([], code, log)
-
         core = libtest("player::machine::tests::coalesce", "store::folder_skip::tests::folder_skip_roundtrip")
         model = "model::tests::folder_skip_isolated"
         app = libtest("playback::tests::speed", "playback::tests::folder_skip_first", model)
@@ -117,6 +118,39 @@ class Commands(unittest.TestCase):
                     self.assertEqual(run.call_count, 3)
         with patch.object(subprocess, "run") as run:
             self.assertEqual(dev.main(["test", "playback", "--dry-run"]), 0)
+            run.assert_not_called()
+
+    def test_photo_requires_every_group_and_only_runs_rust_harnesses(self):
+        groups = [
+            ["photo::exif::tests::orientation", "geometry::tests::zoom"],
+            ["catalog::tests::photo_navigation", "catalog::tests::filmstrip_edges",
+             "catalog::photo_prefetch::tests::priority", "playback::slideshow::tests::toggle",
+             "playback::tests::photo_transform"],
+            ["ui::state::tests::filmstrip_clear", "ui::viewport::tests::photo_zoom",
+             "ui::viewport_cards::filmstrip_tests::label", "ui::info::tests::photo_format",
+             "ui::context_menu::tests::photo_menu"],
+        ]
+        outputs = [libtest(*group) for group in groups]
+        with patch.object(subprocess, "run", side_effect=outputs) as run:
+            self.assertEqual(dev.main(["test", "photo"]), 0)
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual([cmd[4:cmd.index("--")] for cmd in commands],
+                             [["iris-core", "--lib"], ["iris-app", "--lib"], ["iris", "--bin", "iris"]])
+            for cmd in commands:
+                self.assertEqual(cmd[:4], ["cargo", "test", "--locked", "-p"])
+                self.assertIn("--test-threads=1", cmd)
+                self.assertNotIn("--ignored", cmd)
+        for index, group in enumerate(groups):
+            for missing in group:
+                partial = libtest(*(name for name in group if name != missing))
+                with (self.subTest(missing=missing),
+                      patch.object(subprocess, "run", side_effect=outputs[:index] + [partial])):
+                    self.assertEqual(dev.main(["test", "photo"]), 1)
+        for result, expected in [(libtest(), 1), (libtest(code=101), 101)]:
+            with patch.object(subprocess, "run", return_value=result):
+                self.assertEqual(dev.main(["test", "photo"]), expected)
+        with patch.object(subprocess, "run") as run:
+            self.assertEqual(dev.main(["test", "photo", "--dry-run"]), 0)
             run.assert_not_called()
 
     def test_compare_delegates_exact_arguments_and_exit_status(self):
@@ -257,6 +291,28 @@ class Reports(unittest.TestCase):
         with patch.object(report, "collect", return_value=data), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(dev.main(["report"]), 0)
             self.assertEqual(dev.main(["report", "--require-plugins"]), 1)
+
+    def test_require_photo_checks_current_evidence_independently_of_plugins(self):
+        data = report.collect(self.target)
+        photo = data["records"]["photo-mode"]
+        both = ["report", "--require-photo", "--require-plugins"]
+        with (patch.object(report, "collect", return_value=data), contextlib.redirect_stdout(io.StringIO()),
+              patch.object(subprocess, "run") as run):
+            self.assertEqual(dev.main(["report"]), 0)
+            for status in ("not_run", "historical", "skipped", "invalid", "failed"):
+                with self.subTest(status=status), patch.dict(photo, status=status):
+                    self.assertEqual(dev.main(["report", "--require-photo"]), 1)
+            with patch.dict(photo, status="passed"):
+                self.assertEqual(dev.main(["report", "--require-photo"]), 0)
+                self.assertEqual(dev.main(both), 1)
+                self.assertEqual({row["status"] for row in data["matrix"].values()}, {"not_run"})
+            for kind in report.PLUGINS:
+                data["records"][kind]["status"] = "passed"
+            self.assertEqual(dev.main(["report", "--require-plugins"]), 0)
+            self.assertEqual(dev.main(both), 1)
+            with patch.dict(photo, status="passed"):
+                self.assertEqual(dev.main(both), 0)
+            run.assert_not_called()
 
     def test_valid_pair_partial_coverage_and_safe_ci_outputs(self):
         self.env.update(GITHUB_ACTIONS="true", GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="2", GITHUB_SHA=self.commit)
