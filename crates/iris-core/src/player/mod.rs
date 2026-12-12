@@ -32,7 +32,7 @@ use crate::catalog::LocalDirectory;
 use crate::library::Kind;
 use crate::logging;
 use crate::media_uri::MediaUri;
-use crate::photo::Photo;
+use crate::photo::{Photo, PhotoBackground};
 use crate::settings::Settings;
 use iris_base::net::http_client::{origin_headers, validate_stream_url};
 
@@ -123,6 +123,7 @@ pub struct Session {
     machine: PlayerMachine,
     enhancements: PluginEnhancements,
     visual: VisualTransform,
+    photo_background: PhotoBackground,
     /// Preserves initial pause in `Session::new_headless(true)` integration tests.
     start_paused: bool,
 }
@@ -161,6 +162,7 @@ impl Session {
             relay_budget: relay::RelayWorkerBudget::default(),
             video_recovery,
             visual: VisualTransform::default(),
+            photo_background: PhotoBackground::default(),
             start_paused,
         })
     }
@@ -221,6 +223,34 @@ impl Session {
 
     pub fn is_native_photo(&self) -> bool {
         matches!(self.machine.source, MediaSourceState::NativePhoto { .. })
+    }
+
+    pub fn photo_background(&self) -> PhotoBackground {
+        self.photo_background
+    }
+
+    fn photo_load_options(&self, photo: Option<&Photo>) -> Vec<(&'static str, String)> {
+        // A remote photo can be recognized before metadata is available.
+        match photo {
+            Some(photo) => photo.mpv_options(self.photo_background),
+            None => self.photo_background.mpv_options(),
+        }
+    }
+
+    /// Update a displayed photo without reopening it. File-local options are
+    /// restored by mpv before the next load, including a transition to video.
+    pub fn set_photo_background(&mut self, background: PhotoBackground) -> Result<()> {
+        if self.kind() != Some(Kind::Photo) || !self.state().loaded || self.is_failed() {
+            return Err(anyhow!("photo is not ready"));
+        }
+        if background != self.photo_background && !self.is_native_photo() {
+            for (key, value) in background.mpv_options() {
+                self.mpv
+                    .set_property_string_async(&format!("file-local-options/{key}"), &value)?;
+            }
+        }
+        self.photo_background = background;
+        Ok(())
     }
 
     /// Identity captured at open, including local photos presented by mpv.
@@ -416,8 +446,8 @@ impl Session {
         let mut owned_opts: Vec<(&'static str, String)> = Vec::new();
         owned_opts.push(("autoload-files", "no".into()));
         owned_opts.push(("stream-lavf-o", "reconnect_on_http_error=503".into()));
-        if let Some(photo) = &req.photo {
-            owned_opts.extend(photo.mpv_options());
+        if req.kind == Kind::Photo {
+            owned_opts.extend(self.photo_load_options(req.photo.as_ref()));
         } else if !req.is_live
             && matches!(req.kind, Kind::Video | Kind::Audio)
             && resume.is_finite()
@@ -511,8 +541,8 @@ impl Session {
         let canonical_uri = MediaUri::Local(path.to_path_buf()).to_uri_string();
         let kind = kind.unwrap_or(Kind::Video);
         let mut owned_opts: Vec<(&'static str, String)> = Vec::new();
-        if let Some(p) = &photo {
-            owned_opts.extend(p.mpv_options());
+        if kind == Kind::Photo {
+            owned_opts.extend(self.photo_load_options(photo.as_ref()));
         } else if matches!(kind, Kind::Video | Kind::Audio) && resume.is_finite() && resume > 0. {
             owned_opts.push(("start", format!("{resume:.3}")));
         }
@@ -773,17 +803,96 @@ mod tests {
         session.shutdown();
     }
 
+    fn tiny_rgb_png() -> Vec<u8> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        STANDARD.decode(
+            "iVBORw0KGgoAAAANSUhEUgAAABAAAAAKCAIAAAAy3EnLAAAAFElEQVR4nGOYkqhKEmIY1TA0NQAA/mKwQdkjVAAAAAAASUVORK5CYII=",
+        ).unwrap()
+    }
+
+    #[test]
+    fn photo_background_is_window_local_and_mpv_restores_video_options() {
+        use crate::photo::PhotoBackground::{Checker, Dark, Light};
+        use std::time::{Duration, Instant};
+
+        let dir = crate::test_util::TestDir::new("photo-background");
+        let path = dir.join("photo.png");
+        std::fs::write(&path, tiny_rgb_png()).unwrap();
+        let clip = dir.join("clip.y4m");
+        let frames = format!("FRAME\n{}", "x".repeat(384)).repeat(10);
+        std::fs::write(
+            &clip,
+            format!("YUV4MPEG2 W16 H16 F10:1 Ip A1:1 C420jpeg\n{frames}"),
+        )
+        .unwrap();
+        let mut session = Session::new_headless(true).unwrap();
+        let mut events = session.events().unwrap();
+        let mut ready = |s: &mut Session| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !s.state().loaded {
+                assert!(Instant::now() < deadline, "media did not load");
+                if let Ok(update) = events.try_recv() {
+                    s.apply_update(&update);
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+        let options = |s: &Session| {
+            [
+                "background",
+                "background-color",
+                "background-tile-color-0",
+                "background-tile-color-1",
+            ]
+            .map(|key| {
+                s.mpv
+                    .get_property_string(&format!("options/{key}"))
+                    .unwrap()
+            })
+        };
+        let defaults = options(&session);
+        assert_eq!(session.photo_background(), Dark);
+        let mut native = super::prepare(&path, None).unwrap();
+        assert!(native.select_native_photo((16, 10)));
+        session.open(native, 0.).unwrap();
+        session.set_photo_background(Light).unwrap();
+        assert_eq!(options(&session), defaults);
+        session
+            .open(super::prepare(&path, None).unwrap(), 0.)
+            .unwrap();
+        ready(&mut session);
+        let light = options(&session);
+        assert_eq!(light[0], "color");
+        assert_ne!(light[1], defaults[1]);
+        let entry = session.machine.source.entry_id();
+        session.set_photo_background(Checker).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while options(&session)[0] != "tiles" {
+            assert!(Instant::now() < deadline, "tiles did not apply");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(session.machine.source.entry_id(), entry);
+        session
+            .load(&clip, Some(Kind::Video), None, 0., true)
+            .unwrap();
+        ready(&mut session);
+        assert!(session.set_photo_background(Dark).is_err());
+        assert_eq!(options(&session), defaults);
+        assert_eq!(session.photo_background(), Checker);
+        assert_eq!(
+            Session::new_headless(true).unwrap().photo_background(),
+            Dark
+        );
+    }
+
     #[test]
     fn photo_restart_preserves_pause_across_same_size_replacements_until_eof() {
         use std::time::{Duration, Instant};
 
-        use base64::{Engine, engine::general_purpose::STANDARD};
-
         let dir = crate::test_util::TestDir::new("photo-paused");
         // Solid 16 x 10 RGB PNG. Use the real libmpv event pump with a null output.
-        let png = STANDARD.decode(
-            "iVBORw0KGgoAAAANSUhEUgAAABAAAAAKCAIAAAAy3EnLAAAAFElEQVR4nGOYkqhKEmIY1TA0NQAA/mKwQdkjVAAAAAAASUVORK5CYII=",
-        ).unwrap();
+        let png = tiny_rgb_png();
         let mut session = Session::new().unwrap();
         session.mpv.set_property_string("vo", "null").unwrap();
         session.mpv.set_property_string("ao", "null").unwrap();

@@ -20,6 +20,10 @@ pub struct PlaybackView<'a, S = Session> {
 }
 
 impl PlaybackView<'_> {
+    pub fn photo_background(&self) -> iris_core::photo::PhotoBackground {
+        self.session.photo_background()
+    }
+
     pub fn photo_version(&self) -> Option<&iris_core::photo::FileVersion> {
         self.session.photo_version()
     }

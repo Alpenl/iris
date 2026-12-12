@@ -162,8 +162,8 @@ impl Session {
         self.reset_backend_for_load()?;
         self.machine.on_eof = settings.on_eof;
         let mut owned = options(playback.profile);
-        if let Some(photo) = &playback.photo {
-            owned.extend(photo.mpv_options());
+        if playback.kind == Kind::Photo {
+            owned.extend(self.photo_load_options(playback.photo.as_ref()));
         } else if (!user_open || settings.resume_playback)
             && !playback.is_live
             && matches!(playback.kind, Kind::Video | Kind::Audio)
