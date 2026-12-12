@@ -391,6 +391,34 @@ impl WindowShell {
                     self.chrome.feedback.toast(),
                 );
             }
+            "interaction" => {
+                // Do not dump media paths, clipboard data or user-entered text.
+                let (epoch, buckets, thumbnails) = self.video_preview.debug_cache_state();
+                let wb = self.app.workbench();
+                eprintln!(
+                    concat!(
+                        "[iris/control] interaction {{\"window_id\":{},\"viewport_focus\":{},",
+                        "\"palette_open\":{},\"palette_focus\":{},\"query_chars\":{},",
+                        "\"pause_dispatches\":{},\"privacy\":{},\"save_pending\":{},",
+                        "\"write_blocked\":{},\"preview_epoch\":{},\"hover_buckets\":{:?},",
+                        "\"video_thumbnails\":{},\"photo_thumbnails\":{},\"timeline\":{}}}"
+                    ),
+                    self.window_id,
+                    self.focus.is_focused(window),
+                    self.overlays.palette_open,
+                    self.text_inputs.palette_focus.is_focused(window),
+                    self.text_inputs.palette_input.text().chars().count(),
+                    self.pause_dispatches,
+                    self.settings().privacy_mode,
+                    wb.settings_save_pending(),
+                    wb.is_settings_write_blocked(),
+                    epoch,
+                    buckets,
+                    thumbnails,
+                    self.catalog_ui.thumbs.len(),
+                    json_bounds(self.chrome.probes.progress_bounds.get()),
+                );
+            }
             "ui_json" => {
                 let snap = self.app.debug_ui_snapshot();
                 let shell = self.effective_shell_config();

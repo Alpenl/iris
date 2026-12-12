@@ -92,6 +92,8 @@ use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
 /// non-`pub`) with window-local focus handles, `VideoSurface`, overlays, and async executor tasks.
 pub(in crate::ui) struct WindowShell {
     pub(in crate::ui) window_id: u64,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pause_dispatches: u64,
     pub(in crate::ui) app: AppModel,
     window_handle: AnyWindowHandle,
     focus: FocusHandle,
@@ -343,6 +345,8 @@ impl WindowShell {
 
         Self {
             window_id,
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            pause_dispatches: 0,
             app,
             window_handle,
             focus,

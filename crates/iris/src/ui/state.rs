@@ -890,6 +890,14 @@ impl PendingVideoThumbnails {
 }
 
 impl VideoPreviewUiState {
+    /// Snapshot without touching recency or retaining decoded images.
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) fn debug_cache_state(&self) -> (u64, Vec<u32>, usize) {
+        let mut buckets: Vec<_> = self.hover_images.keys().copied().collect();
+        buckets.sort_unstable();
+        (self.clear_epoch, buckets, self.thumb_images.len())
+    }
+
     pub(in crate::ui) fn defer_thumbnails(&self, paths: Vec<PathBuf>) -> PendingVideoThumbnails {
         PendingVideoThumbnails {
             paths,

@@ -71,6 +71,14 @@ pub(crate) const fn reveal_in_file_manager_label(locale: UiLocale) -> &'static s
 ///   process / AppUserModelID without touching other applications' global Recent Documents.
 /// - macOS: clears `[[NSDocumentController sharedDocumentController] clearRecentDocuments:nil]`.
 pub(crate) fn clear_os_recent_documents() {
+    // A disposable devtools profile must not clear the user's OS recent list.
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    if std::env::var_os("IRIS_CONTROL").is_some()
+        && std::env::var_os("IRIS_TEST_VAULT").is_some()
+        && std::env::var_os("IRIS_SETTINGS").is_some()
+    {
+        return;
+    }
     #[cfg(target_os = "macos")]
     macos::clear_os_recent_documents();
     #[cfg(target_os = "windows")]
