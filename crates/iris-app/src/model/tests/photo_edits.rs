@@ -363,6 +363,24 @@ fn photo_filter_steps_the_queue_without_consuming_it_or_falling_through_to_the_f
 }
 
 #[test]
+fn photo_filter_ignores_reads_older_than_a_shared_store_refresh() {
+    let dir = TempAppDir::new("photo-refresh-revision");
+    let mut app = album(&dir);
+    let mut peer = album(&dir);
+    filter(&mut app, Rating::Unrated, Color::Any);
+    let stale = run(app.begin_host_annotation(None).unwrap().unwrap()).unwrap();
+    let newer = rate(&mut peer, 4).shared.unwrap();
+    assert!(app.accept_shared_photo_annotations(newer));
+    assert_eq!(app.matching_photo_count(), 2);
+    app.refresh_shared_stores();
+    let completed = app.finish_host_annotation(false, Ok(stale));
+    assert!(!completed.outcome.domain.annotations_changed);
+    assert_eq!(app.matching_photo_count(), 2);
+    let a = MediaUri::Local(dir.join("a.jpg"));
+    assert_eq!(app.catalog.store().annotations(&a).unwrap().rating, 4);
+}
+
+#[test]
 fn photo_filter_rejects_invalid_values_and_never_calls_unreadable_data_unrated() {
     let dir = TempAppDir::new("photo-filter-corrupt");
     let mut app = album(&dir);

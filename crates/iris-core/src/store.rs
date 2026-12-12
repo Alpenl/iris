@@ -358,7 +358,7 @@ impl Store {
         self.refresh_records = true;
         self.refresh_recent = true;
         self.save();
-        self.annotations = annotations::AnnotationStore::load(&dir);
+        self.annotations.refresh(&dir);
     }
 
     /// Unlike `save()`, waits up to 1 second for `records.lock` for the final save before shutdown.

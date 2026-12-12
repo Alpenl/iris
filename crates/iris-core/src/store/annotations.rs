@@ -312,16 +312,41 @@ impl std::fmt::Debug for AnnotationStore {
 
 impl AnnotationStore {
     pub fn load(directory: &Path) -> Self {
-        let Ok(records) = read(&directory.join("annotations.json")) else {
-            log::warn!("could not load personal annotations; existing data will not be replaced");
-            return Self::default();
+        let mut store = Self::default();
+        store.refresh(directory);
+        store
+    }
+
+    pub(super) fn refresh(&mut self, directory: &Path) {
+        // A delayed background read must not roll back a newer disk refresh.
+        // Reserve before checking for the first writer, which creates the lock.
+        let Ok(revision) = next_revision() else {
+            return;
         };
-        Self {
-            records: Arc::new(records),
-            loaded: true,
+        // An active writer may already have its revision but not yet published.
+        // Keep the accepted view without waiting or creating files on a read.
+        let _guard = match std::fs::File::open(directory.join("annotations.lock")) {
+            Ok(file) if file.try_lock_shared().is_ok() => Some(file),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            _ => return,
+        };
+        *self = Self {
+            revision,
             ..Default::default()
+        };
+        match read(&directory.join("annotations.json")) {
+            Ok(records) => {
+                self.records = Arc::new(records);
+                self.loaded = true;
+            }
+            Err(_) => {
+                log::warn!(
+                    "could not load personal annotations; existing data will not be replaced"
+                );
+            }
         }
     }
+
     pub fn get(&self, uri: &MediaUri) -> Option<&Annotations> {
         uri.with_uri_str(|k| self.records.get(k))
     }
@@ -616,6 +641,10 @@ mod tests {
 
         // File lock contention fails with Backpressure.
         let lock = fs_util::lock_file(&dir.path().join("annotations.lock")).unwrap();
+        let accepted = store.revision;
+        store.refresh(dir.path());
+        assert_eq!(store.revision, accepted);
+        assert_eq!(store.get(&uri).unwrap().rating, 4);
         assert!(matches!(
             target.transact(
                 Some((&uris, &AnnotationEdit::Rating { rating: 5 })),
