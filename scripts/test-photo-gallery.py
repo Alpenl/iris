@@ -59,15 +59,84 @@ def visible(s, index):
     return wait(read, lambda pixels: pixels and matches(pixels, index), f"card #{index} in the viewer", timeout=8)
 
 
-def matches(pixels, index):
+def matches(pixels, index, tolerance=24):
     return (isinstance(pixels, list) and len(pixels) == 4
             and all(isinstance(p, list) and len(p) == 3
-                    and all(type(v) is int and 0 <= v <= 255 and abs(v - e) < 24 for v, e in zip(p, expect))
+                    and all(type(v) is int and 0 <= v <= 255 and abs(v - e) < tolerance for v, e in zip(p, expect))
                     for p, expect in zip(pixels, colors(index))))
 
 
+def cells(grid):
+    # Include the incomplete last row, but do not sample a clipped row.
+    x, y, w, h = grid["bounds"]
+    rh, columns, offset = grid["row_height"], grid["columns"], grid["offset"]
+    check(w > 0 and h > 0 and rh > 0 and columns > 0, "empty grid geometry")
+    first = max(0, math.ceil((-offset - 0.5) / rh) * columns)
+    end = min(grid["count"], math.floor((h - offset + 0.5) / rh) * columns)
+    check(grid["first"] <= first < end <= grid["end"], "visible cards outside the loaded range")
+    for index in range(first, end):
+        row, col = divmod(index, columns)
+        # Stay clear of the selection outline, caption and thumbnail letterbox.
+        yield index, [(x + (col + dx) * w / columns, y + offset + (row + dy) * rh)
+                      for dy in (0.23, 0.53) for dx in (0.35, 0.65)]
+
+
+def sheet_matches(samples, cards):
+    # Tighten the viewer's tolerance so the dark background can't pass for card 0.
+    return (isinstance(samples, list) and len(samples) == len(cards)
+            and all(matches(pixels, index, tolerance=12) for pixels, (index, _) in zip(samples, cards)))
+
+
+def capture_sheet(s, grid, name):
+    cards = list(cells(grid))
+    path = s.private_dir / "gallery-sheet.png"
+    shots = []
+    attempts = 0
+    start = time.perf_counter()
+
+    def read():
+        nonlocal attempts
+        state = reply(s, "state")
+        width = frames.window_width(state)
+        check(width and ("visibility=visible" in state or "visibility=shown" in state), "gallery window hidden")
+        path.unlink(missing_ok=True)
+        check(s.snap(path), "could not capture the gallery")
+        image = frames.capture_srgb(path, UI["ui"])
+        scale = image.width / width
+        samples = [[list(frames.pixel(image, x * scale, y * scale)) for x, y in points] for _, points in cards]
+        attempts += 1
+        if sheet_matches(samples, cards):
+            shots.append(samples)
+        else:
+            shots.clear()
+        return len(shots)
+
+    # Repeatedly inspect the window without any key, mouse or resize to provoke a repaint.
+    wait(read, lambda n: n == 2, f"all {len(cards)} {name} thumbnails on two consecutive frames", timeout=4)
+    return dict(name=name, frames=shots, attempts=attempts, elapsed_ms=round((time.perf_counter() - start) * 1000, 2))
+
+
+def verify_sheets(data):
+    views = data["views"]
+    expected = (("first", views[0]), ("wheel", data["wheel"]), ("return", views[4]), ("end", views[5]),
+                ("page", views[7]), ("resize", views[9]), ("home", views[13]))
+    check(len(data["sheets"]) == len(expected), "incomplete gallery screenshots")
+    for shot, (name, grid) in zip(data["sheets"], expected, strict=True):
+        cards = list(cells(grid))
+        check(shot["name"] == name and type(shot["attempts"]) is int and shot["attempts"] >= 2
+              and math.isfinite(shot["elapsed_ms"]) and shot["elapsed_ms"] > 0, "invalid gallery observation")
+        check(len(shot["frames"]) == 2 and all(sheet_matches(pixels, cards) for pixels in shot["frames"]),
+              f"missing or stale {name} thumbnail pixels")
+    check(math.isfinite(data["first_pixels_ms"]) and data["first_pixels_ms"] >= data["first_ms"]
+          + data["sheets"][0]["elapsed_ms"] - 0.02, "grid pixels predate loading")
+
+
 def exercise(s, photos):
-    observations = {"views": [], "frames": [], "inflight": 0}
+    observations = {"views": [], "frames": [], "sheets": [], "inflight": 0}
+
+    def capture(name, grid):
+        observations["sheets"].append(capture_sheet(s, grid, name))
+
     reply(s, "focus-window 0")
     s.resize(970, 690)
     PIPE["opened"](s, photos[0])
@@ -117,6 +186,8 @@ def exercise(s, photos):
     key(s, "shift-g")
     first = settled(cursor=0)
     observations["first_ms"] = round((time.perf_counter() - start) * 1000, 2)
+    capture("first", first)
+    observations["first_pixels_ms"] = round((time.perf_counter() - start) * 1000, 2)
     reply(s, f"click {point(first, 1)}")
     settled(cursor=1)
     s.send_key("5")
@@ -128,6 +199,7 @@ def exercise(s, photos):
     scrolled = wait(read, lambda g: g["first"] > right["cursor"] and not g["needed"]
                     and not g["inflight"] and g["loaded"] == g["end"] - g["first"],
                     "wheel moved and loaded the next rows", timeout=15)
+    capture("wheel", scrolled)
     # Scrolling alone does not move the keyboard cursor. Select a complete
     # row and verify that repainting it reuses the visible thumbnails.
     index = scrolled["first"] + scrolled["columns"]
@@ -137,22 +209,23 @@ def exercise(s, photos):
     key(s, "enter")
     opened(picked["cursor"])
     key(s, "escape")
-    settled(cursor=picked["cursor"])
+    capture("return", settled(cursor=picked["cursor"]))
     key(s, "end")
-    settled(cursor=COUNT - 1)
+    capture("end", settled(cursor=COUNT - 1))
     key(s, "pageup")
     page = settled()
     key(s, "enter")
     opened(page["cursor"])
     key(s, "escape")
     back = settled(cursor=page["cursor"])
+    capture("page", back)
     index = (back["first"] // back["columns"] + 1) * back["columns"]
     reply(s, f"double-click {point(back, index)}")
     opened(index)
     key(s, "escape")
     settled(cursor=index)
     s.resize(690, 630)
-    settled(cursor=index, resized_from=back["columns"])
+    capture("resize", settled(cursor=index, resized_from=back["columns"]))
     press("gallery-filter-0")
     press("rating-filter-6")  # exactly five stars
     settled(1)
@@ -163,7 +236,7 @@ def exercise(s, photos):
     key(s, "escape")
     wait(read, lambda g: not g["filters"], "filter panel closed")
     key(s, "home")
-    settled(cursor=0)
+    capture("home", settled(cursor=0))
     key(s, "escape")
     wait(read, lambda g: not g["open"], "gallery closed")
     UI["reveal_dock"](s)
@@ -206,6 +279,7 @@ def verify_observations(data):
           "Enter and Escape lost the scroll position")
     check(resized["cursor"] == double["cursor"] and resized["columns"] != double["columns"],
           "window width did not change the column count or dropped the selection")
+    verify_sheets(data)
     check(len(data["frames"]) == 3, "expected three opened cards")
     for shot, expected in zip(data["frames"], (picked, page, double), strict=True):
         check(shot["index"] == expected["cursor"] and matches(shot["pixels"], shot["index"]),
@@ -245,7 +319,8 @@ def main():
         verify_observations(data)
         run.passed("photo-gallery", dict(observations=data, executable_sha256=executable, fixtures=fixtures),
                    executable, fixtures)
-    print(f"Gallery verified with {COUNT} cards. First visible grid settled within {data['first_ms']:.1f} ms.")
+    print(f"Gallery verified with {COUNT} cards. First grid loaded within {data['first_ms']:.1f} ms, "
+          f"pixels confirmed twice within {data['first_pixels_ms']:.1f} ms.")
 
 
 if __name__ == "__main__":
