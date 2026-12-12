@@ -19,6 +19,7 @@ COMMANDS = {
     "ignored-tests": "IRIS_V2_REUSE_WORKSPACE_TESTS=1 python3 -B scripts/run-plugin-v2-ci.py",
     "adaptive-receipt": "python3 -B scripts/test-plugin-v2-playback.py --ffmpeg <ffmpeg>",
     "transport-receipt": "python3 -B scripts/test-plugin-v2-transport.py --ffmpeg <ffmpeg> --ffprobe <ffprobe>",
+    "folder-skips": "python3 -B scripts/test-folder-skips.py --bin <iris>",
 }
 COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -205,7 +206,7 @@ def _validate(record: dict, kind: str, result: object) -> None:
         started = record["started_at"]
         if (type(record["schema"]) is not int or record["schema"] != 1 or record["kind"] != kind
                 or status not in ("passed", "failed", "skipped")
-                or (mode != "debug" and not (kind == "transport-receipt" and mode == "release"))
+                or (mode != "debug" and not (kind in {"transport-receipt", "folder-skips"} and mode == "release"))
                 or record["command"] != _command(kind, mode, status)
                 or not all(re.fullmatch(r"[a-z0-9_]+", record[key]) for key in ("platform", "arch"))
                 or (identity != (None, None) and not all(RUN_NUMBER.fullmatch(value) for value in identity))
@@ -234,6 +235,12 @@ def _validate(record: dict, kind: str, result: object) -> None:
         if kind == "jit-smoke":
             if fixtures != {row["plugin"]: row["content_sha256"] for row in result["plugins"]}:
                 raise ValueError("plugin digests do not match")
+        elif kind == "folder-skips":
+            if (set(fixtures) != {"episode.mp4", "ffmpeg"} or result["fixtures"] != fixtures
+                    or result["executable_sha256"] != executable
+                    or result["checks"] != ["intro", "natural-eof", "rewind", "manual-outro",
+                                           "nested-folder", "privacy", "media-unchanged"]):
+                raise ValueError("folder playback evidence does not match result")
         elif kind == "ignored-tests":
             if (not isinstance(result, list) or not result
                     or any(f"harness.{row['crate']}.{row['target']}" not in fixtures for row in result)):
