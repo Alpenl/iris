@@ -249,7 +249,7 @@ class Reports(unittest.TestCase):
     def test_photo_report_compares_toolbar_to_mpv_and_does_not_grant_plugin_credit(self):
         path = self.target / "v2-contracts/photo-mode.json"
         observed = dict(navigation=["03.png", "01.png", "02.mp4", "01.png", "03.png"],
-                        thumbnails=13, anchor_error_px=0.04, preview_height=8200)
+                        thumbnails=13, anchor_error_px=0.25, anchor_error_unit="source_px", preview_height=8200)
         for name, surface, zoom, label in [
             ("menu", [1800, 1200], 2, "200%"),
             ("resized", [900, 600], 3, "200%"),
@@ -258,6 +258,11 @@ class Reports(unittest.TestCase):
             ("panorama", [900, 625], 6, "100%"),
         ]:
             observed[name] = dict(surface=surface, zoom=zoom, label=label)
+        # At 2x backing scale this click is (440, -304) source pixels from
+        # center at fit. At 1:1 mpv pan restores X exactly and misses Y by 0.25.
+        click = observed["double_click"]
+        pan_x, pan_y = -330 / 3600, 228.25 / 2400
+        click.update(viewport=[450, 300], click=[280, 112], pan=[pan_x, pan_y])
         fixtures = {f"{i:02d}.png": "c" * 64 for i in range(1, 16) if i != 2}
         fixtures.update({key: "d" * 64 for key in ("long.png", "02.mp4", "ffmpeg")})
 
@@ -274,6 +279,38 @@ class Reports(unittest.TestCase):
         for field, value in [("label", "98%"), ("zoom", 3.71), ("zoom", True), ("surface", [0, 0])]:
             with self.subTest(field=field, value=value), patch.dict(observed["panorama"], {field: value}):
                 self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
+        # Letterboxing must not change the fitted source scale. X is exactly at the limit.
+        with (patch.dict(click, surface=[900, 750], viewport=[450, 375], click=[280, 140],
+                         pan=[-331 / 3600, 285 / 2400]), patch.dict(observed, anchor_error_px=1)):
+            self.assertEqual(publish()["records"]["photo-mode"]["status"], "passed")
+        for changes, error in [
+            ({}, 0),  # A plausible but fabricated summary.
+            ({"pan": [pan_x, 229.25 / 2400]}, 1.25),
+            ({"pan": [pan_x, 228 / 2400]}, 0.25),
+            ({"pan": [pan_x + 1 / 3600, pan_y]}, 0.25),
+            ({"pan": [pan_x]}, 0.25),
+            ({"pan": [False, pan_y]}, 0.25),
+            ({"click": [225.1, 112], "pan": [-0.6 / 3600, pan_y]}, 0.25),
+            ({"click": [225, 112], "pan": [0, pan_y]}, 0.25),
+            ({"click": [280, 150], "pan": [pan_x, 0]}, 0),
+            ({"click": [225, 150], "pan": [0, 0]}, 0),
+            ({"click": [280, -1]}, 0.25),
+            ({"viewport": [450, 0]}, 0.25),
+            ({"viewport": [450, 350], "click": [280, 137]}, 0.25),
+        ]:
+            with (self.subTest(changes=changes, error=error), patch.dict(click, changes),
+                  patch.dict(observed, anchor_error_px=error)):
+                self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
+        with patch.dict(click):
+            del click["pan"]
+            self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
+        with patch.dict(observed, anchor_error_unit="screen_px"):
+            self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
+        # The writer itself disallows non-finite JSON. Exercise replay directly.
+        for field, value in [("pan", [pan_x, float("nan")]), ("click", [float("inf"), 112]),
+                             ("viewport", [450, float("nan")]), ("zoom", float("inf"))]:
+            with (self.subTest(field=field), patch.dict(click, {field: value}), self.assertRaises(ValueError)):
+                report.PHOTOS["verify_observations"](observed)
         self.assertEqual(publish()["records"]["photo-mode"]["status"], "passed")
         self.binary.write_bytes(b"replaced")
         self.assertEqual(report.collect(self.target)["records"]["photo-mode"]["status"], "invalid")
