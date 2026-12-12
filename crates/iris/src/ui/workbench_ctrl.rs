@@ -350,8 +350,8 @@ impl WindowShell {
             self.show_toast(
                 if enabled {
                     loc.pick(
-                        "已开启隐私模式（不记录历史并已清理任务栏记录）",
-                        "Privacy Mode Enabled (history hidden & taskbar cleared)",
+                        "隐私模式已开启，已暂停记录播放历史",
+                        "Privacy mode is on. Playback history is paused.",
                     )
                 } else {
                     loc.pick("已关闭隐私模式", "Privacy Mode Disabled")
