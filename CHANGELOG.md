@@ -6,7 +6,9 @@ All notable changes to Iris are documented in this file.
 
 ---
 
-## [v0.0.36] — 2026-12-13
+## [v0.0.37] — 2026-12-13
+
+You can update directly from v0.0.35. The v0.0.36 build stopped before publication because a dependency package omitted its license file. Iris now includes the verified upstream license and checks for missing notices before release.
 
 ### Browse and compare photos
 
