@@ -779,7 +779,7 @@ def _match_arm_names(body: str, result: str) -> list[str]:
 
 def check_webdav_media_extensions(core_library: str, webdav_media: str):
     """The WebDAV plugin keeps its own extension table (it cannot depend on iris-core);
-    it must classify media exactly like the host and only list subtitles the host loads."""
+    it matches streamable types, excluding formats that require local preview verification."""
     core = {
         "Kind::Video": _rust_str_list(core_library, "VIDEO_EXT"),
         "Kind::Photo": _rust_str_list(core_library, "PHOTO_EXT"),
@@ -811,6 +811,7 @@ def check_file_association_extensions(
     expected = (
         _rust_str_list(core_library, "VIDEO_EXT")
         + _rust_str_list(core_library, "PHOTO_EXT")
+        + _rust_str_list(core_library, "LOCAL_PREVIEW_EXT")
         + _rust_str_list(core_library, "AUDIO_EXT")
     )
     iss_match = re.search(r'(?m)^#define Extensions "([^"]+)"', installer_iss)

@@ -59,8 +59,10 @@ pub const VIDEO_EXT: &[&str] = &[
 ];
 pub const PHOTO_EXT: &[&str] = &[
     "jpg", "jpeg", "png", "apng", "webp", "gif", "heic", "heif", "avif", "tif", "tiff", "bmp",
-    "dng", "cr2", "nef", "arw", "jxl",
 ];
+/// Only the local photo pipeline can verify and present these formats.
+/// Do not advertise them to a streaming plugin backed by mpv.
+pub(crate) const LOCAL_PREVIEW_EXT: &[&str] = &["dng", "cr2", "nef", "arw", "jxl"];
 pub const AUDIO_EXT: &[&str] = &[
     "mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "alac", "aiff", "wma",
 ];
@@ -72,6 +74,7 @@ pub fn media_extensions() -> impl Iterator<Item = &'static str> {
     VIDEO_EXT
         .iter()
         .chain(PHOTO_EXT.iter())
+        .chain(LOCAL_PREVIEW_EXT.iter())
         .chain(AUDIO_EXT.iter())
         .copied()
 }
@@ -86,7 +89,11 @@ pub fn kind_of(path: &Path) -> Option<Kind> {
     let ext = path.extension()?.to_str()?;
     if VIDEO_EXT.iter().any(|k| ext.eq_ignore_ascii_case(k)) {
         Some(Kind::Video)
-    } else if PHOTO_EXT.iter().any(|k| ext.eq_ignore_ascii_case(k)) {
+    } else if PHOTO_EXT
+        .iter()
+        .chain(LOCAL_PREVIEW_EXT)
+        .any(|k| ext.eq_ignore_ascii_case(k))
+    {
         Some(Kind::Photo)
     } else if AUDIO_EXT.iter().any(|k| ext.eq_ignore_ascii_case(k)) {
         Some(Kind::Audio)
@@ -698,7 +705,7 @@ mod tests {
         let exts: Vec<&str> = media_extensions().collect();
         assert_eq!(
             exts.len(),
-            VIDEO_EXT.len() + PHOTO_EXT.len() + AUDIO_EXT.len()
+            VIDEO_EXT.len() + PHOTO_EXT.len() + super::LOCAL_PREVIEW_EXT.len() + AUDIO_EXT.len()
         );
         let mut seen = std::collections::HashSet::new();
         for ext in exts {

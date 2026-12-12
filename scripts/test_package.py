@@ -1779,6 +1779,9 @@ class GuestPolicyDriftTests(unittest.TestCase):
         check_project.check_webdav_media_extensions(core, webdav)
         with self.assertRaisesRegex(AssertionError, "Kind::Video"):
             check_project.check_webdav_media_extensions(core, webdav.replace('| "mpeg"', ""))
+        for ext in check_project._rust_str_list(core, "LOCAL_PREVIEW_EXT"):
+            with self.subTest(ext=ext), self.assertRaisesRegex(AssertionError, "Kind::Photo"):
+                check_project.check_webdav_media_extensions(core, webdav.replace('"bmp"', f'"bmp" | "{ext}"'))
         with self.assertRaisesRegex(AssertionError, "Kind::Audio"):
             check_project.check_webdav_media_extensions(core, webdav.replace('"wma"', '"wma" | "mka"'))
         with self.assertRaisesRegex(AssertionError, "subtitle"):
@@ -1808,6 +1811,7 @@ class GuestPolicyDriftTests(unittest.TestCase):
         expected = (
             check_project._rust_str_list(core, "VIDEO_EXT")
             + check_project._rust_str_list(core, "PHOTO_EXT")
+            + check_project._rust_str_list(core, "LOCAL_PREVIEW_EXT")
             + check_project._rust_str_list(core, "AUDIO_EXT")
         )
         self.assertEqual(list(check_windows_installer.EXTENSIONS), expected)

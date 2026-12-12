@@ -27,10 +27,9 @@ pub fn is_preview_format(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "dng" | "cr2" | "nef" | "arw" | "jxl"
-            )
+            crate::library::LOCAL_PREVIEW_EXT
+                .iter()
+                .any(|k| ext.eq_ignore_ascii_case(k))
         })
 }
 

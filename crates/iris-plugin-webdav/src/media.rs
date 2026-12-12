@@ -12,7 +12,7 @@ pub fn kind_of(path: &Path) -> Option<Kind> {
             "mp4" | "m4v" | "mkv" | "mov" | "webm" | "avi" | "ts" | "m2ts" | "flv" | "wmv"
             | "mpg" | "mpeg" => Kind::Video,
             "jpg" | "jpeg" | "png" | "apng" | "webp" | "gif" | "heic" | "heif" | "avif" | "tif"
-            | "tiff" | "bmp" | "dng" | "cr2" | "nef" | "arw" | "jxl" => Kind::Photo,
+            | "tiff" | "bmp" => Kind::Photo,
             "mp3" | "flac" | "wav" | "m4a" | "aac" | "ogg" | "opus" | "alac" | "aiff" | "wma" => {
                 Kind::Audio
             }
