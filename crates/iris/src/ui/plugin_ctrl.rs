@@ -514,7 +514,8 @@ impl WindowShell {
         }
 
         let needs_modal_sync = self.plugins().modal().focus_pending() || d.consent_changed;
-        let needs_focus_reconcile = d.consent_changed || d.modal_changed || d.close_overlays;
+        // A deferred modal dismissal may be consumed by a later, unrelated poll.
+        let needs_focus_reconcile = needs_modal_sync || d.modal_changed || d.close_overlays;
         if let Some(window) = window {
             self.chrome.pending_focus_reconcile = false;
             if needs_modal_sync {
@@ -523,7 +524,7 @@ impl WindowShell {
             if needs_focus_reconcile {
                 self.reconcile_input_focus(window, cx);
             }
-        } else if needs_modal_sync || needs_focus_reconcile {
+        } else if needs_focus_reconcile {
             self.chrome.pending_focus_reconcile = true;
             dirty = true;
         }
@@ -633,12 +634,17 @@ impl WindowShell {
         }
         let modal = self.app.plugins().active_modal();
         let focus_input = self.text_inputs.sync_plugin_modal(modal);
-        let current_modal_input = modal.is_some()
-            && self
-                .text_inputs
-                .active_form_key
-                .as_deref()
-                .is_some_and(|key| key.starts_with("modal:"))
+        // Plugin readiness invalidates every slot, including an empty modal.
+        // Clear stale modal fields above, but leave other inputs focused.
+        // reconcile_input_focus restores the viewport for a dismissed form.
+        if modal.is_none() {
+            return;
+        }
+        let current_modal_input = self
+            .text_inputs
+            .active_form_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("modal:"))
             && self.text_inputs.form_focus.is_focused(window);
         if focus_input {
             self.text_inputs.form_focus.focus(window);

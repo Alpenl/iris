@@ -772,6 +772,17 @@ impl WindowShell {
                     }
                 }
             }
+            "refresh-plugin-modal" => {
+                // Replay the modal invalidation delivered by plugin discovery
+                // through the same focus and input reconciliation as a poll.
+                self.app.mark_plugin_modal_focus_pending();
+                let mut out = iris_app::PluginBatchOutcome::default();
+                out.dirty_slots.modal = true;
+                out.domain.modal_changed = true;
+                self.apply_plugin_outcome(out, Some(window), cx);
+                let consumed = !self.plugins().modal().focus_pending();
+                eprintln!("[iris/control] refresh-plugin-modal {consumed}");
+            }
             "plugin_dev_open" => {
                 if arg.is_empty() {
                     eprintln!("[iris/control] plugin_dev_open failed: missing path");

@@ -139,14 +139,23 @@ def exercise(s, photos, db, seed):
     saved(4, "green", record_rating=True)
     expect(matches=1, undo=True)
 
-    # Text-field undo must not affect the image that just left the filter.
+    # Plugin discovery can invalidate the empty modal slot while the user
+    # types. Undo must still edit the query, never the photo that left the filter.
+    def palette_state():
+        row = interaction(s)
+        return row["palette_open"], row["palette_focus"], row["viewport_focus"], row["query_chars"]
+
     key(s, f"{MOD}-p")
+    wait(palette_state, lambda state: state == (True, True, False, 0), "palette input focus")
     key(s, "a")
-    wait(lambda: interaction(s), lambda row: row["palette_focus"] and row["query_chars"] == 1, "text entry")
+    wait(palette_state, lambda state: state == (True, True, False, 1), "text entry")
+    check(reply(s, "refresh-plugin-modal") == "true", "plugin modal refresh was not consumed")
+    refreshed = palette_state()
+    check(refreshed == (True, True, False, 1), f"plugin refresh stole palette focus {refreshed}")
     key(s, f"{MOD}-z")
-    wait(lambda: interaction(s), lambda row: row["query_chars"] == 0, "text undo")
+    wait(palette_state, lambda state: state == (True, True, False, 0), "text undo in the palette")
     key(s, "escape")
-    wait(lambda: interaction(s), lambda row: row["viewport_focus"], "photo focus")
+    wait(palette_state, lambda state: state == (False, False, True, 0), "photo focus")
     saved(4, "green")
     key(s, f"{MOD}-z")
     saved(0, "green", record_rating=True)
