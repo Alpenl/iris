@@ -20,9 +20,9 @@ use iris_core::settings::{OnEof, Side};
 
 use super::WindowShell;
 use super::actions::{
-    AddTimeMarker, ClearAbLoop, CycleAbLoop, FitImage, JumpToTime, RotateCw, ShuffleSlideshow,
-    TakeScreenshot, ToggleFavorite, ToggleFilmstrip, ToggleHFlip, ToggleImageSize, ToggleInfo,
-    ToggleMute, ToggleSlideshow, ToggleVFlip,
+    AddTimeMarker, ClearAbLoop, CycleAbLoop, FitImage, JumpToTime, RotateCw, TakeScreenshot,
+    ToggleFavorite, ToggleFilmstrip, ToggleHFlip, ToggleImageSize, ToggleInfo, ToggleMute,
+    ToggleSlideshow, ToggleVFlip,
 };
 use super::controls::playback_mode_icon;
 use super::kit::list_row::{select_row, with_kb_focus_ring};
@@ -70,6 +70,7 @@ pub(super) enum PopoverAction {
     ToggleImageSize,
     ToggleFilmstrip,
     ToggleSlideshow,
+    ShuffleSlideshow,
     RotateCw,
     ToggleHFlip,
     ToggleVFlip,
