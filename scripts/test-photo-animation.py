@@ -198,9 +198,13 @@ def observe(s, path, foreground):
         frame, frozen = state()
         check((frame, frozen) == (ordinal, paused), "missed animation frame before capture")
         destination = s.private_dir / f"{path.name}-{len(shots)}.png"
+        started = time.monotonic()
         check(s.snap(destination), "could not capture animation window")
         elapsed = round((time.monotonic() - start) * 1000)
-        check(state() == (frame, frozen), "animation advanced during capture")
+        duration = round((time.monotonic() - started) * 1000)
+        after = state()
+        check(after == (frame, frozen),
+              f"{path.name} advanced from {(frame, frozen)} to {after} during {duration} ms capture")
         shots.append((destination, rect, width, dict(frame=frame, paused=frozen, ms=elapsed)))
 
     def read_pixels(shot):

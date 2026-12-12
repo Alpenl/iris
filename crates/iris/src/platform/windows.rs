@@ -1471,7 +1471,23 @@ pub(crate) fn snapshot_window(window: &gpui::Window, path: &Path) -> anyhow::Res
             p.swap(0, 2);
             p[3] = 255;
         }
-        image::save_buffer(path, &pixels, w as u32, h as u32, image::ColorType::Rgba8)?;
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+        {
+            // A debug-build PNG filter pass can outlast an animation frame.
+            // The harness discards these files after sampling the pixels.
+            let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+            let mut encoder = png::Encoder::new(file, w as u32, h as u32);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::NoCompression);
+            let mut writer = encoder.write_header()?;
+            writer.write_image_data(&pixels)?;
+            writer.finish()?;
+        } else {
+            image::save_buffer(path, &pixels, w as u32, h as u32, image::ColorType::Rgba8)?;
+        }
     }
     Ok(())
 }

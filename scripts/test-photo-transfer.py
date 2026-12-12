@@ -132,7 +132,18 @@ def exercise(session, board, root, inputs, release):
                                    ("file", "File copied", "file_references")]:
         before = board.revision()
         menu(session, action)
-        toast(session, message)
+        # The native receiver and app must agree on a new transfer. Report
+        # only known outcomes, never arbitrary UI text or clipboard content.
+        def published():
+            line = session.query_ui_line()
+            for failure in ("Clipboard unavailable", "Copy failed. Check the original photo.",
+                            "Copy failed. Clipboard changed or unavailable."):
+                if failure in line:
+                    raise AssertionError(f"{action} reported {failure} (initial revision zero={before == 0})")
+            return {"confirmed": message in line, "changed": board.revision() != before,
+                    "active": controls(session)["active"]}
+
+        wait(published, lambda row: row["changed"] and row["confirmed"], f"clipboard {action}")
         data[field] = board.receive(action, before, session.proc.pid)
 
     menu(session, "screenshot")

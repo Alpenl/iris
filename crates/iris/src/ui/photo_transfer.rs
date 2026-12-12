@@ -173,7 +173,17 @@ impl WindowShell {
                 {
                     return;
                 }
-                if data.is_some_and(|data| board.publish(window, data)) {
+                let Some(data) = data else {
+                    this.show_error_toast(
+                        loc.pick(
+                            "复制失败，请检查原图",
+                            "Copy failed. Check the original photo.",
+                        ),
+                        cx,
+                    );
+                    return;
+                };
+                if board.publish(window, data) {
                     let message = match kind {
                         CopyPhoto::Image => loc.pick("图片已复制", "Image copied"),
                         CopyPhoto::File => loc.pick("文件已复制", "File copied"),
@@ -182,8 +192,8 @@ impl WindowShell {
                 } else {
                     this.show_error_toast(
                         loc.pick(
-                            "复制失败，请检查原图或剪贴板",
-                            "Copy failed. Check the original or clipboard.",
+                            "复制失败，剪贴板已更改或不可用",
+                            "Copy failed. Clipboard changed or unavailable.",
                         ),
                         cx,
                     );
