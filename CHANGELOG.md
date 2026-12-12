@@ -6,6 +6,18 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [Unreleased]
+
+### Playback and backups
+
+- Set intro and outro lengths for local videos in the same folder under Settings → Playback → Video ([#250](https://github.com/Alpenl/iris/issues/250)). You can rewind into the intro or seek into the credits. The rules stay in your profile and are inactive in privacy mode.
+- If Iris quits during a backup import, the next launch attempts to restore the original settings, shortcuts, bookmarks and presets before using them. If recovery cannot safely finish, Iris preserves the files and explains why startup stopped.
+
+### Development and release checks
+
+- Compare the installed Windows and macOS payloads with their ZIPs. Before publishing, exercise the previous updater against the signed candidate. A retry checks existing assets before filling any verified gaps.
+- Use `scripts/dev.py` to inspect prerequisites, run relevant checks, reproduce playback tests, compare performance runs and review which acceptance checks still lack evidence.
+
 ## [v0.0.35] — 2026-12-12
 
 ### Queues and privacy
