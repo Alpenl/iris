@@ -156,7 +156,8 @@ impl AnnotationJobState {
         }
         match result {
             Ok(snapshot) => {
-                let _ = store.apply_annotation_snapshot(snapshot);
+                out.domain.annotations_changed =
+                    store.apply_annotation_snapshot(snapshot).unwrap_or(false);
                 if saving {
                     out.push_toast(locale.pick("个人标记已保存", "Annotations saved"), false);
                 }

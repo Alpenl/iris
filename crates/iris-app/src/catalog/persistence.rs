@@ -441,6 +441,8 @@ impl CatalogController {
     }
 
     pub(crate) fn accept_shared_annotations(&mut self, snapshot: AnnotationSnapshot) -> bool {
-        self.store.apply_annotation_snapshot(snapshot).is_ok()
+        self.store
+            .apply_annotation_snapshot(snapshot)
+            .unwrap_or(false)
     }
 }

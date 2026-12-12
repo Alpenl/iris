@@ -139,14 +139,16 @@ impl AnnotationSnapshot {
 }
 
 impl AnnotationStore {
-    pub fn accept(&mut self, snapshot: AnnotationSnapshot) {
+    pub fn accept(&mut self, snapshot: AnnotationSnapshot) -> bool {
         if snapshot.revision <= self.revision {
-            return;
+            return false;
         }
+        let changed = !self.loaded || self.records != snapshot.records;
         self.records = snapshot.records;
         self.loaded = true;
         self.revision = snapshot.revision;
         self.lease = Some(snapshot.lease);
+        changed
     }
 }
 

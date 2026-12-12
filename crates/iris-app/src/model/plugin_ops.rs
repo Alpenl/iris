@@ -32,6 +32,9 @@ impl<S: SessionPort> AppModel<S> {
         if out.domain.uninstalled_changed && self.reconcile_missing_plugin_theme() {
             out.domain.theme_changed = true;
         }
+        if out.domain.annotations_changed && self.catalog.invalidate_photo_filter() {
+            out.domain.catalog_changed = true;
+        }
         if out.domain.catalog_changed || out.domain.favorites_changed {
             self.rebuild_directory_rows();
         }

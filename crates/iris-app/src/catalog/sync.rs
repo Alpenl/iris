@@ -12,7 +12,7 @@ use iris_core::library::{self, FolderEntry, Kind, ScanResult, SortBy, SortOrder}
 use iris_core::media_uri::MediaUri;
 use iris_plugin_host::catalog_item_from_source_entry;
 
-use super::{CatalogController, DirRow, StepAction};
+use super::{CatalogController, DirRow, PhotoFilter, StepAction};
 use crate::playback::SessionPort;
 use crate::plugins::{ActiveSource, PluginController};
 
@@ -43,6 +43,7 @@ pub(super) struct BuiltSourceKey {
 pub(super) struct BuiltRowsKey {
     pub(super) source_key: BuiltSourceKey,
     pub(super) filter: MediaFilter,
+    pub(super) photo_filter: PhotoFilter,
     pub(super) search_query: String,
     pub(super) has_up_row: bool,
     pub(super) up_parent: Option<String>,
@@ -260,24 +261,26 @@ impl CatalogController {
                 ActiveSource::Plugin(ps)
                     if ps.remote_search_query.as_deref() == Some(trimmed)
             );
-        let (has_up_row, up_parent) = if trimmed.is_empty() && self.filter == MediaFilter::All {
-            match &self.active_source {
-                ActiveSource::Local => (
-                    self.local_dir.folder().and_then(Path::parent).is_some(),
-                    None,
-                ),
-                ActiveSource::Plugin(ps) => {
-                    let at_sub = ps.parent_id.is_some()
-                        || ps
-                            .folder_id
-                            .as_deref()
-                            .is_some_and(|f| !f.is_empty() && f != "/");
-                    (at_sub, ps.parent_id.clone())
+        let (has_up_row, up_parent) =
+            if trimmed.is_empty() && self.filter == MediaFilter::All && !self.photo_filter.active()
+            {
+                match &self.active_source {
+                    ActiveSource::Local => (
+                        self.local_dir.folder().and_then(Path::parent).is_some(),
+                        None,
+                    ),
+                    ActiveSource::Plugin(ps) => {
+                        let at_sub = ps.parent_id.is_some()
+                            || ps
+                                .folder_id
+                                .as_deref()
+                                .is_some_and(|f| !f.is_empty() && f != "/");
+                        (at_sub, ps.parent_id.clone())
+                    }
                 }
-            }
-        } else {
-            (false, None)
-        };
+            } else {
+                (false, None)
+            };
         let (load_more_folder, load_more_token) = match &self.active_source {
             ActiveSource::Plugin(ps) if self.filter != MediaFilter::FavoritesOnly => {
                 if let Some(np) = &ps.next_page {
@@ -291,6 +294,7 @@ impl CatalogController {
         BuiltRowsKey {
             source_key,
             filter: self.filter,
+            photo_filter: self.photo_filter,
             search_query: self.search_query.clone(),
             has_up_row,
             up_parent,
@@ -384,6 +388,14 @@ impl CatalogController {
     ) {
         let current_uri = player.current_media_uri();
         let current_local = player.current();
+        if self.photo_filter.active()
+            && (player.kind() != Some(Kind::Photo)
+                || current_local.is_none()
+                || !player.may_share_current_identity()
+                || !self.store.annotations_available())
+        {
+            self.photo_filter = PhotoFilter::default();
+        }
         self.rebuild_rows(plugins, current_uri.as_ref(), current_local);
     }
 
@@ -395,6 +407,9 @@ impl CatalogController {
         current_local: Option<&Path>,
     ) {
         self.sync_favorites_from_store();
+        if !self.active_source.is_local() && !self.is_queue_active(current_uri) {
+            self.photo_filter = PhotoFilter::default();
+        }
 
         let fallback_uri = current_uri
             .is_none()
@@ -505,7 +520,7 @@ impl CatalogController {
         };
         let mut rows = Vec::with_capacity(est_cap + 2);
         let mut items = Vec::with_capacity(est_cap);
-        if trimmed.is_empty() && self.filter == MediaFilter::All {
+        if trimmed.is_empty() && self.filter == MediaFilter::All && !self.photo_filter.active() {
             match &self.active_source {
                 ActiveSource::Local => {
                     if let Some(parent) = self.local_dir.folder().and_then(Path::parent) {
@@ -552,7 +567,11 @@ impl CatalogController {
                 MediaFilter::Audio => item.media_kind() == Some(Kind::Audio),
                 MediaFilter::FavoritesOnly => store.is_favorite(&item.uri),
             };
-            if !type_ok {
+            if !type_ok
+                || (self.photo_filter.active()
+                    && (item.media_kind() != Some(Kind::Photo)
+                        || !self.photo_filter.matches(&item.uri, store)))
+            {
                 continue;
             }
             if has_query
@@ -666,11 +685,12 @@ impl CatalogController {
     }
 
     pub fn set_filter(&mut self, filter: MediaFilter, current_uri: Option<&MediaUri>) {
-        if self.filter == filter && self.built_rows_key.is_some() {
+        if !self.photo_filter.active() && self.filter == filter && self.built_rows_key.is_some() {
             self.sync_current_selection(current_uri);
             return;
         }
         self.filter = filter;
+        self.photo_filter = PhotoFilter::default();
         self.filter_rows(current_uri);
     }
 
@@ -867,7 +887,9 @@ impl CatalogController {
             return None;
         }
         if self.is_queue_active(Some(current)) {
-            let next = self.queue.step_photo(current, dir)?;
+            let next = self.queue.step_photo_matching(current, dir, |uri| {
+                self.photo_filter.matches(uri, &self.store)
+            })?;
             return Some(StepAction::OpenMediaUri {
                 uri: next.uri.clone(),
                 title: Some(next.title.clone()),
@@ -875,11 +897,13 @@ impl CatalogController {
         }
         if let Some(path) = current.as_local_path() {
             let photos = &self.photo_paths;
-            if photos.len() < 2 {
-                return None;
-            }
-            let pos = self.photo_index(path)?;
-            let next = (pos as isize + dir).rem_euclid(photos.len() as isize) as usize;
+            let next = match self.photo_index(path) {
+                Some(pos) if photos.len() > 1 => {
+                    (pos as isize + dir).rem_euclid(photos.len() as isize) as usize
+                }
+                Some(_) => return None,
+                None => self.step_from_excluded_photo(current, dir)?,
+            };
             return Some(StepAction::OpenMediaUri {
                 uri: MediaUri::Local(photos[next].clone()),
                 title: None,

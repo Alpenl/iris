@@ -399,6 +399,7 @@ impl<S: SessionPort> AppModel<S> {
             self.privacy_epoch = self.privacy_epoch.wrapping_add(1);
             self.plugins.cancel_host_annotations();
             self.photo_edits = Default::default();
+            self.set_photo_filter(Default::default());
             self.cancel_in_flight_media_loads();
             // A private video's folder stays private until another public open.
             self.playback.forget_folder_skip();

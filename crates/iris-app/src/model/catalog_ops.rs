@@ -602,6 +602,12 @@ impl<S: SessionPort> AppModel<S> {
         {
             return None;
         }
+        if self.catalog.photo_filter().active()
+            && let Some(path) = self.playback.pending_path()
+            && let Some(index) = self.catalog.photo_index(path)
+        {
+            return Some(index);
+        }
         let playing = self.catalog.filmstrip_index();
         if self.catalog.photo_paths().get(playing)?.as_path() != session.current()? {
             return None;
@@ -641,15 +647,12 @@ impl<S: SessionPort> AppModel<S> {
             return false;
         };
         if self.catalog.is_queue_active(Some(&current)) {
-            return delta != 0
-                && self
-                    .catalog
-                    .queue()
-                    .items()
-                    .iter()
-                    .any(|item| item.kind == Kind::Photo && item.uri != current);
+            return delta != 0 && self.catalog.has_other_queue_photo(&current);
         }
-        if current.as_local_path().is_some() && self.playback.pending_path().is_none() {
+        if current.as_local_path().is_some()
+            && self.playback.pending_path().is_none()
+            && !self.catalog.photo_filter().active()
+        {
             return delta != 0 && self.photo_filmstrip_available();
         }
         self.catalog.photo_step_target(&current, delta).is_some()

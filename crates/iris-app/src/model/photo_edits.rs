@@ -8,7 +8,10 @@ use iris_core::media_uri::MediaUri;
 use iris_core::store::{AnnotationEdit, AnnotationSnapshot, PhotoMarkChange};
 
 use super::AppModel;
-use crate::{PendingHostAnnotation, PluginBatchOutcome, SessionPort, StepAction};
+use crate::{
+    PendingHostAnnotation, PhotoFilter, PhotoRatingFilter, PluginBatchOutcome, SessionPort,
+    StepAction,
+};
 
 const HISTORY_LIMIT: usize = 100;
 
@@ -89,6 +92,38 @@ impl<S: SessionPort> AppModel<S> {
         self.can_access_photo_annotations()
             && self.playback.session().current().is_some()
             && self.catalog.store().annotations_available()
+    }
+
+    pub fn set_photo_filter(&mut self, filter: PhotoFilter) -> bool {
+        if filter.active()
+            && (!self.can_cull_photos()
+                || self.has_media_load_pending()
+                || (!self.catalog.active_source().is_local()
+                    && !self.is_queue_active_for_current())
+                || matches!(
+                    filter.rating,
+                    PhotoRatingFilter::Exact(0 | 6..) | PhotoRatingFilter::AtLeast(0 | 6..)
+                ))
+        {
+            return false;
+        }
+        if let Some(edit) = &mut self.photo_edits.pending {
+            edit.advance_from = None;
+        }
+        let current = self.playback.session().current_media_uri();
+        self.catalog.set_photo_filter(filter, current.as_ref());
+        true
+    }
+
+    pub fn matching_photo_count(&self) -> usize {
+        if !self.can_cull_photos() {
+            return 0;
+        }
+        if self.is_queue_active_for_current() {
+            self.catalog.matching_queue_photos()
+        } else {
+            self.catalog.photo_paths().len()
+        }
     }
 
     pub fn photo_auto_advance(&self) -> bool {
@@ -181,9 +216,16 @@ impl<S: SessionPort> AppModel<S> {
     /// Apply an immutable, already-accounted snapshot. Never reopen the store
     /// on a sibling window's UI thread or copy another window's undo history.
     pub fn accept_shared_photo_annotations(&mut self, snapshot: AnnotationSnapshot) -> bool {
-        self.can_access_photo_annotations()
-            && self.playback.session().current().is_some()
-            && self.catalog.accept_shared_annotations(snapshot)
+        if !self.can_access_photo_annotations()
+            || self.playback.session().current().is_none()
+            || !self.catalog.accept_shared_annotations(snapshot)
+        {
+            return false;
+        }
+        if self.catalog.invalidate_photo_filter() {
+            self.rebuild_directory_rows();
+        }
+        true
     }
 
     pub fn finish_host_annotation(

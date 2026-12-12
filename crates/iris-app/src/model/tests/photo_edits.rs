@@ -3,6 +3,7 @@ use crate::{
     HostAnnotationCompletion, PendingHostAnnotation,
     PhotoHistoryAction::{Redo, Undo},
 };
+use crate::{PhotoColorFilter as Color, PhotoFilter, PhotoRatingFilter as Rating};
 use iris_core::{catalog::LocalDirectory, library::entry_from_path, store::AnnotationSnapshot};
 
 type App = AppModel<MockAppSession>;
@@ -198,4 +199,189 @@ fn two_windows_share_marks_but_conflicts_never_overwrite_or_copy_history() {
     assert_eq!((mark.rating, mark.color), (5, Some(ColorLabel::Red)));
     let disk = Store::load_from_dir(&dir.join("store"));
     assert_eq!(disk.annotations(&a).unwrap(), mark);
+}
+
+fn show(app: &mut App, file: &Path) {
+    app.playback.session_mut().local_path = Some(file.to_path_buf());
+    app.rebuild_directory_rows();
+}
+
+fn filter(app: &mut App, rating: Rating, color: Color) {
+    assert!(app.set_photo_filter(PhotoFilter { rating, color }));
+}
+
+#[test]
+fn photo_filters_intersect_search_and_keep_the_current_sort_anchor() {
+    let dir = TempAppDir::new("photo-filter");
+    let mut app = album(&dir);
+    let [a, b, c] = ["a.jpg", "b.jpg", "c.jpg"].map(|name| dir.join(name));
+    let red = Color::Label(ColorLabel::Red);
+    rate(&mut app, 3);
+    label(&mut app, Some(ColorLabel::Red));
+    show(&mut app, &c);
+    rate(&mut app, 5);
+    label(&mut app, Some(ColorLabel::Red));
+    show(&mut app, &b);
+    filter(&mut app, Rating::Unrated, Color::Any);
+    assert_eq!(app.catalog.photo_paths(), std::slice::from_ref(&b));
+    assert_eq!(app.selected_photo_index(), Some(0));
+    assert!(!app.can_step_photo(1));
+    filter(&mut app, Rating::Exact(3), red);
+    assert_eq!(app.catalog.photo_paths(), std::slice::from_ref(&a));
+    assert!(app.can_step_photo(1));
+    assert_eq!(app.selected_photo_index(), None);
+    filter(&mut app, Rating::AtLeast(3), red);
+    assert_eq!(app.catalog.photo_paths(), &[a.clone(), c.clone()]);
+    assert_eq!(
+        destination(app.photo_step_target(-1)),
+        Some(MediaUri::Local(a.clone()))
+    );
+    assert_eq!(
+        destination(app.photo_step_target(1)),
+        Some(MediaUri::Local(c.clone()))
+    );
+    app.begin_local_open(Some(c.clone()));
+    assert_eq!(app.selected_photo_index(), Some(1));
+    assert_eq!(
+        destination(app.photo_step_target(1)),
+        Some(MediaUri::Local(a.clone()))
+    );
+    assert!(!app.set_photo_filter(PhotoFilter {
+        rating: Rating::Unrated,
+        color: Color::Any
+    }));
+    app.cancel_in_flight_media_loads();
+    app.cycle_sort();
+    assert_eq!(
+        destination(app.photo_step_target(1)),
+        Some(MediaUri::Local(a.clone()))
+    );
+    app.set_search_query("c.jpg".into());
+    assert_eq!(app.catalog.photo_paths(), std::slice::from_ref(&c));
+    assert_eq!(app.matching_photo_count(), 1);
+    filter(&mut app, Rating::AtLeast(3), Color::Unlabelled);
+    assert_eq!(app.matching_photo_count(), 0);
+    assert!(app.photo_step_target(1).is_none());
+    assert!(app.catalog.rows().is_empty());
+    app.set_photo_filter(PhotoFilter::default());
+    assert_eq!(app.catalog.photo_paths(), std::slice::from_ref(&c));
+    app.set_search_query(String::new());
+    assert_eq!(app.catalog.playable_count(), 4);
+}
+
+#[test]
+fn photo_filter_reacts_to_save_history_peer_edits_and_privacy() {
+    let dir = TempAppDir::new("photo-filter-edits");
+    let mut app = album(&dir);
+    let mut peer = album(&dir);
+    let [a, b, c] = ["a.jpg", "b.jpg", "c.jpg"].map(|name| dir.join(name));
+    show(&mut app, &b);
+    filter(&mut app, Rating::Unrated, Color::Any);
+    app.set_photo_auto_advance(true);
+    let saved = rate(&mut app, 4);
+    assert_eq!(destination(saved.advance), Some(MediaUri::Local(c.clone())));
+    assert_eq!(app.catalog.photo_paths(), &[a.clone(), c.clone()]);
+    assert!(app.selected_photo_index().is_none());
+    replay(&mut app, Undo);
+    assert_eq!(app.selected_photo_index(), Some(1));
+    assert_eq!(app.matching_photo_count(), 3);
+    replay(&mut app, Redo);
+    assert_eq!(app.matching_photo_count(), 2);
+    let reviewed = rate(&mut peer, 1).shared.unwrap();
+    assert!(app.accept_shared_photo_annotations(reviewed));
+    assert_eq!(app.catalog.photo_paths(), std::slice::from_ref(&c));
+    assert_eq!(
+        destination(app.photo_step_target(1)),
+        Some(MediaUri::Local(c))
+    );
+    app.set_privacy_mode(true);
+    assert!(!app.catalog.photo_filter().active());
+    assert_eq!(app.catalog.playable_count(), 4);
+    assert_eq!(app.matching_photo_count(), 0);
+    assert!(!app.set_photo_filter(PhotoFilter {
+        rating: Rating::Unrated,
+        color: Color::Any
+    }));
+    app.set_privacy_mode(false);
+    assert!(!app.catalog.photo_filter().active());
+    app.playback.session_mut().private_identity = true;
+    assert!(!app.set_photo_filter(PhotoFilter {
+        rating: Rating::Any,
+        color: Color::Unlabelled
+    }));
+}
+
+#[test]
+fn photo_filter_steps_the_queue_without_consuming_it_or_falling_through_to_the_folder() {
+    let dir = TempAppDir::new("photo-filter-queue");
+    let mut app = album(&dir);
+    let [a, b, c] = ["a.jpg", "b.jpg", "c.jpg"].map(|name| dir.join(name));
+    rate(&mut app, 1);
+    for (path, kind) in [
+        (a.clone(), Kind::Photo),
+        (dir.join("movie.mp4"), Kind::Video),
+        (b.clone(), Kind::Photo),
+        (c.clone(), Kind::Photo),
+    ] {
+        assert!(app.push_queue_item(QueueItem::new(MediaUri::Local(path), "item", kind)));
+    }
+    show(&mut app, &b);
+    filter(&mut app, Rating::Unrated, Color::Any);
+    assert_eq!(app.matching_photo_count(), 2);
+    assert_eq!(app.selected_photo_index(), None);
+    let before = app.queue_items_snapshot();
+    for order in [
+        QueueOrder::Sequential,
+        QueueOrder::RepeatAll,
+        QueueOrder::Shuffle,
+    ] {
+        app.set_queue_order(order);
+        assert_eq!(
+            destination(app.photo_step_target(1)),
+            Some(MediaUri::Local(c.clone()))
+        );
+        assert_eq!(
+            destination(app.photo_step_target(-1)),
+            Some(MediaUri::Local(c.clone()))
+        );
+    }
+    app.set_photo_auto_advance(true);
+    assert_eq!(
+        destination(rate(&mut app, 3).advance),
+        Some(MediaUri::Local(c.clone()))
+    );
+    show(&mut app, &c);
+    assert!(!app.can_step_photo(1));
+    assert!(rate(&mut app, 2).advance.is_none());
+    assert_eq!(app.matching_photo_count(), 0);
+    assert_eq!(app.queue_items_snapshot(), before);
+    filter(&mut app, Rating::Exact(1), Color::Any);
+    assert_eq!(
+        destination(app.photo_step_target(1)),
+        Some(MediaUri::Local(a))
+    );
+}
+
+#[test]
+fn photo_filter_rejects_invalid_values_and_never_calls_unreadable_data_unrated() {
+    let dir = TempAppDir::new("photo-filter-corrupt");
+    let mut app = album(&dir);
+    filter(&mut app, Rating::Exact(3), Color::Any);
+    for invalid in [Rating::Exact(6), Rating::AtLeast(0)] {
+        assert!(!app.set_photo_filter(PhotoFilter {
+            rating: invalid,
+            color: Color::Any
+        }));
+        assert_eq!(app.catalog.photo_filter().rating, Rating::Exact(3));
+    }
+    let path = dir.join("store/annotations.json");
+    std::fs::write(&path, b"corrupt").unwrap();
+    app.refresh_shared_stores();
+    assert!(!app.can_cull_photos());
+    assert!(!app.catalog.photo_filter().active());
+    assert!(!app.set_photo_filter(PhotoFilter {
+        rating: Rating::Unrated,
+        color: Color::Any
+    }));
+    assert_eq!(std::fs::read(path).unwrap(), b"corrupt");
 }

@@ -11,7 +11,10 @@ use gpui::{
     App, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, MouseButton,
     ParentElement, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
-use iris_app::{PendingHostAnnotation, PhotoHistoryAction, PluginBatchOutcome};
+use iris_app::{
+    PendingHostAnnotation, PhotoColorFilter, PhotoFilter, PhotoHistoryAction, PhotoRatingFilter,
+    PluginBatchOutcome,
+};
 use iris_core::library::Kind;
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
@@ -85,6 +88,24 @@ pub(in crate::ui) fn unique_quick_marker_id(
 }
 
 impl WindowShell {
+    pub(in crate::ui) fn change_photo_filter(
+        &mut self,
+        filter: PhotoFilter,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.app.set_photo_filter(filter) {
+            return;
+        }
+        self.stop_slideshow();
+        self.catalog_ui.dir_focus_index = None;
+        self.reset_directory_scroll();
+        if self.catalog_ui.sidebar_kb_active {
+            self.sync_sidebar_kb_cursor();
+        }
+        self.ensure_filmstrip_thumbnails(cx);
+        self.notify_ui(cx);
+    }
+
     pub(in crate::ui) fn rate_photo(
         &mut self,
         action: &RatePhoto,
@@ -243,6 +264,125 @@ impl WindowShell {
     }
 }
 
+fn photo_filters(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> gpui::Div {
+    use PhotoColorFilter as Color;
+    use PhotoRatingFilter as Rating;
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let generation = m.playback().load_generation();
+    let current = m.catalog().photo_filter();
+    let count = m.app.matching_photo_count();
+    let scope = if m.app.is_queue_active_for_current() {
+        loc.pick("队列筛选", "Filter queue photos")
+    } else {
+        loc.pick("筛选照片", "Filter photos")
+    };
+    let on_filter = |next: PhotoFilter| {
+        model_listener(model, move |this, _: &gpui::ClickEvent, _, cx| {
+            if this.playback().load_generation() == generation {
+                this.change_photo_filter(next, cx);
+            }
+        })
+    };
+    let rating_choice = |id: usize, text: String, rating| {
+        chip_button(
+            ("photo-rating-filter", id),
+            text,
+            current.rating == rating,
+            t,
+        )
+        .on_click(on_filter(PhotoFilter { rating, ..current }))
+    };
+    let row = || hstack(3.).w_full().flex_wrap();
+    let all = loc.pick("不限", "Any");
+    let color_choices = COLOR_LABELS.iter().copied().enumerate().map(|(id, label)| {
+        let color = label.map_or(Color::Unlabelled, Color::Label);
+        let selected = current.color == color;
+        let id = ("photo-color-filter", id);
+        let choice = if let Some(label) = label {
+            ghost(id, selected, t)
+                .min_w(t.control_h_sm)
+                .h(t.control_h_sm)
+                .when(selected, |d| d.border_1().border_color(t.text))
+                .child(div().size(t.icon_sm).rounded_full().bg(label_swatch(label)))
+                .tooltip(tip(color_label_name(loc, label), None))
+        } else {
+            chip_button(id, loc.pick("无色标", "Unlabelled"), selected, t)
+        };
+        choice.on_click(on_filter(PhotoFilter { color, ..current }))
+    });
+    vstack(5.)
+        .w_full()
+        .pt(px(6.))
+        .mt(px(4.))
+        .border_t_1()
+        .border_color(t.line)
+        .child(
+            row()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(t.text_sm)
+                        .text_color(t.text)
+                        .child(format!("{scope} · {count}")),
+                )
+                .when(current.active(), |d| {
+                    d.child(
+                        chip_button(
+                            "reset-photo-filter",
+                            loc.pick("清除筛选", "Clear filters"),
+                            false,
+                            t,
+                        )
+                        .on_click(on_filter(PhotoFilter::default())),
+                    )
+                }),
+        )
+        .child(
+            row()
+                .child(rating_choice(0, all.to_owned(), Rating::Any))
+                .child(rating_choice(
+                    1,
+                    loc.pick("未评分", "Unrated").to_owned(),
+                    Rating::Unrated,
+                )),
+        )
+        .child(row().children((1u8..=5).map(|stars| {
+            rating_choice(
+                1 + usize::from(stars),
+                format!("{stars}★"),
+                Rating::Exact(stars),
+            )
+        })))
+        .child(row().children((1u8..=5).map(|stars| {
+            rating_choice(
+                6 + usize::from(stars),
+                format!("≥{stars}★"),
+                Rating::AtLeast(stars),
+            )
+        })))
+        .child(
+            row()
+                .child(
+                    chip_button("photo-any-color", all, current.color == Color::Any, t).on_click(
+                        on_filter(PhotoFilter {
+                            color: Color::Any,
+                            ..current
+                        }),
+                    ),
+                )
+                .children(color_choices),
+        )
+        .when(current.active() && count == 0, |d| {
+            d.child(
+                div()
+                    .text_size(t.text_sm)
+                    .text_color(t.text_dim)
+                    .child(loc.pick("没有匹配的照片", "No matching photos")),
+            )
+        })
+}
+
 pub(in crate::ui) fn render_personal_annotations(
     model: &Entity<WindowShell>,
     t: ThemeTokens,
@@ -391,6 +531,11 @@ pub(in crate::ui) fn render_personal_annotations(
                                 }),
                             )),
                         ))
+                        .when(
+                            m.catalog().active_source().is_local()
+                                || m.app.is_queue_active_for_current(),
+                            |p| p.child(photo_filters(model, t, cx)),
+                        )
                 })
                 .into_any_element(),
         );

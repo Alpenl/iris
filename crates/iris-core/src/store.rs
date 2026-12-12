@@ -252,12 +252,11 @@ impl Store {
     pub fn apply_annotation_snapshot(
         &mut self,
         snapshot: AnnotationSnapshot,
-    ) -> Result<(), AnnotationError> {
+    ) -> Result<bool, AnnotationError> {
         if self.target_dir().as_ref() != Some(&snapshot.directory) {
             return Err(AnnotationError::Denied);
         }
-        self.annotations.accept(snapshot);
-        Ok(())
+        Ok(self.annotations.accept(snapshot))
     }
 
     pub fn favorites(&self) -> Vec<MediaUri> {
