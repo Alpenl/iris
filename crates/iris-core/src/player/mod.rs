@@ -364,22 +364,14 @@ impl Session {
         }
     }
 
-    pub fn open(&mut self, prepared: Prepared, resume: f64) -> Result<LocalDirectory> {
+    pub fn open(&mut self, prepared: Prepared, resume: f64) -> Result<Arc<LocalDirectory>> {
         let Prepared {
-            folder,
-            entries,
-            subfolders,
+            directory: dir,
             target,
             kind,
             photo,
             native_photo,
-            ..
         } = prepared;
-        let dir = LocalDirectory {
-            folder: Some(folder),
-            entries,
-            subfolders,
-        };
         match target {
             Some(path) if native_photo => {
                 let size = photo

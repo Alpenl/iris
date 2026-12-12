@@ -200,7 +200,7 @@ impl WindowShell {
         let same_album = session
             .current()?
             .parent()
-            .is_some_and(|folder| folder == item.folder());
+            .is_some_and(|folder| Some(folder) == item.folder());
         let keep = (self.photos.keep_view || self.photos.comparing())
             && !self.catalog_ui.slideshow.is_active();
         (same_album

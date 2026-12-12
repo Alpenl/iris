@@ -1,6 +1,7 @@
 //! Off-UI-thread folder scanning and photo header preparation (`safe_resolve_path` + `scan_local_or_share`).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Result;
 
@@ -13,7 +14,7 @@ use crate::photo::{self, Photo};
 #[derive(Debug)]
 pub struct UnreadablePhoto {
     pub path: PathBuf,
-    pub directory: LocalDirectory,
+    pub directory: Arc<LocalDirectory>,
 }
 
 impl std::fmt::Display for UnreadablePhoto {
@@ -24,9 +25,7 @@ impl std::fmt::Display for UnreadablePhoto {
 
 /// A folder scan and photo probe done off the UI thread, ready to load.
 pub struct Prepared {
-    pub(super) folder: PathBuf,
-    pub(super) entries: Vec<Entry>,
-    pub(super) subfolders: Vec<FolderEntry>,
+    pub(super) directory: Arc<LocalDirectory>,
     pub(super) target: Option<PathBuf>,
     pub(super) kind: Option<Kind>,
     pub(super) photo: Option<Photo>,
@@ -39,16 +38,16 @@ impl Prepared {
         self.target.as_deref()
     }
 
-    pub fn folder(&self) -> &Path {
-        &self.folder
+    pub fn folder(&self) -> Option<&Path> {
+        self.directory.folder()
     }
 
     pub fn entries(&self) -> &[Entry] {
-        &self.entries
+        self.directory.entries()
     }
 
     pub fn subfolders(&self) -> &[FolderEntry] {
-        &self.subfolders
+        self.directory.subfolders()
     }
 
     pub fn kind(&self) -> Option<Kind> {
@@ -117,7 +116,7 @@ impl Prepared {
 
 /// Resolves `path` to its folder listing and photo header metadata without blocking
 /// on slow network share `canonicalize` or full per-file `stat` scans.
-pub fn prepare(path: &Path, cached: Option<(PathBuf, ScanResult)>) -> Result<Prepared> {
+pub fn prepare(path: &Path, cached: Option<Arc<LocalDirectory>>) -> Result<Prepared> {
     let path = library::safe_resolve_path(path);
     let meta = match std::fs::metadata(&path) {
         Ok(meta) => meta,
@@ -126,7 +125,7 @@ pub fn prepare(path: &Path, cached: Option<(PathBuf, ScanResult)>) -> Result<Pre
             // Retain the current album and its last known position on failure.
             return Err(anyhow::Error::from(error).context(UnreadablePhoto {
                 path,
-                directory: LocalDirectory::default(),
+                directory: Arc::default(),
             }));
         }
         Err(error) => return Err(error.into()),
@@ -141,19 +140,25 @@ pub fn prepare(path: &Path, cached: Option<(PathBuf, ScanResult)>) -> Result<Pre
     } else {
         anyhow::bail!("media path is not a regular file or directory");
     };
-    let ScanResult {
-        entries,
-        subfolders,
-    } = match cached {
-        Some((dir, scan)) if dir == folder => scan,
-        _ => library::scan_local_or_share(&folder),
-    };
+    let directory = cached
+        .filter(|d| d.folder() == Some(folder.as_path()))
+        .unwrap_or_else(|| {
+            let ScanResult {
+                entries,
+                subfolders,
+            } = library::scan_local_or_share(&folder);
+            Arc::new(LocalDirectory {
+                folder: Some(folder),
+                entries,
+                subfolders,
+            })
+        });
     let (target, kind, needs_file_check) = match file {
         Some(file) => {
             let kind = library::kind_of(&file);
             (Some(file), kind, false)
         }
-        None => entries.first().map_or((None, None, false), |e| {
+        None => directory.entries.first().map_or((None, None, false), |e| {
             (Some(e.path.clone()), Some(e.kind), true)
         }),
     };
@@ -163,13 +168,11 @@ pub fn prepare(path: &Path, cached: Option<(PathBuf, ScanResult)>) -> Result<Pre
     {
         anyhow::bail!("media path is not a regular file");
     }
-    prepare_target(folder, entries, subfolders, target, kind)
+    prepare_target(directory, target, kind)
 }
 
 fn prepare_target(
-    folder: PathBuf,
-    entries: Vec<Entry>,
-    subfolders: Vec<FolderEntry>,
+    directory: Arc<LocalDirectory>,
     target: Option<PathBuf>,
     kind: Option<Kind>,
 ) -> Result<Prepared> {
@@ -179,11 +182,7 @@ fn prepare_target(
             Err(error) => {
                 return Err(error.context(UnreadablePhoto {
                     path: path.to_owned(),
-                    directory: LocalDirectory {
-                        folder: Some(folder),
-                        entries,
-                        subfolders,
-                    },
+                    directory,
                 }));
             }
         },
@@ -191,9 +190,7 @@ fn prepare_target(
     };
     Ok(Prepared {
         native_photo: false,
-        folder,
-        entries,
-        subfolders,
+        directory,
         target,
         kind,
         photo,
@@ -239,18 +236,27 @@ pub fn prepare_queue(paths: Vec<PathBuf>) -> Result<Prepared> {
         .unwrap_or_else(|| PathBuf::from("."));
     let target = first.path.clone();
     let kind = first.kind;
-    prepare_target(folder, entries, vec![], Some(target), Some(kind))
+    prepare_target(
+        Arc::new(LocalDirectory {
+            folder: Some(folder),
+            entries,
+            subfolders: vec![],
+        }),
+        Some(target),
+        Some(kind),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     use iris_mpv::Mpv;
 
-    use super::{UnreadablePhoto, prepare, prepare_queue};
-    use crate::library::{self, Kind, ScanResult};
+    use super::{LocalDirectory, UnreadablePhoto, prepare, prepare_queue};
+    use crate::library::{self, Kind};
     use crate::media_uri::MediaUri;
     use crate::player::{
         Command, RemoteMediaRequest, RemoteSubtitle, Session, SessionEvent, Track, TrackKind,
@@ -408,22 +414,27 @@ mod tests {
         let folder = library::safe_resolve_path(&dir);
 
         let opened = prepare(&dir, None).unwrap();
-        assert_eq!(opened.folder(), folder);
+        assert_eq!(opened.folder(), Some(folder.as_path()));
         assert_eq!(opened.entries().len(), 2);
         assert_eq!(opened.target(), Some(folder.join("ep2.mp4").as_path()));
         assert_eq!(opened.kind(), Some(Kind::Video));
 
-        let cached = ScanResult {
-            entries: vec![opened.entries[1].clone()],
+        let cached = Arc::new(LocalDirectory {
+            folder: Some(folder.clone()),
+            entries: vec![opened.entries()[1].clone()],
             subfolders: Vec::new(),
-        };
-        let file = prepare(&dir.join("ep10.mp4"), Some((folder.clone(), cached))).unwrap();
+        });
+        let file = prepare(&dir.join("ep10.mp4"), Some(Arc::clone(&cached))).unwrap();
+        assert!(Arc::ptr_eq(&cached, &file.directory));
         assert_eq!(file.target(), Some(folder.join("ep10.mp4").as_path()));
         assert_eq!(file.entries().len(), 1);
 
         let other = prepare(
             &dir.join("ep10.mp4"),
-            Some((PathBuf::from("/elsewhere"), ScanResult::default())),
+            Some(Arc::new(LocalDirectory {
+                folder: Some(PathBuf::from("/elsewhere")),
+                ..Default::default()
+            })),
         )
         .unwrap();
         assert_eq!(other.entries().len(), 2);

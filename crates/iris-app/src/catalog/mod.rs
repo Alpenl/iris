@@ -25,7 +25,7 @@ pub use iris_core::catalog::QueueOrder;
 use iris_core::catalog::{
     CatalogItem, LocalDirectory, MediaFilter, PlayQueue, QueueItem, SidebarMode,
 };
-use iris_core::library::{ScanResult, SortBy, SortOrder};
+use iris_core::library::{SortBy, SortOrder};
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 use iris_core::store::{QueueStore, Store};
@@ -146,7 +146,7 @@ pub struct CatalogController {
     sidebar_mode: SidebarMode,
     sidebar_mode_explicit: bool,
     active_source: ActiveSource,
-    local_dir: LocalDirectory,
+    local_dir: Arc<LocalDirectory>,
     filter: MediaFilter,
     photo_filter: PhotoFilter,
     sort_by: SortBy,
@@ -230,7 +230,7 @@ impl CatalogController {
             sidebar_mode,
             sidebar_mode_explicit: false,
             active_source: ActiveSource::Local,
-            local_dir: LocalDirectory::default(),
+            local_dir: Arc::default(),
             filter: MediaFilter::All,
             photo_filter: PhotoFilter::default(),
             sort_by,
@@ -462,21 +462,13 @@ impl CatalogController {
         self.dir_generation
     }
 
-    /// Re-Use cached `LocalDirectory` entries when opening another file in the same folder,
-    /// avoiding redundant directory `stat` storms on slow SMB/UNC network shares.
-    pub fn cached_parent_scan(&self, path: &Path) -> Option<(PathBuf, ScanResult)> {
+    /// Share the immutable listing across sibling opens. A refresh publishes a
+    /// new snapshot, so no UI-thread copying or network scan is needed here.
+    pub fn cached_parent_scan(&self, path: &Path) -> Option<Arc<LocalDirectory>> {
         self.local_dir
             .folder()
             .filter(|folder| path.parent() == Some(*folder))
-            .map(|folder| {
-                (
-                    folder.to_path_buf(),
-                    ScanResult {
-                        entries: self.local_dir.entries().to_vec(),
-                        subfolders: self.local_dir.subfolders().to_vec(),
-                    },
-                )
-            })
+            .map(|_| Arc::clone(&self.local_dir))
     }
 
     /// Reloads bookmarks (`locations.json`), `Store` (`records.tsv`/`recent.tsv`/annotations),

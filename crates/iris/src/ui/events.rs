@@ -548,7 +548,7 @@ impl WindowShell {
                 };
                 cx.background_executor().timer(delay).await;
             }
-            // Check before cloning the directory listing or probing the file.
+            // Check before taking the directory snapshot or probing the file.
             // Commit checks again in case navigation continued during prepare.
             let Ok(Some((path, cached, request))) = this.update(cx, |this, cx| {
                 let path = this.playback().pending_path_for(generation)?;

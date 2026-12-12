@@ -561,8 +561,22 @@ fn local_directory_browsing_sorting_filtering_filmstrip_and_cached_parent_scan()
         .catalog
         .cached_parent_scan(&clip)
         .expect("sibling reuses cached scan");
-    assert_eq!(cached.0, media_root);
-    assert_eq!(cached.1.entries.len(), 5);
+    assert_eq!(cached.folder(), Some(media_root.as_path()));
+    assert_eq!(cached.entries().len(), 5);
+    assert!(std::sync::Arc::ptr_eq(&cached, &rig.catalog.local_dir));
+    let ticket = rig.catalog.begin_local_directory_refresh().unwrap();
+    assert!(rig.catalog.finish_local_directory_refresh(
+        &ticket,
+        library::ScanResult::default(),
+        false,
+        &rig.plugins,
+        None,
+        None,
+    ));
+    let refreshed = rig.catalog.cached_parent_scan(&clip).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&cached, &refreshed));
+    assert!(refreshed.entries().is_empty());
+    assert_eq!(cached.entries().len(), 5);
     assert!(
         rig.catalog
             .cached_parent_scan(&media_root.join("SubA").join("other.mp4"))

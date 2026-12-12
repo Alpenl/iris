@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use iris_core::catalog::{
     CatalogItem, CatalogItemKind, LocalDirectory, MediaFilter, sort_catalog_items_with_order,
@@ -781,10 +781,12 @@ impl CatalogController {
 
     /// Installs a newly opened [`LocalDirectory`] and bumps `dir_generation` to invalidate any
     /// in-flight folder refresh scan (caller may follow with [`Self::rebuild_rows`]).
-    pub fn install_local_directory(&mut self, dir: LocalDirectory) {
+    pub fn install_local_directory(&mut self, dir: impl Into<Arc<LocalDirectory>>) {
+        let dir = dir.into();
         self.bump_dir_generation();
         self.plugin_sort_override = None;
-        let unchanged = self.active_source.is_local() && self.local_dir == dir;
+        let unchanged = self.active_source.is_local()
+            && (Arc::ptr_eq(&self.local_dir, &dir) || self.local_dir == dir);
         self.active_source = ActiveSource::Local;
         if !unchanged {
             self.capture_sort = Default::default();
@@ -843,9 +845,11 @@ impl CatalogController {
             return false;
         }
         self.active_local_refresh = None;
-        self.local_dir.folder = Some(ticket.folder.clone());
-        self.local_dir.entries = scan.entries;
-        self.local_dir.subfolders = scan.subfolders;
+        self.local_dir = Arc::new(LocalDirectory {
+            folder: Some(ticket.folder.clone()),
+            entries: scan.entries,
+            subfolders: scan.subfolders,
+        });
         self.local_source_rev = self.local_source_rev.wrapping_add(1);
         self.built_rows_key = None;
         self.rebuild_rows(plugins, current_uri, current_local);
