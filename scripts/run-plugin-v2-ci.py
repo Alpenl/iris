@@ -21,6 +21,7 @@ import zipfile
 
 sys.dont_write_bytecode = True
 
+from release.plugin_runtime import verify_runtime_receipt
 from rust_tests import LIBTEST_FORMAT, PLUGIN_SUITES, configure_mpv_env, passed_tests, plugin_test_args
 
 if not __debug__:
@@ -185,17 +186,6 @@ def ensure_zig(directory: Path, target: str) -> Path:
     if not _zig_binary_valid(zig):
         raise RuntimeError(f"Extracted Zig executable failed validation: {zig}")
     return zig
-
-
-def verify_runtime_receipt(receipt: dict):
-    identities = [row.get("plugin") for row in receipt.get("plugins", [])]
-    if (
-        receipt.get("status") != "ok"
-        or receipt.get("protocol") != 2
-        or receipt.get("abi") != 2
-        or sorted(identities) != ["iris.guides", "iris.webdav"]
-    ):
-        raise RuntimeError(f"Plugin runtime smoke test failed: {receipt!r}")
 
 
 def host_zig_target() -> str:

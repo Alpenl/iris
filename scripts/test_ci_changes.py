@@ -70,7 +70,7 @@ class PathPolicyTests(unittest.TestCase):
             "Resources/Plugins/index.json", "Resources/Plugins/README.md",
             "crates/iris-api/README.md", "crates/iris-plugin-sdk/README.md",
             "scripts/build-official-plugins.py", "scripts/run-plugin-v2-ci.py", "scripts/rust_tests.py",
-            "scripts/ci-changes.py", ".github/workflows/check.yml",
+            "scripts/release/plugin_runtime.py", "scripts/ci-changes.py", ".github/workflows/check.yml",
         ]
         for name in self.crates:
             inputs.extend(f"crates/{name}/{file}" for file in ("Cargo.toml", "src/lib.rs", "plugin.json"))

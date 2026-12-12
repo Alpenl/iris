@@ -37,6 +37,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.dont_write_bytecode = True
 os.environ.setdefault("NoDefaultCurrentDirectoryInExePath", "1")
 sys.path.insert(0, str(Path(__file__).parent))
+from plugin_runtime import verify_runtime_receipt
 from importlib.util import spec_from_file_location, module_from_spec
 _spec = spec_from_file_location("media_recipe", Path(__file__).with_name("build-media.py"))
 _media = module_from_spec(_spec)
@@ -873,16 +874,16 @@ def verify_official_plugins(env, output=None, *, no_build=False):
 
 def check_plugin_runtime(payload, windows, output):
     executable = payload / ("iris.exe" if windows else "Contents/MacOS/iris")
+    record = output / "plugin-runtime-check.json"
+    record.unlink(missing_ok=True)
     env = {key: value for key, value in os.environ.items() if key not in SIGNING_ENV}
     with tempfile.TemporaryDirectory() as run_dir:
         smoke = subprocess.run([str(executable), "--check-plugin-runtime"], cwd=run_dir, env=env,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True, encoding="utf-8", timeout=180, check=True)
     receipt = json.loads(smoke.stdout)
-    identities = [row.get("plugin") for row in receipt.get("plugins", [])]
-    if receipt.get("status") != "ok" or receipt.get("protocol") != 2 or receipt.get("abi") != 2 or sorted(identities) != ["iris.guides", "iris.webdav"]:
-        raise RuntimeError("Packaged plugin runtime smoke test failed")
-    (output / "plugin-runtime-check.json").write_text(
+    verify_runtime_receipt(receipt)
+    record.write_text(
         json.dumps(receipt, indent=2) + "\n", encoding="utf-8", newline="\n"
     )
 
@@ -1328,6 +1329,8 @@ def main():
             run(["codesign", "--verify", "--deep", "--strict", payload])
             if release:
                 run(["xcrun", "stapler", "validate", payload])
+        # The checkpoint covers the payload tree, not an earlier smoke receipt.
+        check_plugin_runtime(payload, windows, output)
     else:
         if stage.exists():
             shutil.rmtree(stage)
@@ -1356,8 +1359,6 @@ def main():
         notarize_payload(payload, package, windows, release, output)
         state.update(payload=tree_hashes(stage), manifest=package)
         save_checkpoint(checkpoint, state)
-    if state.get("payload") and not (output / "plugin-runtime-check.json").is_file():
-        check_plugin_runtime(payload, windows, output)
     zip_path = output / (artifact + ".zip")
     if not completed_file(state, zip_path):
         zip_path.unlink(missing_ok=True)

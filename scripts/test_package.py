@@ -441,8 +441,16 @@ dependencies = ["dep 2.0.0 (registry+https://github.com/rust-lang/crates.io-inde
 
 
 class PluginRuntimeTests(unittest.TestCase):
+    def current_receipt(self):
+        index = json.loads((package.ROOT / "Resources/Plugins/index.json").read_text(encoding="utf-8"))
+        plugins = [
+            {"plugin": row["id"], "content_sha256": row["content_sha256"]}
+            for row in reversed(index["packages"])
+        ]
+        return {"status": "ok", "protocol": 2, "abi": 2, "plugins": plugins}
+
     def test_staged_host_must_execute_both_official_plugins_with_current_abi(self):
-        receipt = {"status": "ok", "protocol": 2, "abi": 2, "plugins": [{"plugin": "iris.guides"}, {"plugin": "iris.webdav"}]}
+        receipt = self.current_receipt()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for windows in (False, True):
@@ -452,15 +460,26 @@ class PluginRuntimeTests(unittest.TestCase):
                     self.assertTrue(run.call_args.kwargs["check"])
                     self.assertEqual(run.call_args.kwargs["timeout"], 180)
             run_plugin_v2_ci.verify_runtime_receipt(receipt)
-            for bad in ({**receipt, "abi": 1}, {**receipt, "protocol": 1}, {**receipt, "plugins": [{"plugin": "iris.guides"}]}, {**receipt, "plugins": [{"plugin": "iris.guides"}] * 2}):
+            a, b = receipt["plugins"]
+            record = root / "plugin-runtime-check.json"
+            for bad in (
+                {**receipt, "abi": 1}, {**receipt, "protocol": 1}, {**receipt, "status": "failed"},
+                {**receipt, "plugins": [a]}, {**receipt, "plugins": [a, a]},
+                {**receipt, "plugins": [a, {"plugin": b["plugin"]}]},
+                {**receipt, "plugins": [a, {**b, "content_sha256": "0" * 64}]},
+                {**receipt, "plugins": [{**a, "content_sha256": b["content_sha256"]},
+                                       {**b, "content_sha256": a["content_sha256"]}]},
+            ):
+                record.write_text(json.dumps(receipt), encoding="utf-8")
                 with patch.object(package.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, json.dumps(bad), "")):
                     with self.assertRaises(RuntimeError):
                         package.check_plugin_runtime(root, True, root)
+                self.assertFalse(record.exists())
                 with self.assertRaises(RuntimeError):
                     run_plugin_v2_ci.verify_runtime_receipt(bad)
 
     def test_check_plugin_runtime_strips_signing_env_secrets(self):
-        receipt = {"status": "ok", "protocol": 2, "abi": 2, "plugins": [{"plugin": "iris.guides"}, {"plugin": "iris.webdav"}]}
+        receipt = self.current_receipt()
         poisoned_env = {key: f"secret-{key}" for key in package.SIGNING_ENV}
         poisoned_env["IRIS_NON_SIGNING_SENTINEL"] = "keep-me"
         with tempfile.TemporaryDirectory() as directory:
@@ -3866,9 +3885,9 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         # A new run invalidates old success receipts. Never touch the developer's target/.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "scripts").mkdir()
-            for name in (script.name, "rust_tests.py"):
-                shutil.copyfile(script.with_name(name), root / "scripts" / name)
+            (root / "scripts/release").mkdir(parents=True)
+            for name in (script.name, "rust_tests.py", "release/plugin_runtime.py"):
+                shutil.copyfile(script.parent / name, root / "scripts" / name)
             receipts = root / "target/v2-ci"
             receipts.mkdir(parents=True)
             for name in ("jit-smoke.json", "ignored-tests.json"):

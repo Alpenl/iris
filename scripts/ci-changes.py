@@ -15,6 +15,7 @@ REBUILD_FILES = {
     "rust-toolchain.toml",
     PLUGIN_BUILDER,
     "scripts/run-plugin-v2-ci.py",
+    "scripts/release/plugin_runtime.py",
     "scripts/rust_tests.py",
     "scripts/ci-changes.py",
     ".github/workflows/check.yml",
