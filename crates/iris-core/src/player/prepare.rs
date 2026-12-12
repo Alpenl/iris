@@ -249,7 +249,7 @@ mod tests {
 
     use iris_mpv::Mpv;
 
-    use super::{prepare, prepare_queue};
+    use super::{UnreadablePhoto, prepare, prepare_queue};
     use crate::library::{self, Kind, ScanResult};
     use crate::media_uri::MediaUri;
     use crate::player::{
