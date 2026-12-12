@@ -741,6 +741,7 @@ impl WindowShell {
         self.overlays.close_menus();
         let loc = self.ui_locale();
         let mixed = cx.can_select_mixed_files_and_dirs();
+        let epoch = self.app.privacy_epoch();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: mixed,
@@ -750,6 +751,9 @@ impl WindowShell {
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 let _ = this.update_in(cx, |this, _window, cx| {
+                    if this.app.privacy_epoch() != epoch {
+                        return;
+                    }
                     let wid = this.window_id;
                     cx.defer(move |cx| {
                         WindowManager::route_open_paths_from_window(
@@ -776,6 +780,7 @@ impl WindowShell {
         }
         self.overlays.close_menus();
         let loc = self.ui_locale();
+        let epoch = self.app.privacy_epoch();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -785,6 +790,9 @@ impl WindowShell {
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 let _ = this.update_in(cx, |this, _window, cx| {
+                    if this.app.privacy_epoch() != epoch {
+                        return;
+                    }
                     let wid = this.window_id;
                     cx.defer(move |cx| {
                         WindowManager::route_open_paths_from_window(

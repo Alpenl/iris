@@ -704,6 +704,10 @@ impl Store {
         self.suppress_playback_progress = suppress;
     }
 
+    pub fn playback_progress_suppressed(&self) -> bool {
+        self.suppress_playback_progress
+    }
+
     pub fn remember(&mut self, uri: &MediaUri, position: f64, duration: f64, eof: bool) -> bool {
         if self.suppress_playback_progress
             || !uri.may_share_identity()

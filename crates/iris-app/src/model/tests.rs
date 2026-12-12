@@ -2701,6 +2701,64 @@ fn privacy_round_trip_restores_queue_and_fences_late_work_and_progress() {
 }
 
 #[test]
+fn privacy_toggle_preserves_stop_after_current_on_the_same_queue_item() {
+    let dir = TempAppDir::new("privacy-queue-stop");
+    let (mut app, _, _, media) = build_test_app_model(&dir, Default::default());
+    app.push_queue_item(QueueItem::new(
+        MediaUri::Local(media),
+        "Current",
+        Kind::Video,
+    ));
+    app.set_playback_mode(OnEof::Pause);
+    for private in [true, false] {
+        app.set_privacy_mode(private);
+        assert_eq!(app.effective_playback_mode(), OnEof::Pause);
+    }
+    app.shutdown_plugins();
+}
+
+#[test]
+fn privacy_backup_switch_does_not_make_private_playback_a_public_return_target() {
+    use iris_core::backup::BackupSelection;
+    let dir = TempAppDir::new("privacy-backup");
+    let (mut app, _, store, _) = build_test_app_model(&dir, Default::default());
+    let public = QueueItem::new(
+        MediaUri::HttpUrl("https://example.com/public.mp4".into()),
+        "Public",
+        Kind::Video,
+    );
+    app.push_queue_item(public.clone());
+    let export = app
+        .export_profile_bundle_json("0.0.34", BackupSelection::default())
+        .unwrap();
+    app.set_privacy_mode(true);
+    app.finish_media_open();
+    app.begin_queue_cut_in();
+    assert!(app.catalog.queue_return_anchor().is_some());
+    app.clear_queue();
+    app.import_profile_bundle_bytes(
+        export.as_bytes(),
+        BackupSelection::default(),
+        Instant::now(),
+    )
+    .unwrap();
+    assert!(!app.settings().privacy_mode);
+    assert_eq!(app.queue_items_snapshot(), vec![public.clone()]);
+    app.begin_queue_cut_in();
+    assert!(app.catalog.queue_return_anchor().is_none());
+    assert!(
+        matches!(app.step_media(1, false, Instant::now()), StepAction::OpenMediaUri { uri, .. } if uri == public.uri)
+    );
+    assert!(app.catalog.queue_return_anchor().is_none());
+    app.persist_shutdown_state(None, Instant::now());
+    assert_eq!(
+        iris_core::store::QueueStore::load_from(&store.join("queue.json")).items(),
+        &[public]
+    );
+    app.shutdown_plugins();
+}
+
+#[test]
 fn privacy_startup_and_sibling_sync_restore_the_public_queue() {
     let dir = TempAppDir::new("privacy-startup");
     let (mut app, _, store, media) = build_test_app_model(&dir, Default::default());

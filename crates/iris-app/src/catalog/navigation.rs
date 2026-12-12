@@ -665,7 +665,12 @@ impl CatalogController {
         &self,
         plugins: &PluginController,
         anchor: &MediaUri,
-    ) -> super::QueueReturn {
+    ) -> Option<super::QueueReturn> {
+        // A private item may still be playing after exit. Do not make it a
+        // return target for a subsequent public queue cut-in.
+        if self.queue_before_privacy.is_none() && self.store.playback_progress_suppressed() {
+            return None;
+        }
         let (plugin_anchor, plugin_next) = match plugins.playlist_position(Some(anchor)) {
             Some((pid, ix)) => {
                 let cur_entry = plugins
@@ -694,13 +699,13 @@ impl CatalogController {
                 })
             })
             .or_else(|| self.store.recent_title(anchor).map(str::to_owned));
-        super::QueueReturn {
+        Some(super::QueueReturn {
             anchor: anchor.clone(),
             anchor_title,
             plugin_anchor,
             plugin_next,
             played_base: self.queue_played.len(),
-        }
+        })
     }
 
     /// 插队: `Next` on a source item plays the queue first, consuming each queued item it
@@ -788,7 +793,7 @@ impl CatalogController {
             if self.queue.is_empty() || self.queue.owns_or_anchored(cur) {
                 return None;
             }
-            self.queue_return = Some(self.build_queue_return(plugins, cur));
+            self.queue_return = self.build_queue_return(plugins, cur);
             let head = self.queue.items().first()?.clone();
             return Some(StepAction::OpenMediaUri {
                 uri: head.uri,
@@ -869,7 +874,7 @@ impl CatalogController {
     pub fn begin_queue_cut_in(&mut self, plugins: &PluginController, anchor: Option<&MediaUri>) {
         match anchor {
             Some(a) if !self.queue.contains(a) => {
-                self.queue_return = Some(self.build_queue_return(plugins, a));
+                self.queue_return = self.build_queue_return(plugins, a);
             }
             Some(_) => {}
             None => self.queue_return = None,

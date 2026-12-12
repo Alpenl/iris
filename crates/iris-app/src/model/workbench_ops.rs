@@ -397,8 +397,10 @@ impl<S: SessionPort> AppModel<S> {
             .sync_queue_privacy(self.workbench.settings.privacy_mode)
         {
             self.privacy_epoch = self.privacy_epoch.wrapping_add(1);
-            self.queue_stop_after_current = false;
             self.cancel_in_flight_media_loads();
+            if !self.is_queue_active_for_current() {
+                self.queue_stop_after_current = false;
+            }
         }
     }
 
