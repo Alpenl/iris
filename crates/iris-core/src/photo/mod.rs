@@ -275,15 +275,36 @@ pub fn exif_orientation(path: &Path) -> u16 {
 
 /// Probes a local photo's header using magic-byte sniffing first and extension fallback.
 pub fn probe(path: &Path) -> Photo {
-    let Ok(file) = File::open(path) else {
-        return Photo::default();
-    };
+    probe_local(path, false).unwrap_or_default()
+}
+
+/// Reject conclusive damage before committing a local media open. Metadata
+/// queries and partial remote responses must still return all available fields.
+pub(crate) fn probe_for_open(path: &Path) -> anyhow::Result<Photo> {
+    probe_local(path, true)
+}
+
+fn probe_local(path: &Path, opening: bool) -> anyhow::Result<Photo> {
+    let file = File::open(path)?;
     let file_len = file.metadata().ok().map(|m| m.len());
     let mut r = BufReader::new(file);
-    let prefix = r.fill_buf().unwrap_or(&[]);
+    let prefix = r.fill_buf()?;
+    let signature = detect_photo_format(prefix, None);
+    // Only reject an empty file or plain words when we have the whole
+    // input. Leave unknown binaries and textual formats (PNM, SVG, XPM)
+    // to the backend, regardless of the filename.
+    if opening
+        && signature.is_none()
+        && file_len == Some(prefix.len() as u64)
+        && prefix
+            .iter()
+            .all(|b| b.is_ascii_alphabetic() || b.is_ascii_whitespace())
+    {
+        anyhow::bail!("empty or invalid image data");
+    }
     let hint = path.file_name().and_then(|n| n.to_str());
-    let Some(fmt) = detect_photo_format(prefix, hint) else {
-        return Photo::default();
+    let Some(fmt) = signature.or_else(|| detect_photo_format(&[], hint)) else {
+        return Ok(Photo::default());
     };
     let h = if fmt == PhotoFormat::Heif
         && let Some(len) = file_len
@@ -294,7 +315,37 @@ pub fn probe(path: &Path) -> Photo {
     } else {
         run_probe(&mut r, fmt)
     };
-    finish_header(h, fmt)
+    if opening
+        && h.jpeg_scan
+        && let Some(len) = file_len
+        && missing_jpeg_end(&mut r, len)
+    {
+        anyhow::bail!("incomplete JPEG scan");
+    }
+    Ok(finish_header(h, fmt))
+}
+
+/// Look only after the main SOS, never in an embedded thumbnail. Check
+/// small scans in full: an EOI may precede trailing data or a motion video.
+/// Absence from a sample of a larger scan would prove nothing.
+fn missing_jpeg_end(r: &mut BufReader<File>, file_len: u64) -> bool {
+    const LIMIT: usize = 4096;
+    if r.buffer().len() > LIMIT {
+        return false;
+    }
+    let Some(remaining) = r
+        .stream_position()
+        .ok()
+        .and_then(|pos| file_len.checked_sub(pos))
+    else {
+        return false;
+    };
+    if remaining > LIMIT as u64 {
+        return false;
+    }
+    let mut buf = [0; LIMIT];
+    let scan = &mut buf[..remaining as usize];
+    r.read_exact(scan).is_ok() && !scan.windows(2).any(|m| m == [0xff, 0xd9])
 }
 
 /// Probes a photo header from in-memory bytes (e.g. a Range fetch of a remote photo),

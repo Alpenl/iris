@@ -89,9 +89,11 @@ pub fn prepare(path: &Path, cached: Option<(PathBuf, ScanResult)>) -> Result<Pre
     {
         anyhow::bail!("media path is not a regular file");
     }
-    let photo = (kind == Some(Kind::Photo))
-        .then(|| target.as_deref().map(photo::probe))
-        .flatten();
+    let photo = target
+        .as_deref()
+        .filter(|_| kind == Some(Kind::Photo))
+        .map(photo::probe_for_open)
+        .transpose()?;
     Ok(Prepared {
         native_photo: false,
         folder,
@@ -155,7 +157,10 @@ pub fn prepare_queue(paths: Vec<PathBuf>) -> Option<PreparedQueue> {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let photo = (first.kind == Kind::Photo).then(|| photo::probe(&first.path));
+    let photo = (first.kind == Kind::Photo)
+        .then(|| photo::probe_for_open(&first.path))
+        .transpose()
+        .ok()?;
     Some(PreparedQueue {
         folder,
         entries,
@@ -223,7 +228,7 @@ mod tests {
         use crate::player::SessionUpdate;
         let dir = TestDir::new("native-photo");
         let path = dir.join("a.jpg");
-        std::fs::write(&path, []).unwrap();
+        std::fs::write(&path, tiny_jpeg()).unwrap();
         let mut prepared = prepare(&path, None).unwrap();
         let photo = prepared.photo.as_mut().unwrap();
         photo.size = Some((4000, 3000));
@@ -325,6 +330,69 @@ mod tests {
         assert_eq!(other.entries().len(), 2);
 
         assert!(prepare(&dir.join("missing.mp4"), None).is_err());
+    }
+
+    #[test]
+    fn reject_empty_or_plain_text_photos_before_opening_a_path_folder_or_queue() {
+        let dir = TestDir::new("bad-photo");
+        let path = dir.join("one.png");
+        for data in [b"".as_slice(), b"plain text instead of pixels\n"] {
+            std::fs::write(&path, data).unwrap();
+            assert!(prepare(&path, None).is_err());
+            assert!(prepare(&dir, None).is_err());
+            assert!(prepare_queue(vec![path.clone()]).is_none());
+        }
+
+        // Unrecognised images are still the backend's decision, including
+        // textual Netpbm, SVG and XPM files with a misleading suffix.
+        for data in [
+            b"P1\n1 1\n0\n".as_slice(),
+            b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+            b"/* XPM */\nstatic char *x[]={\"1 1 1 1\",\"a c red\",\"a\"};",
+            b"\x00\x00\x01\x00",
+        ] {
+            std::fs::write(&path, data).unwrap();
+            assert!(prepare(&path, None).is_ok());
+        }
+    }
+
+    // A 2 x 1 grayscale JPEG, including the entropy-coded scan and EOI.
+    fn tiny_jpeg() -> Vec<u8> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        STANDARD
+            .decode(concat!(
+                "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkS",
+                "Ew8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAAB",
+                "AAIBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAABP/EABQQAQAAAAAAAAAAAAAAAAAA",
+                "AAD/2gAIAQEAAD8AO//Z",
+            ))
+            .unwrap()
+    }
+
+    #[test]
+    fn check_the_main_jpeg_scan_without_requiring_eoi_at_the_end_of_the_file() {
+        let dir = TestDir::new("jpeg-scan");
+        let path = dir.join("picture.png");
+        let mut jpeg = tiny_jpeg();
+        // A thumbnail's end marker in APP1 does not terminate the main scan.
+        jpeg.splice(2..2, *b"\xff\xe1\x00\x0cExif\0\0\xff\xd8\xff\xd9");
+        let eoi = jpeg.len() - 2;
+        std::fs::write(&path, &jpeg[..eoi]).unwrap();
+        assert_eq!(crate::photo::probe(&path).size, Some((2, 1)));
+        assert!(prepare(&path, None).is_err());
+        assert!(prepare_queue(vec![path.clone()]).is_none());
+
+        for tail in [
+            b"".as_slice(),
+            b"trailing data",
+            b"\0\0\0\x10ftypmp42\0\0\0\0",
+            &[0; 16 * 1024],
+        ] {
+            std::fs::write(&path, [&jpeg, tail].concat()).unwrap();
+            let item = prepare(&path, None).unwrap();
+            assert_eq!(item.photo.unwrap().size, Some((2, 1)));
+            assert!(prepare_queue(vec![path.clone()]).is_some());
+        }
     }
 
     #[test]

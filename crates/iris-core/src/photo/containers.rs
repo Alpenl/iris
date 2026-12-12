@@ -71,6 +71,8 @@ pub(super) struct Header {
     pub mirror: Option<Mirror>,
     pub rotate_cw: u16,
     pub exif_orientation: Option<u16>,
+    /// The JPEG reader stopped just after the first main-image SOS marker.
+    pub jpeg_scan: bool,
     pub exif: Option<ExifSummary>,
 }
 
@@ -118,7 +120,11 @@ pub(super) fn jpeg<R: Read + Seek>(
         match marker {
             0xD8 | 0x01 | 0xD0..=0xD7 => continue,
             0x00 => break,
-            0xDA | 0xD9 => break,
+            0xDA => {
+                h.jpeg_scan = true;
+                break;
+            }
+            0xD9 => break,
             _ => {}
         }
         let len = be16(&read_exact_array::<2, _>(r)?) as usize;
