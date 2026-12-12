@@ -19,6 +19,23 @@ check, key, wait, interaction = (UI[k] for k in ("check", "key", "wait", "intera
 DURATION, INTRO, OUTRO = 18, 6, 7
 
 
+def verify_observations(observed):
+    cutoff = DURATION - OUTRO
+    ranges = {
+        "intro": (INTRO - 0.1, INTRO + 1),
+        "before_outro": (cutoff - 1, cutoff + 1),
+        "after_outro": (DURATION - 0.25, DURATION + 0.25),
+        "rewind": (0.4, INTRO - 1),
+        "manual_outro": (cutoff + 0.4, DURATION - 1),
+        "nested_folder": (0.6, INTRO - 1),
+        "privacy": (0.6, INTRO - 1),
+    }
+    if (observed.keys() != ranges.keys()
+            or not all(type(observed[k]) in (float, int) and low <= observed[k] < high
+                       for k, (low, high) in ranges.items())):
+        raise ValueError("invalid folder playback observations")
+
+
 def play(session, folder: Path, files: list[Path]) -> dict:
     profile = session.private_dir / "folder-skips.json"
     rule = {"version": 1, "folders": {
@@ -83,6 +100,7 @@ def play(session, folder: Path, files: list[Path]) -> dict:
         check(value < INTRO - 1, f"rule applied in {probe}")
         observed[probe] = value
     check(json.loads(profile.read_bytes()) == rule, "playback modified preferences")
+    verify_observations(observed)
     return observed
 
 

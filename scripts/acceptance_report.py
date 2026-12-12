@@ -17,10 +17,12 @@ ROOT = Path(__file__).resolve().parents[1]
 # Reuse the very same domain checks as the producers, without running their main functions.
 CI = runpy.run_path(str(ROOT / "scripts/run-plugin-v2-ci.py"))
 AB = runpy.run_path(str(ROOT / "scripts/test-ab-playback.py"))
+FOLDER = runpy.run_path(str(ROOT / "scripts/test-folder-skips.py"))
 PLAYBACK = runpy.run_path(str(ROOT / "scripts/test-plugin-v2-playback.py"))
 TRANSPORT = runpy.run_path(str(ROOT / "scripts/test-plugin-v2-transport.py"))
 PLUGINS = ("jit-smoke", "ignored-tests")
-RECORDS = (*PLUGINS, "adaptive-receipt", "transport-receipt", "ab-receipt")
+MATRIX_RECORDS = (*PLUGINS, "adaptive-receipt", "transport-receipt", "ab-receipt")
+RECORDS = (*MATRIX_RECORDS, "folder-skips")
 ARCHIVES = ("plugin-v2-windows-jit-2026-11-24.json", "plugin-v2-windows-4k-transport-2026-11-25.json")
 
 # These are the reviewed observations, not a baseline count. Manual inventory rows
@@ -90,12 +92,19 @@ def _profile(target: Path, mode: str) -> Path:
     return ROOT / Path(os.environ.get("CARGO_TARGET_DIR", "").strip() or target) / mode
 
 
-def _harness(target: Path, mode: str, name: str, digest: str) -> bool:
+def _harness(target: Path, mode: str, crate: str, suite: str, digest: str) -> bool:
     # Match recorded bytes, never choose the most recent file in a reused target directory.
-    stem = name.replace("-", "_")
+    if not all(re.fullmatch("[a-z0-9_-]+", s) for s in (crate, suite)):
+        return False
+    stem = (crate if suite == "lib" else suite).replace("-", "_")
     suffix = r"\.exe" if os.name == "nt" else ""
-    return any(re.fullmatch(stem + "-[a-f0-9]+" + suffix, path.name) and _matches(path, digest)
-               for path in (_profile(target, mode) / "deps").glob(stem + "-*"))
+    profile = _profile(target, mode)
+    # Cargo 1.100 also emits test executables in build/<crate>/<hash>/out/.
+    for pattern in (f"deps/{stem}-*", f"build/{crate}/*/out/{stem}-*"):
+        for path in profile.glob(pattern):
+            if re.fullmatch(stem + "-[a-f0-9]+" + suffix, path.name) and _matches(path, digest):
+                return True
+    return False
 
 
 def _inventory(target: Path, fixtures: dict, rows: list) -> dict:
@@ -132,7 +141,7 @@ def _inventory(target: Path, fixtures: dict, rows: list) -> dict:
         required.add(name)
     for crate, suite in inventory:
         key = f"harness.{crate}.{suite}"
-        if not _harness(target, "debug", crate if suite == "lib" else suite, fixtures[key]):
+        if not _harness(target, "debug", crate, suite, fixtures[key]):
             raise ValueError("test harness mismatch")
         required.add(key)
     manual = len(CI["MANUAL_TESTS"])
@@ -144,11 +153,21 @@ def _verify(target: Path, meta: dict, raw) -> dict:
     kind, fixtures = meta["kind"], meta["fixtures"]
     if kind == "ignored-tests":
         return _inventory(target, fixtures, raw)
+    if kind in ("jit-smoke", "folder-skips"):
+        binary = _profile(target, meta["build_mode"]) / ("iris.exe" if os.name == "nt" else "iris")
+        if not _matches(binary, meta["executable_sha256"]):
+            raise ValueError("host identity mismatch")
+    if kind == "folder-skips":
+        observed = raw["observations_seconds"]
+        FOLDER["verify_observations"](observed)
+        return {"summary": f"Folder playback opened at {observed['intro']:.2f}s, "
+                           f"outro {observed['before_outro']:.2f}s to EOF {observed['after_outro']:.2f}s. "
+                           "Manual seeks, nested folder, privacy and unchanged media checked.",
+                "observations_seconds": observed}
     if kind == "jit-smoke":
         CI["verify_smoke_output"](raw)
         api = tomllib.loads((ROOT / "crates/iris-api/Cargo.toml").read_text(encoding="utf-8"))
-        binary = _profile(target, "debug") / ("iris.exe" if os.name == "nt" else "iris")
-        if raw["api_version"] != api["package"]["version"] or not _matches(binary, meta["executable_sha256"]):
+        if raw["api_version"] != api["package"]["version"] or meta["build_mode"] != "debug":
             raise ValueError("host identity mismatch")
         return {"summary": "Two embedded Pulley64 plugins compiled, cached and called in one debug process",
                 "timings_ms": {row["plugin"]: {k: v for k, v in row.items() if k.endswith("_ms")}
@@ -156,7 +175,7 @@ def _verify(target: Path, meta: dict, raw) -> dict:
 
     folder = target / "v2-contracts"
     if (raw["platform"].split("-", 1)[0].lower() != meta["platform"]
-            or not _harness(target, meta["build_mode"], "player_scoped_plugin", meta["executable_sha256"])):
+            or not _harness(target, meta["build_mode"], "iris-app", "player_scoped_plugin", meta["executable_sha256"])):
         raise ValueError("media host mismatch")
     if kind == "adaptive-receipt":
         files = fixtures.keys() - {"reference.mp4", "hls.m3u8"}
@@ -294,7 +313,7 @@ def collect(target: Path) -> dict:
         if cases:
             sources.append("ignored-tests")
         if code == "L-01":
-            sources = list(records)
+            sources = list(MATRIX_RECORDS)
         states = {records[kind]["status"] for kind in sources}
         status = next((state for state in ("invalid", "failed") if state in states),
                       "partial" if "passed" in states else "not_run")

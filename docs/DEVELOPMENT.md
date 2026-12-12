@@ -28,6 +28,8 @@ python3 -B scripts/dev.py report --format json --output target/acceptance.json
 
 ```sh
 IRIS_V2_REUSE_WORKSPACE_TESTS=1 python3 -B scripts/run-plugin-v2-ci.py
+# 有可见桌面时，复用上一条命令生成的调试版。Windows 使用 target/debug/iris.exe。
+python3 -B scripts/test-folder-skips.py --bin target/debug/iris
 python3 -B scripts/test-plugin-v2-playback.py --ffmpeg "$(command -v ffmpeg)"
 python3 -B scripts/test-ab-playback.py --ffmpeg "$(command -v ffmpeg)" --ffprobe "$(command -v ffprobe)"
 python3 -B scripts/test-plugin-v2-transport.py --ffmpeg "$(command -v ffmpeg)" --ffprobe "$(command -v ffprobe)"
@@ -37,7 +39,7 @@ A-B 专项以 25 fps、4 秒 GOP 和 48 kHz 静音音轨生成 6 秒本地视频
 
 保留 `target/v2-ci`、`target/v2-contracts` 中的原始 JSON、同名 `.evidence.json`、夹具和构建产物。使用预编译夹具或自定义构建目录时，复核也需相同的 `IRIS_V2_PREBUILT_FIXTURES` 或 `CARGO_TARGET_DIR`。脚本核对提交、工作树、平台、架构、运行标识、文件 SHA-256 与测试输出。CI 还核对 GitHub 本次 SHA、run ID 和 attempt。校验能识别记录不匹配，不能认证任意重写的本地文件。
 
-矩阵逐项引用[协议验收要求 A01–A15](PLUGIN_V2_ARCHITECTURE.md#12-验收矩阵与证据)和[遗留验收表 L-01–L-09](TESTING.md#遗留验收表)。`passed` 只表示一项具体测试记录有效。`partial` 表示已覆盖部分条件。回环传输的零超时不能证明播放器零下溢，空输出解码不能证明显示帧时间。旧提交与历史基准单列，未测项仍待验收。
+矩阵逐项引用[协议验收要求 A01–A15](PLUGIN_V2_ARCHITECTURE.md#12-验收矩阵与证据)和[遗留验收表 L-01–L-09](TESTING.md#遗留验收表)。`passed` 只表示一项具体测试记录有效。`partial` 表示已覆盖部分条件。回环传输的零超时不能证明播放器零下溢，空输出解码不能证明显示帧时间。文件夹跳过片头片尾的实窗结果单列，复核播放器摘要和实际时间点，不计入插件矩阵。旧提交与历史基准单列，未测项仍待验收。
 
 CI 可在插件专项后生成 JSON 并向作业摘要追加 Markdown。
 

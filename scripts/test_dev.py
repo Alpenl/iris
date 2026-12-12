@@ -145,6 +145,19 @@ class Reports(unittest.TestCase):
         binary.write_bytes(name.encode())
         return evidence.file_sha256(binary)
 
+    def test_per_crate_harness_layout_still_requires_correct_package_and_bytes(self):
+        for package, suite in (("iris-app", "player_scoped_plugin"), ("iris-core", "lib")):
+            stem = (package if suite == "lib" else suite).replace("-", "_")
+            file = self.binary.parent / "build" / package / "a0b1" / "out" / (stem + "-a0b1" + self.binary.suffix)
+            file.parent.mkdir(parents=True)
+            file.write_bytes(b"tested executable")
+            digest = evidence.file_sha256(file)
+            self.assertTrue(report._harness(self.target, "debug", package, suite, digest))
+            self.assertFalse(report._harness(self.target, "debug", "another", suite, digest))
+            self.assertFalse(report._harness(self.target, "release", package, suite, digest))
+            file.write_bytes(b"recompiled executable")
+            self.assertFalse(report._harness(self.target, "debug", package, suite, digest))
+
     def publish_plugins(self):
         packages = json.loads((SCRIPTS.parent / "Resources/Plugins/index.json").read_bytes())["packages"]
         system, arch = evidence.host()
@@ -176,10 +189,33 @@ class Reports(unittest.TestCase):
                        {row["plugin"]: row["content_sha256"] for row in smoke["plugins"]})
             run.passed("ignored-tests", rows, None, fixtures)
 
+    def test_folder_playback_rechecks_observations_and_host_without_plugin_credit(self):
+        path = self.target / "v2-contracts/folder-skips.json"
+        observed = dict(intro=6, before_outro=10.9, after_outro=18, rewind=1.5,
+                        manual_outro=11.9, nested_folder=0.7, privacy=0.7)
+        fixtures = {"episode.mp4": "c" * 64, "ffmpeg": "d" * 64}
+        with evidence.record_run(SCRIPTS.parent, {"folder-skips": path}) as run:
+            binary = run.watch(self.binary)
+            raw = dict(observations_seconds=observed, fixtures=fixtures, executable_sha256=binary,
+                       checks=["intro", "natural-eof", "rewind", "manual-outro", "nested-folder",
+                               "privacy", "media-unchanged"])
+            run.passed("folder-skips", raw, binary, fixtures)
+        data = report.collect(self.target)
+        self.assertEqual(data["records"]["folder-skips"]["status"], "passed")
+        self.assertEqual({r["status"] for r in data["matrix"].values()}, {"not_run"})
+        self.binary.write_bytes(b"different player")
+        self.assertEqual(report.collect(self.target)["records"]["folder-skips"]["status"], "invalid")
+        self.binary.write_bytes(b"debug binary")
+        observed["privacy"] = 6
+        with evidence.record_run(SCRIPTS.parent, {"folder-skips": path}) as run:
+            run.passed("folder-skips", raw, binary, fixtures)
+        self.assertEqual(report.collect(self.target)["records"]["folder-skips"]["status"], "invalid")
+
     def test_no_receipts_keeps_all_gaps_and_history_separate(self):
         data = report.collect(self.target)
         self.assertEqual(set(data["records"]),
-                         {"jit-smoke", "ignored-tests", "adaptive-receipt", "transport-receipt", "ab-receipt"})
+                         {"jit-smoke", "ignored-tests", "adaptive-receipt", "transport-receipt",
+                          "ab-receipt", "folder-skips"})
         self.assertEqual(set(data["matrix"]), {f"A{i:02d}" for i in range(1, 16)} | {f"L-{i:02d}" for i in range(1, 10)})
         self.assertEqual({row["status"] for row in data["matrix"].values()}, {"not_run"})
         self.assertIn("1.25", data["matrix"]["L-04"]["title"])
