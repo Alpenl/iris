@@ -378,6 +378,22 @@ class Receipts(unittest.TestCase):
             self.assertIn("renders(first ready → last)=3 → 5", report)
             self.assertIn("captures=5, size=[120, 90] → [120, 90]", report)
 
+    def test_snapshot_backend_is_bound_to_receipts_and_comparisons(self):
+        old = self.capture("legacy")
+        updated = copy.deepcopy(old)
+        for sample in updated["samples"]:
+            sample["capture"] = "own-window-sck"
+        bench.record_capture(updated)
+        self.assertEqual(updated["capture"], "own-window-sck")
+        updated["receipt_sha256"] = bench.perf.receipt_digest(updated)
+        result = bench.compare(old, updated)
+        self.assertEqual(result["reason"], "different host or capture mechanism")
+        self.assertFalse(any("delta" in metric for metric in result["metrics"].values()))
+        updated["samples"][0]["capture"] = "own-window"
+        updated["receipt_sha256"] = bench.perf.receipt_digest(updated)
+        with self.assertRaisesRegex(ValueError, "snapshot backend"):
+            bench.verify(updated)
+
     def test_legacy_receipts_remain_comparable_only_with_the_same_window_policy(self):
         current = self.capture("current")
         old = copy.deepcopy(current)

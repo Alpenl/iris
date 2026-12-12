@@ -227,6 +227,11 @@ class BundleTests(unittest.TestCase):
             page = archive.read("index.html").decode()
             self.assertIn("目录翻页测试 · 20 项", page)
             self.assertNotIn("card-00.jpg", page)
+        self.assertIn(first["capture"], ("desktop-rectangle", "own-window"))
+        with patch.dict(second, capture="own-window-sck"), self.assertRaisesRegex(ValueError, "Mismatched snapshot"):
+            bundle._verify_comparisons(result)
+        with patch.dict(first, capture="private-home"), self.assertRaisesRegex(ValueError, "Unknown snapshot"):
+            bundle._verify_comparisons(result)
         with patch.dict(second, directory_size=8192), self.assertRaisesRegex(ValueError, "Mismatched photo workload"):
             bundle._verify_comparisons(result)
         for size in (20.0, 32, "private-home"):

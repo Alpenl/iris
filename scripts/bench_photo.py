@@ -40,6 +40,7 @@ DIRECTIONS = {"L": "left", "R": "right"}
 PASSES = ("response", "presentation")
 DIRECTORY_SIZES = (20, 8192)
 WINDOW_POLICY = "focus-and-pin"
+CAPTURES = ("own-window", "own-window-sck", "desktop-rectangle")
 WINDOW_STATES = ("visible", "occluded", "shown", "hidden", "minimized", "missing")
 DISPLAYABLE = ("visible", "shown")
 COUNTERS = ("photo_cache_bytes", "photo_cache_hits", "photo_cache_misses",
@@ -396,7 +397,13 @@ def prepare_window(session, sample):
         raise RuntimeError("test window is not pinned")
 
     def visibility():
-        sample["visibility_at_start"] = window_state(UI["reply"](session, "state"))
+        line = UI["reply"](session, "state")
+        capture = re.search(r"\bcapture=(\S+)", line)
+        if capture:
+            if capture[1] not in CAPTURES:
+                raise ValueError("unknown snapshot backend")
+            sample["capture"] = capture[1]
+        sample["visibility_at_start"] = window_state(line)
         return sample["visibility_at_start"]
 
     # Pinning alone does not prove a window is on the current desktop.
@@ -558,6 +565,19 @@ def cases(data):
                 yield i + 1, ext, mode
 
 
+def record_capture(data):
+    # Older binaries never reported this field and only supported the original
+    # own-window (macOS) or desktop-rectangle (Windows) screenshot path.
+    data["capture"] = next((s["capture"] for s in data["samples"] if "capture" in s),
+                           "desktop-rectangle" if os.name == "nt" else "own-window")
+
+
+def verify_capture(data):
+    method = data.get("capture")
+    if method not in CAPTURES or any(s.get("capture", method) != method for s in data["samples"]):
+        raise ValueError("inconsistent snapshot backend")
+
+
 def capture(args):
     source = perf.commit(args.commit or args.label)
     version = perf.version_at(source)
@@ -576,7 +596,7 @@ def capture(args):
                     "ffmpeg_sha256": perf.digest(Path(ffmpeg))},
         "native": args.native, "smoke": args.smoke, "formats": args.formats, "runs": args.runs,
         "fixtures": {}, "samples": [],
-        "capture": "desktop-rectangle" if os.name == "nt" else "own-window", "window_policy": WINDOW_POLICY,
+        "window_policy": WINDOW_POLICY,
         "unobserved": {"display_ms": "Window captures cannot measure scanout time.",
                        "full_resolution_present_ms": "Fitted pixels cannot prove native-resolution presentation."},
     }
@@ -610,6 +630,7 @@ def capture(args):
             raise perf.IdentityMismatch("photo fixtures changed during capture")
     if perf.digest(binary) != data["binary"]["sha256"]:
         raise perf.IdentityMismatch("binary changed during capture")
+    record_capture(data)
     data["metrics"] = summaries(data)
     data["receipt_sha256"] = perf.receipt_digest(data)
     return data
@@ -623,6 +644,7 @@ def window_policy(data):
 def verify(data):
     if data["schema"] != SCHEMA or data["receipt_sha256"] != perf.receipt_digest(data):
         raise ValueError("invalid or damaged photo receipt")
+    verify_capture(data)
     binary = data["binary"]
     if (not re.fullmatch("[0-9a-f]{40}", binary["source_commit"])
             or not re.fullmatch("[0-9a-f]{64}", binary["sha256"])

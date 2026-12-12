@@ -346,6 +346,7 @@ def schedule(data):
 
 def verify(data, fixtures):
     check(data["schema"] == SCHEMA and data["receipt_sha256"] == perf.receipt_digest(data), "invalid-receipt")
+    bench.verify_capture(data)
     b = data["binary"]
     check(re.fullmatch("[0-9a-f]{40}", b["source_commit"]) and re.fullmatch("[0-9a-f]{64}", b["sha256"])
           and b["build"] in ("debug", "release") and b["arch"] and data["host"]
@@ -354,7 +355,7 @@ def verify(data, fixtures):
           and data["cases"] and len(set(data["cases"])) == len(data["cases"])
           and set(data["cases"]) <= set(video.CASES) and data["hwdec"] in ("auto-safe", "no")
           and 1 <= data["runs"] <= 5, "invalid-workload")
-    lines = [f"# Video · {data['label']} · {b['source_commit'][:12]} · {b['build']} · {data['hwdec']}",
+    lines = [f"# Video · {data['label']} · {b['source_commit'][:12]} · {b['build']} · {data['hwdec']} · {data['capture']}",
              "Times in ms from open or final pointer input. Each pass uses a fresh process. Cache may be predictive.",
              "Presentation queries mpv after the first correct screenshot. Pixels include IPC and capture.",
              "None indicates an unavailable or reset counter. RSS is sampled. CPU seconds cover the entire gesture."]
@@ -398,7 +399,6 @@ def capture(args):
     data = dict(schema=SCHEMA, label=args.label, captured_utc=datetime.now(timezone.utc).isoformat(),
                 host=perf.host(), binary=identity, harness=harness, harness_commit=perf.commit("HEAD"),
                 dirty=bool(perf.output("git", "status", "--porcelain")), hwdec=args.hwdec,
-                capture="desktop-rectangle" if os.name == "nt" else "own-window",
                 cases=args.cases, runs=args.runs, fixtures=video.fixtures(args.fixtures_dir, create=True), samples=[])
     for run, case, mode in schedule(data):
         print(run, case, mode, flush=True)
@@ -416,6 +416,7 @@ def capture(args):
             if type(exc) is ValueError and re.fullmatch("[a-z-]+", str(exc)):
                 row["error"] += " " + str(exc)
     check(perf.digest(binary) == identity["sha256"], "binary-changed")
+    bench.record_capture(data)
     data["receipt_sha256"] = perf.receipt_digest(data)
     return data
 

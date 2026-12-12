@@ -35,6 +35,14 @@ fn own_window_capture_available() -> bool {
     })
 }
 
+pub(crate) fn snapshot_backend() -> &'static str {
+    if own_window_capture_available() {
+        "own-window-sck"
+    } else {
+        "own-window"
+    }
+}
+
 fn callback(f: impl FnOnce()) {
     if let Err(payload) = catch_unwind(AssertUnwindSafe(f)) {
         // A panic (including a closed control pipe) must not unwind into Cocoa.

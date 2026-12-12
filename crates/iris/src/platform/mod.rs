@@ -46,7 +46,7 @@ pub(crate) use macos::{
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{snapshot_window, synth_mouse, window_visibility};
+pub(crate) use macos::{snapshot_backend, snapshot_window, synth_mouse, window_visibility};
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{
     MediaKeyBridge, PinchMonitor, SleepPreventer, active_display_bounds, begin_window_drag,
@@ -59,6 +59,11 @@ pub(crate) use windows::{
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{synth_mouse, window_visibility};
+
+#[cfg(all(target_os = "windows", any(debug_assertions, feature = "devtools")))]
+pub(crate) fn snapshot_backend() -> &'static str {
+    "desktop-rectangle"
+}
 
 #[cfg(all(target_os = "windows", any(debug_assertions, feature = "devtools")))]
 pub(crate) fn snapshot_window(

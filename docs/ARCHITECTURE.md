@@ -198,7 +198,7 @@ NSWindow contentView
 
 文件夹、单文件和多选队列的首项共享同一个 `Prepared`，保留打开时读取的文件版本。后台按 GIF 签名、PNG 的 `acTL` 和 WebP 的 `VP8X` 动画位检查候选，只有多帧才启用独立播放时钟。即使实验性静态照片显示关闭，动图也能使用原生表面。播放期间不设置 mpv 循环选项。默认图片快捷键 Space 暂停或继续动图，静止照片和显式的 1:1 按钮仍切换原始尺寸。
 
-`ui/native_photo/animation` 只使用 GPUI 的后台执行器和窗口持有的可取消任务。解码器按顺序保留一块合成画布，最多提前解码一帧。局部帧独立处理混合与清除，APNG 的封面不计入循环。暂停保存这一帧剩余的显示时间。打开和预取按作用域和加载代次复核。清理历史或切换隐私模式会撤销这些任务并清空可复用缓存。正在显示的动图只从自身的内存快照继续播放，保留暂停状态，不重新打开文件，也不进入相邻照片缓存。成功换片、原生表面失效或窗口关闭时撤销该动图的解码和计时任务。Windows 按整段动画识别异步显示失败，避免新帧遮蔽上一帧的失败通知。
+`ui/native_photo/animation` 只使用 GPUI 的后台执行器和窗口持有的可取消任务。解码器按顺序保留一块合成画布，最多提前解码一帧。局部帧独立处理混合与清除，APNG 的封面不计入循环。暂停保存这一帧剩余的显示时间。打开和预取按作用域和加载代次复核。清理历史或切换隐私模式会撤销这些任务并清空可复用缓存。正在显示的动图只从自身的内存快照继续播放，保留暂停状态，不重新打开文件，也不进入相邻照片缓存。成功换片、原生表面失效或窗口关闭时撤销该动图的解码和计时任务。Windows 按整段动画识别异步显示失败，避免新帧遮蔽上一帧的失败通知。动图切回 mpv 静态图片时先停止动画。在同一非隐私会话中，加载遮罩下的最后一帧保留到静态图加载完成或失败，避免提前露出空交换链。
 
 压缩快照最多 32 MiB，最长边 4096 像素，每帧最多 8,388,608 像素，每轮最多 4096 帧。原生预算同时预留压缩数据、合成画布和转换工作区，已发布的表面按真实字节数单独计费。未能启动时继续尝试普通查看器。中途解码失败保留最后一帧并提示，不循环重试损坏数据。
 
@@ -328,7 +328,7 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 `crates/iris/src/{debug.rs,ui/debug_cmd.rs,ui/window_manager.rs}`与 `crates/iris-app/src/model/debug.rs`：仅在 debug 或显式 `--features devtools` 构建中编译启用（普通 `--release` 构建彻底剥离），`IRIS_CONTROL` 由应用级 `WindowManager` 持有单条监听（`ControlPipe` 上限 1），指向本地流端点（macOS Unix socket、Windows `\\.\pipe\iris-...`）。除支持全局窗口管理指令 `windows`、`new-window [path]`、`focus-window <ix>`、`open-external <path>` 外，其余 `key`、`move`、`click`、`snap`、`resize`、`open`、`sidebar`、`filter`、`state`、`ui`、`ui_json`、`interaction`、`set_theme`、`set_chrome_style`、`get`、`mpv`、`sim_device_reset`、`plugin_dev_open`、`plugin_reload`、`quit` 均路由至当前 MRU 焦点窗口。客户端为 `scripts/control-client.py`（实窗外观与插件 UI 回归可由 `scripts/plugin-ui-harness.py` 驱动，插件热重载也可由 `scripts/iris-plugin.py open|reload` 调用）；回复保留在 stderr，运行日志另外走 `log`。
 
 - 合成鼠标事件必须在 GPUI update 之外发出：macOS 发送 NSEvent，Windows 发送原生窗口消息，均经 GPUI 正常命中测试。
-- `snap`：macOS 用 `CGWindowListCreateImage`；Windows 捕获窗口占据的可见桌面区域，不能用于被遮挡窗口的自动像素对比。
+- `snap` 只在调试或 `devtools` 构建中可用。macOS 14.4 及以上用 ScreenCaptureKit 异步枚举当前进程可捕获的窗口，核对窗口编号和所属进程，仅捕获目标窗口，完成 PNG 编码后才回复。目标消失或采集失败时直接报错。缺少当前进程接口的旧系统沿用 `CGWindowListCreateImage`。Windows 捕获窗口占据的可见桌面区域，要求无遮挡。
 
 ## 9. 安全边界
 
