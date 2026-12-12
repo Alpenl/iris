@@ -1098,8 +1098,9 @@ fn primary_failure_cancels_hanging_non_default_audio_and_subtitle_attachments() 
     a1_th.join().unwrap();
     sub_th.join().unwrap();
     drop(grant);
-    assert_eq!(ledger.used(None, Resource::HostBytes), 0);
-    assert_eq!(ledger.used(None, Resource::Http), 0);
+    // A pool job reports its result before it drops its own references, so the last
+    // release can land just after `prepare` returns.
+    until(|| ledger.used(None, Resource::HostBytes) == 0 && ledger.used(None, Resource::Http) == 0);
 }
 
 #[test]
