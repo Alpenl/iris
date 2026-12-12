@@ -14,6 +14,25 @@ import tempfile
 import time
 
 
+def parse_ps_sample(text):
+    fields = text.split()
+    if not fields or not fields[0].isdigit():
+        return None, None, None  # the process already exited
+    rss = int(fields[0]) * 1024
+    cpu = None
+    if len(fields) == 2:
+        # macOS shows minutes:seconds.hundredths, Linux uses [[days-]hh:]mm:ss.
+        days, _, clock = fields[1].rpartition("-")
+        try:
+            seconds = 0.0
+            for part in clock.split(":"):
+                seconds = seconds * 60 + float(part)
+            cpu = seconds + int(days or 0) * 86400
+        except ValueError:
+            pass
+    return rss, rss, cpu
+
+
 def sample_process_metrics(process):
     """Return (working_set_bytes, peak_working_set_bytes, cpu_seconds) for a running Popen."""
     if os.name == "nt":
@@ -38,9 +57,9 @@ def sample_process_metrics(process):
         cpu = sum((v.dwHighDateTime << 32) | v.dwLowDateTime for v in fields[2:]) / 10_000_000
         return counters.ws, counters.peak_ws, cpu
 
-    result = subprocess.run(["ps", "-o", "rss=", "-p", str(process.pid)], capture_output=True, text=True)
-    rss = int(result.stdout) * 1024 if result.stdout.strip().isdigit() else None
-    return rss, rss, None
+    result = subprocess.run(["ps", "-o", "rss=", "-o", "time=", "-p", str(process.pid)],
+                            capture_output=True, text=True, timeout=5)
+    return parse_ps_sample(result.stdout)
 
 
 def windows_sample(process):

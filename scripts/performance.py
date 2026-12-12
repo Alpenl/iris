@@ -28,7 +28,7 @@ PLUGINS = ("iris.guides", "iris.webdav")
 PHASES = ("compile_ms", "cache_hit_ms", "instantiate_ms", "callback_ms")
 IMAGE_COUNTS = ("live_images", "peak_images", "retired_images", "dropped_images", "drop_errors")
 METRICS = {
-    "runtime": ("runtime.wall_ms", "runtime.peak_rss_bytes",
+    "runtime": ("runtime.wall_ms", "runtime.peak_rss_bytes", "runtime.cpu_sample_ms",
                 *(f"{plugin}.{phase}" for plugin in PLUGINS for phase in PHASES)),
     "workload": ("folder.scan_ms", "folder.install_ms", "catalog.search_ms", "catalog.sort_ms",
                  "queue.add_ms", "queue.lookup_all_ms", "queue.move_ms", "queue.save_2k_ms",
@@ -36,6 +36,7 @@ METRICS = {
     **{mode: (f"{mode}.first_ui_ms", f"{mode}.first_interaction_ms", f"{mode}.tab_ms")
        for mode in ("cold", "warm")},
     "video": ("video.open_to_vo_ms", "video.seek_to_vo_ms", "video.abs_avsync_ms", "video.frame_drop_count"),
+    "pixels": ("video.open_visible_upper_ms", "video.seek_visible_upper_ms"),
     "photo": ("photo.open_ms", "photo.flip_ms"),
     "render": ("gpui.interval_ms",),
     "cycles": ("window.cycle_ms", "window.post_rss_bytes", "window.post_threads"),
@@ -210,7 +211,9 @@ def runtime(data, row, binary, env):
         identity[name] = {k: plugin[k] for k in ("content_sha256", "wasm_bytes")}
         row["values"].update({f"{name}.{phase}": plugin[phase] for phase in PHASES})
     fixture(data, "runtime", identity)
+    cpu = probe.get("cpu_seconds_sampled")
     row["values"].update({"runtime.wall_ms": probe["wall_ms"],
+                          "runtime.cpu_sample_ms": None if cpu is None else cpu * 1000,
                           "runtime.peak_rss_bytes": probe["peak_rss_bytes"] or None})
 
 
@@ -331,6 +334,63 @@ def preview(data, ui, session, folder, scope, count, row):
         data["missing"][scope] = "devtools does not implement perf-start"
 
 
+def color_fixture(movie):
+    # A seek across the color boundary is visible even when the control
+    # channel reports the new playback position before updating the surface.
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-nostdin",
+        "-f", "lavfi", "-i", "color=c=red:s=320x180:d=10:r=24",
+        "-f", "lavfi", "-i", "color=c=blue:s=320x180:d=6:r=24",
+        "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]", "-map", "[v]",
+        "-an", "-c:v", "libx264", "-threads", "1", "-g", "24", "-sc_threshold", "0",
+        "-pix_fmt", "yuv420p", str(movie),
+    ], check=True, capture_output=True, timeout=60)
+    return digest(movie)
+
+
+def frame_color(rgb):
+    red, green, blue = rgb
+    if red > 170 and max(green, blue) < 95:
+        return "red"
+    if blue > 170 and max(red, green) < 95:
+        return "blue"
+    return None
+
+
+def visible_frames(session, movie, row):
+    # macOS snap captures just the test window. Never use Windows' desktop
+    # rectangle for unattended captures and never retain snapshots in receipts.
+    snap = movie.with_suffix(".png")
+
+    def sample():
+        if not session.snap(snap):
+            raise RuntimeError("window capture unavailable")
+        end = time.monotonic_ns()
+        pixel = subprocess.check_output([
+            "ffmpeg", "-v", "error", "-nostdin", "-i", str(snap), "-vf", "crop=8:8,scale=1:1",
+            "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-",
+        ], timeout=10, stderr=subprocess.PIPE)
+        return frame_color(pixel), end
+
+    if sample()[0] == "red":
+        raise ValueError("ambiguous starting frame")
+    for action, command, color in (("open", f"open {movie}", "red"), ("seek", "mpv seek 12 absolute+exact", "blue")):
+        start = time.monotonic_ns()
+        session.send(command)
+        count = 0
+        while True:
+            observed, end = sample()
+            count += 1
+            if end - start >= 8_000_000_000:
+                raise TimeoutError(f"{action} color transition not observed")
+            if observed == color:
+                break
+        if Path(session.get_prop("path") or "").resolve() != movie.resolve():
+            raise ValueError("unexpected active video")
+        row[action] = {"elapsed_ns": end - start, "snapshots": count, "color": observed}
+        row["values"][f"video.{action}_visible_upper_ms"] = (end - start) / 1e6
+
+
 def capture_ui(data, args):
     ui = runpy.run_path(str(SCRIPTS / "test-window-interactions.py"))
     binary = args.devtools_bin.resolve(strict=True)
@@ -348,6 +408,9 @@ def capture_ui(data, args):
         photos = [(write_png(root / "photos" / f"card-{i}.png", width, 1080), width)
                   for i, width in enumerate([1920, 2048] * 4)]
         fixture(data, "photo", [digest(path) for path, _ in photos])
+        if not args.visible_frames:
+            data["missing"]["pixels"] = "requires --visible-frames on macOS"
+        patch = root / "colors.mp4"
         for index in range(args.runs):
             print(f"UI {index + 1}/{args.runs}", flush=True)
             with ui_profile() as profile:
@@ -362,6 +425,11 @@ def capture_ui(data, args):
                             break
                         if mode == "warm":
                             ui_workloads(data, ui, session, movie, photos)
+                            if args.visible_frames:
+                                with observation(data, "pixels") as row:
+                                    sha = digest(patch) if patch.exists() else color_fixture(patch)
+                                    fixture(data, "pixels", {"sha256": sha, "window": session.query_ui_json()["window"]})
+                                    visible_frames(session, patch, row)
         if sys.platform != "darwin" or not args.cycles:
             data["missing"]["cycles"] = "requires macOS and --cycles > 0"
         elif movie:
@@ -464,6 +532,13 @@ def verify(data):
                 verify_streams(data["fixtures"]["video"]["streams"])
                 if "video.abs_avsync_ms" in values and values["video.abs_avsync_ms"] != [abs(s["offset_ms"]) for s in row["avsync"]]:
                     raise ValueError("inconsistent A/V observations")
+            if scope == "pixels":
+                for action, color in (("open", "red"), ("seek", "blue")):
+                    transition = row[action]
+                    if (transition["color"] != color or transition["snapshots"] < 1
+                            or not 0 < transition["elapsed_ns"] < 8_000_000_000
+                            or values[f"video.{action}_visible_upper_ms"] != transition["elapsed_ns"] / 1e6):
+                        raise ValueError("invalid window color transition")
             if scope == "render" and len(values["gpui.interval_ms"]) != 180:
                 raise ValueError("incomplete render trace")
     computed = metrics(data)
@@ -550,6 +625,8 @@ def main(argv=None):
         cap.add_argument(flag, choices=("release", "debug"), default="release")
     cap.add_argument("--runs", type=int, default=5)
     cap.add_argument("--cycles", type=int, default=5, help="macOS new-window/open/close cycles")
+    cap.add_argument("--visible-frames", action="store_true",
+                     help="observe color changes in disposable macOS test window snapshots")
     cap.add_argument("--sweep", type=int, default=0, help="oversubscribed timeline passes")
     cap.add_argument("--covers", type=int, default=0, help="oversubscribed directory passes")
     cmp = sub.add_parser("compare", help="read two existing JSON captures without launching Iris")
@@ -571,6 +648,8 @@ def main(argv=None):
             parser.error("runs must be 1–100 and pass counts 0–100")
         if bool(args.devtools_bin) != bool(args.devtools_commit):
             parser.error("--devtools-bin and --devtools-commit must be supplied together")
+        if args.visible_frames and (not args.devtools_bin or sys.platform != "darwin"):
+            parser.error("--visible-frames requires a macOS devtools build")
         if (args.sweep or args.covers) and not args.devtools_bin:
             parser.error("--sweep and --covers require --devtools-bin")
         args.results_dir.mkdir(parents=True, exist_ok=True)

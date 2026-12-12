@@ -157,6 +157,31 @@ class CaptureTest(unittest.TestCase):
 
 
 class ProbeTest(unittest.TestCase):
+    def test_posix_cpu_time_is_cumulative_and_no_sample_stays_missing(self):
+        parse = perf.JIT["parse_ps_sample"]
+        self.assertEqual(parse("  2048  0:03.20\n"), (2097152, 2097152, 3.2))
+        self.assertEqual(parse("20 1-01:02:03")[2], 90123)
+        self.assertEqual(parse("20 -")[2], None)
+        self.assertEqual(parse(""), (None, None, None))
+
+    def test_visible_frames_require_a_new_matching_color_and_the_right_file(self):
+        movie = Path("colors.mp4")
+        session = Mock()
+        session.get_prop.return_value = str(movie)
+        red, blue = bytes((231, 56, 21)), bytes((10, 32, 250))
+        with patch.object(subprocess, "check_output", side_effect=[b"\0\0\0", b"\0\0\0", red, red, blue]):
+            row = {"values": {}}
+            perf.visible_frames(session, movie, row)
+        for action, color in (("open", "red"), ("seek", "blue")):
+            self.assertEqual(row[action]["color"], color)
+            self.assertEqual(row[action]["snapshots"], 2)
+            self.assertEqual(row["values"][f"video.{action}_visible_upper_ms"], row[action]["elapsed_ns"] / 1e6)
+        with patch.object(subprocess, "check_output", return_value=red), self.assertRaisesRegex(ValueError, "ambiguous"):
+            perf.visible_frames(session, movie, {"values": {}})
+        session.get_prop.return_value = "other.mp4"
+        with patch.object(subprocess, "check_output", side_effect=[blue, red]), self.assertRaisesRegex(ValueError, "active"):
+            perf.visible_frames(session, movie, {"values": {}})
+
     def test_median_nearest_rank_and_strict_frame_budgets(self):
         sample = perf.summarize(list(range(1, 21)))
         self.assertEqual((sample["p50"], sample["p95"]), (10.5, 19))

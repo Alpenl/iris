@@ -24,9 +24,12 @@ python3 -B scripts/performance.py compare v0.0.34 v0.0.35 --results-dir target/p
 - `--workload-bin "$BIN/$tag/performance"` 运行无界面目录、队列和插件发现基准。在每个对应的干净检出中放入本工具同一份 `crates/iris-app/examples/performance.rs`，使用 `IRIS_BENCH_COMMIT=$(git rev-parse HEAD) cargo build --locked --release -p iris-app --example performance`。保留 `target/release/examples/performance`。旧版本如无此文件，仅复制这个示例。构建按 [TESTING.md](TESTING.md) 准备 libmpv。
 - `--devtools-bin "$BIN/$tag/iris-devtools" --devtools-commit "$tag"` 使用同版本 `cargo build --locked --release --features devtools` 的程序。需要图形会话、PATH 中的 ffmpeg 和 ffprobe，编码器需支持 libx264 和 AAC。保持测试窗口可见，避免遮挡、睡眠或用户输入。控制命令经 Iris 私有测试端点发送。
 - `--cycles 5` 指定 macOS 新建窗口、打开视频和关闭窗口的次数，默认 5，0 关闭。`--sweep 2` 和 `--covers 2` 分别增加两轮时间轴、目录封面淘汰测试。两项默认关闭，旧版 devtools 缺少相应命令时标记缺测。
+- `--visible-frames` 仅用于 macOS 实窗。脚本生成红蓝两段的 H.264 视频，对独立测试窗口反复取样，分别记录打开后首次观察到红色、定位到第 12 秒后首次观察到蓝色的用时。耗时包含取样等待和截图，表示出现时间的上界。屏幕实际扫描时间仍然缺测。临时截图不会写入报告。
 - 三个程序默认使用 release。调试构建请分别指定 `--build debug`、`--workload-build debug`、`--devtools-build debug`。devtools 仅用于测量，不可作为发行包。
 
 ## 如何读结果
+
+`runtime.cpu_sample_ms` 来自进程退出前最后一次成功的累计 CPU 读数，和进程墙钟分别列出。短进程可能在下一次取样前结束。取不到时保留缺测，窗口循环另存基线和每轮结束时的线程数、驻留内存与累计 CPU。
 
 各样本记录相对单调时钟起点的纳秒偏移。Python 使用单调时钟，Rust 使用 `Instant`。后缀 `_ms` 表示毫秒，`_bytes` 表示字节。p50 是中位数，p95 取升序第 `ceil(0.95 × n)` 项。n 是实际观测数，帧间隔、翻图和 A/V 采样可在同一进程内重复。小样本 p95 常等于最大值，不能外推成总体尾延迟。对照表差值等于后者减前者。
 

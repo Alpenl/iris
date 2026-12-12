@@ -444,9 +444,9 @@ def perf_cycles(session, movie, count, sample_rss, row):
     def snapshot():
         text = subprocess.check_output(["ps", "-M", "-p", str(session.proc.pid)], text=True, timeout=5)
         threads = len(text.strip().splitlines()) - 1  # macOS ps -M prints one header
-        rss, _, _ = sample_rss(session.proc)
+        rss, _, cpu = sample_rss(session.proc)
         check(threads > 0 and rss, "missing process counters")
-        return {"threads": threads, "rss_bytes": rss}
+        return {"threads": threads, "rss_bytes": rss, "cpu_seconds_sampled": cpu}
 
     initial = windows()
     check(len(initial) == 1, "expected one primary window")
