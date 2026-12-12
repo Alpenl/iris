@@ -199,7 +199,8 @@ pub fn initial_window_size(settings: &Settings) -> (f32, f32) {
 /// Pre-window startup workbench bundle loaded before opening `PluginHost` and the GPUI window.
 pub struct StartupWorkbench {
     pub(crate) workbench: WorkbenchController,
-    /// Only populated when a sibling cannot safely reload its locations file.
+    /// Populated when startup recovery or a sibling's restore cannot safely
+    /// reload the shared locations file.
     pub(crate) blocked_locations: Option<LocationStore>,
 }
 
@@ -207,9 +208,16 @@ impl StartupWorkbench {
     /// Loads `Keymap`, `Settings`, and `PresetManager` from default user config paths
     /// with Fail-Closed protection.
     pub fn load() -> Self {
+        let settings_path = iris_core::settings::path();
+        if let (Some(settings), Some(keymap), Some(presets)) = (
+            settings_path.as_ref(),
+            iris_core::keymap::keymap_path(),
+            iris_core::preset::presets_path(),
+        ) {
+            return Self::from_paths_with_presets(settings.clone(), keymap, presets);
+        }
         let keymap = Keymap::load();
         let loaded_settings = Settings::load_checked();
-        let settings_path = iris_core::settings::path();
         let presets = PresetManager::load();
         Self {
             blocked_locations: None,
@@ -237,11 +245,31 @@ impl StartupWorkbench {
         keymap_path: PathBuf,
         presets_path: PathBuf,
     ) -> Self {
-        let keymap = Keymap::load_from(&keymap_path);
-        let loaded_settings = Settings::load_from_checked(&settings_path);
-        let presets = PresetManager::load_from(&presets_path);
+        // Resolve a previous process's undo record before loading any store,
+        // applying startup presets, or starting plugin and catalog services.
+        let recovery = backup::recover_before_load(&settings_path, &keymap_path, &presets_path);
+        let mut keymap = Keymap::load_from(&keymap_path);
+        let mut loaded_settings = Settings::load_from_checked(&settings_path);
+        let mut presets = PresetManager::load_from(&presets_path);
+        let blocked_locations = recovery.err().map(|err| {
+            log::error!(
+                "profile recovery incomplete, blocking configuration writes: {:?}",
+                err.kind()
+            );
+            // A partially installed setting must not disable privacy or
+            // trigger a startup action from a different version of presets.
+            loaded_settings.settings.privacy_mode = true;
+            loaded_settings.settings.active_preset = "default".into();
+            loaded_settings.write_blocked = true;
+            keymap.block_writes();
+            presets.block_writes();
+            let mut locations =
+                LocationStore::load_from(&settings_path.with_file_name("locations.json"));
+            locations.block_writes();
+            locations
+        });
         Self {
-            blocked_locations: None,
+            blocked_locations,
             workbench: WorkbenchController::from_loaded(
                 loaded_settings,
                 keymap,

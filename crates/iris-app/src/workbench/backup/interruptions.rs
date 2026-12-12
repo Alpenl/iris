@@ -1,18 +1,19 @@
 //! Run the real restore and cold-start paths in separate processes. Exiting just
 //! after rename skips Rust destructors and all in-memory rollback machinery.
 
-use std::cell::Cell;
-use std::fs;
+use std::cell::RefCell;
 use std::path::Path;
 use std::process::Command;
+use std::{fs, io};
 
-use iris_core::backup::BackupSelection;
+use iris_core::backup::{BackupError, BackupSelection};
 use iris_core::bookmarks::LocationStore;
 use iris_core::keymap::KeymapScheme;
-use iris_core::settings::WindowFrame;
+use iris_core::profile_restore::{checksum, journal_path, lock};
+use iris_core::settings::{DockStyle, WindowFrame};
 
 use super::tests::unique_dir;
-use crate::workbench::StartupWorkbench;
+use crate::workbench::{StartupWorkbench, WorkbenchController};
 
 const ORIGINALS: [(&str, Option<&str>); 4] = [
     (
@@ -47,14 +48,35 @@ const BUNDLE: &[u8] = br#"{
 const STEP: &str = "IRIS_TEST_RESTORE_STEP";
 const INTERRUPTED: i32 = 91;
 
+type Hook = Box<dyn Fn(&str, &Path) -> io::Result<()>>;
+
 thread_local! {
-    static STOP: Cell<Option<&'static str>> = const { Cell::new(None) };
+    static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
 }
 
-pub(super) fn after_install(name: &str) {
-    if STOP.get() == Some(name) {
-        std::process::exit(INTERRUPTED);
-    }
+pub(super) fn checkpoint(phase: &str, path: &Path) -> io::Result<()> {
+    HOOK.with_borrow(|hook| match hook {
+        Some(hook) => hook(phase, path),
+        None => Ok(()),
+    })
+}
+
+fn hook(f: impl Fn(&str, &Path) -> io::Result<()> + 'static) {
+    HOOK.set(Some(Box::new(f)));
+}
+
+fn profile(dir: &Path) -> (WorkbenchController, LocationStore) {
+    let startup = StartupWorkbench::from_paths(dir.join("settings.conf"), dir.join("keymap.json"));
+    let mut locations = LocationStore::load_from(&dir.join("locations.json"));
+    (startup.into_workbench(&mut locations), locations)
+}
+
+fn snapshot(dir: &Path) -> [Option<Vec<u8>>; 4] {
+    ORIGINALS.map(|(name, _)| super::read_section(&dir.join(name)).unwrap())
+}
+
+fn journal(dir: &Path) -> std::path::PathBuf {
+    journal_path(&dir.join("settings.conf"))
 }
 
 fn seed(dir: &Path) {
@@ -74,6 +96,7 @@ fn child(dir: &Path, step: &str, expected: i32) {
         .env("IRIS_SETTINGS", dir.join("settings.conf"))
         .env("IRIS_KEYMAP", dir.join("keymap.json"))
         .env("IRIS_PRESETS", dir.join("presets.json"))
+        .env("IRIS_TEST_RESTORE_DIR", dir)
         .env(STEP, step)
         .output()
         .unwrap();
@@ -91,6 +114,34 @@ fn restore_worker() {
     let Ok(step) = std::env::var(STEP) else {
         return;
     };
+    let dir = std::path::PathBuf::from(std::env::var_os("IRIS_TEST_RESTORE_DIR").unwrap());
+    assert!(dir.starts_with(std::env::temp_dir()));
+    assert!(
+        dir.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("iris-app-backup-")
+    );
+    assert_eq!(iris_core::settings::path(), Some(dir.join("settings.conf")));
+    assert_eq!(
+        iris_core::keymap::keymap_path(),
+        Some(dir.join("keymap.json"))
+    );
+    assert_eq!(
+        iris_core::preset::presets_path(),
+        Some(dir.join("presets.json"))
+    );
+    let stop = step.clone();
+    hook(move |phase, path| {
+        if (phase == "installed" && path.ends_with(&stop))
+            || (phase == "install" && path.ends_with("settings.conf") && stop == "prepared")
+            || (phase == "undo" && path.ends_with("locations.json") && stop == "recovering")
+            || (phase == "committed" && stop == "committed")
+        {
+            std::process::exit(INTERRUPTED);
+        }
+        Ok(())
+    });
     let startup = StartupWorkbench::load();
     let mut locations = LocationStore::load();
     let mut wb = startup.into_workbench(&mut locations);
@@ -103,9 +154,29 @@ fn restore_worker() {
         assert!(wb.presets().get("old-desk").is_some());
         return;
     }
-    STOP.set(Some(
-        ORIGINALS.iter().find(|(name, _)| *name == step).unwrap().0,
-    ));
+    if step == "restart-new" {
+        assert!(wb.write_blocked_configs().is_empty());
+        assert!(!wb.settings().privacy_mode);
+        assert_eq!(wb.settings().theme_id, "nord");
+        assert_eq!(wb.keymap().scheme, KeymapScheme::Iina);
+        assert_eq!(locations.bookmarks[0].id, "new");
+        assert_eq!(
+            wb.presets()
+                .get("new-desk")
+                .unwrap()
+                .layout
+                .as_ref()
+                .unwrap()
+                .dock_style,
+            Some(DockStyle::Floating)
+        );
+        return;
+    }
+    if step == "restart-blocked" {
+        assert_blocked(&mut wb, &mut locations);
+        return;
+    }
+    assert_ne!(step, "recovering", "failed to reach the undo checkpoint");
     wb.import_profile_bundle_bytes(BUNDLE, BackupSelection::all(), &mut locations)
         .unwrap();
     panic!("restore did not reach the requested interruption point");
@@ -127,6 +198,7 @@ fn interrupted_restore_recovers_before_loading_the_profile() {
         }
         for _ in 0..2 {
             child(&dir, "restart", 0);
+            assert!(!journal(&dir).exists());
             for (name, original) in ORIGINALS {
                 assert_eq!(
                     fs::read(dir.join(name)).ok().as_deref(),
@@ -137,4 +209,252 @@ fn interrupted_restore_recovers_before_loading_the_profile() {
         }
         fs::remove_dir_all(dir).unwrap();
     }
+}
+
+fn assert_blocked(wb: &mut WorkbenchController, loc: &mut LocationStore) {
+    assert!(wb.is_settings_write_blocked());
+    assert!(wb.keymap().is_write_blocked());
+    assert!(wb.is_presets_write_blocked());
+    assert!(loc.has_restore_conflict());
+    assert!(wb.settings().privacy_mode);
+    wb.set_theme_id("daylight");
+    wb.persist_shutdown_baseline(31., 1., None);
+    wb.set_keymap_scheme(KeymapScheme::MpvClassic);
+    assert!(wb.presets().save().is_err());
+    loc.reload();
+    assert!(loc.replace_bookmarks(Vec::new()).is_err());
+    assert!(matches!(
+        wb.import_profile_bundle_bytes(BUNDLE, BackupSelection::all(), loc),
+        Err(BackupError::WriteBlocked(_))
+    ));
+}
+
+#[test]
+fn interrupted_preparation_undo_and_commit_each_have_one_restart_outcome() {
+    for stop in ["prepared", "recovering", "committed"] {
+        let dir = unique_dir("boundaries");
+        seed(&dir);
+        let before = snapshot(&dir);
+        if stop == "recovering" {
+            child(&dir, "presets.json", INTERRUPTED);
+        }
+        child(&dir, stop, INTERRUPTED);
+        let after = snapshot(&dir);
+        if stop == "committed" {
+            assert!(!journal(&dir).exists());
+            child(&dir, "restart-new", 0);
+            assert_eq!(snapshot(&dir), after);
+            let conf = fs::read_to_string(dir.join("settings.conf")).unwrap();
+            assert!(conf.contains("future_flag = keep"));
+        } else {
+            assert!(journal(&dir).is_file());
+            if stop == "prepared" {
+                assert_eq!(after, before);
+            } else {
+                assert_eq!(after[3], before[3]);
+                assert_ne!(after[2], before[2]);
+            }
+            child(&dir, "restart", 0);
+            assert_eq!(snapshot(&dir), before);
+        }
+        assert!(!journal(&dir).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn failed_writes_restore_bytes_and_absence_without_committing_memory() {
+    for (phase, name, kind) in [
+        ("journal", "", io::ErrorKind::StorageFull),
+        ("install", "settings.conf", io::ErrorKind::PermissionDenied),
+        ("install", "keymap.json", io::ErrorKind::StorageFull),
+        ("install", "locations.json", io::ErrorKind::PermissionDenied),
+        ("install", "presets.json", io::ErrorKind::StorageFull),
+    ] {
+        let dir = unique_dir("failed-write");
+        seed(&dir);
+        let before = snapshot(&dir);
+        let (mut wb, mut loc) = profile(&dir);
+        hook(move |at, path| {
+            if at == phase && (name.is_empty() || path.ends_with(name)) {
+                return Err(kind.into());
+            }
+            Ok(())
+        });
+        let result = wb.import_profile_bundle_bytes(BUNDLE, BackupSelection::all(), &mut loc);
+        HOOK.set(None);
+        assert_eq!(
+            result,
+            Err(super::backup_io(kind.into())),
+            "{phase}: {name}"
+        );
+        assert_eq!(snapshot(&dir), before);
+        assert!(wb.settings().privacy_mode && wb.baseline_settings().privacy_mode);
+        assert_eq!(loc.bookmarks[0].id, "old");
+        assert!(wb.presets().get("old-desk").is_some());
+        assert!(!journal(&dir).exists());
+        wb.import_profile_bundle_bytes(BUNDLE, BackupSelection::all(), &mut loc)
+            .unwrap();
+        assert!(!journal(&dir).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn failed_rollback_blocks_saves_before_sibling_broadcast_and_retries_on_restart() {
+    let dir = unique_dir("failed-undo");
+    seed(&dir);
+    let before = snapshot(&dir);
+    let (mut source, mut locations) = profile(&dir);
+    let (mut peer, mut other_locations) = profile(&dir);
+    hook(|phase, path| match phase {
+        "install" if path.ends_with("presets.json") => Err(io::ErrorKind::StorageFull.into()),
+        "undo" if path.ends_with("keymap.json") => Err(io::ErrorKind::PermissionDenied.into()),
+        _ => Ok(()),
+    });
+    let result = source.import_profile_bundle_bytes(BUNDLE, BackupSelection::all(), &mut locations);
+    HOOK.set(None);
+    assert_eq!(
+        result,
+        Err(BackupError::RollbackIncomplete(vec!["keymap.json"]))
+    );
+    let pending = snapshot(&dir);
+    assert_ne!(pending[1], before[1]);
+    for i in [0, 2, 3] {
+        assert_eq!(pending[i], before[i]);
+    }
+    assert_blocked(&mut source, &mut locations);
+    assert!(journal(&dir).is_file());
+
+    // This stale peer has not received the source's guard snapshot yet.
+    peer.set_theme_id("daylight");
+    peer.persist_shutdown_baseline(33., 1., None);
+    assert!(peer.keymap().save_to(&dir.join("keymap.json")).is_err());
+    assert!(peer.presets().save().is_err());
+    assert!(other_locations.replace_bookmarks(Vec::new()).is_err());
+    assert_eq!(snapshot(&dir), pending);
+
+    child(&dir, "restart", 0);
+    assert_eq!(snapshot(&dir), before);
+    assert!(!journal(&dir).exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn foreign_edit_during_install_aborts_before_replacing_the_next_file() {
+    let dir = unique_dir("raced-install");
+    seed(&dir);
+    let before = snapshot(&dir);
+    let (mut wb, mut loc) = profile(&dir);
+    hook(|phase, path| {
+        if phase == "install" && path.ends_with("keymap.json") {
+            fs::write(path, b"{ }")?;
+        }
+        Ok(())
+    });
+    let result = wb.import_profile_bundle_bytes(BUNDLE, BackupSelection::all(), &mut loc);
+    HOOK.set(None);
+    assert_eq!(result, Err(BackupError::WriteBlocked(vec!["keymap.json"])));
+    assert!(wb.keymap().is_write_blocked());
+    assert_eq!(snapshot(&dir)[0], before[0]);
+    assert_eq!(fs::read(dir.join("keymap.json")).unwrap(), b"{ }");
+    assert!(!journal(&dir).exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restart_reverts_only_owned_files_and_protects_foreign_edits_across_retries() {
+    let dir = unique_dir("raced-restart");
+    seed(&dir);
+    let before = snapshot(&dir);
+    child(&dir, "presets.json", INTERRUPTED);
+    let marker = fs::read(journal(&dir)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(journal(&dir)).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let edited = b"{ \"bookmarks\": [], \"external\":true }";
+    fs::write(dir.join("locations.json"), edited).unwrap();
+    fs::remove_file(dir.join("settings.conf")).unwrap();
+    for _ in 0..2 {
+        child(&dir, "restart-blocked", 0);
+        let current = snapshot(&dir);
+        assert_eq!(current[0], None);
+        assert_eq!(current[1], before[1]);
+        assert_eq!(current[2].as_deref(), Some(edited.as_slice()));
+        assert_eq!(current[3], before[3]);
+        assert_eq!(fs::read(journal(&dir)).unwrap(), marker);
+    }
+    // Once the external conflict is resolved a fresh process can retire the record.
+    seed(&dir);
+    child(&dir, "restart", 0);
+    assert!(!journal(&dir).exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn corrupt_future_or_misbound_journals_never_authorize_a_write() {
+    let dir = unique_dir("invalid-journal");
+    seed(&dir);
+    child(&dir, "keymap.json", INTERRUPTED);
+    let pending = snapshot(&dir);
+    let original = fs::read(journal(&dir)).unwrap();
+    let mut damaged = original.clone();
+    damaged[0] ^= 1;
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&original[..original.len() - 32]).unwrap();
+    doc["version"] = 2.into();
+    let mut future = serde_json::to_vec(&doc).unwrap();
+    future.extend(checksum(&future));
+    for invalid in [damaged, future, b"{".to_vec()] {
+        fs::write(journal(&dir), &invalid).unwrap();
+        let (mut wb, mut locations) = profile(&dir);
+        assert_blocked(&mut wb, &mut locations);
+        assert_eq!(snapshot(&dir), pending);
+        assert_eq!(fs::read(journal(&dir)).unwrap(), invalid);
+    }
+    fs::write(journal(&dir), &original).unwrap();
+
+    // Use a different keymap with exactly the installed bytes. Contents alone
+    // are insufficient evidence of ownership after a profile override changes.
+    let other = dir.join("other.json");
+    fs::copy(dir.join("keymap.json"), &other).unwrap();
+    let mut locations = LocationStore::load_from(&dir.join("locations.json"));
+    let mut wb = StartupWorkbench::from_paths(dir.join("settings.conf"), other.clone())
+        .into_workbench(&mut locations);
+    assert_blocked(&mut wb, &mut locations);
+    assert_eq!(snapshot(&dir), pending);
+    assert_eq!(Some(fs::read(other).unwrap()), pending[1]);
+    assert_eq!(fs::read(journal(&dir)).unwrap(), original);
+    child(&dir, "restart", 0);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn live_restore_lock_serializes_only_this_profile() {
+    let dir = unique_dir("locked");
+    let other = unique_dir("unlocked");
+    seed(&dir);
+    let before = snapshot(&dir);
+    let (mut wb, mut loc) = profile(&dir);
+    let guard = lock(&dir.join("settings.conf")).unwrap();
+    assert!(matches!(
+        wb.import_profile_bundle_bytes(BUNDLE, BackupSelection::all(), &mut loc),
+        Err(BackupError::Io(_))
+    ));
+    assert_eq!(snapshot(&dir), before);
+    let (mut independent, mut bookmarks) = profile(&other);
+    independent
+        .import_profile_bundle_bytes(BUNDLE, BackupSelection::all(), &mut bookmarks)
+        .unwrap();
+    drop(guard);
+    wb.import_profile_bundle_bytes(BUNDLE, BackupSelection::all(), &mut loc)
+        .unwrap();
+    assert_eq!(snapshot(&dir)[1], snapshot(&other)[1]);
+    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(other).unwrap();
 }

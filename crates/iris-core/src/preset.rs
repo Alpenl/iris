@@ -899,6 +899,7 @@ impl PresetManager {
         let Some(ref path) = self.backing_path else {
             return Ok(());
         };
+        let _guard = crate::profile_restore::guard_save(path).map_err(|e| e.to_string())?;
         let json = self.to_persisted_json(None).map_err(|e| e.to_string())?;
         fs_util::atomic_write(path, json).map_err(|e| e.to_string())
     }
