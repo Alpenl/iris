@@ -1258,6 +1258,64 @@ fn scoped_pending_chapters_promote_on_loaded_enforce_cap_and_survive_opening_err
 }
 
 #[test]
+fn timeline_seeks_compose_with_relative_keys_once_duration_is_known() {
+    let mut machine = PlayerMachine::new(CommandReceipts::new());
+    machine.state.loaded = true;
+    for (duration, live, cmd, value, flags) in [
+        (
+            16.,
+            false,
+            Command::SeekPercent(78.125),
+            "12.5",
+            "absolute+exact",
+        ),
+        (
+            16.,
+            false,
+            Command::SeekPercentFast(50.),
+            "8",
+            "absolute+keyframes",
+        ),
+        (16., false, Command::SeekPercent(-2.), "0", "absolute+exact"),
+        (
+            16.,
+            false,
+            Command::SeekPercent(110.),
+            "16",
+            "absolute+exact",
+        ),
+        (
+            0.,
+            false,
+            Command::SeekPercent(50.),
+            "50",
+            "absolute-percent+exact",
+        ),
+        (
+            16.,
+            true,
+            Command::SeekPercentFast(50.),
+            "50",
+            "absolute-percent+keyframes",
+        ),
+        (
+            f64::INFINITY,
+            false,
+            Command::SeekPercent(50.),
+            "50",
+            "absolute-percent+exact",
+        ),
+    ] {
+        machine.state.duration = duration;
+        machine.state.is_live = live;
+        assert_eq!(
+            machine.reduce_pure_command(&cmd).unwrap().unwrap(),
+            vec![MpvOp::cmd_async(&["seek", value, flags])]
+        );
+    }
+}
+
+#[test]
 fn non_finite_seek_commands_are_ignored_without_reaching_mpv() {
     let mut machine = PlayerMachine::new(CommandReceipts::new());
     for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {

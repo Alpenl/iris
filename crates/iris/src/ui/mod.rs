@@ -99,6 +99,8 @@ pub(in crate::ui) struct WindowShell {
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pause_dispatches: u64,
     #[cfg(any(debug_assertions, feature = "devtools"))]
+    timeline_activity: debug_cmd::TimelineActivity,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
     render_probe: Option<std::rc::Rc<std::cell::RefCell<debug_cmd::RenderProbe>>>,
     pub(in crate::ui) app: AppModel,
     window_handle: AnyWindowHandle,
@@ -380,6 +382,8 @@ impl WindowShell {
             window_id,
             #[cfg(any(debug_assertions, feature = "devtools"))]
             pause_dispatches: 0,
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            timeline_activity: debug_cmd::TimelineActivity::default(),
             #[cfg(any(debug_assertions, feature = "devtools"))]
             render_probe: None,
             app,
@@ -923,6 +927,10 @@ impl WindowShell {
             return;
         };
         let immediate = svc.request_hover(path, bucket);
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        {
+            self.timeline_activity.previews += 1;
+        }
         self.install_preview_wake_task(wake_rx, cx);
         if let Some(frame) = immediate
             && let Some(img) = state::preview_frame_to_render_image(frame)

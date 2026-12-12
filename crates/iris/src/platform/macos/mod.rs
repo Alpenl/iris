@@ -1229,22 +1229,21 @@ pub(crate) fn titlebar_double_click(window: &gpui::Window) {
     window.titlebar_double_click();
 }
 
-/// Debug tooling: feeds GPUI's view a synthetic mouse move and optional clicks
-/// at `(x, y)` in GPUI's top-left window points.
+/// Feed GPUI's view pointer events in top-left window points.
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub(crate) fn synth_mouse(
     window: &gpui::Window,
     action: super::SyntheticMouse,
     x: f64,
     y: f64,
-) -> Option<Box<dyn FnOnce()>> {
+) -> Option<Box<dyn FnOnce() -> bool>> {
     let view = unsafe { objc::rc::StrongPtr::retain(ns_view(window)?) };
     let win = unsafe { objc::rc::StrongPtr::retain(ns_window(window)?) };
     Some(Box::new(move || unsafe {
         let (view, win) = (*view, *win);
         let current: id = msg_send![view, window];
         if current != win {
-            return;
+            return false;
         }
         let content: id = msg_send![win, contentView];
         let frame: NSRect = msg_send![content, frame];
@@ -1255,10 +1254,22 @@ pub(crate) fn synth_mouse(
                 timestamp: 0.0f64 windowNumber: number context: nil eventNumber: 0isize
                 clickCount: clicks pressure: 1.0f32]
         };
-        let _: () = msg_send![view, mouseMoved: make(5, 0)];
         use super::SyntheticMouse;
+        // An unpressed mouseMoved during a drag would end GPUI's scrub.
+        if !matches!(action, SyntheticMouse::DragMove | SyntheticMouse::DragEnd) {
+            let _: () = msg_send![view, mouseMoved: make(5, 0)];
+        }
         match action {
             SyntheticMouse::Move => {}
+            SyntheticMouse::DragStart => {
+                let _: () = msg_send![view, mouseDown: make(1, 1)];
+            }
+            SyntheticMouse::DragMove => {
+                let _: () = msg_send![view, mouseDragged: make(6, 1)];
+            }
+            SyntheticMouse::DragEnd => {
+                let _: () = msg_send![view, mouseUp: make(2, 1)];
+            }
             SyntheticMouse::Click | SyntheticMouse::DoubleClick => {
                 let count = if action == SyntheticMouse::DoubleClick {
                     2
@@ -1287,12 +1298,14 @@ pub(crate) fn synth_mouse(
                     msg_send![class!(NSEvent), eventWithCGEvent: cg]
                 };
                 let (down, up) = (right(3), right(4));
-                if down != nil && up != nil {
-                    let _: () = msg_send![view, rightMouseDown: down];
-                    let _: () = msg_send![view, rightMouseUp: up];
+                if down == nil || up == nil {
+                    return false;
                 }
+                let _: () = msg_send![view, rightMouseDown: down];
+                let _: () = msg_send![view, rightMouseUp: up];
             }
         }
+        true
     }))
 }
 

@@ -8,6 +8,7 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, ScrollWheelEvent, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
+use iris_core::library::Kind;
 use iris_core::settings::{OsdAnchor, Side};
 
 use super::{DirectoryPopup, DirectoryZone, pointer_distance, should_wake_chrome};
@@ -18,7 +19,6 @@ use crate::ui::kit::ellipsis_text;
 use crate::ui::views::model_listener;
 
 const SEEK_DRAG_INTERVAL: Duration = Duration::from_millis(40);
-
 /// Returns whether a Minimal-mode top-corner OSD/toast pill sits on the same corner as the
 /// visible Minimal window controls (top-left on macOS, top-right on Windows) and must shift
 /// below `titlebar_h + 12`.
@@ -257,24 +257,31 @@ fn should_allow_directory_hover(
 }
 
 impl WindowShell {
-    pub(in crate::ui) fn update_seek_preview(&mut self, x: Pixels) {
-        let Some(b) = self.chrome.probes.progress_bounds.get() else {
-            return;
-        };
-        if b.size.width > px(0.) {
-            self.chrome.scrub.seek_preview_ratio =
-                Some(((x - b.origin.x) / b.size.width).clamp(0., 1.));
-        }
+    pub(in crate::ui) fn update_seek_preview(&mut self, x: Pixels) -> Option<f32> {
+        let ratio = self
+            .chrome
+            .probes
+            .progress_bounds
+            .get()
+            .filter(|b| b.size.width > px(0.))
+            .map(|b| ((x - b.origin.x) / b.size.width).clamp(0., 1.))
+            .filter(|v| v.is_finite());
+        self.chrome.scrub.seek_preview_ratio = ratio;
+        ratio
     }
 
-    pub(in crate::ui) fn seek_to_x(&mut self, x: Pixels, exact: bool) {
-        let Some(b) = self.chrome.probes.progress_bounds.get() else {
-            return;
-        };
-        if self.playback_view().state().duration <= 0. || b.size.width <= px(0.) {
+    pub(in crate::ui) fn seek_to_ratio(&mut self, ratio: f32, exact: bool) {
+        let duration = self.playback_view().state().duration;
+        if !duration.is_finite() || duration <= 0. {
             return;
         }
-        let pct = (((x - b.origin.x) / b.size.width).clamp(0., 1.) as f64) * 100.;
+        let pct = f64::from(ratio) * 100.;
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        if exact {
+            self.timeline_activity.exact += 1;
+        } else {
+            self.timeline_activity.fast += 1;
+        }
         if let Err(e) = self.app.playback_mut().seek_percent(pct, exact) {
             log::error!("seek: {e}");
         }
@@ -546,11 +553,17 @@ impl WindowShell {
         if self.chrome.scrub.seeking {
             if ev.pressed_button == Some(MouseButton::Left) {
                 self.chrome.scrub.seek_dragged = true;
-                self.update_seek_preview(ev.position.x);
+                #[cfg(any(debug_assertions, feature = "devtools"))]
+                {
+                    self.timeline_activity.drag_moves += 1;
+                }
+                let ratio = self.update_seek_preview(ev.position.x);
                 self.request_timeline_preview_at(ev.position.x, cx);
-                if self.chrome.scrub.last_seek_drag.elapsed() >= SEEK_DRAG_INTERVAL {
+                if self.chrome.scrub.last_seek_drag.elapsed() >= SEEK_DRAG_INTERVAL
+                    && let Some(ratio) = ratio
+                {
                     self.chrome.scrub.last_seek_drag = Instant::now();
-                    self.seek_to_x(ev.position.x, false);
+                    self.seek_to_ratio(ratio, false);
                 }
             } else {
                 self.finish_seek(ev.position.x, cx);
@@ -715,9 +728,10 @@ impl WindowShell {
             return;
         }
         let dragged = std::mem::take(&mut self.chrome.scrub.seek_dragged);
-        if dragged {
-            self.update_seek_preview(x);
-            self.seek_to_x(x, true);
+        if (dragged || self.playback_view().kind() == Some(Kind::Video))
+            && let Some(ratio) = self.update_seek_preview(x)
+        {
+            self.seek_to_ratio(ratio, true);
         }
         self.chrome.scrub.seek_preview_timeout = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()

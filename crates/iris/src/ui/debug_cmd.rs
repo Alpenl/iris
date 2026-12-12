@@ -16,6 +16,15 @@ use super::controls::visible_toolbar_count_for_width;
 use crate::platform;
 use crate::theme::{BUILTIN_THEMES, ThemeTokens, rgba_to_hex};
 
+/// Per-window dispatch counts. Preview requests may be served from cache.
+#[derive(Default)]
+pub(super) struct TimelineActivity {
+    pub(super) exact: u64,
+    pub(super) fast: u64,
+    pub(super) drag_moves: u64,
+    pub(super) previews: u64,
+}
+
 /// A bounded render workload started explicitly via IRIS_CONTROL. Intervals
 /// measure GPUI's window renders, not monitor presentation or video decoding.
 #[derive(Default)]
@@ -76,6 +85,9 @@ pub(super) fn parse_mouse_command(line: &str) -> Option<(platform::SyntheticMous
         "click" => SyntheticMouse::Click,
         "double-click" => SyntheticMouse::DoubleClick,
         "right-click" => SyntheticMouse::RightClick,
+        "drag-start" => SyntheticMouse::DragStart,
+        "drag-move" => SyntheticMouse::DragMove,
+        "drag-end" => SyntheticMouse::DragEnd,
         _ => return None,
     };
     let mut it = arg.split_whitespace();
@@ -651,6 +663,8 @@ impl WindowShell {
                         "[iris/control] interaction {{\"window_id\":{},\"viewport_focus\":{},",
                         "\"palette_open\":{},\"palette_focus\":{},\"query_chars\":{},",
                         "\"pause_dispatches\":{},\"privacy\":{},\"save_pending\":{},",
+                        "\"timeline_activity\":{{\"held\":{},\"drag_moves\":{},",
+                        "\"exact\":{},\"fast\":{},\"previews\":{}}},",
                         "\"write_blocked\":{},\"preview_epoch\":{},\"hover_buckets\":{:?},",
                         "\"video_thumbnails\":{},\"photo_thumbnails\":{},\"media_ready\":{},{}, ",
                         "\"photo_zoom\":{},\"photo_zoom_label\":{},\"filmstrip\":{},\"slideshow\":{},\"photo_shuffled\":{},",
@@ -666,6 +680,11 @@ impl WindowShell {
                     self.pause_dispatches,
                     self.settings().privacy_mode,
                     wb.settings_save_pending(),
+                    self.chrome.scrub.seeking,
+                    self.timeline_activity.drag_moves,
+                    self.timeline_activity.exact,
+                    self.timeline_activity.fast,
+                    self.timeline_activity.previews,
                     wb.is_settings_write_blocked(),
                     epoch,
                     buckets,
@@ -912,6 +931,9 @@ mod tests {
             ("click", SyntheticMouse::Click),
             ("double-click", SyntheticMouse::DoubleClick),
             ("right-click", SyntheticMouse::RightClick),
+            ("drag-start", SyntheticMouse::DragStart),
+            ("drag-move", SyntheticMouse::DragMove),
+            ("drag-end", SyntheticMouse::DragEnd),
         ] {
             let input = format!("{name} 1.25 -2");
             assert_eq!(parse_mouse_command(&input), Some((action, 1.25, -2.)));
@@ -922,6 +944,9 @@ mod tests {
             "double-click 5",
             "click x 1 2",
             "right-click 1 2 3",
+            "drag-start -inf 1",
+            "drag-move 1",
+            "drag-end 0 0 extra",
             "bogus 0 1",
         ] {
             assert!(parse_mouse_command(invalid).is_none());

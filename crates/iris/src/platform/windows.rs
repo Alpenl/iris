@@ -1034,17 +1034,25 @@ pub(crate) fn synth_mouse(
     action: super::SyntheticMouse,
     x: f64,
     y: f64,
-) -> Option<Box<dyn FnOnce()>> {
+) -> Option<Box<dyn FnOnce() -> bool>> {
     let handle = hwnd(window)?.0 as isize;
     let scale = window.scale_factor() as f64;
     let pos =
         LPARAM((((y * scale) as i32 & 0xffff) << 16 | ((x * scale) as i32 & 0xffff)) as isize);
     Some(Box::new(move || unsafe {
         let hwnd = HWND(handle as *mut _);
-        let _ = PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), pos);
+        let post = |msg, buttons| PostMessageW(Some(hwnd), msg, WPARAM(buttons), pos).is_ok();
         use super::SyntheticMouse;
+        if !matches!(action, SyntheticMouse::DragMove | SyntheticMouse::DragEnd)
+            && !post(WM_MOUSEMOVE, 0)
+        {
+            return false;
+        }
         match action {
-            SyntheticMouse::Move => {}
+            SyntheticMouse::Move => true,
+            SyntheticMouse::DragStart => post(WM_LBUTTONDOWN, 1),
+            SyntheticMouse::DragMove => post(WM_MOUSEMOVE, 1), // MK_LBUTTON
+            SyntheticMouse::DragEnd => post(WM_LBUTTONUP, 0),
             SyntheticMouse::Click | SyntheticMouse::DoubleClick => {
                 // GPUI counts consecutive down messages itself on Windows.
                 let count = if action == SyntheticMouse::DoubleClick {
@@ -1052,15 +1060,9 @@ pub(crate) fn synth_mouse(
                 } else {
                     1
                 };
-                for _ in 0..count {
-                    let _ = PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(1), pos);
-                    let _ = PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), pos);
-                }
+                (0..count).all(|_| post(WM_LBUTTONDOWN, 1) && post(WM_LBUTTONUP, 0))
             }
-            SyntheticMouse::RightClick => {
-                let _ = PostMessageW(Some(hwnd), WM_RBUTTONDOWN, WPARAM(2), pos);
-                let _ = PostMessageW(Some(hwnd), WM_RBUTTONUP, WPARAM(0), pos);
-            }
+            SyntheticMouse::RightClick => post(WM_RBUTTONDOWN, 2) && post(WM_RBUTTONUP, 0),
         }
     }))
 }

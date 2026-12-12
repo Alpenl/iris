@@ -268,9 +268,9 @@ def main(argv=None) -> int:
                              "Pixels remain visible. Attach benchmark baseline before candidate.")
     verify = commands.add_parser("verify-bundle", help="Check offline ZIP integrity without running tests")
     verify.add_argument("path", type=Path)
-    bench = commands.add_parser("bench", help="Measure a built application on isolated photo fixtures")
-    bench.add_argument("suite", choices=["photo"])
-    bench.add_argument("options", nargs=argparse.REMAINDER, help="Options for bench_photo.py bench")
+    bench = commands.add_parser("bench", help="Measure a built application on isolated photo or video fixtures")
+    bench.add_argument("suite", choices=["photo", "video"])
+    bench.add_argument("options", nargs=argparse.REMAINDER, help="Photo options, or video capture / verify and options")
     compare = commands.add_parser("compare", help="Compare two measured revisions using performance.py")
     compare.add_argument("base")
     compare.add_argument("candidate")
@@ -306,7 +306,8 @@ def main(argv=None) -> int:
                   f"attachments={len(data['attachments'])}). See index.html for acceptance results.")
             return 0
         if args.action == "bench":
-            return subprocess.run([*PYTHON, "scripts/bench_photo.py", "bench", *args.options],
+            command = ["scripts/bench_video.py"] if args.suite == "video" else ["scripts/bench_photo.py", "bench"]
+            return subprocess.run([*PYTHON, *command, *args.options],
                                   cwd=ROOT).returncode
         script = "scripts/performance.py"
         if "--photo" in args.options:

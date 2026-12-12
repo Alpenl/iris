@@ -180,6 +180,7 @@ struct PreviewState {
     hover_latest: Option<Arc<PreviewFrame>>,
     hover_failed: HashSet<u32>,
     pending_hover: Option<(PathBuf, u32)>,
+    in_flight_hover: Option<u32>,
     thumb_cache: LruMap<PathBuf>,
     thumb_queue: VecDeque<PathBuf>,
     thumb_failed: HashSet<PathBuf>,
@@ -198,6 +199,7 @@ impl PreviewState {
             hover_latest: None,
             hover_failed: HashSet::new(),
             pending_hover: None,
+            in_flight_hover: None,
             thumb_cache: LruMap::default(),
             thumb_queue: VecDeque::new(),
             thumb_failed: HashSet::new(),
@@ -222,6 +224,7 @@ impl PreviewState {
         self.hover_latest = None;
         self.hover_failed.clear();
         self.pending_hover = None;
+        self.in_flight_hover = None;
         self.ready_events
             .retain(|ev| matches!(ev, PreviewEvent::ThumbnailReady { .. }));
     }
@@ -238,6 +241,7 @@ impl PreviewState {
 
     fn take_job(&mut self) -> Option<WorkerJob> {
         if let Some((path, bucket_sec)) = self.pending_hover.take() {
+            self.in_flight_hover = Some(bucket_sec);
             return Some(WorkerJob::Hover { path, bucket_sec });
         }
         let path = self.thumb_queue.pop_front()?;
@@ -253,7 +257,16 @@ impl PreviewState {
         }
         match job {
             WorkerJob::Hover { path, bucket_sec } => {
+                self.in_flight_hover = None;
                 if let Some(frame) = frame {
+                    // A → B → A can return here before the worker notices B.
+                    if self
+                        .pending_hover
+                        .as_ref()
+                        .is_some_and(|(_, b)| *b == bucket_sec)
+                    {
+                        self.pending_hover = None;
+                    }
                     let frame = Arc::new(frame);
                     self.hover_cache
                         .insert(bucket_sec, Arc::clone(&frame), MAX_HOVER_CACHE);
@@ -402,10 +415,20 @@ impl VideoPreviewService {
         if st.hover_failed.contains(&bucket_sec) {
             return None;
         }
-        if st.pending_hover.as_ref() != Some(&(path.clone(), bucket_sec)) {
-            st.pending_hover = Some((path, bucket_sec));
-            self.shared.condvar.notify_one();
+        // Mouse move, hover entry and button press can all request the
+        // same bucket. Requeuing it would interrupt its own load or seek.
+        // After another bucket was queued, the worker may already have
+        // cancelled this one. Keep the newest request in that case.
+        if st
+            .pending_hover
+            .as_ref()
+            .is_some_and(|(_, b)| *b == bucket_sec)
+            || (st.pending_hover.is_none() && st.in_flight_hover == Some(bucket_sec))
+        {
+            return None;
         }
+        st.pending_hover = Some((path, bucket_sec));
+        self.shared.condvar.notify_one();
         None
     }
 
@@ -555,6 +578,9 @@ fn create_preview_mpv() -> Result<Mpv> {
         ("aid", "no"),
         ("sid", "no"),
         ("hwdec", "no"),
+        // We need one scaled keyframe. Automatic frame threading queues
+        // many full-size frames while the main player is seeking too.
+        ("vd-lavc-threads", "2"),
         ("config", "no"),
         ("access-references", "no"),
         ("hr-seek", "no"),
@@ -1385,6 +1411,35 @@ mod tests {
             .lock()
             .unwrap()
             .finish_job(job, epoch, frame);
+    }
+
+    #[test]
+    fn same_bucket_movement_does_not_cancel_itself_or_lose_a_return_to_that_bucket() {
+        let path = PathBuf::from("hover.mp4");
+        for first_result in [None, Some(1)] {
+            let service = manual_service();
+            service.request_hover(path.clone(), 7);
+            let decoding = take_job(&service);
+            for _ in 0..5 {
+                service.request_hover(path.clone(), 7);
+                assert!(service.shared.state.lock().unwrap().pending_hover.is_none());
+            }
+            service.request_hover(path.clone(), 9);
+            service.request_hover(path.clone(), 7);
+            finish(&service, decoding, first_result);
+            if first_result.is_none() {
+                let retry = take_job(&service);
+                assert!(matches!(retry.0, WorkerJob::Hover { bucket_sec: 7, .. }));
+                finish(&service, retry, Some(2));
+            }
+            assert!(service.shared.state.lock().unwrap().take_job().is_none());
+            assert_eq!(service.drain_events().len(), 1);
+            assert_eq!(
+                service.cached_hover(&path, 7).unwrap().bgra[0],
+                first_result.unwrap_or(2)
+            );
+            assert!(service.cached_hover(&path, 9).is_none());
+        }
     }
 
     #[test]
