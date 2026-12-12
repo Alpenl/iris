@@ -28,6 +28,7 @@ use super::kit::list_row::with_kb_focus_ring;
 use super::kit::modal::{menu_divider, menu_row};
 use super::kit::{ellipsis_text, hstack};
 use super::nav::ListCursor;
+use super::photo_transfer::CopyPhoto;
 use super::state::{BuiltinDialog, PopoverKind};
 use super::strings::settings::media::on_eof_label;
 use super::views::model_listener;
@@ -70,6 +71,9 @@ enum ContextAction {
     ClearAbLoop,
     CycleAspect,
     Photo(&'static str),
+    CopyPhoto(CopyPhoto, u64),
+    ExportPhotos,
+    CancelPhotoExport,
     RotateCw,
     TakeScreenshot,
     ToggleInfo,
@@ -590,6 +594,51 @@ fn viewport_context_entries(
         out.push(ContextEntry::Divider);
     }
 
+    if m.can_copy_photo() {
+        for (id, icon, label, action) in [
+            (
+                "cm-vp-copy-image",
+                Icon::Photo,
+                loc.pick("复制图片", "Copy Image"),
+                CopyPhoto::Image,
+            ),
+            (
+                "cm-vp-copy-file",
+                Icon::Layers,
+                loc.pick("复制文件", "Copy File"),
+                CopyPhoto::File,
+            ),
+        ] {
+            out.push(ContextEntry::item(
+                id,
+                Some(icon),
+                label,
+                None,
+                false,
+                ContextAction::CopyPhoto(action, m.playback().load_generation()),
+            ));
+        }
+    }
+    if m.photo_transfer.exporting() {
+        out.push(ContextEntry::item(
+            "cm-vp-cancel-export",
+            Some(Icon::Close),
+            loc.pick("取消复制照片", "Cancel Photo Export"),
+            None,
+            false,
+            ContextAction::CancelPhotoExport,
+        ));
+    } else if (kind == Some(Kind::Photo) || m.gallery_open()) && m.can_export_photos() {
+        out.push(ContextEntry::item(
+            "cm-vp-export-photos",
+            Some(Icon::Folder),
+            loc.pick("复制筛选结果到文件夹…", "Copy Filtered Photos to Folder…"),
+            None,
+            false,
+            ContextAction::ExportPhotos,
+        ));
+    }
+
     if kind == Some(Kind::Photo) && !session.is_failed() {
         let playing = m.catalog_ui.slideshow.is_active();
         out.extend(photo_context_entries(
@@ -1072,6 +1121,36 @@ fn media_context_entries(
 }
 
 impl WindowShell {
+    /// Read the action that Enter would trigger. Only fixed labels are
+    /// observable; the probe never returns the selected path or menu text.
+    #[cfg(feature = "devtools")]
+    pub(super) fn focused_transfer_action(&self, window: &Window, cx: &App) -> &'static str {
+        let Some(menu) = &self.overlays.context_menu else {
+            return "closed";
+        };
+        let Some(index) = self.overlays.context_menu_index else {
+            return "none";
+        };
+        let entries = build_context_entries(
+            self,
+            &menu.target,
+            cx.can_select_mixed_files_and_dirs(),
+            platform::is_window_maximized(window),
+            window.scale_factor() as f64,
+        );
+        let Some(ContextEntry::Item { action, .. }) = entries.get(index) else {
+            return "none";
+        };
+        match action {
+            ContextAction::CopyPhoto(CopyPhoto::Image, _) => "image",
+            ContextAction::CopyPhoto(CopyPhoto::File, _) => "file",
+            ContextAction::ExportPhotos => "export",
+            ContextAction::CancelPhotoExport => "cancel",
+            ContextAction::TakeScreenshot => "screenshot",
+            _ => "other",
+        }
+    }
+
     fn dismiss_context_menu(&mut self, cx: &mut Context<Self>) {
         self.overlays.context_menu = None;
         self.overlays.context_menu_index = None;
@@ -1175,6 +1254,20 @@ impl WindowShell {
                 if self.playback_view().kind() == Some(Kind::Photo) {
                     self.dispatch_action_id(id, w, cx);
                 }
+            }
+            ContextAction::CopyPhoto(kind, generation) => {
+                self.notify_ui(cx);
+                if generation == self.playback().load_generation() {
+                    self.copy_photo(kind, w, cx);
+                }
+            }
+            ContextAction::ExportPhotos => {
+                self.notify_ui(cx);
+                self.export_filtered_photos(cx);
+            }
+            ContextAction::CancelPhotoExport => {
+                self.photo_transfer.cancel_export();
+                self.notify_ui(cx);
             }
             ContextAction::RotateCw => {
                 self.notify_ui(cx);

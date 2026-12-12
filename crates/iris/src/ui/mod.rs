@@ -34,6 +34,7 @@ mod native_photo;
 mod nav;
 mod palette;
 mod photo_controls;
+mod photo_transfer;
 mod plugin_ctrl;
 mod plugin_runtime;
 mod plugin_ui;
@@ -103,6 +104,7 @@ pub(in crate::ui) struct WindowShell {
     focus: FocusHandle,
     viewport: Viewport,
     photos: native_photo::NativePhotos,
+    photo_transfer: photo_transfer::PhotoTransfer,
     catalog_ui: CatalogUiState,
     overlays: OverlayState,
     text_inputs: TextInputHub,
@@ -271,6 +273,7 @@ impl WindowShell {
                         this.chrome.titlebar_hover = false;
                     }
                     this.end_photo_peek(None, cx);
+                    this.photo_transfer.cancel_current();
                     this.app.playback_mut().reset_speed_shortcut_ramp();
                 }
                 this.sync_window_and_viewport(window, cx);
@@ -383,6 +386,7 @@ impl WindowShell {
             focus,
             viewport: Viewport::new(video),
             photos: native_photo::NativePhotos::default(),
+            photo_transfer: photo_transfer::PhotoTransfer::default(),
             catalog_ui: CatalogUiState::default(),
             overlays: OverlayState::default(),
             text_inputs,
@@ -982,6 +986,7 @@ impl WindowShell {
         }
         self.catalog_ui.store_flush.take();
         self.photos.clear_history();
+        self.photo_transfer.clear();
         self.video_preview.shutdown();
         self.plugin_ui.inline_svgs.clear_all();
         let window_state_to_save =

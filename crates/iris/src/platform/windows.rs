@@ -2,6 +2,7 @@
 //! same-user named pipe helpers.
 
 mod photo;
+pub(super) mod photo_transfer;
 pub(crate) use photo::{PhotoPixels, decode_photo};
 
 use std::collections::HashMap;
