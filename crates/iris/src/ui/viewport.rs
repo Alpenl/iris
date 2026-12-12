@@ -953,15 +953,18 @@ pub(in crate::ui) fn render_viewport(
     let bottom_drawer_open = sidebar_layout.is_bottom_drawer() && dir_popup_open;
     let focus = m.focus.clone();
 
-    let kc = build_viewport_key_context_with_sidebar_modes(
-        m.has_blocking_overlay() || (gallery && !m.sidebar_kb_nav_active()),
-        dir_popup_open,
+    let mut kc = build_viewport_key_context_with_sidebar_modes(
+        m.has_blocking_overlay(),
+        dir_popup_open || gallery,
         m.sidebar_kb_nav_active(),
         m.sidebar_grid_nav_active(),
         m.text_inputs.is_any_focused(window),
         kind,
         vp.image.zoomed(),
     );
+    if gallery {
+        kc.add("PhotoGallery");
+    }
 
     let show_top_bar = m.show_minimal_top_bar();
     let fs_chip_data = m

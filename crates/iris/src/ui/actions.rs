@@ -243,11 +243,15 @@ fn is_sidebar_grid_nav_reserved_key(canonical_key: &str) -> bool {
     matches!(canonical_key, "left" | "right")
 }
 
-fn with_sidebar_nav_firewall(ctx: &'static str, canonical_key: &str) -> &'static str {
+fn with_navigation_firewall(ctx: &'static str, canonical_key: &str) -> &'static str {
+    if ctx == "Workspace && !TextInput && !Modal" && matches!(canonical_key, "pageup" | "pagedown")
+    {
+        return "Workspace && !TextInput && !Modal && !PhotoGallery";
+    }
     if is_sidebar_grid_nav_reserved_key(canonical_key) {
         return match ctx {
             "Workspace && !TextInput && !Modal" => {
-                "Workspace && !TextInput && !Modal && !SidebarGridNav"
+                "Workspace && !TextInput && !Modal && !SidebarGridNav && !PhotoGallery"
             }
             "Viewport" => "Viewport && !SidebarGridNav",
             "Viewport && media == video" => "Viewport && media == video && !SidebarGridNav",
@@ -260,7 +264,9 @@ fn with_sidebar_nav_firewall(ctx: &'static str, canonical_key: &str) -> &'static
         return ctx;
     }
     match ctx {
-        "Workspace && !TextInput && !Modal" => "Workspace && !TextInput && !Modal && !SidebarNav",
+        "Workspace && !TextInput && !Modal" => {
+            "Workspace && !TextInput && !Modal && !SidebarNav && !PhotoGallery"
+        }
         "Viewport" => "Viewport && !SidebarNav",
         "Viewport && media == video" => "Viewport && media == video && !SidebarNav",
         "Viewport && media == image" => "Viewport && media == image && !SidebarNav",
@@ -305,7 +311,7 @@ pub(super) fn runtime_bindings(keymap: &Keymap) -> Vec<KeyBinding> {
                 &mut bindings,
                 entry.id,
                 &binding,
-                with_sidebar_nav_firewall(ctx, &key),
+                with_navigation_firewall(ctx, &key),
             );
         }
     }
@@ -338,7 +344,7 @@ pub(super) fn runtime_bindings(keymap: &Keymap) -> Vec<KeyBinding> {
                     plugin_id: plugin_id.to_string(),
                     command_id: cmd_id.to_string(),
                 },
-                Some(with_sidebar_nav_firewall(ctx, key)),
+                Some(with_navigation_firewall(ctx, key)),
             ));
         }
     }
@@ -354,7 +360,7 @@ pub(super) fn runtime_bindings(keymap: &Keymap) -> Vec<KeyBinding> {
                 ActivatePreset {
                     id: preset_id.to_string(),
                 },
-                Some(with_sidebar_nav_firewall(ctx, key)),
+                Some(with_navigation_firewall(ctx, key)),
             ));
         }
     }
