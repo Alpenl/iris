@@ -762,7 +762,7 @@ def main(argv=None):
     bench.add_argument("--runs", type=int, default=1, help="independent pairs of processes per format")
     bench.add_argument("--formats", type=formats, default="jpg", help="jpg, heic or jpg,heic")
     bench.add_argument("--fixtures-dir", type=Path, help="shared generated media, defaults to RESULTS_DIR/fixtures")
-    bench.add_argument("--native", action="store_true", help="opt into IRIS_NATIVE_PHOTOS=1 and record fallback")
+    bench.add_argument("--native", action="store_true", help="request the native backend instead of the explicit mpv baseline and record fallback")
     bench.add_argument("--smoke", action="store_true", help="four smaller cards and a nine-key burst suite")
     bench.add_argument("--allow-desktop-capture", action="store_true",
                        help="required on Windows where snap captures the on-screen window rectangle")

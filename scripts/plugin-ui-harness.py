@@ -1565,7 +1565,7 @@ class IrisHarnessSession:
         timeout: float = 20.0,
         log_path: Path | None = None,
         profile: tempfile.TemporaryDirectory[str] | None = None,
-        native_photos: bool = False,
+        native_photos: bool | None = False,
     ) -> None:
         # Path.name drops all parent directories. Reject that mistake before
         # launching Iris with a profile relative to the caller's checkout.
@@ -1620,12 +1620,12 @@ class IrisHarnessSession:
                 "GPUI_DISABLE_DIRECT_COMPOSITION",
             ):
                 env.pop(stale_var, None)
-            # Keep this experimental backend opt-in even for sessions without
-            # a reusable profile. A caller's shell must not change the baseline.
-            if native_photos:
-                env["IRIS_NATIVE_PHOTOS"] = "1"
-            else:
+            # Baselines explicitly select the backend. None exercises the
+            # platform default without inheriting an override from the shell.
+            if native_photos is None:
                 env.pop("IRIS_NATIVE_PHOTOS", None)
+            else:
+                env["IRIS_NATIVE_PHOTOS"] = "1" if native_photos else "0"
             self.launch_started_ns = time.perf_counter_ns()
             self.proc = subprocess.Popen(
                 [str(self.binary)],

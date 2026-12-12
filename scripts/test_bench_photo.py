@@ -28,17 +28,17 @@ class Workload(unittest.TestCase):
             self.assertEqual([s[3] for s in schedule[3:]], targets)
             self.assertEqual(set(schedule[-1][1]), {"L", "R"})
 
-    def test_native_opt_in_is_explicit_with_and_without_reusable_profile(self):
+    def test_backend_override_and_platform_default_ignore_inherited_flags(self):
         profile = tempfile.TemporaryDirectory()
         self.enterContext(profile)
         with patch.dict(os.environ, {"IRIS_NATIVE_PHOTOS": "stale"}), patch.object(
                 bench.subprocess, "Popen", side_effect=RuntimeError("probe")) as popen:
             for reusable in (profile, None):
-                for enabled in (False, True):
+                for enabled, expected in ((False, "0"), (True, "1"), (None, None)):
                     with self.assertRaisesRegex(RuntimeError, "probe"):
                         bench.UI["IrisHarnessSession"](Path("iris"), profile=reusable, native_photos=enabled)
                     env = popen.call_args.kwargs["env"]
-                    self.assertEqual(env.get("IRIS_NATIVE_PHOTOS"), "1" if enabled else None)
+                    self.assertEqual(env.get("IRIS_NATIVE_PHOTOS"), expected)
                     self.assertEqual(os.environ["IRIS_NATIVE_PHOTOS"], "stale")
 
     def test_windows_requires_explicit_on_screen_capture_before_launch(self):
