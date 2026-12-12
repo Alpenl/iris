@@ -79,6 +79,8 @@ fn write_section(
     }
     if original.as_deref() != Some(installed.as_slice()) {
         fs_util::atomic_write(&path, &installed).map_err(backup_io)?;
+        #[cfg(test)]
+        interruptions::after_install(name);
         written.push(SectionWrite {
             name,
             path,
@@ -340,6 +342,9 @@ impl WorkbenchController {
 }
 
 #[cfg(test)]
+mod interruptions;
+
+#[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
@@ -351,7 +356,7 @@ mod tests {
 
     use crate::workbench::StartupWorkbench;
 
-    fn unique_dir(label: &str) -> PathBuf {
+    pub(super) fn unique_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "iris-app-backup-{label}-{}-{}",
             std::process::id(),
