@@ -13,7 +13,7 @@ use iris_core::backup::{
 };
 use iris_core::bookmarks::{LocationStore, PinnedBookmark};
 use iris_core::fs_util;
-use iris_core::keymap::{Keymap, KeymapImportError};
+use iris_core::keymap::KeymapImportError;
 
 use super::{WorkbenchController, WorkbenchDomainChanges};
 
@@ -31,7 +31,14 @@ fn backup_io(err: io::Error) -> BackupError {
 }
 
 fn read_section(path: &Path) -> io::Result<Vec<u8>> {
-    fs_util::retry_sharing_violation(|| std::fs::read(path))
+    fs_util::retry_sharing_violation(|| {
+        // Following a symlink would capture its target, then replace the link
+        // itself on rollback. Only regular files can be restored byte-for-byte.
+        if !std::fs::symlink_metadata(path)?.is_file() {
+            return Err(io::Error::other("backup section is not a regular file"));
+        }
+        std::fs::read(path)
+    })
 }
 
 fn write_section<T>(
@@ -57,7 +64,12 @@ fn write_section<T>(
     Ok(result)
 }
 
-fn rollback(written: Vec<SectionWrite>, cause: BackupError) -> BackupError {
+fn rollback(
+    written: Vec<SectionWrite>,
+    cause: BackupError,
+    workbench: &mut WorkbenchController,
+    locations: &mut LocationStore,
+) -> BackupError {
     let mut failed = match cause {
         BackupError::RollbackIncomplete(ref files) => files.clone(),
         _ => Vec::new(),
@@ -84,6 +96,17 @@ fn rollback(written: Vec<SectionWrite>, cause: BackupError) -> BackupError {
     if failed.is_empty() {
         cause
     } else {
+        // A later edit (including shutdown) must not overwrite a file whose
+        // contents we could not recover. Other sections remain writable.
+        if failed.contains(&"settings.conf") {
+            workbench.preset_rt.block_settings_writes();
+        }
+        if failed.contains(&"keymap.json") {
+            workbench.keymap.block_writes();
+        }
+        if failed.contains(&"locations.json") {
+            locations.block_writes();
+        }
         BackupError::RollbackIncomplete(failed)
     }
 }
@@ -145,7 +168,7 @@ impl WorkbenchController {
 
         // Fail-Closed check across ALL targeted stores BEFORE any mutation.
         let mut blocked: Vec<&'static str> = Vec::new();
-        if want_settings && self.settings_write_blocked {
+        if want_settings && self.is_settings_write_blocked() {
             blocked.push("settings.conf");
         }
         if want_keymap && self.keymap.is_write_blocked() {
@@ -169,9 +192,9 @@ impl WorkbenchController {
         let mut written = Vec::new();
         let staged = (|| {
             if let Some(ref s) = next_settings
-                && let Some(ref path) = self.settings_path
+                && let Some(path) = self.preset_rt.settings_path()
             {
-                write_section(&mut written, "settings.conf", Some(path.clone()), || {
+                write_section(&mut written, "settings.conf", Some(path.to_owned()), || {
                     s.save_to(path).map_err(backup_io)
                 })?;
             }
@@ -225,7 +248,7 @@ impl WorkbenchController {
             Ok((keymap, bookmarks, presets))
         })();
         let (staged_keymap, staged_locations, staged_presets) =
-            staged.map_err(|cause| rollback(written, cause))?;
+            staged.map_err(|cause| rollback(written, cause, self, locations))?;
 
         let prev_locale = self.settings.locale;
         let prev_on_top = self.settings.always_on_top;
@@ -511,6 +534,10 @@ mod tests {
     #[test]
     fn rollback_reports_every_unrecovered_file_and_keeps_other_edits() {
         let dir = unique_dir("failed-rollback");
+        let mut wb =
+            StartupWorkbench::from_paths(dir.join("settings.conf"), dir.join("keymap.json"))
+                .workbench;
+        let mut store = LocationStore::load_from(&dir.join("locations.json"));
         let mut written = Vec::new();
         for name in ["settings.conf", "keymap.json", "locations.json"] {
             let path = dir.join(name);
@@ -526,7 +553,12 @@ mod tests {
         std::fs::remove_file(&locations).unwrap();
         std::fs::create_dir(&locations).unwrap();
         std::fs::write(dir.join("keymap.json"), "independent edit").unwrap();
-        let err = super::rollback(written, BackupError::Io("presets failed".into()));
+        let err = super::rollback(
+            written,
+            BackupError::Io("presets failed".into()),
+            &mut wb,
+            &mut store,
+        );
         assert_eq!(
             err,
             BackupError::RollbackIncomplete(vec!["locations.json", "keymap.json"])
@@ -537,6 +569,8 @@ mod tests {
             b"independent edit"
         );
         assert!(locations.is_dir());
+        assert_eq!(wb.write_blocked_configs(), vec!["keymap.json"]);
+        assert!(store.is_write_blocked());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

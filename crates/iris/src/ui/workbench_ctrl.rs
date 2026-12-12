@@ -329,6 +329,24 @@ impl WindowShell {
         self.apply_workbench_changes(wb, window, cx);
         if changed {
             let loc = self.ui_locale();
+            let wb = self.app.workbench();
+            if wb.settings_save_pending() || wb.is_settings_write_blocked() {
+                self.show_error_toast(
+                    if enabled {
+                        loc.pick(
+                            "隐私模式已开启，但设置未保存。重启后请检查隐私模式。",
+                            "Privacy mode is on but could not be saved. Check it after restarting.",
+                        )
+                    } else {
+                        loc.pick(
+                            "隐私模式已关闭，但设置未保存。重启后请检查隐私模式。",
+                            "Privacy mode is off but could not be saved. Check it after restarting.",
+                        )
+                    },
+                    cx,
+                );
+                return;
+            }
             self.show_toast(
                 if enabled {
                     loc.pick(

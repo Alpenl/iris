@@ -328,15 +328,22 @@ pub(in crate::ui) const fn import_json_btn(loc: UiLocale) -> &'static str {
 
 pub(in crate::ui) fn write_blocked_title(loc: UiLocale, names: &str) -> String {
     match loc {
-        UiLocale::ZhHans => format!("配置保护已触发：{names} 解析失败"),
-        UiLocale::En => format!("Config protection active: failed to parse {names}"),
+        UiLocale::ZhHans => format!("已暂停写入 {names}"),
+        UiLocale::En => format!("Writes paused for {names}"),
     }
 }
 
 pub(in crate::ui) const fn write_blocked_desc(loc: UiLocale) -> &'static str {
     loc.pick(
-        "为防止覆盖原有配置，本会话已阻止写回该文件；请先修复或备份磁盘文件后重启 Iris。",
-        "Writes to this file are blocked for this session to avoid overwriting your config. Fix or back up the file on disk and restart Iris.",
+        "无法安全读取或恢复这些配置。请先备份并检查原件，修复后重启 Iris。",
+        "Iris could not safely read or restore this configuration. Back up and check the files, then restart Iris after correcting the problem.",
+    )
+}
+
+pub(in crate::ui) const fn settings_not_saved(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "设置已在本次使用中生效，但未能保存到 settings.conf。请检查可用空间和写入权限。",
+        "Changes are active for this session. Iris could not save settings.conf. Check free space and write permissions.",
     )
 }
 

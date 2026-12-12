@@ -121,7 +121,6 @@ impl WorkbenchDomainChanges {
 /// a user edits global settings, keymaps, or presets.
 #[derive(Clone, Debug)]
 pub struct WorkbenchSyncSnapshot {
-    pub baseline: Settings,
     pub active_settings: Settings,
     pub preset_rt: PresetRuntime,
     pub keymap: Keymap,
@@ -275,8 +274,6 @@ impl StartupWorkbench {
 /// Single authoritative owner of `Settings`, `PresetManager`, `PresetRuntime`, and `Keymap`.
 pub struct WorkbenchController {
     pub(crate) settings: Settings,
-    pub(crate) settings_path: Option<PathBuf>,
-    pub(crate) settings_write_blocked: bool,
     pub(crate) presets: PresetManager,
     pub(crate) preset_rt: PresetRuntime,
     /// Deferred `"plugin:<pid>:<id>"` preset persisted in `settings.conf` awaiting plugin ready.
@@ -295,8 +292,6 @@ impl WorkbenchController {
         let preset_rt = PresetRuntime::new(settings.clone(), None, false);
         Self {
             settings,
-            settings_path: None,
-            settings_write_blocked: false,
             presets: PresetManager::in_memory(),
             preset_rt,
             pending_startup_preset: None,
@@ -342,19 +337,14 @@ impl WorkbenchController {
                 // Preserve the user's frameless frame without keeping a dangling preset ID.
                 settings.active_preset = "default".into();
                 settings.window_frame = WindowFrame::Frameless;
-                preset_rt = PresetRuntime::new(
-                    settings.clone(),
-                    settings_path.clone(),
-                    loaded.write_blocked,
-                );
+                preset_rt =
+                    PresetRuntime::new(settings.clone(), settings_path, loaded.write_blocked);
             } else {
                 settings.active_preset = "default".into();
             }
         }
         Self {
             settings,
-            settings_path,
-            settings_write_blocked: loaded.write_blocked,
             presets,
             preset_rt,
             pending_startup_preset,
@@ -375,7 +365,15 @@ impl WorkbenchController {
     }
 
     pub fn is_settings_write_blocked(&self) -> bool {
-        self.settings_write_blocked
+        self.preset_rt.is_settings_write_blocked()
+    }
+
+    pub fn settings_save_pending(&self) -> bool {
+        self.preset_rt.settings_save_pending()
+    }
+
+    pub fn retry_settings_save(&mut self) -> bool {
+        self.preset_rt.retry_settings_save()
     }
 
     pub fn is_presets_write_blocked(&self) -> bool {
@@ -435,7 +433,7 @@ impl WorkbenchController {
     /// by Fail-Closed write blocking.
     pub fn write_blocked_configs(&self) -> Vec<&'static str> {
         let mut blocked = Vec::new();
-        if self.settings_write_blocked {
+        if self.is_settings_write_blocked() {
             blocked.push("settings.conf");
         }
         if self.keymap.is_write_blocked() {
@@ -447,11 +445,10 @@ impl WorkbenchController {
         blocked
     }
 
-    /// Exports a snapshot of shared preferences (`baseline`, `active_settings`, `preset_rt`,
-    /// `keymap`, and `presets`) so sibling windows can synchronize without writing to disk.
+    /// The runtime carries the personal baseline and write status. Receiving
+    /// windows apply this snapshot without saving it again.
     pub fn export_sync_snapshot(&self) -> WorkbenchSyncSnapshot {
         WorkbenchSyncSnapshot {
-            baseline: self.preset_rt.baseline().clone(),
             active_settings: self.settings.clone(),
             preset_rt: self.preset_rt.clone(),
             keymap: self.keymap.clone(),
@@ -470,8 +467,6 @@ impl WorkbenchController {
         StartupWorkbench {
             workbench: Self {
                 settings,
-                settings_path: self.settings_path.clone(),
-                settings_write_blocked: self.settings_write_blocked,
                 presets: self.presets.clone(),
                 preset_rt: self.preset_rt.clone(),
                 pending_startup_preset: None,
@@ -498,10 +493,14 @@ impl WorkbenchController {
         merged.volume = self.settings.volume;
         merged.speed = self.settings.speed;
 
+        let pending = self.settings_save_pending();
+        let blocked = self.is_settings_write_blocked();
         self.preset_rt
             .sync_external_runtime(&snap.preset_rt, &merged);
 
         let mut changes = WorkbenchDomainChanges::empty();
+        changes.changed =
+            pending != self.settings_save_pending() || blocked != self.is_settings_write_blocked();
         if self.settings.theme_id != merged.theme_id
             || self.settings.ui_size != merged.ui_size
             || self.settings.ui_font != merged.ui_font
@@ -533,7 +532,11 @@ impl WorkbenchController {
             changes.changed = true;
         }
         if self.keymap != snap.keymap {
+            let blocked = self.keymap.is_write_blocked();
             self.keymap = snap.keymap.clone();
+            if blocked {
+                self.keymap.block_writes();
+            }
             changes.keymap_changed = true;
             changes.changed = true;
         }

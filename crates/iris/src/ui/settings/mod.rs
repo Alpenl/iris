@@ -137,7 +137,9 @@ fn matching_settings_entries_with_target(
         .collect()
 }
 
-fn render_write_blocked_banner(
+fn render_save_warning(
+    model: &Entity<WindowShell>,
+    pending: bool,
     blocked: &[&'static str],
     loc: UiLocale,
     t: ThemeTokens,
@@ -159,19 +161,55 @@ fn render_write_blocked_banner(
             vstack(2.)
                 .flex_1()
                 .min_w(px(160.))
-                .child(
-                    div()
-                        .text_size(t.text_sm)
-                        .text_color(safe.danger)
-                        .child(s_str::write_blocked_title(loc, &names)),
-                )
-                .child(
-                    div()
-                        .text_size(t.text_xs)
-                        .text_color(safe.text_muted)
-                        .child(s_str::write_blocked_desc(loc)),
-                ),
+                .when(!blocked.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(t.text_sm)
+                            .text_color(safe.danger)
+                            .child(s_str::write_blocked_title(loc, &names)),
+                    )
+                    .child(
+                        div()
+                            .text_size(t.text_xs)
+                            .text_color(safe.text_muted)
+                            .child(s_str::write_blocked_desc(loc)),
+                    )
+                })
+                .when(pending, |d| {
+                    d.child(
+                        div()
+                            .text_size(t.text_sm)
+                            .text_color(safe.danger)
+                            .child(s_str::settings_not_saved(loc)),
+                    )
+                }),
         )
+        .when(pending, |d| {
+            d.child(
+                chip_button(
+                    "retry-settings-save",
+                    loc.pick("重试保存", "Retry Save"),
+                    false,
+                    safe,
+                )
+                .on_click(model_listener(model, |this, _, _, cx| {
+                    if !this.app.workbench().settings_save_pending() {
+                        return;
+                    }
+                    let saved = this.app.workbench_mut().retry_settings_save();
+                    let loc = this.ui_locale();
+                    if !this.app.workbench().settings_save_pending() {
+                        super::window_manager::WindowManager::defer_workbench_sync(this, cx);
+                    }
+                    if saved {
+                        this.show_toast(loc.pick("设置已保存", "Settings saved"), cx);
+                    } else {
+                        this.show_error_toast(s_str::settings_not_saved(loc), cx);
+                    }
+                    this.notify_ui(cx);
+                })),
+            )
+        })
         .when_some(cfg_dir, |d, dir| {
             d.child(
                 chip_button(
@@ -290,7 +328,10 @@ impl WindowShell {
     }
 
     fn scroll_settings_search_hit(&self, ix: usize) {
-        let base = usize::from(!self.app.write_blocked_configs().is_empty()) + 1;
+        let base = usize::from(
+            !self.app.write_blocked_configs().is_empty()
+                || self.app.workbench().settings_save_pending(),
+        ) + 1;
         if ix == 0 {
             self.overlays.settings_scroll.scroll_to_top_of_item(0);
         } else {
@@ -500,6 +541,7 @@ pub(in crate::ui) fn render_settings(
     let recorder_focus = m.text_inputs.recorder_focus.clone();
     let header_hint = m.key_hint("open_settings");
     let blocked_configs = m.app.write_blocked_configs();
+    let pending_save = m.app.workbench().settings_save_pending();
     let global_query = m
         .form_value(settings_keys::GLOBAL_SEARCH)
         .trim()
@@ -652,8 +694,14 @@ pub(in crate::ui) fn render_settings(
                         .flex()
                         .flex_col()
                         .gap(px(if searching { 8. } else { 14. }))
-                        .when(!blocked_configs.is_empty(), |d| {
-                            d.child(render_write_blocked_banner(&blocked_configs, loc, t))
+                        .when(!blocked_configs.is_empty() || pending_save, |d| {
+                            d.child(render_save_warning(
+                                model,
+                                pending_save,
+                                &blocked_configs,
+                                loc,
+                                t,
+                            ))
                         })
                         .children(page_items),
                 ),

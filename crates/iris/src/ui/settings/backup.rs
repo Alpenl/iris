@@ -137,6 +137,19 @@ impl WindowShell {
                 .detach();
             }
             Err(err) => {
+                if let BackupError::RollbackIncomplete(files) = &err {
+                    // Propagate the write guards even though no imported values were applied.
+                    super::super::window_manager::WindowManager::defer_workbench_sync(self, cx);
+                    if files.contains(&"locations.json") {
+                        let wid = self.window_id;
+                        cx.defer(move |cx| {
+                            super::super::window_manager::WindowManager::broadcast_store_sync(
+                                wid, cx,
+                            )
+                        });
+                    }
+                    self.notify_ui(cx);
+                }
                 let loc = self.ui_locale();
                 self.show_error_toast(s_bk::backup_error_message(loc, &err), cx);
             }

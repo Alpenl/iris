@@ -158,6 +158,11 @@ impl LocationStore {
         self.write_blocked
     }
 
+    /// Protect a disk file after an incomplete backup rollback.
+    pub fn block_writes(&mut self) {
+        self.write_blocked = true;
+    }
+
     /// Destination of both normal saves and portable backup restores.
     pub fn persistence_path(&self) -> Option<PathBuf> {
         self.backing_path.clone().or_else(Self::file_path)
