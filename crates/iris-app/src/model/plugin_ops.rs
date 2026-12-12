@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use iris_api::v2::{ErrorCode, Id};
 use iris_api::{PluginModal, SourceManageAction};
+use iris_core::library::Kind;
 use iris_core::store::{AnnotationEdit, AnnotationSnapshot};
 use iris_plugin_host::{Event as PluginEvent, PluginDiagnosticsSnapshot, RegistryKind};
 
@@ -631,13 +632,46 @@ impl<S: SessionPort> AppModel<S> {
         })
     }
 
+    /// The inspector and the filmstrip share this rule with host reads and edits.
+    /// A session-only identity can outlive the privacy setting that created it.
+    pub fn can_access_photo_annotations(&self) -> bool {
+        let player = self.playback.session();
+        player.kind() == Some(Kind::Photo)
+            && !self.settings().privacy_mode
+            && player.may_share_current_identity()
+    }
+
     pub fn begin_host_annotation(
         &mut self,
         edit: Option<AnnotationEdit>,
     ) -> Result<Option<PendingHostAnnotation>, PluginBatchOutcome> {
+        let player = self.playback.session();
+        if player.kind() == Some(Kind::Photo) {
+            let loc = self.plugins.locale();
+            let unavailable = if !self.can_access_photo_annotations() {
+                if edit.is_none() {
+                    return Ok(None);
+                }
+                Some(loc.pick(
+                    "当前照片无法保存标记",
+                    "Annotations are unavailable for this photo",
+                ))
+            } else if edit.is_some() && self.has_media_load_pending() {
+                Some(loc.pick("照片切换中，请稍后标记", "Wait for the next photo to load"))
+            } else if edit.is_some() && (player.is_failed() || !player.state().loaded) {
+                Some(loc.pick("请先成功打开照片再标记", "Load the photo before marking it"))
+            } else {
+                None
+            };
+            if let Some(message) = unavailable {
+                let mut out = PluginBatchOutcome::default();
+                out.push_toast(message, false);
+                return Err(out);
+            }
+        }
         match self
             .catalog
-            .begin_host_annotation(&mut self.plugins, self.playback.session(), edit)
+            .begin_host_annotation(&mut self.plugins, player, edit)
         {
             Ok(v) => Ok(v),
             Err(mut out) => {

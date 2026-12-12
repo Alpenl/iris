@@ -816,8 +816,9 @@ pub(super) fn render_photo_filmstrip(
     };
     let strip_slot = m.chrome.probes.filmstrip_bounds.clone();
     // Look up only the visible files in the existing in-memory snapshot.
-    // A photo opened privately can remain private after leaving privacy mode.
-    let marks = (!m.settings().privacy_mode && m.playback_view().may_share_current_identity())
+    let marks = m
+        .app
+        .can_access_photo_annotations()
         .then(|| m.catalog().store());
     Some(
         div()
