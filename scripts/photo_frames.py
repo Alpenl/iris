@@ -1,9 +1,10 @@
-"""Pixel and timing checks for photo-harness.py."""
+"""Pixel and timing checks shared by the photo UI and media harnesses."""
 import hashlib
 from itertools import zip_longest
 import json
 import math
 import os
+import re
 from pathlib import Path
 import sys
 import time
@@ -148,6 +149,23 @@ def measure_ui_flip(iris, folder, ext):
     return dict(steps=steps, burst=burst)
 
 
+def video_rect(state_line):
+    m = re.search(r"video_rect=Some\((.*?)\) dock=", state_line)
+    if not m:
+        return None
+    nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", m.group(1))]
+    return nums[:4]  # x, y, w, h in window points
+
+
+def window_width(state_line):
+    m = re.search(r"win=\((-?\d+(?:\.\d+)?),", state_line)
+    if m:
+        return float(m.group(1))
+    # Fallback to docked full-width bar bounds when present.
+    m = re.search(r"dir=false .*? dock=Some\(\(0(?:\.0+)?,\s*-?\d+(?:\.\d+)?,\s*(\d+(?:\.\d+)?)", state_line)
+    return float(m.group(1)) if m else None
+
+
 def pixel(image, x, y):
     if not (0 <= x < image.width and 0 <= y < image.height):
         raise ValueError(f"Sample {(x, y)} outside {image.width}x{image.height} screenshot")
@@ -168,6 +186,7 @@ def quadrants(image, rect, window_width):
 
 # Row-major TL, TR, BL, BR. A single red corner cannot distinguish a
 # reflection from a quarter turn. Keep this oracle independent of Iris.
+CORNERS = (0, 90, 270, 180)
 SWATCHES = {"R": (237, 38, 40), "G": (40, 223, 76), "B": (34, 59, 237), "Y": (237, 214, 40)}
 EXIF_LAYOUTS = ("RGBY", "GRYB", "YBGR", "BYRG", "RBGY", "BRYG", "YGBR", "GYRB")
 
@@ -205,7 +224,7 @@ def transform_steps(orientation):
 def layout_matches(colors, layout):
     # Leave room for color conversion, but an orange pixel in the overlap
     # between the red and yellow tolerances cannot prove either orientation.
-    for angle, key in zip((0, 90, 270, 180), layout, strict=True):
+    for angle, key in zip(CORNERS, layout, strict=True):
         matches = {name for name, rgb in SWATCHES.items() if math.dist(colors[angle], rgb) < 105}
         if matches != {key}:
             return False

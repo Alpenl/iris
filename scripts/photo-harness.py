@@ -26,7 +26,8 @@ from pathlib import Path
 
 from photo_frames import (
     huge_matches, huge_samples, icc_fixtures, icc_hashes, icc_matches, icc_samples,
-    layout_matches, measure_flip, measure_ui_flip, quadrants, transform_fixtures, transform_steps, wait_for_photo,
+    layout_matches, measure_flip, measure_ui_flip, quadrants, transform_fixtures, transform_steps,
+    video_rect, wait_for_photo, window_width,
 )
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -171,23 +172,6 @@ class Iris:
                 except FileNotFoundError:
                     pass
             self.private.cleanup()
-
-
-def video_rect(state_line):
-    m = re.search(r"video_rect=Some\((.*?)\) dock=", state_line)
-    if not m:
-        return None
-    nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", m.group(1))]
-    return nums[:4]  # x, y, w, h in window points
-
-
-def window_width(state_line):
-    m = re.search(r"win=\((-?\d+(?:\.\d+)?),", state_line)
-    if m:
-        return float(m.group(1))
-    # Fallback to docked full-width bar bounds when present.
-    m = re.search(r"dir=false .*? dock=Some\(\(0(?:\.0+)?,\s*-?\d+(?:\.\d+)?,\s*(\d+(?:\.\d+)?)", state_line)
-    return float(m.group(1)) if m else None
 
 
 def props(iris, names):

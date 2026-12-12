@@ -161,7 +161,8 @@ def _verify(target: Path, meta: dict, raw) -> dict:
     if kind == "photo-mode":
         observed = raw["observations"]
         PHOTOS["verify_observations"](observed)
-        return {"summary": f"Photo controls, ratings and mixed-media slideshow, {observed['thumbnails']} thumbnails, "
+        return {"summary": f"Photo controls, ratings, equal-size frame changes and mixed-media slideshow, "
+                           f"{observed['thumbnails']} thumbnails, "
                            f"double-click anchor error {observed['anchor_error_px']:.3f} source px. "
                            "Verified 1:1 on a 32 px icon and a downscaled 40000 px panorama.",
                 "observations": observed}

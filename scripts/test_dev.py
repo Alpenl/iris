@@ -250,24 +250,29 @@ class Reports(unittest.TestCase):
         self.assertEqual(report.collect(self.target)["records"]["folder-skips"]["status"], "invalid")
 
     def test_photo_rating_queues_navigation_before_waiting_and_checks_both_replies(self):
-        script = report.PHOTOS["rate_and_advance"]
+        script = report.PHOTOS["queue_keys"]
         rated = (0.0, "[iris/control] key 4 handled=true")
         advanced = (0.1, "[iris/control] key right handled=true")
         session = Mock()
         session.wait_for.side_effect = [rated, advanced]
-        script(session)
+        script(session, "4", "right")
         self.assertEqual(session.mock_calls[:2], [call.send("key 4"), call.send("key right")])
         self.assertEqual(session.wait_for.call_count, 2)
         for replies in ([advanced, rated], [rated, (0.1, "[iris/control] key right handled=false")],
                         [(0.0, "[iris/control] key 4 handled=false"), advanced]):
             session.wait_for.side_effect = replies
             with self.subTest(replies=replies), self.assertRaises(AssertionError):
-                script(session)
+                script(session, "4", "right")
 
     def test_photo_report_compares_toolbar_to_mpv_and_does_not_grant_plugin_credit(self):
         path = self.target / "v2-contracts/photo-mode.json"
+        red, green, blue, yellow = [237, 38, 40], [40, 223, 76], [34, 59, 237], [237, 214, 40]
+        first = [red, green, blue, yellow]
+        second = [green, blue, yellow, red]
+        last = [blue, yellow, red, green]
         observed = dict(navigation=["03.png", "01.png", "02.mp4", "01.png", "03.png"],
                         rating_navigation=["03.png", "01.png"],
+                        frames=[first, second, first, last],
                         info_size=[328, 336], private_info_size=[328, 268],
                         ratings=[dict(rating=n, color="green", markers={
                             "seed": dict(id="seed", position_ms="0", label="keep", color="orange"),
@@ -314,6 +319,13 @@ class Reports(unittest.TestCase):
                   patch.dict(observed, preview_width=width, preview_height=height)):
                 self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
         with patch.dict(observed, rating_navigation=["01.png"]):
+            self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
+        for stale in (first, [[0, 0, 0]] * 4, second[:3], second[:3] + [blue],
+                      second[:3] + [[236, 45, True]]):
+            with (self.subTest(corners=stale),
+                  patch.dict(observed, frames=[first, stale, first, last])):
+                self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
+        with patch.dict(observed, frames=[first, second, first]):
             self.assertEqual(publish()["records"]["photo-mode"]["status"], "invalid")
         for record in observed["ratings"]:
             with self.subTest(rating=record["rating"]), patch.dict(record, markers={}):

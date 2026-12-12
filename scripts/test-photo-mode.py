@@ -6,12 +6,12 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import runpy
 import shutil
 import subprocess
 import tempfile
 
+from photo_frames import CORNERS, SWATCHES, layout_matches, quadrants, video_rect, window_width
 from run_evidence import record_run
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +20,33 @@ check, key, wait, interaction, reply = (UI[k] for k in ("check", "key", "wait", 
 SCALES = {"menu": 2, "resized": 2, "double_click": 1, "tiny": 1, "panorama": 1}
 ORIGINAL = (3600, 2400)
 PANORAMA = (400, 40000)
+# Three equal-sized cards, in row-major corner order. Metadata alone
+# cannot distinguish a new frame from the previous one.
+CARDS = {"01.png": "RGBY", "03.png": "GBYR", "04.png": "BYRG"}
+
+
+def write_card(path, layout):
+    w, h = ORIGINAL
+    rows = [b"".join(bytes(SWATCHES[key]) * (w // 2) for key in pair)
+            for pair in (layout[:2], layout[2:])]
+    path.write_bytes(UI["ui"]["encode_rgb_png"](w, h, rows[0] * (h // 2) + rows[1] * (h // 2)))
+
+
+def rendered_card(s, photo):
+    snapshot = s.private_dir / "photo-frame.png"
+
+    def read():
+        state = reply(s, "state")
+        rect, width = video_rect(state), window_width(state)
+        if not (rect and len(rect) == 4 and min(rect[2:]) > 0 and width and width > 0):
+            return None
+        snapshot.unlink(missing_ok=True)
+        check(s.snap(snapshot), "could not capture photo frame")
+        return quadrants(UI["ui"]["load_image_rgb"](snapshot), rect, width)
+
+    colors = wait(read, lambda rgb: rgb and layout_matches(rgb, CARDS[photo.name]),
+                  f"rendered corners of {photo.name}", timeout=15)
+    return [list(colors[angle]) for angle in CORNERS]
 
 
 def photo_annotation(rating):
@@ -28,12 +55,11 @@ def photo_annotation(rating):
     })
 
 
-def rate_and_advance(s):
-    # Queue both commands before consuming either reply. send_key would wait
-    # for a dispatch acknowledgement and give the background write a head start.
-    s.send("key 4")
-    s.send("key right")
-    for stroke in ("4", "right"):
+def queue_keys(s, *strokes):
+    # Waiting between keys would give background work a head start.
+    for stroke in strokes:
+        s.send(f"key {stroke}")
+    for stroke in strokes:
         _, line = s.wait_for(("[iris/control] key ", "[iris/control] bad keystroke "))
         check(line == f"[iris/control] key {stroke} handled=true", f"unexpected key reply {line}")
 
@@ -116,6 +142,12 @@ def verify_observations(data):
         raise ValueError("not enough thumbnails for the first window")
     if data["rating_navigation"] != ["03.png", "01.png"]:
         raise ValueError("missing immediate page turn after rating")
+    for rgb, photo in zip(data["frames"], ("01.png", "03.png", "01.png", "04.png"), strict=True):
+        if (not isinstance(rgb, list) or len(rgb) != 4
+                or not all(isinstance(pixel, list) and len(pixel) == 3
+                           and all(type(c) is int and 0 <= c <= 255 for c in pixel) for pixel in rgb)
+                or not layout_matches(dict(zip(CORNERS, rgb)), CARDS[photo])):
+            raise ValueError(f"wrong rendered corners for {photo}")
     # Identical file, locale and window. Hidden controls must free space in
     # the inspector, without requiring a specific desktop font or row height.
     normal, private = data["info_size"], data["private_info_size"]
@@ -184,7 +216,7 @@ def exercise(s, folder, panorama):
         wait(lambda: [float(s.get_prop("video-zoom") or "nan"), *pan()],
              lambda values: all(abs(v) < 1e-6 for v in values), "centered fit")
 
-    a, b, c = [folder / f for f in ("01.png", "02.mp4", "03.png")]
+    a, b, c, d = [folder / f for f in ("01.png", "02.mp4", "03.png", "04.png")]
 
     def saved_rating(expected):
         def saved():
@@ -202,11 +234,14 @@ def exercise(s, folder, panorama):
     s.resize(960, 680)
     dock()
     thumbs = wait(lambda: interaction(s)["photo_thumbnails"], lambda n: n >= 11, "edge thumbnails")
-    rate_and_advance(s)
+    frames = [rendered_card(s, a)]
+    queue_keys(s, "4", "right")
     rating_navigation = [opened(c)]
+    frames.append(rendered_card(s, c))
     rated = saved_rating(4)
     key(s, "left")
     rating_navigation.append(opened(a))
+    frames.append(rendered_card(s, a))
     wait(lambda: s.get_prop("video-params/w"), lambda w: w == str(ORIGINAL[0]), "original photo restored")
     details = info_size(s, False)
     UI["click"](s, dock()["photo_zoom"])
@@ -222,9 +257,9 @@ def exercise(s, folder, panorama):
     fit()
 
     # Align to physical pixels even at 125%, 150% and 175% Windows scaling.
-    rect = re.search(r"video_rect=Some\((\[[^\]]+])\)", reply(s, "state"))
+    rect = video_rect(reply(s, "state"))
     check(rect, "missing viewport")
-    x, y, w, h = json.loads(rect.group(1))
+    x, y, w, h = rect
     cx, cy = 4 * round((x + w * 5 / 8) / 4), 4 * round((y + h * 3 / 8) / 4)
     reply(s, f"double-click {cx} {cy}")
     full = sample("double_click", ORIGINAL)
@@ -258,6 +293,10 @@ def exercise(s, folder, panorama):
     key(s, "p")
     check(not interaction(s)["slideshow"], "slideshow remained active")
     observed["navigation"] = sequence
+    queue_keys(s, "right", "right", "left")
+    opened(d)
+    frames.append(rendered_card(s, d))
+    observed["frames"] = frames
 
     for name, path, size in (("tiny", folder / "15.png", (32, 32)),
                              ("panorama", panorama, PANORAMA)):
@@ -292,11 +331,13 @@ def main():
         fixtures = {"ffmpeg": run.watch(ffmpeg)}
         album = Path(tmp).resolve() / "Album 测试"
         png = UI["ui"]["write_synthetic_test_png"]
-        png(album / "01.png", *ORIGINAL)
+        album.mkdir()
+        for name, layout in CARDS.items():
+            write_card(album / name, layout)
         subprocess.run([ffmpeg, "-v", "error", "-nostdin", "-f", "lavfi", "-i",
                         "color=c=blue:s=320x180:r=6:d=15", "-an", "-c:v", "mpeg4", album / "02.mp4"],
                        check=True)
-        for i in range(3, 15):
+        for i in range(5, 15):
             png(album / f"{i:02d}.png", i * 60, (20 - i) * 44)
         png(album / "15.png", 32, 32)
         panorama = png(album.parent / "Solo" / "long.png", *PANORAMA)
