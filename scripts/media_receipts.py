@@ -7,19 +7,14 @@ import subprocess
 import sys
 import tempfile
 
+from rust_tests import successful_run
+
 
 def passed_test_output(log: str, test_name: str) -> list[str]:
     """Return only the output of one exact, successful libtest invocation."""
-    lines = [line.strip() for line in log.splitlines() if line.strip()]
-    starts = [i for i, line in enumerate(lines) if re.fullmatch(r"running \d+ tests?", line)]
-    summaries = [line for line in lines if line.startswith("test result:")]
-    if (len(starts) != 1 or lines[starts[0]] != "running 1 test"
-            or len(summaries) != 1 or summaries[0] != lines[-1]
-            or not re.fullmatch(r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; "
-                                r"\d+ filtered out; finished in \d+(?:\.\d+)?s", summaries[0])):
-        raise ValueError(f"expected a single passing libtest run for {test_name}")
-
-    body = lines[starts[0] + 1:-1]
+    count, body = successful_run(test_name, log)
+    if count != 1:
+        raise ValueError(f"expected only {test_name}, got {count} tests")
     tests = [i for i, line in enumerate(body) if re.match(r"test \S+ \.\.\. ", line)]
     prefix = f"test {test_name} ... "
     if len(tests) != 1 or tests[0] not in (0, len(body) - 1) or not body[tests[0]].startswith(prefix):

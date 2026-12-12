@@ -16,9 +16,9 @@ import time
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'scripts/tests'))
 
 from media_receipts import measurement, record_receipt
+from rust_tests import LIBTEST_FORMAT, configure_mpv_env
 
 TRANSPORT_TEST = 'sustained_4k_scoped_transport'
 
@@ -112,17 +112,7 @@ def run(args, result):
         'ffmpeg_version': subprocess.check_output([str(ffmpeg), '-version'], text=True).splitlines()[0]}
     fixture['format'].pop('filename', None)
     (directory/'fixture.json').write_text(json.dumps(fixture, indent=2)+'\n', encoding='utf-8', newline='\n')
-    env = dict(os.environ)
-    env['IRIS_V2_TRANSPORT_FIXTURE'] = str(directory)
-    if os.name == 'nt':
-        if 'MPV_LIB_DIR' not in env or not env['MPV_LIB_DIR'].strip():
-            env['MPV_LIB_DIR'] = str(ROOT/'target/deps/mpv')
-        mpv_dir = Path(env['MPV_LIB_DIR'])
-        path_entries = [str(mpv_dir)]
-        sibling_bin = mpv_dir.parent / 'bin'
-        if mpv_dir.name.lower() == 'lib' and sibling_bin.is_dir():
-            path_entries.insert(0, str(sibling_bin))
-        env['PATH'] = os.pathsep.join([*path_entries, env.get('PATH', '')])
+    env = configure_mpv_env(dict(os.environ, IRIS_V2_TRANSPORT_FIXTURE=str(directory)))
     build = subprocess.run(['cargo', 'test', '--locked', '-p', 'iris-app', '--test', 'player_scoped_plugin', '--no-run',
         '--message-format=json', *(['--release'] if args.release else [])], cwd=ROOT, env=env,
         stdout=subprocess.PIPE, text=True)
@@ -152,7 +142,7 @@ def run(args, result):
     with tempfile.TemporaryFile() as output:
         started = time.monotonic()
         process = subprocess.Popen([str(executable), TRANSPORT_TEST, '--exact', '--ignored', '--nocapture',
-            '--test-threads=1', '--color=never'],
+            '--test-threads=1', *LIBTEST_FORMAT],
             cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT)
         try:
             while process.poll() is None:

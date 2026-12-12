@@ -21,6 +21,7 @@ import zipfile
 
 sys.dont_write_bytecode = True
 RELEASE_DIR = Path(__file__).resolve().parent / "release"
+sys.path.insert(0, str(RELEASE_DIR.parent))
 sys.path.insert(0, str(RELEASE_DIR))
 
 import package  # noqa: E402
@@ -1239,16 +1240,16 @@ class PluginV2CiTests(unittest.TestCase):
             )
 
     def test_parse_workspace_test_executables_extracts_all_host_v2_bins(self):
-        host_manifest = r"D:\a\iris\iris\crates\iris-plugin-host\Cargo.toml"
-        other_manifest = "/repo/crates/iris-app/Cargo.toml"
+        host_manifest = str(run_plugin_v2_ci.ROOT / "crates/iris-plugin-host/Cargo.toml")
+        other_manifest = str(run_plugin_v2_ci.ROOT / "examples/plugins/watch-stats/Cargo.toml")
         lines = [
             "non-json cargo notice",
             json.dumps({
                 "reason": "compiler-artifact",
                 "manifest_path": other_manifest,
-                "target": {"kind": ["lib"], "name": "iris_app"},
+                "target": {"kind": ["cdylib", "rlib"], "name": "iris_example_watch_stats"},
                 "profile": {"test": True},
-                "executable": "/target/debug/deps/iris_app-111",
+                "executable": "/target/debug/deps/iris_example_watch_stats-111",
             }),
             json.dumps({
                 "reason": "compiler-artifact",
@@ -1280,9 +1281,11 @@ class PluginV2CiTests(unittest.TestCase):
             }))
 
         parsed = run_plugin_v2_ci.parse_workspace_test_executables("\n".join(lines))
-        self.assertEqual(parsed["lib"], Path("/target/debug/deps/iris_plugin_host-abc"))
-        self.assertEqual(parsed["plugin_v2_examples"], Path("/target/debug/deps/plugin_v2_examples-xyz"))
-        self.assertEqual(set(parsed.keys()), set(run_plugin_v2_ci.REQUIRED_WORKSPACE_TEST_BINS))
+        self.assertEqual(parsed["iris-plugin-host", "lib"], Path("/target/debug/deps/iris_plugin_host-abc"))
+        self.assertEqual(parsed["iris-plugin-host", "plugin_v2_examples"], Path("/target/debug/deps/plugin_v2_examples-xyz"))
+        self.assertEqual(
+            set(parsed), {("iris-example-watch-stats", "lib")} | {("iris-plugin-host", t) for t in run_plugin_v2_ci.PLUGIN_SUITES}
+        )
 
         with self.assertRaisesRegex(RuntimeError, "plugin_v2_examples"):
             run_plugin_v2_ci.parse_workspace_test_executables("\n".join(lines[:-1]))
@@ -3857,14 +3860,25 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             if k not in ("IRIS_VERIFIED_OFFICIAL_PLUGINS", "IRIS_V2_PREBUILT_FIXTURES", "IRIS_V2_REUSE_WORKSPACE_TESTS")
         }
         env["IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD"] = "1"
-        proc = subprocess.run(
-            [sys.executable, "-B", str(script)],
-            cwd=script.parents[1],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        # A new run invalidates old success receipts. Never touch the developer's target/.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts").mkdir()
+            for name in (script.name, "rust_tests.py"):
+                shutil.copyfile(script.with_name(name), root / "scripts" / name)
+            receipts = root / "target/v2-ci"
+            receipts.mkdir(parents=True)
+            for name in ("jit-smoke.json", "ignored-tests.json"):
+                (receipts / name).write_text('{"status": "stale"}')
+            proc = subprocess.run(
+                [sys.executable, "-B", str(root / "scripts" / script.name)],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(list(receipts.iterdir()), [])
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD=1 requires", proc.stderr)
 
@@ -3973,7 +3987,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             (official_dir / "iris.webdav.irisplugin").write_bytes(b"w")
             (tmp / "crates/iris-plugin-host").mkdir(parents=True)
 
-            fake_bins = {name: tmp / f"bin-{name}" for name in run_plugin_v2_ci.REQUIRED_WORKSPACE_TEST_BINS}
+            fake_bins = {("iris-plugin-host", name): tmp / f"bin-{name}" for name in run_plugin_v2_ci.PLUGIN_SUITES}
             seen_labels = []
 
             def fake_exec(label, cmd, cwd, env):
@@ -4000,7 +4014,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                 labels,
                 {
                     "cargo build -p iris",
-                    "lib::guest_contracts",
+                    "lib",
                     "plugin_v2_contracts",
                     "plugin_v2_read_memory",
                     "plugin_v2_official",

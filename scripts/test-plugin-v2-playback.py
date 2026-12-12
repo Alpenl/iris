@@ -11,9 +11,9 @@ import sys
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts/tests"))
 
 from media_receipts import measurement, record_receipt
+from rust_tests import LIBTEST_FORMAT, configure_mpv_env
 
 HLS_TEST = "real_hls_decode_through_scoped_rewritten_manifest"
 
@@ -25,20 +25,6 @@ def verify_playback(log: str):
     # value can round up to 0.150000 in the log.
     if not match or int(match[2]) < 20 or float(match[1]) > 0.15:
         raise ValueError(f"invalid HLS decode/seek measurement: {value}")
-
-
-def configure_mpv_env(env: dict[str, str], windows: bool | None = None) -> dict[str, str]:
-    is_windows = (os.name == "nt") if windows is None else windows
-    if is_windows:
-        if "MPV_LIB_DIR" not in env or not env["MPV_LIB_DIR"].strip():
-            env["MPV_LIB_DIR"] = str(ROOT / "target/deps/mpv")
-        mpv_dir = Path(env["MPV_LIB_DIR"])
-        path_entries = [str(mpv_dir)]
-        sibling_bin = mpv_dir.parent / "bin"
-        if mpv_dir.name.lower() == "lib" and sibling_bin.is_dir():
-            path_entries.insert(0, str(sibling_bin))
-        env["PATH"] = os.pathsep.join([*path_entries, env.get("PATH", "")])
-    return env
 
 
 def main():
@@ -83,7 +69,7 @@ def run(args, receipt):
     })
     env = configure_mpv_env(dict(os.environ, IRIS_V2_ADAPTIVE_FIXTURE=str(directory)))
     result = subprocess.run(["cargo", "test", "--locked", "-p", "iris-app", "--test", "player_scoped_plugin",
-                             HLS_TEST, "--", "--exact", "--ignored", "--nocapture", "--color=never"],
+                             HLS_TEST, "--", "--exact", "--ignored", "--nocapture", *LIBTEST_FORMAT],
                             cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
     print(result.stdout)
     receipt["output"] = result.stdout
