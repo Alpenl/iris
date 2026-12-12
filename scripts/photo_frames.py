@@ -1,6 +1,7 @@
-"""Pixel and timing checks for the fixtures in make-photo-test-media.sh."""
+"""Pixel and timing checks for photo-harness.py."""
 import hashlib
 from itertools import zip_longest
+import math
 import os
 from pathlib import Path
 import sys
@@ -85,6 +86,47 @@ def quadrants(image, rect, window_width):
         angle: pixel(image, (x + w / 2 + dx * delta) * scale, (y + h / 2 + dy * delta) * scale)
         for angle, dx, dy in [(0, -1, -1), (90, 1, -1), (180, 1, 1), (270, -1, 1)]
     }
+
+
+# Row-major TL, TR, BL, BR. A single red corner cannot distinguish a
+# reflection from a quarter turn. Keep this oracle independent of Iris.
+SWATCHES = {"R": (237, 38, 40), "G": (40, 223, 76), "B": (34, 59, 237), "Y": (237, 214, 40)}
+EXIF_LAYOUTS = ("RGBY", "GRYB", "YBGR", "BYRG", "RBGY", "BRYG", "YGBR", "GYRB")
+
+
+def transform_fixtures(folder):
+    from PIL import Image
+
+    image = Image.new("RGB", (1152, 768))
+    for index, key in enumerate("RGBY"):
+        x, y = index % 2 * 576, index // 2 * 384
+        image.paste(SWATCHES[key], (x, y, x + 576, y + 384))
+    for ext in ("jpg", "png", "webp", "tiff"):
+        for orientation in range(1, 9):
+            path = folder / f"o{orientation}.{ext}"
+            exif = Image.Exif()
+            exif[274] = orientation
+            image.save(path, exif=exif, quality=97)
+            yield path, orientation
+
+
+def transform_steps(orientation):
+    layout = EXIF_LAYOUTS[orientation - 1]
+    rotation = (0, 0, 180, 0, 90, 90, 270, 270)[orientation - 1]
+    yield None, layout, rotation
+    # Undo each mirrored tag in display space. On 5 and 7 the axes have swapped.
+    if orientation == 4:
+        layout = layout[2:] + layout[:2]
+        yield "shift-h", layout, rotation
+    else:
+        layout = layout[1] + layout[0] + layout[3] + layout[2]
+        yield "h", layout, rotation
+    yield "r", layout[2] + layout[0] + layout[3] + layout[1], (rotation + 90) % 360
+
+
+def layout_matches(colors, layout):
+    return all(math.dist(colors[angle], SWATCHES[key]) < 105
+               for angle, key in zip((0, 90, 270, 180), layout, strict=True))
 
 
 def huge_samples(image, rect, window_width, source_size):

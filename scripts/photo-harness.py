@@ -3,12 +3,13 @@
 
 Starts its own devtools Iris instance with a private Unix socket (macOS) or
 named pipe (Windows) and settings file; existing user windows are never touched.
-Run scripts/make-photo-test-media.sh first; the media goes to test-media/photo.
+Run scripts/make-photo-test-media.sh first, except for the self-contained transforms test.
 
 usage: python3 scripts/photo-harness.py [--repo DIR] [--bin PATH] OUTDIR TEST...
 tests:
   probe  open one JPEG, print state and a few mpv properties
   exif   JPEG orientation 1/3/6/8 and a HEIC with orientation 6
+  transforms   EXIF 1-8, mirror and rotate in JPEG, PNG, WebP and TIFF (requires Pillow)
   heic   small HEIC and a 48 MP grid HEIC
   icc    check swatch changes (measure profile accuracy with icc-report.py)
   huge   check fitted grid and corner marker after scaling, with RSS before/after
@@ -24,7 +25,7 @@ from pathlib import Path
 
 from photo_frames import (
     huge_matches, huge_samples, icc_fixtures, icc_hashes, icc_matches, icc_samples,
-    measure_flip, quadrants, wait_for_photo,
+    layout_matches, measure_flip, quadrants, transform_fixtures, transform_steps, wait_for_photo,
 )
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -36,7 +37,7 @@ _ap.add_argument("--repo", default=os.path.dirname(os.path.dirname(os.path.abspa
                  help="repository root (default: the parent of scripts/)")
 _ap.add_argument("--bin", help="Iris debug/devtools binary (default: REPO/target/release/iris[.exe])")
 _ap.add_argument("outdir")
-_ap.add_argument("tests", nargs="+", choices=["probe", "exif", "heic", "icc", "huge", "flip"])
+_ap.add_argument("tests", nargs="+", choices=["probe", "exif", "transforms", "heic", "icc", "huge", "flip"])
 _args = _ap.parse_args()
 
 REPO, OUT = _args.repo, os.path.abspath(_args.outdir)
@@ -46,7 +47,7 @@ BIN = os.path.abspath(_args.bin or os.path.join(REPO, "target", "release",
 MEDIA = os.path.abspath(os.path.join(REPO, "test-media/photo"))
 if not os.path.isfile(BIN):
     sys.exit(f"no Iris binary at {BIN}; run `cargo build --release --features devtools` first")
-if not os.path.isdir(MEDIA):
+if set(TESTS) - {"transforms"} and not os.path.isdir(MEDIA):
     sys.exit(f"no test media at {MEDIA}; run scripts/make-photo-test-media.sh first")
 os.makedirs(OUT, exist_ok=True)
 
@@ -237,9 +238,8 @@ results = {}
 iris = Iris()
 
 try:
-    time.sleep(1.0)
     iris.send("resize 1440 900")
-    time.sleep(0.5)
+    iris.wait_for("[iris/control] resize ")
 
     if "probe" in TESTS:
         print(iris.state())
@@ -250,7 +250,7 @@ try:
         print(iris.snap(os.path.join(OUT, "probe.png")))
         print(props(iris, ["current-vo", "video-params", "video-out-params", "gpu-api", "vo-configured"]))
 
-    if {"exif", "heic", "icc", "huge"}.intersection(TESTS):
+    if {"exif", "transforms", "heic", "icc", "huge"}.intersection(TESTS):
         codec = runpy.run_path(os.path.join(_SCRIPT_DIR, "plugin-ui-harness.py"))
         load_image = codec["load_image_rgb"]
 
@@ -270,6 +270,26 @@ try:
                                           "video-out-params/rotate", "video-out-params/dw", "video-out-params/dh"]),
                            mpv=list(iris.mpv_msgs))
         results["exif"] = r
+
+    if "transforms" in TESTS:
+        r = {}
+        iris.send("focus-window 0")
+        iris.wait_for("[iris/control] focus-window 0 ok")
+        for path, orientation in transform_fixtures(Path(iris.private.name)):
+            if iris.open_and_wait(path, width=1152) is None:
+                raise RuntimeError(f"Could not load orientation fixture {path}")
+            for stroke, layout, rotation in transform_steps(orientation):
+                if stroke:
+                    iris.send(f"key {stroke}")
+                    if not iris.wait_for(f"[iris/control] key {stroke} ")[1].endswith("handled=true"):
+                        raise RuntimeError(f"Unhandled key {stroke} for {path.name}")
+                case = f"{path.name}-{stroke or 'open'}"
+                snap = os.path.join(OUT, f"transforms-{case}.png")
+                rect, width, samples = pattern_snapshot(
+                    iris, snap, lambda colors: layout_matches(colors, layout), rotation=rotation)
+                r[case] = dict(rect=rect, window_width=width, snap=snap, quadrants=samples,
+                               layout=layout, rotation=rotation, vf=iris.get("vf")[0])
+        results["transforms"] = r
 
     if "heic" in TESTS:
         r = {}

@@ -16,6 +16,32 @@ REPORT = runpy.run_path(str(SCRIPTS / "icc-report.py"))
 ImageBuffer = CODEC["ImageBuffer"]
 
 
+class OrientationTests(unittest.TestCase):
+    def test_cancelling_a_mirror_and_rotating_keeps_all_four_corners(self):
+        for tag, flip, cancelled, rotated in [
+            (2, "h", "RGBY", "BRYG"), (4, "shift-h", "RGBY", "BRYG"),
+            (5, "h", "BRYG", "YBGR"), (7, "h", "GYRB", "RGBY"),
+        ]:
+            with self.subTest(tag=tag):
+                opened, flipped, turned = frames.transform_steps(tag)
+                self.assertEqual(flipped[:2], (flip, cancelled))
+                self.assertEqual(turned[:2], ("r", rotated))
+                self.assertEqual(turned[2], (opened[2] + 90) % 360)
+
+    def test_single_corner_is_not_enough_and_stale_frames_are_distinguishable(self):
+        previous = None
+        for tag in range(1, 9):
+            for _, layout, _ in frames.transform_steps(tag):
+                colors = {k: frames.SWATCHES[c] for k, c in zip((0, 90, 270, 180), layout, strict=True)}
+                self.assertTrue(frames.layout_matches(colors, layout))
+                if previous:
+                    self.assertFalse(frames.layout_matches(previous, layout))
+                previous = colors
+                # Swapping just the two off-diagonal corners leaves the top left unchanged.
+                wrong = {**colors, 90: colors[270], 270: colors[90]}
+                self.assertFalse(frames.layout_matches(wrong, layout))
+
+
 class HugeTests(unittest.TestCase):
     # A 400x400 view at 2x, with chrome and side pane outside the picture.
     rect = (30, 12, 200, 200)
