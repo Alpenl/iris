@@ -125,9 +125,18 @@ impl Entry<'_> {
         let mut scratch = [0; 256];
         let out = scratch.get_mut(..usize::try_from(self.count).ok()?)?;
         self.read(r, out)?;
-        let text = String::from_utf8_lossy(out.split(|&b| b == 0).next()?);
+        let text = std::str::from_utf8(out.split(|&b| b == 0).next()?).ok()?;
+        if text.chars().any(char::is_control) {
+            return None;
+        }
         let text = text.trim();
         (!text.is_empty()).then(|| text.to_owned())
+    }
+
+    fn sensitivity(self) -> Option<u32> {
+        let value = u32::try_from(self.integer()?).ok()?;
+        // Exif PhotographicSensitivity saturates at SHORT_MAX (CIPA DC-008, Annex G).
+        (value != 0 && (self.ty != 3 || value < u32::from(u16::MAX))).then_some(value)
     }
 
     fn rational<R: Read + Seek>(self, r: &mut R) -> Option<f64> {
@@ -136,9 +145,45 @@ impl Entry<'_> {
         }
         let mut raw = [0; 8];
         self.read(r, &mut raw)?;
+        let num = self.layout.uint(&raw[..4]);
         let den = self.layout.uint(&raw[4..]);
-        (den != 0).then(|| self.layout.uint(&raw[..4]) as f64 / den as f64)
+        (num != 0 && den != 0).then(|| num as f64 / den as f64)
     }
+
+    // At one decimal place, smaller values would show up as f/0.0 or 0mm.
+    // Shutter speeds use reciprocal notation and must keep small fractions.
+    fn lens_measurement<R: Read + Seek>(self, r: &mut R) -> Option<f64> {
+        self.rational(r).filter(|&v| v >= 0.05)
+    }
+}
+
+// Only DateTimeOriginal identifies capture. IFD0 DateTime (0x0132) describes
+// file modification, and DateTimeDigitized can refer to a later scan.
+fn capture_time(value: String) -> Option<String> {
+    if value.len() != 19
+        || !value.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 | 13 | 16 => b == b':',
+            10 => b == b' ',
+            _ => b.is_ascii_digit(),
+        })
+    {
+        return None;
+    }
+    let number = |range: std::ops::Range<usize>| value[range].parse::<u16>().ok();
+    let year = number(0..4)?;
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days = match number(5..7)? {
+        2 => 28 + u16::from(leap),
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    (year != 0
+        && (1..=days).contains(&number(8..10)?)
+        && number(11..13)? < 24
+        && number(14..16)? < 60
+        && number(17..19)? < 60)
+        .then_some(value)
 }
 
 /// All offsets are relative to the start of this TIFF stream, including embedded EXIF.
@@ -185,7 +230,6 @@ pub(super) fn tiff<R: Read + Seek>(r: &mut R, h: &mut Header, mode: Mode) -> Opt
             }
             (0x010f, 2) => make = e.ascii(r),
             (0x0110, 2) => model = e.ascii(r),
-            (0x0132, 2) => summary.date_taken = e.ascii(r),
             (0x8769, _) => sub_ifd = e.integer(),
             _ => {}
         }
@@ -205,19 +249,19 @@ pub(super) fn tiff<R: Read + Seek>(r: &mut R, h: &mut Header, mode: Mode) -> Opt
         (make, None) => make,
     };
     if let Some(entries) = sub_ifd.and_then(|off| layout.directory(r, off, 128)) {
+        let mut iso_speed = None;
         for bytes in entries.chunks_exact(layout.entry_size()) {
             let e = layout.entry(bytes);
             match (e.tag, e.ty) {
                 (0x829a, 5) => summary.exposure = e.rational(r).map(format_exposure),
-                (0x829d, 5) => summary.aperture = e.rational(r).map(|v| format!("f/{v:.1}")),
-                (0x8827, 3 | 4) => summary.iso = e.integer().and_then(|v| u32::try_from(v).ok()),
-                (0x9003, 2) => {
-                    if let Some(date) = e.ascii(r) {
-                        summary.date_taken = Some(date);
-                    }
+                (0x829d, 5) => {
+                    summary.aperture = e.lens_measurement(r).map(|v| format!("f/{v:.1}"))
                 }
+                (0x8827, 3 | 4) => summary.iso = e.sensitivity(),
+                (0x8833, 4) => iso_speed = e.sensitivity(),
+                (0x9003, 2) => summary.date_taken = e.ascii(r).and_then(capture_time),
                 (0x920a, 5) => {
-                    summary.focal_length = e.rational(r).map(|v| {
+                    summary.focal_length = e.lens_measurement(r).map(|v| {
                         if (v - v.round()).abs() < 0.05 {
                             format!("{v:.0}mm")
                         } else {
@@ -229,6 +273,7 @@ pub(super) fn tiff<R: Read + Seek>(r: &mut R, h: &mut Header, mode: Mode) -> Opt
                 _ => {}
             }
         }
+        summary.iso = iso_speed.or(summary.iso);
     }
     if !summary.is_empty() {
         h.exif = Some(summary);
@@ -242,9 +287,7 @@ pub(super) fn tiff<R: Read + Seek>(r: &mut R, h: &mut Header, mode: Mode) -> Opt
 }
 
 fn format_exposure(s: f64) -> String {
-    if !s.is_finite() || s <= 0.0 {
-        return "0s".into();
-    }
+    debug_assert!(s.is_finite() && s > 0.0);
     if s >= 1.0 {
         return format!("{s:.1}s");
     }
@@ -263,9 +306,6 @@ mod tests {
 
     #[test]
     fn shutter_speed_formats_sub_second_stops_accurately() {
-        assert_eq!(format_exposure(0.0), "0s");
-        assert_eq!(format_exposure(-0.5), "0s");
-        assert_eq!(format_exposure(f64::NAN), "0s");
         assert_eq!(format_exposure(1.0 / 1000.0), "1/1000s");
         assert_eq!(format_exposure(1.0 / 125.0), "1/125s");
         assert_eq!(format_exposure(1.0 / 3.0), "1/3s");

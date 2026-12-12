@@ -429,16 +429,106 @@ fn jpeg_fill_bytes_do_not_count_as_markers() {
     assert_eq!(probe_bytes(&data, None).size, Some((16, 9)));
 }
 
+// IFD0 contains orientation and a file modification time. Put the variable
+// values before the Exif IFD so their offsets don't depend on its entry count.
+const EXIF_VALUE: u32 = 70;
+
+fn exif_sample(values: &[u8], entries: &[Vec<u8>]) -> Photo {
+    let mut data = b"II*\0\x08\0\0\0\x03\0".to_vec();
+    data.extend(entry(0x0112, 3, 1, 6));
+    data.extend(entry(0x0132, 2, 20, 50));
+    data.extend(entry(0x8769, 4, 1, EXIF_VALUE + values.len() as u32));
+    data.extend([0; 4]);
+    data.extend(b"2026:12:12 12:34:56\0");
+    assert_eq!(data.len(), EXIF_VALUE as usize);
+    data.extend(values);
+    data.extend((entries.len() as u16).to_le_bytes());
+    data.extend(entries.concat());
+    data.extend([0; 4]);
+    probe_bytes(&data, None)
+}
+
 #[test]
-fn reads_long_exif_iso_value() {
-    let mut data = b"II*\0\x08\0\0\0\x01\0".to_vec();
-    data.extend(entry(0x8769, 4, 1, 26));
-    data.extend([0; 4]);
-    data.extend(1u16.to_le_bytes());
-    data.extend(entry(0x8827, 4, 1, 102_400));
-    data.extend([0; 4]);
+fn only_a_valid_original_date_is_a_capture_time() {
+    let edited = exif_sample(&[], &[]);
+    assert_eq!(edited.exif_orientation, Some(6));
+    assert!(edited.exif.is_none());
+    let date = |tag, value: &[u8]| exif_sample(value, &[entry(tag, 2, 20, EXIF_VALUE)]).exif;
+    let leap = b"2000:02:29 23:59:59\0";
+    assert!(date(0x9004, leap).is_none()); // DateTimeDigitized
     assert_eq!(
-        probe_bytes(&data, None).exif.and_then(|exif| exif.iso),
-        Some(102_400)
+        date(0x9003, leap).unwrap().date_taken.as_deref(),
+        Some("2000:02:29 23:59:59")
     );
+    for value in [
+        b"0000:00:00 00:00:00\0",
+        b"    :  :     :  :  \0",
+        b"1900:02:29 12:34:56\0",
+        b"2024:04:31 12:34:56\0",
+        b"2024:02:29 24:00:00\0",
+        b"2024:02:29 00:60:00\0",
+        b"2024:02:29 00:00:60\0",
+        b"2024:02:29\n00:00:00\0",
+    ] {
+        assert!(date(0x9003, value).is_none(), "{value:?}");
+    }
+}
+
+#[test]
+fn malformed_exif_values_do_not_hide_other_fields() {
+    for (num, den, shutter) in [
+        (0u32, 1u32, None),
+        (1, 0, None),
+        (0, 0, None),
+        (1, 32_000, Some("1/32000s")),
+    ] {
+        let fraction = [num.to_le_bytes(), den.to_le_bytes()].concat();
+        let photo = exif_sample(
+            &fraction,
+            &[
+                entry(0x829a, 5, 1, EXIF_VALUE),
+                entry(0x829d, 5, 1, EXIF_VALUE),
+                entry(0x8827, 3, 1, 0),
+                entry(0x920a, 5, 1, EXIF_VALUE),
+                entry(0xa434, 2, 4, u32::from_le_bytes(*b"A\nB\0")),
+            ],
+        );
+        assert_eq!(photo.exif_orientation, Some(6));
+        assert_eq!(
+            photo.exif,
+            shutter.map(|s| crate::photo::ExifSummary {
+                exposure: Some(s.to_owned()),
+                ..Default::default()
+            })
+        );
+    }
+}
+
+#[test]
+fn reads_long_exif_iso_value_and_long_exposure() {
+    let valid = [3600u32, 1, 28, 10, 85, 1].map(u32::to_le_bytes).concat();
+    let photo = exif_sample(
+        &valid,
+        &[
+            entry(0x829a, 5, 1, EXIF_VALUE),
+            entry(0x829d, 5, 1, EXIF_VALUE + 8),
+            entry(0x8827, 4, 1, 102_400),
+            entry(0x920a, 5, 1, EXIF_VALUE + 16),
+            entry(0xa434, 2, 4, u32::from_le_bytes(*b"A\xffB\0")),
+        ],
+    );
+    let exif = photo.exif.unwrap();
+    assert_eq!(exif.exposure.as_deref(), Some("3600.0s"));
+    assert_eq!(exif.aperture.as_deref(), Some("f/2.8"));
+    assert_eq!(exif.iso, Some(102_400));
+    assert_eq!(exif.focal_length.as_deref(), Some("85mm"));
+    assert!(exif.lens.is_none());
+}
+
+#[test]
+fn saturated_short_sensitivity_is_not_an_exact_iso_speed() {
+    let saturated = || entry(0x8827, 3, 1, 65_535);
+    assert!(exif_sample(&[], &[saturated()]).exif.is_none());
+    let photo = exif_sample(&[], &[saturated(), entry(0x8833, 4, 1, 102_400)]);
+    assert_eq!(photo.exif.unwrap().iso, Some(102_400));
 }
