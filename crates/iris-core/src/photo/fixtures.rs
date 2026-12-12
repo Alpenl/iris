@@ -532,3 +532,173 @@ fn saturated_short_sensitivity_is_not_an_exact_iso_speed() {
     let photo = exif_sample(&[], &[saturated(), entry(0x8833, 4, 1, 102_400)]);
     assert_eq!(photo.exif.unwrap().iso, Some(102_400));
 }
+
+#[test]
+fn exif_camera_details_preserve_the_recorded_values_and_original_timezone() {
+    let mut values = [3u32, 10, 185, 100, 425, 100, (-1i32) as u32, 3]
+        .map(u32::to_le_bytes)
+        .concat();
+    let mut fields = vec![
+        entry(0x829a, 5, 1, EXIF_VALUE),
+        entry(0x829d, 5, 1, EXIF_VALUE + 8),
+        entry(0x920a, 5, 1, EXIF_VALUE + 16),
+        entry(0x9204, 10, 1, EXIF_VALUE + 24),
+        entry(0xa405, 3, 1, 26),
+        entry(0x9291, 2, 4, u32::from_le_bytes(*b"003\0")),
+    ];
+    for (tag, ty, text) in [
+        (0x9011, 2, "+05:30"),
+        (0x9003, 2, "2024:02:29 00:05:03"),
+        (0x9010, 2, "-03:00"), // file change, not capture time
+        (0x9012, 2, "+01:00"), // digitization time
+        (0xa434, 129, "光学 旅途 📷"),
+        (0xa433, 2, "光学"),
+    ] {
+        fields.push(entry(
+            tag,
+            ty,
+            text.len() as u32 + 1,
+            EXIF_VALUE + values.len() as u32,
+        ));
+        values.extend(text.as_bytes());
+        values.push(0);
+    }
+    let exif = exif_sample(&values, &fields).exif.unwrap();
+    assert_eq!(exif.exposure.as_deref(), Some("0.3s"));
+    assert_eq!(exif.aperture.as_deref(), Some("f/1.85"));
+    assert_eq!(exif.focal_length.as_deref(), Some("4.25mm"));
+    assert_eq!(exif.focal_length_35mm, Some(26));
+    assert_eq!(exif.lens.as_deref(), Some("光学 旅途 📷"));
+    assert_eq!(exif.exposure_bias.as_deref(), Some("-0.33"));
+    assert_eq!(
+        exif.date_taken.as_deref(),
+        Some("2024:02:29 00:05:03.003 +05:30")
+    );
+}
+
+#[test]
+fn exif_bad_offsets_dates_and_lens_strings_are_rejected_independently() {
+    for (zone, lens) in [
+        (&b"+24:00\0"[..], &b"bad\xfflens\0"[..]),
+        (b"-12:60\0", "lens\u{202e}text\0".as_bytes()),
+        (b"+14:15\0", "line\u{2028}line\0".as_bytes()),
+        (b"-03:xx\0", "lens\u{2066}id\0".as_bytes()),
+    ] {
+        let date = b"2020:02:29 23:59:00\0";
+        let values = [&date[..], zone, lens].concat();
+        let exif = exif_sample(
+            &values,
+            &[
+                entry(0x9003, 2, 20, EXIF_VALUE),
+                entry(0x9011, 2, 7, EXIF_VALUE + 20),
+                entry(0x9291, 2, 4, u32::from_le_bytes(*b"2.4\0")),
+                entry(0xa433, 2, u32::MAX, 0),
+                entry(0xa434, 129, lens.len() as u32, EXIF_VALUE + 27),
+                entry(0x9204, 10, 1, u32::MAX),
+                entry(0x829a, 5, 1, 0),
+                entry(0xa405, 3, 1, 0),
+            ],
+        )
+        .exif
+        .unwrap();
+        assert_eq!(
+            exif,
+            crate::photo::ExifSummary {
+                date_taken: Some("2020:02:29 23:59:00".into()),
+                ..Default::default()
+            }
+        );
+    }
+}
+
+#[test]
+fn exif_apex_fallbacks_accept_zero_and_never_override_direct_measurements() {
+    let mut bytes = [7u32, 1, 3, 1, 1, 250, 4, 1].map(u32::to_le_bytes).concat();
+    let mut fields = vec![
+        entry(0x9201, 10, 1, EXIF_VALUE),
+        entry(0x9202, 5, 1, EXIF_VALUE + 8),
+    ];
+    let fallback = exif_sample(&bytes, &fields).exif.unwrap();
+    assert_eq!(fallback.exposure.as_deref(), Some("1/128s"));
+    assert_eq!(fallback.aperture.as_deref(), Some("f/2.8"));
+    fields.push(entry(0x829a, 5, 1, EXIF_VALUE + 16));
+    fields.push(entry(0x829d, 5, 1, EXIF_VALUE + 24));
+    for _ in 0..2 {
+        fields.reverse();
+        let direct = exif_sample(&bytes, &fields).exif.unwrap();
+        assert_eq!(direct.exposure.as_deref(), Some("1/250s"));
+        assert_eq!(direct.aperture.as_deref(), Some("f/4.0"));
+    }
+    fields.truncate(2);
+    bytes[..4].fill(0);
+    bytes[8..12].fill(0);
+    let zero = exif_sample(&bytes, &fields).exif.unwrap();
+    assert_eq!(zero.exposure.as_deref(), Some("1.0s"));
+    assert_eq!(zero.aperture.as_deref(), Some("f/1.0"));
+}
+
+#[test]
+fn exif_signed_bias_is_read_in_big_endian_bigtiff_and_inline_values() {
+    let mut bytes = b"MM\0+\0\x08\0\0".to_vec();
+    bytes.extend(16u64.to_be_bytes());
+    bytes.extend(1u64.to_be_bytes());
+    let field = |tag: u16, ty: u16, value: [u8; 8]| {
+        [
+            &tag.to_be_bytes()[..],
+            &ty.to_be_bytes(),
+            &1u64.to_be_bytes(),
+            &value,
+        ]
+        .concat()
+    };
+    bytes.extend(field(0x8769, 18, 52u64.to_be_bytes()));
+    bytes.extend([0; 8]);
+    assert_eq!(bytes.len(), 52);
+    bytes.extend(3u64.to_be_bytes());
+    bytes.extend(field(0x9201, 10, [255, 255, 255, 255, 0, 0, 0, 1]));
+    bytes.extend(field(0x9204, 10, [0, 0, 0, 2, 0, 0, 0, 3]));
+    bytes.extend(field(0xa405, 3, [0, 50, 0, 0, 0, 0, 0, 0]));
+    bytes.extend([0; 8]);
+    let exif = probe_bytes(&bytes, None).exif.unwrap();
+    assert_eq!(exif.exposure.as_deref(), Some("2.0s"));
+    assert_eq!(exif.exposure_bias.as_deref(), Some("+0.67"));
+    assert_eq!(exif.focal_length_35mm, Some(50));
+}
+
+#[test]
+fn exif_unusable_ratios_and_saturated_iso_do_not_invent_settings() {
+    for (n, d) in [(1i32, 0i32), (i32::MIN, 1), (i32::MAX, 1)] {
+        let bytes = [n.to_le_bytes(), d.to_le_bytes()].concat();
+        assert!(
+            exif_sample(
+                &bytes,
+                &[
+                    entry(0x9201, 10, 1, EXIF_VALUE),
+                    entry(0x9202, 5, 1, EXIF_VALUE),
+                    entry(0x9204, 10, 1, EXIF_VALUE),
+                ]
+            )
+            .exif
+            .is_none()
+        );
+    }
+    for (n, d, result) in [(1i32, -1i32, None), (0, 1, Some("0")), (6, 2, Some("+3"))] {
+        let bytes = [n.to_le_bytes(), d.to_le_bytes()].concat();
+        let exif = exif_sample(&bytes, &[entry(0x9204, 10, 1, EXIF_VALUE)]).exif;
+        assert_eq!(exif.and_then(|e| e.exposure_bias).as_deref(), result);
+    }
+    for (kind, value) in [(1, Some(80_000)), (2, Some(102_400)), (3, None), (4, None)] {
+        let exif = exif_sample(
+            &[],
+            &[
+                entry(0x8827, 3, 1, 65_535),
+                entry(0x8830, 3, 1, kind),
+                entry(0x8831, 4, 1, 80_000),
+                entry(0x8832, 4, 1, 102_400),
+                entry(0x8833, 4, 1, u32::MAX),
+            ],
+        )
+        .exif;
+        assert_eq!(exif.and_then(|e| e.iso), value);
+    }
+}

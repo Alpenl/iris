@@ -101,10 +101,18 @@ fn photo_exif_rows(loc: UiLocale, exif: ExifSummary) -> Vec<(&'static str, Strin
             loc.pick("焦距", "Focal Length"),
             exif.focal_length.map(|value| photo_unit(value, "mm")),
         ),
+        (
+            loc.pick("35 mm 等效焦距", "35 mm Equiv."),
+            exif.focal_length_35mm.map(|value| format!("{value} mm")),
+        ),
         (loc.pick("光圈", "Aperture"), exif.aperture),
         (
             loc.pick("快门速度", "Shutter Speed"),
             exif.exposure.map(|value| photo_unit(value, "s")),
+        ),
+        (
+            loc.pick("曝光补偿", "Exposure Bias"),
+            exif.exposure_bias.map(|value| format!("{value} EV")),
         ),
         ("ISO", exif.iso.map(|iso| iso.to_string())),
     ]
@@ -544,6 +552,7 @@ mod tests {
             exposure: Some("1/32000s".into()),
             iso: Some(102400),
             date_taken: Some("2026:12:12 15:01:02".into()),
+            ..Default::default()
         };
         for loc in [UiLocale::ZhHans, UiLocale::En] {
             let rows = photo_exif_rows(loc, exif.clone());
@@ -556,6 +565,30 @@ mod tests {
             assert_eq!(rows[4].1, "1/32000 s");
             assert_eq!(rows[5], ("ISO", "102400".into()));
             assert!(photo_exif_rows(loc, ExifSummary::default()).is_empty());
+        }
+    }
+
+    #[test]
+    fn photo_exif_keeps_capture_precision_and_separates_equivalent_focal_length() {
+        for loc in [UiLocale::ZhHans, UiLocale::En] {
+            let exif = ExifSummary {
+                date_taken: Some("2026:12:12 15:01:02.003 +05:30".into()),
+                focal_length: Some("4.25mm".into()),
+                focal_length_35mm: Some(26),
+                exposure_bias: Some("-0.33".into()),
+                ..Default::default()
+            };
+            let rows = photo_exif_rows(loc, exif);
+            assert_eq!(rows[0].1, "2026-12-12 15:01:02.003 +05:30");
+            assert_eq!(rows[1].1, "4.25 mm");
+            assert_eq!(
+                rows[2],
+                (loc.pick("35 mm 等效焦距", "35 mm Equiv."), "26 mm".into())
+            );
+            assert_eq!(
+                rows[3],
+                (loc.pick("曝光补偿", "Exposure Bias"), "-0.33 EV".into())
+            );
         }
     }
 
