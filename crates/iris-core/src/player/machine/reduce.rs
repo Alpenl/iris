@@ -15,9 +15,7 @@ use crate::settings::{MAX_SUB_POS, MIN_SUB_POS};
 use super::super::enhance::ExternalTrack;
 use super::super::model::{SessionEvent, SessionUpdate, TrackKind};
 use super::super::mpv_path;
-use super::{
-    EnhancementView, LoadedTransport, MediaSourceState, MpvOp, OpeningTransport, PlayerMachine,
-};
+use super::{EnhancementView, LoadedTransport, MediaSourceState, MpvOp, PlayerMachine};
 
 pub(in crate::player) type ReduceOutcome = (Vec<MpvOp>, Vec<Arc<dyn ExternalTrack>>);
 
@@ -107,13 +105,7 @@ impl PlayerMachine {
         {
             return None;
         }
-        let opening_photo = matches!(
-            self.source,
-            MediaSourceState::Opening {
-                transport: OpeningTransport::Local,
-                ..
-            }
-        ) && self.kind() == Some(Kind::Photo);
+        let opening_photo = self.opening_local_photo();
         match &update.event {
             SessionEvent::Loaded | SessionEvent::Reconfigured if opening_photo => None,
             SessionEvent::PlaybackRestart => (opening_photo && update.playlist_entry_id.is_some())

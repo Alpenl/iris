@@ -96,6 +96,7 @@ fn photo_load_waits_for_its_own_restart_before_reading_backend_properties() {
         for event in [SessionEvent::Loaded, SessionEvent::Reconfigured] {
             assert!(deliver(&mut machine, Some(id), event).is_none());
         }
+        assert!(machine.opening_local_photo());
         assert!(!machine.state.loaded);
         assert!(machine.take_deferred_refresh_ops().is_empty());
     }
@@ -105,6 +106,7 @@ fn photo_load_waits_for_its_own_restart_before_reading_backend_properties() {
     }
     let (ops, _) = deliver(&mut machine, Some(5), SessionEvent::PlaybackRestart).unwrap();
     assert!(machine.state.loaded);
+    assert!(!machine.opening_local_photo());
     assert!(ops.contains(&MpvOp::SyncVideoParams));
     assert!(ops.contains(&MpvOp::LogLoaded));
     assert_eq!(
@@ -125,6 +127,7 @@ fn photo_load_waits_for_its_own_restart_before_reading_backend_properties() {
     );
     let (ops, _) = deliver(&mut machine, Some(6), SessionEvent::Error(-13)).unwrap();
     assert_eq!(ops, [MpvOp::LogError(-13)]);
+    assert!(!machine.opening_local_photo());
     assert!(deliver(&mut machine, Some(6), SessionEvent::PlaybackRestart).is_none());
     assert!(matches!(machine.source, MediaSourceState::Failed { .. }));
 }

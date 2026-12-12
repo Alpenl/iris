@@ -402,6 +402,20 @@ impl PlayerMachine {
         self.source.identity().map(|id| id.kind)
     }
 
+    pub fn opening_local_photo(&self) -> bool {
+        matches!(
+            self.source,
+            MediaSourceState::Opening {
+                transport: OpeningTransport::Local,
+                ..
+            }
+        ) && self.kind() == Some(Kind::Photo)
+    }
+
+    pub fn known_eof(&self) -> bool {
+        self.source.eof_paused() || self.state.ended
+    }
+
     pub fn photo_meta(&self) -> Option<&Photo> {
         self.source.identity().and_then(|id| id.photo.as_ref())
     }
@@ -541,7 +555,7 @@ impl PlayerMachine {
 
     /// Transitions the state machine to [`MediaSourceState::Idle`] on explicit stop.
     pub fn transition_to_idle(&mut self, ended_now: bool) {
-        let eof_paused = ended_now || self.state.ended || self.source.eof_paused();
+        let eof_paused = ended_now || self.known_eof();
         self.source.stop_active_transports();
         self.source = MediaSourceState::Idle { eof_paused };
         self.state.ab_start = None;
