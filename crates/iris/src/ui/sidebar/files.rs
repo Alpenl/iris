@@ -1589,13 +1589,14 @@ pub(super) fn render_sidebar_files(
 
             if !missing_thumbs.is_empty() || !missing_local_video_thumbs.is_empty() {
                 let weak = win.model.downgrade();
+                let videos = m.video_preview.defer_thumbnails(missing_local_video_thumbs);
                 window.on_next_frame(move |_, cx| {
                     let _ = weak.update(cx, |this, cx| {
                         if !missing_thumbs.is_empty() {
                             this.request_plugin_thumbnails(missing_thumbs, cx);
                         }
-                        if !missing_local_video_thumbs.is_empty() {
-                            this.request_local_video_thumbnails(missing_local_video_thumbs, cx);
+                        if let Some(paths) = videos.into_current_paths(&this.video_preview) {
+                            this.request_local_video_thumbnails(paths, cx);
                         }
                     });
                 });

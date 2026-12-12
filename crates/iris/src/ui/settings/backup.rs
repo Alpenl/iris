@@ -84,11 +84,8 @@ impl WindowShell {
                 if settings_keys::clear_font_drafts(&mut self.text_inputs) {
                     self.focus.focus(window);
                 }
-                if was_privacy != self.settings().privacy_mode {
-                    self.video_preview.clear_caches();
-                }
+                self.apply_privacy_transition(was_privacy, cx);
                 if !was_privacy && self.settings().privacy_mode {
-                    self.catalog_ui.hovered_recent_row = None;
                     crate::platform::clear_os_recent_documents();
                 }
                 self.apply_workbench_changes(outcome.workbench, Some(window), cx);

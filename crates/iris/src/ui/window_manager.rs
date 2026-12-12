@@ -26,8 +26,9 @@ use gpui::{
 use iris_app::{
     AUTO_CHECK_INTERVAL, InitialWindowMode, InitialWindowState, OpenBatchTarget, OpenOrigin,
     OpenRouteDecision, StartupWorkbench, UpdateApplyAction, UpdaterController, UpdaterEvent,
-    WindowOccupancy, classify_open_paths, route_open_request,
+    WindowOccupancy, WorkbenchSyncSnapshot, classify_open_paths, route_open_request,
 };
+use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 use iris_core::player::Session;
 use iris_core::settings::AutoUpdateMode;
@@ -69,11 +70,18 @@ pub(super) enum PluginLifecycleBroadcast {
     ResetAppearance(Vec<String>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StoreSync {
+    Refresh,
+    HistoryCleared,
+}
+
 #[derive(Clone)]
 struct ManagedWindow {
     id: u64,
     handle: WindowHandle<IrisWindow>,
     shell: WeakEntity<WindowShell>,
+    pending_workbench_edits: usize,
 }
 
 pub(crate) struct WindowManager {
@@ -521,6 +529,7 @@ impl WindowManager {
                     id: window_id,
                     handle,
                     shell,
+                    pending_workbench_edits: 0,
                 },
             );
         }
@@ -887,47 +896,73 @@ impl WindowManager {
         mgr.plugin_host.shutdown();
     }
 
-    /// Broadcasts a workbench preference/keymap/preset snapshot from `source_id` to all
-    /// sibling windows so global settings stay in sync and shutdown saves never clobber edits.
-    pub(super) fn broadcast_workbench_sync(source_id: u64, cx: &mut App) {
+    /// Snapshot each edit before deferring. The source may close, or switch privacy
+    /// twice in one turn, before GPUI runs the broadcast.
+    pub(super) fn defer_workbench_sync(source: &WindowShell, cx: &mut App) {
+        if !cx.has_global::<Self>() {
+            return;
+        }
+        let source_id = source.window_id;
+        let mgr = cx.global_mut::<Self>();
+        if mgr.shutting_down_app {
+            return;
+        }
+        if let Some(win) = mgr.windows.iter_mut().find(|w| w.id == source_id) {
+            win.pending_workbench_edits += 1;
+        }
+        let snap = source.app.export_workbench_sync_snapshot();
+        let loc = source.ui_locale();
+        cx.defer(move |cx| Self::broadcast_workbench_sync(source_id, &snap, loc, cx));
+    }
+
+    fn broadcast_workbench_sync(
+        source_id: u64,
+        snap: &WorkbenchSyncSnapshot,
+        loc: UiLocale,
+        cx: &mut App,
+    ) {
         if !cx.has_global::<Self>() {
             return;
         }
         {
             let mgr = cx.global_mut::<Self>();
+            if let Some(win) = mgr.windows.iter_mut().find(|w| w.id == source_id) {
+                win.pending_workbench_edits = win.pending_workbench_edits.saturating_sub(1);
+            }
             if mgr.syncing_workbench || mgr.shutting_down_app {
                 return;
             }
             mgr.syncing_workbench = true;
+            mgr.updater.set_locale(loc);
         }
-        let windows = Self::live_windows(cx);
-        let source_snap = windows
-            .iter()
-            .find(|w| w.id == source_id)
-            .and_then(|w| w.shell.upgrade())
-            .map(|e| {
-                let m = e.read(cx);
-                (m.app.export_workbench_sync_snapshot(), m.ui_locale())
-            });
-        if let Some((snap, loc)) = source_snap {
-            cx.global_mut::<Self>().updater.set_locale(loc);
-            for win in windows {
-                if win.id == source_id {
-                    continue;
-                }
-                let snap_clone = snap.clone();
-                let updated = win.handle.update(cx, |iris, window, cx| {
-                    iris.shell_entity().update(cx, |shell, cx| {
-                        shell.apply_synced_workbench_snapshot(&snap_clone, Some(window), cx);
-                    });
-                });
-                if updated.is_err()
-                    && let Some(shell) = win.shell.upgrade()
-                {
+        for win in Self::live_windows(cx) {
+            if win.id == source_id {
+                continue;
+            }
+            // A sibling with its own later edit queued must not be rolled back.
+            // It still needs to invalidate previews across a privacy boundary.
+            if win.pending_workbench_edits > 0 {
+                if let Some(shell) = win.shell.upgrade() {
                     shell.update(cx, |shell, cx| {
-                        shell.apply_synced_workbench_snapshot(&snap_clone, None, cx);
+                        if shell.settings().privacy_mode != snap.active_settings.privacy_mode {
+                            shell.clear_history_previews(cx);
+                            shell.notify_ui(cx);
+                        }
                     });
                 }
+                continue;
+            }
+            let updated = win.handle.update(cx, |iris, window, cx| {
+                iris.shell_entity().update(cx, |shell, cx| {
+                    shell.apply_synced_workbench_snapshot(snap, Some(window), cx);
+                });
+            });
+            if updated.is_err()
+                && let Some(shell) = win.shell.upgrade()
+            {
+                shell.update(cx, |shell, cx| {
+                    shell.apply_synced_workbench_snapshot(snap, None, cx);
+                });
             }
         }
         if cx.has_global::<Self>() {
@@ -938,6 +973,14 @@ impl WindowManager {
     /// Reloads shared bookmarks and `Store` records/recent/favorites on sibling windows after
     /// `source_id` mutates shared persistence (favorites, bookmarks, recent, progress reset).
     pub(super) fn broadcast_store_sync(source_id: u64, cx: &mut App) {
+        Self::sync_stores(source_id, StoreSync::Refresh, cx);
+    }
+
+    pub(super) fn broadcast_history_cleared(source_id: u64, cx: &mut App) {
+        Self::sync_stores(source_id, StoreSync::HistoryCleared, cx);
+    }
+
+    fn sync_stores(source_id: u64, cause: StoreSync, cx: &mut App) {
         if !cx.has_global::<Self>() {
             return;
         }
@@ -955,6 +998,9 @@ impl WindowManager {
             }
             if let Some(shell) = win.shell.upgrade() {
                 shell.update(cx, |shell, cx| {
+                    if cause == StoreSync::HistoryCleared {
+                        shell.clear_history_previews(cx);
+                    }
                     shell.refresh_shared_stores(cx);
                 });
             }

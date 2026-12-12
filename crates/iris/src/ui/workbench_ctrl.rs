@@ -145,8 +145,7 @@ impl WindowShell {
             self.broadcast_workspace_changed_now(window, cx);
         }
         if changes.changed {
-            let wid = self.window_id;
-            cx.defer(move |cx| WindowManager::broadcast_workbench_sync(wid, cx));
+            WindowManager::defer_workbench_sync(self, cx);
             self.notify_ui(cx);
         }
     }
@@ -162,9 +161,7 @@ impl WindowShell {
     ) {
         let was_private = self.settings().privacy_mode;
         let changes = self.app.apply_workbench_sync_snapshot(snap);
-        if was_private != self.settings().privacy_mode {
-            self.video_preview.clear_caches();
-        }
+        self.apply_privacy_transition(was_private, cx);
         if changes.theme_changed {
             self.sync_theme_tokens(cx);
             if self.auto_hide_chrome_active() && self.dock_is_visible() {
@@ -197,9 +194,6 @@ impl WindowShell {
             self.broadcast_workspace_changed_now(window, cx);
         }
         if changes.changed {
-            if self.settings().privacy_mode {
-                self.catalog_ui.hovered_recent_row = None;
-            }
             self.notify_ui(cx);
         }
     }
@@ -303,6 +297,21 @@ impl WindowShell {
         self.apply_workbench_changes(wb, window, cx);
     }
 
+    /// Both edges invalidate the local preview generation. Only the initiating
+    /// window also clears the system's recent documents when entering privacy.
+    pub(super) fn apply_privacy_transition(&mut self, was_private: bool, cx: &mut Context<Self>) {
+        if was_private != self.settings().privacy_mode {
+            self.clear_history_previews(cx);
+        }
+    }
+
+    pub(super) fn clear_history_previews(&mut self, cx: &mut Context<Self>) {
+        self.catalog_ui.hovered_recent_row = None;
+        self.video_preview.clear_caches();
+        self.catalog_ui.thumbs.clear();
+        self.ensure_filmstrip_thumbnails(cx);
+    }
+
     pub(in crate::ui) fn set_privacy_mode(
         &mut self,
         enabled: bool,
@@ -310,13 +319,11 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.overlays.close_app_menu();
+        let was_private = self.settings().privacy_mode;
         let wb = self.app.set_privacy_mode(enabled);
         let changed = wb.changed;
-        if changed {
-            self.video_preview.clear_caches();
-        }
-        if enabled {
-            self.catalog_ui.hovered_recent_row = None;
+        self.apply_privacy_transition(was_private, cx);
+        if changed && enabled {
             platform::clear_os_recent_documents();
         }
         self.apply_workbench_changes(wb, window, cx);
@@ -338,11 +345,10 @@ impl WindowShell {
 
     pub(in crate::ui) fn clear_recent_and_os_history(&mut self, cx: &mut Context<Self>) {
         self.app.clear_recent();
-        self.catalog_ui.hovered_recent_row = None;
-        self.video_preview.clear_caches();
+        self.clear_history_previews(cx);
         platform::clear_os_recent_documents();
         let wid = self.window_id;
-        cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
+        cx.defer(move |cx| WindowManager::broadcast_history_cleared(wid, cx));
         self.notify_ui(cx);
     }
 

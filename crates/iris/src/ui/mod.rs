@@ -806,6 +806,30 @@ impl WindowShell {
         window.remove_window();
     }
 
+    fn install_preview_wake_task(
+        &mut self,
+        wake_rx: Option<futures::channel::mpsc::Receiver<()>>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(mut rx) = wake_rx {
+            let task = cx.spawn(async move |this, cx| {
+                while rx.next().await.is_some() {
+                    if this
+                        .update(cx, |this, cx| {
+                            if this.video_preview.drain_ready_events() {
+                                this.notify_ui(cx);
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            self.video_preview.set_wake_task(task);
+        }
+    }
+
     pub(in crate::ui) fn cached_timeline_preview(
         &self,
         path: &Path,
@@ -851,23 +875,7 @@ impl WindowShell {
             return;
         };
         let immediate = svc.request_hover(path, bucket);
-        if let Some(mut rx) = wake_rx {
-            let task = cx.spawn(async move |this, cx| {
-                while rx.next().await.is_some() {
-                    if this
-                        .update(cx, |this, cx| {
-                            if this.video_preview.drain_ready_events() {
-                                this.notify_ui(cx);
-                            }
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            });
-            self.video_preview.set_wake_task(task);
-        }
+        self.install_preview_wake_task(wake_rx, cx);
         if let Some(frame) = immediate
             && let Some(img) = state::preview_frame_to_render_image(frame)
         {
@@ -906,23 +914,7 @@ impl WindowShell {
                 svc.request_thumbnail(path);
             }
         }
-        if let Some(mut rx) = wake_rx {
-            let task = cx.spawn(async move |this, cx| {
-                while rx.next().await.is_some() {
-                    if this
-                        .update(cx, |this, cx| {
-                            if this.video_preview.drain_ready_events() {
-                                this.notify_ui(cx);
-                            }
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            });
-            self.video_preview.set_wake_task(task);
-        }
+        self.install_preview_wake_task(wake_rx, cx);
         let mut updated = false;
         for (path, frame) in ready_now {
             if let Some(img) = state::preview_frame_to_render_image(frame) {

@@ -208,6 +208,68 @@ impl PreviewState {
         self.ready_events.push_back(ev);
         let _ = self.wake_tx.try_send(());
     }
+
+    fn take_job(&mut self) -> Option<WorkerJob> {
+        if let Some((path, bucket_sec)) = self.pending_hover.take() {
+            return Some(WorkerJob::Hover { path, bucket_sec });
+        }
+        let path = self.thumb_queue.pop_front()?;
+        self.in_flight_thumb = Some(path.clone());
+        Some(WorkerJob::Thumbnail { path })
+    }
+
+    /// Called under the queue lock after decoding outside it. A clear can put the
+    /// very same path and bucket back in the queue before this result arrives.
+    fn finish_job(&mut self, job: WorkerJob, epoch: u64, frame: Option<PreviewFrame>) {
+        if self.shutdown || self.clear_epoch != epoch {
+            return;
+        }
+        match job {
+            WorkerJob::Hover { path, bucket_sec } => {
+                if self.hover_path.as_deref() != Some(path.as_path()) {
+                    return;
+                }
+                if let Some(frame) = frame {
+                    let frame = Arc::new(frame);
+                    self.hover_cache
+                        .insert(bucket_sec, Arc::clone(&frame), MAX_HOVER_CACHE);
+                    self.hover_latest = Some(Arc::clone(&frame));
+                    self.push_event(PreviewEvent::HoverReady {
+                        path,
+                        bucket_sec,
+                        frame,
+                    });
+                } else if self.pending_hover.is_none() {
+                    if self.hover_failed.len() >= MAX_HOVER_FAILED {
+                        self.hover_failed.clear();
+                    }
+                    self.hover_failed.insert(bucket_sec);
+                }
+            }
+            WorkerJob::Thumbnail { path } => {
+                self.in_flight_thumb = None;
+                if let Some(frame) = frame {
+                    let frame = Arc::new(frame);
+                    self.thumb_cache
+                        .insert(path.clone(), Arc::clone(&frame), MAX_THUMB_CACHE);
+                    self.push_event(PreviewEvent::ThumbnailReady { path, frame });
+                } else if self.pending_hover.is_some() {
+                    // A hover preempted this decode. Resume it ahead of queued thumbnails.
+                    if !self.thumb_queue.contains(&path) {
+                        if self.thumb_queue.len() >= MAX_THUMB_QUEUE {
+                            self.thumb_queue.pop_back();
+                        }
+                        self.thumb_queue.push_front(path);
+                    }
+                } else {
+                    if self.thumb_failed.len() >= MAX_THUMB_FAILED {
+                        self.thumb_failed.clear();
+                    }
+                    self.thumb_failed.insert(path);
+                }
+            }
+        }
+    }
 }
 
 struct PreviewShared {
@@ -217,6 +279,7 @@ struct PreviewShared {
     cancel: CancelToken,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum WorkerJob {
     Hover { path: PathBuf, bucket_sec: u32 },
     Thumbnail { path: PathBuf },
@@ -235,13 +298,7 @@ impl VideoPreviewService {
     /// Starts the preview worker thread and returns `(service, wake_rx)` where `wake_rx`
     /// receives coalesced notifications whenever a new frame or thumbnail is cached.
     pub fn new() -> Result<(Self, mpsc::Receiver<()>)> {
-        let (wake_tx, wake_rx) = mpsc::channel(1);
-        let shared = Arc::new(PreviewShared {
-            state: Mutex::new(PreviewState::new(wake_tx)),
-            mpv: Mutex::new(None),
-            condvar: Condvar::new(),
-            cancel: CancelToken::new(),
-        });
+        let (shared, wake_rx) = Self::new_shared();
         let worker_shared = Arc::clone(&shared);
         let handle = spawn_thread(ThreadRole::VideoPreviewWorker, move || {
             worker_loop(worker_shared);
@@ -253,6 +310,17 @@ impl VideoPreviewService {
             },
             wake_rx,
         ))
+    }
+
+    fn new_shared() -> (Arc<PreviewShared>, mpsc::Receiver<()>) {
+        let (wake_tx, wake_rx) = mpsc::channel(1);
+        let shared = Arc::new(PreviewShared {
+            state: Mutex::new(PreviewState::new(wake_tx)),
+            mpv: Mutex::new(None),
+            condvar: Condvar::new(),
+            cancel: CancelToken::new(),
+        });
+        (shared, wake_rx)
     }
 
     /// Side-effect-free lookup of a cached seekbar hover frame for `(path, bucket_sec)`.
@@ -347,7 +415,10 @@ impl VideoPreviewService {
         st.thumb_cache.clear();
         st.thumb_queue.clear();
         st.thumb_failed.clear();
+        st.in_flight_thumb = None;
         st.ready_events.clear();
+        // Also release the decoder's last loaded file when no new jobs arrive.
+        self.shared.condvar.notify_one();
     }
 
     /// Side-effect-free lookup of a cached local video thumbnail.
@@ -529,12 +600,9 @@ fn worker_loop(shared: Arc<PreviewShared>) {
                 if st.shutdown || shared.cancel.is_cancelled() {
                     return;
                 }
-                if let Some((path, bucket_sec)) = st.pending_hover.take() {
-                    break (WorkerJob::Hover { path, bucket_sec }, st.clear_epoch);
-                }
-                if let Some(path) = st.thumb_queue.pop_front() {
-                    st.in_flight_thumb = Some(path.clone());
-                    break (WorkerJob::Thumbnail { path }, st.clear_epoch);
+                let job = st.take_job();
+                if job.is_some() || st.clear_epoch != last_clear_epoch {
+                    break (job, st.clear_epoch);
                 }
                 st = shared
                     .condvar
@@ -550,6 +618,9 @@ fn worker_loop(shared: Arc<PreviewShared>) {
                 let _ = mpv_ref.command_async(&["stop"]);
             }
         }
+        let Some(job) = job else {
+            continue;
+        };
 
         if mpv.is_none() {
             match create_preview_mpv() {
@@ -578,98 +649,38 @@ fn worker_loop(shared: Arc<PreviewShared>) {
             return;
         };
 
-        match job {
-            WorkerJob::Hover { path, bucket_sec } => {
-                let is_superseded = || {
-                    let st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    st.shutdown
-                        || st.clear_epoch != job_epoch
-                        || st.hover_path.as_deref() != Some(path.as_path())
-                        || st.pending_hover.is_some()
-                };
-                let frame = decode_hover_frame(
-                    mpv_ref,
-                    &mut loaded_path,
-                    &path,
-                    f64::from(bucket_sec),
-                    &mut next_seek_id,
-                    &shared.cancel,
-                    &is_superseded,
-                );
-                let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-                if st.clear_epoch != job_epoch {
-                    loaded_path = None;
-                    continue;
-                }
-                if st.hover_path.as_deref() == Some(path.as_path()) {
-                    match frame {
-                        Some(frame) => {
-                            let arc = Arc::new(frame);
-                            st.hover_cache
-                                .insert(bucket_sec, Arc::clone(&arc), MAX_HOVER_CACHE);
-                            st.hover_latest = Some(Arc::clone(&arc));
-                            st.push_event(PreviewEvent::HoverReady {
-                                path,
-                                bucket_sec,
-                                frame: arc,
-                            });
-                        }
-                        None if !shared.cancel.is_cancelled() && st.pending_hover.is_none() => {
-                            if st.hover_failed.len() >= MAX_HOVER_FAILED {
-                                st.hover_failed.clear();
-                            }
-                            st.hover_failed.insert(bucket_sec);
-                        }
-                        None => {}
-                    }
-                }
-            }
-            WorkerJob::Thumbnail { path } => {
-                let is_superseded = || {
-                    let st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    st.shutdown || st.clear_epoch != job_epoch || st.pending_hover.is_some()
-                };
-                let frame = decode_thumbnail_frame(
-                    mpv_ref,
-                    &mut loaded_path,
-                    &path,
-                    &mut next_seek_id,
-                    &shared.cancel,
-                    &is_superseded,
-                );
-                let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-                st.in_flight_thumb = None;
-                if st.clear_epoch != job_epoch {
-                    loaded_path = None;
-                    continue;
-                }
-                match frame {
-                    Some(frame) => {
-                        let arc = Arc::new(frame);
-                        st.thumb_cache
-                            .insert(path.clone(), Arc::clone(&arc), MAX_THUMB_CACHE);
-                        st.push_event(PreviewEvent::ThumbnailReady { path, frame: arc });
-                    }
-                    None if !shared.cancel.is_cancelled() && !st.shutdown => {
-                        if st.pending_hover.is_some() {
-                            // Preempted by a seekbar hover request: re-queue at front so it still decodes.
-                            if !st.thumb_queue.iter().any(|p| p == &path) {
-                                if st.thumb_queue.len() >= MAX_THUMB_QUEUE {
-                                    st.thumb_queue.pop_back();
-                                }
-                                st.thumb_queue.push_front(path);
-                            }
-                        } else {
-                            if st.thumb_failed.len() >= MAX_THUMB_FAILED {
-                                st.thumb_failed.clear();
-                            }
-                            st.thumb_failed.insert(path);
-                        }
-                    }
-                    None => {}
-                }
-            }
+        let is_superseded = || {
+            let st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            st.shutdown
+                || st.clear_epoch != job_epoch
+                || st.pending_hover.is_some()
+                || matches!(&job, WorkerJob::Hover { path, .. }
+                    if st.hover_path.as_deref() != Some(path.as_path()))
+        };
+        let frame = match &job {
+            WorkerJob::Hover { path, bucket_sec } => decode_hover_frame(
+                mpv_ref,
+                &mut loaded_path,
+                path,
+                f64::from(*bucket_sec),
+                &mut next_seek_id,
+                &shared.cancel,
+                &is_superseded,
+            ),
+            WorkerJob::Thumbnail { path } => decode_thumbnail_frame(
+                mpv_ref,
+                &mut loaded_path,
+                path,
+                &mut next_seek_id,
+                &shared.cancel,
+                &is_superseded,
+            ),
+        };
+        if shared.cancel.is_cancelled() {
+            return;
         }
+        let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.finish_job(job, job_epoch, frame);
     }
 }
 
@@ -921,8 +932,8 @@ mod tests {
 
     use super::{
         LruMap, MAX_HOVER_CACHE, MAX_PREVIEW_FRAME_BYTES, MAX_PREVIEW_SIDE, MAX_THUMB_QUEUE,
-        PreviewFrame, VideoPreviewService, quantize_preview_secs, thumbnail_target_secs,
-        validate_preview_frame,
+        PreviewEvent, PreviewFrame, VideoPreviewService, WorkerJob, quantize_preview_secs,
+        thumbnail_target_secs, validate_preview_frame,
     };
 
     static PREVIEW_WORKER_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -1322,11 +1333,163 @@ mod tests {
             std::thread::sleep(Duration::from_millis(15));
         }
 
-        // Verify queue cap bound (MAX_THUMB_QUEUE) evicts oldest queued entries cleanly.
-        service.clear_all();
-        for i in 0..(MAX_THUMB_QUEUE + 5) {
-            service.request_thumbnail(dir.join(format!("missing_{i}.y4m")));
-        }
         service.shutdown();
+    }
+
+    // Drive the real worker's two locked steps separately to control exactly what
+    // happens during decode, including clears and requests for the identical key.
+    fn manual_service() -> VideoPreviewService {
+        VideoPreviewService {
+            shared: VideoPreviewService::new_shared().0,
+            worker: Mutex::new(None),
+        }
+    }
+
+    fn take_job(service: &VideoPreviewService) -> (WorkerJob, u64) {
+        let mut state = service.shared.state.lock().unwrap();
+        (
+            state.take_job().expect("expected pending decode"),
+            state.clear_epoch,
+        )
+    }
+
+    fn finish(service: &VideoPreviewService, (job, epoch): (WorkerJob, u64), tag: Option<u8>) {
+        let frame = tag.map(|tag| PreviewFrame {
+            width: 1,
+            height: 1,
+            stride: 4,
+            bgra: vec![tag, 0, 0, 255],
+        });
+        service
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .finish_job(job, epoch, frame);
+    }
+
+    #[test]
+    fn clear_discards_completed_frames_ready_events_and_pending_work() {
+        let service = manual_service();
+        let path = PathBuf::from("clip.mp4");
+        service.request_thumbnail(path.clone());
+        service.request_hover(path.clone(), 1);
+        finish(&service, take_job(&service), Some(1));
+        finish(&service, take_job(&service), Some(2));
+        let hover = Arc::downgrade(&service.cached_hover(&path, 1).unwrap());
+        let thumb = Arc::downgrade(&service.cached_thumbnail(&path).unwrap());
+        service.request_hover(path.clone(), 2);
+        service.request_thumbnail("pending.mp4".into());
+        assert_eq!(service.shared.state.lock().unwrap().ready_events.len(), 2);
+
+        service.clear_all();
+        assert!(hover.upgrade().is_none() && thumb.upgrade().is_none());
+        assert!(service.latest_hover_for(&path).is_none());
+        assert!(service.drain_events().is_empty());
+        assert!(service.shared.state.lock().unwrap().take_job().is_none());
+    }
+
+    #[test]
+    fn clear_ignores_late_thumbnail_success_and_failure_and_accepts_same_path_immediately() {
+        let path = PathBuf::from("clip.mp4");
+        for old_result in [Some(1), None] {
+            let service = manual_service();
+            service.request_thumbnail(path.clone());
+            let old = take_job(&service);
+            assert!(!service.needs_thumbnail(&path));
+            service.clear_all();
+            assert!(service.needs_thumbnail(&path));
+            service.request_thumbnail(path.clone());
+            finish(&service, old, old_result);
+            assert!(service.cached_thumbnail(&path).is_none());
+            assert!(
+                !service
+                    .shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .thumb_failed
+                    .contains(&path)
+            );
+            assert!(service.drain_events().is_empty());
+
+            let retry = take_job(&service);
+            assert_eq!(retry.0, WorkerJob::Thumbnail { path: path.clone() });
+            finish(&service, retry, Some(2));
+            assert_eq!(service.cached_thumbnail(&path).unwrap().bgra[0], 2);
+            assert!(matches!(service.drain_events().as_slice(),
+                [PreviewEvent::ThumbnailReady { path: actual, frame }] if actual == &path && frame.bgra[0] == 2));
+        }
+    }
+
+    #[test]
+    fn clear_ignores_late_hover_success_and_failure_for_same_video_and_bucket() {
+        let path = PathBuf::from("clip.mp4");
+        for old_result in [Some(1), None] {
+            let service = manual_service();
+            service.request_hover(path.clone(), 7);
+            let old = take_job(&service);
+            service.clear_all();
+            service.request_hover(path.clone(), 7);
+            finish(&service, old, old_result);
+            assert!(service.cached_hover(&path, 7).is_none());
+            assert!(service.latest_hover_for(&path).is_none());
+            assert!(service.shared.state.lock().unwrap().hover_failed.is_empty());
+            assert!(service.drain_events().is_empty());
+
+            let retry = take_job(&service);
+            assert_eq!(
+                retry.0,
+                WorkerJob::Hover {
+                    path: path.clone(),
+                    bucket_sec: 7
+                }
+            );
+            finish(&service, retry, Some(2));
+            assert_eq!(service.request_hover(path.clone(), 7).unwrap().bgra[0], 2);
+            assert!(matches!(service.drain_events().as_slice(),
+                [PreviewEvent::HoverReady { path: actual, bucket_sec: 7, frame }] if actual == &path && frame.bgra[0] == 2));
+        }
+    }
+
+    #[test]
+    fn bounded_queue_deduplicates_evicts_oldest_and_resumes_preempted_job_first() {
+        let service = manual_service();
+        let path = |n: usize| PathBuf::from(format!("clip_{n}.mp4"));
+        let queued = || service.shared.state.lock().unwrap().thumb_queue.clone();
+        for n in 0..MAX_THUMB_QUEUE {
+            service.request_thumbnail(path(n));
+        }
+        service.request_thumbnail(path(1));
+        assert_eq!(queued().len(), 32);
+        assert!(queued().into_iter().eq((0..MAX_THUMB_QUEUE).map(path)));
+        service.request_thumbnail(path(MAX_THUMB_QUEUE));
+        assert!(queued().into_iter().eq((1..=MAX_THUMB_QUEUE).map(path)));
+        assert!(service.needs_thumbnail(&path(0)));
+
+        let interrupted = take_job(&service);
+        assert_eq!(interrupted.0, WorkerJob::Thumbnail { path: path(1) });
+        service.request_thumbnail(path(1)); // already in flight
+        assert_eq!(queued().len(), MAX_THUMB_QUEUE - 1);
+        service.request_thumbnail(path(MAX_THUMB_QUEUE + 1)); // full during decode
+        service.request_hover(path(0), 1);
+        service.request_hover(path(0), 2);
+        finish(&service, interrupted, None);
+        assert!(queued().into_iter().eq((1..=MAX_THUMB_QUEUE).map(path)));
+        assert!(service.needs_thumbnail(&path(MAX_THUMB_QUEUE + 1)));
+        let hover = take_job(&service);
+        assert_eq!(
+            hover.0,
+            WorkerJob::Hover {
+                path: path(0),
+                bucket_sec: 2
+            }
+        );
+        finish(&service, hover, Some(3));
+        let resumed = take_job(&service);
+        assert_eq!(resumed.0, WorkerJob::Thumbnail { path: path(1) });
+        finish(&service, resumed, Some(4));
+        service.request_thumbnail(path(1)); // now cached
+        assert!(queued().into_iter().eq((2..=MAX_THUMB_QUEUE).map(path)));
     }
 }
