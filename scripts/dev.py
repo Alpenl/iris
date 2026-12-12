@@ -27,7 +27,8 @@ TEST_GROUPS = {
          ["headless_session_one_shot_attach_slot_and_two_phase_shutdown_contract"]),
     ],
     "photo": [
-        ("iris-core", ["--lib"], ["photo::", "geometry::tests::", "keymap::tests::photo_rating_",
+        ("iris-core", ["--lib"], ["photo::", "geometry::tests::", "player::machine::tests::photo_",
+                                  "player::tests::photo_", "keymap::tests::photo_rating_",
                                   "keymap::tests::builtin_schemes_have_zero_conflicts_"]),
         ("iris-app", ["--lib"], ["catalog::tests::photo_", "catalog::tests::filmstrip_",
                                  "catalog::photo_prefetch::tests::", "playback::slideshow::tests::",

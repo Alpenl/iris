@@ -578,13 +578,9 @@ impl Session {
     /// Applies current-playback and session-wide events, returning the event
     /// only when the UI should act on it.
     pub fn apply_update<'a>(&mut self, update: &'a SessionUpdate) -> Option<&'a SessionEvent> {
-        if let Some(entry_id) = update.playlist_entry_id
-            && self.machine.source.entry_id() != Some(entry_id)
-        {
-            return None;
-        }
-        self.apply(&update.event);
-        Some(&update.event)
+        let event = self.machine.current_event(update)?;
+        self.apply(event);
+        Some(event)
     }
 
     pub fn flush_deferred(&mut self) {
@@ -745,6 +741,48 @@ mod tests {
         };
         assert!(!devices.is_empty());
         assert_eq!(devices, session.audio_devices());
+        session.shutdown();
+    }
+
+    #[test]
+    fn photo_restart_delivers_two_same_size_stills_while_paused() {
+        use std::time::{Duration, Instant};
+
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let dir = crate::test_util::TestDir::new("photo-paused");
+        // Solid 16 x 10 RGB PNG. Use the real libmpv event pump with a null output.
+        let png = STANDARD.decode(
+            "iVBORw0KGgoAAAANSUhEUgAAABAAAAAKCAIAAAAy3EnLAAAAFElEQVR4nGOYkqhKEmIY1TA0NQAA/mKwQdkjVAAAAAAASUVORK5CYII=",
+        ).unwrap();
+        let mut session = Session::new().unwrap();
+        session.mpv.set_property_string("vo", "null").unwrap();
+        session.mpv.set_property_string("ao", "null").unwrap();
+        session.mpv.set_property_string("pause", "yes").unwrap();
+        let mut events = session.events().unwrap();
+        for name in ["a.png", "b.png"] {
+            let file = dir.join(name);
+            std::fs::write(&file, &png).unwrap();
+            session
+                .open(super::prepare(&file, None).unwrap(), 0.)
+                .unwrap();
+            assert!(!session.state().loaded);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                assert!(Instant::now() < deadline, "{name} did not become ready");
+                let Ok(update) = events.try_recv() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                if matches!(session.apply_update(&update), Some(SessionEvent::Loaded)) {
+                    assert!(matches!(update.event, SessionEvent::PlaybackRestart));
+                    break;
+                }
+            }
+            assert!(session.state().loaded);
+            assert_eq!(session.mpv.get_property_string("pause").unwrap(), "yes");
+            assert_eq!(session.state().video_size, (16, 10));
+        }
         session.shutdown();
     }
 

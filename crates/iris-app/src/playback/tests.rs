@@ -508,6 +508,61 @@ fn visual_actions_recheck_the_source_before_sending_or_announcing_any_command() 
 }
 
 #[test]
+fn photo_slideshow_holds_through_decode_but_can_pass_a_failed_photo() {
+    use super::{SlideshowContext, SlideshowState, SlideshowTick};
+
+    let mut slides = SlideshowState::new();
+    assert!(slides.toggle());
+    let mut tick = |session: &FakeSession| {
+        let view = super::PlaybackView::new(session);
+        slides.on_tick(
+            slides.generation(),
+            SlideshowContext {
+                media_kind: view.kind(),
+                zoomed_or_panned: false,
+                overlay_open: false,
+                load_pending: view.photo_decode_pending(),
+            },
+        )
+    };
+    let mut session = FakeSession {
+        kind: Some(Kind::Photo),
+        ..Default::default()
+    };
+    session.state.loaded = false;
+    assert_eq!(tick(&session), SlideshowTick::Hold);
+    session.state.loaded = true;
+    assert_eq!(tick(&session), SlideshowTick::Advance);
+    session.state.loaded = false;
+    session.failed = true;
+    assert_eq!(tick(&session), SlideshowTick::Advance);
+}
+
+#[test]
+fn photo_stats_wait_for_the_new_local_image_and_discard_the_old_cache() {
+    let now = Instant::now();
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), now);
+    ctrl.refresh_cached_stats(true, now);
+    assert_eq!(ctrl.cached_stats().unwrap().video_codec, "hevc");
+
+    let session = ctrl.session_mut();
+    session.kind = Some(Kind::Photo);
+    session.local_path = Some("large.jpg".into());
+    session.state.loaded = false;
+    session.stats.video_codec = "mjpeg".into();
+    ctrl.refresh_cached_stats(true, now);
+    assert!(ctrl.cached_stats().is_none());
+    ctrl.refresh_stats_if_due(now + STATS_REFRESH_INTERVAL);
+    assert!(ctrl.cached_stats().is_none());
+    assert_eq!(ctrl.session().full_refreshes.get(), 1);
+
+    ctrl.session_mut().state.loaded = true;
+    ctrl.refresh_cached_stats(true, now + STATS_REFRESH_INTERVAL);
+    assert_eq!(ctrl.cached_stats().unwrap().video_codec, "mjpeg");
+    assert_eq!(ctrl.session().full_refreshes.get(), 2);
+}
+
+#[test]
 fn photo_and_video_transforms_follow_display_axes_and_only_announce_success() {
     for kind in [Kind::Photo, Kind::Video] {
         let session = FakeSession {

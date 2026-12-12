@@ -407,7 +407,11 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     /// Refreshes full or dynamic `MediaStats` and updates `last_stats_refresh`.
     pub fn refresh_cached_stats(&mut self, full: bool, now: Instant) {
-        if full || self.cached_stats.is_none() {
+        // An open Info panel must not force a synchronous mpv query while a
+        // large local image is decoding. Loaded triggers a full refresh.
+        if self.view().photo_decode_pending() && self.session.current().is_some() {
+            self.cached_stats = None;
+        } else if full || self.cached_stats.is_none() {
             self.cached_stats = Some(self.session.media_stats());
         } else if let Some(stats) = &mut self.cached_stats {
             self.session.refresh_dynamic_stats(stats);

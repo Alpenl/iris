@@ -73,7 +73,8 @@ pub(in crate::player) struct MediaIdentity {
     pub photo: Option<Photo>,
 }
 
-/// Transport owned while mpv is opening the file (`StartFile` .. `FileLoaded`).
+/// Transport owned until the current entry is ready. Local photos wait
+/// for the first playback restart, other media use file loaded.
 pub(in crate::player) enum OpeningTransport {
     Local,
     DirectRemote {
@@ -88,7 +89,7 @@ pub(in crate::player) enum OpeningTransport {
     },
 }
 
-/// Transport owned once `FileLoaded` has fired and initial tracks were dispatched.
+/// Transport owned once the entry is ready and initial tracks were dispatched.
 pub(in crate::player) enum LoadedTransport {
     Local,
     DirectRemote {

@@ -26,6 +26,7 @@ fn reference(batch: &[SessionUpdate]) -> Vec<SessionUpdate> {
             | Ended(_)
             | Audio(_)
             | Loaded
+            | PlaybackRestart
             | Reconfigured
             | QueueOverflow
             | Error(_) => {
@@ -166,7 +167,7 @@ fn properties(tag: u32) -> [SessionEvent; 24] {
     ]
 }
 
-fn barriers(tag: u32) -> [SessionEvent; 12] {
+fn barriers(tag: u32) -> [SessionEvent; 13] {
     let flag = tag % 2 == 1;
     [
         Seek,
@@ -181,6 +182,7 @@ fn barriers(tag: u32) -> [SessionEvent; 12] {
         Ended(flag),
         Audio(tag.to_string()),
         Loaded,
+        PlaybackRestart,
         Reconfigured,
         QueueOverflow,
         Error(-13),

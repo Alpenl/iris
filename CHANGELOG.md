@@ -16,6 +16,7 @@ All notable changes to Iris are documented in this file.
 - Press I for dimensions, camera and exposure details where available. Set stars and a color label without changing the original file.
 - Rate photos with 1–5 or clear the rating with X. The filmstrip shows saved ratings and color labels. In mpv Classic, use Cmd or Ctrl with the number keys.
 - You can move to the next photo immediately after rating a local file. Privacy mode hides personal photo marks and blocks edits.
+- Turning through large local photos is more responsive. Slideshows wait for the current photo to load before moving on.
 - Flipping a mirrored photo back to its original orientation now preserves all four corners through further rotations. Photo details no longer use file modification time as capture time.
 
 ### Playback and backups

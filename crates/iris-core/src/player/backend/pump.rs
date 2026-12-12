@@ -637,6 +637,7 @@ impl SessionEvent {
                 _ => return None,
             },
             Event::FileLoaded => Self::Loaded,
+            Event::PlaybackRestart => Self::PlaybackRestart,
             Event::VideoReconfig => Self::Reconfigured,
             Event::QueueOverflow => Self::QueueOverflow,
             Event::EndFile {

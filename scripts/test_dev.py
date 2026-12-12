@@ -123,6 +123,7 @@ class Commands(unittest.TestCase):
     def test_photo_requires_every_group_and_only_runs_rust_harnesses(self):
         groups = [
             ["photo::exif::tests::orientation", "geometry::tests::zoom",
+             "player::machine::tests::photo_load", "player::tests::photo_restart",
              "keymap::tests::photo_rating_bindings", "keymap::tests::builtin_schemes_have_zero_conflicts_test"],
             ["catalog::tests::photo_navigation", "catalog::tests::filmstrip_edges",
              "catalog::photo_prefetch::tests::priority", "playback::slideshow::tests::toggle",

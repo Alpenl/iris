@@ -397,7 +397,7 @@ impl WindowShell {
             media_kind: self.playback_view().kind(),
             zoomed_or_panned,
             overlay_open: self.has_blocking_overlay() || self.overlays.info_open,
-            load_pending: self.media_load_pending(),
+            load_pending: self.media_load_pending() || self.playback_view().photo_decode_pending(),
         }
     }
 
