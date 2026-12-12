@@ -6,6 +6,12 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- Plugin presets that set `theme` to `nord` or `warm` now show the Glacier and Studio themes instead of Graphite. Settings and the command palette mark the matching theme as active.
+
 ## [v0.0.35] — 2026-12-12
 
 ### Queues and privacy
