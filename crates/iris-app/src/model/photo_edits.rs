@@ -1,11 +1,14 @@
 //! Window-local undo/redo. Keep only one changed field and the original file
 //! identity. The cursor moves on publication, never on a click or a failed save.
 
+use std::collections::HashMap;
+use std::mem::discriminant;
+
 use iris_api::v2::ErrorCode;
 use iris_base::net::http_client::HttpCancel;
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
-use iris_core::store::{AnnotationEdit, AnnotationSnapshot, PhotoMarkChange};
+use iris_core::store::{AnnotationEdit, AnnotationSnapshot, PhotoMarkChange, Store};
 
 use super::AppModel;
 use crate::{
@@ -25,11 +28,23 @@ pub enum PhotoHistoryAction {
 struct Entry {
     uri: MediaUri,
     change: PhotoMarkChange,
+    conflicted: bool,
+}
+
+impl Entry {
+    fn change_for(&self, action: Option<PhotoHistoryAction>) -> PhotoMarkChange {
+        if action == Some(PhotoHistoryAction::Undo) {
+            self.change.reversed()
+        } else {
+            self.change
+        }
+    }
 }
 
 struct Pending {
     entry: Entry,
     replay: Option<PhotoHistoryAction>,
+    saw_after: bool,
     cancel: HttpCancel,
     advance_from: Option<Advance>,
 }
@@ -57,6 +72,49 @@ pub struct HostAnnotationCompletion {
 }
 
 impl PhotoEdits {
+    /// A peer can change a mark and put it back before the next undo. The
+    /// on-disk value check alone cannot detect that sequence. Latch conflicts
+    /// only for the affected field, keeping the stale step until the user
+    /// replays it so a single keypress never undoes an unrelated edit.
+    pub(super) fn observe(&mut self, store: &Store) {
+        if !store.annotations_available() {
+            return;
+        }
+        let mut conflicts = HashMap::new();
+        if let Some(pending) = &mut self.pending {
+            let change = pending.entry.change_for(pending.replay);
+            let uri = &pending.entry.uri;
+            let mark = store.annotations(uri);
+            // Disk refreshes and peer edits of other fields can see our own
+            // publication before its UI receipt. Only before -> after is safe.
+            if change.reversed().matches_before(mark) {
+                pending.saw_after = true;
+            } else if pending.saw_after || !change.matches_before(mark) {
+                pending.entry.conflicted = true;
+                pending.cancel.cancel();
+            }
+            conflicts.insert((uri, discriminant(&change)), pending.entry.conflicted);
+        }
+        // Only the entry nearest the cursor for each file and field describes
+        // the current value. Earlier edits may have entirely different values.
+        let (past, future) = self.entries.split_at_mut(self.cursor);
+        for (entry, action) in past
+            .iter_mut()
+            .rev()
+            .map(|e| (e, PhotoHistoryAction::Undo))
+            .chain(future.iter_mut().map(|e| (e, PhotoHistoryAction::Redo)))
+        {
+            if entry.conflicted {
+                continue;
+            }
+            let change = entry.change_for(Some(action));
+            let uri = &entry.uri;
+            entry.conflicted = *conflicts
+                .entry((uri, discriminant(&change)))
+                .or_insert_with(|| !change.matches_before(store.annotations(uri)));
+        }
+    }
+
     pub(super) fn cancel_advance(&mut self) {
         if let Some(edit) = &mut self.pending {
             edit.advance_from = None;
@@ -71,7 +129,7 @@ impl PhotoEdits {
         self.entries.get(index)
     }
 
-    fn commit(&mut self, entry: Entry, action: Option<PhotoHistoryAction>) {
+    fn commit(&mut self, entry: &Entry, action: Option<PhotoHistoryAction>) {
         match action {
             Some(PhotoHistoryAction::Undo) => self.cursor -= 1,
             Some(PhotoHistoryAction::Redo) => self.cursor += 1,
@@ -80,7 +138,7 @@ impl PhotoEdits {
                 if self.entries.len() == HISTORY_LIMIT {
                     self.entries.remove(0);
                 }
-                self.entries.push(entry);
+                self.entries.push(entry.clone());
                 self.cursor = self.entries.len();
             }
             None => {}
@@ -90,7 +148,9 @@ impl PhotoEdits {
     fn forget_conflict(&mut self, entry: &Entry) {
         let keep = |other: &Entry| {
             other.uri != entry.uri
-                || std::mem::discriminant(&other.change) != std::mem::discriminant(&entry.change)
+                || discriminant(&other.change) != discriminant(&entry.change)
+                // A fresh edit after an observed conflict can still be redone.
+                || (entry.conflicted && !other.conflicted)
         };
         self.cursor = self.entries[..self.cursor]
             .iter()
@@ -165,10 +225,11 @@ impl<S: SessionPort> AppModel<S> {
         let Some(entry) = self.photo_edits.next(action).cloned() else {
             return Ok(None);
         };
-        let change = match action {
-            PhotoHistoryAction::Undo => entry.change.reversed(),
-            PhotoHistoryAction::Redo => entry.change,
-        };
+        if entry.conflicted {
+            self.photo_edits.forget_conflict(&entry);
+            return Err(self.photo_mark_conflict());
+        }
+        let change = entry.change_for(Some(action));
         // Reuse the same permission, ledger, cancellation and busy checks.
         // Only previously accepted local edits can supply the target URI.
         let Some(mut job) = self.begin_host_annotation(Some(AnnotationEdit::Photo(change)))? else {
@@ -178,10 +239,23 @@ impl<S: SessionPort> AppModel<S> {
         self.photo_edits.pending = Some(Pending {
             entry,
             replay: Some(action),
+            saw_after: false,
             cancel: job.3.clone(),
             advance_from: None,
         });
         Ok(Some(job))
+    }
+
+    fn photo_mark_conflict(&self) -> PluginBatchOutcome {
+        let mut out = PluginBatchOutcome::default();
+        out.push_toast(
+            self.plugins.locale().pick(
+                "照片标记已在别处更改，已跳过此操作",
+                "Photo mark changed elsewhere. Skipped this edit.",
+            ),
+            false,
+        );
+        out
     }
 
     pub(super) fn guard_local_photo_edit(&mut self, job: &mut PendingHostAnnotation) {
@@ -221,8 +295,10 @@ impl<S: SessionPort> AppModel<S> {
             entry: Entry {
                 uri: uri.clone(),
                 change,
+                conflicted: false,
             },
             replay: None,
+            saw_after: false,
             cancel: cancel.clone(),
             advance_from,
         });
@@ -237,6 +313,7 @@ impl<S: SessionPort> AppModel<S> {
         {
             return false;
         }
+        self.photo_edits.observe(self.catalog.store());
         if self.catalog.invalidate_photo_filter() {
             self.rebuild_directory_rows();
         }
@@ -252,53 +329,66 @@ impl<S: SessionPort> AppModel<S> {
             .photo_edits
             .pending
             .take()
-            .filter(|edit| !edit.cancel.is_cancelled());
+            .filter(|edit| edit.entry.conflicted || !edit.cancel.is_cancelled());
         let replay = pending.as_ref().and_then(|p| p.replay);
-        let shared = pending.as_ref().and_then(|_| result.as_ref().ok().cloned());
+        let mut shared = pending.as_ref().and_then(|_| result.as_ref().ok().cloned());
         let conflict = matches!(result, Err(ErrorCode::StaleHandle));
-        let (refresh, mut outcome) = self.catalog.finish_host_annotation(
+        let (mut refresh, mut outcome) = self.catalog.finish_host_annotation(
             &mut self.plugins,
             saving && replay.is_none(),
             result,
         );
+        // Move the cursor before reconciling the installed snapshot. Otherwise
+        // observing our own write would invalidate the previous edit.
+        if let Some(edit) = &pending {
+            let store = self.catalog.store();
+            let superseded = shared.is_some()
+                && store.annotations_available()
+                && !edit
+                    .entry
+                    .change_for(replay)
+                    .reversed()
+                    .matches_before(store.annotations(&edit.entry.uri));
+            if edit.entry.conflicted || superseded {
+                // A newer snapshot may already have replaced the successful
+                // result while its receipt was queued. Do not announce it.
+                shared = None;
+                refresh = true;
+                outcome.effects = self.photo_mark_conflict().effects;
+                self.photo_edits.forget_conflict(&edit.entry);
+            } else if shared.is_some() {
+                self.photo_edits.commit(&edit.entry, replay);
+            } else if conflict {
+                self.photo_edits.forget_conflict(&edit.entry);
+            }
+        }
         self.reconcile_plugin_outcome(&mut outcome);
         let mut advance = None;
-        if let Some(pending) = pending {
-            if shared.is_some() {
-                if let Some(action) = replay
-                    && self.can_access_photo_annotations()
-                {
-                    let loc = self.plugins.locale();
-                    let message = match action {
-                        PhotoHistoryAction::Undo => loc.pick("已撤销标记", "Undid mark"),
-                        PhotoHistoryAction::Redo => loc.pick("已重做标记", "Redid mark"),
-                    };
-                    outcome.push_toast(
-                        format!("{message} · {}", pending.entry.uri.display_name()),
-                        false,
-                    );
-                }
-                if let Some(from) = pending.advance_from
-                    && self.photo_auto_advance()
-                    && !self.has_media_load_pending()
-                    && self.playback.load_generation() == from.generation
-                    && self.catalog.dir_generation() == from.directory
-                    && self.is_queue_active_for_current() == from.queue
-                    && self.playback.session().current_media_uri().as_ref()
-                        == Some(&pending.entry.uri)
-                    && pending
-                        .entry
-                        .change
-                        .reversed()
-                        .matches_before(self.catalog.store().annotations(&pending.entry.uri))
-                {
-                    advance = self.photo_step_target(1).filter(|step| {
-                        matches!(step, StepAction::OpenMediaUri { uri, .. } if uri == &from.target)
-                    });
-                }
-                self.photo_edits.commit(pending.entry, replay);
-            } else if conflict {
-                self.photo_edits.forget_conflict(&pending.entry);
+        if let Some(pending) = pending.filter(|_| shared.is_some()) {
+            if let Some(action) = replay
+                && self.can_access_photo_annotations()
+            {
+                let loc = self.plugins.locale();
+                let message = match action {
+                    PhotoHistoryAction::Undo => loc.pick("已撤销标记", "Undid mark"),
+                    PhotoHistoryAction::Redo => loc.pick("已重做标记", "Redid mark"),
+                };
+                outcome.push_toast(
+                    format!("{message} · {}", pending.entry.uri.display_name()),
+                    false,
+                );
+            }
+            if let Some(from) = pending.advance_from
+                && self.photo_auto_advance()
+                && !self.has_media_load_pending()
+                && self.playback.load_generation() == from.generation
+                && self.catalog.dir_generation() == from.directory
+                && self.is_queue_active_for_current() == from.queue
+                && self.playback.session().current_media_uri().as_ref() == Some(&pending.entry.uri)
+            {
+                advance = self.photo_step_target(1).filter(|step| {
+                    matches!(step, StepAction::OpenMediaUri { uri, .. } if uri == &from.target)
+                });
             }
         }
         HostAnnotationCompletion {

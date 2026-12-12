@@ -484,6 +484,7 @@ impl<S: SessionPort> AppModel<S> {
     /// any pending local edits safely under lock) and rebuilds catalog rows.
     pub fn refresh_shared_stores(&mut self) -> bool {
         let favs_changed = self.catalog.refresh_shared_stores();
+        self.photo_edits.observe(self.catalog.store());
         self.rebuild_directory_rows();
         favs_changed
     }

@@ -287,6 +287,157 @@ fn two_windows_share_marks_but_conflicts_never_overwrite_or_copy_history() {
     assert_eq!(disk.annotations(&a).unwrap(), mark);
 }
 
+#[test]
+fn photo_history_remembers_a_peer_rating_round_trip_without_losing_fresh_edits() {
+    let dir = TempAppDir::new("photo-peer-round-trip");
+    let mut app = album(&dir);
+    let a = MediaUri::Local(dir.join("a.jpg"));
+    let b = MediaUri::Local(dir.join("b.jpg"));
+    show(&mut app, &dir.join("b.jpg"));
+    rate(&mut app, 2);
+    show(&mut app, &dir.join("a.jpg"));
+    rate(&mut app, 3);
+    label(&mut app, Some(ColorLabel::Red));
+    let mut peer = album(&dir);
+    for rating in [5, 3] {
+        assert!(app.accept_shared_photo_annotations(rate(&mut peer, rating).shared.unwrap()));
+    }
+    replay(&mut app, Undo); // independent color
+    rate(&mut app, 4);
+    replay(&mut app, Undo); // new rating based on the peer's 3
+    assert!(app.begin_photo_history(Undo).is_err());
+    let disk = Store::load_from_dir(&dir.join("store"));
+    let mark = disk.annotations(&a).unwrap();
+    assert_eq!((mark.rating, mark.color), (3, None));
+    assert_eq!(disk.annotations(&b).unwrap().rating, 2);
+    replay(&mut app, Redo);
+    assert_eq!(app.catalog.store().annotations(&a).unwrap().rating, 4);
+    replay(&mut app, Undo);
+    replay(&mut app, Undo);
+    assert!(app.catalog.store().annotations(&b).is_none());
+}
+
+#[test]
+fn photo_redo_rejects_a_color_round_trip_seen_through_a_read_or_disk_refresh() {
+    for host_read in [false, true] {
+        let dir = TempAppDir::new("photo-peer-color");
+        let mut app = album(&dir);
+        label(&mut app, Some(ColorLabel::Green));
+        replay(&mut app, Undo);
+        let mut peer = album(&dir);
+        label(&mut peer, Some(ColorLabel::Blue));
+        if host_read {
+            let snapshot = run(app.begin_host_annotation(None).unwrap().unwrap());
+            assert!(
+                app.finish_host_annotation(false, snapshot)
+                    .outcome
+                    .domain
+                    .annotations_changed
+            );
+        } else {
+            app.refresh_shared_stores();
+        }
+        assert!(app.accept_shared_photo_annotations(label(&mut peer, None).shared.unwrap()));
+        assert!(app.begin_photo_history(Redo).is_err());
+        assert!(!app.can_replay_photo_edit(Redo));
+        let a = MediaUri::Local(dir.join("a.jpg"));
+        assert!(
+            Store::load_from_dir(&dir.join("store"))
+                .annotations(&a)
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn photo_history_cancels_a_queued_undo_even_if_the_peer_temporarily_set_its_target() {
+    for intermediate in [5, 0] {
+        let dir = TempAppDir::new("photo-queued-undo");
+        let mut app = album(&dir);
+        rate(&mut app, 3);
+        let job = app.begin_photo_history(Undo).unwrap().unwrap();
+        let mut peer = album(&dir);
+        for rating in [intermediate, 3] {
+            assert!(app.accept_shared_photo_annotations(rate(&mut peer, rating).shared.unwrap()));
+        }
+        assert!(job.3.is_cancelled());
+        let result = run(job);
+        assert!(matches!(result, Err(ErrorCode::Cancelled)));
+        let done = app.finish_host_annotation(true, result);
+        assert!(done.refresh && done.shared.is_none() && done.advance.is_none());
+        assert!(!app.can_replay_photo_edit(Undo));
+        let a = MediaUri::Local(dir.join("a.jpg"));
+        let disk = Store::load_from_dir(&dir.join("store"));
+        assert_eq!(disk.annotations(&a).unwrap().rating, 3);
+    }
+}
+
+#[test]
+fn photo_history_does_not_republish_a_late_save_after_a_peer_restores_the_old_rating() {
+    let dir = TempAppDir::new("photo-late-save");
+    let mut app = album(&dir);
+    rate(&mut app, 3);
+    app.set_photo_auto_advance(true);
+    let job = app
+        .begin_host_annotation(Some(AnnotationEdit::Rating { rating: 4 }))
+        .unwrap()
+        .unwrap();
+    let result = run(job).unwrap();
+    let mut peer = album(&dir);
+    // Same value as the cached 3, but newer than the queued receipt for 4.
+    assert!(!app.accept_shared_photo_annotations(rate(&mut peer, 3).shared.unwrap()));
+    let done = app.finish_host_annotation(true, Ok(result));
+    assert!(done.refresh && done.shared.is_none() && done.advance.is_none());
+    assert!(!app.can_replay_photo_edit(Undo));
+    let a = MediaUri::Local(dir.join("a.jpg"));
+    assert_eq!(app.catalog.store().annotations(&a).unwrap().rating, 3);
+}
+
+#[test]
+fn photo_history_accepts_its_own_publication_before_the_receipt_across_repeated_edits() {
+    let dir = TempAppDir::new("photo-own-receipts");
+    let mut app = album(&dir);
+    let a = MediaUri::Local(dir.join("a.jpg"));
+    let old = rate(&mut app, 1).shared.unwrap();
+    rate(&mut app, 2);
+    let save = app
+        .begin_host_annotation(Some(AnnotationEdit::Rating { rating: 4 }))
+        .unwrap()
+        .unwrap();
+    let result = run(save).unwrap();
+    let mut peer = album(&dir);
+    assert!(
+        app.accept_shared_photo_annotations(
+            label(&mut peer, Some(ColorLabel::Red)).shared.unwrap()
+        )
+    );
+    assert!(
+        app.finish_host_annotation(true, Ok(result))
+            .shared
+            .is_some()
+    );
+    assert!(!app.accept_shared_photo_annotations(old));
+    for (action, expected) in [
+        (Undo, 2),
+        (Undo, 1),
+        (Undo, 0),
+        (Redo, 1),
+        (Redo, 2),
+        (Redo, 4),
+    ] {
+        let job = app.begin_photo_history(action).unwrap().unwrap();
+        let result = run(job).unwrap();
+        app.refresh_shared_stores();
+        assert!(
+            app.finish_host_annotation(true, Ok(result))
+                .shared
+                .is_some()
+        );
+        let mark = app.catalog.store().annotations(&a).unwrap();
+        assert_eq!((mark.rating, mark.color), (expected, Some(ColorLabel::Red)));
+    }
+}
+
 fn show(app: &mut App, file: &Path) {
     app.playback.session_mut().local_path = Some(file.to_path_buf());
     app.rebuild_directory_rows();
