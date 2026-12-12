@@ -460,6 +460,7 @@ pub(super) fn render(
                 model_listener(model, |this, _, _, cx| this.toggle_gallery(cx)),
             ),
         );
+    let scroll = grid.scroll.clone();
     div()
         .id("photo-gallery")
         .absolute()
@@ -481,7 +482,15 @@ pub(super) fn render(
             }),
         )
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll_wheel(move |ev, _, cx| {
+            // A key may have queued a reveal for the next layout. A later
+            // wheel gesture must win even if both arrive in the same frame.
+            let mut state = scroll.0.borrow_mut();
+            if state.base_handle.bounds().contains(&ev.position) {
+                state.deferred_scroll_to_item = None;
+            }
+            cx.stop_propagation();
+        })
         .child(bar)
         .when(grid.filters && can_filter, |d| {
             d.child(
