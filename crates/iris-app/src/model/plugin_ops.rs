@@ -648,6 +648,7 @@ impl<S: SessionPort> AppModel<S> {
     pub fn can_access_photo_annotations(&self) -> bool {
         let player = self.playback.session();
         player.kind() == Some(Kind::Photo)
+            && self.playback.failed_photo().is_none()
             && !self.settings().privacy_mode
             && player.may_share_current_identity()
     }

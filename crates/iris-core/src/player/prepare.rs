@@ -4,8 +4,23 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
+use crate::catalog::LocalDirectory;
 use crate::library::{self, Entry, FolderEntry, Kind, ScanResult};
 use crate::photo::{self, Photo};
+
+/// A bad photo is not a playable item. Keep the already-scanned entries so
+/// the caller can still select a neighbour, including on a cold folder open.
+#[derive(Debug)]
+pub struct UnreadablePhoto {
+    pub path: PathBuf,
+    pub directory: LocalDirectory,
+}
+
+impl std::fmt::Display for UnreadablePhoto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unable to read local photo")
+    }
+}
 
 /// A folder scan and photo probe done off the UI thread, ready to load.
 pub struct Prepared {
@@ -69,7 +84,18 @@ impl Prepared {
 /// on slow network share `canonicalize` or full per-file `stat` scans.
 pub fn prepare(path: &Path, cached: Option<(PathBuf, ScanResult)>) -> Result<Prepared> {
     let path = library::safe_resolve_path(path);
-    let meta = std::fs::metadata(&path)?;
+    let meta = match std::fs::metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if library::kind_of(&path) == Some(Kind::Photo) => {
+            // A removable drive or a deleted file can disappear after scanning.
+            // Retain the current album and its last known position on failure.
+            return Err(anyhow::Error::from(error).context(UnreadablePhoto {
+                path,
+                directory: LocalDirectory::default(),
+            }));
+        }
+        Err(error) => return Err(error.into()),
+    };
     let (folder, file) = if meta.is_dir() {
         (path, None)
     } else if meta.is_file() {
@@ -102,8 +128,30 @@ pub fn prepare(path: &Path, cached: Option<(PathBuf, ScanResult)>) -> Result<Pre
     {
         anyhow::bail!("media path is not a regular file");
     }
+    prepare_target(folder, entries, subfolders, target, kind)
+}
+
+fn prepare_target(
+    folder: PathBuf,
+    entries: Vec<Entry>,
+    subfolders: Vec<FolderEntry>,
+    target: Option<PathBuf>,
+    kind: Option<Kind>,
+) -> Result<Prepared> {
     let photo = match target.as_deref() {
-        Some(path) if kind == Some(Kind::Photo) => Some(photo::probe_for_open(path)?),
+        Some(path) if kind == Some(Kind::Photo) => match photo::probe_for_open(path) {
+            Ok(photo) => Some(photo),
+            Err(error) => {
+                return Err(error.context(UnreadablePhoto {
+                    path: path.to_owned(),
+                    directory: LocalDirectory {
+                        folder: Some(folder),
+                        entries,
+                        subfolders,
+                    },
+                }));
+            }
+        },
         _ => None,
     };
     Ok(Prepared {
@@ -118,7 +166,7 @@ pub fn prepare(path: &Path, cached: Option<(PathBuf, ScanResult)>) -> Result<Pre
 }
 
 /// Expands selected folders in place and preserves the first occurrence of each media file.
-pub fn prepare_queue(paths: Vec<PathBuf>) -> Option<Prepared> {
+pub fn prepare_queue(paths: Vec<PathBuf>) -> Result<Prepared> {
     let mut entries = Vec::new();
     for path in paths {
         let path = library::safe_resolve_path(&path);
@@ -146,25 +194,17 @@ pub fn prepare_queue(paths: Vec<PathBuf>) -> Option<Prepared> {
         }
     }
     crate::catalog::dedup_suffix(&mut entries, 0, |entry| &entry.path);
-    let first = entries.first()?;
+    let first = entries
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("no playable media in selection"))?;
     let folder = first
         .path
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let photo = (first.kind == Kind::Photo)
-        .then(|| photo::probe_for_open(&first.path))
-        .transpose()
-        .ok()?;
-    Some(Prepared {
-        target: Some(first.path.clone()),
-        kind: Some(first.kind),
-        native_photo: false,
-        subfolders: Vec::new(),
-        folder,
-        entries,
-        photo,
-    })
+    let target = first.path.clone();
+    let kind = first.kind;
+    prepare_target(folder, entries, vec![], Some(target), Some(kind))
 }
 
 #[cfg(test)]
@@ -347,9 +387,17 @@ mod tests {
         let path = dir.join("one.png");
         for data in [b"".as_slice(), b"plain text instead of pixels\n"] {
             std::fs::write(&path, data).unwrap();
-            assert!(prepare(&path, None).is_err());
-            assert!(prepare(&dir, None).is_err());
-            assert!(prepare_queue(vec![path.clone()]).is_none());
+            let canonical = library::safe_resolve_path(&path);
+            for result in [
+                prepare(&path, None),
+                prepare(&dir, None),
+                prepare_queue(vec![path.clone()]),
+            ] {
+                let failure = result.err().unwrap().downcast::<UnreadablePhoto>().unwrap();
+                assert_eq!(failure.path, canonical);
+                assert_eq!(failure.directory.entries.len(), 1);
+                assert_eq!(failure.directory.entries[0].path, canonical);
+            }
         }
 
         // Unrecognised images are still the backend's decision, including
@@ -389,7 +437,7 @@ mod tests {
         std::fs::write(&path, &jpeg[..eoi]).unwrap();
         assert_eq!(crate::photo::probe(&path).size, Some((2, 1)));
         assert!(prepare(&path, None).is_err());
-        assert!(prepare_queue(vec![path.clone()]).is_none());
+        assert!(prepare_queue(vec![path.clone()]).is_err());
 
         for tail in [
             b"".as_slice(),
@@ -400,7 +448,7 @@ mod tests {
             std::fs::write(&path, [&jpeg, tail].concat()).unwrap();
             let item = prepare(&path, None).unwrap();
             assert_eq!(item.photo.unwrap().size, Some((2, 1)));
-            assert!(prepare_queue(vec![path.clone()]).is_some());
+            assert!(prepare_queue(vec![path.clone()]).is_ok());
         }
     }
 

@@ -44,7 +44,7 @@ pub use model::{
     PlayerActionError, RemoteMediaRequest, RemoteSubtitle, SPEED_STEPS, SessionEvent,
     SessionUpdate, Track, TrackKind, format_time, step_speed, step_speed_by_cents,
 };
-pub use prepare::{Prepared, prepare, prepare_queue};
+pub use prepare::{Prepared, UnreadablePhoto, prepare, prepare_queue};
 pub use preview::{
     MAX_HOVER_CACHE, MAX_THUMB_CACHE, PreviewEvent, PreviewFrame, VideoPreviewService,
     quantize_preview_secs, thumbnail_target_secs,

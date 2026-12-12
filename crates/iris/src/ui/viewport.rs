@@ -943,6 +943,7 @@ pub(in crate::ui) fn render_viewport(
     let panning = vp.drag_origin.is_some();
     let show_empty =
         !has_media && m.playback().pending_path().is_none() && !m.playback().loading_visible();
+    let failed_photo = m.photo_open_failed() && !m.media_load_pending();
     let gallery = m.gallery_open();
     let show_filmstrip = m.photo_filmstrip_visible();
     let dir_side = m.settings().directory_side;
@@ -959,7 +960,11 @@ pub(in crate::ui) fn render_viewport(
         m.sidebar_kb_nav_active(),
         m.sidebar_grid_nav_active(),
         m.text_inputs.is_any_focused(window),
-        kind,
+        if failed_photo {
+            Some(Kind::Photo)
+        } else {
+            kind
+        },
         vp.image.zoomed(),
     );
     if gallery {
@@ -1113,6 +1118,9 @@ pub(in crate::ui) fn render_viewport(
         .children(super::plugin_runtime::overlay::render_timed_overlay(
             model, window, cx,
         ))
+        .when(failed_photo && !gallery, |d| {
+            d.children(super::viewport_cards::photo_failure(model, t, cx))
+        })
         .when(gallery, |d| {
             d.child(super::photo_gallery::render(model, window, t, cx))
         })
@@ -1122,7 +1130,7 @@ pub(in crate::ui) fn render_viewport(
         .when_some(fs_chip_data, |d, (name, info)| {
             d.child(fullscreen_name_chip(name, info, dir_side, t, cx))
         })
-        .when(info_open && has_media && !gallery, |d| {
+        .when(info_open && has_media && !gallery && !failed_photo, |d| {
             d.child(super::info::render_info_overlay(
                 model, fullscreen, window, cx,
             ))

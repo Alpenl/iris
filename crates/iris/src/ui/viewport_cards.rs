@@ -710,6 +710,83 @@ impl WindowShell {
     }
 }
 
+/// A preparation error does not replace the last good image. Keep its
+/// identity distinct from the selected file until a successful navigation.
+pub(super) fn photo_failure(
+    model: &Entity<WindowShell>,
+    t: ThemeTokens,
+    cx: &App,
+) -> Option<impl IntoElement> {
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let path = m.failed_photo_path()?;
+    let filename = path.file_name()?.to_string_lossy();
+    let position = m
+        .app
+        .selected_photo_index()
+        .map(|i| format!(" · {} / {}", i + 1, m.catalog().photo_paths().len()))
+        .unwrap_or_default();
+    let message = if m.playback().failed_photo().is_some()
+        && m.playback_view().kind() == Some(Kind::Photo)
+        && !m.playback_view().is_failed()
+    {
+        loc.pick(
+            "无法读取，仍显示上一张",
+            "Cannot read photo. Showing previous image",
+        )
+    } else {
+        loc.pick("无法读取照片", "Cannot read photo")
+    };
+    let retry = path.to_owned();
+    Some(
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(if m.show_minimal_top_bar() { 50. } else { 12. }))
+            .px(px(12.))
+            .flex()
+            .justify_center()
+            .child(
+                hstack(8.)
+                    .id("photo-open-error")
+                    .max_w_full()
+                    .min_w_0()
+                    .bg(t.card_bg)
+                    .rounded(t.radius_md)
+                    .border_1()
+                    .border_color(t.line)
+                    .px(px(12.))
+                    .py(px(8.))
+                    .text_color(t.text)
+                    .text_size(t.text_sm)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(ellipsis_text(format!("{message}{position}")))
+                            .child(ellipsis_text(filename.into_owned()).text_color(t.text_dim)),
+                    )
+                    .child(
+                        bordered_button("retry-photo", loc.pick("重试", "Retry"), false, t)
+                            .on_click(model_listener(model, move |this, _, _, cx| {
+                                this.open_path(&retry, cx)
+                            })),
+                    )
+                    .when(m.can_step_photo(1), |bar| {
+                        bar.child(
+                            bordered_button("skip-photo", loc.pick("下一张", "Next"), true, t)
+                                .on_click(model_listener(model, |this, _, _, cx| {
+                                    this.step_photo(1, cx);
+                                })),
+                        )
+                    }),
+            ),
+    )
+}
+
 pub(super) fn photo_filmstrip_window_len(avail_w: f32) -> usize {
     if !avail_w.is_finite() {
         return 0;
@@ -920,7 +997,7 @@ pub(super) fn render_photo_filmstrip(
                                     .playback()
                                     .pending_path()
                                     .or_else(|| this.playback_view().current());
-                                if selected != Some(p_open.as_path()) {
+                                if this.photo_open_failed() || selected != Some(p_open.as_path()) {
                                     this.open_path(&p_open, cx);
                                 }
                             }))

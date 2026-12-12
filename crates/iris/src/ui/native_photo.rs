@@ -579,7 +579,7 @@ impl WindowShell {
         session.kind() == Some(Kind::Photo)
             && !self.media_load_pending()
             && session.state().loaded
-            && !session.is_failed()
+            && !self.photo_open_failed()
             && if session.native_photo_rotation().is_some() {
                 self.photo_plane().is_some()
             } else {
@@ -644,7 +644,7 @@ impl WindowShell {
             .sum();
         format!(
             concat!(
-                "\"photo_viewport_scene\":{},\"photo_generation\":{},",
+                "\"photo_viewport_scene\":{},\"photo_generation\":{},\"photo_open_failed\":{},",
                 "\"photo_target_index\":{},\"photo_committed_index\":{},",
                 "\"photo_ready_index\":{},\"photo_native\":{},\"photo_stage\":\"{}\",",
                 "\"photo_upgrading\":{},\"photo_source_size\":{},\"photo_output_size\":{},",
@@ -659,6 +659,7 @@ impl WindowShell {
                 |(generation, exposed)| format!("[{generation},{exposed}]"),
             ),
             self.playback().load_generation(),
+            self.photo_open_failed(),
             scalar(selection),
             scalar(index),
             scalar(index.filter(|_| ready)),

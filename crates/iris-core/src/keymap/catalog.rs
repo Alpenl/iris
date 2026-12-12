@@ -485,6 +485,15 @@ pub const ACTIONS: &[ActionEntry] = &[
     act("toggle_filmstrip", C_PHOTO, CTX_IMG, "g", "g", "g", "g"),
     act("toggle_slideshow", C_PHOTO, CTX_IMG, "p", "p", "p", "p"),
     act(
+        "photo_shuffle",
+        C_PHOTO,
+        CTX_IMG,
+        "shift-p",
+        "shift-p",
+        "shift-p",
+        "shift-p",
+    ),
+    act(
         "photo_gallery",
         C_PHOTO,
         CTX_IMG,

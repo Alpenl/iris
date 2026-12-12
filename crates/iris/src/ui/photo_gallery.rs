@@ -85,6 +85,13 @@ impl Gallery {
         }
     }
 
+    pub(super) fn hide_on_failed_open(&mut self) {
+        if self.mode == Mode::Grid {
+            self.mode = Mode::Viewing;
+            self.invalidate();
+        }
+    }
+
     pub(super) fn reset(&mut self) {
         *self = Self {
             revision: self.revision.wrapping_add(1),
@@ -99,7 +106,7 @@ impl WindowShell {
     }
 
     pub(super) fn can_open_gallery(&self) -> bool {
-        self.playback_view().kind() == Some(Kind::Photo)
+        (self.playback_view().kind() == Some(Kind::Photo) || self.photo_open_failed())
             && (self.catalog().active_source().is_local() || self.app.is_queue_active_for_current())
     }
 
@@ -115,11 +122,7 @@ impl WindowShell {
             self.overlays.info_open = false;
             self.overlays.close_menus();
             let paths = self.app.filtered_local_photos();
-            let anchor = self
-                .playback()
-                .pending_path()
-                .or_else(|| self.playback_view().current())
-                .map(Path::to_owned);
+            let anchor = self.app.photo_selection_path().map(Path::to_owned);
             let grid = &mut self.catalog_ui.gallery;
             grid.mode = Mode::Grid;
             grid.replace(paths, anchor.as_deref());

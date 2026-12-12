@@ -232,9 +232,17 @@ impl WindowShell {
         }));
     }
 
-    pub(super) fn photo_open_failed(&self) -> bool {
+    pub(super) fn failed_photo_path(&self) -> Option<&Path> {
         let media = self.playback_view();
-        media.kind() == Some(Kind::Photo) && media.is_failed()
+        self.playback().failed_photo().or_else(|| {
+            (media.kind() == Some(Kind::Photo) && media.is_failed())
+                .then(|| media.current())
+                .flatten()
+        })
+    }
+
+    pub(super) fn photo_open_failed(&self) -> bool {
+        self.failed_photo_path().is_some()
     }
 
     /// Synchronizes window-local chrome/thumbnail/annotation UI state after `AppModel` has
@@ -370,14 +378,21 @@ impl WindowShell {
                 is_error_toast,
                 now_playing,
             } => {
-                self.stop_slideshow();
+                if self.playback().failed_photo().is_none() {
+                    self.stop_slideshow();
+                } else {
+                    self.catalog_ui.gallery.hide_on_failed_open();
+                    self.overlays.info_open = false;
+                }
                 if let Some(snapshot) = now_playing {
                     self.apply_now_playing_snapshot(snapshot, cx);
                 }
                 self.sync_favorite_scan_handle();
                 self.video_preview.clear_hover();
                 self.on_media_open_failed_ui(cx);
-                self.show_media_toast(message, is_error_toast, cx);
+                if self.playback().failed_photo().is_none() {
+                    self.show_media_toast(message, is_error_toast, cx);
+                }
             }
         }
         if self.catalog_ui.sidebar_kb_active {
@@ -651,7 +666,7 @@ impl WindowShell {
         let task = cx.background_executor().spawn(async move {
             let prepared = player::prepare_queue(paths);
             let decoded = match (request, prepared.as_ref()) {
-                (Some(req), Some(item)) => req.decode_open(item, native).await,
+                (Some(req), Ok(item)) => req.decode_open(item, native).await,
                 _ => None,
             };
             (prepared, decoded)
@@ -666,7 +681,7 @@ impl WindowShell {
                     .filter(|result| {
                         prepared
                             .as_mut()
-                            .is_some_and(|item| result.frame.select(item))
+                            .is_ok_and(|item| result.frame.select(item))
                     });
                 let commit =
                     this.app

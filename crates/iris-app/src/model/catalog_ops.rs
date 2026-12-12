@@ -11,7 +11,7 @@ use iris_core::bookmarks::PinnedBookmark;
 use iris_core::catalog::{MediaFilter, QueueItem, QueueOrder};
 use iris_core::library::{Kind, ScanResult, SortBy, SortOrder};
 use iris_core::media_uri::MediaUri;
-use iris_core::player::{Prepared, RemoteMediaRequest, Session};
+use iris_core::player::{Prepared, RemoteMediaRequest, Session, UnreadablePhoto};
 
 use super::AppModel;
 use crate::catalog::{
@@ -19,7 +19,7 @@ use crate::catalog::{
     PlaylistImportOutcome, StepAction, StoreFlushIntent, StoreFlushReceipt,
     default_playlist_export_dir,
 };
-use crate::playback::{NowPlayingSnapshot, SessionPort};
+use crate::playback::{NowPlayingSnapshot, SessionPort, SlideshowState};
 use crate::plugins::PluginBatchOutcome;
 use crate::workbench::WorkbenchDomainChanges;
 
@@ -608,15 +608,32 @@ impl<S: SessionPort> AppModel<S> {
         default_playlist_export_dir(self.catalog.local_dir().folder())
     }
 
-    /// Follow a pending selection only within the current album. Keep the
-    /// committed playback identity for annotations and for failed opens.
+    /// Navigation can lead the displayed pixels while opening another photo,
+    /// or stay on an unreadable entry. Never use this for metadata or edits.
+    pub fn photo_selection_path(&self) -> Option<&Path> {
+        self.playback
+            .pending_path()
+            .or_else(|| self.playback.failed_photo())
+            .or_else(|| self.playback.session().current())
+    }
+
+    pub fn photo_queue_active(&self) -> bool {
+        if let Some(path) = self.playback.failed_photo() {
+            self.catalog.is_queue_active(Some(&MediaUri::from(path)))
+        } else {
+            self.is_queue_active_for_current()
+        }
+    }
     pub fn selected_photo_index(&self) -> Option<usize> {
         let session = self.playback.session();
+        if self.playback.failed_photo().is_some() {
+            if self.photo_queue_active() {
+                return None;
+            }
+            return self.catalog.photo_index(self.photo_selection_path()?);
+        }
         if session.kind() != Some(Kind::Photo)
-            || (!self.catalog.queue().is_empty()
-                && self
-                    .catalog
-                    .is_queue_active(session.current_media_uri().as_ref()))
+            || (!self.catalog.queue().is_empty() && self.is_queue_active_for_current())
         {
             return None;
         }
@@ -640,7 +657,7 @@ impl<S: SessionPort> AppModel<S> {
     /// queue's visible order even when playback is shuffled. Directory rows
     /// already reflect search, category, sort order and photo marks.
     pub fn filtered_local_photos(&self) -> Vec<PathBuf> {
-        if self.is_queue_active_for_current() {
+        if self.photo_queue_active() {
             self.catalog
                 .local_queue_photos()
                 .map(Path::to_owned)
@@ -662,6 +679,9 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     fn current_photo_uri(&self) -> Option<MediaUri> {
+        if self.playback.failed_photo().is_some() {
+            return self.photo_selection_path().map(MediaUri::from);
+        }
         let session = self.playback.session();
         if session.kind() != Some(Kind::Photo)
             || (self.playback.pending_path().is_none() && self.has_media_load_pending())
@@ -695,9 +715,44 @@ impl<S: SessionPort> AppModel<S> {
             .photo_step_target(&self.current_photo_uri()?, delta)
     }
 
+    /// The slideshow follows the local selection (including unreadable entries)
+    /// without changing the playlist's playback mode or advancing a pending insert.
+    pub fn slideshow_target(&self, slides: &mut SlideshowState) -> Option<StepAction> {
+        let action = if slides.shuffled()
+            && let Some(current) = self.photo_selection_path()
+        {
+            let path = if self.photo_queue_active() {
+                slides.shuffled_target(&self.filtered_local_photos(), current)
+            } else {
+                slides.shuffled_target(self.catalog.photo_paths(), current)
+            }?;
+            StepAction::OpenMediaUri {
+                uri: MediaUri::Local(path),
+                title: None,
+            }
+        } else {
+            self.photo_step_target(1)?
+        };
+        let target = match &action {
+            StepAction::OpenMediaUri { uri, .. } => uri.as_local_path(),
+            _ => None,
+        };
+        let failed = self.playback.failed_photo().or_else(|| {
+            self.playback
+                .session()
+                .is_failed()
+                .then(|| self.playback.session().current())
+                .flatten()
+        });
+        slides.can_advance_to(failed, target).then_some(action)
+    }
+
     /// Compare pins pixels only within one local album. Ordinary navigation
     /// can cross directories or invoke a plugin, even in a photo-only queue.
     pub fn photo_compare_target(&self) -> Option<StepAction> {
+        if self.playback.failed_photo().is_some() {
+            return None;
+        }
         let current = self.current_photo_uri()?;
         let parent = current.as_local_path()?.parent()?;
         let action = self.catalog.photo_step_target(&current, 1)?;
@@ -713,6 +768,50 @@ impl<S: SessionPort> AppModel<S> {
 }
 
 impl AppModel<Session> {
+    /// Only current loads reach this point. Never discard the old album
+    /// when a file went missing before we could scan its directory.
+    fn failed_local_open(
+        &mut self,
+        error: anyhow::Error,
+        batch: bool,
+        now: Instant,
+    ) -> MediaOpenCommit {
+        let now_playing = self.playback.on_media_open_failed(now);
+        let message = match error.downcast::<UnreadablePhoto>() {
+            Ok(failed) => {
+                if batch {
+                    self.catalog
+                        .replace_queue_from_entries(&failed.directory.entries);
+                    self.save_queue_if_allowed();
+                }
+                self.playback.remember_failed_photo(failed.path);
+                if failed.directory.folder.is_some() {
+                    self.catalog.install_local_directory(failed.directory);
+                }
+                self.active_locale
+                    .pick("无法读取照片", "Cannot read photo")
+                    .to_owned()
+            }
+            Err(error) if !batch => {
+                let prefix = self.active_locale.pick("无法打开", "Unable to open");
+                format!("{prefix} · {error}")
+            }
+            Err(_) => self
+                .active_locale
+                .pick(
+                    "所选项目中没有可播放的媒体",
+                    "No playable media in selection",
+                )
+                .to_owned(),
+        };
+        self.rebuild_directory_rows();
+        MediaOpenCommit::Failed {
+            message,
+            is_error_toast: !batch || self.playback.failed_photo().is_some(),
+            now_playing,
+        }
+    }
+
     pub fn commit_prepared_local_open(
         &mut self,
         generation: u64,
@@ -743,42 +842,22 @@ impl AppModel<Session> {
                 queued_count: None,
                 flush_idle_subtitles: self.playback.session().kind().is_none(),
             },
-            Err(error) => {
-                let now_playing = self.playback.on_media_open_failed(now);
-                self.rebuild_directory_rows();
-                let prefix = self.active_locale.pick("无法打开", "Unable to open");
-                MediaOpenCommit::Failed {
-                    message: format!("{prefix} · {error}"),
-                    is_error_toast: true,
-                    now_playing,
-                }
-            }
+            Err(error) => self.failed_local_open(error, false, now),
         }
     }
 
     pub fn commit_prepared_batch_open(
         &mut self,
         generation: u64,
-        prepared: Option<Prepared>,
+        prepared: Result<Prepared>,
         now: Instant,
     ) -> MediaOpenCommit {
         if !self.playback.accept_prepared_load(generation) {
             return MediaOpenCommit::StaleGeneration;
         }
-        let Some(prepared) = prepared else {
-            let now_playing = self.playback.on_media_open_failed(now);
-            self.rebuild_directory_rows();
-            return MediaOpenCommit::Failed {
-                message: self
-                    .active_locale
-                    .pick(
-                        "所选项目中没有可播放的媒体",
-                        "No playable media in selection",
-                    )
-                    .into(),
-                is_error_toast: false,
-                now_playing,
-            };
+        let prepared = match prepared {
+            Ok(item) => item,
+            Err(error) => return self.failed_local_open(error, true, now),
         };
         let count = prepared.entries().len();
         self.catalog.replace_queue_from_entries(prepared.entries());
@@ -795,16 +874,7 @@ impl AppModel<Session> {
                     flush_idle_subtitles: false,
                 }
             }
-            Err(error) => {
-                let now_playing = self.playback.on_media_open_failed(now);
-                self.rebuild_directory_rows();
-                let prefix = self.active_locale.pick("无法打开", "Unable to open");
-                MediaOpenCommit::Failed {
-                    message: format!("{prefix} · {error}"),
-                    is_error_toast: true,
-                    now_playing,
-                }
-            }
+            Err(error) => self.failed_local_open(error, false, now),
         }
     }
 

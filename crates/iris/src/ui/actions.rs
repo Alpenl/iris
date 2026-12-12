@@ -82,6 +82,7 @@ actions!(
         PreviousPhoto,
         ComparePhotos,
         PhotoGallery,
+        ShuffleSlideshow,
         KeepPhotoView,
         PeekPhoto,
         UndoPhotoMark,
@@ -193,6 +194,7 @@ fn push_action_binding(out: &mut Vec<KeyBinding>, action_id: &str, key: &str, ct
         "next_time_marker" => KeyBinding::new(key, NextTimeMarker, Some(ctx)),
         "photo_prev" => KeyBinding::new(key, PreviousPhoto, Some(ctx)),
         "photo_next" => KeyBinding::new(key, NextPhoto, Some(ctx)),
+        "photo_shuffle" => KeyBinding::new(key, ShuffleSlideshow, Some(ctx)),
         "photo_gallery" => KeyBinding::new(key, PhotoGallery, Some(ctx)),
         "photo_compare" => KeyBinding::new(key, ComparePhotos, Some(ctx)),
         "photo_keep_view" => KeyBinding::new(key, KeepPhotoView, Some(ctx)),
@@ -515,6 +517,7 @@ impl WindowShell {
             "photo_next" => self.next_photo(&NextPhoto, window, cx),
             "photo_compare" => self.toggle_photo_compare(cx),
             "photo_gallery" => self.toggle_gallery(cx),
+            "photo_shuffle" => self.toggle_slideshow_shuffle(cx),
             "photo_keep_view" => self.toggle_keep_photo_view(cx),
             "photo_peek" => self.toggle_image_size(&ToggleImageSize, window, cx),
             "photo_undo" => self.replay_photo_edit(PhotoHistoryAction::Undo, cx),
@@ -643,6 +646,12 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::next_photo))
         .on_action(model_listener(model, WindowShell::prev_photo))
         .on_action(model_listener(model, WindowShell::rate_photo))
+        .on_action(model_listener(
+            model,
+            |this, _: &ShuffleSlideshow, _, cx| {
+                this.toggle_slideshow_shuffle(cx);
+            },
+        ))
         .on_action(model_listener(model, |this, _: &PhotoGallery, _, cx| {
             this.toggle_gallery(cx);
         }))

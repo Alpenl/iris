@@ -308,6 +308,7 @@ impl WindowShell {
 
     pub(super) fn clear_history_previews(&mut self, cx: &mut Context<Self>) {
         self.photo_transfer.clear();
+        self.app.playback_mut().dismiss_failed_photo();
         self.photos.clear_history();
         self.sync_native_photo(cx);
         self.catalog_ui.hovered_recent_row = None;

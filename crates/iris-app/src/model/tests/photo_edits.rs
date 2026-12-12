@@ -67,6 +67,46 @@ fn destination(action: Option<StepAction>) -> Option<MediaUri> {
 }
 
 #[test]
+fn failed_selection_is_a_navigation_anchor_but_cannot_edit_the_previous_picture() {
+    let dir = TempAppDir::new("photo-unreadable");
+    let mut app = album(&dir);
+    let [a, b, c] = ["a.jpg", "b.jpg", "c.jpg"].map(|name| dir.join(name));
+    let first = app.begin_local_open(Some(b.clone()));
+    let failed = app.begin_local_open(Some(b.clone()));
+    assert!(!app.playback.accept_prepared_load(first));
+    assert!(app.playback.accept_prepared_load(failed));
+    app.playback.on_media_open_failed(Instant::now());
+    app.playback.remember_failed_photo(b.clone());
+
+    assert_eq!(app.photo_selection_path(), Some(b.as_path()));
+    assert_eq!(app.selected_photo_index(), Some(1));
+    assert_eq!(app.playback.view().current(), Some(a.as_path()));
+    assert_eq!(
+        destination(app.photo_step_target(-1)),
+        Some(MediaUri::from(a.as_path()))
+    );
+    assert_eq!(
+        destination(app.photo_step_target(1)),
+        Some(MediaUri::from(c.as_path()))
+    );
+    assert!(app.photo_compare_target().is_none());
+    assert!(
+        app.begin_host_annotation(Some(AnnotationEdit::Rating { rating: 5 }))
+            .is_err()
+    );
+    assert!(!app.can_access_photo_annotations());
+
+    app.begin_local_open(Some(c));
+    assert_eq!(app.selected_photo_index(), Some(2));
+    app.cancel_in_flight_media_loads();
+    assert_eq!(app.selected_photo_index(), Some(1));
+    app.playback.commit_media_open_generation();
+    assert!(app.playback.failed_photo().is_none());
+    assert_eq!(app.photo_selection_path(), Some(a.as_path()));
+    assert!(app.can_access_photo_annotations());
+}
+
+#[test]
 fn photo_history_keeps_the_original_uri_and_only_committed_changes() {
     let dir = TempAppDir::new("photo-history");
     let mut app = album(&dir);

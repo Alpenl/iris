@@ -20,9 +20,9 @@ use iris_core::settings::{OnEof, Side};
 
 use super::WindowShell;
 use super::actions::{
-    AddTimeMarker, ClearAbLoop, CycleAbLoop, FitImage, JumpToTime, RotateCw, TakeScreenshot,
-    ToggleFavorite, ToggleFilmstrip, ToggleHFlip, ToggleImageSize, ToggleInfo, ToggleMute,
-    ToggleSlideshow, ToggleVFlip,
+    AddTimeMarker, ClearAbLoop, CycleAbLoop, FitImage, JumpToTime, RotateCw, ShuffleSlideshow,
+    TakeScreenshot, ToggleFavorite, ToggleFilmstrip, ToggleHFlip, ToggleImageSize, ToggleInfo,
+    ToggleMute, ToggleSlideshow, ToggleVFlip,
 };
 use super::controls::playback_mode_icon;
 use super::kit::list_row::{select_row, with_kb_focus_ring};
@@ -989,6 +989,10 @@ impl WindowShell {
                 self.toggle_image_size(&ToggleImageSize, window, cx);
             }
             PopoverAction::ToggleFilmstrip => self.toggle_filmstrip(&ToggleFilmstrip, window, cx),
+            PopoverAction::ShuffleSlideshow => {
+                self.dismiss_popover(cx);
+                self.toggle_slideshow_shuffle(cx);
+            }
             PopoverAction::ToggleSlideshow => {
                 self.dismiss_popover(cx);
                 self.toggle_slideshow(&ToggleSlideshow, window, cx);
