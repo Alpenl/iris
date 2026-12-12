@@ -33,6 +33,7 @@ class PathPolicyTests(unittest.TestCase):
             (["CONTRIBUTING.md", "docs/sub dir/guide.md", "docs/.md"], DOCS),
             (["scripts/check-project.py"], SCRIPTS),
             (["scripts/photo-harness.py", "scripts/photo_frames.py", "scripts/test_photo_frames.py"], SCRIPTS),
+            (["scripts/bench_photo.py", "scripts/dev_disk.py"], SCRIPTS),
             (["docs/TESTING.md", "docs/PLUGIN_V2_ARCHITECTURE.md"], SCRIPTS),
             (["scripts/release/verify_upgrade.py", "scripts/release/verify_payload.py"], SCRIPTS),
             (["scripts/dev.py"], PLATFORMS),

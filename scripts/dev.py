@@ -200,6 +200,9 @@ def main(argv=None) -> int:
     report.add_argument("--github-summary", action="store_true", help="Append Markdown to GITHUB_STEP_SUMMARY")
     report.add_argument("--require-plugins", action="store_true", help="Require the complete runtime and inventory pair")
     report.add_argument("--require-photo", action="store_true", help="Require a current, verified photo-mode result")
+    bench = commands.add_parser("bench", help="Measure a built application on isolated photo fixtures")
+    bench.add_argument("suite", choices=["photo"])
+    bench.add_argument("options", nargs=argparse.REMAINDER, help="Options for bench_photo.py bench")
     compare = commands.add_parser("compare", help="Compare two measured revisions using performance.py")
     compare.add_argument("base")
     compare.add_argument("candidate")
@@ -218,7 +221,14 @@ def main(argv=None) -> int:
             from acceptance_report import report
             return report(args.output, args.format, args.github_summary,
                           require_plugins=args.require_plugins, require_photo=args.require_photo)
-        return subprocess.run([*PYTHON, "scripts/performance.py", "compare", args.base, args.candidate, *args.options],
+        if args.action == "bench":
+            return subprocess.run([*PYTHON, "scripts/bench_photo.py", "bench", *args.options],
+                                  cwd=ROOT).returncode
+        script = "scripts/performance.py"
+        if "--photo" in args.options:
+            script = "scripts/bench_photo.py"
+            args.options.remove("--photo")
+        return subprocess.run([*PYTHON, script, "compare", args.base, args.candidate, *args.options],
                               cwd=ROOT).returncode
     except subprocess.CalledProcessError as error:
         return error.returncode

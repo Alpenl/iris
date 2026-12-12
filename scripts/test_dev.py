@@ -181,6 +181,16 @@ class Commands(unittest.TestCase):
             self.assertEqual(dev.main(args), 3)
             self.assertEqual(run.call_args.args[0], [sys.executable, "-B", "scripts/performance.py", *args])
 
+    def test_bench_and_compare_photo_use_the_same_harness(self):
+        for args, expected in [
+            (["bench", "photo"], ["bench"]),
+            (["bench", "photo", "--native", "--bin", "a path"], ["bench", "--native", "--bin", "a path"]),
+            (["compare", "a", "b", "--photo", "--json"], ["compare", "a", "b", "--json"]),
+        ]:
+            with self.subTest(args=args), patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 4)) as run:
+                self.assertEqual(dev.main(args), 4)
+                run.assert_called_once_with([sys.executable, "-B", "scripts/bench_photo.py", *expected], cwd=dev.ROOT)
+
 
 class Reports(unittest.TestCase):
     def setUp(self):
