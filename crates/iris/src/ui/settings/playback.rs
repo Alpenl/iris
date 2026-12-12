@@ -136,11 +136,7 @@ fn folder_skip_controls(
                     }
                 })
             };
-            let display = if seconds == 0 {
-                loc.pick("关闭", "Off").to_owned()
-            } else {
-                format!("{seconds}{}", loc.pick(" 秒", "s"))
-            };
+            let display = s_media::folder_skip_value(loc, seconds);
             let (label, hint) = s_media::folder_skip_copy(loc, intro);
             let control = hstack(6.)
                 .child(chip_button((id, 2usize), "−10s", false, t).on_click(step(-10)))

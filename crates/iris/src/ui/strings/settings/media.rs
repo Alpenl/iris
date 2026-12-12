@@ -34,6 +34,14 @@ pub(in crate::ui) const fn folder_skip_title(loc: UiLocale) -> &'static str {
     loc.pick("按文件夹跳过片头与片尾", "Skip Intro and Outro by Folder")
 }
 
+pub(in crate::ui) fn folder_skip_value(loc: UiLocale, seconds: u16) -> String {
+    if seconds == 0 {
+        loc.pick("关闭", "Off").to_owned()
+    } else {
+        format!("{seconds}{}", loc.pick(" 秒", "s"))
+    }
+}
+
 pub(in crate::ui) const fn folder_skip_unavailable(loc: UiLocale, private: bool) -> &'static str {
     if private {
         loc.pick("隐私模式下停用", "Disabled in private mode")
