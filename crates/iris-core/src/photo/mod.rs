@@ -6,6 +6,7 @@ mod exif;
 mod heif;
 pub mod icc;
 mod sparse;
+pub mod transfer;
 mod version;
 
 use std::fs::File;
