@@ -122,7 +122,22 @@ def exercise(s, photos):
     s.send_key("5")
     check(reply(s, f"photo-path-matches {photos[0]}") == "true", "selection changed the viewer")
     key(s, "right")
-    settled(cursor=2)
+    right = settled(cursor=2)
+    x, y, w, h = right["bounds"]
+    check(reply(s, f"wheel {x+w/2:.1f} {y+h/2:.1f} -16") == "ok", "wheel not delivered")
+    scrolled = wait(read, lambda g: g["first"] > right["cursor"] and not g["needed"]
+                    and not g["inflight"] and g["loaded"] == g["end"] - g["first"],
+                    "wheel moved and loaded the next rows", timeout=15)
+    # Scrolling alone does not move the keyboard cursor. Select a complete
+    # row and verify that repainting it reuses the visible thumbnails.
+    index = scrolled["first"] + scrolled["columns"]
+    reply(s, f"click {point(scrolled, index)}")
+    picked = settled(cursor=index)
+    observations["wheel"] = scrolled
+    key(s, "enter")
+    opened(picked["cursor"])
+    key(s, "escape")
+    settled(cursor=picked["cursor"])
     key(s, "end")
     settled(cursor=COUNT - 1)
     key(s, "pageup")
@@ -159,19 +174,28 @@ def exercise(s, photos):
 
 def verify_observations(data):
     views = data["views"]
-    check(len(views) == 12 and [g["count"] for g in views] == [COUNT] * 8 + [1, 0, COUNT, COUNT],
+    check(len(views) == 14 and [g["count"] for g in views] == [COUNT] * 10 + [1, 0, COUNT, COUNT],
           "missing grid, filtered view or empty result")
     check(type(data["inflight"]) is int and 0 <= data["inflight"] <= 3, "thumbnail concurrency exceeded")
     check(math.isfinite(data["first_ms"]) and data["first_ms"] > 0, "invalid time to first grid")
-    for g in views:
+    wheel = data["wheel"]
+    for g in [*views, wheel]:
         check(g["open"] is True and g["filmstrip"] is False and g["needed"] == g["inflight"] == 0,
               "not a settled gallery")
         check(0 <= g["first"] <= g["end"] <= g["count"] and g["loaded"] == g["end"] - g["first"],
               "a visible thumbnail was missing")
-        check(g["count"] == 0 or g["first"] <= g["cursor"] < g["end"], "cursor out of view")
+        if g is not wheel:
+            check(g["count"] == 0 or g["first"] <= g["cursor"] < g["end"], "cursor out of view")
         check(g["columns"] > 0 and g["loaded"] <= g["columns"] * (math.ceil(g["bounds"][3] / g["row_height"]) + 1),
               "more than the visible rows were decoded")
-    first, selected, right, end, page, back, double, resized = views[:8]
+    first, selected, right, picked, returned, end, page, back, double, resized = views[:10]
+    check(wheel["count"] == COUNT and wheel["cursor"] == right["cursor"] < wheel["first"]
+          and wheel["offset"] < right["offset"] and wheel["jobs"] > right["jobs"],
+          "wheel failed to move the grid independently of the selection")
+    check(wheel["jobs"] == picked["jobs"] and wheel["first"] + wheel["columns"] == picked["cursor"],
+          "selecting an already visible card triggered another decode or moved to the wrong card")
+    check(picked["cursor"] == returned["cursor"] and abs(wheel["offset"] - returned["offset"]) < 0.5,
+          "viewer lost the wheel position")
     check([first["cursor"], selected["cursor"], right["cursor"], end["cursor"], views[-1]["cursor"]]
           == [0, 1, 2, COUNT - 1, 0], "arrow, click, End or Home was lost")
     check(first["jobs"] == right["jobs"] and first["jobs"] < COUNT // 4, "stationary grid decoded unnecessary cards")
@@ -182,8 +206,8 @@ def verify_observations(data):
           "Enter and Escape lost the scroll position")
     check(resized["cursor"] == double["cursor"] and resized["columns"] != double["columns"],
           "window width did not change the column count or dropped the selection")
-    check(len(data["frames"]) == 2, "expected two opened cards")
-    for shot, expected in zip(data["frames"], (page, double), strict=True):
+    check(len(data["frames"]) == 3, "expected three opened cards")
+    for shot, expected in zip(data["frames"], (picked, page, double), strict=True):
         check(shot["index"] == expected["cursor"] and matches(shot["pixels"], shot["index"]),
               "opened the wrong photo or sampled stale pixels")
 
