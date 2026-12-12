@@ -151,24 +151,31 @@ impl PlayerMachine {
                     "absolute+exact",
                 ])]))
             }
-            Command::SeekPercent(p) => {
+            Command::SeekPercent(p) | Command::SeekPercentFast(p) => {
                 if !p.is_finite() {
                     return Some(Ok(Vec::new()));
                 }
+                let pct = p.clamp(0., 100.);
+                let exact = matches!(command, Command::SeekPercent(_));
+                let duration = self.state.duration;
+                // mpv's queue_seek discards relative input behind a queued
+                // percentage seek. Seconds let a subsequent arrow key combine
+                // with the last click, even while a previous frame is decoding.
+                let seconds = self.state.loaded
+                    && !self.state.is_live
+                    && duration.is_finite()
+                    && duration > 0.;
+                let value = if seconds { pct / 100. * duration } else { pct };
+                let flags = match (seconds, exact) {
+                    (true, true) => "absolute+exact",
+                    (true, false) => "absolute+keyframes",
+                    (false, true) => "absolute-percent+exact",
+                    (false, false) => "absolute-percent+keyframes",
+                };
                 Some(Ok(vec![MpvOp::cmd_async(&[
                     "seek",
-                    &p.clamp(0., 100.).to_string(),
-                    "absolute-percent+exact",
-                ])]))
-            }
-            Command::SeekPercentFast(p) => {
-                if !p.is_finite() {
-                    return Some(Ok(Vec::new()));
-                }
-                Some(Ok(vec![MpvOp::cmd_async(&[
-                    "seek",
-                    &p.clamp(0., 100.).to_string(),
-                    "absolute-percent+keyframes",
+                    &value.to_string(),
+                    flags,
                 ])]))
             }
             Command::FrameStep => Some(Ok(vec![MpvOp::cmd_async(&["frame-step"])])),
