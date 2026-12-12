@@ -18,6 +18,63 @@ use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
 
 const MAX_PANEL_WIDTH: f32 = 330.;
 
+// A demuxer like jpeg_pipe identifies the format. Generic image2 and MOV
+// containers do not, so only name the encoding when the codec is all we know.
+fn photo_format(
+    loc: UiLocale,
+    file_format: &str,
+    codec: &str,
+) -> Option<(&'static str, &'static str)> {
+    let demuxer = file_format.trim().to_ascii_lowercase();
+    let name = match demuxer.strip_suffix("_pipe").unwrap_or(&demuxer) {
+        "jpeg" | "jpg" => "JPEG",
+        "png" => "PNG",
+        "apng" => "APNG",
+        "gif" => "GIF",
+        "webp" => "WebP",
+        "tiff" | "tif" => "TIFF",
+        "bmp" => "BMP",
+        "heic" => "HEIC",
+        "heif" => "HEIF",
+        "avif" => "AVIF",
+        _ => {
+            let encoding = match codec.trim().to_ascii_lowercase().as_str() {
+                "av1" | "alliance for open media av1" => "AV1",
+                "hevc" | "hevc (high efficiency video coding)" => "HEVC",
+                "mjpeg" | "motion jpeg" => "Motion JPEG",
+                "png" | "png (portable network graphics) image" => "PNG",
+                "webp" | "webp image" => "WebP",
+                _ => return None,
+            };
+            return Some((loc.pick("图像编码", "Image Codec"), encoding));
+        }
+    };
+    Some((loc.pick("格式", "Format"), name))
+}
+
+fn reduced_photo_preview((w, h): (i64, i64), (pw, ph): (i64, i64)) -> bool {
+    w > 0 && h > 0 && pw > 0 && ph > 0 && pw.max(ph) < w.max(h)
+}
+
+fn photo_resolution(w: i64, h: i64) -> String {
+    let mp = w as f64 * h as f64 / 1_000_000.;
+    if mp >= 1. {
+        format!("{w} × {h} · {mp:.1} MP")
+    } else {
+        format!("{w} × {h}")
+    }
+}
+
+fn photo_unit(value: String, unit: &str) -> String {
+    if let Some(number) = value.strip_suffix(unit)
+        && number.ends_with(|c: char| c.is_ascii_digit())
+    {
+        format!("{number} {unit}")
+    } else {
+        value
+    }
+}
+
 // EXIF uses colons for both the date and time. Leave nonstandard timestamps intact.
 fn photo_capture_date(date: String) -> String {
     if let Some(prefix) = date.as_bytes().get(..10)
@@ -40,9 +97,15 @@ fn photo_exif_rows(loc: UiLocale, exif: ExifSummary) -> Vec<(&'static str, Strin
         ),
         (loc.pick("相机", "Camera"), exif.camera),
         (loc.pick("镜头", "Lens"), exif.lens),
-        (loc.pick("焦距", "Focal Length"), exif.focal_length),
+        (
+            loc.pick("焦距", "Focal Length"),
+            exif.focal_length.map(|value| photo_unit(value, "mm")),
+        ),
         (loc.pick("光圈", "Aperture"), exif.aperture),
-        (loc.pick("快门速度", "Shutter Speed"), exif.exposure),
+        (
+            loc.pick("快门速度", "Shutter Speed"),
+            exif.exposure.map(|value| photo_unit(value, "s")),
+        ),
         ("ISO", exif.iso.map(|iso| iso.to_string())),
     ]
     .into_iter()
@@ -114,15 +177,26 @@ pub(super) fn render_info_overlay(
     if stats.file_size > 0 {
         rows.push((loc.pick("大小", "Size"), format_size(stats.file_size)));
     }
-    if !stats.file_format.is_empty() {
+    if is_photo {
+        if let Some((label, format)) = photo_format(loc, &stats.file_format, &stats.video_codec) {
+            rows.push((label, format.into()));
+        }
+    } else if !stats.file_format.is_empty() {
         rows.push((loc.pick("容器", "Container"), stats.file_format));
     }
-    let (w, h) = stats
-        .resolution
-        .filter(|&(w, h)| w > 0 && h > 0)
+    let photo_size = is_photo
+        .then(|| m.playback_view().display_size())
+        .filter(|&(w, h)| w > 0 && h > 0);
+    let (w, h) = photo_size
+        .or(stats.resolution.filter(|&(w, h)| w > 0 && h > 0))
         .unwrap_or_else(|| m.playback_view().display_size());
     if w > 0 && h > 0 && kind != Some(Kind::Audio) {
-        rows.push((loc.pick("分辨率", "Resolution"), format!("{w} × {h}")));
+        let resolution = if is_photo {
+            photo_resolution(w, h)
+        } else {
+            format!("{w} × {h}")
+        };
+        rows.push((loc.pick("分辨率", "Resolution"), resolution));
     }
     match kind {
         Some(Kind::Video) => {
@@ -201,6 +275,16 @@ pub(super) fn render_info_overlay(
             }
         }
         Some(Kind::Photo) => {
+            if reduced_photo_preview((w, h), m.playback_view().state().video_size) {
+                rows.push((
+                    loc.pick("显示", "Display"),
+                    loc.pick(
+                        "缩小预览 · 按原图尺寸缩放",
+                        "Reduced preview · Zoom uses original dimensions",
+                    )
+                    .into(),
+                ));
+            }
             if cached.is_some() {
                 rows.push((
                     loc.pick("色彩空间", "Color Space"),
@@ -253,6 +337,7 @@ pub(super) fn render_info_overlay(
     let upper_h = (video_h - top - 4.).max(80.);
     let max_h = (video_h - top - bottom_reserve - 12.).clamp(80., upper_h);
     let stacked = is_photo && stack_photo_details(panel_w, f32::from(t.text_sm));
+    let row_gap = if is_photo { 4. } else { 6. };
     let detail_row = |(key, value): (&'static str, String)| {
         let value = if is_photo {
             // Let GPUI wrap long filenames and metadata, including unbroken lens IDs.
@@ -268,7 +353,10 @@ pub(super) fn render_info_overlay(
             .flex()
             .when(stacked, |d| d.flex_col().gap(px(1.)))
             .when(!stacked, |d| {
-                d.items_baseline().justify_between().gap(px(12.))
+                d.when(is_photo, |d| d.items_start())
+                    .when(!is_photo, |d| d.items_baseline())
+                    .justify_between()
+                    .gap(px(12.))
             })
             .text_size(t.text_sm)
             .child(
@@ -317,7 +405,11 @@ pub(super) fn render_info_overlay(
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .child(panel_header(
-            super::strings::chrome::media_info_label(loc),
+            if is_photo {
+                loc.pick("照片详情", "Photo Details")
+            } else {
+                super::strings::chrome::media_info_label(loc)
+            },
             if is_photo && !stacked && m.image_geometry_ready() {
                 Some(m.photo_zoom_label(window.scale_factor() as f64).into())
             } else {
@@ -336,7 +428,7 @@ pub(super) fn render_info_overlay(
                 .flex()
                 .flex_col()
                 .child(
-                    vstack(6.)
+                    vstack(row_gap)
                         .w_full()
                         .flex_none()
                         .p(px(10.))
@@ -351,7 +443,7 @@ pub(super) fn render_info_overlay(
                         loc.pick("没有可用的 EXIF 信息", "No EXIF details available")
                     };
                     d.child(
-                        vstack(6.)
+                        vstack(row_gap)
                             .w_full()
                             .flex_none()
                             .p(px(10.))
@@ -387,8 +479,57 @@ pub(super) fn render_info_overlay(
 
 #[cfg(test)]
 mod tests {
-    use super::{photo_exif_rows, show_photo_filename, stack_photo_details};
+    use super::{
+        photo_exif_rows, photo_format, photo_resolution, show_photo_filename, stack_photo_details,
+    };
     use iris_core::{locale::UiLocale, photo::ExifSummary};
+
+    #[test]
+    fn photo_format_uses_specific_demuxers_and_never_infers_a_container_from_a_codec() {
+        for loc in [UiLocale::En, UiLocale::ZhHans] {
+            let fmt = loc.pick("格式", "Format");
+            let codec = loc.pick("图像编码", "Image Codec");
+            assert_eq!(
+                photo_format(loc, "jpeg_pipe", "Motion JPEG"),
+                Some((fmt, "JPEG"))
+            );
+            assert_eq!(photo_format(loc, "PNG_PIPE", ""), Some((fmt, "PNG")));
+            assert_eq!(photo_format(loc, "webp_pipe", ""), Some((fmt, "WebP")));
+            assert_eq!(photo_format(loc, "avif", "av1"), Some((fmt, "AVIF")));
+            assert_eq!(
+                photo_format(loc, "mov,mp4,m4a,3gp,3g2,mj2", "hevc"),
+                Some((codec, "HEVC"))
+            );
+            assert_eq!(
+                photo_format(loc, "image2", "Alliance for Open Media AV1"),
+                Some((codec, "AV1"))
+            );
+            assert_eq!(photo_format(loc, "image2", ""), None);
+            assert_eq!(photo_format(loc, "unknown_pipe", "unknown"), None);
+        }
+    }
+
+    #[test]
+    fn photo_preview_hint_requires_a_smaller_valid_long_edge_regardless_of_rotation() {
+        for original in [(400, 40_000), (40_000, 400)] {
+            assert!(super::reduced_photo_preview(original, (82, 8200)));
+            assert!(super::reduced_photo_preview(original, (8200, 82)));
+            assert!(!super::reduced_photo_preview(original, (400, 40_000)));
+            assert!(!super::reduced_photo_preview(original, (0, 100)));
+            assert!(!super::reduced_photo_preview((0, 40_000), (82, 8200)));
+        }
+    }
+
+    #[test]
+    fn photo_resolution_keeps_orientation_and_adds_pixel_count_for_large_images() {
+        assert_eq!(photo_resolution(3840, 2160), "3840 × 2160 · 8.3 MP");
+        assert_eq!(photo_resolution(6048, 8064), "6048 × 8064 · 48.8 MP");
+        assert_eq!(photo_resolution(256, 256), "256 × 256");
+        assert_eq!(
+            photo_resolution(100_000, 100_000),
+            "100000 × 100000 · 10000.0 MP"
+        );
+    }
 
     #[test]
     fn photo_exif_preserves_each_field_without_truncating_or_filling_missing_values() {
@@ -409,9 +550,9 @@ mod tests {
             assert_eq!(rows[0].0, loc.pick("拍摄时间", "Date Taken"));
             assert_eq!(rows[0].1, "2026-12-12 15:01:02");
             assert_eq!(rows[1].1, lens);
-            assert_eq!(rows[2].1, "1200mm");
+            assert_eq!(rows[2].1, "1200 mm");
             assert_eq!(rows[3].1, "f/11.0");
-            assert_eq!(rows[4].1, "1/32000s");
+            assert_eq!(rows[4].1, "1/32000 s");
             assert_eq!(rows[5], ("ISO", "102400".into()));
             assert!(photo_exif_rows(loc, ExifSummary::default()).is_empty());
         }

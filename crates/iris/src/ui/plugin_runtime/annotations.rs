@@ -1,12 +1,14 @@
 use super::super::{WindowShell, state::BuiltinDialog, views::model_listener};
 use crate::{
+    assets::Icon,
     theme::ThemeTokens,
-    ui::kit::{ellipsis_text, form::chip_button, hstack, tip, vstack},
+    ui::kit::{compact_icon_button, ellipsis_text, form::chip_button, ghost, hstack, tip, vstack},
 };
 use gpui::{
     App, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, MouseButton,
     ParentElement, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
+use iris_core::library::Kind;
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 use iris_core::player::Chapter;
@@ -46,6 +48,19 @@ const fn color_label_name(locale: UiLocale, color: ColorLabel) -> &'static str {
         ColorLabel::Purple => locale.pick("紫", "Purple"),
         ColorLabel::Gray => locale.pick("灰", "Gray"),
     }
+}
+
+// These colors identify stored labels, independently of the active theme.
+fn label_swatch(color: ColorLabel) -> gpui::Rgba {
+    gpui::rgb(match color {
+        ColorLabel::Red => 0xE75654,
+        ColorLabel::Orange => 0xEF913A,
+        ColorLabel::Yellow => 0xE7BE43,
+        ColorLabel::Green => 0x48B683,
+        ColorLabel::Blue => 0x528DEA,
+        ColorLabel::Purple => 0xA079D7,
+        ColorLabel::Gray => 0x94979E,
+    })
 }
 
 pub(in crate::ui) fn unique_quick_marker_id(
@@ -195,32 +210,86 @@ pub(in crate::ui) fn render_personal_annotations(
     let value = m.catalog().store().annotations(&uri).unwrap_or(&empty);
     let current_rating = value.rating;
     let current_color = value.color;
-    let marker_count = value.markers.len();
-    let has_chapters = !m.playback_view().state().chapters.is_empty();
+    let photo = m.playback_view().kind() == Some(Kind::Photo);
     let ratings = (0u8..=5).map(|rating| {
-        chip_button(
-            ("rating", rating as usize),
-            if rating == 0 {
-                loc.pick("清除", "Clear").into()
+        let id = ("rating", rating as usize);
+        let label = if rating == 0 && photo {
+            loc.pick("清除评分", "Clear rating").to_string()
+        } else if rating == 0 {
+            loc.pick("清除", "Clear").to_string()
+        } else {
+            format!("{rating}★")
+        };
+        let button = if photo {
+            let filled = rating > 0 && rating <= current_rating;
+            let glyph = if rating == 0 {
+                Icon::Close
+            } else if filled {
+                Icon::StarFill
             } else {
-                format!("{rating}★")
-            },
-            current_rating == rating,
-            t,
-        )
-        .on_click(model_listener(model, move |this, _, _, cx| {
+                Icon::Star
+            };
+            compact_icon_button(id, glyph, filled, true, t).tooltip(tip(label, None))
+        } else {
+            chip_button(id, label, current_rating == rating, t)
+        };
+        button.on_click(model_listener(model, move |this, _, _, cx| {
             this.native_annotation(Some(StoreAnnotationEdit::Rating { rating }), cx);
         }))
     });
     let colors = COLOR_LABELS.iter().copied().enumerate().map(|(i, color)| {
+        let id = ("color-label", i);
         let name = color_label_opt_name(loc, color);
-        chip_button(("color-label", i), name, current_color == color, t).on_click(model_listener(
-            model,
-            move |this, _, _, cx| {
-                this.native_annotation(Some(StoreAnnotationEdit::Color { color }), cx);
-            },
-        ))
+        let selected = current_color == color;
+        let button = if !photo {
+            chip_button(id, name, selected, t)
+        } else if let Some(color) = color {
+            ghost(id, selected, t)
+                .min_w(t.control_h_sm)
+                .h(t.control_h_sm)
+                .when(selected, |d| d.border_1().border_color(t.text))
+                .child(div().size(t.icon_sm).rounded_full().bg(label_swatch(color)))
+                .tooltip(tip(name, None))
+        } else {
+            compact_icon_button(id, Icon::Close, false, false, t)
+                .tooltip(tip(loc.pick("清除色标", "Clear color label"), None))
+        };
+        button.on_click(model_listener(model, move |this, _, _, cx| {
+            this.native_annotation(Some(StoreAnnotationEdit::Color { color }), cx);
+        }))
     });
+    if photo {
+        let row = |label: &'static str, buttons: gpui::Div| {
+            hstack(4.)
+                .w_full()
+                .justify_between()
+                .flex_wrap()
+                .child(
+                    div()
+                        .text_size(t.text_sm)
+                        .text_color(t.text_dim)
+                        .child(label),
+                )
+                .child(buttons)
+        };
+        let controls = || hstack(1.).max_w_full().flex_wrap();
+        return Some(
+            vstack(4.)
+                .w_full()
+                .flex_none()
+                .p(px(10.))
+                .border_t_1()
+                .border_color(t.line)
+                .child(row(
+                    loc.pick("评分", "Rating"),
+                    controls().children(ratings),
+                ))
+                .child(row(loc.pick("色标", "Color"), controls().children(colors)))
+                .into_any_element(),
+        );
+    }
+    let marker_count = value.markers.len();
+    let has_chapters = !m.playback_view().state().chapters.is_empty();
     let pages = marker_count.div_ceil(8).max(1);
     let page = m.plugin_ui.marker_page.min(pages - 1);
     let mut all_markers: Vec<TimeMarker> = value.markers.values().cloned().collect();
