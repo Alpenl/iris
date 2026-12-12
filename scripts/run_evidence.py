@@ -25,7 +25,18 @@ COMMANDS = {
     "photo-culling": "python3 -B scripts/test-photo-culling.py --bin <iris>",
     "photo-pipeline": "python3 -B scripts/test-photo-pipeline.py --bin <iris>",
     "photo-detail": "python3 -B scripts/test-photo-detail.py --bin <iris>",
+    "photo-animation": "python3 -B scripts/test-photo-animation.py --bin <iris>",
+    "photo-gallery": "python3 -B scripts/test-photo-gallery.py --bin <iris>",
+    "photo-transfer": "python3 -B scripts/test-photo-transfer.py --bin <iris> --allow-desktop",
     "photo-matrix": "python3 -B scripts/test-photo-matrix.py --bin <iris> --matrix <verified-matrix>",
+}
+PHOTO_INPUTS = {
+    "photo-pipeline": {"a.png", "b.png", "c.png", "replacement.png"},
+    "photo-detail": {"detail.png"},
+    "photo-culling": {"a.png", "b.png", "c.png", "d.png"},
+    "photo-animation": {"motion.gif", "motion.apng", "poster.png", "motion.webp", "still.png", "still.webp"},
+    "photo-gallery": {"cards.json"},
+    "photo-transfer": {"oriented.png", "second.png", "excluded.png", "existing.png"},
 }
 COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -85,7 +96,7 @@ def command_for(kind: str, system: str, mode: str | None = None, status: str | N
     if kind == "ignored-tests" and status == "skipped":
         return "python3 -B scripts/run-plugin-v2-ci.py"
     command = COMMANDS[kind]
-    if system == "windows" and kind in {"photo-pipeline", "photo-detail", "photo-matrix", "photo-mode"}:
+    if system == "windows" and kind in {"photo-pipeline", "photo-detail", "photo-matrix", "photo-mode", "photo-animation", "photo-gallery"}:
         command += " --allow-desktop-capture"
     return command + (" --release" if mode == "release" else "")
 
@@ -216,7 +227,7 @@ def _validate(record: dict, kind: str, result: object) -> None:
         started = record["started_at"]
         if (type(record["schema"]) is not int or record["schema"] != 1 or record["kind"] != kind
                 or status not in ("passed", "failed", "skipped")
-                or (mode != "debug" and not (kind in {"transport-receipt", "folder-skips", "photo-mode", "photo-culling", "photo-pipeline", "photo-matrix", "photo-detail"} and mode == "release"))
+                or (mode != "debug" and not (kind in {"transport-receipt", "folder-skips", "photo-mode", "photo-matrix", *PHOTO_INPUTS} and mode == "release"))
                 or record["command"] != command_for(kind, record["platform"], mode, status)
                 or not all(re.fullmatch(r"[a-z0-9_]+", record[key]) for key in ("platform", "arch"))
                 or (identity != (None, None) and not all(RUN_NUMBER.fullmatch(value) for value in identity))
@@ -254,15 +265,11 @@ def _validate(record: dict, kind: str, result: object) -> None:
             if ("manifest" not in fixtures or result["fixtures"] != fixtures
                     or result["executable_sha256"] != executable):
                 raise ValueError("photo matrix inputs do not match result")
-        elif kind in {"photo-pipeline", "photo-detail"}:
-            required = {"detail.png"} if kind == "photo-detail" else {"a.png", "b.png", "c.png", "replacement.png"}
+        elif kind in PHOTO_INPUTS:
+            required = PHOTO_INPUTS[kind]
             if (set(fixtures) != required or result["fixtures"] != fixtures
                     or result["executable_sha256"] != executable):
                 raise ValueError("photo inputs do not match result")
-        elif kind == "photo-culling":
-            if (set(fixtures) != {"a.png", "b.png", "c.png", "d.png"} or result["fixtures"] != fixtures
-                    or result["executable_sha256"] != executable):
-                raise ValueError("photo culling inputs do not match result")
         elif kind == "folder-skips":
             if (set(fixtures) != {"episode.mp4", "ffmpeg"} or result["fixtures"] != fixtures
                     or result["executable_sha256"] != executable

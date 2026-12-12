@@ -211,6 +211,8 @@ def photo_desktop(args) -> int:
     if not args.dry_run and not binary.is_file():
         raise ValueError("Build iris with --features iris/devtools before running desktop tests")
     suites = {"pipeline": [], "detail": [], "culling": []}
+    if args.collection:
+        suites.update({"animation": [], "gallery": [], "transfer": ["--allow-desktop"]})
     if args.mixed_media:
         suites["mode"] = []
     if args.matrix:
@@ -220,7 +222,7 @@ def photo_desktop(args) -> int:
         command = [*PYTHON, f"scripts/test-photo-{name}.py", "--bin", str(binary), *extra]
         if args.release:
             command.append("--release")
-        if windows and args.allow_desktop_capture and name != "culling":
+        if windows and args.allow_desktop_capture and name not in {"culling", "transfer"}:
             command.append("--allow-desktop-capture")
         _show(command)
         if not args.dry_run and subprocess.run(command, cwd=ROOT).returncode:
@@ -243,6 +245,7 @@ def main(argv=None) -> int:
     tests.add_argument("--dry-run", action="store_true")
     tests.add_argument("--workspace", action="store_true",
                        help="Use test executables from a locked workspace build, as in CI")
+    tests.add_argument("--collection", action="store_true", help="Include animation, gallery and isolated clipboard checks")
     tests.add_argument("--desktop", action="store_true", help="Photo windows, original-size pixels and culling")
     tests.add_argument("--matrix", type=Path, help="Also display a verified photo_matrix.py corpus")
     tests.add_argument("--mixed-media", action="store_true", help="Also test slideshows and mixed media with ffmpeg")
@@ -254,6 +257,7 @@ def main(argv=None) -> int:
     report.add_argument("--github-summary", action="store_true", help="Append Markdown to GITHUB_STEP_SUMMARY")
     report.add_argument("--require-plugins", action="store_true", help="Require the complete runtime and inventory pair")
     report.add_argument("--require-photo", action="store_true", help="Require a current, verified photo-mode result")
+    report.add_argument("--require-collection", action="store_true", help="Require animation, gallery and transfer checks")
     report.add_argument("--require-culling", action="store_true", help="Require a current photo-culling result")
     report.add_argument("--require-pipeline", action="store_true", help="Require a current native photo window result")
     report.add_argument("--require-detail", action="store_true", help="Require a centered 1:1 photo detail run")
@@ -284,7 +288,7 @@ def main(argv=None) -> int:
                 if args.scope != "photo" or args.workspace:
                     raise ValueError("--desktop requires test photo and cannot use --workspace")
                 return photo_desktop(args)
-            if args.mixed_media or args.matrix or args.release or args.allow_desktop_capture:
+            if args.collection or args.mixed_media or args.matrix or args.release or args.allow_desktop_capture:
                 raise ValueError("Desktop options require test photo --desktop")
             return focused_tests(args.scope, args.dry_run, args.workspace)
         if args.action == "report":
@@ -293,6 +297,7 @@ def main(argv=None) -> int:
                           require_plugins=args.require_plugins, require_photo=args.require_photo,
                           require_culling=args.require_culling, require_pipeline=args.require_pipeline,
                           require_matrix=args.require_matrix, require_detail=args.require_detail,
+                          require_collection=args.require_collection,
                           bundle=args.bundle, attachments=args.attach)
         if args.action == "verify-bundle":
             from acceptance_bundle import verify_bundle

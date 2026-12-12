@@ -29,7 +29,13 @@ PLAYBACK = runpy.run_path(str(ROOT / "scripts/test-plugin-v2-playback.py"))
 TRANSPORT = runpy.run_path(str(ROOT / "scripts/test-plugin-v2-transport.py"))
 PLUGINS = ("jit-smoke", "ignored-tests")
 MATRIX_RECORDS = (*PLUGINS, "adaptive-receipt", "transport-receipt", "ab-receipt")
-RECORDS = (*MATRIX_RECORDS, "folder-skips", "photo-mode", "photo-culling", "photo-pipeline", "photo-matrix", "photo-detail")
+COLLECTION = {
+    "photo-animation": "Looping, pause, resume, frame composition and returning to still photos.",
+    "photo-gallery": "Virtual rows, navigation, filtered selections and return from a full-size photo.",
+    "photo-transfer": "Oriented pixels, file references and exporting without overwriting existing files.",
+}
+RECORDS = (*MATRIX_RECORDS, "folder-skips", "photo-mode", "photo-culling", "photo-pipeline", "photo-matrix", "photo-detail",
+           *COLLECTION)
 ARCHIVES = ("plugin-v2-windows-jit-2026-11-24.json", "plugin-v2-windows-4k-transport-2026-11-25.json")
 
 # These are the reviewed observations, not a baseline count. Manual inventory rows
@@ -160,10 +166,15 @@ def _verify(target: Path, meta: dict, raw) -> dict:
     kind, fixtures = meta["kind"], meta["fixtures"]
     if kind == "ignored-tests":
         return _inventory(target, fixtures, raw)
-    if kind in ("jit-smoke", "folder-skips", "photo-mode", "photo-culling", "photo-pipeline", "photo-matrix", "photo-detail"):
+    if kind in ("jit-smoke", "folder-skips", "photo-mode", "photo-matrix", *evidence.PHOTO_INPUTS):
         binary = _profile(target, meta["build_mode"]) / ("iris.exe" if os.name == "nt" else "iris")
         if not _matches(binary, meta["executable_sha256"]):
             raise ValueError("host identity mismatch")
+    if kind in COLLECTION:
+        observed = raw["observations"]
+        suite = runpy.run_path(str(ROOT / f"scripts/test-{kind}.py"))
+        suite["verify_observations"](observed)
+        return {"summary": COLLECTION[kind], "observations": observed}
     if kind == "photo-detail":
         observed = raw["observations"]
         DETAIL["verify_observations"](observed)
@@ -447,7 +458,7 @@ def _check_destinations(data, output, bundle, summary, attachments):
 
 
 def report(output: Path | None, fmt: str | None, github_summary: bool, require_plugins: bool,
-           require_photo: bool = False, *, require_culling: bool = False,
+           require_photo: bool = False, *, require_culling: bool = False, require_collection: bool = False,
            require_pipeline: bool = False, require_matrix: bool = False, require_detail: bool = False,
            bundle: Path | None = None, attachments: list[Path] | None = None) -> int:
     attachments = attachments or []
@@ -488,5 +499,6 @@ def report(output: Path | None, fmt: str | None, github_summary: bool, require_p
     missing_pipeline = require_pipeline and records["photo-pipeline"]["status"] != "passed"
     missing_matrix = require_matrix and records["photo-matrix"]["status"] != "passed"
     missing_detail = require_detail and records["photo-detail"]["status"] != "passed"
-    return int(failed or missing_plugins or missing_photo or missing_culling or missing_pipeline
+    missing_collection = require_collection and any(records[k]["status"] != "passed" for k in COLLECTION)
+    return int(failed or missing_plugins or missing_collection or missing_photo or missing_culling or missing_pipeline
                or missing_matrix or missing_detail)
