@@ -212,27 +212,12 @@ fn official_webdav_wasm_requires_host_consent_and_preserves_sources_across_reope
     ));
     drop((two, three, four, fifth));
 
-    wait(|| {
-        let ready = one.is_ready("iris.webdav");
-        check_errors(&one.poll().notices);
-        for plugin in one.list() {
-            assert!(
-                !matches!(plugin.status, PluginStatus::Failed(_)),
-                "official load status: {:?}",
-                plugin.status
-            );
-        }
-        ready
-            && one
-                .list()
-                .iter()
-                .any(|p| p.id == "iris.webdav" && p.status == PluginStatus::Ready)
-    });
+    let id = webdav_config::open_add_dialog(&mut one);
     check_errors(
         &one.send_to(
             "iris.webdav",
             HostEvent::ModalSubmit {
-                id: "webdav.add".into(),
+                id,
                 values: BTreeMap::from([
                     ("name".into(), "Fixture NAS".into()),
                     ("endpoint".into(), format!("{}/dav/", server.origin)),
