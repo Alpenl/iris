@@ -65,6 +65,29 @@ pub(crate) const fn reveal_in_file_manager_label(locale: UiLocale) -> &'static s
     }
 }
 
+fn interactive_startup(test: bool, has: impl Fn(&str) -> bool) -> bool {
+    if test || has("CI") || has("IRIS_HEADLESS") || has("SSH_CONNECTION") {
+        return false;
+    }
+    #[cfg(any(test, debug_assertions, feature = "devtools"))]
+    if has("IRIS_CONTROL") && has("IRIS_TEST_VAULT") && has("IRIS_SETTINGS") {
+        return false;
+    }
+    true
+}
+
+/// A double-click launch has no visible stderr and GPUI is not yet initialized.
+/// Only pass the fixed localized message, never a path or an OS error.
+pub(crate) fn show_profile_error(message: &'static str) {
+    if !interactive_startup(cfg!(test), |key| std::env::var_os(key).is_some()) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    macos::show_profile_error(message);
+    #[cfg(target_os = "windows")]
+    windows::show_profile_error(message);
+}
+
 /// Clears only Iris's own OS-level recent documents / taskbar Jump List entries.
 ///
 /// - Windows: clears Iris's Automatic & Custom Jump List destinations scoped to the current
@@ -425,6 +448,23 @@ mod tests {
         ComInitAction, classify_com_init_hr, decode_remote_thumbnail, macos_cocoa_frame,
         render_image_from_bgra, step_sleep_preventer_refcount, win32_outer_rect_for_client,
     };
+
+    #[test]
+    fn profile_error_dialog_is_only_for_interactive_launches() {
+        assert!(!super::interactive_startup(true, |_| false));
+        let interactive =
+            |vars: &[&str]| super::interactive_startup(false, |key| vars.contains(&key));
+        assert!(interactive(&[]));
+        assert!(interactive(&["IRIS_SETTINGS"]));
+        assert!(!interactive(&["CI"]));
+        assert!(!interactive(&["IRIS_HEADLESS"]));
+        assert!(!interactive(&["SSH_CONNECTION"]));
+        assert!(!interactive(&[
+            "IRIS_CONTROL",
+            "IRIS_TEST_VAULT",
+            "IRIS_SETTINGS"
+        ]));
+    }
 
     #[test]
     fn com_init_hresult_classification_preserves_existing_apartment_refcount() {

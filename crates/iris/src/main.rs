@@ -233,6 +233,7 @@ fn run(initial: Vec<PathBuf>, cli_locale: UiLocale) -> ExitCode {
                 "Iris could not safely load your profile. Close other Iris instances and try again. If the problem persists, keep the profile directory and recovery record intact.",
             );
             let _ = writeln!(io::stderr(), "Iris: {message}");
+            platform::show_profile_error(message);
             logging::shutdown();
             return ExitCode::FAILURE;
         }

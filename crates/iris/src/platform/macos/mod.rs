@@ -23,6 +23,32 @@ pub(super) use imageio::decode_thumbnail_imageio;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub(crate) use imageio::snapshot_window;
 
+pub(super) fn show_profile_error(message: &str) {
+    // SAFETY: AppKit runs on the main thread. The alert owns its strings
+    // through the synchronous modal loop, before GPUI has created a window.
+    objc::rc::autoreleasepool(|| unsafe {
+        let main: BOOL = msg_send![class!(NSThread), isMainThread];
+        if main == NO {
+            return;
+        }
+        let app: id = msg_send![class!(NSApplication), sharedApplication];
+        let screen: id = msg_send![class!(NSScreen), mainScreen];
+        if app == nil || screen == nil {
+            return;
+        }
+        let alert: id = msg_send![class!(NSAlert), new];
+        let title = NSString::alloc(nil).init_str("Iris");
+        let detail = NSString::alloc(nil).init_str(message);
+        let _: () = msg_send![alert, setMessageText: title];
+        let _: () = msg_send![alert, setInformativeText: detail];
+        let _: () = msg_send![app, activateIgnoringOtherApps: YES];
+        let _: isize = msg_send![alert, runModal];
+        let _: () = msg_send![detail, release];
+        let _: () = msg_send![title, release];
+        let _: () = msg_send![alert, release];
+    });
+}
+
 pub(super) fn system_locale_tag() -> Option<String> {
     unsafe {
         let pool: id = msg_send![class!(NSAutoreleasePool), new];
