@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import struct
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -175,6 +176,18 @@ class BundleTests(unittest.TestCase):
             with self.subTest(ext=ext, size=len(raw)), self.assertRaises(ValueError):
                 bundle.write_bundle(self.output, report(), [self.file("sample." + ext, raw)])
         self.assertFalse(self.output.exists())
+
+    def test_windows_handle_identity_is_checked_independently_of_path_identity(self):
+        path = self.file("sample.png", png())
+        info = path.stat()
+        attrs = {key: getattr(info, key) for key in ("st_mode", "st_size", "st_nlink", "st_dev",
+                                                    "st_mtime_ns", "st_ctime_ns")}
+        first = SimpleNamespace(st_ino=info.st_ino + 1, **attrs)
+        changed = SimpleNamespace(st_ino=info.st_ino + 2, **attrs)
+        with patch.object(os, "name", "nt"), patch.object(os, "fstat", side_effect=[first, first, first, changed]):
+            self.assertEqual(bundle._read(path, bundle.FILE_LIMIT), png())
+            with self.assertRaisesRegex(ValueError, "changed"):
+                bundle._read(path, bundle.FILE_LIMIT)
 
     def test_input_limits_links_and_directories_do_not_trigger_recursive_reads(self):
         screenshot = self.file("view.png", png())

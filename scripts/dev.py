@@ -194,12 +194,19 @@ def main(argv=None) -> int:
     tests = commands.add_parser("test", help="Run focused, non-empty Rust test groups")
     tests.add_argument("scope", choices=TEST_GROUPS)
     tests.add_argument("--dry-run", action="store_true")
-    report = commands.add_parser("report", help="Validate available evidence and summarize remaining acceptance work")
+    report = commands.add_parser("report", allow_abbrev=False, help="Validate available evidence and summarize remaining acceptance work")
     report.add_argument("--format", choices=["markdown", "json"])
     report.add_argument("--output", type=Path, help="Write to this file (default stdout)")
     report.add_argument("--github-summary", action="store_true", help="Append Markdown to GITHUB_STEP_SUMMARY")
     report.add_argument("--require-plugins", action="store_true", help="Require the complete runtime and inventory pair")
     report.add_argument("--require-photo", action="store_true", help="Require a current, verified photo-mode result")
+    report.add_argument("--require-culling", action="store_true", help="Require a current photo-culling result")
+    report.add_argument("--bundle", type=Path, metavar="OUT.zip", help="Create a new offline evidence ZIP")
+    report.add_argument("--attach", type=Path, action="extend", nargs="+", default=[], metavar="FILE",
+                        help="Add explicit JSON receipts or synthetic PNG/JPEG screenshots to --bundle. "
+                             "Pixels remain visible. Attach benchmark baseline before candidate.")
+    verify = commands.add_parser("verify-bundle", help="Check offline ZIP integrity without running tests")
+    verify.add_argument("path", type=Path)
     bench = commands.add_parser("bench", help="Measure a built application on isolated photo fixtures")
     bench.add_argument("suite", choices=["photo"])
     bench.add_argument("options", nargs=argparse.REMAINDER, help="Options for bench_photo.py bench")
@@ -220,7 +227,14 @@ def main(argv=None) -> int:
         if args.action == "report":
             from acceptance_report import report
             return report(args.output, args.format, args.github_summary,
-                          require_plugins=args.require_plugins, require_photo=args.require_photo)
+                          require_plugins=args.require_plugins, require_photo=args.require_photo,
+                          require_culling=args.require_culling, bundle=args.bundle, attachments=args.attach)
+        if args.action == "verify-bundle":
+            from acceptance_bundle import verify_bundle
+            data = verify_bundle(args.path)
+            print(f"Bundle integrity verified (records={len(data['records'])}, "
+                  f"attachments={len(data['attachments'])}). See index.html for acceptance results.")
+            return 0
         if args.action == "bench":
             return subprocess.run([*PYTHON, "scripts/bench_photo.py", "bench", *args.options],
                                   cwd=ROOT).returncode

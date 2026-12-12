@@ -15,6 +15,7 @@ from unittest.mock import Mock, call, patch
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
+import acceptance_bundle as bundle  # noqa: E402
 import acceptance_report as report  # noqa: E402
 import dev  # noqa: E402
 import run_evidence as evidence  # noqa: E402
@@ -406,7 +407,7 @@ class Reports(unittest.TestCase):
         data = report.collect(self.target)
         self.assertEqual(set(data["records"]),
                          {"jit-smoke", "ignored-tests", "adaptive-receipt", "transport-receipt",
-                          "ab-receipt", "folder-skips", "photo-mode"})
+                          "ab-receipt", "folder-skips", "photo-mode", "photo-culling"})
         self.assertEqual(set(data["matrix"]), {f"A{i:02d}" for i in range(1, 16)} | {f"L-{i:02d}" for i in range(1, 10)})
         self.assertEqual({row["status"] for row in data["matrix"].values()}, {"not_run"})
         self.assertIn("1.25", data["matrix"]["L-04"]["title"])
@@ -651,6 +652,138 @@ class Reports(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt), evidence.record_run(SCRIPTS.parent, {kind: path}):
             raise KeyboardInterrupt
         self.assertEqual(report.collect(self.target)["records"][kind]["status"], "failed")
+
+
+class CullingAndBundle(unittest.TestCase):
+    """Replay the producer's receipt format in a real, isolated Git checkout without opening a window."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "GITHUB_", "CARGO_TARGET_DIR"))}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        self.enterContext(patch.object(report, "ROOT", self.root))
+        self.out = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.err = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
+        (self.root / ".gitignore").write_text("/target\n")
+        (self.root / "docs").mkdir()
+        for name in ("Cargo.toml", "docs/TESTING.md", "docs/PLUGIN_V2_ARCHITECTURE.md"):
+            shutil.copyfile(SCRIPTS.parent / name, self.root / name)
+        for args in (("init", "-q"), ("add", "."),
+                     ("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "sample")):
+            subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True)
+        self.target = self.root / "target"
+        self.path = self.target / "v2-contracts/photo-culling.json"
+        self.sidecar = evidence.evidence_path(self.path)
+        self.binary = self.target / "release" / ("iris.exe" if os.name == "nt" else "iris")
+        self.binary.parent.mkdir(parents=True)
+        self.binary.write_bytes(b"release test host")
+        self.zip = self.target / "results.zip"
+        self.output = self.target / "report.json"
+        self.summary = self.target / "step.md"
+        os.environ["GITHUB_STEP_SUMMARY"] = str(self.summary)
+
+    def publish(self):
+        observed = {
+            "counts": [4, 2, 1, 2, 1, 4, 3, 2, 1, 0, 1, 0, 4, 2, 1],
+            "ratings": [4, 0, 4, 2, 2, 2],
+            "labels": ["blue", "green", "blue", "green"],
+            "opened": ["a.png", "b.png", "a.png"],
+            "private_controls": None, "windows": 2,
+        }
+        report.CULLING["verify_observations"](observed)
+        write_card = report.CULLING["UI"]["ui"]["write_synthetic_test_png"]
+        with evidence.record_run(self.root, {"photo-culling": self.path}, "release") as run:
+            cards = [write_card(self.target / f"{name}.png", 480 + 40 * i, 360) for i, name in enumerate("abcd")]
+            fixtures = {p.name: run.watch(p) for p in cards}
+            host = run.watch(self.binary)
+            raw = dict(observations=observed, fixtures=fixtures, executable_sha256=host)
+            run.passed("photo-culling", raw, host, fixtures)
+
+    def test_real_receipt_and_synthetic_cards_round_trip_without_plugin_or_photo_mode_credit(self):
+        self.assertEqual(dev.main(["report", "--require-culling"]), 1)
+        self.publish()
+        args = ["report", "--bundle", str(self.zip), "--attach", str(self.target / "a.png"),
+                str(self.target / "b.png"), "--attach", str(self.sidecar), "--require-culling",
+                "--github-summary", "--output", str(self.output)]
+        self.assertEqual(dev.main(args), 0, self.err.getvalue())
+        data = json.loads(self.output.read_bytes())
+        row = data["records"]["photo-culling"]
+        self.assertEqual(row["status"], "passed")
+        self.assertEqual(row["observations"]["windows"], 2)
+        self.assertEqual(row["executable_sha256"], evidence.file_sha256(self.binary))
+        self.assertEqual(row["build_mode"], "release")
+        self.assertIn("--release", row["command"])
+        self.assertIn("photo-culling", self.summary.read_text(encoding="utf-8"))
+        self.assertEqual({m["status"] for m in data["matrix"].values()}, {"not_run"})
+        self.assertEqual(dev.main(["report", "--require-culling", "--require-photo"]), 1)
+        self.assertEqual(dev.main(["report", "--require-photo"]), 1)
+        (self.root / "untracked").write_bytes(b"dirty")
+        self.assertEqual(dev.main(["report", "--require-culling"]), 1)
+        self.assertEqual(dev.main(["verify-bundle", str(self.zip)]), 0)
+        verified = bundle.verify_bundle(self.zip)
+        self.assertEqual(verified["records"]["photo-culling"]["status"], "passed")
+        self.assertEqual([a["kind"] for a in verified["attachments"]], ["screenshot", "screenshot", "unverified"])
+        self.zip.write_bytes(self.zip.read_bytes()[:-1])
+        self.assertEqual(dev.main(["verify-bundle", str(self.zip)]), 1)
+
+    def test_invalid_observations_cannot_be_resealed_and_failure_survives_export(self):
+        self.publish()
+        original = self.path.read_bytes()
+        meta = json.loads(self.sidecar.read_bytes())
+        for changes in ({"windows": 2.0}, {"ratings": [4, False, 4, 2, 2, 2]},
+                        {"private_controls": {}}, {"opened": ["b.png", "a.png", "b.png"]}):
+            raw = json.loads(original)
+            raw["observations"].update(changes)
+            meta["result_sha256"] = evidence.write_json(self.path, raw)
+            evidence.write_json(self.sidecar, meta)
+            self.assertEqual(report.collect(self.target)["records"]["photo-culling"]["status"], "invalid")
+        self.publish()
+        self.binary.write_bytes(b"substituted")
+        self.assertEqual(dev.main(["report", "--bundle", str(self.zip), "--require-culling"]), 1)
+        self.assertEqual(dev.main(["verify-bundle", str(self.zip)]), 0)
+        self.assertEqual(bundle.verify_bundle(self.zip)["records"]["photo-culling"]["status"], "invalid")
+        self.publish()
+        self.sidecar.unlink()
+        self.assertEqual(dev.main(["report", "--require-culling"]), 1)
+
+    def test_report_collisions_and_existing_archives_never_modify_inputs_or_other_outputs(self):
+        self.publish()
+        self.summary.write_bytes(b"earlier step")
+        self.output.write_bytes(b"earlier report")
+        attached = self.target / "extra.json"
+        attached.write_bytes(b'{"status":"failed"}')
+        old = self.target / "existing.zip"
+        old.write_bytes(b"earlier evidence")
+        snapshot = {p: p.read_bytes() for p in (self.path, self.sidecar, self.binary, attached, old,
+                                                 self.output, self.summary)}
+        data = report.collect(self.target)
+        with patch.object(report, "collect", return_value=data):
+            for output, archive, summary in [
+                (attached, self.zip, self.summary), (self.output, self.zip, attached),
+                (self.output, self.zip, self.output), (self.zip, self.zip, self.summary),
+                (self.output, self.zip, self.zip), (self.output, old, self.summary),
+                (self.output, self.zip, None), (self.output, self.zip, self.sidecar),
+                (self.path, self.zip, self.summary), (self.binary, self.zip, self.summary),
+                (self.sidecar, self.zip, self.summary),
+            ]:
+                with self.subTest(output=output.name, archive=archive.name, summary=summary):
+                    os.environ["GITHUB_STEP_SUMMARY"] = str(summary) if summary else ""
+                    self.assertEqual(dev.main(["report", "--output", str(output), "--github-summary",
+                                               "--attach", str(attached), "--bundle", str(archive)]), 1)
+                    self.assertEqual({p: p.read_bytes() for p in snapshot}, snapshot)
+                    self.assertFalse(self.zip.exists())
+            self.assertEqual(dev.main(["report", "--attach", str(attached)]), 1)
+            os.environ["GITHUB_STEP_SUMMARY"] = str(self.summary)
+            self.assertEqual(dev.main(["report", "--output", str(self.summary), "--bundle", str(self.zip)]), 1)
+            self.assertEqual(dev.main(["report", "--output", str(self.output), "--bundle", str(self.zip),
+                                       "--attach", str(self.binary)]), 1)
+            alias = self.target / "also.json"
+            os.link(self.path, alias)
+            os.environ["GITHUB_STEP_SUMMARY"] = str(alias)
+            self.assertEqual(dev.main(["report", "--github-summary", "--bundle", str(self.zip)]), 1)
+            self.assertFalse(self.zip.exists())
+            self.assertEqual({p: p.read_bytes() for p in snapshot}, snapshot)
 
 
 if __name__ == "__main__":

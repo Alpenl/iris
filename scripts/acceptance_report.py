@@ -6,9 +6,11 @@ import os
 from pathlib import Path
 import re
 import runpy
+import sys
 import tempfile
 import tomllib
 
+from acceptance_bundle import write_bundle
 import run_evidence as evidence
 from media_receipts import measurement
 from rust_tests import PLUGIN_SUITES
@@ -19,11 +21,12 @@ CI = runpy.run_path(str(ROOT / "scripts/run-plugin-v2-ci.py"))
 AB = runpy.run_path(str(ROOT / "scripts/test-ab-playback.py"))
 FOLDER = runpy.run_path(str(ROOT / "scripts/test-folder-skips.py"))
 PHOTOS = runpy.run_path(str(ROOT / "scripts/test-photo-mode.py"))
+CULLING = runpy.run_path(str(ROOT / "scripts/test-photo-culling.py"))
 PLAYBACK = runpy.run_path(str(ROOT / "scripts/test-plugin-v2-playback.py"))
 TRANSPORT = runpy.run_path(str(ROOT / "scripts/test-plugin-v2-transport.py"))
 PLUGINS = ("jit-smoke", "ignored-tests")
 MATRIX_RECORDS = (*PLUGINS, "adaptive-receipt", "transport-receipt", "ab-receipt")
-RECORDS = (*MATRIX_RECORDS, "folder-skips", "photo-mode")
+RECORDS = (*MATRIX_RECORDS, "folder-skips", "photo-mode", "photo-culling")
 ARCHIVES = ("plugin-v2-windows-jit-2026-11-24.json", "plugin-v2-windows-4k-transport-2026-11-25.json")
 
 # These are the reviewed observations, not a baseline count. Manual inventory rows
@@ -154,10 +157,18 @@ def _verify(target: Path, meta: dict, raw) -> dict:
     kind, fixtures = meta["kind"], meta["fixtures"]
     if kind == "ignored-tests":
         return _inventory(target, fixtures, raw)
-    if kind in ("jit-smoke", "folder-skips", "photo-mode"):
+    if kind in ("jit-smoke", "folder-skips", "photo-mode", "photo-culling"):
         binary = _profile(target, meta["build_mode"]) / ("iris.exe" if os.name == "nt" else "iris")
         if not _matches(binary, meta["executable_sha256"]):
             raise ValueError("host identity mismatch")
+    if kind == "photo-culling":
+        observed = raw["observations"]
+        CULLING["verify_observations"](observed)
+        if type(observed["windows"]) is not int:
+            raise ValueError("invalid photo window count")
+        return {"summary": "Photo rating and colour filters, auto-advance, undo and redo, "
+                           "two-window conflicts and private mode verified.",
+                "observations": observed}
     if kind == "photo-mode":
         observed = raw["observations"]
         PHOTOS["verify_observations"](observed)
@@ -375,32 +386,74 @@ def markdown(data: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _check_destinations(data, output, bundle, summary, attachments):
+    """Validate all output names together, before publishing or appending anything."""
+    if not (output or bundle or summary):
+        return
+    sources = [ROOT / row["path"] for row in [*data["records"].values(), *data["history"]]]
+    sources += list(map(evidence.evidence_path, sources))
+    if summary is None and os.environ.get("GITHUB_STEP_SUMMARY"):
+        sources.append(Path(os.environ["GITHUB_STEP_SUMMARY"]))
+    for mode in ("debug", "release"):
+        profile = _profile(ROOT / "target", mode)
+        sources.append(profile / ("iris.exe" if os.name == "nt" else "iris"))
+
+    def key(path):
+        try:
+            resolved = path.resolve()
+        except RuntimeError as error:
+            raise ValueError("Unable to resolve an output path") from error
+        return Path(str(resolved).casefold()) if sys.platform == "darwin" else resolved
+
+    reserved = {key(path) for path in (*sources, *attachments)}
+    for path in (output, bundle, summary):
+        if path is None:
+            continue
+        if (path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1))
+                or any(p.exists() and not p.is_dir() for p in path.parents)):
+            raise ValueError("Report destinations must be private regular files")
+        location = key(path)
+        if any(location.is_relative_to(other) or other.is_relative_to(location) for other in reserved):
+            raise ValueError("Report outputs must be distinct from evidence, attachments and each other")
+        reserved.add(location)
+
+
 def report(output: Path | None, fmt: str | None, github_summary: bool, require_plugins: bool,
-           require_photo: bool = False) -> int:
+           require_photo: bool = False, *, require_culling: bool = False,
+           bundle: Path | None = None, attachments: list[Path] | None = None) -> int:
+    attachments = attachments or []
+    if attachments and bundle is None:
+        raise ValueError("--attach requires --bundle")
+    summary = None
+    if github_summary:
+        path = os.environ.get("GITHUB_STEP_SUMMARY")
+        if not path:
+            raise ValueError("GITHUB_STEP_SUMMARY is unset")
+        summary = Path(path)
+        if not summary.parent.is_dir():
+            raise ValueError("GITHUB_STEP_SUMMARY directory is missing")
     data = collect(ROOT / "target")
+    _check_destinations(data, output, bundle, summary, attachments)
     md = markdown(data)
     if fmt is None:
         fmt = "json" if output and output.suffix == ".json" else "markdown"
     text = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n" if fmt == "json" else md
+    if bundle is not None:
+        write_bundle(bundle, data, attachments)
     if output is None:
         print(text, end="")
     else:
-        inputs = [ROOT / row["path"] for row in [*data["records"].values(), *data["history"]]]
-        if output.is_symlink() or output.resolve() in {p.resolve() for p in inputs + list(map(evidence.evidence_path, inputs))}:
-            raise ValueError("Refusing to overwrite evidence")
         output.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
             staged = Path(tmp) / "report"
             staged.write_text(text, encoding="utf-8", newline="\n")
             staged.replace(output)
-    if github_summary:
-        path = os.environ.get("GITHUB_STEP_SUMMARY")
-        if not path:
-            raise ValueError("GITHUB_STEP_SUMMARY is unset")
-        with open(path, "a", encoding="utf-8", newline="\n") as stream:
+    if summary is not None:
+        with summary.open("a", encoding="utf-8", newline="\n") as stream:
             stream.write(md)
     records = data["records"]
     failed = any(row["status"] in ("failed", "invalid") for row in records.values())
     missing_plugins = require_plugins and any(records[name]["status"] != "passed" for name in PLUGINS)
     missing_photo = require_photo and records["photo-mode"]["status"] != "passed"
-    return int(failed or missing_plugins or missing_photo)
+    missing_culling = require_culling and records["photo-culling"]["status"] != "passed"
+    return int(failed or missing_plugins or missing_photo or missing_culling)
