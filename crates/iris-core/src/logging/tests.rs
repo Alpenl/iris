@@ -1,6 +1,6 @@
 use super::event::EventBus;
 use super::redact::redact_url;
-use super::writer::{RotatingFile, backup_path};
+use super::writer::{LogWriteStatus, RotatingFile, backup_path};
 use super::{
     EVENT_SCHEMA_VERSION, EventLevel, TelemetryEvent, TelemetrySink, format_log_line, redact_json,
     redact_text, register_sensitive_keys, should_flush_level, url_host,
@@ -36,7 +36,8 @@ fn rotating_file_rotates_on_size_limit_and_bounds_backups() {
     let path = dir.join("iris.log");
     {
         let first = RotatingFile::open(path.clone(), 1024, 3).unwrap();
-        first.write_bytes(&vec![b'a'; 1024], true).unwrap();
+        first.write_bytes(&[b'a'; 1024], true);
+        assert_eq!(first.status(), LogWriteStatus::default());
     }
     // Reopening a file already at max_bytes rotates it into iris.1.log.
     let second = RotatingFile::open(path.clone(), 1024, 3).unwrap();
@@ -44,13 +45,63 @@ fn rotating_file_rotates_on_size_limit_and_bounds_backups() {
     // Write enough chunks to trigger multiple mid-session rotations.
     let block = vec![b'x'; 600];
     for _ in 0..8 {
-        second.write_bytes(&block, true).unwrap();
+        second.write_bytes(&block, true);
+        assert_eq!(second.status(), LogWriteStatus::default());
     }
     assert!(path.exists());
     assert!(backup_path(&path, 1).exists());
     assert!(backup_path(&path, 2).exists());
     assert!(backup_path(&path, 3).exists());
     assert!(!backup_path(&path, 4).exists());
+}
+
+#[test]
+fn failed_writes_and_reopens_are_counted_until_a_real_write_recovers() {
+    let dir = TestDir::new("log-write-recovery");
+    let path = dir.join("iris.log");
+    let saved = dir.join("saved.log");
+    let writer = RotatingFile::open(path.clone(), 1024, 1).unwrap();
+    writer.write_bytes(&[b'a'; 600], true);
+
+    writer.reopen_read_only();
+    writer.write_bytes(b"failed", true);
+    writer.flush();
+    writer.write_bytes(&[], true);
+    assert_eq!(
+        writer.status(),
+        LogWriteStatus {
+            failures: 1,
+            last_write_failed: true
+        }
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), &[b'a'; 600]);
+
+    // A directory in place of the file prevents the retry from opening it.
+    std::fs::rename(&path, &saved).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    writer.write_bytes(b"still failing", false);
+    assert_eq!(
+        writer.status(),
+        LogWriteStatus {
+            failures: 2,
+            last_write_failed: true
+        }
+    );
+
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(saved, &path).unwrap();
+    writer.write_bytes(b"back", false);
+    let recovered = LogWriteStatus {
+        failures: 2,
+        last_write_failed: false,
+    };
+    assert_eq!(writer.status(), recovered);
+    writer.write_bytes(&[b'b'; 600], true);
+    assert_eq!(writer.status(), recovered);
+    let backup = std::fs::read(backup_path(&path, 1)).unwrap();
+    assert_eq!(&backup[..600], &[b'a'; 600]);
+    assert_eq!(&backup[600..], b"back");
+    assert_eq!(std::fs::read(&path).unwrap(), &[b'b'; 600]);
 }
 
 #[test]
@@ -234,15 +285,15 @@ fn redaction_covers_ipv6_urls_delimited_userinfo_escaped_json_and_hyphen_undersc
     assert_eq!(json_obj["host"], "api.example");
 }
 
+struct MemorySink(Mutex<Vec<TelemetryEvent>>);
+impl TelemetrySink for MemorySink {
+    fn record(&self, event: &TelemetryEvent) {
+        self.0.lock().unwrap().push(event.clone());
+    }
+}
+
 #[test]
 fn structured_event_bus_writes_valid_redacted_jsonl_and_notifies_custom_sinks() {
-    struct MemorySink(Mutex<Vec<TelemetryEvent>>);
-    impl TelemetrySink for MemorySink {
-        fn record(&self, event: &TelemetryEvent) {
-            self.0.lock().unwrap().push(event.clone());
-        }
-    }
-
     let dir = TestDir::new("log-jsonl");
     let events_path = dir.join("events.jsonl");
     let rotating = Arc::new(RotatingFile::open(events_path.clone(), 4096, 2).unwrap());
@@ -290,6 +341,55 @@ fn structured_event_bus_writes_valid_redacted_jsonl_and_notifies_custom_sinks() 
     assert!(!lines[0].to_string().contains("auth_key=leak"));
     assert_eq!(lines[1]["level"], "warn");
     assert_eq!(lines[1]["fields"]["to"], "no");
+}
+
+#[test]
+fn jsonl_failure_keeps_redacted_sink_delivery_and_never_replays_failed_events() {
+    let dir = TestDir::new("log-jsonl-write-recovery");
+    let path = dir.join("events.jsonl");
+    let file = Arc::new(RotatingFile::open(path.clone(), 4096, 1).unwrap());
+    let bus = EventBus::new();
+    assert_eq!(bus.file_status(), None);
+    bus.set_jsonl_file(file.clone());
+    let mem = Arc::new(MemorySink(Mutex::new(Vec::new())));
+    bus.register_sink(mem.clone());
+    assert_eq!(bus.file_status(), Some(LogWriteStatus::default()));
+
+    file.reopen_read_only();
+    let fields = json!({ "token": "secret-value", "url": "https://example.org/?key=secret-value" });
+    let failed = bus.emit(EventLevel::Error, "test", "first", fields.clone());
+    bus.flush();
+    assert_eq!(
+        bus.file_status(),
+        Some(LogWriteStatus {
+            failures: 1,
+            last_write_failed: true
+        })
+    );
+    assert!(std::fs::read(&path).unwrap().is_empty());
+    assert_eq!(failed.fields["token"], "<redacted>");
+    assert_eq!(mem.0.lock().unwrap().len(), 1);
+
+    let recovered = bus.emit(EventLevel::Info, "test", "second", fields);
+    bus.flush();
+    assert_eq!(
+        bus.file_status(),
+        Some(LogWriteStatus {
+            failures: 1,
+            last_write_failed: false
+        })
+    );
+    let captured = mem.0.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0].seq, failed.seq);
+    assert_eq!(captured[1].seq, recovered.seq);
+    assert!(
+        !serde_json::to_string(&*captured)
+            .unwrap()
+            .contains("secret-value")
+    );
+    let written: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(written, serde_json::to_value(recovered).unwrap());
 }
 
 #[test]
@@ -380,9 +480,10 @@ fn failed_log_rotation_appends_instead_of_truncating_active_log() {
     std::fs::write(first_backup.join("blocker"), b"keep").unwrap();
 
     let writer = RotatingFile::open(path.clone(), 1024, 1).unwrap();
-    writer.write_bytes(&vec![b'a'; 900], true).unwrap();
+    writer.write_bytes(&[b'a'; 900], true);
     // Crossing max_bytes fails to rename over the non-empty backup dir and must append rather than truncate.
-    writer.write_bytes(&vec![b'b'; 300], true).unwrap();
+    writer.write_bytes(&[b'b'; 300], true);
+    assert_eq!(writer.status(), LogWriteStatus::default());
 
     let content = std::fs::read(&path).unwrap();
     assert_eq!(content.len(), 1200);

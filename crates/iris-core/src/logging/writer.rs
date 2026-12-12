@@ -8,6 +8,14 @@ use std::sync::Mutex;
 pub(super) const DEFAULT_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 pub(super) const DEFAULT_MAX_BACKUPS: usize = 5;
 
+/// File output for the current process. Counts failed operations, never their
+/// contents or I/O error text. A later success does not recover dropped entries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LogWriteStatus {
+    pub failures: u64,
+    pub last_write_failed: bool,
+}
+
 struct RotatingState {
     file: Option<File>,
     written: u64,
@@ -19,6 +27,9 @@ pub(super) struct RotatingFile {
     max_bytes: u64,
     max_backups: usize,
     state: Mutex<RotatingState>,
+    // The settings page must not wait on file I/O. Writers publish their
+    // outcome while still holding the state lock, in actual write order.
+    status: Mutex<LogWriteStatus>,
 }
 
 impl RotatingFile {
@@ -34,6 +45,7 @@ impl RotatingFile {
             path,
             max_bytes: max_bytes.max(1024),
             max_backups,
+            status: Mutex::default(),
             state: Mutex::new(RotatingState {
                 file: Some(file),
                 written,
@@ -41,15 +53,47 @@ impl RotatingFile {
         })
     }
 
-    pub(super) fn write_bytes(&self, bytes: &[u8], flush: bool) -> io::Result<()> {
-        if bytes.is_empty() {
-            return Ok(());
+    pub(super) fn status(&self) -> LogWriteStatus {
+        *self.status.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn record_result(&self, failed: bool) {
+        let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        if failed {
+            status.failures = status.failures.saturating_add(1);
         }
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.written > 0 && guard.written.saturating_add(bytes.len() as u64) > self.max_bytes {
-            if let Some(mut f) = guard.file.take() {
-                let _ = f.flush();
+        status.last_write_failed = failed;
+    }
+
+    pub(super) fn write_bytes(&self, bytes: &[u8], flush: bool) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let retrying = state.file.is_none();
+        let failed = self.write_locked(&mut state, bytes, flush).is_err();
+        if failed || retrying {
+            self.record_result(failed);
+        }
+    }
+
+    fn write_locked(&self, state: &mut RotatingState, bytes: &[u8], flush: bool) -> io::Result<()> {
+        // Only put the handle back after success. On failure the next entry
+        // reopens in append mode and refreshes the size after any partial write.
+        let mut file = match state.file.take() {
+            Some(file) => file,
+            None => {
+                let file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)?;
+                state.written = file.metadata().map(|m| m.len()).unwrap_or(0);
+                file
             }
+        };
+        if state.written > 0 && state.written.saturating_add(bytes.len() as u64) > self.max_bytes {
+            file.flush()?;
+            drop(file);
             let rotated = rotate_backups(&self.path, self.max_backups);
             let mut opts = OpenOptions::new();
             opts.create(true);
@@ -58,37 +102,36 @@ impl RotatingFile {
             } else {
                 opts.append(true);
             }
-            let f = opts.open(&self.path)?;
-            guard.written = if rotated {
+            file = opts.open(&self.path)?;
+            state.written = if rotated {
                 0
             } else {
-                f.metadata().map(|m| m.len()).unwrap_or(guard.written)
+                file.metadata().map(|m| m.len()).unwrap_or(state.written)
             };
-            guard.file = Some(f);
         }
-        if guard.file.is_none() {
-            let f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)?;
-            guard.written = f.metadata().map(|m| m.len()).unwrap_or(0);
-            guard.file = Some(f);
+        file.write_all(bytes)?;
+        if flush {
+            file.flush()?;
         }
-        if let Some(file) = guard.file.as_mut() {
-            file.write_all(bytes)?;
-            if flush {
-                file.flush()?;
-            }
-        }
-        guard.written = guard.written.saturating_add(bytes.len() as u64);
+        state.written = state.written.saturating_add(bytes.len() as u64);
+        state.file = Some(file);
         Ok(())
     }
 
     pub(super) fn flush(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(file) = guard.file.as_mut() {
-            let _ = file.flush();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(file) = state.file.as_mut()
+            && file.flush().is_err()
+        {
+            state.file = None;
+            self.record_result(true);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn reopen_read_only(&self) {
+        // Force write_all to fail on every platform, regardless of directory permissions.
+        self.state.lock().unwrap().file = Some(File::open(&self.path).unwrap());
     }
 }
 

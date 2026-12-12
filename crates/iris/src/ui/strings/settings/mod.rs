@@ -737,6 +737,40 @@ pub(in crate::ui) const fn events_log_title(loc: UiLocale) -> &'static str {
     )
 }
 
+pub(in crate::ui) fn log_write_notice(
+    loc: UiLocale,
+    status: Option<iris_core::logging::LogWriteStatus>,
+) -> Option<String> {
+    let Some(status) = status else {
+        return Some(
+            loc.pick(
+                "未能打开日志文件，请检查目录权限并重启 Iris。",
+                "Could not open the log file. Check folder permissions and restart Iris.",
+            )
+            .to_owned(),
+        );
+    };
+    let count = status.failures;
+    if count == 0 {
+        return None;
+    }
+    Some(match loc {
+        UiLocale::ZhHans if status.last_write_failed => {
+            format!("本次运行写入失败 {count} 次，请检查磁盘空间和目录权限。")
+        }
+        UiLocale::ZhHans => format!("写入已恢复。本次运行有 {count} 次写入失败。"),
+        UiLocale::En => {
+            let writes = if count == 1 { "write" } else { "writes" };
+            let summary = format!("{count} {writes} failed this session.");
+            if status.last_write_failed {
+                format!("{summary} Check free disk space and folder permissions.")
+            } else {
+                format!("Writing resumed. {summary}")
+            }
+        }
+    })
+}
+
 pub(in crate::ui) const fn recent_history_title(loc: UiLocale) -> &'static str {
     loc.pick("最近打开记录", "Recent History")
 }

@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::redact::redact_json;
-use super::writer::RotatingFile;
+use super::writer::{LogWriteStatus, RotatingFile};
 
 /// Wire schema version for structured diagnostic events.
 pub const EVENT_SCHEMA_VERSION: u32 = 1;
@@ -81,6 +81,10 @@ impl EventBus {
         let _ = self.jsonl.set(file);
     }
 
+    pub(super) fn file_status(&self) -> Option<LogWriteStatus> {
+        self.jsonl.get().map(|file| file.status())
+    }
+
     pub(super) fn register_sink(&self, sink: Arc<dyn TelemetrySink>) {
         self.extra_sinks
             .lock()
@@ -129,7 +133,7 @@ impl EventBus {
         {
             line.push('\n');
             let flush = matches!(payload.level, EventLevel::Warn | EventLevel::Error);
-            let _ = file.write_bytes(line.as_bytes(), flush);
+            file.write_bytes(line.as_bytes(), flush);
         }
         if self.has_extra_sinks.load(Ordering::Acquire) {
             let sinks: Vec<Arc<dyn TelemetrySink>> = self
