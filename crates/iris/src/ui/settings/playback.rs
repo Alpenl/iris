@@ -12,7 +12,6 @@ use iris_core::settings::Settings;
 use iris_core::store::FolderSkip;
 
 use super::super::WindowShell;
-use super::super::actions::ToggleFilmstrip;
 use super::super::kit::form::{chip_button, segmented, setting_row, stepper_box, toggle};
 use super::super::kit::{hstack, section_label, tab_strip_item, vstack};
 use super::super::state::PlaybackView;
@@ -515,8 +514,8 @@ fn render_photo_page(
                 "set-filmstrip",
                 s.photo_filmstrip,
                 t,
-                model_listener(model, |this, _, w, cx| {
-                    this.toggle_filmstrip(&ToggleFilmstrip, w, cx);
+                model_listener(model, |this, _, _, cx| {
+                    this.toggle_filmstrip_preference(cx);
                 }),
             ),
             t,

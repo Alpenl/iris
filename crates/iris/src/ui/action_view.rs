@@ -12,11 +12,11 @@ use iris_core::settings::WindowFrame;
 use super::WindowShell;
 use super::actions::{
     ActivatePreset, CycleAspect, CyclePreset, CycleWindowSize, ExitFullscreen, FitImage,
-    JumpToTime, NewWindow, OpenCommandPalette, OpenFile, OpenFolder, OpenSettings, OpenStreamUrl,
-    RefreshDirectory, RotateCcw, RotateCw, TakeScreenshot, ToggleAlwaysOnTop, ToggleDirectory,
-    ToggleFavorite, ToggleFilmstrip, ToggleFullscreen, ToggleHFlip, ToggleImageSize, ToggleInfo,
-    TogglePrivacyMode, ToggleSearch, ToggleVFlip, ToggleWindowFrame, TriggerPluginCommand, ZoomIn,
-    ZoomOut,
+    JumpToTime, NewWindow, NextPhoto, OpenCommandPalette, OpenFile, OpenFolder, OpenSettings,
+    OpenStreamUrl, PreviousPhoto, RefreshDirectory, RotateCcw, RotateCw, TakeScreenshot,
+    ToggleAlwaysOnTop, ToggleDirectory, ToggleFavorite, ToggleFilmstrip, ToggleFullscreen,
+    ToggleHFlip, ToggleImageSize, ToggleInfo, TogglePrivacyMode, ToggleSearch, ToggleVFlip,
+    ToggleWindowFrame, TriggerPluginCommand, ZoomIn, ZoomOut,
 };
 use super::chrome::DirectoryPopup;
 use super::state::{BrowsePage, BuiltinDialog, EscapeStep};
@@ -678,12 +678,34 @@ impl WindowShell {
         self.apply_playback_action(out, cx);
     }
 
+    pub(super) fn next_photo(&mut self, _: &NextPhoto, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_photo(1, cx);
+    }
+
+    pub(super) fn prev_photo(&mut self, _: &PreviousPhoto, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_photo(-1, cx);
+    }
+
     pub(super) fn toggle_filmstrip(
         &mut self,
         _: &ToggleFilmstrip,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.photo_filmstrip_available() {
+            self.show_toast(
+                self.ui_locale().pick(
+                    "请在含多张照片的本地列表中打开照片",
+                    "Open a photo in a local list with multiple photos",
+                ),
+                cx,
+            );
+            return;
+        }
+        self.toggle_filmstrip_preference(cx);
+    }
+
+    pub(super) fn toggle_filmstrip_preference(&mut self, cx: &mut Context<Self>) {
         let (_, wb) = self.app.workbench_mut().toggle_photo_filmstrip();
         self.ensure_filmstrip_thumbnails(cx);
         self.apply_workbench_changes(wb, None, cx);

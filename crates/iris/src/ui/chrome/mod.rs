@@ -846,14 +846,9 @@ impl WindowShell {
 
     /// True when the bottom photo thumbnail filmstrip is currently rendered inside `#video`.
     pub(in crate::ui) fn photo_filmstrip_visible(&self) -> bool {
-        let session = self.playback_view();
-        session.kind() == Some(Kind::Photo)
-            && self.settings().photo_filmstrip
+        self.settings().photo_filmstrip
             && (!self.auto_hide_chrome_active() || self.chrome.chrome_visible)
-            && self.catalog().photo_paths().len() >= 2
-            && session
-                .current()
-                .is_some_and(|cur| self.catalog_contains_current_photo(cur))
+            && self.photo_filmstrip_available()
     }
 
     pub(in crate::ui) fn active_video_display_size(&self) -> Option<(f32, f32)> {

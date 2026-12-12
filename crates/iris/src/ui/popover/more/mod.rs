@@ -118,6 +118,7 @@ pub(super) fn compute_more_layout(m: &WindowShell, window: &Window) -> MoreLayou
     let has_overflow_rows = overflow.iter().any(|ctrl| match ctrl {
         DockOverflowControl::StreamVariant => has_stream_variant,
         DockOverflowControl::PluginToolbar => has_plugin_toolbar,
+        DockOverflowControl::PhotoFilmstrip => m.photo_filmstrip_available(),
         _ => true,
     });
     let has_ov_rot = overflow.contains(&DockOverflowControl::PhotoRotateCw);
@@ -173,7 +174,7 @@ pub(super) fn build_more_model(
         nodes.push(ScrollNode::Static(MoreStatic::VideoAspectAndDeinterlace));
     }
 
-    if layout.is_photo {
+    if layout.is_photo && (m.catalog_ui.slideshow.is_active() || m.can_step_photo(1)) {
         let ss_active = m.catalog_ui.slideshow.is_active();
         nodes.push(ScrollNode::Static(MoreStatic::SlideshowHeader));
         nodes.push(ScrollNode::Action {

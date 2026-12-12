@@ -255,6 +255,9 @@ pub(super) fn build_overflow_nodes(
                 PopoverAction::ToggleHFlip,
             ),
             DockOverflowControl::PhotoFilmstrip => {
+                if !m.photo_filmstrip_available() {
+                    continue;
+                }
                 let on = m.settings().photo_filmstrip;
                 push_menu(
                     &mut nodes,

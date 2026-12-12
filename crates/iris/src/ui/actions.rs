@@ -78,6 +78,8 @@ actions!(
         ToggleSlideshow,
         OpenNextMedia,
         OpenPreviousMedia,
+        NextPhoto,
+        PreviousPhoto,
         NewWindow,
         OpenFile,
         OpenFolder,
@@ -170,8 +172,10 @@ fn push_action_binding(out: &mut Vec<KeyBinding>, action_id: &str, key: &str, ct
         "add_time_marker" => KeyBinding::new(key, AddTimeMarker, Some(ctx)),
         "prev_time_marker" => KeyBinding::new(key, PrevTimeMarker, Some(ctx)),
         "next_time_marker" => KeyBinding::new(key, NextTimeMarker, Some(ctx)),
-        "photo_prev" | "open_prev" => KeyBinding::new(key, OpenPreviousMedia, Some(ctx)),
-        "photo_next" | "open_next" => KeyBinding::new(key, OpenNextMedia, Some(ctx)),
+        "photo_prev" => KeyBinding::new(key, PreviousPhoto, Some(ctx)),
+        "photo_next" => KeyBinding::new(key, NextPhoto, Some(ctx)),
+        "open_prev" => KeyBinding::new(key, OpenPreviousMedia, Some(ctx)),
+        "open_next" => KeyBinding::new(key, OpenNextMedia, Some(ctx)),
         "toggle_image_size" => KeyBinding::new(key, ToggleImageSize, Some(ctx)),
         "fit_image" => KeyBinding::new(key, FitImage, Some(ctx)),
         "zoom_in" => KeyBinding::new(key, ZoomIn, Some(ctx)),
@@ -442,8 +446,10 @@ impl WindowShell {
             "toggle_vflip" => self.toggle_vflip(&ToggleVFlip, window, cx),
             "toggle_filmstrip" => self.toggle_filmstrip(&ToggleFilmstrip, window, cx),
             "toggle_slideshow" => self.toggle_slideshow(&ToggleSlideshow, window, cx),
-            "photo_prev" | "open_prev" => self.prev_item(&OpenPreviousMedia, window, cx),
-            "photo_next" | "open_next" => self.next_item(&OpenNextMedia, window, cx),
+            "photo_prev" => self.prev_photo(&PreviousPhoto, window, cx),
+            "photo_next" => self.next_photo(&NextPhoto, window, cx),
+            "open_prev" => self.prev_item(&OpenPreviousMedia, window, cx),
+            "open_next" => self.next_item(&OpenNextMedia, window, cx),
             "open_file" => self.open_file(&OpenFile, window, cx),
             "open_folder" => self.open_folder(&OpenFolder, window, cx),
             "open_url" | "open_stream_url" => {
@@ -559,6 +565,8 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::toggle_slideshow))
         .on_action(model_listener(model, WindowShell::next_item))
         .on_action(model_listener(model, WindowShell::prev_item))
+        .on_action(model_listener(model, WindowShell::next_photo))
+        .on_action(model_listener(model, WindowShell::prev_photo))
         .on_action(model_listener(model, WindowShell::new_window))
         .on_action(model_listener(model, WindowShell::open_file))
         .on_action(model_listener(model, WindowShell::open_folder))

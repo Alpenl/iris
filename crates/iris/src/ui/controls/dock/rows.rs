@@ -345,7 +345,18 @@ pub(super) fn build_photo_tokens(
             session.current().is_some(),
             session.current_uri().is_some(),
         );
-        (p, tot, None)
+        let tip = m
+            .catalog()
+            .is_queue_active(cur_uri.as_ref())
+            .then(|| match loc {
+                iris_core::locale::UiLocale::ZhHans => {
+                    format!("队列位置 {p} / {tot} · 切图时跳过其他媒体")
+                }
+                iris_core::locale::UiLocale::En => {
+                    format!("Queue position {p} / {tot} · Photo navigation skips other media")
+                }
+            });
+        (p, tot, tip)
     };
     toks.push(DockToken::Item(
         hstack(if vis.compact { 4. } else { 6. })
@@ -492,7 +503,7 @@ pub(super) fn build_photo_tokens(
         ));
     }
 
-    if vis.show_photo_filmstrip {
+    if vis.show_photo_filmstrip && m.photo_filmstrip_available() {
         let strip_on = m.settings().photo_filmstrip;
         toks.push(DockToken::Item(
             icon_button(
