@@ -174,7 +174,7 @@ def exercise(binary, path, native):
         row = {}
         row["fit"] = observe(s, path, native, row)
         start = time.perf_counter()
-        UI["key"](s, "1")
+        UI["key"](s, "space")
         row["ack_ms"] = elapsed(start)
         row["actual"] = observe(s, path, native, row, start)
         return row

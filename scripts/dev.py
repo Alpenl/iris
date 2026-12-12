@@ -201,6 +201,35 @@ def focused_tests(scope: str, dry_run: bool, workspace: bool = False) -> int:
     return 0
 
 
+def photo_desktop(args) -> int:
+    """Run all requested suites independently so one failure cannot hide the next."""
+    windows = host()[0] == "windows"
+    if windows and not args.allow_desktop_capture and not args.dry_run:
+        raise ValueError("Windows captures a desktop rectangle. Use --allow-desktop-capture on an isolated desktop.")
+    target = ROOT / (os.environ.get("CARGO_TARGET_DIR", "").strip() or "target")
+    binary = target / ("release" if args.release else "debug") / ("iris.exe" if windows else "iris")
+    if not args.dry_run and not binary.is_file():
+        raise ValueError("Build iris with --features iris/devtools before running desktop tests")
+    suites = {"pipeline": [], "detail": [], "culling": []}
+    if args.mixed_media:
+        suites["mode"] = []
+    if args.matrix:
+        suites["matrix"] = ["--matrix", str(args.matrix.resolve())]
+    failed = []
+    for name, extra in suites.items():
+        command = [*PYTHON, f"scripts/test-photo-{name}.py", "--bin", str(binary), *extra]
+        if args.release:
+            command.append("--release")
+        if windows and args.allow_desktop_capture and name != "culling":
+            command.append("--allow-desktop-capture")
+        _show(command)
+        if not args.dry_run and subprocess.run(command, cwd=ROOT).returncode:
+            failed.append(name)
+    if failed:
+        raise ValueError("Failed photo suites: " + ", ".join(failed))
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="action", required=True)
@@ -209,11 +238,16 @@ def main(argv=None) -> int:
     checks = commands.add_parser("check", help="Select local gates using the Checks path policy")
     checks.add_argument("--base", help="Include changes between the named local revision and HEAD")
     checks.add_argument("--dry-run", action="store_true", help="Show the selected commands only")
-    tests = commands.add_parser("test", help="Run focused, non-empty Rust test groups")
+    tests = commands.add_parser("test", help="Run focused Rust tests or explicit desktop checks", allow_abbrev=False)
     tests.add_argument("scope", choices=TEST_GROUPS)
     tests.add_argument("--dry-run", action="store_true")
     tests.add_argument("--workspace", action="store_true",
                        help="Use test executables from a locked workspace build, as in CI")
+    tests.add_argument("--desktop", action="store_true", help="Photo windows, original-size pixels and culling")
+    tests.add_argument("--matrix", type=Path, help="Also display a verified photo_matrix.py corpus")
+    tests.add_argument("--mixed-media", action="store_true", help="Also test slideshows and mixed media with ffmpeg")
+    tests.add_argument("--release", action="store_true", help="Use a release devtools binary for desktop tests")
+    tests.add_argument("--allow-desktop-capture", action="store_true", help="Opt in on an isolated Windows desktop")
     report = commands.add_parser("report", allow_abbrev=False, help="Validate available evidence and summarize remaining acceptance work")
     report.add_argument("--format", choices=["markdown", "json"])
     report.add_argument("--output", type=Path, help="Write to this file (default stdout)")
@@ -246,6 +280,12 @@ def main(argv=None) -> int:
         if args.action == "check":
             return check(args.base, args.dry_run)
         if args.action == "test":
+            if args.desktop:
+                if args.scope != "photo" or args.workspace:
+                    raise ValueError("--desktop requires test photo and cannot use --workspace")
+                return photo_desktop(args)
+            if args.mixed_media or args.matrix or args.release or args.allow_desktop_capture:
+                raise ValueError("Desktop options require test photo --desktop")
             return focused_tests(args.scope, args.dry_run, args.workspace)
         if args.action == "report":
             from acceptance_report import report

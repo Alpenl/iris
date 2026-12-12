@@ -197,6 +197,31 @@ class Commands(unittest.TestCase):
             self.assertEqual(dev.main(args), 3)
             self.assertEqual(run.call_args.args[0], [sys.executable, "-B", "scripts/performance.py", *args])
 
+    def test_desktop_runs_every_requested_suite_with_an_explicit_windows_capture_grant(self):
+        with (patch.object(dev, "host", return_value=("windows", "x86_64")),
+              patch.object(Path, "is_file", return_value=True),
+              patch.object(dev.subprocess, "run", return_value=Mock(returncode=0)) as run):
+            for command in (["test", "playback", "--desktop"], ["test", "photo", "--release"],
+                            ["test", "photo", "--workspace", "--desktop"], ["test", "photo", "--desktop"]):
+                self.assertEqual(dev.main(command), 1)
+            common = ["test", "photo", "--desktop", "--allow-desktop-capture"]
+            self.assertEqual(dev.main([*common, "--dry-run"]), 0)
+            run.assert_not_called()
+            self.assertEqual(dev.main([*common, "--matrix", "test corpus", "--mixed-media", "--release"]), 0)
+            self.assertEqual(len(run.call_args_list), 5)
+            for name, invocation in zip(("pipeline", "detail", "culling", "mode", "matrix"),
+                                        run.call_args_list, strict=True):
+                command = invocation.args[0]
+                self.assertIn(f"scripts/test-photo-{name}.py", command)
+                self.assertEqual("--allow-desktop-capture" in command, name != "culling")
+                self.assertIn("--release", command)
+                self.assertEqual(Path(command[command.index("--bin") + 1]).name, "iris.exe")
+            self.assertIn(str(Path("test corpus").resolve()), run.call_args.args[0])
+            run.reset_mock()
+            run.side_effect = [Mock(returncode=code) for code in (1, 0, 0)]
+            self.assertEqual(dev.main(common), 1)
+            self.assertEqual(run.call_count, 3)
+
     def test_bench_and_compare_photo_use_the_same_harness(self):
         for args, expected in [
             (["bench", "photo"], ["bench"]),

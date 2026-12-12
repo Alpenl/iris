@@ -9,30 +9,23 @@ runs:
       run: python -B .github/actions/photo-desktop/probe.py
     # The plugin step already built this exact debug executable. A manual
     # desktop run must not change it or grant GUI credit to a headless run.
-    - name: Verify native photo windows and sampled pixels
+    - name: Check native photos, original-size pixels and two-window culling
       id: photo_windows
       if: ${{ steps.graphics.outputs.available == 'true' }}
       shell: bash
       run: |
         if [[ "$RUNNER_OS" == Windows ]]; then
-          python -B scripts/test-photo-pipeline.py --bin target/debug/iris.exe --allow-desktop-capture
+          python -B scripts/dev.py test photo --desktop --allow-desktop-capture
         else
-          python -B scripts/test-photo-pipeline.py --bin target/debug/iris
+          python -B scripts/dev.py test photo --desktop
         fi
-    - name: Verify annotations in two photo windows
-      id: photo_culling
-      if: ${{ !cancelled() && (steps.photo_windows.outcome == 'success' || steps.photo_windows.outcome == 'failure') }}
-      shell: bash
-      env:
-        IRIS_BINARY: ${{ runner.os == 'Windows' && 'target/debug/iris.exe' || 'target/debug/iris' }}
-      run: python -B scripts/test-photo-culling.py --bin "$IRIS_BINARY"
     - name: Report real desktop coverage and failures
-      if: ${{ !cancelled() && (steps.photo_culling.outcome == 'success' || steps.photo_culling.outcome == 'failure') }}
+      if: ${{ !cancelled() && (steps.photo_windows.outcome == 'success' || steps.photo_windows.outcome == 'failure') }}
       env:
         IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}/verified-official-plugins
         IRIS_V2_PREBUILT_FIXTURES: ${{ runner.temp }}/v2-wasm-fixtures
       shell: bash
-      run: python -B scripts/dev.py report --require-pipeline --require-culling --github-summary --format json --output target/v2-ci/photo-desktop.json
+      run: python -B scripts/dev.py report --require-pipeline --require-detail --require-culling --github-summary --format json --output target/v2-ci/photo-desktop.json
     - name: Preserve desktop receipts without uploading screenshots or logs
       if: ${{ !cancelled() && steps.graphics.outcome == 'success' }}
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -42,6 +35,7 @@ runs:
           target/v2-ci/photo-desktop-environment.json
           target/v2-contracts/photo-culling*.json
           target/v2-contracts/photo-pipeline*.json
+          target/v2-contracts/photo-detail*.json
           target/v2-ci/photo-desktop.json
         if-no-files-found: error
         retention-days: 7
