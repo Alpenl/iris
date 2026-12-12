@@ -33,6 +33,7 @@ pub enum AnnotationError {
     QuotaExceeded,
     Backpressure,
     RangeInvalid,
+    Conflict,
     Cancelled,
     Io,
 }
@@ -45,6 +46,7 @@ impl std::fmt::Display for AnnotationError {
             Self::QuotaExceeded => f.write_str("annotation quota exceeded"),
             Self::Backpressure => f.write_str("annotation store busy"),
             Self::RangeInvalid => f.write_str("annotation range invalid"),
+            Self::Conflict => f.write_str("the photo mark has changed"),
             Self::Cancelled => f.write_str("annotation operation cancelled"),
             Self::Io => f.write_str("annotation I/O error"),
         }
@@ -145,8 +147,45 @@ pub struct TimeMarker {
 pub enum AnnotationEdit {
     Rating { rating: u8 },
     Color { color: Option<ColorLabel> },
+    Photo(PhotoMarkChange),
     UpsertMarker { marker: TimeMarker },
     RemoveMarker { id: String },
+}
+
+/// A single field, observed in the UI and checked again under annotations.lock.
+/// Undo never restores a stale copy of unrelated labels or time markers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhotoMarkChange {
+    Rating {
+        before: u8,
+        after: u8,
+    },
+    Color {
+        before: Option<ColorLabel>,
+        after: Option<ColorLabel>,
+    },
+}
+
+impl PhotoMarkChange {
+    pub fn reversed(self) -> Self {
+        match self {
+            Self::Rating { before, after } => Self::Rating {
+                before: after,
+                after: before,
+            },
+            Self::Color { before, after } => Self::Color {
+                before: after,
+                after: before,
+            },
+        }
+    }
+
+    pub fn matches_before(self, value: Option<&Annotations>) -> bool {
+        match self {
+            Self::Rating { before, .. } => value.map_or(0, |v| v.rating) == before,
+            Self::Color { before, .. } => value.and_then(|v| v.color) == before,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +236,11 @@ fn validate_label(value: &str) -> Result<(), AnnotationError> {
 pub(crate) fn validate_edit(edit: &AnnotationEdit) -> Result<(), AnnotationError> {
     match edit {
         AnnotationEdit::Rating { rating } if *rating > 5 => Err(AnnotationError::InvalidArgument),
+        AnnotationEdit::Photo(PhotoMarkChange::Rating { before, after })
+            if *before > 5 || *after > 5 =>
+        {
+            Err(AnnotationError::InvalidArgument)
+        }
         AnnotationEdit::UpsertMarker { marker } => {
             if !is_valid_id(&marker.id) {
                 return Err(AnnotationError::InvalidArgument);
@@ -219,6 +263,15 @@ impl Annotations {
         match edit {
             AnnotationEdit::Rating { rating } => self.rating = *rating,
             AnnotationEdit::Color { color } => self.color = *color,
+            AnnotationEdit::Photo(change) => {
+                if !change.matches_before(Some(self)) {
+                    return Err(AnnotationError::Conflict);
+                }
+                match change {
+                    PhotoMarkChange::Rating { after, .. } => self.rating = *after,
+                    PhotoMarkChange::Color { after, .. } => self.color = *after,
+                }
+            }
             AnnotationEdit::UpsertMarker { marker } => {
                 if self.markers.len() >= 1000 && !self.markers.contains_key(&marker.id) {
                     return Err(AnnotationError::QuotaExceeded);
@@ -244,6 +297,7 @@ type Records = BTreeMap<String, Annotations>;
 #[derive(Default)]
 pub(super) struct AnnotationStore {
     records: Arc<Records>,
+    pub(super) loaded: bool,
     revision: u64,
     lease: Option<Arc<dyn Any + Send + Sync>>,
 }
@@ -258,12 +312,13 @@ impl std::fmt::Debug for AnnotationStore {
 
 impl AnnotationStore {
     pub fn load(directory: &Path) -> Self {
-        let records = read(&directory.join("annotations.json")).unwrap_or_else(|_| {
+        let Ok(records) = read(&directory.join("annotations.json")) else {
             log::warn!("could not load personal annotations; existing data will not be replaced");
-            BTreeMap::new()
-        });
+            return Self::default();
+        };
         Self {
             records: Arc::new(records),
+            loaded: true,
             ..Default::default()
         }
     }
@@ -575,6 +630,7 @@ mod tests {
         // Corrupt JSON is rejected without replacing on-disk contents.
         let json_path = dir.path().join("annotations.json");
         std::fs::write(&json_path, b"broken").unwrap();
+        assert!(!AnnotationStore::load(dir.path()).loaded);
         assert!(
             target
                 .transact(

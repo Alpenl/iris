@@ -12,6 +12,7 @@ use super::{
 
 /// Immutable, accounted database view. Replacing it on the UI thread does not
 /// clone the database. A late background completion cannot replace a newer one.
+#[derive(Clone)]
 pub struct AnnotationSnapshot {
     revision: u64,
     records: Arc<Records>,
@@ -141,6 +142,7 @@ impl AnnotationStore {
             return;
         }
         self.records = snapshot.records;
+        self.loaded = true;
         self.revision = snapshot.revision;
         self.lease = Some(snapshot.lease);
     }
@@ -149,12 +151,74 @@ impl AnnotationStore {
 #[cfg(test)]
 mod tests {
     use super::{AnnotationEdit, AnnotationError, AnnotationStore, AnnotationTarget, MediaUri};
-    use crate::store::ColorLabel;
+    use crate::store::{ColorLabel, PhotoMarkChange, TimeMarker};
     use crate::test_util::TestDir;
     use std::any::Any;
     use std::cell::Cell;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn guarded_photo_edits_preserve_other_fields_and_reject_stale_undo() {
+        let dir = TestDir::new("photo-compare");
+        let target = AnnotationTarget::new(dir.path().to_path_buf());
+        let uri = [MediaUri::Local(dir.path().join("photo.jpg"))];
+        let apply = |edit: AnnotationEdit| {
+            target.transact(
+                Some((&uri, &edit)),
+                "host",
+                |_, _| Ok(Arc::new(())),
+                || Ok(()),
+            )
+        };
+        let rating = PhotoMarkChange::Rating {
+            before: 0,
+            after: 3,
+        };
+        let color = PhotoMarkChange::Color {
+            before: None,
+            after: Some(ColorLabel::Green),
+        };
+        apply(AnnotationEdit::Photo(rating)).unwrap();
+        let marker = TimeMarker {
+            id: "other".into(),
+            position_ms: 0,
+            label: "kept".into(),
+            color: None,
+        };
+        apply(AnnotationEdit::UpsertMarker {
+            marker: marker.clone(),
+        })
+        .unwrap();
+        apply(AnnotationEdit::Photo(color)).unwrap();
+        let restored = apply(AnnotationEdit::Photo(rating.reversed())).unwrap();
+        let page = restored.page(&uri, 0, 0).unwrap();
+        assert_eq!((page.rating, page.color), (0, Some(ColorLabel::Green)));
+        assert_eq!(page.markers, [marker]);
+
+        apply(AnnotationEdit::Color {
+            color: Some(ColorLabel::Blue),
+        })
+        .unwrap();
+        apply(AnnotationEdit::Rating { rating: 4 }).unwrap();
+        let path = dir.path().join("annotations.json");
+        let previous = std::fs::read(&path).unwrap();
+        for stale in [rating, color.reversed()] {
+            assert!(matches!(
+                apply(AnnotationEdit::Photo(stale)),
+                Err(AnnotationError::Conflict)
+            ));
+        }
+        let invalid = PhotoMarkChange::Rating {
+            before: 4,
+            after: 6,
+        };
+        assert!(matches!(
+            apply(AnnotationEdit::Photo(invalid)),
+            Err(AnnotationError::InvalidArgument)
+        ));
+        assert_eq!(std::fs::read(path).unwrap(), previous);
+    }
 
     #[test]
     fn background_annotations_merge_and_reject_stale_delivery_or_cancelled_publication() {

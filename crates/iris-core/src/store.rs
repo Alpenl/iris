@@ -17,7 +17,8 @@ mod recent;
 mod tsv;
 pub use annotations::{
     AnnotationEdit, AnnotationError, AnnotationPage, AnnotationSnapshot, AnnotationTarget,
-    Annotations, ColorLabel, TimeMarker, format_markers_ffmetadata, format_markers_markdown,
+    Annotations, ColorLabel, PhotoMarkChange, TimeMarker, format_markers_ffmetadata,
+    format_markers_markdown,
 };
 pub use folder_skip::FolderSkip;
 pub use queue::{MAX_QUEUE_BYTES, MAX_QUEUE_ITEMS, QueueStore, QueueStoreError};
@@ -238,6 +239,10 @@ impl Store {
     }
     pub fn annotations(&self, uri: &MediaUri) -> Option<&Annotations> {
         self.annotations.get(uri)
+    }
+    /// Failed reads cannot be interpreted as an album full of unrated photos.
+    pub fn annotations_available(&self) -> bool {
+        self.annotations.loaded
     }
     pub fn annotation_target(&self) -> Result<AnnotationTarget, AnnotationError> {
         Ok(AnnotationTarget::new(
