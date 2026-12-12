@@ -241,9 +241,17 @@ fn apex_power(exponent: f64) -> Option<f64> {
     (exponent.abs() < 32.).then(|| exponent.exp2())
 }
 
+/// Chronological EXIF key. Apply an explicit OffsetTimeOriginal, otherwise
+/// compare the camera's clock as-is, independent of this machine's time zone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CaptureTime {
+    seconds: i64,
+    nanos: u32,
+}
+
 // Only DateTimeOriginal identifies capture. IFD0 DateTime (0x0132) describes
 // file modification, and DateTimeDigitized can refer to a later scan.
-fn capture_time(value: String) -> Option<String> {
+fn capture_time(value: String) -> Option<(String, CaptureTime)> {
     if value.len() != 19
         || !value.bytes().enumerate().all(|(i, b)| match i {
             4 | 7 | 13 | 16 => b == b':',
@@ -256,18 +264,26 @@ fn capture_time(value: String) -> Option<String> {
     let number = |range: std::ops::Range<usize>| value[range].parse::<u16>().ok();
     let year = number(0..4)?;
     let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
-    let days = match number(5..7)? {
-        2 => 28 + u16::from(leap),
-        4 | 6 | 9 | 11 => 30,
-        1..=12 => 31,
-        _ => return None,
-    };
-    (year != 0
-        && (1..=days).contains(&number(8..10)?)
-        && number(11..13)? < 24
-        && number(14..16)? < 60
-        && number(17..19)? < 60)
-        .then_some(value)
+    let february = 28 + u16::from(leap);
+    let months = [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let month = usize::from(number(5..7)?.checked_sub(1)?);
+    let day = number(8..10)?;
+    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
+    if year == 0
+        || !(1..=*months.get(month)?).contains(&day)
+        || hour >= 24
+        || minute >= 60
+        || second >= 60
+    {
+        return None;
+    }
+    // Count completed Gregorian years, months and days from 0001-01-01.
+    let y = i64::from(year - 1);
+    let days = y * 365 + y / 4 - y / 100
+        + y / 400
+        + i64::from(months[..month].iter().sum::<u16>() + day - 1);
+    let seconds = days * 86_400 + i64::from(hour) * 3600 + i64::from(minute * 60 + second);
+    Some((value, CaptureTime { seconds, nanos: 0 }))
 }
 
 /// All offsets are relative to the start of this TIFF stream, including embedded EXIF.
@@ -325,7 +341,7 @@ pub(super) fn tiff<R: Read + Seek>(r: &mut R, h: &mut Header, mode: Mode) -> Opt
     if let Some(entries) = sub_ifd.and_then(|off| layout.directory(r, off, 128)) {
         let (mut iso_speed, mut sensitivity_type, mut sos, mut rei) = (None, None, None, None);
         let (mut shutter_apex, mut aperture_apex) = (None, None);
-        let (mut subsecond, mut offset, mut lens_make) = (None, None, None);
+        let (mut original, mut subsecond, mut offset, mut lens_make) = (None, None, None, None);
         for bytes in entries.chunks_exact(layout.entry_size()) {
             let e = layout.entry(bytes);
             match (e.tag, e.ty) {
@@ -342,7 +358,7 @@ pub(super) fn tiff<R: Read + Seek>(r: &mut R, h: &mut Header, mode: Mode) -> Opt
                 (0x8831, 4) => sos = e.sensitivity(),
                 (0x8832, 4) => rei = e.sensitivity(),
                 (0x8833, 4) => iso_speed = e.sensitivity(),
-                (0x9003, 2) => summary.date_taken = e.text(r).and_then(capture_time),
+                (0x9003, 2) => original = e.text(r).and_then(capture_time),
                 (0x9011, 2) => offset = e.text(r).filter(|v| valid_offset(v)),
                 (0x9201, 10) => shutter_apex = e.rational(r),
                 (0x9202, 5) => aperture_apex = e.rational(r),
@@ -384,15 +400,22 @@ pub(super) fn tiff<R: Read + Seek>(r: &mut R, h: &mut Header, mode: Mode) -> Opt
                 .and_then(|v| apex_power(v / 2.))
                 .map(|v| format!("f/{v:.1}"));
         }
-        if let Some(date) = summary.date_taken.as_mut() {
+        if let Some((mut date, mut time)) = original {
             if let Some(digits) = subsecond {
+                time.nanos = digits.parse::<u32>().ok()? * 10u32.pow(9 - digits.len() as u32);
                 date.push('.');
                 date.push_str(&digits);
             }
             if let Some(zone) = offset {
+                let minutes =
+                    zone[1..3].parse::<i64>().ok()? * 60 + zone[4..].parse::<i64>().ok()?;
+                let sign = if zone.starts_with('-') { -1 } else { 1 };
+                time.seconds -= sign * minutes * 60;
                 date.push(' ');
                 date.push_str(&zone);
             }
+            summary.date_taken = Some(date);
+            h.capture_time = Some(time);
         }
     }
     if !summary.is_empty() {

@@ -14,9 +14,9 @@ use std::io::{BufRead, BufReader, Cursor, Read, Seek};
 use std::path::Path;
 
 use crate::geometry::OrientationTransform;
-pub use exif::ExifSummary;
+pub use exif::{CaptureTime, ExifSummary};
 pub use icc::Colour;
-pub use sparse::probe_remote;
+pub use sparse::{probe_capture_time, probe_remote};
 pub use version::FileVersion;
 
 use containers::{ColourTag, Header, PhotoFormat, detect_photo_format};

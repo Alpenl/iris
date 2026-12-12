@@ -79,6 +79,7 @@ pub(super) struct Header {
     pub jpeg_scan: bool,
     pub animation_candidate: bool,
     pub exif: Option<ExifSummary>,
+    pub capture_time: Option<exif::CaptureTime>,
 }
 
 pub(super) enum ColourTag {
