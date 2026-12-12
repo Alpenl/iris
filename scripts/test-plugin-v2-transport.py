@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Measure ten-minute scoped DirectHttp supply for a fixed 4K sample; no GPU/UI claim."""
 import argparse
-import hashlib
 import importlib.util
 import json
 import math
@@ -17,7 +16,8 @@ import time
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 
-from media_receipts import measurement, record_receipt
+from media_receipts import build_media_test, measurement, record_receipt
+from run_evidence import evidence_path
 from rust_tests import LIBTEST_FORMAT, configure_mpv_env
 
 TRANSPORT_TEST = 'sustained_4k_scoped_transport'
@@ -61,11 +61,6 @@ def verify_transport(log, fixture, debug, run_seconds):
     return receipt
 
 
-def sha(path):
-    with path.open('rb') as source:
-        return hashlib.file_digest(source, 'sha256').hexdigest()
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ffmpeg', required=True, type=Path)
@@ -73,14 +68,16 @@ def main():
     parser.add_argument('--release', action='store_true', help='build an optimized test executable')
     parser.add_argument('--output', type=Path, default=ROOT/'target/v2-contracts/transport-receipt.json')
     args = parser.parse_args()
-    if args.output.resolve() in (args.ffmpeg.resolve(), args.ffprobe.resolve()):
+    tools = {args.ffmpeg.resolve(), args.ffprobe.resolve()}
+    if tools.intersection({args.output.resolve(), evidence_path(args.output).resolve()}):
         parser.error('--output must be separate from the media tools')
-    with record_receipt(args.output) as result:
-        run(args, result)
+    with record_receipt(ROOT, args.output, 'transport-receipt', release=args.release) as (result, evidence):
+        run(args, result, evidence)
 
 
-def run(args, result):
+def run(args, result, evidence):
     ffmpeg, ffprobe = args.ffmpeg.resolve(strict=True), args.ffprobe.resolve(strict=True)
+    ffmpeg_sha, ffprobe_sha = evidence.watch(ffmpeg), evidence.watch(ffprobe)
     directory = ROOT/'target/v2-contracts/transport-4k'
     directory.mkdir(parents=True, exist_ok=True)
     reference = directory/'reference.mp4'
@@ -103,38 +100,24 @@ def run(args, result):
     for packet in data['packets']:
         bucket = math.floor(float(packet.get('dts_time', first))-first)
         bins[bucket] = bins.get(bucket, 0) + int(packet['size'])
-    fixture = {'sha256': sha(reference), 'bytes': reference.stat().st_size, 'width': video['width'],
+    fixture = {'sha256': evidence.watch(reference), 'bytes': reference.stat().st_size, 'width': video['width'],
         'height': video['height'], 'codec': video['codec_name'], 'frame_rate': video['r_frame_rate'],
         'format': data['format'], 'peak_one_second_bytes': max(bins.values()),
         'peak_definition': 'packet bytes, including audio, in fixed one-second DTS bins starting at first DTS; not sliding-window or instantaneous frame peak',
         'packet_bytes_per_second': bins, 'ffmpeg_command': command[:-1]+['reference.mp4'],
-        'ffmpeg_sha256': sha(ffmpeg), 'ffprobe_sha256': sha(ffprobe),
+        'ffmpeg_sha256': ffmpeg_sha, 'ffprobe_sha256': ffprobe_sha,
         'ffmpeg_version': subprocess.check_output([str(ffmpeg), '-version'], text=True).splitlines()[0]}
     fixture['format'].pop('filename', None)
     (directory/'fixture.json').write_text(json.dumps(fixture, indent=2)+'\n', encoding='utf-8', newline='\n')
+    evidence.watch(directory/'fixture.json')
     env = configure_mpv_env(dict(os.environ, IRIS_V2_TRANSPORT_FIXTURE=str(directory)))
-    build = subprocess.run(['cargo', 'test', '--locked', '-p', 'iris-app', '--test', 'player_scoped_plugin', '--no-run',
-        '--message-format=json', *(['--release'] if args.release else [])], cwd=ROOT, env=env,
-        stdout=subprocess.PIPE, text=True)
-    artifacts = [json.loads(line) for line in build.stdout.splitlines() if line.startswith('{')]
-    if build.returncode:
-        for item in artifacts:
-            if item.get('reason') == 'compiler-message':
-                print(item['message'].get('rendered', item['message']['message']), flush=True)
-        build.check_returncode()
-    tests = [a for a in artifacts if a.get('reason') == 'compiler-artifact' and a.get('executable')
-             and a['target']['name'] == 'player_scoped_plugin' and 'test' in a['target']['kind']]
-    if len(tests) != 1:
-        raise ValueError('expected exactly one player_scoped_plugin test executable')
-    executable = Path(tests[0]['executable'])
+    executable = build_media_test(ROOT, env, release=args.release)
     spec = importlib.util.spec_from_file_location('jit_benchmark', ROOT/'scripts/benchmark-plugin-v2.py')
     helper = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(helper)
     result.update({'platform': platform.platform(), 'cpu': platform.processor(), 'machine': platform.machine(),
         'logical_cpus': os.cpu_count(), 'rustc': subprocess.check_output(['rustc', '--version'], text=True).strip(),
-        'source_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
-        'source_dirty': bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT)),
-        'test_executable_sha256': sha(executable), 'fixture': fixture,
+        'test_executable_sha256': evidence.watch(executable), 'fixture': fixture,
         'sampling': '20ms; Windows OS peak working set and sampled process CPU (last interval may be absent); no allocation count',
         'cache': 'RAM origin and warmed filesystem; complete sample is repeatedly transferred; no WAN latency injection'})
     rss, cpu = 0, None
@@ -168,7 +151,7 @@ def run(args, result):
     print(log, flush=True)
     if process.returncode:
         raise subprocess.CalledProcessError(process.returncode, process.args)
-    receipt = verify_transport(log, fixture, tests[0]['profile']['debug_assertions'], run_seconds)
+    receipt = verify_transport(log, fixture, not args.release, run_seconds)
     if not rss:
         raise ValueError('missing process memory samples')
     result['transport'] = receipt

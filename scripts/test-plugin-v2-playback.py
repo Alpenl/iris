@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Generate reproducible H.264/AAC adaptive fixtures and test actual libmpv decoding."""
 import argparse
-import hashlib
 import os
 from pathlib import Path
 import platform
@@ -12,7 +11,8 @@ import sys
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 
-from media_receipts import measurement, record_receipt
+from media_receipts import build_media_test, measurement, record_receipt
+from run_evidence import evidence_path
 from rust_tests import LIBTEST_FORMAT, configure_mpv_env
 
 HLS_TEST = "real_hls_decode_through_scoped_rewritten_manifest"
@@ -31,12 +31,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ffmpeg", required=True, type=Path)
     args = parser.parse_args()
-    with record_receipt(ROOT / "target/v2-contracts/adaptive-receipt.json") as receipt:
-        run(args, receipt)
+    path = ROOT / "target/v2-contracts/adaptive-receipt.json"
+    if args.ffmpeg.resolve() in (path.resolve(), evidence_path(path).resolve()):
+        parser.error("--ffmpeg must be separate from the receipt and its companion")
+    with record_receipt(ROOT, path, "adaptive-receipt") as (receipt, evidence):
+        run(args, receipt, evidence)
 
 
-def run(args, receipt):
+def run(args, receipt, evidence):
     ffmpeg = args.ffmpeg.resolve(strict=True)
+    ffmpeg_digest = evidence.watch(ffmpeg)
     directory = ROOT / "target/v2-contracts/adaptive"
     directory.mkdir(parents=True, exist_ok=True)
     reference = directory / "reference.mp4"
@@ -58,18 +62,17 @@ def run(args, receipt):
     files = [reference, playlist, *sorted(directory.glob(segments))]
     if len(files) < 3 or not all(path.stat().st_size for path in files):
         raise ValueError("incomplete HLS fixture")
-    with ffmpeg.open("rb") as file:
-        ffmpeg_digest = hashlib.file_digest(file, "sha256").hexdigest()
     receipt.update({
         "platform": platform.platform(), "ffmpeg_sha256": ffmpeg_digest,
         "rustc": subprocess.check_output(["rustc", "--version"], text=True).strip(),
         "ffmpeg_version": subprocess.check_output([str(ffmpeg), "-version"], text=True), "commands": commands,
-        "files": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
+        "files": {p.name: evidence.watch(p) for p in files},
         "scope": "160x90 H.264/AAC, six seconds, local HTTP, native null output; excludes GPU/display and 4K performance",
     })
     env = configure_mpv_env(dict(os.environ, IRIS_V2_ADAPTIVE_FIXTURE=str(directory)))
-    result = subprocess.run(["cargo", "test", "--locked", "-p", "iris-app", "--test", "player_scoped_plugin",
-                             HLS_TEST, "--", "--exact", "--ignored", "--nocapture", *LIBTEST_FORMAT],
+    executable = build_media_test(ROOT, env)
+    receipt["test_executable_sha256"] = evidence.watch(executable)
+    result = subprocess.run([str(executable), HLS_TEST, "--exact", "--ignored", "--nocapture", *LIBTEST_FORMAT],
                             cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
     print(result.stdout)
     receipt["output"] = result.stdout

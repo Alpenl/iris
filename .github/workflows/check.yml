@@ -391,6 +391,18 @@ jobs:
           IRIS_V2_PREBUILT_FIXTURES: ${{ runner.temp }}/v2-wasm-fixtures
           IRIS_V2_REUSE_WORKSPACE_TESTS: '1'
           IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD: ${{ (matrix.runner == 'macos-15-intel' || needs.changes.outputs.official_plugins_changed != 'true') && '1' || '0' }}
+      - name: Upload verified plugin runtime and ignored test inventory
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: iris-plugin-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/v2-ci/jit-smoke.json
+            target/v2-ci/jit-smoke.evidence.json
+            target/v2-ci/ignored-tests.json
+            target/v2-ci/ignored-tests.evidence.json
+          if-no-files-found: error
+          retention-days: 7
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner != 'macos-15-intel'
         run: cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner != 'macos-15-intel'
@@ -549,6 +561,18 @@ jobs:
           IRIS_V2_PREBUILT_FIXTURES: ${{ runner.temp }}\v2-wasm-fixtures
           IRIS_V2_REUSE_WORKSPACE_TESTS: '1'
           IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD: ${{ needs.changes.outputs.official_plugins_changed != 'true' && '1' || '0' }}
+      - name: Upload verified plugin runtime and ignored test inventory
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: iris-plugin-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/v2-ci/jit-smoke.json
+            target/v2-ci/jit-smoke.evidence.json
+            target/v2-ci/ignored-tests.json
+            target/v2-ci/ignored-tests.evidence.json
+          if-no-files-found: error
+          retention-days: 7
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         run: cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'

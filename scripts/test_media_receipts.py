@@ -3,15 +3,17 @@ import contextlib
 from importlib.util import module_from_spec, spec_from_file_location
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
+import run_evidence  # noqa: E402
 
 
 def load_script(name):
@@ -128,6 +130,8 @@ class ReceiptPublicationTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.enterContext(contextlib.redirect_stderr(io.StringIO()))
+        self.enterContext(patch.dict(os.environ, GITHUB_ACTIONS="false"))
+        self.enterContext(patch.object(run_evidence, "source_state", return_value=("a" * 40, False)))
 
     def test_missing_tools_replace_prior_success_in_both_commands(self):
         for module, path, options in (
@@ -136,6 +140,7 @@ class ReceiptPublicationTests(unittest.TestCase):
         ):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('{"exit_code": 0, "output": "stale"}', encoding="utf-8")
+            run_evidence.evidence_path(path).write_text('{"status": "passed"}')
             argv = [module.__file__, "--ffmpeg", str(self.root / "missing"), *options]
             with self.subTest(path=path), patch.object(module, "ROOT", self.root), patch.object(sys, "argv", argv):
                 with self.assertRaises(SystemExit) as failure:
@@ -144,6 +149,11 @@ class ReceiptPublicationTests(unittest.TestCase):
                 self.assertNotEqual(receipt["exit_code"], 0)
                 self.assertEqual(failure.exception.code, receipt["exit_code"])
                 self.assertNotIn("output", receipt)
+                kind = "adaptive-receipt" if module is playback else "transport-receipt"
+                record, result = run_evidence.load_evidence(path, kind)
+                self.assertIsNone(result)
+                self.assertEqual(record["status"], "failed")
+                self.assertNotIn(str(self.root), json.dumps(record))
 
     def test_zero_test_filter_and_process_status_both_gate_publication(self):
         path = self.root / "target/v2-contracts/adaptive-receipt.json"
@@ -151,10 +161,19 @@ class ReceiptPublicationTests(unittest.TestCase):
         fixtures.mkdir(parents=True)
         (fixtures / "hls-99.ts").write_bytes(b"stale")
         (fixtures / "unrelated").write_bytes(b"untouched")
+        executable = self.root / "test-binary"
+        executable.write_bytes(b"this test executable")
+        artifact = {"reason": "compiler-artifact", "executable": str(executable),
+                    "profile": {"test": True, "debug_assertions": True},
+                    "target": {"name": "player_scoped_plugin", "kind": ["test"]}}
         for status, log, expected in ((0, HLS_LOG, 0), (0, ZERO_TESTS, 1), (101, HLS_LOG, 101)):
             def run(command, **kwargs):
                 self.assertFalse(path.exists())
+                self.assertFalse(run_evidence.evidence_path(path).exists())
                 if command[0] == "cargo":
+                    self.assertIn("--no-run", command)
+                    return subprocess.CompletedProcess(command, 0, json.dumps(artifact))
+                if command[0] == str(executable):
                     self.assertIn("--exact", command)
                     self.assertIn(playback.HLS_TEST, command)
                     return subprocess.CompletedProcess(command, status, log)
@@ -178,8 +197,81 @@ class ReceiptPublicationTests(unittest.TestCase):
                 receipt = json.loads(path.read_text(encoding="utf-8"))
                 self.assertEqual(receipt["exit_code"], expected)
                 self.assertEqual(receipt["output"], log)
+                record, saved = run_evidence.load_evidence(path, "adaptive-receipt")
+                self.assertEqual(record["status"], "failed" if expected else "passed")
+                if not expected:
+                    self.assertEqual(record["fixtures"], saved["files"])
+                    self.assertEqual(record["executable_sha256"], run_evidence.file_sha256(executable))
+                    self.assertEqual(record["source_commit"], "a" * 40)
+                    self.assertNotIn("output", record)
                 self.assertEqual(set(receipt["files"]), {"reference.mp4", "hls.m3u8", "hls-00.ts"})
                 self.assertEqual((fixtures / "unrelated").read_bytes(), b"untouched")
+
+    def test_release_transport_binds_custom_output_to_binary_and_fixture(self):
+        path = self.root / "custom.json"
+        binary = self.root / "transport-test"
+        binary.write_bytes(b"release executable")
+        helper = self.root / "scripts/benchmark-plugin-v2.py"
+        helper.parent.mkdir()
+        helper.write_text("def windows_sample(process): return 1024, 2.5")
+        artifact = {"reason": "compiler-artifact", "executable": str(binary),
+                    "profile": {"test": True, "debug_assertions": False},
+                    "target": {"name": "player_scoped_plugin", "kind": ["test"]}}
+        probe = {"streams": [{"codec_type": "video", "width": 3840, "height": 2160,
+                              "codec_name": "h264", "r_frame_rate": "24/1"}],
+                 "packets": [{"dts_time": "0", "size": "4"}], "format": {"filename": "private"}}
+        payload = {"samples": [{"bytes": 6, "fetch_ms": 500, "bytes_per_second": 12, "deadline_missed": False}],
+                   "elapsed_seconds": 600, "debug": False, "scope": "transport", "cleanup_ms": 1,
+                   "sampled_host_ledger_bytes": 1, "target_bytes_per_second": 5, "total_bytes": 6,
+                   "paced_bytes_per_second": 0.01, "deadline_misses": 0}
+        log = ("running 1 test\nIRIS_V2_TRANSPORT_RECEIPT=" + json.dumps(payload)
+               + f"\ntest {transport.TRANSPORT_TEST} ... ok\n"
+               + "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 600.00s\n")
+
+        def launch(command, **kwargs):
+            self.assertEqual(command[0], str(binary))
+            self.assertIn(transport.TRANSPORT_TEST, command)
+            kwargs["stdout"].write(log.encode())
+            process = Mock(returncode=0, pid=1)
+            process.poll.side_effect = [None, 0, 0]
+            return process
+
+        def run(command, **kwargs):
+            if command[0] == "cargo":
+                self.assertIn("--release", command)
+                return subprocess.CompletedProcess(command, 0, json.dumps(artifact))
+            if command[0] == "ps":
+                return subprocess.CompletedProcess(command, 0, "12")
+            Path(command[-1]).write_bytes(b"sample")
+            return subprocess.CompletedProcess(command, 0)
+
+        argv = [transport.__file__, "--ffmpeg", __file__, "--ffprobe", __file__, "--output", str(path), "--release"]
+        timer = Mock()
+        timer.monotonic.side_effect = [0, 1, 601]
+        with (patch.object(transport, "ROOT", self.root), patch.object(sys, "argv", argv),
+              patch.object(transport, "time", timer), patch.object(transport.platform, "platform", return_value="offline"),
+              patch.object(transport.platform, "processor", return_value="offline"),
+              patch.object(subprocess, "check_output", side_effect=[json.dumps(probe), "ffmpeg", "rustc"]),
+              patch.object(subprocess, "run", side_effect=run), patch.object(subprocess, "Popen", side_effect=launch)):
+            transport.main()
+        record, saved = run_evidence.load_evidence(path, "transport-receipt")
+        self.assertEqual(record["build_mode"], "release")
+        self.assertTrue(record["command"].endswith("--release"))
+        self.assertEqual(record["executable_sha256"], run_evidence.file_sha256(binary))
+        self.assertEqual(record["fixtures"], {"reference.mp4": saved["fixture"]["sha256"]})
+        self.assertNotIn("private", json.dumps(saved))
+        self.assertNotIn("output", record)
+        self.assertEqual(saved["transport"], payload)
+
+    def test_companion_must_not_alias_a_tool(self):
+        output = self.root / "custom.json"
+        tool = run_evidence.evidence_path(output)
+        tool.write_bytes(b"tool")
+        argv = [transport.__file__, "--ffmpeg", str(tool), "--ffprobe", __file__, "--output", str(output)]
+        with patch.object(sys, "argv", argv), self.assertRaises(SystemExit):
+            transport.main()
+        self.assertEqual(tool.read_bytes(), b"tool")
+        self.assertFalse(output.exists())
 
     def test_successful_generator_exit_cannot_reuse_prior_fixture(self):
         directory = self.root / "target/v2-contracts/adaptive"
