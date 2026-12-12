@@ -26,11 +26,17 @@ fn small_exif() -> Vec<u8> {
 }
 
 fn p3_profile() -> Vec<u8> {
+    rgb_profile(
+        [(0.682, 0.3193), (0.2846, 0.6746), (0.1559, 0.0661)],
+        b"curv\0\0\0\0\0\0\0\0",
+    )
+}
+
+fn rgb_profile(xyz: [(f64, f64); 3], curve: &[u8]) -> Vec<u8> {
     let mut b = vec![0; 132 + 12 * 6];
     b[16..20].copy_from_slice(b"RGB ");
     b[36..40].copy_from_slice(b"acsp");
     b[128..132].copy_from_slice(&6u32.to_be_bytes());
-    let xyz = [(0.682, 0.3193), (0.2846, 0.6746), (0.1559, 0.0661)];
     for (i, sig) in [b"rXYZ", b"gXYZ", b"bXYZ", b"rTRC", b"gTRC", b"bTRC"]
         .into_iter()
         .enumerate()
@@ -47,8 +53,8 @@ fn p3_profile() -> Vec<u8> {
                 b.extend(((v * 65536.0) as i32).to_be_bytes());
             }
         } else {
-            b[tag + 8..tag + 12].copy_from_slice(&12u32.to_be_bytes());
-            b.extend(b"curv\0\0\0\0\0\0\0\0");
+            b[tag + 8..tag + 12].copy_from_slice(&(curve.len() as u32).to_be_bytes());
+            b.extend(curve);
         }
     }
     let len = b.len() as u32;
@@ -369,6 +375,61 @@ fn sparse_reader_enforces_both_budgets_cancellation_and_consistent_lengths() {
     assert!(reader.read_exact(&mut [0]).is_err());
     assert_eq!(calls, 2);
     assert!(Sparse::open(|_, _| panic!("cancelled before first request"), &cancel).is_none());
+}
+
+#[test]
+fn png_skips_duplicate_profiles_even_if_the_first_fails_to_inflate() {
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+        out.extend((body.len() as u32).to_be_bytes());
+        out.extend(kind);
+        out.extend(body);
+        out.extend([0; 4]); // The header probe skips CRCs.
+    }
+
+    // ICC parametric curve type 3, with the sRGB transfer function.
+    let mut curve = b"para\0\0\0\0\0\x03\0\0".to_vec();
+    for value in [2.4, 1. / 1.055, 0.055 / 1.055, 1. / 12.92, 0.04045] {
+        curve.extend(((value * 65536.) as i32).to_be_bytes());
+    }
+    let srgb = rgb_profile(
+        [(0.6484, 0.3309), (0.3212, 0.5979), (0.1559, 0.0661)],
+        &curve,
+    );
+    let mut profile = b"sRGB\0\0".to_vec();
+    profile.extend(miniz_oxide::deflate::compress_to_vec_zlib(&srgb, 6));
+    let mut exif = b"II*\0\x08\0\0\0\x01\0".to_vec();
+    exif.extend(entry(0x0112, 3, 1, 6));
+    exif.extend([0; 4]);
+
+    for damaged in [false, true] {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        chunk(
+            &mut png,
+            b"IHDR",
+            &[0, 0, 0, 32, 0, 0, 0, 16, 8, 2, 0, 0, 0],
+        );
+        if damaged {
+            chunk(&mut png, b"iCCP", b"sRGB\0\0invalid zlib");
+            // A second broken profile crosses the initial range. The remote
+            // probe should seek past its body without downloading it.
+            chunk(&mut png, b"iCCP", &vec![0; 2 * PREFIX]);
+        }
+        chunk(&mut png, b"iCCP", &profile);
+        chunk(&mut png, b"eXIf", &exif);
+        chunk(&mut png, b"IEND", &[]);
+
+        let photo = probe_bytes(&png, None);
+        assert_eq!(photo.size, Some((32, 16)));
+        assert_eq!(photo.exif_orientation, Some(6));
+        assert_eq!(photo.display_dimensions(0), Some((16, 32)));
+        assert_eq!(
+            photo.colour.map(|c| c.display_name()),
+            (!damaged).then_some("sRGB")
+        );
+        let (remote, reads) = sparse_photo(&png);
+        assert_eq!(remote, photo);
+        assert!(reads.iter().map(|r| r.1).sum::<usize>() < 2 * PREFIX);
+    }
 }
 
 #[test]
