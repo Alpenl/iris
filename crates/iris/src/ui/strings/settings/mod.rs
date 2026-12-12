@@ -340,6 +340,14 @@ pub(in crate::ui) const fn write_blocked_desc(loc: UiLocale) -> &'static str {
     )
 }
 
+pub(in crate::ui) const fn retry_settings_save(loc: UiLocale) -> &'static str {
+    loc.pick("重试保存", "Retry Save")
+}
+
+pub(in crate::ui) const fn settings_saved(loc: UiLocale) -> &'static str {
+    loc.pick("设置已保存", "Settings saved")
+}
+
 pub(in crate::ui) const fn settings_not_saved(loc: UiLocale) -> &'static str {
     loc.pick(
         "设置已在本次使用中生效，但未能保存到 settings.conf。请检查可用空间和写入权限。",

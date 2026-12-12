@@ -220,11 +220,27 @@ def check_privacy(session, movie, close_first):
             states[wid] = hover(session, 35 if enabled else 55)
             session.move_mouse(220, 200)
         if enabled:
+            key(session, f"{MOD}-,")
+            button = wait(lambda: interaction(session), lambda r: r["retry_settings"],
+                          "retry button in Settings")["retry_settings"]
+            click(session, button)
+            wait(session.query_ui_line, lambda r: "settings.conf" in r, "failed retry warning")
+            failed = interaction(session)
+            check(failed["privacy"] and failed["save_pending"] and failed["retry_settings"], failed)
             profile.rmdir()
             if original.exists():
                 original.replace(profile)
+            click(session, failed["retry_settings"])
+            wait(lambda: interaction(session),
+                 lambda r: not r["save_pending"] and not r["retry_settings"], "successful retry")
+            check("privacy_mode = true" in profile.read_text(encoding="utf-8"), "retry lost privacy")
+            key(session, "escape")
+            for wid, before in states.items():
+                state = focus_window(session, wid)
+                check(state["privacy"] and not state["save_pending"], state)
+                check(state["preview_epoch"] == before["preview_epoch"], "retry reset preview")
     check("privacy_mode = false" in profile.read_text(encoding="utf-8"), "save did not recover")
-    result = {"windows": len(states), "transitions": 2, "recovered_save": True}
+    result = {"windows": len(states), "transitions": 2, "retry_failed_then_saved": True}
     if sys.platform == "darwin":
         closing, remaining = (first, second) if close_first else (second, first)
         focus_window(session, closing["window_id"])

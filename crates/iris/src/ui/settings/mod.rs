@@ -139,11 +139,12 @@ fn matching_settings_entries_with_target(
 
 fn render_save_warning(
     model: &Entity<WindowShell>,
+    m: &WindowShell,
     pending: bool,
     blocked: &[&'static str],
-    loc: UiLocale,
     t: ThemeTokens,
 ) -> AnyElement {
+    let loc = m.ui_locale();
     let names = blocked.join(loc.pick("、", ", "));
     let cfg_dir = settings_path().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
     let safe = ThemeTokens::default();
@@ -185,30 +186,41 @@ fn render_save_warning(
                 }),
         )
         .when(pending, |d| {
-            d.child(
-                chip_button(
-                    "retry-settings-save",
-                    loc.pick("重试保存", "Retry Save"),
-                    false,
-                    safe,
-                )
-                .on_click(model_listener(model, |this, _, _, cx| {
-                    if !this.app.workbench().settings_save_pending() {
-                        return;
-                    }
-                    let saved = this.app.workbench_mut().retry_settings_save();
-                    let loc = this.ui_locale();
-                    if !this.app.workbench().settings_save_pending() {
-                        super::window_manager::WindowManager::defer_workbench_sync(this, cx);
-                    }
-                    if saved {
-                        this.show_toast(loc.pick("设置已保存", "Settings saved"), cx);
-                    } else {
-                        this.show_error_toast(s_str::settings_not_saved(loc), cx);
-                    }
-                    this.notify_ui(cx);
-                })),
+            let button = chip_button(
+                "retry-settings-save",
+                s_str::retry_settings_save(loc),
+                false,
+                safe,
             )
+            .on_click(model_listener(model, |this, _, _, cx| {
+                if !this.app.workbench().settings_save_pending() {
+                    return;
+                }
+                let saved = this.app.workbench_mut().retry_settings_save();
+                let loc = this.ui_locale();
+                if !this.app.workbench().settings_save_pending() {
+                    super::window_manager::WindowManager::defer_workbench_sync(this, cx);
+                }
+                if saved {
+                    this.show_toast(s_str::settings_saved(loc), cx);
+                } else if this.app.workbench().is_settings_write_blocked() {
+                    this.show_error_toast(s_str::write_blocked_desc(loc), cx);
+                } else {
+                    this.show_error_toast(s_str::settings_not_saved(loc), cx);
+                }
+                this.notify_ui(cx);
+            }));
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            let button = {
+                let slot = m.chrome.probes.retry_settings.clone();
+                button.relative().child(
+                    gpui::canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {})
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                )
+            };
+            d.child(button)
         })
         .when_some(cfg_dir, |d, dir| {
             d.child(
@@ -697,9 +709,9 @@ pub(in crate::ui) fn render_settings(
                         .when(!blocked_configs.is_empty() || pending_save, |d| {
                             d.child(render_save_warning(
                                 model,
+                                m,
                                 pending_save,
                                 &blocked_configs,
-                                loc,
                                 t,
                             ))
                         })

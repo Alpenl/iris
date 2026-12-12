@@ -451,7 +451,7 @@ impl WindowShell {
                         "\"pause_dispatches\":{},\"privacy\":{},\"save_pending\":{},",
                         "\"write_blocked\":{},\"preview_epoch\":{},\"hover_buckets\":{:?},",
                         "\"video_thumbnails\":{},\"photo_thumbnails\":{},",
-                        "\"directory_covers\":[{}],",
+                        "\"directory_covers\":[{}],\"retry_settings\":{},",
                         "\"painted_preview\":{},\"timeline\":{}}}"
                     ),
                     self.window_id,
@@ -468,6 +468,7 @@ impl WindowShell {
                     thumbnails,
                     self.catalog_ui.thumbs.len(),
                     covers,
+                    json_bounds(self.chrome.probes.retry_settings.get()),
                     painted.as_deref().unwrap_or("null"),
                     json_bounds(self.chrome.probes.progress_bounds.get()),
                 );
