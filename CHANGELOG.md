@@ -6,27 +6,35 @@ All notable changes to Iris are documented in this file.
 
 ---
 
-## [Unreleased]
+## [v0.0.35] — 2026-12-12
 
-### Fixed
+### Queues and privacy
 
-- Protected settings that this version cannot safely rewrite. Failed saves now show a retry action in Settings, and privacy changes warn when they only apply to the current session.
-- Restored the original files after a failed backup import and identified any sections that could not be recovered.
-- Cleared pending recent-history edits across windows and prevented old preview jobs from restoring discarded images. Released evicted preview textures when browsing long videos and large folders. Fixed duplicate cleanup of plugin SVG images after reload.
-- Kept the bottom controls within the window at larger interface sizes. Corrected sidebar commands and interface size search in the command palette. Rotation and mirroring now skip audio and empty windows and retain the previous orientation if the player rejects a command.
-- Made log write failures and subsequent recovery visible alongside the log paths in Settings.
-- Saved large queues without truncation and preserved independent Play Next insertions across windows. Queue files and local playlists now allow 10,000 items and 8 MiB. Unsaved changes show a warning, and folder scans started before a privacy change cannot append into the new session.
-- Continued reading short HTTP 206 responses from plugin media sources when more data remains.
-- Added a confirmation step to recover supported sections of v0.0.11 backups while preserving current custom presets.
-- Restored the previous macOS app when the replacement cannot be installed or macOS rejects its launch.
+- Queues and local playlists now support up to 10,000 items and 8 MiB. Iris warns when changes cannot be saved.
+- Saving the shared queue preserves edits and Play Next insertions from other windows.
+- Leaving privacy mode restores the previous queue. Folder scans, playback progress and pending history edits respect privacy changes across windows. Old preview jobs can no longer bring back cleared images.
 
-- Grouped the blue always-on-top button with the native macOS window controls in both standard and frameless windows. The four buttons reveal their symbols together.
-- Kept media details and the close button below the top controls during hover ([#245](https://github.com/Alpenl/iris/issues/245)). The frameless sidebar hint now appears only when the sidebar is hidden.
-- Restored the previous queue on leaving privacy mode. Pending imports, playback progress, and cached previews now respect privacy changes across windows.
-- Preserved queue edits from other windows when saving the shared queue for the next launch.
-- Added plugin setup and removal actions for unavailable recent items. Switching media clears stale playback errors and favorite notifications.
-- Corrected media dimensions in load events and recorded clean shutdowns before macOS exits.
-- Fixed reentrant input dispatch in devtools. The UI harness now checks inspector placement, uses actual window sizes, and handles macOS temporary path aliases.
+### Settings, backups and updates
+
+- Iris protects settings it cannot safely rewrite, offers a retry after a failed save and warns when a privacy change applies only to the current session. Settings also shows when log writes fail or recover.
+- If a backup import fails, Iris restores the original files and identifies any sections it could not recover. Iris asks for confirmation before recovering supported sections of v0.0.11 backups and keeps your current custom presets.
+- On macOS, the updater restores the previous app if installation fails or macOS rejects the new app at launch.
+
+### Playback and windows
+
+- Media details and the close button stay below the top controls on hover ([#245](https://github.com/Alpenl/iris/issues/245)). The bottom controls now fit at larger interface sizes. Frameless windows show the sidebar hint only when the sidebar is hidden.
+- On macOS, the blue always-on-top button sits beside the three native window buttons. All four reveal their symbols together in standard and frameless windows.
+- Plugin media streams continue reading after short HTTP 206 responses. Unavailable recent items now offer plugin setup and removal actions.
+- Switching media clears old playback errors and favorite notifications. Iris reports the correct dimensions on load. Rotation and mirroring skip audio and empty windows and preserve the previous orientation if the player rejects the command.
+- Iris frees preview textures as they leave the cache and avoids duplicate cleanup of plugin SVG images. The command palette finds interface sizes and runs the correct sidebar commands.
+
+### Development and release checks
+
+- Local checks and CI share one set of file selection rules. CI discovers Python tests and reports which ignored Rust tests ran and which still need manual verification.
+- Plugin checks reject empty test runs and compare the plugins loaded by Iris with the published content digests. GitHub Releases and signed update manifests now share the same changelog entry.
+- Fixed reentrant input dispatch in devtools, improved window size and inspector checks, and recorded clean shutdowns before macOS exits.
+
+---
 
 ## [v0.0.34] — 2026-12-12
 
