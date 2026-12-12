@@ -66,6 +66,7 @@ pub(super) enum PopoverAction {
     ToggleMute,
     ToggleFavorite,
     FitImage,
+    FitPhotoWidth,
     ToggleImageSize,
     ToggleFilmstrip,
     ToggleSlideshow,
@@ -354,6 +355,7 @@ fn build_speed_model(m: &WindowShell) -> PopoverModel<NeverStatic, ValueRow> {
 
 fn build_photo_zoom_model(m: &WindowShell) -> PopoverModel<NeverStatic, ValueRow> {
     let fit = m.photo_fits_window();
+    let width = m.active().image.fits_width();
     let mut nodes = vec![ScrollNode::Action {
         label: m.ui_locale().pick("适应窗口", "Fit to Window").into(),
         action: PopoverAction::FitImage,
@@ -378,12 +380,18 @@ fn build_photo_zoom_model(m: &WindowShell) -> PopoverModel<NeverStatic, ValueRow
             action: PopoverAction::SetPhotoScale(scale),
             row: ValueRow {
                 index: nodes.len(),
-                active: !fit && current.is_some_and(|s| (s - scale).abs() < 1e-9),
+                active: !fit && !width && current.is_some_and(|s| (s - scale).abs() < 1e-9),
             },
         });
     }
     let loc = m.ui_locale();
     for (label, action, active, available) in [
+        (
+            loc.pick("适应宽度", "Fit to Width"),
+            PopoverAction::FitPhotoWidth,
+            width,
+            m.photo_view_at_width().is_some(),
+        ),
         (
             loc.pick("照片图库", "Photo Gallery"),
             PopoverAction::Gallery,
@@ -862,6 +870,17 @@ pub(super) fn render_popover(
 }
 
 impl WindowShell {
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) fn photo_width_menu_index(&self) -> Option<usize> {
+        if self.overlays.popover != Some(PopoverKind::PhotoZoom) {
+            return None;
+        }
+        build_photo_zoom_model(self)
+            .entries()
+            .iter()
+            .position(|entry| entry.action == PopoverAction::FitPhotoWidth)
+    }
+
     pub(super) fn dismiss_popover(&mut self, cx: &mut Context<Self>) {
         self.overlays.popover = None;
         self.overlays.popover_index = None;
@@ -983,6 +1002,16 @@ impl WindowShell {
             PopoverAction::FitImage => {
                 self.dismiss_popover(cx);
                 self.fit_image(&FitImage, window, cx);
+                self.notify_ui(cx);
+            }
+            PopoverAction::FitPhotoWidth => {
+                self.dismiss_popover(cx);
+                if let Some(view) = self.photo_view_at_width() {
+                    self.app.playback_mut().take_pending_photo_actual();
+                    let previous = self.active().image;
+                    self.active_mut().image = view;
+                    self.apply_image_change(previous, cx);
+                }
                 self.notify_ui(cx);
             }
             PopoverAction::ToggleImageSize => {

@@ -564,6 +564,23 @@ impl WindowShell {
             "interaction" => {
                 // Do not dump media paths, clipboard data or user-entered text.
                 let (epoch, buckets, thumbnails) = self.video_preview.debug_cache_state();
+                let image = self.active().image;
+                let width_index = self
+                    .photo_width_menu_index()
+                    .map_or_else(|| "null".into(), |n| n.to_string());
+                let scroll_y = if image.fits_width()
+                    && self.photo_ready()
+                    && !self.settings().privacy_mode
+                    && self.playback_view().may_share_current_identity()
+                {
+                    let (viewport, media) = self.image_geometry();
+                    let height = image.displayed(viewport, media)[1];
+                    let extent = (height - viewport[1]).max(0.);
+                    let offset = (extent * 0.5 - image.pan[1] * height).clamp(0., extent);
+                    format!("[{offset:.3},{extent:.3}]")
+                } else {
+                    "null".into()
+                };
                 let zoom_label =
                     if self.playback_view().kind() == Some(iris_core::library::Kind::Photo) {
                         json_escape(&self.photo_zoom_label(f64::from(window.scale_factor())))
@@ -620,6 +637,7 @@ impl WindowShell {
                         "\"write_blocked\":{},\"preview_epoch\":{},\"hover_buckets\":{:?},",
                         "\"video_thumbnails\":{},\"photo_thumbnails\":{},\"media_ready\":{},{}, ",
                         "\"photo_zoom\":{},\"photo_zoom_label\":{},\"filmstrip\":{},\"slideshow\":{},\"photo_shuffled\":{},",
+                        "\"photo_width_index\":{},\"photo_fit_width\":{},\"photo_scroll_y\":{},",
                         "\"directory_covers\":[{}],\"photo_culling\":{},\"retry_settings\":{},",
                         "\"painted_preview\":{},\"timeline\":{}}}"
                     ),
@@ -651,6 +669,9 @@ impl WindowShell {
                     json_bounds(self.chrome.probes.filmstrip_bounds.get()),
                     self.catalog_ui.slideshow.is_active(),
                     self.catalog_ui.slideshow.shuffled(),
+                    width_index,
+                    image.fits_width(),
+                    scroll_y,
                     covers,
                     culling,
                     json_bounds(self.chrome.probes.retry_settings.get()),

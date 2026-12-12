@@ -320,9 +320,18 @@ impl WindowShell {
         !self.active().image.zoomed()
     }
 
+    pub(super) fn photo_view_at_width(&self) -> Option<ImageView> {
+        if self.gallery_open() || self.photo_open_failed() || !self.photo_ready() {
+            return None;
+        }
+        let (viewport, media) = self.image_geometry();
+        ImageView::fit_photo_width(viewport, media)
+    }
+
     pub(super) fn photo_at_actual_size(&self, scale_factor: f64) -> bool {
         let (viewport, media) = self.image_geometry();
         !self.photo_fits_window()
+            && !self.active().image.fits_width()
             && self
                 .active()
                 .image
@@ -522,6 +531,17 @@ impl WindowShell {
             },
             self.input_context(),
         ) {
+            // Only the plain photo wheel scrolls in width mode. Modified
+            // wheel bindings, pinch gestures and ordinary fit keep zooming.
+            Some(PointerCommand::Zoom(_))
+                if !ctrl && !shift && self.active().image.fits_width() =>
+            {
+                let (viewport, media) = self.image_geometry();
+                let previous = self.active().image;
+                self.active_mut().image.pan_by([0., raw_y], viewport, media);
+                self.apply_image_change(previous, cx);
+                cx.stop_propagation();
+            }
             Some(PointerCommand::Zoom(delta)) => {
                 let scale = if ev.delta.precise() { 0.45 } else { 1.0 };
                 self.zoom_at(delta * scale, Some(ev.position), cx);
