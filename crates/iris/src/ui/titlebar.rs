@@ -12,8 +12,8 @@
 //! - Middle: `WindowControlArea::Drag` (leaving top 4px unobstructed for `HTTOP` when windowed)
 //!   containing `IRIS` (responsive `vX.Y.Z`) + divider + filename-prioritized breadcrumb
 //! - Right: `[UpdatePill?]` `[PresetPill]` `[Frameless]` `[Settings]` (`[SidebarToggle]` when `Side::Right`) |
-//!   `[Pin]` + compact 40px Win11 OS caption trio (`WindowControlArea::{Min, Max, Close}` with
-//!   inactive dimming & `#C42B1C` Close hover)
+//!   compact 40px Win11 caption strip: `[Pin]` + OS trio (`WindowControlArea::{Min, Max, Close}`)
+//!   with shared inactive dimming & `#C42B1C` Close hover
 
 use super::kit::icon_px;
 use crate::ui::kit::IconSize;
@@ -288,15 +288,6 @@ pub(super) fn render_titlebar(
             .children(update_pill)
             .child(preset_pill)
             .children(right_tool_elements);
-        let win_control_group = div()
-            .flex_none()
-            .h_full()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .child(render_win_pin_button(model, m, modal_open, t))
-            .child(win_controls(m, window, false, true, t));
-
         bar.child(
             div()
                 .flex_none()
@@ -318,7 +309,7 @@ pub(super) fn render_titlebar(
         ))
         .child(right_tools)
         .child(titlebar_divider(hide_dividers, t, 2.))
-        .child(win_control_group)
+        .child(win_controls(model, m, window, false, true, t))
     }
 }
 
@@ -388,15 +379,14 @@ pub(super) fn render_minimal_window_controls(
                         d.border_b_1().border_l_1().border_color(t.line)
                     })
             })
-            .child(render_win_minimal_pin_button(
+            .child(win_controls(
                 model,
                 m,
-                modal_open,
-                blocking_overlay,
                 window,
+                modal_open,
+                !blocking_overlay,
                 t,
             ))
-            .child(win_controls(m, window, modal_open, !blocking_overlay, t))
     }
 }
 
@@ -1254,79 +1244,6 @@ fn render_pin_light(
         )
 }
 
-/// Native-style Windows Minimal caption cell for Always-on-Top `Pin`, matching the
-/// 40px flush geometry and inactive-window dimming of `Min` / `Max` / `Close`.
-fn render_win_minimal_pin_button(
-    model: &Entity<WindowShell>,
-    m: &WindowShell,
-    modal_open: bool,
-    disabled: bool,
-    window: &Window,
-    t: ThemeTokens,
-) -> Stateful<Div> {
-    const GROUP: &str = "win-minimal-pin";
-    let loc = m.ui_locale();
-    let pinned = m.settings().always_on_top;
-    let interactive = !modal_open && !disabled;
-    let rest_fg = if pinned {
-        t.accent
-    } else if window.is_window_active() {
-        t.text_muted
-    } else {
-        t.text_faint
-    };
-    let hover_fg = if pinned { t.accent } else { t.text };
-    let tip_label = if pinned {
-        loc.pick("取消窗口置顶", "Disable Always on Top")
-    } else {
-        loc.pick("窗口置顶", "Always on Top")
-    };
-    // Omit `WindowControlArea` so GPUI's `WM_NCHITTEST` falls through to `HTTOP` on the
-    // unmaximized top 4px resize edge while handling normal clicks below it (and full
-    // height when maximized).
-    div()
-        .id(("win-pin", usize::from(pinned)))
-        .group(GROUP)
-        .relative()
-        .w(px(WIN_CAPTION_BTN_W))
-        .h_full()
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(pinned, |d| d.bg(t.selected))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .when(modal_open, |d| d.opacity(0.45))
-        .when(!interactive, |d| d.cursor_default())
-        .when(interactive, |d| {
-            d.cursor_pointer()
-                .tooltip(tip(tip_label, m.key_hint("toggle_always_on_top")))
-                .hover(move |s| s.bg(t.hover))
-                .active(move |s| s.bg(t.selected))
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
-                }))
-        })
-        .child(
-            icon_px(Icon::Pin, px(12.), rest_fg).when(interactive, |ic| {
-                ic.group_hover(GROUP, move |s| s.text_color(hover_fg))
-            }),
-        )
-        .when(pinned, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .bottom(px(1.))
-                    .left(px(12.))
-                    .right(px(12.))
-                    .h(px(2.))
-                    .rounded(px(1.))
-                    .bg(t.accent),
-            )
-        })
-}
-
 fn render_frameless_button(
     model: &Entity<WindowShell>,
     m: &WindowShell,
@@ -1385,68 +1302,6 @@ fn render_frameless_button(
                 Icon::Frameless,
                 IconSize::Sm,
                 if frameless { t.accent } else { t.text_dim },
-                t,
-            )
-            .when(interactive, |ic| {
-                ic.group_hover(GROUP, move |s| s.text_color(t.text))
-            }),
-        )
-}
-
-fn render_win_pin_button(
-    model: &Entity<WindowShell>,
-    m: &WindowShell,
-    modal_open: bool,
-    t: ThemeTokens,
-) -> Stateful<Div> {
-    const GROUP: &str = "win-pin";
-    let loc = m.ui_locale();
-    let pinned = m.settings().always_on_top;
-    let pin_hint = m.key_hint("toggle_always_on_top");
-    let tip_label = if pinned {
-        loc.pick("取消窗口置顶", "Disable Always on Top")
-    } else {
-        loc.pick("窗口置顶", "Always on Top")
-    };
-    let interactive = !modal_open;
-    let btn_h = t.control_h_sm;
-    div()
-        .id((GROUP, usize::from(pinned)))
-        .group(GROUP)
-        .h(btn_h)
-        .min_w(btn_h)
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(t.radius_sm)
-        .when(pinned, |d| {
-            d.bg(t.selected).border_1().border_color(t.accent)
-        })
-        .when(interactive, |d| d.tooltip(tip(tip_label, pin_hint)))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .when(modal_open, |d| d.opacity(0.45))
-        .when(!interactive, |d| d.cursor_default())
-        .when(interactive, |d| {
-            d.cursor_pointer()
-                .hover(move |s| {
-                    if pinned {
-                        s.bg(t.hover).border_color(t.accent)
-                    } else {
-                        s.bg(t.hover)
-                    }
-                })
-                .active(move |s| s.bg(t.selected))
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
-                }))
-        })
-        .child(
-            icon(
-                Icon::Pin,
-                IconSize::Sm,
-                if pinned { t.accent } else { t.text_dim },
                 t,
             )
             .when(interactive, |ic| {
@@ -1826,13 +1681,13 @@ struct WinCaptionStyle {
 fn win_caption_btn(
     id: impl Into<ElementId>,
     group: &'static str,
-    area: WindowControlArea,
+    area: Option<WindowControlArea>,
     glyph: Icon,
     style: WinCaptionStyle,
     tooltip_label: Option<&'static str>,
 ) -> Stateful<Div> {
-    // Do NOT call `stop_propagation()` or attach `on_click`: GPUI's Win32 NC handlers
-    // dispatch SW_MINIMIZE, SW_MAXIMIZE/SW_NORMAL, Win11 Snap Layouts, and WM_CLOSE natively.
+    // With an `area`, do NOT call `stop_propagation()` or attach `on_click`: GPUI's Win32 NC
+    // handlers dispatch SW_MINIMIZE, SW_MAXIMIZE/SW_NORMAL, Win11 Snap Layouts, and WM_CLOSE natively.
     // Inset the `WindowControlArea` top by 4px when unmaximized so Win32 `HTTOP`/`HTTOPRIGHT`
     // top-edge resize works over the caption strip while keeping maximized `(max_x, 0)` flush.
     div()
@@ -1851,15 +1706,17 @@ fn win_caption_btn(
             d.hover(move |s| s.bg(style.hover_bg))
                 .active(move |s| s.bg(style.active_bg))
                 .when_some(tooltip_label, |d, label| d.tooltip(tip(label, None)))
-                .child(
-                    div()
-                        .absolute()
-                        .top(if style.maximized { px(0.) } else { px(4.) })
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .window_control_area(area),
-                )
+                .when_some(area, |d, area| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(if style.maximized { px(0.) } else { px(4.) })
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .window_control_area(area),
+                    )
+                })
         })
         .child(
             icon_px(glyph, px(11.), style.rest_fg).when(style.interactive, |ic| {
@@ -1868,9 +1725,11 @@ fn win_caption_btn(
         )
 }
 
-/// Windows 11 compact 40px OS caption trio (`Minimize`, `Maximize/Restore`, `Close`)
-/// bound to GPUI `WindowControlArea` with inactive-window glyph dimming.
+/// Windows 11 compact 40px caption strip shared by both window frames: `Pin`, then the OS
+/// trio (`Minimize`, `Maximize/Restore`, `Close`) bound to GPUI `WindowControlArea`.
+/// All four share size, hover and inactive-window dimming; pinning only fills the symbol.
 fn win_controls(
+    model: &Entity<WindowShell>,
     m: &WindowShell,
     window: &Window,
     dimmed: bool,
@@ -1903,10 +1762,43 @@ fn win_controls(
         interactive,
     };
 
+    let pinned = m.settings().always_on_top;
+    let modal_open = m.has_active_modal();
+    let pin_style = WinCaptionStyle {
+        dimmed: modal_open,
+        interactive: interactive && !modal_open,
+        ..neutral
+    };
+    // No `WindowControlArea`: `WM_NCHITTEST` then still yields `HTTOP` on the unmaximized
+    // top 4px resize edge, and GPUI handles clicks below it.
+    let pin_btn = win_caption_btn(
+        ("win-pin", usize::from(pinned)),
+        "win-pin",
+        None,
+        if pinned { Icon::PinFill } else { Icon::Pin },
+        pin_style,
+        None,
+    )
+    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+    .when(pin_style.interactive, |d| {
+        d.tooltip(tip(
+            if pinned {
+                loc.pick("取消窗口置顶", "Disable Always on Top")
+            } else {
+                loc.pick("窗口置顶", "Always on Top")
+            },
+            m.key_hint("toggle_always_on_top"),
+        ))
+        .on_click(model_listener(model, |this, _, w, cx| {
+            this.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
+        }))
+    });
+
     let min_btn = win_caption_btn(
         "win-min",
         "win-min",
-        WindowControlArea::Min,
+        Some(WindowControlArea::Min),
         Icon::Minimize,
         neutral,
         Some(loc.pick("最小化", "Minimize")),
@@ -1915,7 +1807,7 @@ fn win_controls(
     let max_btn = win_caption_btn(
         ("win-max", usize::from(maximized)),
         "win-max",
-        WindowControlArea::Max,
+        Some(WindowControlArea::Max),
         if maximized {
             Icon::Restore
         } else {
@@ -1928,7 +1820,7 @@ fn win_controls(
     let close_btn = win_caption_btn(
         "win-close",
         "win-close",
-        WindowControlArea::Close,
+        Some(WindowControlArea::Close),
         Icon::Close,
         close_style,
         Some(loc.pick("关闭", "Close")),
@@ -1939,6 +1831,7 @@ fn win_controls(
         .flex_none()
         .flex()
         .items_center()
+        .child(pin_btn)
         .child(min_btn)
         .child(max_btn)
         .child(close_btn)
