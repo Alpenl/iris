@@ -14,18 +14,19 @@ tests:
   icc    check swatch changes (measure profile accuracy with icc-report.py)
   huge   check fitted grid and corner marker after scaling, with RSS before/after
   flip   ~48 MP JPEG and HEIC flip latency (key right), plus a 10-press burst
+  ui-flip  UI reply times and cached readiness for single steps and a 10-press burst
 
 Writes OUTDIR/results.json (one JSON line appended per run), snapshots
 OUTDIR/<test>-<file>.png and Iris's stderr in OUTDIR/iris-stderr.log.
-Latency is measured until mpv reports video-params for the new file; texture
-upload and presentation are not included.
+flip measures mpv video-params availability. ui-flip polls only the UI cache
+until it reports the target ready. Neither measures screen presentation.
 """
 import argparse, json, os, queue, re, runpy, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 from photo_frames import (
     huge_matches, huge_samples, icc_fixtures, icc_hashes, icc_matches, icc_samples,
-    layout_matches, measure_flip, quadrants, transform_fixtures, transform_steps, wait_for_photo,
+    layout_matches, measure_flip, measure_ui_flip, quadrants, transform_fixtures, transform_steps, wait_for_photo,
 )
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -37,7 +38,7 @@ _ap.add_argument("--repo", default=os.path.dirname(os.path.dirname(os.path.abspa
                  help="repository root (default: the parent of scripts/)")
 _ap.add_argument("--bin", help="Iris debug/devtools binary (default: REPO/target/release/iris[.exe])")
 _ap.add_argument("outdir")
-_ap.add_argument("tests", nargs="+", choices=["probe", "exif", "transforms", "heic", "icc", "huge", "flip"])
+_ap.add_argument("tests", nargs="+", choices=["probe", "exif", "transforms", "heic", "icc", "huge", "flip", "ui-flip"])
 _args = _ap.parse_args()
 
 REPO, OUT = _args.repo, os.path.abspath(_args.outdir)
@@ -352,11 +353,10 @@ try:
                            mpv=list(iris.mpv_msgs))
         results["huge"] = r
 
-    if "flip" in TESTS:
-        r = {}
-        for folder, ext in [("flip-jpg", "jpg"), ("flip-heic", "heic")]:
-            r[folder] = measure_flip(iris, Path(MEDIA) / folder, ext)
-        results["flip"] = r
+    for name, measure in [("flip", measure_flip), ("ui-flip", measure_ui_flip)]:
+        if name in TESTS:
+            results[name] = {folder: measure(iris, Path(MEDIA) / folder, ext)
+                             for folder, ext in [("flip-jpg", "jpg"), ("flip-heic", "heic")]}
 except (Exception, KeyboardInterrupt):
     if "icc" in TESTS:
         # Never analyse the previous run with partially replaced screenshots.

@@ -1,6 +1,7 @@
 """Pixel and timing checks for photo-harness.py."""
 import hashlib
 from itertools import zip_longest
+import json
 import math
 import os
 from pathlib import Path
@@ -34,13 +35,18 @@ def wait_for_photo(iris, path, start, timeout, width=None):
     return None
 
 
-def measure_flip(iris, folder, ext):
+def flip_photos(folder, ext):
     # The fixture generator creates exactly 20 different widths in each format.
     photos = [(folder / f"flip-{i:02d}-w{width}.{ext}", width)
               for i, width in enumerate(range(8064, 8024, -2))]
     for path, _ in photos:
         if not path.is_file():
             raise RuntimeError(f"Missing flip fixture {path}")
+    return photos
+
+
+def measure_flip(iris, folder, ext):
+    photos = flip_photos(folder, ext)
 
     def step(direction, target, count=1):
         path, width = target
@@ -68,6 +74,78 @@ def measure_flip(iris, folder, ext):
     burst = step("left", photos[-12], count=10)
     return dict(first_load=first_load, latencies_ms=latencies, burst_10_ms=burst,
                 rss=iris.rss_mb(), mpv=list(iris.mpv_msgs)[:20])
+
+
+def ui_flip_step(iris, path, width, *, keys=("right",), timeout=30):
+    """Only probe the UI cache while timing. mpv property reads can stall the UI themselves."""
+    start = time.perf_counter()
+    deadline = start + timeout
+
+    def reply(command, before):
+        prefix = f"[iris/control] {command} "
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            raise RuntimeError(f"Timed out waiting for the UI to load {path}")
+        received, line = iris.wait_for(prefix, remaining)
+        if not before <= received <= deadline:
+            raise RuntimeError(f"Stale or late {command} reply for {path}")
+        return line[len(prefix):], received, received - before
+
+    def probe(command):
+        before = time.perf_counter()
+        iris.send(command)
+        return reply(command, before)
+
+    # A burst must be queued without waiting for each acknowledgement.
+    sent = []
+    for key in keys:
+        if sent:
+            time.sleep(0.05)
+        sent.append(time.perf_counter())
+        iris.send(f"key {key}")
+    delays = []
+    for key, before in zip(keys, sent, strict=True):
+        line, _, elapsed = reply("key", before)
+        if line != f"{key} handled=true":
+            raise RuntimeError(f"Unhandled or unexpected {key} key before {path}: {line}")
+        delays.append(round(elapsed * 1000, 1))
+    replies = []
+    while True:
+        state, _, latency = probe("state")
+        replies.append(latency)
+        if f" video=({width}, " in state:
+            interaction, received, latency = probe("interaction")
+            replies.append(latency)
+            ready = json.loads(interaction).get("media_ready")
+            if not isinstance(ready, bool):
+                raise RuntimeError("ui-flip requires a devtools build with media_ready")
+            if ready:
+                # Verify the destination independently, after the last timed reply.
+                current, _ = iris.get("path")
+                actual, _ = iris.get("video-params/w")
+                if not current or normalized_media_path(current) != normalized_media_path(path) or actual != str(width):
+                    raise RuntimeError(f"Expected {path} ({width}), got {current} ({actual})")
+                result = dict(file=path.name, probes=len(replies), worst_reply_ms=round(max(replies) * 1000, 1),
+                              ack_ms=max(delays, default=None),
+                              ready_ms=round((received - (sent[-1] if sent else start)) * 1000, 1))
+                if len(delays) > 1:
+                    result["key_replies_ms"] = delays
+                return result
+        time.sleep(0.01)
+
+
+def measure_ui_flip(iris, folder, ext):
+    photos = flip_photos(folder, ext)
+    first, width = photos[0]
+    iris.send(f"open {first}")
+    ui_flip_step(iris, first, width, keys=(), timeout=60)
+    time.sleep(0.5)
+    steps = []
+    for path, width in photos[1:]:
+        steps.append(ui_flip_step(iris, path, width))
+        time.sleep(0.3)
+    burst = ui_flip_step(iris, *photos[-11], keys=("left",) * 10, timeout=60)
+    return dict(steps=steps, burst=burst)
 
 
 def pixel(image, x, y):

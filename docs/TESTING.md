@@ -130,7 +130,7 @@ python3 -B scripts/dev.py report --require-photo
 ```bash
 cargo build --release --features devtools
 scripts/make-photo-test-media.sh
-python3 scripts/photo-harness.py out/ exif heic icc huge flip
+python3 scripts/photo-harness.py out/ exif heic icc huge flip ui-flip
 python3 scripts/icc-report.py out/
 ```
 
@@ -142,6 +142,9 @@ python3 scripts/icc-report.py out/
 - `--bin PATH` 可以换一个二进制，用来对比改动前后（例如先把旧版复制出来）。
 - `huge` 按图像在留黑边视口内的位置采样，核对灰底、网格及右下角红块。`icc` 在同色样本间插入不同色块，避免把旧画面当作新结果。精确对色前还会核对源图及截图的 SHA-256。
 - `flip` 要求每种格式的 20 个文件齐全。首帧、19 次单步、回退和连按 10 次后的路径及尺寸都要匹配。翻页计时截止到 mpv 报出目标文件的 `video-params`，不含纹理上传和上屏。
+- `ui-flip` 使用同一批图片，记录 19 次单步和一次间隔 50 毫秒的 10 次连按。`ack_ms` 是按键发出到确认的最长时间，连按时先全部发送，再逐条核对并保存 `key_replies_ms`。`ready_ms` 从最后一次按键算到目标就绪。`worst_reply_ms` 是按键确认后最慢一次界面查询的往返时间，`probes` 是查询次数。
+  - 每轮查询后间隔 10 毫秒，只读 `state` 和 `interaction` 缓存，直到宽度匹配且 `media_ready` 为真。计时结束后再用 mpv 核对路径和宽度，避免同步读属性本身阻塞界面。
+  - 指标包含进程间通信和调度，不能推断像素上屏时间。比较时请使用相同机器、媒体、窗口和构建配置，分别查看两种格式的分布，保留 `results.json` 原始行。
 - `scripts/icc-report.py out/` 使用 Pillow / LittleCMS（`python3 -m pip install Pillow`）将源配置文件转换到显示器色域，与截图内视频区中心最多 100×100 像素的平均值比较。默认允许 3 个色阶误差。脚本优先使用截图内嵌的 ICC，未标记截图需传 `--display-profile 路径`，确认显示器以 sRGB 输出时可传 `--assume-srgb`。
 - Windows 的 `snap` 截取可见桌面矩形。确保窗口置顶且无遮挡，并在校验未标记截图时指定采集所用的显示器配置文件。
 

@@ -200,6 +200,86 @@ class FlipTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Timed out"):
                     frames.measure_flip(self.iris, self.folder, "jpg")
 
+    def simulate_replies(self, *responses):
+        clock = self.enterContext(patch.object(frames.time, "perf_counter", return_value=0.0))
+        rows = iter(responses)
+
+        def reply(prefix, timeout):
+            command, elapsed, content = next(rows)
+            self.assertEqual(prefix, f"[iris/control] {command} ")
+            self.assertGreater(timeout, 0)
+            clock.return_value += elapsed
+            return clock.return_value, prefix + content
+
+        self.iris.wait_for.side_effect = reply
+        return clock
+
+    def test_ui_flip_only_queries_mpv_after_current_cache_and_readiness(self):
+        self.simulate_replies(("key", 0.05, "right handled=true"),
+                              ("state", 0.02, "pos=0 video=(8064, 6048)"),
+                              ("state", 0.01, "pos=0 video=(8062, 6048)"),
+                              ("interaction", 0.03, '{"media_ready":false}'),
+                              ("state", 0.01, "pos=0 video=(8062, 6048)"),
+                              ("interaction", 0.01, '{"media_ready":true}'))
+        self.iris.get.side_effect = [(self.files[1], 4.0), ("8062", 9.0)]
+        self.assertEqual(frames.ui_flip_step(self.iris, self.files[1], 8062), dict(
+            file=self.files[1].name, ack_ms=50, probes=5, worst_reply_ms=30, ready_ms=130))
+        self.assertEqual([c for c in self.iris.mock_calls if c[0] != "wait_for"], [
+            call.send("key right"), call.send("state"), call.send("state"), call.send("interaction"),
+            call.send("state"), call.send("interaction"), call.get("path"), call.get("video-params/w")])
+
+    def test_ui_flip_rejects_invalid_readiness_late_replies_and_wrong_destinations(self):
+        for value, elapsed, path, width, error in (
+            ("1", 0.02, 1, "8062", "media_ready"), ("true", 31, 1, "8062", "late"),
+            ("true", -0.01, 1, "8062", "Stale"), ("true", 0.02, 0, "8062", "Expected"),
+            ("true", 0.02, 1, "8064", "Expected"),
+        ):
+            with self.subTest(error=error, path=path, width=width):
+                self.simulate_replies(("state", 0.01, "pos=0 video=(8062, 6048)"),
+                                      ("interaction", elapsed, '{"media_ready":' + value + '}'))
+                self.iris.get.side_effect = [(self.files[path], 1), (width, 2)]
+                with self.assertRaisesRegex(RuntimeError, error):
+                    frames.ui_flip_step(self.iris, self.files[1], 8062, keys=())
+
+    def test_ui_flip_rejects_unhandled_keys_and_incomplete_albums(self):
+        self.simulate_replies(("key", 0.01, "right handled=false"))
+        with self.assertRaisesRegex(RuntimeError, "Unhandled"):
+            frames.ui_flip_step(self.iris, self.files[1], 8062)
+        self.files[-1].unlink()
+        with self.assertRaisesRegex(RuntimeError, "Missing flip"):
+            frames.measure_ui_flip(self.iris, self.folder, "jpg")
+        self.iris.send.assert_called_once_with("key right")
+
+    def test_ui_flip_times_every_single_step_but_not_the_initial_open(self):
+        with patch.object(frames, "ui_flip_step", side_effect=range(21)) as step:
+            self.assertEqual(frames.measure_ui_flip(self.iris, self.folder, "jpg"),
+                             dict(steps=list(range(1, 20)), burst=20))
+        self.assertEqual(step.call_args_list, [call(self.iris, self.files[0], 8064, keys=(), timeout=60)] +
+                         [call(self.iris, self.files[i], 8064 - i * 2) for i in range(1, 20)] +
+                         [call(self.iris, self.files[9], 8046, keys=("left",) * 10, timeout=60)])
+
+    def test_ui_flip_queues_burst_before_collecting_each_ack(self):
+        clock = self.simulate_replies(("key", 0.06, "left handled=true"), ("key", 0.02, "left handled=true"),
+                                      ("state", 0.01, "pos=0 video=(8064, 6048)"),
+                                      ("interaction", 0.01, '{"media_ready":true}'))
+
+        def sleep(seconds):
+            clock.return_value += seconds
+
+        frames.time.sleep.side_effect = sleep
+        self.iris.get.side_effect = [(self.files[0], 0.2), ("8064", 0.3)]
+        result = frames.ui_flip_step(self.iris, self.files[0], 8064, keys=("left", "left"))
+        self.assertEqual(self.iris.mock_calls[:2], [call.send("key left")] * 2)
+        self.assertEqual(result["key_replies_ms"], [110, 80])
+        self.assertEqual(result["ack_ms"], 110)
+        self.assertEqual(result["ready_ms"], 100)
+
+    def test_ui_flip_rejects_a_missing_or_misordered_middle_key(self):
+        self.simulate_replies(("key", 0.01, "left handled=true"), ("key", 0.01, "right handled=true"))
+        with self.assertRaisesRegex(RuntimeError, "unexpected left key"):
+            frames.ui_flip_step(self.iris, self.files[0], 8064, keys=("left",) * 3)
+        self.iris.get.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
