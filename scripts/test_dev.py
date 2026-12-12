@@ -151,7 +151,8 @@ class Commands(unittest.TestCase):
             ["ui::state::tests::filmstrip_clear", "ui::contract_tests::thumb_cache_lru",
              "ui::contract_tests::photo_ratings", "ui::viewport::tests::photo_zoom",
              "ui::viewport_cards::filmstrip_tests::label", "ui::info::tests::photo_format",
-             "ui::context_menu::tests::photo_menu"],
+             "ui::context_menu::tests::photo_menu", "ui::native_photo::tests::cancel",
+             "platform::photo::tests::photo_budget"],
         ]
         outputs = [libtest(*group) for group in groups]
         with patch.object(subprocess, "run", side_effect=outputs) as run:
@@ -163,6 +164,14 @@ class Commands(unittest.TestCase):
                 self.assertEqual(cmd[:4], ["cargo", "test", "--locked", "-p"])
                 self.assertIn("--test-threads=1", cmd)
                 self.assertNotIn("--ignored", cmd)
+        binaries = {("iris-core", "lib"): Path("core-test"), ("iris-app", "lib"): Path("app-test"),
+                    ("iris", "bin:iris"): Path("iris-test")}
+        with (patch.object(dev, "resolve_workspace_test_executables", return_value=binaries) as resolve,
+              patch.object(subprocess, "run", side_effect=outputs) as run):
+            self.assertEqual(dev.main(["test", "photo", "--workspace"]), 0)
+            self.assertEqual(resolve.call_args.args[1], list(binaries))
+            for (_, binary), invocation, command in zip(binaries.items(), run.call_args_list, commands, strict=True):
+                self.assertEqual(invocation.args[0], [str(binary), *command[command.index("--") + 1:]])
         for index, group in enumerate(groups):
             for missing in group:
                 partial = libtest(*(name for name in group if name != missing))
@@ -407,7 +416,7 @@ class Reports(unittest.TestCase):
         data = report.collect(self.target)
         self.assertEqual(set(data["records"]),
                          {"jit-smoke", "ignored-tests", "adaptive-receipt", "transport-receipt",
-                          "ab-receipt", "folder-skips", "photo-mode", "photo-culling"})
+                          "ab-receipt", "folder-skips", "photo-mode", "photo-culling", "photo-pipeline"})
         self.assertEqual(set(data["matrix"]), {f"A{i:02d}" for i in range(1, 16)} | {f"L-{i:02d}" for i in range(1, 10)})
         self.assertEqual({row["status"] for row in data["matrix"].values()}, {"not_run"})
         self.assertIn("1.25", data["matrix"]["L-04"]["title"])
@@ -726,6 +735,37 @@ class CullingAndBundle(unittest.TestCase):
         self.assertEqual([a["kind"] for a in verified["attachments"]], ["screenshot", "screenshot", "unverified"])
         self.zip.write_bytes(self.zip.read_bytes()[:-1])
         self.assertEqual(dev.main(["verify-bundle", str(self.zip)]), 1)
+
+    def test_pipeline_must_have_the_right_corners_and_release_state_even_after_rehashing(self):
+        self.assertEqual(dev.main(["report", "--require-pipeline"]), 1)
+        pipeline = report.PIPELINE
+        swatches = pipeline["frames"].SWATCHES
+        frames = {step: [[list(swatches[k]) for k in card] for card in layouts]
+                  for step, layouts in pipeline["VISIBLE"].items()}
+        observed = dict(frames=frames, sequence=[0, 1, 2, 1, 0, 2, 1, 1], burst=[51, 49], windows=2,
+                        full=[[3600, 2400], [3600, 2400]], resident=69120000,
+                        peek=["100%", "100%"], held=["100%", "100%"], released=True, restored=[0, 0, 0],
+                        private_reuse=False, private_history=False, mpv=[False, True, False])
+        path = self.path.with_name("photo-pipeline.json")
+        fixtures = {}
+        with evidence.record_run(self.root, {"photo-pipeline": path}, "release") as run:
+            for name in pipeline["CARDS"]:
+                card = self.target / name
+                card.write_bytes(name.encode())
+                fixtures[name] = run.watch(card)
+            digest = run.watch(self.binary)
+            run.passed("photo-pipeline", dict(executable_sha256=digest, fixtures=fixtures,
+                                              observations=observed), digest, fixtures)
+        self.assertEqual(dev.main(["report", "--require-pipeline"]), 0, self.err.getvalue())
+        self.assertEqual(dev.main(["report", "--require-photo"]), 1)
+        sidecar = evidence.evidence_path(path)
+        meta = json.loads(sidecar.read_bytes())
+        raw = json.loads(path.read_bytes())
+        for change in ({"private_history": True}, {"released": False}, {"burst": [49, 51]},
+                       {"frames": dict(frames, pair=frames["pair"][::-1])}):
+            changed = dict(raw, observations=dict(observed, **change))
+            evidence.write_json(sidecar, dict(meta, result_sha256=evidence.write_json(path, changed)))
+            self.assertEqual(report.collect(self.target)["records"]["photo-pipeline"]["status"], "invalid")
 
     def test_invalid_observations_cannot_be_resealed_and_failure_survives_export(self):
         self.publish()

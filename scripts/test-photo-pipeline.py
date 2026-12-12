@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""Exercise the native viewer in real, disposable windows with synthetic photographs.
+
+No media library or user profile is read. Windows screen capture requires a
+dedicated unobstructed desktop and explicit permission. Only sampled RGB
+values and numeric observations enter the receipt.
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import sys
+import tempfile
+
+import photo_frames as frames
+from run_evidence import record_run
+
+ROOT = Path(__file__).resolve().parents[1]
+PHOTO = runpy.run_path(str(ROOT / "scripts/test-photo-mode.py"))
+UI = PHOTO["UI"]
+check, interaction, key, reply, wait = (UI[k] for k in ("check", "interaction", "key", "reply", "wait"))
+CARDS = {"a.png": "RGBY", "b.png": "GBYR", "c.png": "BYRG", "replacement.png": "YRGB"}
+# Each pair is the visible A and B, in row-major corner order. The two
+# alphabets come from independently constructed files, not the player.
+VISIBLE = {
+    "first": ["RGBY"], "pair": ["RGBY", "GBYR"], "turned": ["RGBY", "BYRG"],
+    "burst": ["BYRG"], "replacement": ["YRGB"], "disconnected": ["YRGB"],
+    "rotated": ["YGBR"], "from_mpv": ["YGBR", "GBYR"], "back_to_mpv": ["GBYR"],
+}
+
+
+def at(s, path, *, after=-1, native=None):
+    """Require the identity, a committed view and a settled foreground decode."""
+    def current():
+        state = interaction(s)
+        if (state["photo_generation"] > after and state["media_ready"] and not state["photo_upgrading"]
+                and state["photo_ready_index"] is not None
+                and state["photo_ready_index"] == state["photo_target_index"] == state["photo_committed_index"]
+                and (native is None or state["photo_native"] is native)
+                and reply(s, f"photo-path-matches {path}") == "true"):
+            return state
+        return None
+
+    return wait(current, bool, f"settled frame for {path.name}", timeout=15)
+
+
+def opened(s, path, *, native=True):
+    previous = interaction(s)["photo_generation"]
+    s.send(f"open {path}")
+    return at(s, path, native=native, after=previous)
+
+
+def visible(s, name, output):
+    layouts = VISIBLE[name]
+    snapshot = s.private_dir / "photo-pipeline.png"
+
+    def read():
+        state = reply(s, "state")
+        rect, width = frames.video_rect(state), frames.window_width(state)
+        if not (rect and len(rect) == 4 and min(rect[2:]) > 0 and width):
+            return None
+        snapshot.unlink(missing_ok=True)
+        check(s.snap(snapshot), "could not capture the test window")
+        image = UI["ui"]["load_image_rgb"](snapshot)
+        x, y, w, h = rect
+        w /= len(layouts)
+        return [frames.quadrants(image, (x + i * w, y, w, h), width) for i in range(len(layouts))]
+
+    samples = wait(read, lambda planes: planes and all(frames.layout_matches(p, layout)
+                   for p, layout in zip(planes, layouts, strict=True)), f"visible corners in {name}", timeout=8)
+    if output:
+        shutil.copyfile(snapshot, output / f"{name}.png")
+    return [[list(plane[k]) for k in frames.CORNERS] for plane in samples]
+
+
+def verify_observations(data):
+    if set(data["frames"]) != set(VISIBLE):
+        raise ValueError("missing or unexpected rendered frames")
+    for name, layouts in VISIBLE.items():
+        planes = data["frames"][name]
+        if len(planes) != len(layouts):
+            raise ValueError("wrong number of comparison planes")
+        for plane, layout in zip(planes, layouts, strict=True):
+            if (not isinstance(plane, list) or len(plane) != 4
+                    or any(not isinstance(c, list) or len(c) != 3 or
+                           any(type(v) is not int or not 0 <= v <= 255 for v in c) for c in plane)
+                    or not frames.layout_matches(dict(zip(frames.CORNERS, plane, strict=True)), layout)):
+                raise ValueError(f"wrong pixels in {name}")
+    if (data["sequence"] != [0, 1, 2, 1, 0, 2, 1, 1] or any(type(i) is not int for i in data["sequence"])
+            or data["burst"] != [51, 49] or data["windows"] != 2
+            or data["full"] != [list(PHOTO["ORIGINAL"])] * 2
+            or data["peek"] != ["100%", "100%"] or data["restored"] != [0, 0, 0]
+            or data["held"] != ["100%", "100%"] or data["released"] is not True
+            or data["private_reuse"] is not False or data["private_history"] is not False
+            or data["mpv"] != [False, True, False]):
+        raise ValueError("incorrect photo switching, private history, or zoom observations")
+    # The reference and active plane must both be counted; WIC uses BGRA and
+    # ImageIO may pad rows. No exact GPU texture byte assumption is needed.
+    if type(data["resident"]) is not int or not 2 * 3600 * 2400 * 3 <= data["resident"] <= 400 * 1024**2:
+        raise ValueError("invalid decoded byte count")
+
+
+def exercise(binary, album, replacement, output):
+    a, b, c = [album / f"{letter}.png" for letter in "abc"]
+    rendered, sequence = {}, []
+    observed = dict(frames=rendered, sequence=sequence)
+
+    def mark(path, name=None):
+        state = at(s, path, native=True)
+        sequence.append(state["photo_ready_index"])
+        if name:
+            rendered[name] = visible(s, name, output)
+        return state
+
+    profile = tempfile.TemporaryDirectory(prefix="iris-native-profile-")
+    with profile as directory:
+        with UI["IrisHarnessSession"](binary, timeout=30, native_photos=True, profile=profile) as s:
+            reply(s, "focus-window 0")
+            s.resize(960, 680)
+            opened(s, a)
+            first = mark(a, "first")["window_id"]
+            key(s, "c")
+            mark(b, "pair")
+            key(s, "z")
+            zoomed = at(s, b, native=True)
+            check(zoomed["photo_peek"], "peek did not start")
+            observed["full"] = [zoomed["photo_reference_size"], zoomed["photo_output_size"]]
+            observed["resident"] = zoomed["photo_cache_bytes"]
+            check(reply(s, "key-up k") == "ok", "unrelated release was rejected")
+            still = interaction(s)
+            check(still["photo_peek"], "unrelated key release ended peek")
+            observed["peek"] = [zoomed["photo_zoom_label"], still["photo_zoom_label"]]
+            check(reply(s, "key-up z") == "ok", "peek release was rejected")
+            restored = at(s, b, native=True)
+            observed["restored"] = restored["photo_view"]
+            observed["released"] = not restored["photo_peek"]
+            key(s, "right")
+            mark(c, "turned")
+            key(s, "escape")
+            check(not at(s, c, native=True)["photo_comparing"], "escape did not restore single view")
+            key(s, "k")
+            key(s, "space")
+            held = at(s, c, native=True)
+            key(s, "left")
+            kept = mark(b)
+            observed["held"] = [held["photo_zoom_label"], kept["photo_zoom_label"]]
+            key(s, "k")
+            key(s, "left")
+            start = mark(a)
+            check(start["photo_view"] == [0, 0, 0], "zoom survived after unlocking")
+            # The net displacement of 100 unpaced keys is +2. A target derived
+            # from the last rendered frame instead of the pending intent is wrong.
+            turns = ["right"] * 51 + ["left"] * 49
+            PHOTO["queue_keys"](s, *turns)
+            observed["burst"] = [turns.count(k) for k in ("right", "left")]
+            mark(c, "burst")
+            before = b.stat()
+            shutil.copyfile(replacement, b.with_suffix(".tmp"))
+            os.utime(b.with_suffix(".tmp"), ns=(before.st_atime_ns, before.st_mtime_ns))
+            b.with_suffix(".tmp").replace(b)
+            key(s, "left")
+            last = mark(b, "replacement")
+            c.unlink()
+            s.send(f"open {c}")
+            at(s, b, after=last["photo_generation"], native=True)
+            mark(b, "disconnected")
+
+            reply(s, f"new-window {a}")
+            wait(lambda: interaction(s), lambda t: t["window_id"] != first, "independent window")
+            opened(s, a)
+            observed["windows"] = len(json.loads(reply(s, "windows")))
+            key(s, "z")
+            if sys.platform == "darwin":
+                key(s, "cmd-w")
+                wait(lambda: reply(s, "windows"), lambda w: len(json.loads(w)) == 1, "close during peek")
+            UI["focus_window"](s, first)
+            check(at(s, b, native=True)["photo_view"] == [0, 0, 0], "peer changed the survivor")
+
+            shortcut = f"{UI['MOD']}-shift-n"
+            key(s, shortcut)
+            wait(lambda: interaction(s), lambda r: r["privacy"], "enter private mode")
+            # A fresh name has never been opened publicly. A private -> public
+            # transition must not allow the visible frame to refill the cache.
+            hidden = album / "private.png"
+            shutil.copyfile(a, hidden)
+            g = interaction(s)["photo_generation"]
+            s.send(f"open {hidden}")
+            private = wait(lambda: interaction(s), lambda t: t["photo_generation"] > g and
+                           t["media_ready"] and t["photo_native"] and not t["photo_upgrading"], "private photo")
+            key(s, shortcut)
+            wait(lambda: interaction(s), lambda t: not t["privacy"], "leave private mode")
+            check(reply(s, f"photo-path-matches {hidden}") == "true", "private preview did not commit")
+            key(s, "c")
+            check(not interaction(s)["photo_comparing"], "private frame was pinned")
+            public = opened(s, a)
+            observed["private_reuse"] = public["photo_cache_hits"] != private["photo_cache_hits"]
+        lines = (Path(directory) / "recent.tsv").read_text(encoding="utf-8").splitlines()
+        history = [bytes.fromhex(line.split("\t", 1)[0]).decode("utf-8") for line in lines]
+        check(any(uri.endswith("/a.png") for uri in history), "could not verify public recent history")
+        observed["private_history"] = any(uri.endswith("/private.png") for uri in history)
+    return observed
+
+
+def from_mpv(binary, a, b, data, output):
+    with UI["IrisHarnessSession"](binary, timeout=30) as s:
+        reply(s, "focus-window 0")
+        s.resize(960, 680)
+        initial = opened(s, a, native=False)
+        key(s, "h")
+        key(s, "r")
+        data["frames"]["rotated"] = visible(s, "rotated", output)
+        key(s, "c")
+        pair = at(s, b, native=True)
+        data["frames"]["from_mpv"] = visible(s, "from_mpv", output)
+        key(s, "escape")
+        single = at(s, b, after=pair["photo_generation"], native=False)
+        data["frames"]["back_to_mpv"] = visible(s, "back_to_mpv", output)
+        data["mpv"] = [t["photo_native"] for t in (initial, pair, single)]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bin", type=Path, required=True)
+    parser.add_argument("--release", action="store_true")
+    parser.add_argument("--screenshots", type=Path, help="Create a new directory for local fixture screenshots")
+    parser.add_argument("--allow-desktop-capture", action="store_true", help="Required on an isolated Windows desktop")
+    args = parser.parse_args()
+    if os.name == "nt" and not args.allow_desktop_capture:
+        parser.error("Windows captures the desktop rectangle. Supply --allow-desktop-capture on an isolated desktop.")
+    if args.screenshots:
+        args.screenshots.mkdir(parents=True)
+    binary = args.bin.resolve()
+    result = ROOT / "target/v2-contracts/photo-pipeline.json"
+    with (tempfile.TemporaryDirectory(prefix="iris-pipeline-") as tmp,
+          record_run(ROOT, {"photo-pipeline": result}, "release" if args.release else "debug") as run):
+        exe = run.watch(binary)
+        root = Path(tmp).resolve()
+        album = root / "Proof"
+        album.mkdir()
+        fixtures = {}
+        for name, layout in CARDS.items():
+            PHOTO["write_card"](root / name, layout)
+            fixtures[name] = run.watch(root / name)
+            if name != "replacement.png":
+                shutil.copyfile(root / name, album / name)
+        data = exercise(binary, album, root / "replacement.png", args.screenshots)
+        from_mpv(binary, root / "a.png", root / "b.png", data, args.screenshots)
+        verify_observations(data)
+        run.passed("photo-pipeline", dict(executable_sha256=exe, fixtures=fixtures, observations=data), exe, fixtures)
+    print("Native photo pipeline: verified 100 queued keys, A/B frame samples, 1:1, privacy, file identity and mpv.")
+
+
+if __name__ == "__main__":
+    main()

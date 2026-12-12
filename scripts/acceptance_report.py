@@ -22,11 +22,12 @@ AB = runpy.run_path(str(ROOT / "scripts/test-ab-playback.py"))
 FOLDER = runpy.run_path(str(ROOT / "scripts/test-folder-skips.py"))
 PHOTOS = runpy.run_path(str(ROOT / "scripts/test-photo-mode.py"))
 CULLING = runpy.run_path(str(ROOT / "scripts/test-photo-culling.py"))
+PIPELINE = runpy.run_path(str(ROOT / "scripts/test-photo-pipeline.py"))
 PLAYBACK = runpy.run_path(str(ROOT / "scripts/test-plugin-v2-playback.py"))
 TRANSPORT = runpy.run_path(str(ROOT / "scripts/test-plugin-v2-transport.py"))
 PLUGINS = ("jit-smoke", "ignored-tests")
 MATRIX_RECORDS = (*PLUGINS, "adaptive-receipt", "transport-receipt", "ab-receipt")
-RECORDS = (*MATRIX_RECORDS, "folder-skips", "photo-mode", "photo-culling")
+RECORDS = (*MATRIX_RECORDS, "folder-skips", "photo-mode", "photo-culling", "photo-pipeline")
 ARCHIVES = ("plugin-v2-windows-jit-2026-11-24.json", "plugin-v2-windows-4k-transport-2026-11-25.json")
 
 # These are the reviewed observations, not a baseline count. Manual inventory rows
@@ -157,10 +158,16 @@ def _verify(target: Path, meta: dict, raw) -> dict:
     kind, fixtures = meta["kind"], meta["fixtures"]
     if kind == "ignored-tests":
         return _inventory(target, fixtures, raw)
-    if kind in ("jit-smoke", "folder-skips", "photo-mode", "photo-culling"):
+    if kind in ("jit-smoke", "folder-skips", "photo-mode", "photo-culling", "photo-pipeline"):
         binary = _profile(target, meta["build_mode"]) / ("iris.exe" if os.name == "nt" else "iris")
         if not _matches(binary, meta["executable_sha256"]):
             raise ValueError("host identity mismatch")
+    if kind == "photo-pipeline":
+        observed = raw["observations"]
+        PIPELINE["verify_observations"](observed)
+        return {"summary": "Native photos, screen samples, A/B comparison, hold to inspect, 100 queued keys, "
+                           "private mode, replacement, disconnection and mpv round trip verified.",
+                "observations": observed}
     if kind == "photo-culling":
         observed = raw["observations"]
         CULLING["verify_observations"](observed)
@@ -420,7 +427,7 @@ def _check_destinations(data, output, bundle, summary, attachments):
 
 def report(output: Path | None, fmt: str | None, github_summary: bool, require_plugins: bool,
            require_photo: bool = False, *, require_culling: bool = False,
-           bundle: Path | None = None, attachments: list[Path] | None = None) -> int:
+           require_pipeline: bool = False, bundle: Path | None = None, attachments: list[Path] | None = None) -> int:
     attachments = attachments or []
     if attachments and bundle is None:
         raise ValueError("--attach requires --bundle")
@@ -456,4 +463,5 @@ def report(output: Path | None, fmt: str | None, github_summary: bool, require_p
     missing_plugins = require_plugins and any(records[name]["status"] != "passed" for name in PLUGINS)
     missing_photo = require_photo and records["photo-mode"]["status"] != "passed"
     missing_culling = require_culling and records["photo-culling"]["status"] != "passed"
-    return int(failed or missing_plugins or missing_photo or missing_culling)
+    missing_pipeline = require_pipeline and records["photo-pipeline"]["status"] != "passed"
+    return int(failed or missing_plugins or missing_photo or missing_culling or missing_pipeline)

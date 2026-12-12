@@ -3853,12 +3853,16 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                     self.assertNotIn("${{", rhs, msg=f"{wf_name} line {idx + 1} interpolates GitHub expression inside run:")
                 idx += 1
 
-        for wf_path in sorted((root / ".github/workflows").glob("*.yml")):
-            wf_name = wf_path.name
+        # A local composite comes from this checkout. Its run blocks and
+        # external action references carry the same requirements as the caller.
+        composites = {f"./{path.parent.relative_to(root).as_posix()}": path
+                      for path in (root / ".github/actions").glob("*/action.yml")}
+        for wf_path in sorted([*(root / ".github/workflows").glob("*.yml"), *composites.values()]):
+            wf_name = wf_path.relative_to(root).as_posix()
             wf_text = wf_path.read_text(encoding="utf-8")
             assert_no_run_expr_injection(wf_name, wf_text)
             for uses_match in re.findall(r"(?m)^\s*(?:-\s*)?uses:\s*([^\s#]+)", wf_text):
-                if uses_match.startswith("./.github/workflows/"):
+                if uses_match.startswith("./.github/workflows/") or uses_match in composites:
                     continue
                 self.assertRegex(
                     uses_match,

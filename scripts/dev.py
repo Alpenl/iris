@@ -16,7 +16,8 @@ sys.dont_write_bytecode = True
 
 import dev_disk
 from run_evidence import host, source_state
-from rust_tests import LIBTEST_FORMAT, configure_mpv_env, passed_tests
+from rust_tests import (LIBTEST_FORMAT, WORKSPACE_TARGETS, configure_mpv_env, passed_tests,
+                        resolve_workspace_test_executables)
 
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON = [sys.executable, "-B"]
@@ -39,7 +40,8 @@ TEST_GROUPS = {
         ("iris", ["--bin", "iris"], ["ui::state::tests::filmstrip_", "ui::contract_tests::thumb_cache_",
                                      "ui::contract_tests::photo_", "ui::viewport::tests::",
                                      "ui::viewport_cards::filmstrip_tests::", "ui::info::tests::photo_",
-                                     "ui::context_menu::tests::photo_"]),
+                                     "ui::context_menu::tests::photo_", "ui::native_photo::tests::",
+                                     "platform::photo::tests::"]),
     ],
 }
 
@@ -153,17 +155,33 @@ def check(base: str | None, dry_run: bool) -> int:
     return 0
 
 
-def focused_tests(scope: str, dry_run: bool) -> int:
+def focused_tests(scope: str, dry_run: bool, workspace: bool = False) -> int:
     if not dry_run:
         dev_disk.check_build_space(ROOT)
-    for crate, target, filters in TEST_GROUPS[scope]:
-        command = ["cargo", "test", "--locked", "-p", crate, *target, "--", *filters, "--test-threads=1", *LIBTEST_FORMAT]
+    env = configure_mpv_env(os.environ.copy())
+    suites = TEST_GROUPS[scope]
+    binaries = {}
+    if workspace:
+        # Build with the same unified features as Checks. Selecting individual
+        # packages here can otherwise recompile much of the dependency graph.
+        _show(WORKSPACE_TARGETS)
+        keys = [(crate, "lib" if target == ["--lib"] else
+                 "bin:" + target[1] if target[0] == "--bin" else target[1]) for crate, target, _ in suites]
+        if not dry_run:
+            binaries = resolve_workspace_test_executables(env, keys)
+    for index, (crate, target, filters) in enumerate(suites):
+        if workspace:
+            key = keys[index]
+            command = [str(binaries[key]) if not dry_run else f"<{key[0]}/{key[1]}>"]
+        else:
+            command = ["cargo", "test", "--locked", "-p", crate, *target, "--"]
+        command.extend([*filters, "--test-threads=1", *LIBTEST_FORMAT])
         if "--test" in target:
             command.append("--exact")
         _show(command)
         if dry_run:
             continue
-        run = subprocess.run(command, cwd=ROOT, env=configure_mpv_env(os.environ.copy()),
+        run = subprocess.run(command, cwd=ROOT, env=env,
                              stdout=subprocess.PIPE, encoding="utf-8", errors="replace")
         print(run.stdout, end="", flush=True)
         run.check_returncode()
@@ -194,6 +212,8 @@ def main(argv=None) -> int:
     tests = commands.add_parser("test", help="Run focused, non-empty Rust test groups")
     tests.add_argument("scope", choices=TEST_GROUPS)
     tests.add_argument("--dry-run", action="store_true")
+    tests.add_argument("--workspace", action="store_true",
+                       help="Use test executables from a locked workspace build, as in CI")
     report = commands.add_parser("report", allow_abbrev=False, help="Validate available evidence and summarize remaining acceptance work")
     report.add_argument("--format", choices=["markdown", "json"])
     report.add_argument("--output", type=Path, help="Write to this file (default stdout)")
@@ -201,6 +221,7 @@ def main(argv=None) -> int:
     report.add_argument("--require-plugins", action="store_true", help="Require the complete runtime and inventory pair")
     report.add_argument("--require-photo", action="store_true", help="Require a current, verified photo-mode result")
     report.add_argument("--require-culling", action="store_true", help="Require a current photo-culling result")
+    report.add_argument("--require-pipeline", action="store_true", help="Require a current native photo window result")
     report.add_argument("--bundle", type=Path, metavar="OUT.zip", help="Create a new offline evidence ZIP")
     report.add_argument("--attach", type=Path, action="extend", nargs="+", default=[], metavar="FILE",
                         help="Add explicit JSON receipts or synthetic PNG/JPEG screenshots to --bundle. "
@@ -223,12 +244,13 @@ def main(argv=None) -> int:
         if args.action == "check":
             return check(args.base, args.dry_run)
         if args.action == "test":
-            return focused_tests(args.scope, args.dry_run)
+            return focused_tests(args.scope, args.dry_run, args.workspace)
         if args.action == "report":
             from acceptance_report import report
             return report(args.output, args.format, args.github_summary,
                           require_plugins=args.require_plugins, require_photo=args.require_photo,
-                          require_culling=args.require_culling, bundle=args.bundle, attachments=args.attach)
+                          require_culling=args.require_culling, require_pipeline=args.require_pipeline,
+                          bundle=args.bundle, attachments=args.attach)
         if args.action == "verify-bundle":
             from acceptance_bundle import verify_bundle
             data = verify_bundle(args.path)
@@ -246,7 +268,7 @@ def main(argv=None) -> int:
                               cwd=ROOT).returncode
     except subprocess.CalledProcessError as error:
         return error.returncode
-    except (ValueError, OSError) as error:
+    except (ValueError, OSError, RuntimeError) as error:
         print(f"dev {args.action} failed: {error}", file=sys.stderr)
         return 1
 

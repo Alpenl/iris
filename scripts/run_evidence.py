@@ -23,6 +23,7 @@ COMMANDS = {
     "folder-skips": "python3 -B scripts/test-folder-skips.py --bin <iris>",
     "photo-mode": "python3 -B scripts/test-photo-mode.py --bin <iris>",
     "photo-culling": "python3 -B scripts/test-photo-culling.py --bin <iris>",
+    "photo-pipeline": "python3 -B scripts/test-photo-pipeline.py --bin <iris>",
 }
 COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -209,7 +210,7 @@ def _validate(record: dict, kind: str, result: object) -> None:
         started = record["started_at"]
         if (type(record["schema"]) is not int or record["schema"] != 1 or record["kind"] != kind
                 or status not in ("passed", "failed", "skipped")
-                or (mode != "debug" and not (kind in {"transport-receipt", "folder-skips", "photo-mode", "photo-culling"} and mode == "release"))
+                or (mode != "debug" and not (kind in {"transport-receipt", "folder-skips", "photo-mode", "photo-culling", "photo-pipeline"} and mode == "release"))
                 or record["command"] != _command(kind, mode, status)
                 or not all(re.fullmatch(r"[a-z0-9_]+", record[key]) for key in ("platform", "arch"))
                 or (identity != (None, None) and not all(RUN_NUMBER.fullmatch(value) for value in identity))
@@ -243,6 +244,11 @@ def _validate(record: dict, kind: str, result: object) -> None:
             if (set(fixtures) != required or result["fixtures"] != fixtures
                     or result["executable_sha256"] != executable):
                 raise ValueError("photo inputs do not match result")
+        elif kind == "photo-pipeline":
+            required = {"a.png", "b.png", "c.png", "replacement.png"}
+            if (set(fixtures) != required or result["fixtures"] != fixtures
+                    or result["executable_sha256"] != executable):
+                raise ValueError("photo pipeline inputs do not match result")
         elif kind == "photo-culling":
             if (set(fixtures) != {"a.png", "b.png", "c.png", "d.png"} or result["fixtures"] != fixtures
                     or result["executable_sha256"] != executable):
