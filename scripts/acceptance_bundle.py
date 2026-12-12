@@ -59,6 +59,8 @@ def _digest(raw):
 
 def _check_path(path):
     _require(not path.drive.startswith("\\\\"), "Use a local file")
+    if os.name == "nt":
+        _require(all(":" not in part for part in path.parts if part != path.anchor), "No alternate data streams")
     for item in [*reversed(path.absolute().parents), path]:
         try:
             info = item.lstat()
@@ -129,10 +131,71 @@ def _png(raw):
     raise ValueError("Too many PNG chunks")
 
 
+def _jpeg_codes(body):
+    # Expand each canonical Huffman code to a 16-bit lookup prefix. At most
+    # eight tables are used, regardless of the number of segments in the file.
+    table = [None] * 65536
+    index = 0
+    symbols = iter(body[16:])
+    for length, count in enumerate(body[:16], 1):
+        step = 1 << (16 - length)
+        _require(index + count * step < 65536, "Oversubscribed JPEG code table")
+        for _ in range(count):
+            table[index:index + step] = [(length, next(symbols))] * step
+            index += step
+    return table
+
+
+def _jpeg_scan(scan, units, blocks, restart):
+    """Walk coefficient lengths only. Disallow data hidden between the last block and EOI."""
+    def symbol(table):
+        nonlocal bit
+        _require(bit < len(raw) * 8, "Truncated JPEG scan")
+        start, shift = divmod(bit, 8)
+        prefix = (int.from_bytes(data[start:start + 3], "big") >> (8 - shift)) & 65535
+        entry = table[prefix]
+        _require(entry is not None, "Invalid JPEG code")
+        bit += entry[0]
+        return entry[1]
+
+    start = 0
+    for index, marker in enumerate(re.finditer(rb"\xff(?!\0)", scan)):
+        count = min(restart or units, units)
+        units -= count
+        expected = 0xD0 + index % 8 if units else 0xD9
+        _require(scan[marker.end()] == expected, "Unexpected JPEG restart or ending")
+        raw = scan[start:marker.start()].replace(b"\xff\0", b"\xff")
+        data = raw + b"\xff\xff"
+        bit = 0
+        for _ in range(count):
+            for dc, ac in blocks:
+                size = symbol(dc)
+                _require(size <= 11)
+                bit += size
+                coefficient = 1
+                while coefficient < 64:
+                    code = symbol(ac)
+                    if code == 0:
+                        break
+                    zeros, size = divmod(code, 16)
+                    coefficient += 1 + zeros
+                    _require(coefficient <= 64 and (code == 0xF0 or 1 <= size <= 10))
+                    bit += size
+        padding = len(raw) * 8 - bit
+        _require(0 <= padding <= 7 and (~raw[-1] & ((1 << padding) - 1)) == 0,
+                 "Invalid JPEG scan length or padding")
+        start = marker.end() + 1
+        if not units:
+            _require(start == len(scan))
+            return
+    raise ValueError("Missing JPEG ending")
+
+
 def _jpeg(raw):
     """Keep only baseline image segments. EXIF, IPTC, comments and thumbnails never travel."""
     _require(raw.startswith(b"\xff\xd8") and raw.endswith(b"\xff\xd9"), "Invalid JPEG signature")
-    chunks, pos, markers = [raw[:2]], 2, set()
+    chunks, pos, restart = [raw[:2]], 2, 0
+    tables, components, quantizers = {}, {}, set()
     for _ in range(512):
         prefix, marker, length = struct.unpack_from(">BBH", raw, pos)
         end = pos + 2 + length
@@ -142,24 +205,45 @@ def _jpeg(raw):
             _require(body and len(body) % 65 == 0)
             for start in range(0, len(body), 65):
                 _require(body[start] <= 3 and all(body[start + 1:start + 65]), "Invalid JPEG quantizer")
+                quantizers.add(body[start])
         elif marker == 0xC4:
             start = 0
             while start < len(body):
                 _require(start + 17 <= len(body) and body[start] & 0xEC == 0)
                 symbols = sum(body[start + 1:start + 17])
                 _require(0 < symbols <= 256)
+                tables[body[start]] = body[start + 1:start + 17 + symbols]
                 start += 17 + symbols
             _require(body and start == len(body), "Invalid JPEG Huffman table")
         elif marker == 0xDD:
             _require(length == 4)
+            restart = int.from_bytes(body, "big")
         elif marker == 0xC0:
             bits, h, w, channels = struct.unpack_from(">BHHB", raw, pos + 4)
             _dimensions(w, h)
-            _require(0xC0 not in markers and bits == 8 and channels in (1, 3) and length == 8 + 3 * channels)
+            _require(not components and bits == 8 and channels in (1, 3) and length == 8 + 3 * channels)
+            for channel, factor, quantizer in struct.iter_unpack("BBB", body[6:]):
+                x, y = divmod(factor, 16)
+                _require(channel not in components and 1 <= x <= 4 and 1 <= y <= 4)
+                components[channel] = (x, y, quantizer)
         elif marker == 0xDA:
-            _require({0xC0, 0xDB, 0xC4} <= markers and length == 6 + 2 * channels
-                     and raw[pos + 4] == channels and body[-3:] == b"\0?\0" and end < len(raw) - 2
-                     and not re.search(rb"\xff(?![\x00\xd0-\xd7])", raw[end:-2]), "Invalid JPEG scan")
+            _require(components and length == 6 + 2 * channels
+                     and body[0] == channels and body[-3:] == b"\0?\0", "Invalid JPEG scan")
+            tables = {key: _jpeg_codes(value) for key, value in tables.items()}
+            blocks = []
+            width = height = 1
+            for channel, selector in struct.iter_unpack("BB", body[1:-3]):
+                x, y, quantizer = components.pop(channel)
+                _require(quantizer in quantizers)
+                if channels == 1:
+                    x = y = 1
+                width, height = max(width, x), max(height, y)
+                dc, ac = divmod(selector, 16)
+                _require(dc < 4 and ac < 4)
+                blocks.extend([(tables[dc], tables[16 + ac])] * (x * y))
+            _require(len(blocks) <= 10)
+            units = math.ceil(w / (8 * width)) * math.ceil(h / (8 * height))
+            _jpeg_scan(raw[end:], units, blocks, restart)
             return b"".join(chunks) + raw[pos:]
         elif 0xE0 <= marker <= 0xEF or marker == 0xFE:
             pos = end
@@ -167,7 +251,6 @@ def _jpeg(raw):
         else:
             raise ValueError("Only single-scan baseline JPEG screenshots are supported")
         chunks.append(raw[pos:end])
-        markers.add(marker)
         pos = end
     raise ValueError("Too many JPEG segments")
 
@@ -201,7 +284,7 @@ def _identity(data):
 
 
 def _project(data):
-    _require(data["schema"] == 1)
+    _require(type(data["schema"]) is int and data["schema"] == 1)
     report = {key: _identifier(data[key]) for key in ("version", "platform", "arch")}
     report.update(schema=SCHEMA, source_commit=_identity(data).get("source_commit"), records={}, matrix={},
                   attachments=[], performance=[])
@@ -212,6 +295,8 @@ def _project(data):
         if data.get(key) is not None:
             _require(re.fullmatch(r"[0-9]{1,30}", data[key]))
             report[key] = data[key]
+    if report["ci_verified"] is True:
+        _require(report.get("run_id") and report.get("run_attempt"), "Missing CI identity")
     for name, row in data["records"].items():
         _require(row["status"] in STATES)
         record = dict(_identity(row), status=row["status"], summary=_summary(row.get("summary")))
@@ -219,6 +304,12 @@ def _project(data):
                      if re.fullmatch(r"harness\.[a-z0-9_-]+\.[a-z0-9_-]+", key) and DIGEST.fullmatch(sha)}
         if harnesses:
             record["harness_sha256"] = harnesses
+        if row["status"] == "passed":
+            _require(name in COMMANDS and report["source_dirty"] is False and report["ci_verified"] is not False
+                     and record.get("source_commit") and record["source_commit"] == report["source_commit"]
+                     and record.get("result_sha256") and record.get("build_mode")
+                     and (harnesses if name == "ignored-tests" else record.get("executable_sha256")),
+                     "Passed record lacks a matching verified source or binary")
         command = COMMANDS.get(name)
         if command:
             if name == "ignored-tests" and row["status"] == "skipped":
@@ -237,6 +328,10 @@ def _project(data):
     return report
 
 
+PHOTO_MISSING = {"process memory unavailable", "not exposed by this build",
+                 "preview or fit output, no complete full-resolution sample"}
+
+
 def _metric(row):
     result = {}
     for key in ("n", "p50", "p90", "p95", "maximum"):
@@ -244,7 +339,12 @@ def _metric(row):
             value = row[key]
             _require(type(value) in (int, float) and math.isfinite(value), "Invalid metric")
             result[key] = value
-    if row.get("status") in ("partial", "missing") or "missing" in row:
+    if "missing" in row:
+        # Photo receipts derive these diagnostics from the measured state. Preserve
+        # why a timing is absent without copying user-provided error strings.
+        _require(row["missing"] in PHOTO_MISSING)
+        result["missing"] = row["missing"]
+    if row.get("status") in ("partial", "missing"):
         result["status"] = "partial" if row.get("status") == "partial" else "missing"
     return result
 
@@ -257,28 +357,45 @@ def _attachment(data, runs):
         else:
             import bench_photo as observer
         family = "photo"
-        observer.verify(data)
-        binary = data["binary"]
-        failures = len(observer.failures(data))
+        binaries = {"devtools": data["binary"]}
     elif "receipt_sha256" in data:
         if __package__:
             from . import performance as observer
         else:
             import performance as observer
         family = "performance"
-        observer.verify(data)
-        binary = data["binaries"]["runtime"]
-        failures = sum(len(rows) for rows in data["errors"].values())
+        binaries = data["binaries"]
+        _require("runtime" in binaries and binaries.keys() <= {"runtime", "workload", "devtools"})
     else:
         # No free text, filenames or raw logs from unsupported receipt types.
         _require(data.get("status") in STATES, "Unsupported JSON attachment")
         return dict(_identity(data), kind="unverified", declared_status=data["status"])
+    try:
+        observer.verify(data)
+    except ValueError as error:
+        # An observer may include a private devtools reply in its exception.
+        raise ValueError("Invalid performance receipt") from error
     _require(len(runs[family]) < 2, "Attach at most two runs per benchmark")
+    binary = binaries["devtools" if family == "photo" else "runtime"]
+    failures = (len(observer.failures(data)) if family == "photo"
+                else sum(len(rows) for rows in data["errors"].values()))
     runs[family].append((observer, data))
     item = dict(kind=family, source_commit=binary["source_commit"], executable_sha256=binary["sha256"],
+                receipt_sha256=data["receipt_sha256"],
+                binaries={role: {"build_mode": b["build"], "executable_sha256": b["sha256"]}
+                          for role, b in binaries.items()},
                 build_mode=binary["build"], failures=failures, runs=data["runs"],
                 metrics={_identifier(name): _metric(row) for name, row in data["metrics"].items()})
+    harness = data["harness"]
+    if "commit" in harness:
+        _require(COMMIT.fullmatch(harness["commit"]) and type(harness["dirty"]) is bool)
+        item.update(harness_commit=harness["commit"], harness_dirty=harness["dirty"])
     if family == "photo":
+        for sample in data["samples"]:
+            if "error" not in sample:
+                for row in sample["rows"]:
+                    state = row["checks"][-1]["state"]
+                    _require(type(state.get("photo_native", False)) is bool, "Invalid native photo state")
         # Timing alone cannot distinguish full detail from a reduced fit-sized frame.
         item.update(native=data["native"], smoke=data["smoke"], outputs=observer.quality(data))
     return item
@@ -298,7 +415,7 @@ def _comparisons(runs):
                 item["delta"] = _metric(pair["delta"])
             else:
                 reason = pair.get("reason", "")
-                item["reason"] = reason if reason in {
+                item["reason"] = reason if reason in PHOTO_MISSING | {
                     "single observation", "incomplete capture", "different host or capture mechanism",
                     "different build profile or binary architecture", "different measurement tools",
                     "different photo workload", "different window or screenshot dimensions",
@@ -307,7 +424,32 @@ def _comparisons(runs):
                     "different playback output", "different embedded plugins",
                 } else "not comparable"
             metrics[_identifier(key)] = item
-        yield {"kind": family, "metrics": metrics}
+        yield {"kind": family, "before": before["receipt_sha256"], "after": after["receipt_sha256"],
+               "metrics": metrics}
+
+
+def _verify_comparisons(report):
+    # The private raw receipts aren't published. Still check that the sanitized
+    # comparisons agree with the actual ordered attachments and their summaries.
+    grouped = defaultdict(list)
+    for item in report["attachments"]:
+        if item["kind"] in ("photo", "performance"):
+            _require(DIGEST.fullmatch(item["receipt_sha256"]))
+            grouped[item["kind"]].append(item)
+    pairs = [(kind, runs) for kind, runs in grouped.items() if len(runs) > 1]
+    for (kind, (before, after)), comparison in zip(pairs, report["performance"], strict=True):
+        _require(comparison["kind"] == kind and comparison["before"] == before["receipt_sha256"]
+                 and comparison["after"] == after["receipt_sha256"], "Mismatched benchmark receipts")
+        _require(comparison["metrics"].keys() == before["metrics"].keys() | after["metrics"].keys())
+        for key, pair in comparison["metrics"].items():
+            old, new = before["metrics"].get(key, {}), after["metrics"].get(key, {})
+            _require(pair["before"] == old and pair["after"] == new, "Mismatched metric")
+            if "delta" in pair:
+                stats = ("p50", "p90", "p95", "maximum") if kind == "photo" else ("p50", "p95")
+                _require("reason" not in pair and min(old["n"], new["n"]) >= 2
+                         and not (old.get("status") or new.get("status"))
+                         and not (kind == "photo" and (before["failures"] or after["failures"]))
+                         and pair["delta"] == {k: new[k] - old[k] for k in stats}, "Invalid benchmark delta")
 
 
 def _html(report):
@@ -319,7 +461,7 @@ def _html(report):
 
     def cell(row):
         if "p50" not in row:
-            return "—"
+            return h(row.get("missing", "—"))
         amount = f' · n={row["n"]}' if "n" in row else ""
         return h(f'{row["p50"]:.4g} / {row["p95"]:.4g}{amount}' + (" · 部分" if row.get("status") == "partial" else ""))
 
@@ -374,9 +516,15 @@ table{width:100%;border-collapse:collapse;font-size:90%}th,td{text-align:left;pa
         elif kind == "unverified":
             parts.append(f'<p>附件自行声明 {h(item["declared_status"])}，未经核验。</p>')
         else:
-            parts.append(f'<p>来源提交 <code>{h(item["source_commit"])}</code><br>'
-                         f'二进制 SHA-256 <code>{h(item["executable_sha256"])}</code><br>'
-                         f'{h(item["build_mode"])} · {h(item["runs"])} 轮 · 失败 {h(item["failures"])} 项</p>')
+            parts.append(f'<p>声明的提交 <code>{h(item["source_commit"])}</code><br>'
+                         f'原始收据 SHA-256 <code>{h(item["receipt_sha256"])}</code><br>')
+            for role, identity in item["binaries"].items():
+                parts.append(f'{h(role)} · {h(identity["build_mode"])} · 二进制 SHA-256 '
+                             f'<code>{h(identity["executable_sha256"])}</code><br>')
+            if "harness_commit" in item:
+                state = "有改动" if item["harness_dirty"] else "干净"
+                parts.append(f'测量脚本提交 <code>{h(item["harness_commit"])}</code> · {state}<br>')
+            parts.append(f'{h(item["runs"])} 轮 · 失败 {h(item["failures"])} 项</p>')
             if kind == "photo":
                 parts.append(f'<p>请求原生显示 {h(item["native"])} · 冒烟测试 {h(item["smoke"])}</p>')
                 parts.append('<details><summary>照片源尺寸 → 解码尺寸与次数</summary>')
@@ -392,8 +540,10 @@ table{width:100%;border-collapse:collapse;font-size:90%}th,td{text-align:left;pa
     if not report["performance"]:
         parts.append("<p>需要同类基线、候选两份原始性能收据，按附件顺序对照。</p>")
     for comparison in report["performance"]:
+        before, after = [item for item in report["attachments"] if item["kind"] == comparison["kind"]]
         parts.append(f'<article><h3>{h(comparison["kind"])} · p50 / p95</h3>'
-                     '<table><tr><th>指标</th><th>基线</th><th>候选</th><th>候选减基线</th></tr>')
+                     f'<table><tr><th>指标</th><th>基线 {h(before["file"])}</th>'
+                     f'<th>候选 {h(after["file"])}</th><th>候选减基线</th></tr>')
         for key, pair in comparison["metrics"].items():
             change = cell(pair["delta"]) if "delta" in pair else h(pair["reason"])
             parts.append(f'<tr><td>{h(key)}</td><td>{cell(pair["before"])}</td>'
@@ -472,6 +622,11 @@ def verify_bundle(path: Path) -> dict:
     """Check format and byte integrity offline. The checksum list is not a signature."""
     try:
         raw = _read(path, TOTAL_LIMIT + 4096)
+        # Limit the central directory before zipfile creates one object per
+        # entry. Canonical bundles have no archive comment or ZIP64 extensions.
+        magic, entries, size, offset, comment = struct.unpack_from("<4s6xHIIH", raw, len(raw) - 22)
+        _require(magic == b"PK\x05\x06" and not comment and entries <= MAX_FILES + 3
+                 and size <= 4096 and offset + size == len(raw) - 22, "Unexpected ZIP directory")
         with zipfile.ZipFile(io.BytesIO(raw)) as archive:
             entries = archive.infolist()
             _require(len(entries) <= MAX_FILES + 3 and not archive.comment)
@@ -490,6 +645,14 @@ def verify_bundle(path: Path) -> dict:
         _require(checksums == _manifest(files), "Evidence checksum mismatch")
         report = _parse(files.pop("report.json"))
         _require(report["schema"] == SCHEMA)
+        # Rebuild commands and platform claims from the same allowlist used on export.
+        # A fresh checksum alone cannot make arbitrary instructions safe to display.
+        records = {name: dict(row, fixtures=row.get("harness_sha256", {}))
+                   for name, row in report["records"].items()}
+        projected = _project(dict(report, schema=1, records=records))
+        for field in ("attachments", "performance"):
+            projected[field] = report[field]
+        _require(projected == report, "Unexpected evidence fields or provenance")
         page = files.pop("index.html")
         for item in report["attachments"]:
             name = item["file"]
@@ -497,10 +660,15 @@ def verify_bundle(path: Path) -> dict:
             _require(ASSET.fullmatch(name) and item["sha256"] == _digest(content))
             if name.endswith(".json"):
                 _require(item["kind"] in ("photo", "performance", "unverified"))
-                _require(content == _json({k: v for k, v in item.items() if k not in ("file", "sha256")}))
+                asset = {k: v for k, v in item.items() if k not in ("file", "sha256")}
+                if item["kind"] == "unverified":
+                    _require(item["declared_status"] in STATES and
+                             asset == dict(_identity(item), kind="unverified", declared_status=item["declared_status"]))
+                _require(content == _json(asset))
             else:
                 _require(item["kind"] == "screenshot")
                 _require((_png(content) if name.endswith(".png") else _jpeg(content)) == content)
+        _verify_comparisons(report)
         _require(not files and page == _html(report), "Evidence page does not match report")
         return report
     except _ERRORS as error:

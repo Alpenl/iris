@@ -2,7 +2,7 @@
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import struct
 import tempfile
 from types import SimpleNamespace
@@ -24,7 +24,8 @@ def report():
         "platform": "macos", "arch": "arm64", "ci_verified": None,
         "records": {
             "photo-mode": {"status": "failed", "summary": "process-failed", "build_mode": "release"},
-            "folder-skips": {"status": "passed", "summary": "Checked", "source_commit": "a" * 40,
+            "folder-skips": {"status": "passed", "summary": "Checked", "build_mode": "debug",
+                             "source_commit": "a" * 40,
                              "executable_sha256": "b" * 64, "result_sha256": "c" * 64},
             "ignored-tests": {"status": "not_run", "summary": "No run recorded"},
             "updater": {"status": "invalid", "summary": "<script>alert(1)</script>",
@@ -35,13 +36,13 @@ def report():
     }
 
 
-def png(width=1, height=1, data=b"\0\xff\0\0", private=True):
+def png(width=1, height=1, data=b"\0\xff\0\0", private=True, trailing=b""):
     def chunk(kind, content):
         return len(content).to_bytes(4, "big") + kind + content + zlib.crc32(kind + content).to_bytes(4, "big")
 
     return (bundle.PNG + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
             + (chunk(b"tEXt", b"Author\0private-home") if private else b"")
-            + chunk(b"IDAT", zlib.compress(data)) + chunk(b"IEND", b""))
+            + chunk(b"IDAT", zlib.compress(data) + trailing) + chunk(b"IEND", b""))
 
 
 def jpeg(private=True):
@@ -158,6 +159,56 @@ class BundleTests(unittest.TestCase):
         self.assertNotIn("delta", pair)
         self.assertNotIn(b"private-home", self.output.read_bytes())
 
+    def test_mixed_runtime_and_devtools_receipts_keep_both_binary_identities(self):
+        data = capture("a", 25)
+        data["binaries"]["devtools"] = dict(data["binaries"]["runtime"], build="debug", sha256="d" * 64)
+        data["samples"]["photo"] = [{"offset_ns": i, "values": {"photo.flip_ms": 1}} for i in (3, 4)]
+        data["fixtures"]["photo"] = {"source": "/private-home/secret.jpg"}
+        data["metrics"] = performance.metrics(data)
+        data["receipt_sha256"] = performance.receipt_digest(data)
+        bundle.write_bundle(self.output, report(), [self.file("combined.json", data)])
+        item = bundle.verify_bundle(self.output)["attachments"][0]
+        self.assertEqual(item["binaries"]["devtools"], {"build_mode": "debug", "executable_sha256": "d" * 64})
+        self.assertEqual(item["binaries"]["runtime"]["executable_sha256"], "a" * 64)
+        self.assertNotIn(b"private-home", self.output.read_bytes())
+        data["binaries"]["devtools"]["source_commit"] = "e" * 40
+        data["receipt_sha256"] = performance.receipt_digest(data)
+        with self.assertRaises(ValueError):
+            bundle.write_bundle(self.root / "mixed.zip", report(), [self.file("mixed.json", data)])
+
+    def test_photo_comparisons_match_producer_and_redact_invalid_devtools_replies(self):
+        if __package__:
+            from . import test_bench_photo as fixtures
+        else:
+            import test_bench_photo as fixtures
+        # Reuse the actual benchmark writer with its offline scripted window.
+        session = fixtures.Receipts()
+        self.addCleanup(session.doCleanups)
+        session.setUp()
+        session.fault = "legacy"
+        before = session.capture("baseline")
+        session.fault = None
+        after = session.capture("candidate", native=True)
+        bundle.write_bundle(self.output, report(), [self.file("mpv.json", before),
+                                                    self.file("screen.png", png()),
+                                                    self.file("native.json", after)])
+        result = bundle.verify_bundle(self.output)
+        comparison, = result["performance"]
+        self.assertEqual(comparison["metrics"], fixtures.bench.compare(before, after)["metrics"])
+        self.assertEqual(comparison["before"], before["receipt_sha256"])
+        self.assertEqual(comparison["after"], after["receipt_sha256"])
+        for run, item in zip((before, after), result["attachments"][::2], strict=True):
+            self.assertEqual(item["outputs"], fixtures.bench.quality(run))
+            self.assertEqual(item["harness_commit"], run["harness"]["commit"])
+        for key, value in (("photo_native", "false"), ("photo_target_index", "private-home")):
+            row = after["samples"][0]["rows"][1]
+            state = row["keys"][0]["state"] if key == "photo_target_index" else row["checks"][-1]["state"]
+            with patch.dict(state, {key: value}):
+                after["receipt_sha256"] = performance.receipt_digest(after)
+                with self.assertRaises(ValueError) as err:
+                    bundle.write_bundle(self.root / "invalid.zip", report(), [self.file("false.json", after)])
+                self.assertNotIn("private-home", str(err.exception))
+
     def test_checksum_and_resealed_false_summary_are_both_rejected(self):
         tampered = capture("a", 22)
         tampered["metrics"]["runtime.wall_ms"]["p50"] = 44
@@ -176,6 +227,30 @@ class BundleTests(unittest.TestCase):
             with self.subTest(ext=ext, size=len(raw)), self.assertRaises(ValueError):
                 bundle.write_bundle(self.output, report(), [self.file("sample." + ext, raw)])
         self.assertFalse(self.output.exists())
+
+    def test_compressed_pixel_lengths_are_exact_even_inside_a_valid_container(self):
+        original = jpeg()
+        samples = (("png", png(trailing=zlib.compress(b"private-home"))),
+                   ("jpg", original[:-2] + b"private-home" + original[-2:]),
+                   ("jpg", original[:-3] + b"\0\xff\xd9"),
+                   ("jpg", original[:-3] + b"\xff\xd9"),
+                   ("jpg", original[:-2] + b"\xff\xd0?\xff\xd9"))
+        for ext, content in samples:
+            with self.subTest(ext=ext, length=len(content)), self.assertRaises(ValueError):
+                bundle.write_bundle(self.output, report(), [self.file("screen." + ext, content)])
+        self.assertFalse(self.output.exists())
+        # Two 8x8 units, with a mandatory restart marker between them.
+        frame = original.replace(b"\x08\0\x01\0\x01\x01\x01\x11\0", b"\x08\0\x01\0\x09\x01\x01\x11\0")
+        frame = frame.replace(b"\xff\xda", b"\xff\xdd\0\x04\0\x01\xff\xda")
+        frame = frame[:-2] + b"\xff\xd0?\xff\xd9"
+        bundle.write_bundle(self.output, report(), [self.file("restart.jpg", frame)])
+        self.assertNotIn(b"private-home", self.output.read_bytes())
+
+    def test_windows_alternate_streams_are_rejected_before_reading_or_creating_files(self):
+        with patch.object(os, "name", "nt"):
+            for path in (r"C:\proof\existing.txt:photo.png", r"folder:archive.zip"):
+                with self.assertRaisesRegex(ValueError, "alternate data streams"):
+                    bundle._check_path(PureWindowsPath(path))
 
     def test_windows_handle_identity_is_checked_independently_of_path_identity(self):
         path = self.file("sample.png", png())
@@ -220,6 +295,42 @@ class BundleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             bundle.write_bundle(through / "out.zip", report(), [])
         self.assertFalse((real / "out.zip").exists())
+
+    def test_resealed_commands_untrusted_passes_and_wrong_benchmark_pairs_are_rejected(self):
+        inputs = [self.file("a.json", capture("a", 23)), self.file("b.json", capture("b", 32))]
+        files = bundle._package(report(), inputs)
+        original = files["report.json"]
+        for key in ("command", "commit", "dirty", "ci", "receipt", "delta"):
+            data = json.loads(original)
+            record = data["records"]["folder-skips"]
+            comparison, = data["performance"]
+            if key == "command":
+                record["command"] = "untrusted command"
+            elif key == "commit":
+                record["source_commit"] = "f" * 40
+            elif key == "dirty":
+                data["source_dirty"] = True
+            elif key == "ci":
+                data["ci_verified"] = False
+            elif key == "receipt":
+                comparison["before"] = comparison["after"]
+            else:
+                comparison["metrics"]["runtime.wall_ms"]["delta"]["p50"] = -9
+            files["report.json"] = bundle._json(data)
+            files["index.html"] = bundle._html(data)
+            del files["SHA256SUMS"]
+            files["SHA256SUMS"] = bundle._manifest(files)
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                bundle.verify_bundle(self.file("forged.zip", bundle._archive(files)))
+
+    def test_verifier_bounds_directory_before_parsing_and_rejects_deflated_archives(self):
+        extra = self.file("many.zip", bundle._archive({str(i): b"" for i in range(100)}))
+        with patch.object(zipfile, "ZipFile", side_effect=AssertionError), self.assertRaises(ValueError):
+            bundle.verify_bundle(extra)
+        with zipfile.ZipFile(extra, "w", compression=zipfile.ZIP_DEFLATED) as compressed:
+            compressed.writestr("report.json", b" " * (1 << 20))
+        with self.assertRaises(ValueError):
+            bundle.verify_bundle(extra)
 
     def test_verifier_rejects_tampering_paths_extras_and_rehashed_page_injection(self):
         bundle.write_bundle(self.output, report(), [])
