@@ -3,6 +3,8 @@
 
 mod imageio;
 pub(super) mod photo_transfer;
+#[cfg(any(debug_assertions, feature = "devtools"))]
+mod snapshot;
 
 use std::ffi::{c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -21,9 +23,9 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use super::{MediaKey, NativeLightSlot, NowPlaying, PinchEvent};
 
 pub(super) use imageio::decode_thumbnail_imageio;
-#[cfg(any(debug_assertions, feature = "devtools"))]
-pub(crate) use imageio::snapshot_window;
 pub(crate) use imageio::{PhotoPixels, decode_photo, photo_from_bgra};
+#[cfg(any(debug_assertions, feature = "devtools"))]
+pub(crate) use snapshot::snapshot_window;
 
 pub(super) fn show_profile_error(message: &str) {
     // SAFETY: AppKit runs on the main thread. The alert owns its strings

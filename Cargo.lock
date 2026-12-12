@@ -2816,6 +2816,7 @@ name = "iris"
 version = "0.0.35"
 dependencies = [
  "anyhow",
+ "block",
  "cocoa",
  "futures",
  "gif",

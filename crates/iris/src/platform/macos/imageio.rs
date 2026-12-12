@@ -406,27 +406,31 @@ pub(super) fn straight_bgra(image: &PhotoPixels) -> Option<image::RgbaImage> {
     }
 }
 
-/// Captures this app's own window to a PNG (debug tooling; own windows need
-/// no screen-recording permission).
+/// Older systems lack ScreenCaptureKit's current-process-only window list.
 #[cfg(any(debug_assertions, feature = "devtools"))]
-pub(crate) fn snapshot_window(window: &gpui::Window, path: &Path) -> anyhow::Result<()> {
-    use cocoa::base::id;
-    use objc::{msg_send, sel, sel_impl};
-
-    let view = super::ns_view(window).ok_or_else(|| anyhow::anyhow!("not an AppKit window"))?;
+pub(super) fn legacy_snapshot(number: u32, path: &Path) -> anyhow::Result<()> {
+    // SAFETY: The caller obtained the window number from its live AppKit view.
     unsafe {
-        let win: id = msg_send![view, window];
-        let number: isize = msg_send![win, windowNumber];
         let null_rect = CGRect {
             x: f64::INFINITY,
             y: f64::INFINITY,
             w: 0.,
             h: 0.,
         };
-        let image = CGWindowListCreateImage(null_rect, 1 << 3, number as u32, (1 << 0) | (1 << 3));
+        let image = CGWindowListCreateImage(null_rect, 1 << 3, number, (1 << 0) | (1 << 3));
         if image.is_null() {
             anyhow::bail!("CGWindowListCreateImage returned null");
         }
+        let result = write_snapshot(image, path);
+        CGImageRelease(image);
+        result
+    }
+}
+
+/// The caller keeps the CGImage alive until the PNG has been finalized.
+#[cfg(any(debug_assertions, feature = "devtools"))]
+pub(super) unsafe fn write_snapshot(image: *mut c_void, path: &Path) -> anyhow::Result<()> {
+    unsafe {
         let bytes = path.as_os_str().as_bytes();
         let url = CFURLCreateFromFileSystemRepresentation(
             ptr::null(),
@@ -442,7 +446,6 @@ pub(crate) fn snapshot_window(window: &gpui::Window, path: &Path) -> anyhow::Res
             if !ty.is_null() {
                 CFRelease(ty);
             }
-            CGImageRelease(image);
             anyhow::bail!("creating PNG destination failed");
         }
         let dest = CGImageDestinationCreateWithURL(url, ty, 1, ptr::null());
@@ -455,7 +458,6 @@ pub(crate) fn snapshot_window(window: &gpui::Window, path: &Path) -> anyhow::Res
         }
         CFRelease(ty);
         CFRelease(url);
-        CGImageRelease(image);
         if !ok {
             anyhow::bail!("writing PNG failed");
         }

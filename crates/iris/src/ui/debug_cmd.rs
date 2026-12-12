@@ -420,10 +420,12 @@ impl WindowShell {
                     platform::window_visibility(window)
                 );
             }
-            "snap" => match platform::snapshot_window(window, Path::new(arg)) {
-                Ok(()) => eprintln!("[iris/control] snap {arg} ok"),
-                Err(e) => eprintln!("[iris/control] snap failed: {e:#}"),
-            },
+            "snap" => {
+                platform::snapshot_window(window, Path::new(arg), |path, result| match result {
+                    Ok(()) => eprintln!("[iris/control] snap {} ok", path.display()),
+                    Err(e) => eprintln!("[iris/control] snap failed: {e:#}"),
+                })
+            }
             "resize" => {
                 let mut it = arg.split_whitespace().filter_map(|s| s.parse::<f32>().ok());
                 if let (Some(w), Some(h)) = (it.next(), it.next()) {

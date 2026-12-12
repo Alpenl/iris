@@ -58,7 +58,16 @@ pub(crate) use windows::{
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[cfg(target_os = "windows")]
-pub(crate) use windows::{snapshot_window, synth_mouse, window_visibility};
+pub(crate) use windows::{synth_mouse, window_visibility};
+
+#[cfg(all(target_os = "windows", any(debug_assertions, feature = "devtools")))]
+pub(crate) fn snapshot_window(
+    window: &gpui::Window,
+    path: &Path,
+    reply: fn(&Path, anyhow::Result<()>),
+) {
+    reply(path, windows::snapshot_window(window, path));
+}
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
