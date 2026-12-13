@@ -21,7 +21,7 @@ use iris_api::{PluginModal, RemoteResource, SidebarPanel, StatusBadge, Widget};
 use super::WindowShell;
 use super::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
 use super::kit::text_field::TextInputState;
-use super::kit::{ButtonSize, ButtonVariant, button, ellipsis_text, hstack, tip, vstack};
+use super::kit::{Button, ButtonSize, ButtonVariant, ellipsis_text, hstack, tip, vstack};
 use super::state::PopoverKind;
 use super::views::model_listener;
 use crate::theme::{ThemeFonts, ThemeTokens};
@@ -1273,43 +1273,45 @@ pub(in crate::ui) fn render_inline_plugin_form(
                         .items_center()
                         .gap(px(6.))
                         .child(
-                            button(
+                            Button::text(
                                 "inline-form-submit",
                                 submit_label,
                                 ButtonVariant::Primary,
                                 ButtonSize::Sm,
                                 t,
                             )
-                            .when(is_submitting, |d| d.opacity(0.55).cursor_default())
-                            .when(!is_submitting, |d| {
-                                d.on_click(model_listener(model, |this, _, w, cx| {
+                            .busy_with_tip(is_submitting, loc.pick("连接中…", "Connecting…"))
+                            .on_click(model_listener(
+                                model,
+                                |this, _, w, cx| {
                                     this.submit_active_plugin_modal(w, cx);
-                                }))
-                            }),
+                                },
+                            )),
                         )
                         .when(is_webdav, |d| {
                             d.child(
-                                button(
+                                Button::text(
                                     "inline-form-test",
                                     loc.pick("测试连接", "Test"),
                                     ButtonVariant::Secondary,
                                     ButtonSize::Sm,
                                     t,
                                 )
-                                .when(is_submitting, |b| b.opacity(0.55).cursor_default())
-                                .when(!is_submitting, |b| {
-                                    b.on_click(model_listener(model, |this, _, w, cx| {
+                                .busy_with_tip(is_submitting, loc.pick("连接中…", "Connecting…"))
+                                .on_click(model_listener(
+                                    model,
+                                    |this, _, w, cx| {
                                         this.submit_active_plugin_modal_with_extra(
                                             &[("_probe", "test")],
                                             w,
                                             cx,
                                         );
-                                    }))
-                                }),
+                                    },
+                                )),
                             )
                         })
                         .child(
-                            button(
+                            Button::text(
                                 "inline-form-cancel",
                                 cancel_label,
                                 ButtonVariant::Secondary,
@@ -1364,7 +1366,7 @@ pub(in crate::ui) fn render_inline_plugin_form(
             )
             .child(
                 div().child(
-                    button(
+                    Button::text(
                         "inline-form-loading-cancel",
                         loc.pick("取消", "Cancel"),
                         ButtonVariant::Secondary,
@@ -1514,7 +1516,7 @@ pub(in crate::ui) fn render_plugin_modal(
     .with_body_scroll_handle(scroll_handle)
     .with_body_children(body_children, 12.)
     .with_error(modal_error)
-    .with_submit_disabled(is_submitting);
+    .with_submit_busy(is_submitting);
     if modal.hide_footer {
         spec.footer = None;
     }

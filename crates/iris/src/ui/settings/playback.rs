@@ -35,17 +35,18 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.overlays.playback_view = view;
-        self.text_inputs.active_form_key = None;
-        self.focus.focus(window);
+        self.blur_modal_form_focus(window, cx);
         self.overlays.reset_settings_scroll();
         self.notify_ui(cx);
     }
 }
 
-fn wb_listener<E: 'static>(
+// These commands toggle the latest setting, even when a second click arrives
+// before the previous change has been painted.
+fn wb_listener(
     model: &Entity<WindowShell>,
     mutate: impl Fn(&mut WindowShell) -> WorkbenchDomainChanges + 'static,
-) -> impl Fn(&E, &mut Window, &mut App) + 'static {
+) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
     model_listener(model, move |this, _, _, cx| {
         let wb = mutate(this);
         this.apply_workbench_changes(wb, None, cx);
@@ -218,6 +219,7 @@ fn render_video_page(
                 "set-resume",
                 s.resume_playback,
                 t,
+                None,
                 wb_listener(model, |this| {
                     this.app.workbench_mut().toggle_resume_playback()
                 }),
@@ -231,6 +233,7 @@ fn render_video_page(
                 "set-speed",
                 s.remember_speed,
                 t,
+                None,
                 wb_listener(model, |this| {
                     this.app.workbench_mut().toggle_remember_speed()
                 }),
@@ -280,6 +283,7 @@ fn render_video_page(
                 "set-shot-subs",
                 s.screenshot_subs,
                 t,
+                None,
                 wb_listener(model, |this| {
                     this.app.workbench_mut().toggle_screenshot_subs()
                 }),
@@ -358,6 +362,7 @@ fn render_gestures_page(
                 "set-click-pause",
                 s.single_click_pause,
                 t,
+                None,
                 wb_listener(model, |this| {
                     this.app.workbench_mut().toggle_single_click_pause()
                 }),
@@ -514,6 +519,7 @@ fn render_photo_page(
                 "set-filmstrip",
                 s.photo_filmstrip,
                 t,
+                None,
                 model_listener(model, |this, _, _, cx| {
                     this.toggle_filmstrip_preference(cx);
                 }),

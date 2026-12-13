@@ -3,7 +3,7 @@
 
 use gpui::{
     AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    StatefulInteractiveElement, Styled, div, px,
 };
 use iris_app::PluginGithubCardState;
 use iris_core::locale::UiLocale;
@@ -69,12 +69,12 @@ pub(super) fn render_plugin_github_row(
                         false,
                         t,
                     )
-                    .when(checking, |d| d.opacity(0.6).cursor_default())
-                    .when(!checking, |d| {
-                        d.on_click(model_listener(model, move |this, _, _, cx| {
+                    .busy_with_tip(checking, s_ws::check_updates_btn(loc, true))
+                    .on_click(model_listener(model, move |this, _, _, cx| {
+                        if !this.plugins().is_checking_github_updates() {
                             this.trigger_github_plugin_update_check(Some(&pid_check), cx);
-                        }))
-                    }),
+                        }
+                    })),
                 );
             }
         }

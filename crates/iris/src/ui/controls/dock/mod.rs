@@ -14,7 +14,7 @@ use iris_core::settings::DockStyle;
 
 use super::super::WindowShell;
 use super::super::actions::{ToggleFavorite, ToggleFullscreen, ToggleInfo};
-use super::super::kit::{ghost, icon, icon_button, icon_on_ghost, tip};
+use super::super::kit::{Button, icon, icon_on_ghost, tip};
 use super::super::plugin_ui::MAX_VISIBLE_STATUS_BADGES;
 use super::super::state::PopoverKind;
 use super::super::views::model_listener;
@@ -558,7 +558,7 @@ pub(super) fn render_favorite_button(
     let uri = m.playback_view().current_media_uri()?;
     let favorite = m.catalog().store().is_favorite(&uri);
     Some(
-        ghost(("favorite", usize::from(favorite)), false, t)
+        Button::ghost(("favorite", usize::from(favorite)), t)
             .child(if favorite {
                 icon(Icon::StarFill, IconSize::Md, t.accent, t)
             } else {
@@ -574,8 +574,7 @@ pub(super) fn render_favorite_button(
             ))
             .on_click(model_listener(model, |this, _, w, cx| {
                 this.toggle_favorite(&ToggleFavorite, w, cx);
-            }))
-            .into_any_element(),
+            })),
     )
 }
 
@@ -585,12 +584,12 @@ pub(super) fn render_info_button(
     t: ThemeTokens,
 ) -> AnyElement {
     let open = m.overlays.info_open;
-    icon_button(("info", usize::from(open)), Icon::Info, open, t)
+    Button::icon("info", Icon::Info, t)
+        .selected(open)
         .tooltip(tip(m.info_label(), m.key_hint("toggle_info")))
         .on_click(model_listener(model, |this, _, w, cx| {
             this.toggle_info(&ToggleInfo, w, cx);
         }))
-        .into_any_element()
 }
 
 pub(super) fn render_more_button(
@@ -616,7 +615,8 @@ pub(super) fn render_more_button(
             "More Controls / Aspect / EQ / Rotate / Screenshot / Chapters",
         ),
     };
-    let btn = icon_button(("more", usize::from(more_pop)), Icon::More, more_pop, t)
+    let btn = Button::icon("more", Icon::More, t)
+        .selected(more_pop)
         .tooltip(tip(more_tip, None))
         .on_click(model_listener(model, |this, _, w, cx| {
             this.toggle_popover(PopoverKind::More, w, cx);
@@ -631,17 +631,16 @@ pub(super) fn render_fullscreen_button(
 ) -> AnyElement {
     let loc = m.ui_locale();
     let fs = m.is_fullscreen();
-    icon_button(
+    Button::icon(
         ("fs-dock", usize::from(fs)),
         if fs {
             Icon::FullscreenExit
         } else {
             Icon::Fullscreen
         },
-        false,
         t,
     )
-    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    .stop_mouse_down(MouseButton::Left)
     .tooltip(tip(
         if fs {
             loc.pick("退出全屏", "Exit Fullscreen")
@@ -653,7 +652,6 @@ pub(super) fn render_fullscreen_button(
     .on_click(model_listener(model, |this, _, w, cx| {
         this.toggle_fullscreen(&ToggleFullscreen, w, cx);
     }))
-    .into_any_element()
 }
 
 #[cfg(test)]

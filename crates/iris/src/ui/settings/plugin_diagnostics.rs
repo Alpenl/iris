@@ -12,6 +12,7 @@ use iris_app::{MAX_DIAGNOSTIC_LOGS_PER_PLUGIN, PluginLogEntry, QuotaItem, error_
 use iris_core::locale::UiLocale;
 
 use super::super::WindowShell;
+use super::super::kit::copy::CopyButton;
 use super::super::kit::form::chip_button;
 use super::super::kit::{badge_pill, ellipsis_text, hbetween, hstack, vstack};
 use super::super::strings::settings::workspace as s_ws;
@@ -213,16 +214,24 @@ pub(super) fn render_plugin_diagnostics_panel(
                         }),
                     ),
                 )
-                .child(
-                    chip_button("pl-diag-copy", s_ws::diag_copy_btn(loc), false, t).on_click(
-                        model_listener(model, move |this, _, _, cx| {
-                            let report = this.app.format_plugin_diagnostics(&pid_copy);
-                            cx.write_to_clipboard(ClipboardItem::new_string(report));
-                            let cur = this.ui_locale();
-                            this.show_toast(s_ws::diag_copied_toast(cur), cx);
-                        }),
-                    ),
-                )
+                .child(CopyButton::new(
+                    SharedString::from(format!("pl-diag-copy:{plugin_id}")),
+                    s_ws::diag_copy_btn(loc),
+                    loc,
+                    t,
+                    model,
+                    move |this, cx| {
+                        if this.overlays.plugin_detail.as_deref() != Some(pid_copy.as_str())
+                            || !this.is_plugin_diagnostics_open(&pid_copy)
+                            || !this.plugins().list().iter().any(|p| p.id == pid_copy)
+                        {
+                            return false;
+                        }
+                        let report = this.app.format_plugin_diagnostics(&pid_copy);
+                        cx.write_to_clipboard(ClipboardItem::new_string(report));
+                        true
+                    },
+                ))
                 .child(
                     chip_button("pl-diag-clear", s_ws::diag_clear_btn(loc), false, t).on_click(
                         model_listener(model, move |this, _, _, cx| {

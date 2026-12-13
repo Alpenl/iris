@@ -200,7 +200,7 @@ fn json_escape(input: &str) -> String {
     out
 }
 
-fn json_bounds(rect: Option<Bounds<Pixels>>) -> String {
+pub(super) fn json_bounds(rect: Option<Bounds<Pixels>>) -> String {
     let Some(b) = rect else {
         return "null".to_owned();
     };
@@ -394,6 +394,10 @@ impl WindowShell {
             parts.next().unwrap_or("").trim(),
         );
         match cmd {
+            "preview" => {
+                let state = self.preview_command(arg, window, cx);
+                eprintln!("[iris/control] preview {state}");
+            }
             // GPUI's public keystroke dispatch covers key-down only. Exercise
             // our release handler directly, without synthesizing OS input.
             "key-up" => match gpui::Keystroke::parse(arg) {
@@ -675,6 +679,9 @@ impl WindowShell {
                 eprintln!(
                     concat!(
                         "[iris/control] interaction {{\"window_id\":{},\"viewport_focus\":{},",
+                        "\"search_focus\":{},\"overlay_focus\":{},\"form_focus\":{},",
+                        "\"add_source\":{},\"focused_form\":{},",
+                        "\"dialog_open\":{},\"context_menu_scene\":{},",
                         "\"palette_open\":{},\"palette_focus\":{},\"query_chars\":{},",
                         "\"pause_dispatches\":{},\"privacy\":{},\"save_pending\":{},",
                         "\"timeline_activity\":{{\"held\":{},\"drag_moves\":{},",
@@ -689,6 +696,13 @@ impl WindowShell {
                     ),
                     self.window_id,
                     self.focus.is_focused(window),
+                    self.text_inputs.search_focus.is_focused(window),
+                    self.text_inputs.overlay_focus.is_focused(window),
+                    self.text_inputs.form_focus.is_focused(window),
+                    json_bounds(self.chrome.probes.add_source.get()),
+                    json_bounds(self.text_inputs.focused_form_bounds(window)),
+                    self.overlays.dialog.is_some(),
+                    self.chrome.render.context_menu_scene.get(),
                     self.overlays.palette_open,
                     self.text_inputs.palette_focus.is_focused(window),
                     self.text_inputs.palette_input.text().chars().count(),

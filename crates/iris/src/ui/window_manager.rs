@@ -360,12 +360,12 @@ impl WindowManager {
         if let Some(mut control) = crate::debug::control_channel() {
             cx.spawn(async move |cx| {
                 while let Some(line) = control.next().await {
-                    let Ok(mouse) = cx.update(|cx| Self::handle_debug_control_line(&line, cx))
+                    let Ok(dispatch) = cx.update(|cx| Self::handle_debug_control_line(&line, cx))
                     else {
                         break;
                     };
-                    // Native mouse dispatch can synchronously re-enter GPUI. Release App first.
-                    if let Some(send) = mouse {
+                    // Native input can synchronously re-enter GPUI. Release App first.
+                    if let Some(send) = dispatch {
                         send();
                     }
                 }
@@ -1496,6 +1496,44 @@ impl WindowManager {
         }
 
         let windows = Self::live_windows(cx);
+        if let ("key-press", key) = trimmed.split_once(' ').unwrap_or((trimmed, "")) {
+            let button = match key {
+                "enter" => gpui::KeyboardButton::Enter,
+                "space" => gpui::KeyboardButton::Space,
+                _ => {
+                    eprintln!("[iris/control] key-press invalid");
+                    return None;
+                }
+            };
+            let release = windows.first().and_then(|target| {
+                let release = cx
+                    .update_window(target.handle.into(), |_, window, cx| {
+                        let release = platform::synth_key_up(window, button)?;
+                        // A focused GPUI button activates on key-up, so a key-down
+                        // that propagates still needs its matching release.
+                        window.dispatch_keystroke(
+                            gpui::Keystroke {
+                                key: key.into(),
+                                ..Default::default()
+                            },
+                            cx,
+                        );
+                        Some(release)
+                    })
+                    .ok()?;
+                // Key-down may have closed this window. Never release into a replacement.
+                target.handle.read(cx).ok()?;
+                release
+            });
+            return Some(Box::new(move || {
+                let status = if release.is_some_and(|send| send()) {
+                    "ok"
+                } else {
+                    "failed"
+                };
+                eprintln!("[iris/control] key-press {status}");
+            }));
+        }
         let mru = windows.first()?;
         if let Some(arg) = trimmed.strip_prefix("key ") {
             let arg = arg.trim().to_string();

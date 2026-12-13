@@ -23,11 +23,14 @@ mod action_view;
 mod actions;
 mod chrome;
 mod context_menu;
+#[cfg(any(debug_assertions, feature = "devtools"))]
+mod control_preview;
 mod controls;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 mod debug_cmd;
 mod dialogs;
 mod events;
+mod focus;
 mod info;
 mod kit;
 mod native_photo;
@@ -102,6 +105,8 @@ pub(in crate::ui) struct WindowShell {
     timeline_activity: debug_cmd::TimelineActivity,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     render_probe: Option<std::rc::Rc<std::cell::RefCell<debug_cmd::RenderProbe>>>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    control_preview: Option<Box<control_preview::Preview>>,
     pub(in crate::ui) app: AppModel,
     window_handle: AnyWindowHandle,
     focus: FocusHandle,
@@ -384,6 +389,8 @@ impl WindowShell {
             timeline_activity: debug_cmd::TimelineActivity::default(),
             #[cfg(any(debug_assertions, feature = "devtools"))]
             render_probe: None,
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            control_preview: None,
             app,
             window_handle,
             focus,
@@ -432,6 +439,10 @@ impl WindowShell {
     }
 
     pub(super) fn handle_platform_media_key(&mut self, key: MediaKey, cx: &mut Context<Self>) {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        if self.control_preview.is_some() {
+            return;
+        }
         let input = match key {
             MediaKey::Play => MediaKeyInput::Play,
             MediaKey::Pause => MediaKeyInput::Pause,
@@ -750,8 +761,10 @@ impl WindowShell {
         }
         let cleared = self.text_inputs.active_form_key.take().is_some();
         let was_form_focused = self.text_inputs.form_focus.is_focused(window);
+        if was_form_focused {
+            self.focus_surface(window);
+        }
         if cleared || was_form_focused {
-            self.focus.focus(window);
             self.notify_ui(cx);
         }
     }
@@ -1246,6 +1259,12 @@ impl Render for IrisWindow {
                 }
             });
         }
+        // The preview owns its dispatch tree. Never mount workspace actions,
+        // input handlers or media overlays behind the examples.
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        if let Some(preview) = &shell.control_preview {
+            return preview.render(&self.model, window, cx);
+        }
         if let Some(size) = self.model.read(cx).changed_viewport(window) {
             self.model.update(cx, |m, _| m.apply_viewport_size(size));
         }
@@ -1264,7 +1283,8 @@ impl Render for IrisWindow {
             let show_tl = platform::IS_MACOS && m.should_show_macos_traffic_lights();
             let reconcile = m.chrome.pending_focus_reconcile
                 || (!m.has_host_consent() && m.plugins().modal().focus_pending())
-                || (m.has_host_consent() && m.text_inputs.is_any_focused(window));
+                || (m.has_host_consent() && m.text_inputs.is_any_focused(window))
+                || m.overlays.focus.active() != m.has_blocking_overlay();
             (
                 m.window_title_if_changed(&self.last_window_title),
                 show_tl,
@@ -1273,14 +1293,12 @@ impl Render for IrisWindow {
             )
         };
         if needs_focus_reconcile {
-            let weak = self.model.downgrade();
-            window.on_next_frame(move |window, cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    this.chrome.pending_focus_reconcile = false;
-                    this.sync_plugin_modal_focus(window);
-                    this.reconcile_input_focus(window, cx);
-                    this.notify_ui(cx);
-                });
+            // Some background outcomes carry no Window. Resolve their current
+            // ownership before constructing this frame's key contexts.
+            self.model.update(cx, |this, cx| {
+                this.chrome.pending_focus_reconcile = false;
+                this.sync_plugin_modal_focus(window);
+                this.reconcile_input_focus(window, cx);
             });
         }
         if let Some(desired_title) = updated_title {
@@ -1378,6 +1396,14 @@ impl Render for IrisWindow {
             .id("root")
             .relative()
             .key_context(root_ctx)
+            // A zero-size focus node keeps menu keys on the root dispatch path
+            // without making the whole window a mouse focus target.
+            .child(
+                div()
+                    .absolute()
+                    .size(px(0.))
+                    .track_focus(&m.text_inputs.overlay_focus),
+            )
             .on_key_down(model_listener(
                 &self.model,
                 WindowShell::handle_root_key_down,

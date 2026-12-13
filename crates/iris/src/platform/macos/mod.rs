@@ -1,5 +1,5 @@
 //! macOS native window, sleep prevention, trackpad pinch, media key,
-//! and debug synthetic mouse helpers.
+//! and debug synthetic input helpers.
 
 mod imageio;
 pub(super) mod photo_transfer;
@@ -1229,6 +1229,44 @@ pub(crate) fn sync_fullscreen_shell(window: &gpui::Window, fullscreen: bool, alw
 
 pub(crate) fn titlebar_double_click(window: &gpui::Window) {
     window.titlebar_double_click();
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+pub(crate) fn synth_key_up(
+    window: &gpui::Window,
+    button: gpui::KeyboardButton,
+) -> Option<Box<dyn FnOnce() -> bool>> {
+    use cocoa::appkit::NSEventType::NSKeyUp;
+
+    // SAFETY: The control callback runs on the main thread. Retain the exact
+    // GPUI view and check that it didn't detach during key-down dispatch.
+    let view = unsafe { objc::rc::StrongPtr::retain(ns_view(window)?) };
+    let win = unsafe { objc::rc::StrongPtr::retain(ns_window(window)?) };
+    Some(Box::new(move || unsafe {
+        let (view, win) = (*view, *win);
+        let current: id = msg_send![view, window];
+        if current != win {
+            return false;
+        }
+        let (chars, code) = match button {
+            gpui::KeyboardButton::Enter => (c"\r", 36u16),
+            gpui::KeyboardButton::Space => (c" ", 49u16),
+        };
+        let text: id = msg_send![class!(NSString), stringWithUTF8String: chars.as_ptr()];
+        if text == nil {
+            return false;
+        }
+        let number: isize = msg_send![win, windowNumber];
+        let event: id = msg_send![class!(NSEvent), keyEventWithType: NSKeyUp
+            location: NSPoint::new(0., 0.) modifierFlags: 0u64 timestamp: 0.0f64
+            windowNumber: number context: nil characters: text charactersIgnoringModifiers: text
+            isARepeat: NO keyCode: code];
+        if event == nil {
+            return false;
+        }
+        let _: () = msg_send![view, keyUp: event];
+        true
+    }))
 }
 
 /// Feed GPUI's view pointer events in top-left window points.

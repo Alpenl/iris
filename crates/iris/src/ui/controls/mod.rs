@@ -24,17 +24,14 @@ pub(in crate::ui) use fields::visible_toolbar_count_for_width;
 
 use super::WindowShell;
 use super::actions::ToggleMute;
-use super::kit::{icon_button, separator, tip};
+use super::kit::{Button, separator, tip};
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
 pub(in crate::ui) const FLOATING_DOCK_MAX_W: f32 = 760.;
 
-pub(super) fn anchor_wrap(
-    slot: Rc<Cell<Option<Bounds<Pixels>>>>,
-    child: impl IntoElement,
-) -> impl IntoElement {
+pub(super) fn anchor_wrap(slot: Rc<Cell<Option<Bounds<Pixels>>>>, child: impl IntoElement) -> Div {
     div().relative().flex_none().child(child).child(
         canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {})
             .absolute()
@@ -249,16 +246,16 @@ pub(super) fn render_volume(
             },
         ))
         .child(
-            icon_button(
+            Button::icon(
                 ("mute", usize::from(silent)),
                 if silent {
                     Icon::VolumeMute
                 } else {
                     Icon::Volume
                 },
-                silent,
                 t,
             )
+            .selected(silent)
             .tooltip(tip(
                 if silent {
                     loc.pick("取消静音", "Unmute")

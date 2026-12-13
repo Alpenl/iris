@@ -3,17 +3,14 @@
 
 use crate::ui::kit::IconSize;
 use gpui::{
-    App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollWheelEvent,
-    SharedString, StatefulInteractiveElement, Styled, Window, prelude::FluentBuilder, px,
+    App, Entity, InteractiveElement, IntoElement, ParentElement, ScrollWheelEvent, SharedString,
+    Styled, Window, prelude::FluentBuilder, px,
 };
 use iris_core::{library::Kind, settings::OnEof};
 
 use super::super::WindowShell;
 use super::super::actions::CyclePlaybackMode;
-use super::super::kit::{
-    ellipsis_text, ghost, hstack, icon, icon_button, icon_button_disabled, icon_on_ghost,
-    text_button, tip,
-};
+use super::super::kit::{Button, ellipsis_text, hstack, icon, text_button, tip};
 use super::super::plugin_ui::overlay::resolve_overlay_color;
 use super::super::plugin_ui::{plugin_icon_svg, visible_toolbar_limit};
 use super::super::state::PopoverKind;
@@ -74,11 +71,12 @@ pub(super) fn render_plugin_toolbar_slot(
                 (btn.icon.is_some() && compact).then(|| crate::assets::icon_path(Icon::Puzzle))
             });
         // `accent` tints the glyph; an orange frame on top read as a pressed primary button.
-        let base = ghost(stable_id, hi, t)
-            .tooltip(tip(tip_lbl, None))
-            .on_click(model_listener(model, move |this, _, w, cx| {
-                this.invoke_plugin_action(&pid, &act, w, cx);
-            }));
+        let base = Button::ghost(stable_id, t)
+            .selected(hi)
+            .tooltip(tip(tip_lbl, None));
+        let click = model_listener(model, move |this, _, w, cx| {
+            this.invoke_plugin_action(&pid, &act, w, cx);
+        });
         #[cfg(any(debug_assertions, feature = "devtools"))]
         let base = base.relative().child(probe);
         if let Some(path) = icon_path {
@@ -90,7 +88,7 @@ pub(super) fn render_plugin_toolbar_slot(
                 plugin_icon_svg(path, t.icon_md, t.text_dim)
                     .group_hover("ghost", move |s| s.text_color(t.text))
             };
-            return base.child(svg_icon);
+            return base.child(svg_icon).on_click(click);
         }
         let col = custom_col.unwrap_or(match (btn.accent, btn.active) {
             (true, _) => t.accent,
@@ -106,34 +104,30 @@ pub(super) fn render_plugin_toolbar_slot(
             .gap(px(4.))
             .child(icon(Icon::Puzzle, IconSize::Sm, glyph_col, t))
             .child(lbl)
+            .on_click(click)
     });
 
     let overflow_btn = (overflow > 0).then(|| {
         let pop_open = m.overlays.popover == Some(PopoverKind::PluginOverflow);
         let slot = m.chrome.probes.anchor_plugin_overflow.clone();
-        let btn = text_button(
-            ("plugin-tb-overflow", usize::from(pop_open)),
-            format!("+{overflow}"),
-            t,
-            cx,
-        )
-        .whitespace_nowrap()
-        .when(pop_open, |d| d.bg(t.selected).text_color(t.accent))
-        .tooltip(tip(
-            loc.pick("更多插件工具栏操作", "More Plugin Toolbar Actions"),
-            None,
-        ))
-        .on_click(model_listener(model, |this, _, w, cx| {
-            if this.overlays.popover == Some(PopoverKind::PluginOverflow)
-                && this.plugin_ui.overflow_from_status
-            {
-                this.plugin_ui.overflow_from_status = false;
-                this.notify_ui(cx);
-            } else {
-                this.plugin_ui.overflow_from_status = false;
-                this.toggle_popover(PopoverKind::PluginOverflow, w, cx);
-            }
-        }));
+        let btn = text_button("plugin-tb-overflow", format!("+{overflow}"), t, cx)
+            .selected(pop_open)
+            .accent_when_selected(true)
+            .tooltip(tip(
+                loc.pick("更多插件工具栏操作", "More Plugin Toolbar Actions"),
+                None,
+            ))
+            .on_click(model_listener(model, |this, _, w, cx| {
+                if this.overlays.popover == Some(PopoverKind::PluginOverflow)
+                    && this.plugin_ui.overflow_from_status
+                {
+                    this.plugin_ui.overflow_from_status = false;
+                    this.notify_ui(cx);
+                } else {
+                    this.plugin_ui.overflow_from_status = false;
+                    this.toggle_popover(PopoverKind::PluginOverflow, w, cx);
+                }
+            }));
         anchor_wrap(slot, btn)
     });
 
@@ -180,8 +174,9 @@ pub(super) fn render_variant_selector(
         .unwrap_or(&label)
         .trim()
         .to_string();
-    let btn = text_button(("variants", usize::from(var_pop)), short, t, cx)
-        .when(var_pop, |d| d.bg(t.selected).text_color(t.accent))
+    let btn = text_button("variants", short, t, cx)
+        .selected(var_pop)
+        .accent_when_selected(true)
         .tooltip(tip(tip_text, None))
         .on_click(model_listener(model, |this, _, w, cx| {
             this.toggle_popover(PopoverKind::Variants, w, cx);
@@ -209,23 +204,33 @@ pub(super) fn step_button(
         (false, true) => (Icon::Prev, loc.pick("上一个", "Previous"), "open_prev"),
         (false, false) => (Icon::Next, loc.pick("下一个", "Next"), "open_next"),
     };
-    if photo && !m.can_step_photo(delta) {
-        return icon_button_disabled(id, glyph, false, t).tooltip(tip(
-            loc.pick("当前列表没有其他照片", "No other photos in this list"),
-            None,
-        ));
-    }
-    if !photo && !m.app.can_step_media(delta) {
-        return icon_button_disabled(id, glyph, false, t).tooltip(tip(
-            loc.pick("当前列表仅有一项", "Only one item in list"),
-            None,
-        ));
-    }
-    icon_button(id, glyph, false, t)
-        .tooltip(m.act_tip(label, action))
-        .on_click(model_listener(model, move |this, _, w, cx| {
+    let can_step = move |this: &WindowShell| {
+        let kind = this.playback_view().kind();
+        if photo {
+            kind == Some(Kind::Photo) && this.can_step_photo(delta)
+        } else {
+            matches!(kind, Some(Kind::Audio | Kind::Video)) && this.app.can_step_media(delta)
+        }
+    };
+    let available = can_step(m);
+    let reason = if photo {
+        loc.pick("当前列表没有其他照片", "No other photos in this list")
+    } else {
+        loc.pick("当前列表仅有一项", "Only one item in list")
+    };
+    // GPUI caches a visible tooltip by element ID. Invalidate it when the
+    // navigation target or the explanation for a blocked step changes.
+    Button::icon(
+        (id, usize::from(photo) * 2 + usize::from(available)),
+        glyph,
+        t,
+    )
+    .disabled_with_tip(!available, reason, m.act_tip(label, action))
+    .on_click(model_listener(model, move |this, _, w, cx| {
+        if can_step(this) {
             this.dispatch_action_id(action, w, cx);
-        }))
+        }
+    }))
 }
 
 pub(in crate::ui) const fn playback_mode_icon(mode: OnEof) -> Icon {
@@ -247,53 +252,51 @@ pub(super) fn playback_mode_button(
 ) -> impl IntoElement {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    if is_live {
-        return icon_button_disabled("loop", Icon::Repeat, false, t)
-            .tooltip(tip(
-                loc.pick(
-                    "直播流不支持循环模式",
-                    "Loop modes unavailable for live streams",
-                ),
-                None,
-            ))
-            .into_any_element();
-    }
     let pop_open = m.overlays.popover == Some(PopoverKind::PlaybackMode);
-    let active = mode != OnEof::Pause;
-    let glyph = playback_mode_icon(mode);
-    let slot = m.chrome.probes.anchor_loop.clone();
+    let active = !is_live && mode != OnEof::Pause;
+    let glyph = if is_live {
+        Icon::Repeat
+    } else {
+        playback_mode_icon(mode)
+    };
     let tip_txt = format!(
         "{} · {} · {}",
         loc.pick("播放模式", "Playback Mode"),
         on_eof_label(loc, mode),
         loc.pick("点击选择，右键切换", "Click to pick, right-click to cycle"),
     );
-    let btn = ghost(
-        ("loop", (mode as usize) * 2 + usize::from(pop_open)),
-        active || pop_open,
-        t,
-    )
-    .child(if active {
-        icon(glyph, IconSize::Md, t.accent, t)
-    } else {
-        icon_on_ghost(glyph, if pop_open { t.text } else { t.text_dim }, t)
-    })
-    .tooltip(tip(tip_txt, m.key_hint("cycle_playback_mode")))
-    .on_click(model_listener(model, |this, _, w, cx| {
-        this.toggle_popover(PopoverKind::PlaybackMode, w, cx);
-    }))
-    .on_mouse_down(
-        MouseButton::Right,
-        model_listener(model, |this, _, w, cx| {
-            if this.overlays.popover.take().is_some() {
-                this.overlays.popover_index = None;
-                this.touch_dock_if_visible(cx);
-            }
-            this.cycle_playback_mode(&CyclePlaybackMode, w, cx);
-            cx.stop_propagation();
-        }),
-    );
-    anchor_wrap(slot, btn).into_any_element()
+    // Only the mode/live explanation changes the tooltip, not the popover.
+    let tip_key = if is_live { 0 } else { 1 + mode as usize };
+    let btn = Button::icon(("loop", tip_key), glyph, t)
+        .selected(active || (!is_live && pop_open))
+        .accent_when_selected(active)
+        .disabled_with_tip(
+            is_live,
+            loc.pick(
+                "直播流不支持循环模式",
+                "Loop modes unavailable for live streams",
+            ),
+            tip(tip_txt, m.key_hint("cycle_playback_mode")),
+        )
+        .on_click_and_right_down(
+            model_listener(model, |this, _, w, cx| {
+                if !this.playback_view().state().is_live {
+                    this.toggle_popover(PopoverKind::PlaybackMode, w, cx);
+                }
+            }),
+            model_listener(model, |this, _, w, cx| {
+                cx.stop_propagation();
+                if this.playback_view().state().is_live {
+                    return;
+                }
+                if this.overlays.popover.take().is_some() {
+                    this.overlays.popover_index = None;
+                    this.touch_dock_if_visible(cx);
+                }
+                this.cycle_playback_mode(&CyclePlaybackMode, w, cx);
+            }),
+        );
+    anchor_wrap(m.chrome.probes.anchor_loop.clone(), btn)
 }
 
 pub(super) fn speed_button(
@@ -311,36 +314,27 @@ pub(super) fn speed_button(
         "播放速度 · 点击选择，右键还原 1.0×",
         "Playback Speed · Click to pick, right-click for 1.0×",
     );
-    let btn = text_button(
-        ("speed", usize::from(speed_pop) * 2 + usize::from(modified)),
-        format!("{speed:.2}×"),
-        t,
-        cx,
-    )
-    .whitespace_nowrap()
-    .when(speed_pop, |d| {
-        d.bg(t.selected)
-            .text_color(if modified { t.accent } else { t.text })
-    })
-    .when(!speed_pop && modified, |d| d.text_color(t.accent))
-    .tooltip(tip(tip_txt, m.paired_key_hint("speed_down", "speed_up")))
-    .on_click(model_listener(model, |this, _, w, cx| {
-        this.toggle_popover(PopoverKind::Speed, w, cx);
-    }))
-    .on_mouse_down(
-        MouseButton::Right,
-        model_listener(model, |this, _, _, cx| {
-            if this.overlays.popover.take().is_some() {
-                this.overlays.popover_index = None;
-                this.touch_dock_if_visible(cx);
-            }
-            let out = this.app.playback_mut().reset_speed();
-            this.apply_playback_action(out, cx);
-            this.notify_ui(cx);
-            cx.stop_propagation();
-        }),
-    )
-    .on_scroll_wheel(model_listener(
+    let btn = text_button("speed", format!("{speed:.2}×"), t, cx)
+        .selected(speed_pop)
+        .accent_when_selected(modified)
+        .when(!speed_pop && modified, |d| d.text_color(t.accent))
+        .tooltip(tip(tip_txt, m.paired_key_hint("speed_down", "speed_up")))
+        .on_click_and_right_down(
+            model_listener(model, |this, _, w, cx| {
+                this.toggle_popover(PopoverKind::Speed, w, cx);
+            }),
+            model_listener(model, |this, _, _, cx| {
+                if this.overlays.popover.take().is_some() {
+                    this.overlays.popover_index = None;
+                    this.touch_dock_if_visible(cx);
+                }
+                let out = this.app.playback_mut().reset_speed();
+                this.apply_playback_action(out, cx);
+                this.notify_ui(cx);
+                cx.stop_propagation();
+            }),
+        );
+    anchor_wrap(slot, btn).on_scroll_wheel(model_listener(
         model,
         |this, ev: &ScrollWheelEvent, _, cx| {
             let step = this.damped_wheel_steps(ev, 36.);
@@ -351,8 +345,7 @@ pub(super) fn speed_button(
             }
             cx.stop_propagation();
         },
-    ));
-    anchor_wrap(slot, btn)
+    ))
 }
 
 #[cfg(test)]

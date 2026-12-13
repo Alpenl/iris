@@ -3,16 +3,14 @@
 
 use std::time::Instant;
 
-use gpui::{AnyElement, Entity, IntoElement, ParentElement, StatefulInteractiveElement, Styled};
+use gpui::{AnyElement, Entity, IntoElement, ParentElement, Styled};
 use iris_app::UpdaterState;
 use iris_core::locale::UiLocale;
 use iris_core::settings::AutoUpdateMode;
 
 use super::super::WindowShell;
 use super::super::kit::form::{segmented, setting_row};
-use super::super::kit::{
-    ButtonSize, ButtonVariant, button, button_disabled, section_label, vstack,
-};
+use super::super::kit::{Button, ButtonSize, ButtonVariant, section_label, vstack};
 use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
 use crate::platform::{IS_MACOS, reveal_in_file_manager_label};
@@ -27,46 +25,51 @@ pub(super) fn render_update_section(
 ) -> AnyElement {
     let cur_ver = env!("CARGO_PKG_VERSION");
     let title = s_str::client_version_title(loc, cur_ver);
+    let check = |label: &'static str| {
+        Button::text(
+            "upd-check-btn",
+            label,
+            ButtonVariant::Secondary,
+            ButtonSize::Md,
+            t,
+        )
+        .busy_with_tip(matches!(state, UpdaterState::Checking { .. }), label)
+        .on_click(model_listener(model, |this, _, _, cx| {
+            if matches!(
+                this.app.updater_state(),
+                UpdaterState::Idle | UpdaterState::UpToDate { .. }
+            ) {
+                this.trigger_manual_update_check(cx);
+            }
+        }))
+    };
+    let download = |label: &'static str, variant| {
+        Button::text("upd-download-btn", label, variant, ButtonSize::Md, t)
+            .busy_with_tip(matches!(state, UpdaterState::Downloading { .. }), label)
+            .on_click(model_listener(model, |this, _, _, cx| {
+                if let UpdaterState::Available {
+                    can_replace_in_place: true,
+                    info,
+                    ..
+                } = this.app.updater_state()
+                    && info.asset.is_some()
+                {
+                    this.trigger_update_download(cx);
+                }
+            }))
+    };
     let (desc, action_btn): (String, AnyElement) = match state {
         UpdaterState::Idle => (
             s_str::update_idle_desc(loc, auto_update_mode).into(),
-            button(
-                "upd-check-btn",
-                s_str::update_check_btn(loc),
-                ButtonVariant::Secondary,
-                ButtonSize::Md,
-                t,
-            )
-            .on_click(model_listener(model, |this, _, _, cx| {
-                this.trigger_manual_update_check(cx);
-            }))
-            .into_any_element(),
+            check(s_str::update_check_btn(loc)),
         ),
         UpdaterState::Checking { .. } => (
             s_str::update_checking_desc(loc).into(),
-            button_disabled(
-                "upd-checking-btn",
-                s_str::update_checking_btn(loc),
-                ButtonVariant::Secondary,
-                ButtonSize::Md,
-                t,
-            )
-            .opacity(0.6)
-            .into_any_element(),
+            check(s_str::update_checking_btn(loc)),
         ),
         UpdaterState::UpToDate { .. } => (
             s_str::update_up_to_date_desc(loc, cur_ver),
-            button(
-                "upd-recheck-btn",
-                s_str::update_recheck_btn(loc),
-                ButtonVariant::Secondary,
-                ButtonSize::Md,
-                t,
-            )
-            .on_click(model_listener(model, |this, _, _, cx| {
-                this.trigger_manual_update_check(cx);
-            }))
-            .into_any_element(),
+            check(s_str::update_recheck_btn(loc)),
         ),
         UpdaterState::Available {
             info,
@@ -84,17 +87,7 @@ pub(super) fn render_update_section(
                             .and_then(|d| d.full_size)
                             .or_else(|| info.asset.as_ref().and_then(|a| a.size)),
                     ),
-                    button(
-                        "upd-download-btn",
-                        s_str::update_download_btn(loc),
-                        ButtonVariant::Primary,
-                        ButtonSize::Md,
-                        t,
-                    )
-                    .on_click(model_listener(model, |this, _, _, cx| {
-                        this.trigger_update_download(cx);
-                    }))
-                    .into_any_element(),
+                    download(s_str::update_download_btn(loc), ButtonVariant::Primary),
                 )
             } else {
                 let url = info.html_url.clone();
@@ -107,15 +100,14 @@ pub(super) fn render_update_section(
                         &info.version,
                         localized_reason.as_deref(),
                     ),
-                    button(
+                    Button::text(
                         "upd-open-rel-btn",
                         s_str::update_open_release_btn(loc),
                         ButtonVariant::Primary,
                         ButtonSize::Md,
                         t,
                     )
-                    .on_click(move |_, _, cx| cx.open_url(&url))
-                    .into_any_element(),
+                    .on_click(move |_, _, cx| cx.open_url(&url)),
                 )
             }
         }
@@ -132,15 +124,7 @@ pub(super) fn render_update_section(
                 *total_bytes,
                 *is_delta,
             ),
-            button_disabled(
-                "upd-downloading-btn",
-                s_str::update_downloading_btn(loc),
-                ButtonVariant::Secondary,
-                ButtonSize::Md,
-                t,
-            )
-            .opacity(0.6)
-            .into_any_element(),
+            download(s_str::update_downloading_btn(loc), ButtonVariant::Secondary),
         ),
         UpdaterState::ReadyToRestart {
             info,
@@ -151,7 +135,7 @@ pub(super) fn render_update_section(
             if *can_replace_in_place {
                 (
                     s_str::update_ready_restart_desc(loc, &info.version, staged.used_delta),
-                    button(
+                    Button::text(
                         "upd-restart-btn",
                         s_str::update_restart_btn(loc),
                         ButtonVariant::Primary,
@@ -160,8 +144,7 @@ pub(super) fn render_update_section(
                     )
                     .on_click(model_listener(model, |this, _, _, cx| {
                         this.apply_ready_update_and_restart(cx);
-                    }))
-                    .into_any_element(),
+                    })),
                 )
             } else {
                 let localized_reason = fallback_reason
@@ -173,7 +156,7 @@ pub(super) fn render_update_section(
                         &info.version,
                         localized_reason.as_deref(),
                     ),
-                    button(
+                    Button::text(
                         "upd-reveal-staged-btn",
                         reveal_in_file_manager_label(loc),
                         ButtonVariant::Primary,
@@ -182,8 +165,7 @@ pub(super) fn render_update_section(
                     )
                     .on_click(model_listener(model, |this, _, _, cx| {
                         this.apply_ready_update_and_restart(cx);
-                    }))
-                    .into_any_element(),
+                    })),
                 )
             }
         }
@@ -196,7 +178,7 @@ pub(super) fn render_update_section(
             let has_retry = retry_info.is_some();
             (
                 iris_app::updater::format_updater_error(loc, kind, message),
-                button(
+                Button::text(
                     "upd-retry-btn",
                     s_str::update_retry_btn(loc, has_retry),
                     ButtonVariant::Secondary,
@@ -209,8 +191,7 @@ pub(super) fn render_update_section(
                     } else {
                         this.trigger_manual_update_check(cx);
                     }
-                }))
-                .into_any_element(),
+                })),
             )
         }
     };

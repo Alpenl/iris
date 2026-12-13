@@ -27,7 +27,7 @@ use iris_core::settings::Side;
 
 use super::context_menu::{ContextMenu, ContextTarget};
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
-use super::kit::{compact_icon_button, ellipsis_text, icon, tip};
+use super::kit::{Button, ellipsis_text, icon, tip};
 use super::state::BrowsePage;
 use super::views::model_listener;
 use super::{IrisWindow, WindowShell};
@@ -110,12 +110,12 @@ fn files_action_bar(
                     cx,
                 )))
                 .child(
-                    compact_icon_button("sb-search-close", Icon::Close, false, false, t)
+                    Button::compact_icon("sb-search-close", Icon::Close, t)
                         .tooltip(tip(
                             loc.pick("退出筛选", "Close Filter"),
                             Some("Esc".into()),
                         ))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .stop_mouse_down(MouseButton::Left)
                         .on_click(model_listener(model, |this, _, w, cx| {
                             this.toggle_search(&super::actions::ToggleSearch, w, cx);
                         })),
@@ -169,7 +169,9 @@ fn files_action_bar(
             )
             .to_string(),
     };
-    let sort_button = compact_icon_button("sb-sort", Icon::Sort, sort_active, true, t)
+    let sort_button = Button::compact_icon("sb-sort", Icon::Sort, t)
+        .selected(sort_active)
+        .accent_when_selected(true)
         .tooltip(tip(sort_tip, None))
         .on_click(model_listener(model, |this, _, _, cx| this.cycle_sort(cx)));
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -250,7 +252,7 @@ fn files_action_bar(
                     .items_center()
                     .gap(px(2.))
                     .child(
-                        compact_icon_button("sb-search", Icon::Search, false, false, t)
+                        Button::compact_icon("sb-search", Icon::Search, t)
                             .tooltip(tip(
                                 super::strings::actions::action_title(loc, "toggle_search"),
                                 hint_search,
@@ -261,13 +263,13 @@ fn files_action_bar(
                     )
                     .child(sort_button)
                     .child(
-                        compact_icon_button(
+                        Button::compact_icon(
                             ("sb-density", usize::from(comfortable_rows)),
                             Icon::Filmstrip,
-                            comfortable_rows,
-                            true,
                             t,
                         )
+                        .selected(comfortable_rows)
+                        .accent_when_selected(true)
                         .tooltip(tip(
                             if comfortable_rows {
                                 loc.pick("切换紧凑列表 (1×)", "Switch to Compact List (1×)")
@@ -276,7 +278,7 @@ fn files_action_bar(
                             },
                             None,
                         ))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .stop_mouse_down(MouseButton::Left)
                         .on_click(model_listener(
                             model,
                             |this, _, _, cx| {
@@ -286,13 +288,13 @@ fn files_action_bar(
                         )),
                     )
                     .child(
-                        compact_icon_button(
+                        Button::compact_icon(
                             ("sb-pin", usize::from(is_bookmarked)),
                             Icon::Bookmark,
-                            is_bookmarked,
-                            true,
                             t,
                         )
+                        .selected(is_bookmarked)
+                        .accent_when_selected(true)
                         .tooltip(tip(
                             if is_bookmarked {
                                 loc.pick("已固定为书签（点击移除）", "Bookmarked (click to remove)")
@@ -309,24 +311,16 @@ fn files_action_bar(
                         )),
                     )
                     .child(
-                        compact_icon_button(
-                            "sb-folder-more",
-                            Icon::More,
-                            folder_menu_open,
-                            false,
-                            t,
-                        )
-                        .tooltip(tip(
-                            loc.pick(
-                                "刷新 / 打开文件或目录 / 在文件管理器中显示",
-                                "Refresh / Open File or Folder / Reveal",
-                            ),
-                            None,
-                        ))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            model_listener(model, open_sidebar_folder_menu),
-                        ),
+                        Button::compact_icon("sb-folder-more", Icon::More, t)
+                            .selected(folder_menu_open)
+                            .tooltip(tip(
+                                loc.pick(
+                                    "刷新 / 打开文件或目录 / 在文件管理器中显示",
+                                    "Refresh / Open File or Folder / Reveal",
+                                ),
+                                None,
+                            ))
+                            .on_left_down(model_listener(model, open_sidebar_folder_menu)),
                     ),
             ),
     )
@@ -461,8 +455,6 @@ fn page_switch(
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(model_listener(model, move |this, _, w, cx| {
-                    this.catalog_ui.hovered_queue_row = None;
-                    this.catalog_ui.hovered_recent_row = None;
                     this.catalog_ui.source_tab_dropdown_open = false;
                     this.plugin_ui.active_slider_drag = None;
                     if this.is_active_plugin_modal_inline() || this.catalog_ui.inline_form.is_some()
@@ -535,7 +527,6 @@ impl WindowShell {
     pub(in crate::ui) fn show_browse_page(&mut self, page: BrowsePage, cx: &mut Context<Self>) {
         self.catalog_ui.browse_page = page;
         self.catalog_ui.browse_page_gen = self.catalog().dir_generation();
-        self.catalog_ui.hovered_recent_row = None;
         self.catalog_ui.source_tab_dropdown_open = false;
         self.plugin_ui.active_slider_drag = None;
         self.app.set_sidebar_mode(SidebarMode::Browse);
@@ -626,7 +617,7 @@ pub(in crate::ui) fn render_sidebar(
 
     let body = match (mode, browse_page) {
         (SidebarMode::Playlist, _) => {
-            playlist::render_playlist_page(model, scrollbar_right_inset, compact_header, window, cx)
+            playlist::render_playlist_page(model, scrollbar_right_inset, compact_header, cx)
                 .into_any_element()
         }
         (SidebarMode::Browse, BrowsePage::Home) => {

@@ -1029,6 +1029,42 @@ pub(super) fn decode_thumbnail_wic(path: &Path, max_dim: u32) -> Option<Arc<Rend
 }
 
 #[cfg(any(debug_assertions, feature = "devtools"))]
+pub(crate) fn synth_key_up(
+    window: &gpui::Window,
+    button: gpui::KeyboardButton,
+) -> Option<Box<dyn FnOnce() -> bool>> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        MAPVK_VK_TO_VSC, MapVirtualKeyW, VK_RETURN, VK_SPACE,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+
+    let hwnd = hwnd(window)?;
+    let key = match button {
+        gpui::KeyboardButton::Enter => VK_RETURN,
+        gpui::KeyboardButton::Space => VK_SPACE,
+    };
+    // SAFETY: Reject a closed or recycled handle. Only the owning thread
+    // can destroy this HWND. Deliver synchronously on that same thread.
+    Some(Box::new(move || unsafe {
+        let mut pid = 0;
+        let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != std::process::id() || tid != GetCurrentThreadId() {
+            return false;
+        }
+        let scan = MapVirtualKeyW(u32::from(key.0), MAPVK_VK_TO_VSC);
+        // One repeat, scan code, previous state down and transition up.
+        let flags = 0xc000_0001 | (scan << 16);
+        let _ = SendMessageW(
+            hwnd,
+            WM_KEYUP,
+            Some(WPARAM(usize::from(key.0))),
+            Some(LPARAM(flags as isize)),
+        );
+        true
+    }))
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
 pub(crate) fn synth_mouse(
     window: &gpui::Window,
     action: super::SyntheticMouse,

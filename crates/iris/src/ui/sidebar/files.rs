@@ -29,8 +29,8 @@ use super::super::kit::list_row::{
 };
 use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::super::kit::{
-    ButtonSize, ButtonVariant, badge_pill, bordered_button, button, compact_icon_button,
-    ellipsis_text, hbetween, hstack, icon, section_label, tip, vstack,
+    Button, ButtonSize, ButtonVariant, badge_pill, bordered_button, ellipsis_text, hbetween,
+    hstack, icon, section_label, tip, vstack,
 };
 use super::super::nav::ListCursor;
 use super::super::plugin_runtime::sources::render_source_filters;
@@ -360,14 +360,15 @@ fn source_banner(
             }) if plugin_id == &ps.plugin_id && source_id == &ps.source_id
         );
         tools = tools.child(
-            compact_icon_button("src-more-menu", Icon::More, menu_open, false, t)
+            Button::compact_icon("src-more-menu", Icon::More, t)
+                .selected(menu_open)
                 .tooltip(tip(
                     loc.pick("更多操作（编辑 / 移除）", "More (Edit / Remove)"),
                     None,
                 ))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    model_listener(model, move |this, ev: &MouseDownEvent, w, cx| {
+                .on_left_down(model_listener(
+                    model,
+                    move |this, ev: &MouseDownEvent, w, cx| {
                         let same = matches!(
                             this.overlays.context_menu.as_ref().map(|cm| &cm.target),
                             Some(ContextTarget::PluginSource {
@@ -394,8 +395,8 @@ fn source_banner(
                         this.reconcile_input_focus(w, cx);
                         cx.stop_propagation();
                         this.notify_ui(cx);
-                    }),
-                ),
+                    },
+                )),
         );
     } else {
         if configurable {
@@ -403,9 +404,9 @@ fn source_banner(
             let sid = ps.source_id.clone();
             let sname = ps.source_name.clone();
             tools = tools.child(
-                compact_icon_button("src-cfg-active", Icon::Sliders, false, false, t)
+                Button::compact_icon("src-cfg-active", Icon::Sliders, t)
                     .tooltip(tip(loc.pick("配置数据源", "Configure Source"), None))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .stop_mouse_down(MouseButton::Left)
                     .on_click(model_listener(model, move |this, _, w, cx| {
                         this.open_inline_source_edit(&pid, &sid, &sname, None, w, cx);
                     })),
@@ -414,9 +415,9 @@ fn source_banner(
         if has_panel {
             let pid = ps.plugin_id.clone();
             tools = tools.child(
-                compact_icon_button("src-plugin-settings", Icon::Settings, false, false, t)
+                Button::compact_icon("src-plugin-settings", Icon::Settings, t)
                     .tooltip(tip(loc.pick("插件设置", "Plugin Settings"), None))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .stop_mouse_down(MouseButton::Left)
                     .on_click(model_listener(model, move |this, _, _, cx| {
                         this.show_browse_page(BrowsePage::PluginPanel(pid.clone()), cx);
                     })),
@@ -461,12 +462,12 @@ fn source_banner(
                     )),
                 )
                 .child(
-                    compact_icon_button("sb-search-close", Icon::Close, false, false, t)
+                    Button::compact_icon("sb-search-close", Icon::Close, t)
                         .tooltip(tip(
                             loc.pick("退出搜索", "Close Search"),
                             Some("Esc".into()),
                         ))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .stop_mouse_down(MouseButton::Left)
                         .on_click(model_listener(model, |this, _, w, cx| {
                             this.toggle_search(&super::super::actions::ToggleSearch, w, cx);
                         })),
@@ -705,7 +706,7 @@ fn source_error_recovery_card(
         SourceErrorRecovery::UpdateCredentials => {
             actions = actions
                 .child(
-                    button(
+                    Button::text(
                         "src-err-update-pwd",
                         loc.pick("更新密码", "Update Password"),
                         ButtonVariant::Primary,
@@ -724,7 +725,7 @@ fn source_error_recovery_card(
                     })),
                 )
                 .child(
-                    button(
+                    Button::text(
                         "src-err-retry",
                         loc.pick("重试", "Retry"),
                         ButtonVariant::Secondary,
@@ -739,7 +740,7 @@ fn source_error_recovery_card(
         SourceErrorRecovery::EditSettings => {
             actions = actions
                 .child(
-                    button(
+                    Button::text(
                         "src-err-retry",
                         loc.pick("重试", "Retry"),
                         ButtonVariant::Primary,
@@ -751,7 +752,7 @@ fn source_error_recovery_card(
                     })),
                 )
                 .child(
-                    button(
+                    Button::text(
                         "src-err-edit",
                         loc.pick("编辑设置", "Edit Settings"),
                         ButtonVariant::Secondary,
@@ -772,7 +773,7 @@ fn source_error_recovery_card(
         }
         SourceErrorRecovery::Retry => {
             actions = actions.child(
-                button(
+                Button::text(
                     "src-err-retry",
                     loc.pick("重试", "Retry"),
                     ButtonVariant::Primary,
@@ -785,7 +786,7 @@ fn source_error_recovery_card(
             );
             if configurable {
                 actions = actions.child(
-                    button(
+                    Button::text(
                         "src-err-edit",
                         loc.pick("编辑", "Edit"),
                         ButtonVariant::Secondary,
@@ -877,7 +878,7 @@ fn login_card(model: &Entity<WindowShell>, ps: &PluginSourceView, t: ThemeTokens
             )
             .when_some(cmd, |d, cmd| {
                 d.child(
-                    button(
+                    Button::text(
                         "src-login-card",
                         loc.pick("登录", "Sign In"),
                         ButtonVariant::Primary,
@@ -1339,34 +1340,37 @@ fn render_dir_row(
                 t.text_dim
             };
             let hover_text_col = if has_error { t.danger } else { t.text };
-            let row = div()
-                .id(("dir-more", ix))
-                .relative()
-                .h(px(ctx.row_h))
-                .w_full()
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(6.))
-                .rounded(t.radius_sm)
-                .text_color(text_col)
-                .when(loading, |d| d.cursor_default())
-                .when(!loading, |d| {
-                    d.cursor_pointer()
-                        .when(!kb_focused, |d| {
-                            d.hover(move |s| s.bg(t.hover).text_color(hover_text_col))
-                        })
-                        .active(|s| s.bg(t.selected))
-                })
-                .child(icon(
-                    Icon::Refresh,
-                    IconSize::Sm,
-                    if loading { t.accent } else { t.text_dim },
-                    t,
-                ))
-                .child(ellipsis_text(label).text_size(t.text_sm))
-                .on_click(model_listener(model, move |this, _, _, cx| {
+            let row = Button::surface(
+                ("dir-more", ix),
+                (!kb_focused).then(|| {
+                    gpui::StyleRefinement::default()
+                        .bg(t.hover)
+                        .text_color(hover_text_col)
+                }),
+                Some(gpui::StyleRefinement::default().bg(t.selected)),
+                t,
+            )
+            .relative()
+            .h(px(ctx.row_h))
+            .w_full()
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .rounded(t.radius_sm)
+            .text_color(text_col)
+            .busy_with_tip(loading, label)
+            .child(icon(
+                Icon::Refresh,
+                IconSize::Sm,
+                if loading { t.accent } else { t.text_dim },
+                t,
+            ))
+            .child(ellipsis_text(label).text_size(t.text_sm));
+            with_kb_focus_ring(row, kb_focused, t).on_click(model_listener(
+                model,
+                move |this, _, _, cx| {
                     if matches!(
                         this.catalog().active_source(),
                         ActiveSource::Plugin(ps) if ps.loading
@@ -1382,8 +1386,8 @@ fn render_dir_row(
                         None,
                         cx,
                     );
-                }));
-            with_kb_focus_ring(row, kb_focused, t).into_any_element()
+                },
+            ))
         }
         DirRow::Item(item) if item.is_folder() => {
             folder_item_row(model, ix, item, kb_focused, ctx.density, ctx.loc, ctx.t, cx)
@@ -1616,13 +1620,14 @@ pub(super) fn render_sidebar_files(
     let empty_view = (row_count == 0 && error_card.is_none()).then(|| {
         let has_search = !m.catalog().search_query().trim().is_empty();
         let make_reset_btn = |label: &'static str| {
-            bordered_button("dir-empty-reset", label, false, t)
-                .on_click(model_listener(model, |this, _, _, cx| {
+            bordered_button("dir-empty-reset", label, false, t).on_click(model_listener(
+                model,
+                |this, _, _, cx| {
                     this.app.set_filter(MediaFilter::All);
                     this.text_inputs.search_input.clear();
                     this.clear_directory_search(cx);
-                }))
-                .into_any_element()
+                },
+            ))
         };
         if favorites_loading {
             return empty_list_box(
@@ -1665,8 +1670,7 @@ pub(super) fn render_sidebar_files(
                         bordered_button("dir-empty-retry", loc.pick("重试", "Retry"), false, t)
                             .on_click(model_listener(model, move |this, _, _, cx| {
                                 this.refresh_plugin_source(&retry_pid, &retry_sid, cx);
-                            }))
-                            .into_any_element();
+                            }));
                     empty_list_box(
                         loc.pick("远程目录加载失败", "Failed to load remote folder"),
                         true,
@@ -1700,7 +1704,7 @@ pub(super) fn render_sidebar_files(
                         .justify_center()
                         .when(!can_mixed, |d| {
                             d.child(
-                                button(
+                                Button::text(
                                     "dir-empty-open-folder",
                                     loc.pick("打开文件夹", "Open Folder"),
                                     ButtonVariant::Secondary,
@@ -1716,7 +1720,7 @@ pub(super) fn render_sidebar_files(
                             )
                         })
                         .child(
-                            button(
+                            Button::text(
                                 "dir-empty-open-file",
                                 if can_mixed {
                                     loc.pick("打开文件 / 目录", "Open File / Folder")

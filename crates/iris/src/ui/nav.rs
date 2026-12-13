@@ -544,8 +544,6 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.catalog_ui.hovered_queue_row = None;
-        self.catalog_ui.hovered_recent_row = None;
         self.catalog_ui.source_tab_dropdown_open = false;
         self.plugin_ui.active_slider_drag = None;
         self.app.set_sidebar_mode(target_mode);
@@ -714,14 +712,11 @@ impl WindowShell {
                         {
                             self.app.remove_queue_at(qix);
                             let next_page = self.app.playlist_page();
-                            let new_len = self.catalog().queue().len();
                             self.catalog_ui.playlist_focus = clamp_playlist_focus(
                                 &next_page,
                                 Some(PlaylistFocusTarget::Queue(qix)),
                             )
                             .or_else(|| initial_playlist_focus(&next_page, None));
-                            self.catalog_ui.hovered_queue_row =
-                                self.catalog_ui.hovered_queue_row.filter(|&h| h < new_len);
                             self.broadcast_queue_changed_now(Some(window), cx);
                             self.notify_ui(cx);
                         }

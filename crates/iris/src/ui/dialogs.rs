@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Context, Div, Entity, IntoElement, ParentElement, Pixels, Rgba, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    Styled, Window, div, px,
 };
 use iris_core::locale::UiLocale;
 use iris_core::player::{format_time, parse_jump_timestamp};
@@ -92,13 +92,12 @@ impl WindowShell {
             return;
         }
         self.cancel_inline_plugin_form(Some(window), cx);
-        match &dialog {
+        self.begin_overlay_focus(window);
+        let initial_field = match &dialog {
             BuiltinDialog::OpenUrl => {
                 self.set_form_value("url", "");
                 self.set_form_value("url-resolver", "auto");
-                self.text_inputs.active_form_key = Some("url".into());
-                self.text_inputs.form_focus.focus(window);
-                self.overlays.open_dialog(dialog);
+                Some("url")
             }
             BuiltinDialog::JumpToTime => {
                 let cur = format_time(self.playback_view().state().time_pos);
@@ -106,36 +105,24 @@ impl WindowShell {
                 if let Some(st) = self.text_inputs.form_fields.get_mut("jump_time") {
                     st.select_all();
                 }
-                self.text_inputs.active_form_key = Some("jump_time".into());
-                self.text_inputs.form_focus.focus(window);
-                self.overlays.open_dialog(dialog);
+                Some("jump_time")
             }
             BuiltinDialog::EditTimeMarker { label, .. } => {
                 self.set_form_value("marker_label", label.as_str());
                 if let Some(st) = self.text_inputs.form_fields.get_mut("marker_label") {
                     st.select_all();
                 }
-                self.text_inputs.active_form_key = Some("marker_label".into());
-                self.text_inputs.form_focus.focus(window);
-                self.overlays.open_dialog(dialog);
+                Some("marker_label")
             }
             BuiltinDialog::InstallGithubPlugin => {
                 self.set_form_value("github_plugin_spec", "");
-                self.text_inputs.active_form_key = Some("github_plugin_spec".into());
-                self.text_inputs.form_focus.focus(window);
-                self.overlays.open_dialog_over_settings(dialog);
+                Some("github_plugin_spec")
             }
-            BuiltinDialog::ConfirmUninstallPlugin { .. } => {
-                self.overlays.open_dialog_over_settings(dialog);
-                self.text_inputs.active_form_key = None;
-                self.focus.focus(window);
-            }
+            BuiltinDialog::ConfirmUninstallPlugin { .. } => None,
             BuiltinDialog::SavePreset { .. } => {
                 self.set_form_value("preset_name", "");
                 self.set_form_value("preset_desc", "");
-                self.text_inputs.active_form_key = Some("preset_name".into());
-                self.text_inputs.form_focus.focus(window);
-                self.overlays.open_dialog_over_settings(dialog);
+                Some("preset_name")
             }
             BuiltinDialog::EditPreset { id } => {
                 let (name, desc) = self
@@ -148,12 +135,28 @@ impl WindowShell {
                 if let Some(st) = self.text_inputs.form_fields.get_mut("preset_name") {
                     st.select_all();
                 }
-                self.text_inputs.active_form_key = Some("preset_name".into());
-                self.text_inputs.form_focus.focus(window);
-                self.overlays.open_dialog_over_settings(dialog);
+                Some("preset_name")
             }
+        };
+        match dialog {
+            BuiltinDialog::OpenUrl
+            | BuiltinDialog::JumpToTime
+            | BuiltinDialog::EditTimeMarker { .. } => self.overlays.open_dialog(dialog),
+            _ => self.overlays.open_dialog_over_settings(dialog),
+        }
+        self.text_inputs.active_form_key = initial_field.map(str::to_owned);
+        if initial_field.is_some() {
+            self.text_inputs.form_focus.focus(window);
         }
         self.notify_ui(cx);
+    }
+
+    fn close_builtin_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlays.close_dialog(&mut self.text_inputs) {
+            self.reconcile_input_focus(window, cx);
+            self.touch_dock_if_visible(cx);
+            self.notify_ui(cx);
+        }
     }
 
     pub(super) fn cycle_form_field(
@@ -314,12 +317,7 @@ impl WindowShell {
                 } else if !self.open_user_url(&url, &resolver, cx) {
                     return;
                 }
-                self.overlays.dialog = None;
-                self.overlays.dialog_error = None;
-                self.text_inputs.active_form_key = None;
-                self.focus.focus(w);
-                self.touch_dock_if_visible(cx);
-                self.notify_ui(cx);
+                self.close_builtin_dialog(w, cx);
             }
             BuiltinDialog::JumpToTime => {
                 let raw = self.form_value("jump_time").trim().to_string();
@@ -349,11 +347,7 @@ impl WindowShell {
                     self.notify_ui(cx);
                     return;
                 };
-                self.overlays.dialog = None;
-                self.overlays.dialog_error = None;
-                self.text_inputs.active_form_key = None;
-                self.focus.focus(w);
-                self.touch_dock_if_visible(cx);
+                self.close_builtin_dialog(w, cx);
                 let out = self.app.playback_mut().seek_absolute(target);
                 let ok = out.error.is_none();
                 self.apply_playback_action(out, cx);
@@ -406,12 +400,7 @@ impl WindowShell {
                     label,
                     color,
                 };
-                self.overlays.dialog = None;
-                self.overlays.dialog_error = None;
-                self.text_inputs.active_form_key = None;
-                self.focus.focus(w);
-                self.touch_dock_if_visible(cx);
-                self.notify_ui(cx);
+                self.close_builtin_dialog(w, cx);
                 self.native_annotation(Some(AnnotationEdit::UpsertMarker { marker }), cx);
             }
             BuiltinDialog::InstallGithubPlugin => {
@@ -420,14 +409,9 @@ impl WindowShell {
                 WindowManager::set_plugin_updater_target(wid, cx);
                 match self.app.install_plugin_from_github(&spec) {
                     Ok(out) => {
-                        self.overlays.dialog = None;
-                        self.overlays.dialog_error = None;
-                        self.text_inputs.active_form_key = None;
-                        self.focus.focus(w);
+                        self.close_builtin_dialog(w, cx);
                         self.apply_plugin_outcome(out, Some(w), cx);
                         cx.defer(move |cx| WindowManager::broadcast_github_mirror(wid, cx));
-                        self.touch_dock_if_visible(cx);
-                        self.notify_ui(cx);
                     }
                     Err(err) => {
                         self.overlays.dialog_error = Some(err.into());
@@ -440,12 +424,7 @@ impl WindowShell {
                 keep_data,
                 ..
             } => {
-                self.overlays.dialog = None;
-                self.overlays.dialog_error = None;
-                self.text_inputs.active_form_key = None;
-                self.focus.focus(w);
-                self.touch_dock_if_visible(cx);
-                self.notify_ui(cx);
+                self.close_builtin_dialog(w, cx);
                 self.uninstall_plugin(&plugin_id, keep_data, cx);
             }
             BuiltinDialog::SavePreset { scope } => {
@@ -467,17 +446,13 @@ impl WindowShell {
                     Instant::now(),
                 ) {
                     Ok(saved) => {
-                        self.overlays.dialog = None;
-                        self.overlays.dialog_error = None;
-                        self.text_inputs.active_form_key = None;
-                        self.focus.focus(w);
+                        self.close_builtin_dialog(w, cx);
                         self.apply_preset_switch_outcome(
                             saved.switched,
                             Some(w),
                             cx,
                             Some(p_str::saved_toast(loc, &saved.saved_name)),
                         );
-                        self.touch_dock_if_visible(cx);
                     }
                     Err(_) => {
                         let msg = if self.app.workbench().is_presets_write_blocked() {
@@ -501,13 +476,8 @@ impl WindowShell {
                 match self.app.rename_custom_preset(&id, &name, &desc) {
                     Ok(true) => {
                         let saved_name = self.app.find_preset(&id).map(|p| p.name).unwrap_or(name);
-                        self.overlays.dialog = None;
-                        self.overlays.dialog_error = None;
-                        self.text_inputs.active_form_key = None;
-                        self.focus.focus(w);
+                        self.close_builtin_dialog(w, cx);
                         self.show_toast(p_str::renamed_toast(loc, &saved_name), cx);
-                        self.touch_dock_if_visible(cx);
-                        self.notify_ui(cx);
                     }
                     Ok(false) => {
                         self.overlays.dialog_error =
@@ -821,7 +791,6 @@ impl DialogCx<'_> {
     ) -> DialogParts {
         let (loc, t) = (self.loc, self.t);
         let pid_toggle = plugin_id.clone();
-        let name_toggle = plugin_name.clone();
         let desc = if keep_data {
             loc.pick(
                 "将立即停止并移除该插件包；登录凭据与偏好设置将保留在本地，重新安装插件包时可由你选择是否恢复。",
@@ -854,13 +823,18 @@ impl DialogCx<'_> {
                     "Keep credentials and preferences for future reinstall",
                 ),
                 t,
-                model_listener(self.model, move |this, _, _, cx| {
-                    this.overlays.dialog = Some(BuiltinDialog::ConfirmUninstallPlugin {
-                        plugin_id: pid_toggle.clone(),
-                        plugin_name: name_toggle.clone(),
-                        keep_data: !keep_data,
-                    });
-                    this.notify_ui(cx);
+                None,
+                model_listener(self.model, move |this, &next, _, cx| {
+                    if let Some(BuiltinDialog::ConfirmUninstallPlugin {
+                        plugin_id,
+                        keep_data,
+                        ..
+                    }) = &mut this.overlays.dialog
+                        && *plugin_id == pid_toggle
+                    {
+                        *keep_data = next;
+                        this.notify_ui(cx);
+                    }
                 }),
             ))
             .child(note(desc, t.text_sm, t.text_dim))
@@ -888,11 +862,12 @@ impl DialogCx<'_> {
             "preset_desc",
             p_str::desc_placeholder(loc),
         );
-        let update_scope = |next: PresetCaptureScope| {
-            model_listener(self.model, move |this, _, _, cx| {
-                this.overlays.dialog = Some(BuiltinDialog::SavePreset { scope: next });
-                this.overlays.dialog_error = None;
-                this.notify_ui(cx);
+        let update_scope = |field: fn(&mut PresetCaptureScope) -> &mut bool| {
+            model_listener(self.model, move |this, &next, _, cx| {
+                if set_capture_option(this.overlays.dialog.as_mut(), field, next) {
+                    this.overlays.dialog_error = None;
+                    this.notify_ui(cx);
+                }
             })
         };
         let content = div()
@@ -910,40 +885,32 @@ impl DialogCx<'_> {
                 scope.layout,
                 p_str::scope_layout_label(loc),
                 t,
-                update_scope(PresetCaptureScope {
-                    layout: !scope.layout,
-                    ..scope
-                }),
+                None,
+                update_scope(|s| &mut s.layout),
             ))
             .child(checkbox(
                 "preset-scope-window-size",
                 scope.window_size,
                 p_str::scope_window_size_label(loc, cur_win_size),
                 t,
-                update_scope(PresetCaptureScope {
-                    window_size: !scope.window_size,
-                    ..scope
-                }),
+                None,
+                update_scope(|s| &mut s.window_size),
             ))
             .child(checkbox(
                 "preset-scope-playback",
                 scope.playback,
                 p_str::scope_playback_label(loc),
                 t,
-                update_scope(PresetCaptureScope {
-                    playback: !scope.playback,
-                    ..scope
-                }),
+                None,
+                update_scope(|s| &mut s.playback),
             ))
             .child(checkbox(
                 "preset-scope-plugins",
                 scope.plugins,
                 p_str::scope_plugins_label(loc),
                 t,
-                update_scope(PresetCaptureScope {
-                    plugins: !scope.plugins,
-                    ..scope
-                }),
+                None,
+                update_scope(|s| &mut s.plugins),
             ))
             .into_any_element();
         (
@@ -981,6 +948,24 @@ impl DialogCx<'_> {
             content,
         )
     }
+}
+
+// Change only the requested field. Another checkbox may have been activated
+// since this row was rendered, or the dialog may already have closed.
+fn set_capture_option(
+    dialog: Option<&mut BuiltinDialog>,
+    field: fn(&mut PresetCaptureScope) -> &mut bool,
+    next: bool,
+) -> bool {
+    let Some(BuiltinDialog::SavePreset { scope }) = dialog else {
+        return false;
+    };
+    let value = field(scope);
+    if *value == next {
+        return false;
+    }
+    *value = next;
+    true
 }
 
 fn validate_preset_form(
@@ -1047,18 +1032,8 @@ pub(super) fn render_builtin_dialog(
     let modal_w = (f32::from(vp.width) - 32.).clamp(0., (460. * scale).round());
     let max_h = (f32::from(vp.height) - scrim_top - 32.).clamp(0., (520. * scale).round());
 
-    let cancel_cb: ModalCallback<WindowShell> = Rc::new(|this, w, cx| {
-        this.overlays.dialog = None;
-        this.overlays.dialog_error = None;
-        this.text_inputs.active_form_key = None;
-        this.focus.focus(w);
-        this.touch_dock_if_visible(cx);
-        this.notify_ui(cx);
-    });
-
-    let submit_cb: ModalCallback<WindowShell> = Rc::new(|this, w, cx| {
-        this.submit_builtin_dialog(w, cx);
-    });
+    let cancel_cb: ModalCallback<WindowShell> = Rc::new(WindowShell::close_builtin_dialog);
+    let submit_cb: ModalCallback<WindowShell> = Rc::new(WindowShell::submit_builtin_dialog);
 
     let dcx = DialogCx {
         model,
@@ -1125,4 +1100,54 @@ pub(super) fn render_builtin_dialog(
         t,
         cx,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BuiltinDialog, PresetCaptureScope, set_capture_option};
+
+    #[test]
+    fn preset_choices_from_the_same_frame_update_only_their_own_field() {
+        let displayed = PresetCaptureScope::default();
+        let mut dialog = BuiltinDialog::SavePreset { scope: displayed };
+        let set_window_size: fn(&mut PresetCaptureScope) -> &mut bool = |s| &mut s.window_size;
+        assert!(set_capture_option(
+            Some(&mut dialog),
+            |s| &mut s.layout,
+            !displayed.layout,
+        ));
+        assert!(set_capture_option(
+            Some(&mut dialog),
+            set_window_size,
+            !displayed.window_size,
+        ));
+        assert!(!set_capture_option(
+            Some(&mut dialog),
+            set_window_size,
+            !displayed.window_size,
+        ));
+        let BuiltinDialog::SavePreset { scope } = dialog else {
+            panic!("preset dialog was replaced");
+        };
+        assert_eq!(
+            scope,
+            PresetCaptureScope {
+                layout: !displayed.layout,
+                window_size: !displayed.window_size,
+                ..displayed
+            }
+        );
+    }
+
+    #[test]
+    fn stale_preset_request_cannot_reopen_or_replace_a_dialog() {
+        let mut dialog = BuiltinDialog::OpenUrl;
+        assert!(!set_capture_option(None, |s| &mut s.plugins, false));
+        assert!(!set_capture_option(
+            Some(&mut dialog),
+            |s| &mut s.playback,
+            false
+        ));
+        assert!(matches!(dialog, BuiltinDialog::OpenUrl));
+    }
 }

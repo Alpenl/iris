@@ -398,13 +398,6 @@ pub(in crate::ui) const fn diag_copy_btn(loc: UiLocale) -> &'static str {
     loc.pick("复制诊断", "Copy Report")
 }
 
-pub(in crate::ui) const fn diag_copied_toast(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "已复制插件诊断报告（已脱敏）",
-        "Copied redacted plugin diagnostics report",
-    )
-}
-
 pub(in crate::ui) const fn diag_clear_btn(loc: UiLocale) -> &'static str {
     loc.pick("清空日志", "Clear Logs")
 }
@@ -482,6 +475,10 @@ pub(in crate::ui) fn shortcut_bound_toast(loc: UiLocale, display: &str) -> Strin
 
 pub(in crate::ui) const fn reset_all_shortcuts_btn(loc: UiLocale) -> &'static str {
     loc.pick("全部恢复默认", "Reset All")
+}
+
+pub(in crate::ui) const fn shortcuts_already_default(loc: UiLocale) -> &'static str {
+    loc.pick("快捷键已是默认设置", "Shortcuts already use their defaults")
 }
 
 pub(in crate::ui) const fn reset_all_shortcuts_toast(loc: UiLocale) -> &'static str {

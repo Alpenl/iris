@@ -1,0 +1,106 @@
+# Iris 界面控件开发规范
+
+控件要让用户看得出当前值、知道能否操作，并且一次输入只执行一次动作。改动前先确定谁保存状态、谁接收事件、执行时还要检查什么。改完用[隔离预览](#隔离预览)和对应的[实窗回归](TESTING.md#控件交互回归)分别检查组件与业务流程。
+
+## 状态放在哪里
+
+| 状态 | 归属 | 变更方式 |
+|---|---|---|
+| 播放、队列、设置、插件任务 | `AppModel` 与各领域控制器 | [窗口壳](../crates/iris/src/ui/mod.rs)读取当前值，通过命令请求变更。下一次渲染以模型结果为准 |
+| 当前窗口的页面、列表键盘位置、菜单和对话框 | `WindowShell` 内对应的[窗口状态](../crates/iris/src/ui/state.rs) | 用 `OverlayState` 管菜单互斥和关闭顺序，触发按钮从已打开的菜单推导选中态 |
+| 输入焦点、文本草稿、选区、输入法组合文本和撤销记录 | [TextInputHub](../crates/iris/src/ui/kit/text_field.rs) 和 [TextInputBuffers](../crates/iris/src/ui/kit/text_buffer.rs) | 用字段键区分编辑会话。重绘时保留草稿，提交、取消或离开时按字段的生命周期清理 |
+| 悬停、按压、短期复制反馈 | GPUI 元素或[有稳定 ID 的控件](../crates/iris/src/ui/kit/copy.rs) | 样式跟随命中区域。只在连续挂载期间保留的反馈可用 `window.use_keyed_state` |
+
+[控件库](../crates/iris/src/ui/kit/mod.rs)负责绘制和派发事件，不直接持有 `AppModel`。普通控件接收当前值和回调，调用处用 [`model_listener`](../crates/iris/src/ui/views.rs) 访问仍然存活的窗口壳。输入框和弹窗沿用现有窗口接口。涉及平台差异时复用 [platform](../crates/iris/src/platform/mod.rs) 提供的能力，分层边界见[架构说明](ARCHITECTURE.md#1-分层)。
+
+## 选择按钮和事件
+
+在 [`kit/button.rs`](../crates/iris/src/ui/kit/button.rs) 选外观，再配置状态、说明和事件。最后绑定动作会消耗 `Button` 并返回 `AnyElement`。尺寸调整和子元素装饰放在绑定之前。
+
+| 用途 | 入口 |
+|---|---|
+| 主操作、次操作、危险操作 | `Button::text(id, label, variant, size, t)`，使用 `Primary`、`Secondary` 或 `Danger`，尺寸有 `Xs`、`Sm`、`Md` |
+| 普通或紧凑图标 | `Button::icon(id, glyph, t)`、`Button::compact_icon(id, glyph, t)`。只有图标时提供动作说明和适用的快捷键 |
+| 小型带边框的操作或选项 | `kit::form::chip_button(id, label, active, t)` 复用 `Button` 的选中态 |
+| 等宽数值或定制内容 | `text_button(id, label, t, cx)` 用于倍率等短文本。已有样式无法容纳的复合内容可用 `Button::surface` |
+
+**让外观与交互共用一个判断。** `Button` 以 `!disabled && !busy` 决定是否绑定业务回调、显示悬停与按压效果、使用手形光标，以及 Tab 能否停在控件上。`selected` 独立表达当前选择，可以与禁用同时成立。用 `disabled_with_tip` 或 `busy_with_tip` 说明禁用原因或正在执行的动作，避免只调透明度。[弹窗提交](../crates/iris/src/ui/kit/modal.rs)用 `with_submit_busy` 表达处理中，危险操作仍须保留原有确认流程。
+
+[更新检查](../crates/iris/src/ui/settings/updates.rs)在渲染时显示忙碌状态，也在事件到达时重新检查任务状态。两次渲染之间可能已有其他入口启动了检查。
+
+```rust
+Button::text("upd-check-btn", label, ButtonVariant::Secondary, ButtonSize::Md, t)
+    .busy_with_tip(matches!(state, UpdaterState::Checking { .. }), label)
+    .on_click(model_listener(model, |this, _, _, cx| {
+        if matches!(
+            this.app.updater_state(),
+            UpdaterState::Idle | UpdaterState::UpToDate { .. }
+        ) {
+            this.trigger_manual_update_check(cx);
+        }
+    }))
+```
+
+- 普通激活用 `on_click`。有焦点的按钮由 GPUI 将 Enter 和空格送到同一回调，避免再绑一次快捷键。预览用 `tab_index` 显式加入焦点组，该接口只在测试、调试或 `devtools` 构建中提供。禁用后即使焦点还在，操作也应无效，Tab 和 Shift-Tab 能继续移动。播放控件保留原有焦点和快捷键策略。
+- 行内独立动作使用 `on_click_in_row`，禁用时也截住冒泡。左右键共用可用条件时用 `on_click_and_right_down`。菜单需要按下即定位时用 `on_left_down`。标题栏的 `stop_mouse_down` 只隔离拖动等父级行为。
+- 从当前 [ThemeTokens 和 ThemeFonts](../crates/iris/src/theme/mod.rs) 取颜色、字号和几何尺寸。文案用 `UiLocale` 和现有文案表。普通提示用 `tip`，局部主题用 `tip_in(t, label, key)`。窄窗让长标签换行，检查中英文提示和完整点击区域。
+
+## 表单上报目标值
+
+[`toggle` 和 `checkbox`](../crates/iris/src/ui/kit/form.rs) 接收当前布尔值和可选的禁用原因。可用时回调收到 `&bool` 表示目标值。禁用时只保留提示和事件隔离。[`checkbox` 的备份选项](../crates/iris/src/ui/settings/backup.rs)直接保存目标值。
+
+```rust
+checkbox(
+    "backup-toggle-bookmarks",
+    include_bookmarks,
+    s_bk::include_bookmarks_label(loc),
+    t,
+    None,
+    model_listener(&model, |this, &next, _, cx| {
+        this.overlays.backup_include_bookmarks = next;
+        this.notify_ui(cx);
+    }),
+)
+```
+
+- 含图标、文字和空白的整行使用 `checkbox_row(row, checked, t, on_change)`。让行接收一次点击，尾部勾选标记只负责显示。互斥选项用 `segmented`，重复点击当前选项不派发变更。
+- 若命令的语义是翻转最新状态，如[记住播放速度](../crates/iris/src/ui/settings/playback.rs)，让控制器读取执行时的值。用旧渲染值反推并写回会丢掉连续操作。
+- [插件控件](../crates/iris/src/ui/plugin_ui/widgets/controls.rs)沿用插件、页面或弹窗和字段的作用域。提交前复核活动弹窗身份，交给 [`dispatch_widget_value`](../crates/iris/src/ui/plugin_ui/widgets.rs) 区分草稿更新和插件动作。弹窗内没有显式动作时只更新草稿，保留宿主授权和提交边界。
+
+## 身份、重排与短期反馈
+
+**让 ID 跟着对象移动。** 行号可能在按下与松开之间变更。队列和最近播放用 [`media_row_id`](../crates/iris/src/ui/kit/list_row.rs) 将列表作用域和媒体身份组合成进程内的键，避免路径和 URL 出现在 ID 中。[删除队列项](../crates/iris/src/ui/sidebar/playlist.rs)或[重置最近播放进度](../crates/iris/src/ui/sidebar/sources.rs)前，仍要从模型核对当前位置、媒体和操作条件。
+
+- 尾部动作使用 `with_hover_actions` 和 GPUI 的 `group_hover`。隐藏时用 `invisible` 排除点击，显示时为动作留出空间，移出后还原标题、进度和角标。避免把悬停行号存进窗口，再在滚动和切页时逐处清空。
+- [`CopyButton`](../crates/iris/src/ui/kit/copy.rs) 用 `RenderOnce` 和按 ID 保存的一个可取消任务显示两秒反馈。[插件诊断](../crates/iris/src/ui/settings/plugin_diagnostics.rs)按插件区分，备份按操作区分。生成内容并发出剪贴板写入请求后才返回成功。GPUI 不提供系统写入确认。连击重新计时，失败清掉旧成功并保留错误提示，卸载时取消任务。反馈状态不保存报告正文。
+- 切换主题、语言、尺寸或选中态时沿用原 ID。确实需要结束旧生命周期时才换键。例如重置预览会清理样例，照片[缩放按钮](../crates/iris/src/ui/controls/dock/rows.rs)仅在边界提示变化时换键，以清除 GPUI 仍在显示的旧提示。
+
+## 菜单和输入焦点
+
+1. 打开阻挡输入的界面时记录[焦点来源](../crates/iris/src/ui/focus.rs)。新对话框设置字段键前调用 `begin_overlay_focus`。菜单互换保留最初来源。
+2. 关闭时只清理自己拥有的字段。内置对话框共用 `close_dialog`，Esc 按 `dismiss_next_escape` 等已有路径逐层退出。调用 `reconcile_input_focus` 核对当前焦点、字段键和可见性。只有原界面仍拥有焦点且目标有效时才归还。
+3. 多个输入框共用 `form_focus`。临时菜单打开时，单击另一个可见输入框应直接关闭菜单并把光标放到点击处。用 `active_form_key` 区分目标，刷新后继续在新字段输入。菜单内容、模态遮罩和清除按钮要拦住自己的事件，不能把点击传给下层文件或播放动作。
+4. 沿用 [`TextFieldSpec` 和 `render_text_field`](../crates/iris/src/ui/kit/text_field.rs) 的选区、拖动和输入法处理。输入法组合期间保留候选确认和取消按键，防止误提交或触发播放器快捷键。避免用定时器、下一帧强制聚焦或重放点击补救焦点冲突。
+
+## 隔离预览
+
+按[本地开发步骤](DEVELOPMENT.md#打开控件预览)构建调试版或启用 `devtools` 的开发版。运行 `python3 -B scripts/preview-controls.py --bin target/debug/iris`，Windows 使用 `target/debug/iris.exe`。[脚本](../scripts/preview-controls.py)用临时配置、隐私模式和独立控制端点打开空闲窗口，只挂载[真实控件样例](../crates/iris/src/ui/control_preview/examples.rs)，不挂载工作区动作。
+
+| 页签 | 手动复现 | 看什么 |
+|---|---|---|
+| 按钮 | 用 Tab、Shift-Tab、Enter、空格和鼠标把缩放调到 50% 或 150%，再点适应。切换校验和忙碌后提交 | 到边界后同向操作无效。校验通过且空闲时每次提交只加一 |
+| 表单 | 锁定两项再点开关和长标签。分别点整行的图标、文字和空白，再重复选择同一分段 | 禁用操作不触发父行，整行每次只切换一次，长标签两端都可点 |
+| 输入与菜单 | 输入一个字符，打开菜单，用 Esc 返回触发按钮。再打开菜单，直接点输入框继续输入 | 菜单关闭后新焦点不被抢回，原有草稿仍在 |
+| 复制反馈 | 点 A 后换序，再点 B。重复点 A，打开模拟失败后点 B | 反馈跟着各自的报告，B 的失败不清掉 A。示例只返回成功或失败信号，不写剪贴板 |
+
+切换外观应保留样例值。重置应清除计数、编辑历史和复制反馈。用 Esc 逐层退出或点关闭按钮，也可以在启动脚本的终端按 Ctrl-C。增加样例时复用现有控件，在[预览协议](../crates/iris/src/ui/control_preview/protocol.rs)暴露必要的几何、焦点和计数，按实际渲染结果断言，不返回输入正文或凭据。
+
+## 提交前复核
+
+- 鼠标、键盘、悬停、说明和 Tab 顺序是否使用同一可用条件？测试应检查监听实际收到的次数，防止业务拒绝掩盖错误派发。
+- 快速连击、换序、删除首项、切换插件和重置后，操作与反馈是否仍属于原对象？输入法组合、菜单关闭和字段切换是否保留正确的草稿与焦点？
+- [自动化回归](TESTING.md#控件交互回归)覆盖表单的 2 种主题 × 4 档尺寸 × 2 种语言 × 2 种窗口宽度。真实相册和插件输入另有专项。记录实测构建和平台，未运行的专项单列。提交检查沿用 [AGENTS.md](../AGENTS.md)，这里的建议不增加仓库硬门禁。
+
+## 设计参考
+
+参考 Zed 固定版本的 [ButtonLike](https://github.com/zed-industries/zed/blob/7257a97d6b22b1f1c3776c5c7f1348bce1b1fcf9/crates/ui/src/components/button/button_like.rs#L757-L905)、[CopyButton](https://github.com/zed-industries/zed/blob/7257a97d6b22b1f1c3776c5c7f1348bce1b1fcf9/crates/ui/src/components/button/copy_button.rs#L94-L149)、[Checkbox](https://github.com/zed-industries/zed/blob/7257a97d6b22b1f1c3776c5c7f1348bce1b1fcf9/crates/ui/src/components/toggle.rs#L275-L286)、[菜单焦点归还](https://github.com/zed-industries/zed/blob/7257a97d6b22b1f1c3776c5c7f1348bce1b1fcf9/crates/ui/src/components/popover_menu.rs#L282-L316)和[控件样例](https://github.com/zed-industries/zed/blob/7257a97d6b22b1f1c3776c5c7f1348bce1b1fcf9/crates/ui/src/components/button/icon_button.rs#L306-L445)。[Iris 锁定的 GPUI 0.2.2](../Cargo.toml) 已提供所需的元素状态、悬停组和焦点接口。沿用现有窗口树和调试管道即可，无需引入 Zed 的组件注册机制或升级 GPUI。

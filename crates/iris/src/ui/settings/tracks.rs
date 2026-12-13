@@ -38,8 +38,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.overlays.tracks_view = view;
-        self.text_inputs.active_form_key = None;
-        self.focus.focus(window);
+        self.blur_modal_form_focus(window, cx);
         self.overlays.reset_settings_scroll();
         self.notify_ui(cx);
     }
@@ -249,8 +248,7 @@ fn sub_style_section(
                             secret: false,
                             on_enter: Some(Rc::new(|this, w, cx| {
                                 apply_sub_font_field(this, cx);
-                                this.text_inputs.active_form_key = None;
-                                this.focus.focus(w);
+                                this.blur_modal_form_focus(w, cx);
                                 this.notify_ui(cx);
                             })),
                         },
@@ -483,6 +481,7 @@ fn render_audio_page(
                 "set-vol-boost",
                 s.volume_boost,
                 t,
+                None,
                 playback_setting_listener(model, |this| this.app.toggle_volume_boost()),
             ),
             t,
@@ -494,6 +493,7 @@ fn render_audio_page(
                 "set-pitch-corr",
                 s.audio_pitch_correction,
                 t,
+                None,
                 playback_setting_listener(model, |this| this.app.toggle_audio_pitch_correction()),
             ),
             t,

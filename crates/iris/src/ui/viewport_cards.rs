@@ -450,8 +450,6 @@ pub(super) fn render_empty_state(
                                         ),
                                     )
                                         .on_click(model_listener(model, |this, _, _, cx| {
-                                            this.catalog_ui.hovered_queue_row = None;
-                                            this.catalog_ui.hovered_recent_row = None;
                                             this.catalog_ui.browse_page = BrowsePage::Home;
                                             this.catalog_ui.browse_page_gen =
                                                 this.catalog().dir_generation();
@@ -627,7 +625,7 @@ pub(super) fn render_empty_state(
                                                 ),
                                             };
                                             div()
-                                                .id(("recent-item", i))
+                                                .id(super::kit::list_row::media_row_id("recent-item", &uri))
                                                 .h(px((f32::from(t.row_h) + 4.).max(32.)))
                                                 .px(px(12.))
                                                 .flex()
@@ -649,15 +647,11 @@ pub(super) fn render_empty_state(
                                                 })
                                                 .when(setup.is_some(), |row| row
                                                     .tooltip(super::kit::tip(loc.pick("管理插件", "Manage plugins"), None))
-                                                    .child(super::kit::list_row::row_action_icon(("recent-remove", i), Icon::Close, false, true, t)
+                                                    .child(super::kit::list_row::row_action_icon("recent-remove", Icon::Close, false, true, t)
                                                         .tooltip(super::kit::tip(loc.pick("从最近播放移除", "Remove from Recent"), None))
                                                         .on_click(model_listener(model, move |this, _, _, cx| {
                                                             cx.stop_propagation();
-                                                            if this.app.remove_recent(&uri_remove) {
-                                                                let wid = this.window_id;
-                                                                cx.defer(move |cx| super::window_manager::WindowManager::broadcast_store_sync(wid, cx));
-                                                                this.notify_ui(cx);
-                                                            }
+                                                            this.remove_recent_row(i, &uri_remove, cx);
                                                         }))))
                                                 .on_click(model_listener(
                                                     model,

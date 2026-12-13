@@ -91,13 +91,6 @@ pub(in crate::ui) const fn exported_file_toast(loc: UiLocale) -> &'static str {
     loc.pick("已导出配置备份文件", "Configuration backup exported")
 }
 
-pub(in crate::ui) const fn copied_bundle_toast(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "已复制配置备份 JSON 到剪贴板",
-        "Backup JSON copied to clipboard",
-    )
-}
-
 pub(in crate::ui) const fn read_backup_file_failed(loc: UiLocale) -> &'static str {
     loc.pick("读取备份文件失败", "Failed to read backup file")
 }

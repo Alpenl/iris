@@ -337,8 +337,6 @@ impl WindowShell {
             || self.chrome.titlebar_hover
             || self.chrome.dock_revealed
             || self.chrome.scrub.timeline_hover
-            || self.catalog_ui.hovered_queue_row.is_some()
-            || self.catalog_ui.hovered_recent_row.is_some()
             || self.overlays.dir_popup == DirectoryPopup::Hover
     }
 
@@ -371,12 +369,9 @@ impl WindowShell {
         }
         let tb_changed = std::mem::take(&mut self.chrome.titlebar_hover);
         let tl_changed = std::mem::take(&mut self.chrome.scrub.timeline_hover);
-        let queue_hover_changed = self.catalog_ui.hovered_queue_row.take().is_some();
-        let recent_hover_changed = self.catalog_ui.hovered_recent_row.take().is_some();
         let dock_changed =
             !self.dock_held_by_interaction() && std::mem::take(&mut self.chrome.dock_revealed);
-        let mut dirty =
-            tb_changed || tl_changed || dock_changed || queue_hover_changed || recent_hover_changed;
+        let mut dirty = tb_changed || tl_changed || dock_changed;
         if self.overlays.dir_popup == DirectoryPopup::Hover && self.directory_hover_allowed(window)
         {
             self.overlays.dir_popup = DirectoryPopup::Hidden;

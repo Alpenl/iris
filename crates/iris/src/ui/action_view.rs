@@ -483,7 +483,6 @@ impl WindowShell {
             return;
         }
         self.toggle_settings_panel(Some(window), cx);
-        self.focus.focus(window);
         self.reconcile_input_focus(window, cx);
         self.wake_cursor(cx);
         self.notify_ui(cx);
@@ -502,13 +501,15 @@ impl WindowShell {
             return;
         }
         if self.overlays.toggle_palette() {
+            self.begin_overlay_focus(window);
             self.cancel_inline_plugin_form(Some(window), cx);
             self.text_inputs.palette_input.clear();
             self.overlays.palette_index = 0;
             self.text_inputs.palette_focus.focus(window);
         } else {
-            self.focus.focus(window);
+            self.text_inputs.palette_input.clear();
         }
+        self.reconcile_input_focus(window, cx);
         self.wake_cursor(cx);
         self.notify_ui(cx);
     }
@@ -569,13 +570,13 @@ impl WindowShell {
             modal_layer,
             window.is_fullscreen(),
         );
+        // Plugin cancellation reconciles after the host actually removes the modal.
+        if step != EscapeStep::CancelPluginModal {
+            self.reconcile_input_focus(window, cx);
+        }
         match step {
-            EscapeStep::CancelRecording => {
-                self.focus.focus(window);
-                self.wake_cursor(cx);
-                self.notify_ui(cx);
-            }
-            EscapeStep::CloseContextMenu
+            EscapeStep::CancelRecording
+            | EscapeStep::CloseContextMenu
             | EscapeStep::CloseAppMenu
             | EscapeStep::CloseInfo
             | EscapeStep::LeavePluginDetail => {
@@ -587,7 +588,6 @@ impl WindowShell {
             }
             EscapeStep::ClosePopover => {
                 self.sync_view_timer(cx);
-                self.focus.focus(window);
                 self.touch_dock_if_visible(cx);
                 self.notify_ui(cx);
             }
@@ -596,7 +596,6 @@ impl WindowShell {
             | EscapeStep::CloseSettings
             | EscapeStep::BlurSidebarForm => {
                 self.sync_view_timer(cx);
-                self.focus.focus(window);
                 self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
@@ -604,18 +603,11 @@ impl WindowShell {
                 self.catalog_ui.sidebar_kb_active = false;
                 self.catalog_ui.source_tab_dropdown_open = false;
                 self.sync_view_timer(cx);
-                self.focus.focus(window);
                 self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
-            EscapeStep::ClearSearchText => {
+            EscapeStep::ClearSearchText | EscapeStep::CloseSearch => {
                 self.clear_directory_search(cx);
-                self.wake_cursor(cx);
-                self.notify_ui(cx);
-            }
-            EscapeStep::CloseSearch => {
-                self.clear_directory_search(cx);
-                self.focus.focus(window);
                 self.wake_cursor(cx);
                 self.notify_ui(cx);
             }

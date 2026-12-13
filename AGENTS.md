@@ -3,6 +3,7 @@
 本文件是所有 AI Agent 在本仓库动手写代码、提 Issue 或做重构前的**必读入口约束**。详细架构、决策与测试基线见：
 
 - 分层边界与模块职责：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- [界面控件开发规范与隔离预览](docs/UI-CONTROLS.md)
 - 产品定位、单向门与历史否决项：[docs/DECISIONS.md](docs/DECISIONS.md)
 - 插件契约与沙箱规范：[docs/PLUGINS.md](docs/PLUGINS.md)
 - 测试策略与平台验证记录：[docs/TESTING.md](docs/TESTING.md)

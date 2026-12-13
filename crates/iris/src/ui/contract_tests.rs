@@ -471,6 +471,41 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
 }
 
 #[test]
+fn modal_refresh_keeps_the_chosen_field_and_never_resurrects_a_blurred_input() {
+    let mut buffers = TextInputBuffers::default();
+    let modal = sample_plugin_modal();
+    let current = Some(("demo", &modal));
+    assert!(buffers.sync_plugin_modal(current));
+    let key = "modal:demo:webdav-auth:pass";
+    buffers.active_form_key = Some(key.into());
+    buffers
+        .form_fields
+        .get_mut(key)
+        .unwrap()
+        .replace_and_mark_utf16(None, "中", None);
+    assert!(!buffers.sync_plugin_modal(current));
+    assert_eq!(buffers.active_form_key.as_deref(), Some(key));
+    assert!(buffers.form_fields[key].marked_range.is_some());
+
+    buffers.active_form_key = None;
+    assert!(!buffers.sync_plugin_modal(current));
+    assert_eq!(buffers.active_form_key, None);
+    buffers.active_form_key = Some("sb:demo:other".into());
+    assert!(!buffers.sync_plugin_modal(current));
+    assert_eq!(buffers.active_form_key.as_deref(), Some("sb:demo:other"));
+
+    let mut replacement = modal.clone();
+    replacement.id = "other".into();
+    assert!(!buffers.is_current_modal("demo", &replacement));
+    assert!(buffers.sync_plugin_modal(Some(("demo", &replacement))));
+    assert!(!buffers.form_fields.contains_key(key));
+    assert_eq!(
+        buffers.active_form_key.as_deref(),
+        Some("modal:demo:other:url")
+    );
+}
+
+#[test]
 fn plugin_modal_async_submit_retains_inputs_until_close_or_cancel() {
     let mut modal_state = iris_app::PluginModalState::default();
     let mut buf = TextInputBuffers::default();

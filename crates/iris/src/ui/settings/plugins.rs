@@ -17,7 +17,7 @@ use iris_plugin_host::{GithubSourceRecord, Installed, PluginInfo, PluginStatus, 
 use super::super::WindowShell;
 use super::super::kit::form::{chip_button, setting_row, toggle};
 use super::super::kit::{
-    ButtonSize, ButtonVariant, badge_pill, button, ellipsis_text, hbetween, hstack, icon,
+    Button, ButtonSize, ButtonVariant, badge_pill, ellipsis_text, hbetween, hstack, icon,
     section_label, surface_card, tab_strip_item, vstack,
 };
 use super::super::state::{
@@ -55,7 +55,6 @@ impl WindowShell {
         } else {
             self.show_plugins_view(PluginsView::Discover, window, cx);
         }
-        self.reconcile_input_focus(window, cx);
     }
 
     /// Switches the Plugins sub-page and leaves any open detail page. The first visit to
@@ -68,8 +67,7 @@ impl WindowShell {
     ) {
         self.overlays.plugins_view = view;
         self.overlays.plugin_detail = None;
-        self.text_inputs.active_form_key = None;
-        self.focus.focus(window);
+        self.blur_modal_form_focus(window, cx);
         self.overlays.reset_settings_scroll();
         let dir = self.plugins().plugin_directory();
         if view == PluginsView::Discover && dir.registry.is_none() && !dir.loading {
@@ -92,8 +90,7 @@ impl WindowShell {
     ) {
         self.overlays.plugins_view = PluginsView::Installed;
         self.overlays.plugin_detail = Some(plugin_id.to_owned());
-        self.text_inputs.active_form_key = None;
-        self.focus.focus(window);
+        self.blur_modal_form_focus(window, cx);
         self.overlays.reset_settings_scroll();
         self.notify_ui(cx);
     }
@@ -309,10 +306,13 @@ fn render_installed(
                             false,
                             t,
                         )
+                        .busy_with_tip(checking, s_ws::check_updates_btn(loc, true))
                         .on_click(model_listener(
                             model,
                             |this, _, _, cx| {
-                                this.trigger_github_plugin_update_check(None, cx);
+                                if !this.plugins().is_checking_github_updates() {
+                                    this.trigger_github_plugin_update_check(None, cx);
+                                }
                             },
                         )),
                     )
@@ -374,7 +374,7 @@ fn render_installed_empty(
                 .child(s_ws::plugins_empty_hint(loc)),
         )
         .child(
-            button(
+            Button::text(
                 "plugins-empty-browse",
                 s_ws::browse_directory_btn(loc),
                 ButtonVariant::Primary,
@@ -386,6 +386,22 @@ fn render_installed_empty(
             })),
         )
         .into_any_element()
+}
+
+fn plugin_enabled_listener(
+    model: &Entity<WindowShell>,
+    plugin_id: String,
+) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
+    model_listener(model, move |this, &next, _, cx| {
+        if this
+            .plugins()
+            .list()
+            .iter()
+            .any(|info| info.id == plugin_id && info.enabled != next)
+        {
+            this.toggle_plugin_enabled(&plugin_id, next, cx);
+        }
+    })
 }
 
 fn render_plugin_row(
@@ -400,7 +416,6 @@ fn render_plugin_row(
     let mono_font = ThemeFonts::of(cx).mono;
     let enabled = f.info.enabled;
     let pid_open = f.info.id.clone();
-    let pid_toggle = f.info.id.clone();
     let has_update = m.plugins().github_card_state(&f.info.id).is_some();
 
     // One attention badge at most; the detail page carries the full story.
@@ -483,9 +498,8 @@ fn render_plugin_row(
             ("plugin-row-toggle", i),
             enabled,
             t,
-            model_listener(model, move |this, _, _, cx| {
-                this.toggle_plugin_enabled(&pid_toggle, !enabled, cx);
-            }),
+            None,
+            plugin_enabled_listener(model, f.info.id.clone()),
         ))
         .child(
             div()
@@ -619,7 +633,6 @@ fn render_detail_header(
     let loc = m.ui_locale();
     let mono_font = ThemeFonts::of(cx).mono;
     let enabled = f.info.enabled;
-    let pid_toggle = f.info.id.clone();
     // One truncating line: GPUI only ellipsizes reliably for a `flex_1` child of a
     // full-width row, so the id and author share a single text run.
     let id_line = match f
@@ -656,7 +669,7 @@ fn render_detail_header(
             .and_then(|mf| mf.settings_command_id.clone())
             .map(|cmd_id| {
                 let pid = f.info.id.clone();
-                button(
+                Button::text(
                     "plugin-detail-settings",
                     s_ws::plugin_settings_btn(loc),
                     ButtonVariant::Secondary,
@@ -665,12 +678,11 @@ fn render_detail_header(
                 )
                 .on_click(model_listener(model, move |this, _, w, cx| {
                     this.close_settings_panel();
-                    this.focus.focus(w);
                     this.invoke_plugin_command(&pid, &cmd_id, w, cx);
+                    this.reconcile_input_focus(w, cx);
                     this.touch_dock_if_visible(cx);
                     this.notify_ui(cx);
                 }))
-                .into_any_element()
             })
     } else {
         None
@@ -762,9 +774,8 @@ fn render_detail_header(
                     "plugin-detail-toggle",
                     enabled,
                     t,
-                    model_listener(model, move |this, _, _, cx| {
-                        this.toggle_plugin_enabled(&pid_toggle, !enabled, cx);
-                    }),
+                    None,
+                    plugin_enabled_listener(model, f.info.id.clone()),
                 )),
         )
         .when_some(description, |d, desc| {
@@ -869,8 +880,7 @@ fn render_contributions(
                 .on_click(model_listener(model, |this, _, w, cx| {
                     this.overlays.appearance_view = AppearanceView::ThemeFonts;
                     this.switch_settings_tab(SettingsTab::Appearance, false, Some(w), cx);
-                }))
-                .into_any_element(),
+                })),
             ),
         )),
         PluginThemeStatus::Granted { enabled: false, .. } => {
@@ -901,11 +911,10 @@ fn render_contributions(
                 this.catalog_ui.browse_page = BrowsePage::Home;
                 this.catalog_ui.browse_page_gen = this.catalog().dir_generation();
                 this.set_sidebar_mode(SidebarMode::Browse, cx);
-                this.focus.focus(w);
+                this.reconcile_input_focus(w, cx);
                 this.touch_dock_if_visible(cx);
                 this.notify_ui(cx);
             }))
-            .into_any_element()
         });
         rows.push(contribution_row(
             s_ws::plugin_contrib_sources_title(loc),
@@ -935,14 +944,15 @@ fn render_contributions(
             } else {
                 p_str::plugin_contrib_preset_apply_btn(loc)
             };
-            chip_button("plugin-detail-preset", btn_label, is_active, t)
-                .on_click(model_listener(model, move |this, _, w, cx| {
+            chip_button("plugin-detail-preset", btn_label, is_active, t).on_click(model_listener(
+                model,
+                move |this, _, w, cx| {
                     this.close_settings_panel();
-                    this.focus.focus(w);
                     this.activate_preset(&target_id, Some(w), cx);
+                    this.reconcile_input_focus(w, cx);
                     this.touch_dock_if_visible(cx);
-                }))
-                .into_any_element()
+                },
+            ))
         });
         rows.push(contribution_row(
             p_str::plugin_contrib_presets_title(loc),
@@ -968,7 +978,6 @@ fn render_contributions(
                 this.set_form_value(settings_keys::SHORTCUT_FILTER, plugin_filter.clone());
                 this.notify_ui(cx);
             }))
-            .into_any_element()
         });
         rows.push(contribution_row(
             s_ws::plugin_contrib_commands_title(loc),
@@ -1138,7 +1147,7 @@ fn render_removal(
         )
         .when(f.removable(), |d| {
             d.child(
-                button(
+                Button::text(
                     "plugin-detail-remove",
                     s_ws::plugin_remove_btn(loc),
                     ButtonVariant::Danger,
@@ -1195,22 +1204,22 @@ fn render_discover(
                 .items_center()
                 .gap(px(6.))
                 .child(
-                    button(
+                    Button::text(
                         "install-gh-plugin",
                         s_ws::install_github_btn(loc, installing),
                         ButtonVariant::Primary,
                         ButtonSize::Sm,
                         t,
                     )
-                    .when(installing, |d| d.opacity(0.6).cursor_default())
-                    .when(!installing, |d| {
-                        d.on_click(model_listener(model, |this, _, w, cx| {
+                    .busy_with_tip(installing, s_ws::install_github_btn(loc, true))
+                    .on_click(model_listener(model, |this, _, w, cx| {
+                        if this.plugins().is_github_installing().is_none() {
                             this.open_builtin_dialog(BuiltinDialog::InstallGithubPlugin, w, cx);
-                        }))
-                    }),
+                        }
+                    })),
                 )
                 .child(
-                    button(
+                    Button::text(
                         "install-plugin",
                         s_ws::install_local_pkg_btn(loc),
                         ButtonVariant::Secondary,
@@ -1231,6 +1240,7 @@ fn render_discover(
                 "plugin-developer-mode",
                 m.settings().plugin_developer_mode,
                 t,
+                None,
                 model_listener(model, |this, _, _, cx| {
                     let wb = this.app.workbench_mut().toggle_plugin_developer_mode();
                     this.apply_workbench_changes(wb, None, cx);
@@ -1305,7 +1315,7 @@ fn dev_open_dir_button(
         return None;
     }
     Some(
-        button(
+        Button::text(
             "open-dev-plugin-dir",
             s_ws::dev_plugin_dir_btn(loc),
             ButtonVariant::Secondary,
@@ -1334,8 +1344,7 @@ fn dev_open_dir_button(
                 }
             })
             .detach();
-        }))
-        .into_any_element(),
+        })),
     )
 }
 
@@ -1358,7 +1367,6 @@ fn dev_reload_chip(
             this.plugin_ui.inline_svgs.evict_owner(&pid_dev);
             let (_, out) = this.app.plugin_dev_reload(&pid_dev, None);
             this.apply_plugin_outcome(out, Some(w), cx);
-        }))
-        .into_any_element(),
+        })),
     )
 }

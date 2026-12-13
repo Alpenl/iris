@@ -257,7 +257,6 @@ impl WindowShell {
         playback.dismiss_failed_photo();
         self.photos.clear_history();
         self.sync_native_photo(cx);
-        self.catalog_ui.hovered_recent_row = None;
         self.video_preview.clear_caches();
         self.catalog_ui.gallery.reset();
         self.catalog_ui.thumbs.clear();
@@ -336,6 +335,7 @@ impl WindowShell {
     /// chrome style overrides, and restores the default Graphite appearance.
     pub(super) fn reset_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overlays.close_all();
+        self.overlays.focus = Default::default();
         self.catalog_ui.sidebar_kb_active = false;
         self.text_inputs.active_form_key = None;
         settings_keys::clear_all(&mut self.text_inputs);
@@ -675,8 +675,6 @@ impl WindowShell {
         self.overlays.close_app_menu();
         self.overlays.appearance_view = AppearanceView::Presets;
         self.open_settings_tab(Some(SettingsTab::Appearance), Some(window), cx);
-        self.focus.focus(window);
-        self.reconcile_input_focus(window, cx);
         self.wake_cursor(cx);
         self.notify_ui(cx);
     }

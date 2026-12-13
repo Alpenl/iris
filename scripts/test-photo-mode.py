@@ -74,6 +74,40 @@ def info_size(s, private):
     return [box["w"], box["h"]]
 
 
+def check_zoom_limits(s, dock, fit):
+    def zoom_at(expected):
+        wait(lambda: float(s.get_prop("video-zoom") or "nan"),
+             lambda value: abs(value - expected) < 1e-6, f"mpv video-zoom {expected}")
+
+    def click_zoom(stroke, *, wait_for_frame=False):
+        before = s.query_ui_json()["renders"]
+        box = dock()["photo_zoom"]
+        # mpv can report the new value before GPUI updates the disabled buttons.
+        if wait_for_frame:
+            wait(s.query_ui_json, lambda ui: ui["renders"] > before, "updated zoom controls")
+            box = interaction(s)["photo_zoom"]
+        # The square minus/plus buttons flank the measured percentage button.
+        x = box["x"] - box["h"] if stroke == "-" else box["x"] + box["w"]
+        UI["click"](s, dict(box, x=x, w=box["h"]))
+
+    fit()
+    for forward, reverse, limit in (("=", "-", 6), ("-", "=", -4)):
+        step = math.copysign(0.25, limit)
+        for n in range(1, int(limit / step) + 1):
+            key(s, forward)
+            zoom_at(n * step)
+        click_zoom(forward, wait_for_frame=True)
+        zoom_at(limit)
+        key(s, forward)
+        zoom_at(limit)
+        click_zoom(reverse)
+        zoom_at(limit - step)
+        click_zoom(forward, wait_for_frame=True)
+        zoom_at(limit)
+        key(s, "0")
+        fit()
+
+
 def private_marks(binary, photo):
     # Use a fresh private profile. Toggling privacy in a running app also
     # clears the platform's recent documents, which a test must not touch.
@@ -256,6 +290,7 @@ def exercise(s, folder, panorama):
     frames.append(rendered_card(s, a))
     wait(lambda: s.get_prop("video-params/w"), lambda w: w == str(ORIGINAL[0]), "original photo restored")
     details = info_size(s, False)
+    check_zoom_limits(s, dock, fit)
     UI["click"](s, dock()["photo_zoom"])
     wait(lambda: reply(s, "state"), lambda t: "popover=Some(PhotoZoom)" in t, "zoom menu")
     for stroke in ("home", "down", "down", "down", "down", "enter"):

@@ -4,6 +4,7 @@
 Run with --bin target/debug/iris. Requires ffmpeg and the wasm32-unknown-unknown
 Rust target. --sweep N and --covers N run separate workloads for comparing
 resource use across builds. They do not impose hardware-dependent memory gates.
+--inline-focus only requires a devtools build with the bundled WebDAV plugin.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -106,6 +108,166 @@ def check_focus(session):
     return {"text": "p a", "pause_commands_typing": 0, "pause_commands_after_escape": 2}
 
 
+def video_rect(session):
+    match = re.search(r"video_rect=Some[(](\[[^]]+\])[)]", reply(session, "state"))
+    return json.loads(match[1]) if match else None
+
+
+def check_search_focus(session):
+    """Exercise the real dispatch path, including the rendered menu hit targets."""
+    pause_count = interaction(session)["pause_dispatches"]
+
+    def focus(owner, **expected):
+        handles = ("search", "overlay", "palette", "form", "viewport")
+        expected.update({name + "_focus": name == owner for name in handles})
+        current = wait(lambda: interaction(session),
+                       lambda row: all(row[k] == v for k, v in expected.items()),
+                       f"{owner} to own focus with {expected}")
+        check(current["pause_dispatches"] == pause_count, current)
+
+    def append(text):
+        focus("search", context_menu_scene=False)
+        key(session, text[-1])
+        line = session.query_ui_line()
+        check(f'search_open=true search_q="{text}"' in line, line)
+
+    def open_menu():
+        x, y, width, height = wait(lambda: video_rect(session),
+                                   lambda r: r and min(r[2:]) > 0, "viewport bounds")
+        result = reply(session, f"right-click {x + width / 2:.1f} {y + height / 2:.1f}")
+        check(result != "failed", "viewport right-click failed")
+        focus("overlay", context_menu_scene=True)
+        return x, y, width, height
+
+    key(session, f"{MOD}-f")
+    append("a")
+    open_menu()
+    key(session, "down")
+    key(session, "escape")
+    append("ab")
+
+    key(session, f"{MOD}-,")
+    focus("overlay")
+    check(" settings=true " in reply(session, "state"), "Settings did not open")
+    key(session, "escape")
+    append("abc")
+
+    key(session, f"{MOD}-p")
+    focus("palette", palette_open=True)
+    key(session, "space")
+    key(session, "escape")
+    append("abcd")
+
+    # A plugin discovery refresh must also leave a built-in dialog alone.
+    key(session, f"{MOD}-u")
+    focus("form", dialog_open=True)
+    check(reply(session, "refresh-plugin-modal") == "true", "modal refresh was not consumed")
+    focus("form", dialog_open=True)
+    key(session, "space")
+    key(session, "escape")
+    append("abcde")
+
+    header = wait(session.query_ui_json, lambda s: s["bounds"]["presets"], "preset trigger")
+    click(session, header["bounds"]["presets"])
+    wait(lambda: reply(session, "state"), lambda s: "popover=Some(Presets)" in s, "preset menu")
+    focus("overlay")
+    key(session, "escape")
+    append("abcdef")
+
+    x, y, width, height = open_menu()
+    result = reply(session, f"click {x + width / 8:.1f} {y + height / 2:.1f}")
+    check(result != "failed", "context menu backdrop click failed")
+    append("abcdefg")
+
+    # The next two Esc presses must clear, then close, the original search.
+    key(session, "escape")
+    focus("search")
+    check('search_open=true search_q=""' in session.query_ui_line(), "search was not cleared")
+    key(session, "escape")
+    focus("viewport")
+    check("search_open=false" in session.query_ui_line(), "search stayed open")
+    check(session.get_prop("pause") == "yes", "space leaked into playback")
+    return {"search_text": "abcdefg", "pause_commands_typing": 0}
+
+
+def check_inline_focus(session):
+    """Exercise a real inline plugin form without submitting it or inspecting any field text."""
+    reply(session, "focus-window 0")
+    reply(session, "resize 1100 720")
+    home = wait(session.query_ui_json, lambda s: (
+        abs(s["window"]["w"] - 1100) <= 2 and abs(s["window"]["h"] - 720) <= 2
+        and "iris.webdav" in s["installed_plugins"] and s["bounds"]["sidebar_toggle"]
+    ), "bundled WebDAV and sidebar controls")
+    if not home["directory_open"]:
+        click(session, home["bounds"]["sidebar_toggle"])
+        wait(session.query_ui_json, lambda s: s["directory_open"], "sidebar open")
+    reply(session, "sidebar home")
+    start = wait(lambda: interaction(session), lambda s: s["add_source"], "single source provider")
+    click(session, start["add_source"])
+
+    def field(expected=None):
+        state = wait(lambda: interaction(session), lambda s: (
+            s["form_focus"] and s["focused_form"] and not s["context_menu_scene"]
+        ), "painted form field")
+        check(state["pause_dispatches"] == start["pause_dispatches"], "click leaked to playback")
+        bounds = state["focused_form"]
+        check(not expected or bounds == expected, f"expected field {expected}, focused {bounds}")
+        return bounds
+
+    first = field()
+    key(session, "tab")
+    second = field()
+    check(second["y"] >= first["y"] + first["h"], "Tab did not focus the next input")
+    key(session, "shift-tab")
+    field(first)
+    key(session, "a")
+    layout = session.query_ui_json()
+    window = layout["window"]
+    sidebar = layout["shell"]["effective_sidebar_width"]
+    left = sidebar if first["x"] < window["w"] / 2 else 0
+    width = window["w"] - sidebar
+    y = window["h"] / 4
+
+    def open_menu():
+        check(reply(session, f"right-click {left + width / 2:.1f} {y:.1f}") != "failed",
+              "viewport right-click failed")
+        wait(lambda: interaction(session), lambda s: (
+            s["context_menu_scene"] and s["overlay_focus"] and not s["form_focus"]
+        ), "menu covering the inline form")
+
+    open_menu()
+    click(session, second)
+    field(second)
+    before = session.query_ui_json()["renders"]
+    check(reply(session, "refresh-plugin-modal") == "true", "modal refresh was not consumed")
+    wait(session.query_ui_json, lambda s: s["renders"] > before, "refreshed form")
+    field(second)
+    key(session, "b")
+    field(second)
+
+    open_menu()
+    key(session, "escape")
+    field(second)
+    open_menu()
+    x1, y1 = first["x"] + first["w"] / 2, first["y"] + first["h"] / 2
+    check(reply(session, f"right-click {x1:.1f} {y1:.1f}") != "failed", "field right-click failed")
+    field(second)
+    open_menu()
+    click(session, layout["bounds"]["sidebar_toggle"])
+    field(second)
+    check(session.query_ui_json()["directory_open"], "menu click toggled the underlying sidebar")
+
+    before = session.query_ui_json()["renders"]
+    click(session, layout["bounds"]["presets"])
+    wait(lambda: interaction(session), lambda s: s["overlay_focus"], "preset popover focus")
+    wait(session.query_ui_json, lambda s: s["renders"] > before, "painted preset popover")
+    click(session, first)
+    field(first)
+    check("popover=None" in reply(session, "state"), "preset popover stayed open")
+    return {"single_click": True, "field_after_refresh": 2, "escape_and_backdrop": True,
+            "right_click_preserved_focus": True, "popover_switch": True}
+
+
 def reveal_dock(session):
     size = session.query_ui_json()["window"]
     session.move_mouse(size["w"] * 0.45, size["h"] - 10)
@@ -130,12 +292,8 @@ def check_frameless(session):
         check(not errors, errors)
         return snap
 
-    def video_rect():
-        match = re.search(r"video_rect=Some[(](\[[^]]+\])[)]", reply(session, "state"))
-        return json.loads(match[1]) if match else None
-
     def fitted():
-        return wait(video_rect, lambda r: (
+        return wait(lambda: video_rect(session), lambda r: (
             r and r[0] == r[1] == 0 and abs(r[2] - r[3] * 16 / 9) <= 1
         ), "16:9 video filling the entire frameless window")
 
@@ -144,7 +302,7 @@ def check_frameless(session):
         key(session, "tab")
     click(session, header("docked")["bounds"]["frame_toggle"])
     wait(session.query_ui_json, lambda s: s["window_frame"] == "frameless", "frameless mode")
-    wait(video_rect, lambda r: r and r[0] > 0 and r[1] > 0 and abs(r[2] - r[3] * 16 / 9) <= 1,
+    wait(lambda: video_rect(session), lambda r: r and r[0] > 0 and r[1] > 0 and abs(r[2] - r[3] * 16 / 9) <= 1,
          "docked sidebar and header excluded from video fit")
     click(session, header("docked")["bounds"]["sidebar_toggle"])
     session.move_mouse(380, 220)
@@ -155,7 +313,7 @@ def check_frameless(session):
 
     session.move_mouse(380, 8)
     hover = header("overlay_hover")
-    check(video_rect() == first, "revealing the header moved the video")
+    check(video_rect(session) == first, "revealing the header moved the video")
     click(session, hover["bounds"]["presets"])
     session.move_mouse(380, 220)
     wait(lambda: reply(session, "state"), lambda r: "popover=Some(Presets)" in r, "preset menu")
@@ -574,12 +732,22 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--sweep", type=int, default=0, help="Only run N oversubscribed timeline passes")
     mode.add_argument("--covers", type=int, default=0, help="Only run N full directory passes")
+    mode.add_argument("--inline-focus", action="store_true", help="Only test inline WebDAV field focus")
     mode.add_argument("--close-first", action="store_true", help="On macOS, close the older window first")
     parser.add_argument("--output-report", type=Path)
     args = parser.parse_args()
     if args.sweep < 0 or args.covers < 0:
         parser.error("pass counts must be nonnegative")
     log = args.output_report.with_suffix(".log") if args.output_report else None
+    if args.inline_focus:
+        profile = tempfile.TemporaryDirectory(prefix="iris-inline-focus-")
+        with profile as folder:
+            (Path(folder) / "settings.conf").write_text(
+                "locale=zh-CN\nui_size=standard\nauto_update=off\n", encoding="utf-8")
+            with IrisHarnessSession(args.bin.resolve(), profile=profile, log_path=log) as session:
+                report = {"inline_focus": check_inline_focus(session)}
+        return write_report(report, args.output_report)
+
     with IrisHarnessSession(args.bin.resolve(), log_path=log) as session:
         folder = session.private_dir / "media"
         folder.mkdir()
@@ -609,13 +777,18 @@ def main():
         else:
             report = {
                 "focus": check_focus(session),
+                "search_focus": check_search_focus(session),
                 "frameless": check_frameless(session),
                 "toolbar": check_toolbar(session),
                 "privacy": check_privacy(session, movie, args.close_first),
             }
+    write_report(report, args.output_report)
+
+
+def write_report(report, path):
     text = json.dumps(report, ensure_ascii=False, indent=2)
-    if args.output_report:
-        args.output_report.write_text(text + "\n", encoding="utf-8")
+    if path:
+        path.write_text(text + "\n", encoding="utf-8")
     print(text)
 
 

@@ -58,13 +58,8 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let had_focus_pending = self.plugins().modal().focus_pending();
         let out = self.app.cancel_host_consent();
-        let focus_handled = self.plugins().modal().focus_pending();
         self.apply_plugin_outcome(out, Some(window), cx);
-        if !had_focus_pending && !focus_handled {
-            self.focus.focus(window);
-        }
         self.wake_cursor(cx);
         self.notify_ui(cx);
     }
@@ -87,10 +82,11 @@ pub(in crate::ui) fn render_host_consent(
     cx: &App,
 ) -> Option<AnyElement> {
     let m = model.read(cx);
-    if !m.has_host_consent() {
-        return None;
-    }
+    let consent_id = m.plugins().active_consent_id()?;
+    let busy = m.plugins().is_consent_busy(consent_id);
     let loc = m.ui_locale();
+    let submitting = loc.pick("正在提交…", "Submitting…");
+    let busy_reason = busy.then(|| submitting.into());
     // Authorization uses native colors, unaffected by a plugin's selected theme.
     let t = ThemeTokens::resolve_scaled("graphite", None, m.settings().ui_size);
     let mono_font = ThemeFonts::of(cx).mono;
@@ -199,7 +195,6 @@ pub(in crate::ui) fn render_host_consent(
             );
         }
         if origin.plaintext {
-            let origin_id = origin.id;
             body = body.child(
                 surface_card(6., t)
                     .min_w(px(0.))
@@ -218,8 +213,12 @@ pub(in crate::ui) fn render_host_consent(
                             "Allow sending credentials over unencrypted HTTP to this origin",
                         ),
                         t,
-                        model_listener(model, move |this, _, _, cx| {
-                            if this.app.toggle_insecure_auth(origin_id) {
+                        busy_reason,
+                        model_listener(model, move |this, &next, _, cx| {
+                            if this.plugins().active_consent_id() == Some(consent_id)
+                                && this.plugins().insecure_auth() != next
+                                && this.app.toggle_insecure_auth(consent_id)
+                            {
                                 this.notify_ui(cx);
                             }
                         }),
@@ -321,8 +320,24 @@ pub(in crate::ui) fn render_host_consent(
             );
         }
 
+        let keep_identity = |label: &'static str| {
+            checkbox(
+                "host-plugin-keep-identity",
+                m.plugins().keep_identity(),
+                label,
+                t,
+                busy_reason,
+                model_listener(model, move |this, &next, _, cx| {
+                    if this.plugins().active_consent_id() == Some(consent_id)
+                        && this.plugins().keep_identity() != next
+                        && this.app.toggle_keep_identity(consent_id)
+                    {
+                        this.notify_ui(cx);
+                    }
+                }),
+            )
+        };
         if let Some(previous) = &review.previous {
-            let review_id = review.id;
             let replace_line = match loc {
                 UiLocale::ZhHans => format!(
                     "将替换已安装的 {}。默认创建新的私有存储身份。",
@@ -372,22 +387,11 @@ pub(in crate::ui) fn render_host_consent(
                         .child(transition),
                 );
             }
-            body = body.child(replace_card.child(checkbox(
-                "host-plugin-keep-identity",
-                m.plugins().keep_identity(),
-                loc.pick(
-                    "信任此更新继续使用原插件状态、凭据与已确认服务",
-                    "Trust this update to keep existing plugin data, credentials, and approved origins",
-                ),
-                t,
-                model_listener(model, move |this, _, _, cx| {
-                    if this.app.toggle_keep_identity(review_id) {
-                        this.notify_ui(cx);
-                    }
-                }),
-            )));
+            body = body.child(replace_card.child(keep_identity(loc.pick(
+                "信任此更新继续使用原插件状态、凭据与已确认服务",
+                "Trust this update to keep existing plugin data, credentials, and approved origins",
+            ))));
         } else if let Some(archived) = &review.archived {
-            let review_id = review.id;
             let prev_digest: String = archived
                 .digest
                 .iter()
@@ -413,27 +417,13 @@ pub(in crate::ui) fn render_host_consent(
                         t,
                     ))
                     .child(muted_line(archived_line))
-                    .child(checkbox(
-                        "host-plugin-keep-identity",
-                        m.plugins().keep_identity(),
-                        loc.pick(
-                            "信任此插件包并恢复此前保留的登录信息与设置",
-                            "Trust this package and restore retained credentials & settings",
-                        ),
-                        t,
-                        model_listener(model, move |this, _, _, cx| {
-                            if this.app.toggle_keep_identity(review_id) {
-                                this.notify_ui(cx);
-                            }
-                        }),
-                    )),
+                    .child(keep_identity(loc.pick(
+                        "信任此插件包并恢复此前保留的登录信息与设置",
+                        "Trust this package and restore retained credentials & settings",
+                    ))),
             );
         }
     }
-    let busy = m
-        .plugins()
-        .active_consent_id()
-        .is_some_and(|id| m.plugins().is_consent_busy(id));
     let cancel: ModalCallback<WindowShell> =
         Rc::new(|this, window, cx| this.cancel_host_consent(window, cx));
     let submit: ModalCallback<WindowShell> =
@@ -449,7 +439,7 @@ pub(in crate::ui) fn render_host_consent(
             (f32::from(viewport.height) - scrim_top - 24.).clamp(0., 620.),
             loc.pick("取消", "Cancel"),
             if busy {
-                loc.pick("正在提交…", "Submitting…")
+                submitting
             } else {
                 loc.pick("确认授权", "Approve")
             },
@@ -457,7 +447,7 @@ pub(in crate::ui) fn render_host_consent(
             cancel,
             submit,
         )
-        .with_submit_disabled(busy),
+        .with_submit_busy(busy),
         t,
         cx,
     ))

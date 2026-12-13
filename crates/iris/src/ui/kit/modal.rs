@@ -11,10 +11,7 @@ use gpui::{
 };
 
 use super::super::WindowShell;
-use super::{
-    ButtonSize, ButtonVariant, bordered_button, button, button_disabled, ellipsis_text, icon,
-    icon_button, panel_header, tip,
-};
+use super::{Button, ButtonSize, ButtonVariant, ellipsis_text, icon, panel_header, tip_in};
 use crate::assets::Icon;
 use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
 
@@ -23,7 +20,7 @@ pub(in crate::ui) type ModalCallback<V> = Rc<dyn Fn(&mut V, &mut Window, &mut Co
 pub(in crate::ui) struct ModalFooterSpec<V> {
     pub(in crate::ui) cancel_label: SharedString,
     pub(in crate::ui) submit_label: SharedString,
-    pub(in crate::ui) submit_disabled: bool,
+    pub(in crate::ui) submit_busy: bool,
     pub(in crate::ui) submit_danger: bool,
     pub(in crate::ui) on_submit: ModalCallback<V>,
 }
@@ -79,7 +76,7 @@ impl<V> ModalShellSpec<V> {
             footer: Some(ModalFooterSpec {
                 cancel_label: cancel_label.into(),
                 submit_label: submit_label.into(),
-                submit_disabled: false,
+                submit_busy: false,
                 submit_danger: false,
                 on_submit,
             }),
@@ -91,9 +88,9 @@ impl<V> ModalShellSpec<V> {
         self
     }
 
-    pub(in crate::ui) fn with_submit_disabled(mut self, disabled: bool) -> Self {
+    pub(in crate::ui) fn with_submit_busy(mut self, busy: bool) -> Self {
         if let Some(footer) = &mut self.footer {
-            footer.submit_disabled = disabled;
+            footer.submit_busy = busy;
         }
         self
     }
@@ -140,15 +137,15 @@ pub(in crate::ui) fn modal_shell(
     );
 
     let weak_x = weak.clone();
-    let close_btn = icon_button((spec.id_prefix, 2usize), Icon::Close, false, t)
-        .tooltip(|w, cx| {
-            let label = ActiveLocale::of(cx).pick("关闭", "Close");
-            tip(label, Some("Esc".into()))(w, cx)
-        })
+    let close_btn = Button::icon((spec.id_prefix, 2usize), Icon::Close, t)
+        .tooltip(tip_in(
+            t,
+            ActiveLocale::of(cx).pick("关闭", "Close"),
+            Some("Esc".into()),
+        ))
         .on_click(move |_, w, cx| {
             let _ = weak_x.update(cx, |this, cx| cancel_x(this, w, cx));
-        })
-        .into_any_element();
+        });
     let header = panel_header(spec.title, spec.header_hint, Some(close_btn), t, cx);
 
     let error_banner = spec.error.filter(|msg| !msg.trim().is_empty()).map(|msg| {
@@ -183,26 +180,17 @@ pub(in crate::ui) fn modal_shell(
         } else {
             ButtonVariant::Primary
         };
-        let submit_el = if f.submit_disabled {
-            button_disabled(
-                (spec.id_prefix, 5usize),
-                f.submit_label,
-                submit_variant,
-                ButtonSize::Md,
-                t,
-            )
-        } else {
-            button(
-                (spec.id_prefix, 5usize),
-                f.submit_label,
-                submit_variant,
-                ButtonSize::Md,
-                t,
-            )
-            .on_click(move |_, w, cx| {
-                let _ = weak_sub.update(cx, |this, cx| submit_btn(this, w, cx));
-            })
-        };
+        let submit_el = Button::text(
+            (spec.id_prefix, 5usize),
+            f.submit_label.clone(),
+            submit_variant,
+            ButtonSize::Md,
+            t,
+        )
+        .busy_with_tip(f.submit_busy, f.submit_label)
+        .on_click(move |_, w, cx| {
+            let _ = weak_sub.update(cx, |this, cx| submit_btn(this, w, cx));
+        });
         div()
             .w_full()
             .min_h(px(44.))
@@ -217,11 +205,16 @@ pub(in crate::ui) fn modal_shell(
             .border_t_1()
             .border_color(t.line)
             .child(
-                bordered_button((spec.id_prefix, 4usize), f.cancel_label, false, t).on_click(
-                    move |_, w, cx| {
-                        let _ = weak_can.update(cx, |this, cx| cancel_btn(this, w, cx));
-                    },
-                ),
+                Button::text(
+                    (spec.id_prefix, 4usize),
+                    f.cancel_label,
+                    ButtonVariant::Secondary,
+                    ButtonSize::Md,
+                    t,
+                )
+                .on_click(move |_, w, cx| {
+                    let _ = weak_can.update(cx, |this, cx| cancel_btn(this, w, cx));
+                }),
             )
             .child(submit_el)
     });
@@ -348,6 +341,7 @@ pub(in crate::ui) fn menu_panel(
 ) -> Stateful<Div> {
     div()
         .id(id)
+        .occlude()
         .absolute()
         .w(px(width))
         .max_h(px(max_height))

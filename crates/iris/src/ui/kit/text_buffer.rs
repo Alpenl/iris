@@ -826,8 +826,12 @@ impl TextInputBuffers {
         let Some(input_id) = rest.strip_prefix(&prefix) else {
             return false;
         };
+        Self::has_input(&modal.widgets, input_id)
+    }
+
+    pub(in crate::ui) fn has_input(widgets: &[Widget], input_id: &str) -> bool {
         let mut found = false;
-        visit_modal_widgets(&modal.widgets, 0, &mut |w| {
+        visit_modal_widgets(widgets, 0, &mut |w| {
             if matches!(w, Widget::Input { id, .. } if id == input_id) {
                 found = true;
             }
@@ -859,6 +863,12 @@ impl TextInputBuffers {
         targets
     }
 
+    pub(in crate::ui) fn is_current_modal(&self, pid: &str, modal: &PluginModal) -> bool {
+        self.active_modal_tag
+            .as_ref()
+            .is_some_and(|(p, m)| p == pid && m == &modal.id)
+    }
+
     pub(in crate::ui) fn sync_plugin_modal(
         &mut self,
         active: Option<(&str, &PluginModal)>,
@@ -867,14 +877,21 @@ impl TextInputBuffers {
             self.clear_modal_fields();
             return false;
         };
-        let same = self
-            .active_modal_tag
-            .as_ref()
-            .is_some_and(|(p, m)| p == pid && m == &modal.id);
+        let same = self.is_current_modal(pid, modal);
         if !same {
             self.form_fields.retain(|k, _| !k.starts_with("modal:"));
             self.active_modal_tag = Some((pid.to_string(), modal.id.clone()));
         }
+        let modal_prefix = format!("modal:{pid}:{}:", modal.id);
+        let was_focused = self
+            .active_form_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with(&modal_prefix));
+        let was_empty = self.active_form_key.is_none()
+            && !self
+                .form_fields
+                .keys()
+                .any(|key| key.starts_with(&modal_prefix));
         let mut first_input = None;
         let mut active_input_still_live = false;
         let mut live_keys = BTreeSet::new();
@@ -926,11 +943,12 @@ impl TextInputBuffers {
             }
         });
         if same {
-            let modal_prefix = format!("modal:{pid}:{}:", modal.id);
             self.form_fields
                 .retain(|k, _| !k.starts_with(&modal_prefix) || live_keys.contains(k));
         }
-        if !same || !active_input_still_live {
+        // An in-place refresh can replace a focused input, but cannot claim
+        // focus after the user blurred it or selected an unrelated field.
+        if !same || was_empty || (was_focused && !active_input_still_live) {
             self.active_form_key = first_input;
             return self.active_form_key.is_some();
         }

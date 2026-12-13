@@ -732,7 +732,6 @@ impl WindowShell {
     ) {
         self.overlays.palette_open = false;
         self.text_inputs.palette_input.clear();
-        self.focus.focus(window);
         self.touch_dock_if_visible(cx);
         self.notify_ui(cx);
 
@@ -823,6 +822,7 @@ impl WindowShell {
                 self.invoke_plugin_command(&plugin_id, &command_id, window, cx);
             }
         }
+        self.reconcile_input_focus(window, cx);
     }
 }
 
@@ -864,7 +864,7 @@ pub(super) fn render_command_palette(
             model_listener(model, |this, _, w, cx| {
                 this.overlays.palette_open = false;
                 this.text_inputs.palette_input.clear();
-                this.focus.focus(w);
+                this.reconcile_input_focus(w, cx);
                 this.touch_dock_if_visible(cx);
                 cx.stop_propagation();
                 this.notify_ui(cx);

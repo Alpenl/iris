@@ -11,7 +11,7 @@ use iris_core::photo::ExifSummary;
 use iris_core::settings::Side;
 
 use super::WindowShell;
-use super::kit::{ellipsis_text, icon_button, panel_header, tip, vstack};
+use super::kit::{Button, ellipsis_text, panel_header, tip, vstack};
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
@@ -384,7 +384,7 @@ pub(super) fn render_info_overlay(
             )
     };
     let info_slot = m.chrome.probes.info_bounds.clone();
-    let close_btn = icon_button("info-close", Icon::Close, false, t)
+    let close_btn = Button::icon("info-close", Icon::Close, t)
         .tooltip(tip(
             loc.pick("关闭详情", "Close Info"),
             m.key_hint("toggle_info"),
@@ -393,8 +393,7 @@ pub(super) fn render_info_overlay(
             this.overlays.info_open = false;
             this.wake_cursor(cx);
             this.notify_ui(cx);
-        }))
-        .into_any_element();
+        }));
     let place_left = panel_on_left(m.settings().directory_side, fullscreen);
     let panel_box = div()
         .id("media-info")

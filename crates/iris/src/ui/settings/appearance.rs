@@ -46,8 +46,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.overlays.appearance_view = view;
-        self.text_inputs.active_form_key = None;
-        self.focus.focus(window);
+        self.blur_modal_form_focus(window, cx);
         self.overlays.reset_settings_scroll();
         self.notify_ui(cx);
     }
@@ -574,8 +573,7 @@ fn custom_fonts_section(
     };
     let enter_apply: FormEnterCallback = Rc::new(|this, w, cx| {
         apply_custom_font_fields(this, cx);
-        this.text_inputs.active_form_key = None;
-        this.focus.focus(w);
+        this.blur_modal_form_focus(w, cx);
         this.notify_ui(cx);
     });
     vstack(8.)

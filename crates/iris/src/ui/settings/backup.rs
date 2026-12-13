@@ -10,16 +10,16 @@ use std::time::Instant;
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, IntoElement, ParentElement, PathPromptOptions,
-    PromptButton, PromptLevel, RenderOnce, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px,
+    PromptButton, PromptLevel, RenderOnce, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_core::backup::{BackupError, BackupSelection, MAX_BACKUP_BYTES, prepare_v011_restore};
 use iris_core::fs_util;
 use iris_core::locale::UiLocale;
 
 use super::super::WindowShell;
+use super::super::kit::copy::CopyButton;
 use super::super::kit::form::{checkbox, chip_button};
-use super::super::kit::{ButtonSize, ButtonVariant, button, hstack, surface_card, vstack};
+use super::super::kit::{Button, ButtonSize, ButtonVariant, hstack, surface_card, vstack};
 use super::super::state::settings_keys;
 use super::super::strings::settings::{self as s_str, backup as s_bk};
 use super::super::views::model_listener;
@@ -81,9 +81,8 @@ impl WindowShell {
             Ok((outcome, plugin_out)) => {
                 self.overlays.recording_shortcut = None;
                 self.overlays.shortcut_conflict = None;
-                if settings_keys::clear_font_drafts(&mut self.text_inputs) {
-                    self.focus.focus(window);
-                }
+                settings_keys::clear_font_drafts(&mut self.text_inputs);
+                self.reconcile_input_focus(window, cx);
                 self.apply_privacy_transition(was_privacy, cx);
                 if !was_privacy && self.settings().privacy_mode {
                     crate::platform::clear_os_recent_documents();
@@ -241,7 +240,7 @@ impl RenderOnce for BackupSection {
         let confirm_import_file = m.is_confirming(CONFIRM_IMPORT_FILE_KEY);
         let confirm_import_clipboard = m.is_confirming(CONFIRM_IMPORT_CLIPBOARD_KEY);
 
-        let import_file_btn = button(
+        let import_file_btn = Button::text(
             "backup-import-file",
             if confirm_import_file {
                 s_str::confirm_again(loc)
@@ -263,7 +262,7 @@ impl RenderOnce for BackupSection {
             this.prompt_import_backup_file(window, cx);
         }));
 
-        let import_clipboard_btn = button(
+        let import_clipboard_btn = Button::text(
             "backup-import-clipboard",
             if confirm_import_clipboard {
                 s_str::confirm_again(loc)
@@ -313,9 +312,9 @@ impl RenderOnce for BackupSection {
                 include_bookmarks,
                 s_bk::include_bookmarks_label(loc),
                 t,
-                model_listener(&model, |this, _, _, cx| {
-                    this.overlays.backup_include_bookmarks =
-                        !this.overlays.backup_include_bookmarks;
+                None,
+                model_listener(&model, |this, &next, _, cx| {
+                    this.overlays.backup_include_bookmarks = next;
                     this.notify_ui(cx);
                 }),
             ))
@@ -330,29 +329,32 @@ impl RenderOnce for BackupSection {
                             })),
                     )
                     .child(import_file_btn)
-                    .child(
-                        chip_button("backup-copy-json", s_bk::copy_bundle_btn(loc), false, t)
-                            .on_click(model_listener(&model, |this, _, _, cx| {
-                                let sel = backup_selection(this.backup_include_bookmarks());
-                                match this
-                                    .app
-                                    .export_profile_bundle_json(env!("CARGO_PKG_VERSION"), sel)
-                                {
-                                    Ok(json) => {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(json));
-                                        let cur = this.ui_locale();
-                                        this.show_toast(s_bk::copied_bundle_toast(cur), cx);
-                                    }
-                                    Err(err) => {
-                                        let cur = this.ui_locale();
-                                        this.show_error_toast(
-                                            s_bk::backup_error_message(cur, &err),
-                                            cx,
-                                        );
-                                    }
+                    .child(CopyButton::new(
+                        "backup-copy-json",
+                        s_bk::copy_bundle_btn(loc),
+                        loc,
+                        t,
+                        &model,
+                        |this, cx| {
+                            let sel = backup_selection(this.backup_include_bookmarks());
+                            match this
+                                .app
+                                .export_profile_bundle_json(env!("CARGO_PKG_VERSION"), sel)
+                            {
+                                Ok(json) => {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(json));
+                                    true
                                 }
-                            })),
-                    )
+                                Err(err) => {
+                                    this.show_error_toast(
+                                        s_bk::backup_error_message(this.ui_locale(), &err),
+                                        cx,
+                                    );
+                                    false
+                                }
+                            }
+                        },
+                    ))
                     .child(import_clipboard_btn),
             )
             .when(confirm_import_file || confirm_import_clipboard, |d| {

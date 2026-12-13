@@ -254,16 +254,18 @@ pub(super) fn render_context_menu(
         .inset_0()
         .on_mouse_down(
             MouseButton::Left,
-            model_listener(model, |this, _, _, cx| {
+            model_listener(model, |this, _, window, cx| {
                 this.dismiss_context_menu(cx);
+                this.reconcile_input_focus(window, cx);
                 cx.stop_propagation();
                 this.notify_ui(cx);
             }),
         )
         .on_mouse_down(
             MouseButton::Right,
-            model_listener(model, |this, _, _, cx| {
+            model_listener(model, |this, _, window, cx| {
                 this.dismiss_context_menu(cx);
+                this.reconcile_input_focus(window, cx);
                 cx.stop_propagation();
                 this.notify_ui(cx);
             }),
@@ -1370,8 +1372,6 @@ impl WindowShell {
                 self.open_command_palette(&OpenCommandPalette, w, cx);
             }
             ContextAction::ToggleDirectory => {
-                self.catalog_ui.hovered_queue_row = None;
-                self.catalog_ui.hovered_recent_row = None;
                 self.toggle_directory_with_kb(false, w, cx);
             }
             ContextAction::ToggleSidebarRowDensity => {
@@ -1520,7 +1520,6 @@ impl WindowShell {
                 let loc = self.ui_locale();
                 if in_queue {
                     self.app.remove_queue_uri(&uri);
-                    self.catalog_ui.hovered_queue_row = None;
                     self.show_queue_update(loc.pick("已从播放队列移除", "Removed from queue"), cx);
                 } else {
                     self.app.push_queue_item(QueueItem::new(uri, title, kind));
@@ -1559,6 +1558,7 @@ impl WindowShell {
                 self.show_toast(loc.pick("已复制到剪贴板", "Copied to clipboard"), cx);
             }
         }
+        self.reconcile_input_focus(w, cx);
     }
 }
 

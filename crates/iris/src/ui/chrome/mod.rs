@@ -236,6 +236,8 @@ pub(super) struct LayoutProbes {
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) retry_settings: Rc<Cell<Option<Bounds<Pixels>>>>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) add_source: Rc<Cell<Option<Bounds<Pixels>>>>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) photo_sort: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) vol_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) dock_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -284,6 +286,7 @@ impl LayoutProbes {
             self.directory_covers.borrow_mut().clear();
             self.photo_buttons.borrow_mut().clear();
             self.retry_settings.set(None);
+            self.add_source.set(None);
             self.photo_sort.set(None);
             self.toolbar_buttons.borrow_mut().clear();
             self.toolbar_overflow_buttons.borrow_mut().clear();
@@ -377,10 +380,12 @@ impl FeedbackState {
             .or_else(|| self.osd.clone().map(|msg| (msg, false, false)))
     }
 
+    #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(in crate::ui) fn toast(&self) -> Option<&SharedString> {
         self.toast.as_ref()
     }
 
+    #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(in crate::ui) fn osd(&self) -> Option<&SharedString> {
         self.osd.as_ref()
     }
@@ -393,6 +398,7 @@ pub(in crate::ui) struct RenderThrottleState {
     last_render_cache_px: i32,
     last_cache_tick: Instant,
     last_bar_tick: Instant,
+    #[cfg(any(debug_assertions, feature = "devtools", test))]
     render_count: Cell<u64>,
     still_scheduled: Cell<bool>,
     /// Last GPUI scene's generation and whether it left the media surface exposed.
@@ -411,6 +417,7 @@ impl RenderThrottleState {
             last_render_cache_px: -1,
             last_cache_tick: now,
             last_bar_tick: now,
+            #[cfg(any(debug_assertions, feature = "devtools", test))]
             render_count: Cell::new(0),
             still_scheduled: Cell::new(false),
             #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -434,10 +441,12 @@ impl RenderThrottleState {
     pub(in crate::ui) fn record_render(&self) {
         #[cfg(any(debug_assertions, feature = "devtools"))]
         self.viewport_scene.set(None);
+        #[cfg(any(debug_assertions, feature = "devtools", test))]
         self.render_count
             .set(self.render_count.get().saturating_add(1));
     }
 
+    #[cfg(any(debug_assertions, feature = "devtools", test))]
     pub(in crate::ui) fn render_count(&self) -> u64 {
         self.render_count.get()
     }

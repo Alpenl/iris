@@ -175,6 +175,8 @@ python3 -B scripts/dev.py report --require-matrix
 
 安装 FFmpeg 后给 `test photo --desktop` 加 `--mixed-media`，也可以与 `--matrix` 合用。用 `report --require-photo` 要求 `mode` 这组通过。
 
+[`test-photo-mode.py`](../scripts/test-photo-mode.py) 在原图适应窗口时用 `=` 和 `-` 逐步缩放。该试片的 mpv `video-zoom` 上限为 6，下限为 −4，单位为以 2 为底的对数。到界后再点同向按钮或按键应保持原值。反向点击一步应回退 0.25，等控件重绘后再点回边界，最后恢复居中适应窗口。
+
 脚本使用独立配置和临时图册，连续发出 `4` 和 `→`，等下一张打开后再查原图的评分。回到原图清除评分，原有色标和时间标记都要保留。用另一个隐私配置重新打开同一张照片，对照详情面板高度，确认评分被拒绝且标记文件逐字节不变。另测缩略图条、菜单、窗口大小、混合媒体翻页和幻灯片。
 
 图册里有三张尺寸相同、四角色块排列不同的 3600 × 2400 图片。脚本核对首次显示、评分翻页、返回原图、幻灯片停止后连按 `→ → ←` 的实际窗口截图。报告保留每帧左上、右上、左下、右下的 RGB 读数，复核时会拒绝黑屏、错位和上一帧残影。截图只在临时配置目录中使用。
@@ -239,6 +241,21 @@ python3 -B scripts/plugin-ui-harness.py --bin target/release/iris
 
 - `ui_json` 分别记录 `window_frame`、`dock_style`、`shell.titlebar_mode` 与 `shell.titlebar_visible`。`bounds` 提供 `presets`、`frame_toggle`、`settings`、`sidebar_toggle` 等实际绘制坐标。检查可见时四个按钮都在窗口内且互不重叠，隐藏时锚点全部清空。`dock_visible` 与 `bounds.dock` 应一致。
 - 在 `1440×900`、`960×640`、`560×320` 下遍历 6 套内置主题和 5 套示例主题，每套覆盖两种窗口和三种控制栏。另查空态、`slate-minimal` 的透明线与悬浮顶栏、插件工具栏、危险色、`ResetAppearance` 前后的截图与叠层，以及隐藏插件侧栏后 2 秒内的重绘增量。
+
+### 控件交互回归
+
+按[打开控件预览](DEVELOPMENT.md#打开控件预览)构建同一版本，在可见桌面依次运行。每条命令自行启动隔离实例，无需预先打开预览。Windows 使用 `target/debug/iris.exe`。
+
+```bash
+python3 -B scripts/test-controls.py --bin target/debug/iris --output-report target/controls.json
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --inline-focus
+```
+
+- [控件脚本](../scripts/test-controls.py)驱动[四页样例](UI-CONTROLS.md#隔离预览)，按实际控件边界点击，用 GPUI 按下和松开事件检验 Enter 与空格。核对监听次数、焦点、禁用与忙碌、表单冒泡、菜单切换、复制反馈续期和重置。等待渲染就绪后再读取几何与状态。`--output-report` 可省略。
+- 表单页组合深浅两种主题、四档尺寸、中英文和 960 × 660、480 × 660 两种窗口，共 32 组。检查长标签换行、两端点击和样例值保留。其余三页另查两个窗口下的英文 XL 布局。照片的真实缩放边界见[混合媒体与幻灯片](#混合媒体与幻灯片)。
+- [输入焦点专项](../scripts/test-window-interactions.py)的 `--inline-focus` 需要附带官方 WebDAV 插件。用临时配置打开添加来源表单，在右键菜单打开时单击另一个可见字段。刷新和继续输入后，按控件几何验证焦点仍在新字段。另查 Esc、菜单外点击和下层按钮隔离。该项不读取字段正文，不提交表单，也不连接远端服务。
+
+这两项是按需运行的实窗回归，不依赖桌面截图。预览中的复制只模拟结果。记录各平台的实际运行情况，编译或无头单测不能证明窗口命中、焦点和输入法行为。
 
 ### 无边框窗口、键盘、工具栏和跨窗口预览
 

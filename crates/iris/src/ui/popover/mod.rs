@@ -773,6 +773,7 @@ pub(super) fn render_popover(
 
     let mut base = div()
         .id("popover")
+        .occlude()
         .absolute()
         .w(px(pop_w))
         .max_h(px(max_h))
@@ -847,6 +848,7 @@ pub(super) fn render_popover(
             MouseButton::Left,
             model_listener(model, |this, _, window, cx| {
                 this.dismiss_popover(cx);
+                this.reconcile_input_focus(window, cx);
                 this.reconcile_dock_hover(window, cx);
                 cx.stop_propagation();
                 this.notify_ui(cx);
@@ -856,6 +858,7 @@ pub(super) fn render_popover(
             MouseButton::Right,
             model_listener(model, |this, _, window, cx| {
                 this.dismiss_popover(cx);
+                this.reconcile_input_focus(window, cx);
                 this.reconcile_dock_hover(window, cx);
                 cx.stop_propagation();
                 this.notify_ui(cx);
@@ -1081,6 +1084,7 @@ impl WindowShell {
                 self.open_presets_settings(window, cx);
             }
         }
+        self.reconcile_input_focus(window, cx);
     }
 
     pub(in crate::ui) fn handle_popover_key(

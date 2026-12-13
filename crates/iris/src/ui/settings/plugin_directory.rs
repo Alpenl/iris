@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 
 use gpui::{
-    AnyElement, App, Entity, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, App, Entity, FontWeight, IntoElement, ParentElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
 };
 use iris_app::{RegistryEntry, RegistryKind};
 use iris_core::locale::UiLocale;
@@ -65,10 +65,12 @@ pub(super) fn render_capability_audit(
                             entry.enabled && !entry.official,
                             t,
                         )
-                        .on_click(model_listener(model, move |this, _, w, cx| {
-                            this.open_plugin_detail(&pid, w, cx);
-                        }))
-                        .into_any_element()
+                        .on_click(model_listener(
+                            model,
+                            move |this, _, w, cx| {
+                                this.open_plugin_detail(&pid, w, cx);
+                            },
+                        ))
                     })
                     .collect()
             };
@@ -205,7 +207,11 @@ pub(super) fn render_plugin_directory(
                 t,
             )
             .flex_none()
+            .busy_with_tip(loading, s_ws::plugin_dir_refresh_btn(loc, true))
             .on_click(model_listener(model, |this, _, _, cx| {
+                if this.plugins().plugin_directory().loading {
+                    return;
+                }
                 let wid = this.window_id;
                 super::super::window_manager::WindowManager::set_plugin_updater_target(wid, cx);
                 let _ = this.app.refresh_plugin_directory();
@@ -341,48 +347,49 @@ pub(super) fn render_plugin_directory(
             .on_click(model_listener(model, move |this, _, w, cx| {
                 this.open_plugin_detail(&entry_id, w, cx);
             }))
-            .into_any_element()
         } else if !compatible {
             let req = min_ver.as_deref().unwrap_or("?");
             badge_pill(s_ws::plugin_dir_requires_version(loc, req), false, t, cx).into_any_element()
         } else if let Some(api_badge) = api_incompat_badge {
             danger_pill(api_badge, t, cx).into_any_element()
-        } else if entry_installing {
-            chip_button(
-                ("plugin-dir-install", ix),
-                s_ws::plugin_dir_fetching_btn(loc),
-                false,
-                t,
-            )
-            .opacity(0.6)
-            .cursor_default()
-            .into_any_element()
         } else {
-            let btn_label = if source_migration {
+            let btn_label = if entry_installing {
+                s_ws::plugin_dir_fetching_btn(loc)
+            } else if source_migration {
                 s_ws::plugin_dir_switch_source_btn(loc)
             } else {
                 s_ws::plugin_dir_install_btn(loc)
             };
-            chip_button(("plugin-dir-install", ix), btn_label, !gh_installing, t)
-                .on_click(model_listener(model, move |this, _, w, cx| {
-                    let wid = this.window_id;
-                    super::super::window_manager::WindowManager::set_plugin_updater_target(wid, cx);
-                    match this
-                        .app
-                        .install_registry_entry(&entry_id, env!("CARGO_PKG_VERSION"))
-                    {
-                        Ok(out) => {
-                            this.apply_plugin_outcome(out, Some(w), cx);
-                            cx.defer(move |cx| {
-                                super::super::window_manager::WindowManager::broadcast_github_mirror(
-                                    wid, cx,
-                                );
-                            });
-                        }
-                        Err(err) => this.show_error_toast(err, cx),
+            // Different packages can queue. Only the matching package is busy.
+            let spec = entry.github_spec.clone();
+            chip_button(
+                ("plugin-dir-install", ix),
+                btn_label,
+                !gh_installing && !entry_installing,
+                t,
+            )
+            .busy_with_tip(entry_installing, s_ws::plugin_dir_fetching_btn(loc))
+            .on_click(model_listener(model, move |this, _, w, cx| {
+                if this.plugins().is_github_spec_installing(&spec) {
+                    return;
+                }
+                let wid = this.window_id;
+                super::super::window_manager::WindowManager::set_plugin_updater_target(wid, cx);
+                match this
+                    .app
+                    .install_registry_entry(&entry_id, env!("CARGO_PKG_VERSION"))
+                {
+                    Ok(out) => {
+                        this.apply_plugin_outcome(out, Some(w), cx);
+                        cx.defer(move |cx| {
+                            super::super::window_manager::WindowManager::broadcast_github_mirror(
+                                wid, cx,
+                            );
+                        });
                     }
-                }))
-                .into_any_element()
+                    Err(err) => this.show_error_toast(err, cx),
+                }
+            }))
         };
 
         vstack(6.)

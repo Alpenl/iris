@@ -64,6 +64,10 @@ crates/
 - `crates/iris/src/platform/{mod.rs,macos/{mod,imageio}.rs,windows.rs}`：按 OS 拆分的原生系统桥接——自实现窗口拖动、窗口置顶、播放期防休眠 `SleepPreventer`、双指捏合缩放 `PinchMonitor`（macOS 触控板 `NSEvent` / Windows `WM_GESTURE` `GID_ZOOM` 安全子类化）、媒体键与系统播放中心桥接 `MediaKeyBridge`（macOS `MediaPlayer.framework` / Windows WinRT `SystemMediaTransportControls`，Windows 统一使用 `windows 0.61` 绑定）、默认截图目录与照片内存缩略图解码 `decode_thumbnail`。
 - `crates/iris/src/debug.rs`：调试控制管道（`IRIS_CONTROL`），见第 8 节。
 
+### 控件与窗口状态
+
+业务值由模型持有。`WindowShell` 通过 `OverlayState` 协调菜单和对话框，通过 `TextInputHub` 管理输入焦点与草稿。行悬停和复制反馈随 GPUI 元素的生命周期结束。[界面控件开发规范](UI-CONTROLS.md)说明事件归属、稳定 ID、焦点归还和隔离预览。
+
 ### 一次设置修改从哪里生效
 
 1. `WorkbenchController.settings` 是本窗当前值，`PresetRuntime` 保存个人基线、预设覆盖和 `settings.conf` 的写入状态。用户编辑某个预设字段时，只有实际修改的字段脱离预设。重试保存、关窗和备份导出都从个人基线出发。

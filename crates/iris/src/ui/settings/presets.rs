@@ -4,15 +4,15 @@
 
 use crate::ui::kit::IconSize;
 use gpui::{
-    AnyElement, App, Entity, FontWeight, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    AnyElement, App, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled, div,
+    prelude::FluentBuilder, px,
 };
 use iris_core::preset::{PresetOrigin, WorkspacePreset};
 
 use super::super::WindowShell;
 use super::super::kit::form::chip_button;
 use super::super::kit::{
-    ButtonSize, ButtonVariant, badge_pill, button, hbetween, hstack, section_label, surface_card,
+    Button, ButtonSize, ButtonVariant, badge_pill, hbetween, hstack, section_label, surface_card,
     vstack,
 };
 use super::super::popover::presets::render_preset_icon;
@@ -63,7 +63,7 @@ fn render_active_card(
         );
     }
     actions = actions.child(
-        button(
+        Button::text(
             "preset-save-current",
             p_str::save_current_btn(loc),
             ButtonVariant::Primary,
@@ -184,7 +184,7 @@ fn render_preset_card(
         let del_id = id.clone();
         let del_key = format!("delete-preset:{id}");
         actions = actions.child(
-            button(
+            Button::text(
                 SharedString::from(format!("preset-delete-{card_ix}")),
                 if confirming_delete {
                     s_str::confirm_again(loc)

@@ -191,8 +191,18 @@ fn render_save_warning(
                 s_str::retry_settings_save(loc),
                 false,
                 safe,
-            )
-            .on_click(model_listener(model, |this, _, _, cx| {
+            );
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            let button = {
+                let slot = m.chrome.probes.retry_settings.clone();
+                button.relative().child(
+                    gpui::canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {})
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                )
+            };
+            d.child(button.on_click(model_listener(model, |this, _, _, cx| {
                 if !this.app.workbench().settings_save_pending() {
                     return;
                 }
@@ -209,18 +219,7 @@ fn render_save_warning(
                     this.show_error_toast(s_str::settings_not_saved(loc), cx);
                 }
                 this.notify_ui(cx);
-            }));
-            #[cfg(any(debug_assertions, feature = "devtools"))]
-            let button = {
-                let slot = m.chrome.probes.retry_settings.clone();
-                button.relative().child(
-                    gpui::canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {})
-                        .absolute()
-                        .inset_0()
-                        .size_full(),
-                )
-            };
-            d.child(button)
+            })))
         })
         .when_some(cfg_dir, |d, dir| {
             d.child(
@@ -354,12 +353,15 @@ impl WindowShell {
     pub(in crate::ui) fn open_settings_tab(
         &mut self,
         tab: Option<SettingsTab>,
-        window: Option<&mut Window>,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.cancel_inline_plugin_form(window, cx);
+        self.cancel_inline_plugin_form(window.as_deref_mut(), cx);
         self.clear_settings_transient_fields();
         self.overlays.open_settings(tab);
+        if let Some(window) = window {
+            self.reconcile_input_focus(window, cx);
+        }
     }
 
     pub(in crate::ui) fn toggle_settings_panel(
@@ -396,7 +398,7 @@ impl WindowShell {
         self.overlays.settings_search_index = None;
         self.overlays.settings_tab_kb_focused = kb_focused;
         self.overlays.reset_settings_scroll();
-        self.focus.focus(window);
+        self.reconcile_input_focus(window, cx);
         if tab == SettingsTab::General {
             self.overlays.file_association_status =
                 Some(crate::platform::file_association_status());
@@ -431,7 +433,7 @@ impl WindowShell {
         self.overlays.settings_tab_kb_focused = kb_focused;
         self.overlays.reset_settings_scroll();
         if let Some(w) = window {
-            self.focus.focus(w);
+            self.reconcile_input_focus(w, cx);
         }
         if tab == SettingsTab::General {
             self.overlays.file_association_status =
@@ -598,9 +600,7 @@ pub(in crate::ui) fn render_settings(
                     secret: false,
                     on_enter: Some(Rc::new(|this, w, cx| {
                         if !this.activate_settings_search_hit(w, cx) {
-                            this.text_inputs.active_form_key = None;
-                            this.focus.focus(w);
-                            this.notify_ui(cx);
+                            this.blur_modal_form_focus(w, cx);
                         }
                     })),
                 },
@@ -741,7 +741,7 @@ pub(in crate::ui) fn render_settings(
 
     let cancel_cb: ModalCallback<WindowShell> = Rc::new(|this, w, cx| {
         this.close_settings_panel();
-        this.focus.focus(w);
+        this.reconcile_input_focus(w, cx);
         this.wake_cursor(cx);
         this.notify_ui(cx);
     });

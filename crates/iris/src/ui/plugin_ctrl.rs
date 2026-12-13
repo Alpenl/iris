@@ -179,7 +179,7 @@ impl WindowShell {
             }
             dirty = true;
         }
-        if self.has_host_consent() || self.plugins().active_modal().is_some() {
+        if self.has_host_consent() || self.has_floating_plugin_modal() {
             self.overlays.close_app_menu();
         }
         let clear_slider_drag = should_clear_slider_drag(
@@ -507,7 +507,12 @@ impl WindowShell {
 
         let needs_modal_sync = self.plugins().modal().focus_pending() || d.consent_changed;
         // A deferred modal dismissal may be consumed by a later, unrelated poll.
-        let needs_focus_reconcile = needs_modal_sync || d.modal_changed || d.close_overlays;
+        let needs_focus_reconcile = self.chrome.pending_focus_reconcile
+            || needs_modal_sync
+            || d.modal_changed
+            || d.close_overlays
+            || (outcome.dirty_slots.sidebar && sidebar_plugins_visible)
+            || d.stream_meta_cleared;
         if let Some(window) = window {
             self.chrome.pending_focus_reconcile = false;
             if needs_modal_sync {
@@ -564,16 +569,28 @@ impl WindowShell {
     pub(super) fn sync_plugin_modal_focus(&mut self, window: &mut Window) {
         if self.has_host_consent() {
             self.overlays.close_app_menu();
-            self.text_inputs.active_form_key = None;
-            if !self.focus.is_focused(window) {
-                self.focus.focus(window);
+            if !self.text_inputs.overlay_focus.is_focused(window) {
+                self.begin_overlay_focus(window);
             }
             return;
         }
         if !self.app.take_plugin_modal_focus_pending() {
             return;
         }
+        let refreshing = self
+            .app
+            .plugins()
+            .active_modal()
+            .is_some_and(|(pid, modal)| self.text_inputs.is_current_modal(pid, modal));
         let focus_field = match self.app.plugins().active_modal() {
+            Some(_) if refreshing => {
+                // Refreshing an existing inline form must not close a newer menu
+                // or promote the sidebar's first field over the current input.
+                if !self.text_inputs.form_focus.is_focused(window) {
+                    self.text_inputs.active_form_key = None;
+                }
+                None
+            }
             Some((pid, _)) if self.is_inline_form_expecting(pid) => {
                 self.overlays.close_menus();
                 self.overlays.close_settings();
@@ -590,6 +607,7 @@ impl WindowShell {
                     .and_then(|f| f.focus_field.take())
             }
             Some(_) => {
+                self.begin_overlay_focus(window);
                 self.overlays.close_all();
                 None
             }
@@ -616,16 +634,18 @@ impl WindowShell {
                 focus_input = true;
             }
         }
-        let current_modal_input = self
-            .text_inputs
-            .active_form_key
-            .as_deref()
-            .is_some_and(|key| key.starts_with("modal:"))
-            && self.text_inputs.form_focus.is_focused(window);
-        if focus_input {
+        let owns_focus = self.text_inputs.form_focus.is_focused(window)
+            || (self.has_floating_plugin_modal()
+                && self.text_inputs.overlay_focus.is_focused(window));
+        if focus_input
+            && (!refreshing || owns_focus)
+            && self
+                .text_inputs
+                .active_form_key
+                .as_deref()
+                .is_some_and(|key| self.is_form_key_visible(key))
+        {
             self.text_inputs.form_focus.focus(window);
-        } else if !current_modal_input {
-            self.focus.focus(window);
         }
     }
 

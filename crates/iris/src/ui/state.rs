@@ -202,6 +202,21 @@ pub(crate) enum BuiltinDialog {
     },
 }
 
+impl BuiltinDialog {
+    pub(super) fn has_input(&self, key: &str) -> bool {
+        match self {
+            Self::OpenUrl => key == "url",
+            Self::JumpToTime => key == "jump_time",
+            Self::EditTimeMarker { .. } => key == "marker_label",
+            Self::InstallGithubPlugin => key == "github_plugin_spec",
+            Self::SavePreset { .. } | Self::EditPreset { .. } => {
+                matches!(key, "preset_name" | "preset_desc")
+            }
+            Self::ConfirmUninstallPlugin { .. } => false,
+        }
+    }
+}
+
 /// Deterministic single-step outcome of pressing `Esc` across the entire window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EscapeStep {
@@ -275,8 +290,6 @@ pub(in crate::ui) struct CatalogUiState {
     pub(in crate::ui) source_tab_dropdown_open: bool,
     pub(in crate::ui) auto_load_more_key: Option<AutoLoadMoreKey>,
     pub(in crate::ui) queue_scroll: UniformListScrollHandle,
-    pub(in crate::ui) hovered_queue_row: Option<usize>,
-    pub(in crate::ui) hovered_recent_row: Option<usize>,
     pub(in crate::ui) recent_history_collapsed: bool,
     /// Last 浏览 view the user picked; any catalog navigation since
     /// (`browse_page_gen` ≠ `dir_generation`) shows the location instead.
@@ -326,6 +339,7 @@ pub(super) struct ShortcutConflictInfo {
 
 /// Manages mutually exclusive modals, popovers, command palette, and shortcut recorder.
 pub(super) struct OverlayState {
+    pub(super) focus: super::focus::OverlayFocus,
     pub(super) dir_popup: DirectoryPopup,
     pub(super) settings_open: bool,
     pub(super) settings_tab: SettingsTab,
@@ -362,6 +376,7 @@ pub(super) struct OverlayState {
 impl Default for OverlayState {
     fn default() -> Self {
         Self {
+            focus: Default::default(),
             dir_popup: DirectoryPopup::Hidden,
             settings_open: false,
             settings_tab: SettingsTab::General,
@@ -616,6 +631,21 @@ impl OverlayState {
         self.dialog = Some(dialog);
     }
 
+    pub(super) fn close_dialog(&mut self, buffers: &mut TextInputBuffers) -> bool {
+        let Some(dialog) = self.dialog.take() else {
+            return false;
+        };
+        self.dialog_error = None;
+        if buffers
+            .active_form_key
+            .as_deref()
+            .is_some_and(|key| dialog.has_input(key))
+        {
+            buffers.active_form_key = None;
+        }
+        true
+    }
+
     /// Peels exactly one top-most UI layer on `Esc` without skipping levels.
     pub(super) fn dismiss_next_escape(
         &mut self,
@@ -629,9 +659,7 @@ impl OverlayState {
         } else if plugin_modal == PluginModalLayer::Floating {
             buffers.clear_modal_fields();
             EscapeStep::CancelPluginModal
-        } else if self.dialog.take().is_some() {
-            self.dialog_error = None;
-            buffers.active_form_key = None;
+        } else if self.close_dialog(buffers) {
             EscapeStep::CloseBuiltinDialog
         } else if self.palette_open {
             self.palette_open = false;
@@ -1174,10 +1202,31 @@ pub(in crate::ui) fn preview_frame_to_render_image(
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_THUMB_CONCURRENT, OverlayState, ThumbCache, VideoPreviewUiState};
+    use super::{
+        BuiltinDialog, MAX_THUMB_CONCURRENT, OverlayState, TextInputBuffers, ThumbCache,
+        VideoPreviewUiState,
+    };
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn closing_a_dialog_only_releases_its_own_active_field() {
+        let mut overlays = OverlayState::default();
+        let mut buffers = TextInputBuffers::default();
+        overlays.open_dialog(BuiltinDialog::OpenUrl);
+        overlays.dialog_error = Some("invalid".into());
+        buffers.active_form_key = Some("url".into());
+        assert!(overlays.close_dialog(&mut buffers));
+        assert!(overlays.dialog_error.is_none());
+        assert!(buffers.active_form_key.is_none());
+        assert!(!overlays.close_dialog(&mut buffers));
+
+        overlays.open_dialog(BuiltinDialog::JumpToTime);
+        buffers.active_form_key = Some("sb:plugin:query".into());
+        assert!(overlays.close_dialog(&mut buffers));
+        assert_eq!(buffers.active_form_key.as_deref(), Some("sb:plugin:query"));
+    }
 
     #[test]
     fn preview_retirement_is_once_per_window_and_waits_for_all_cache_owners() {
