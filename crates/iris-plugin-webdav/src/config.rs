@@ -11,7 +11,17 @@ use iris_plugin_sdk::{
     ops, ui,
 };
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+
+pub(super) fn is_credential_key(key: &str) -> bool {
+    let Some(hex) = key.strip_prefix("cred.") else {
+        return false;
+    };
+    !hex.is_empty()
+        && is_valid_id(key)
+        && key.len() <= 128
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
 pub(super) fn decode_servers(raw: Option<&str>) -> Result<Vec<WebDavConnection>, ErrorCode> {
     let servers: Vec<WebDavConnection> = raw
@@ -30,32 +40,23 @@ pub(super) fn decode_servers(raw: Option<&str>) -> Result<Vec<WebDavConnection>,
                 || c.endpoint.len() > 4096
                 || c.base_path.len() > 4096
                 || c.root_segments().is_err()
-                || c.credential_key
-                    .as_ref()
-                    .is_some_and(|s| !is_valid_id(s) || s.len() > 128)
+                || match (&c.auth, c.credential_key.as_deref()) {
+                    (WebDavAuth::None, None) => false,
+                    (WebDavAuth::None, Some(_)) => true,
+                    (_, Some(key)) => !is_credential_key(key),
+                    (_, None) => true,
+                }
         })
     {
         return Err(ErrorCode::InvalidArgument);
     }
     Ok(servers)
 }
-pub(super) fn secret_key(conn: &WebDavConnection) -> String {
-    conn.credential_key
-        .clone()
-        .unwrap_or_else(|| legacy_secret_key(&conn.id))
-}
-pub(super) fn legacy_secret_key(id: &str) -> String {
-    let direct = format!("secret.{id}");
-    if is_valid_id(&direct) {
-        return direct;
-    }
-    let mut hi: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut lo: u64 = 0x8422_2325_cbf2_9ce4;
-    for &byte in id.as_bytes() {
-        hi = (hi ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
-        lo = (lo.rotate_left(5) ^ u64::from(byte)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    }
-    format!("secret.h{hi:016x}{lo:016x}")
+pub(super) fn secret_key(conn: &WebDavConnection) -> Option<&str> {
+    (conn.auth != WebDavAuth::None)
+        .then_some(conn.credential_key.as_deref())
+        .flatten()
+        .filter(|key| is_credential_key(key))
 }
 fn write_state(servers: &[WebDavConnection], host: &mut impl Host) -> Result<Id, ErrorCode> {
     let raw = serde_json::to_string(servers).map_err(|_| ErrorCode::Internal)?;
@@ -88,32 +89,6 @@ impl Transaction {
     }
 }
 impl WebDav {
-    pub(super) fn save_config(
-        &mut self,
-        window: Id,
-        state: &mut WindowState,
-        modal: &str,
-        values: &BTreeMap<String, String>,
-        host: &mut impl Host,
-    ) -> Vec<HostCommand> {
-        if !self.loaded {
-            let _ = self.reload(Some(window), host);
-            return modal::toast("WebDAV 的设置还在读取。稍等几秒再试。");
-        }
-        if self.config_owner.is_some() {
-            return modal::toast("另一个位置的设置正在保存。等它保存完再试。");
-        }
-        let validated = match modal::validate_modal_submit(
-            &self.servers,
-            modal,
-            state.editing.as_deref(),
-            values,
-        ) {
-            Ok(value) => value,
-            Err(e) => return modal::toast(e),
-        };
-        self.commit_validated_config(window, state, modal, validated, None, false, host)
-    }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn commit_validated_config(
         &mut self,
@@ -149,14 +124,15 @@ impl WebDav {
             if validated.secret.is_none()
                 && validated.conn.auth != WebDavAuth::None
                 && (old.auth != validated.conn.auth
-                    || Some(secret_key(old)) != validated.conn.credential_key)
+                    || secret_key(old).is_none()
+                    || secret_key(old) != validated.conn.credential_key.as_deref())
             {
                 return modal::toast("这个位置的凭据刚在另一个窗口改过。请重新打开编辑后再保存。");
             }
         }
         let saved_id = validated.conn.id.clone();
         let old = servers.iter().find(|c| c.id == validated.conn.id);
-        let old_key = old.filter(|c| c.auth != WebDavAuth::None).map(secret_key);
+        let old_key = old.and_then(secret_key).map(str::to_owned);
         let mut new_key = None;
         if validated.secret.is_some() {
             let mut entropy = [0; 16];
@@ -242,7 +218,7 @@ impl WebDav {
                 win.editing = None;
             }
         }
-        let old_key = (conn.auth != WebDavAuth::None).then(|| secret_key(conn));
+        let old_key = secret_key(conn).map(str::to_owned);
         let servers: Vec<_> = self
             .servers
             .iter()

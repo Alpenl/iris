@@ -2,11 +2,11 @@
   "id": "example.daylight-studio",
   "name": "晴日工作室",
   "version": "0.1.0",
-  "api_version": "0.0.1",
+  "api_version": "0.0.2",
   "protocol": 2,
   "abi": 2,
   "author": "Iris Examples",
-  "description": "纯声明式浅色视觉主题、标准停靠风格建议与细线安全静态 SVG 图标包示例，不执行 Guest 代码。",
+  "description": "纯声明式浅色视觉主题与细线安全静态 SVG 图标包示例，不执行 Guest 代码。",
   "entry": null,
   "permissions": [
     "ui_theme"
@@ -41,8 +41,6 @@
     "dock_height": 44.0,
     "row_height": 28.0,
     "corner_radius": 8.0,
-    "density": "standard",
-    "preferred_chrome_style": "standard",
     "icons": {
       "play": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><polygon points=\"7 5 19 12 7 19 7 5\"/></svg>",
       "pause": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><line x1=\"8.5\" y1=\"5\" x2=\"8.5\" y2=\"19\"/><line x1=\"15.5\" y1=\"5\" x2=\"15.5\" y2=\"19\"/></svg>",

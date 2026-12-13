@@ -136,12 +136,11 @@ impl ProbeJob {
         }
         self.grant = grant;
         if self.validated.conn.auth != WebDavAuth::None && self.validated.secret.is_none() {
+            let key = config::secret_key(&self.validated.conn)
+                .ok_or(ErrorCode::AuthFailed)?
+                .to_owned();
             self.phase = Phase::Secret;
-            ops::secret_read(
-                host,
-                CredentialBucket::Plugin,
-                config::secret_key(&self.validated.conn),
-            )
+            ops::secret_read(host, CredentialBucket::Plugin, key)
         } else {
             let secret = self.validated.secret.clone();
             self.start_propfind(secret.as_deref(), host)
@@ -253,6 +252,13 @@ impl ProbeJob {
                                 .into(),
                         ));
                     }
+                    if status == 405 {
+                        host.close(self.handle.take().unwrap());
+                        return Ok(Progress::Failed(
+                            "服务器不支持 WebDAV 目录读取（HTTP 405）。请检查地址是不是完整的 WebDAV 路径。"
+                                .into(),
+                        ));
+                    }
                     return Err(ErrorCode::IoError);
                 }
                 if url::Url::parse(&url).map_err(|_| ErrorCode::InvalidArgument)? != self.url {
@@ -296,6 +302,6 @@ impl ProbeJob {
     }
 }
 
-pub(super) fn error_message(code: ErrorCode) -> &'static str {
-    browse::failure_message(code)
+pub(super) fn error_message(code: ErrorCode, auth: Option<&WebDavAuth>) -> &'static str {
+    browse::failure_message_for_auth(code, auth)
 }

@@ -1,5 +1,5 @@
 //! Per-window session timer, telemetry inspector & optional vector HUD overlay:
-//! zero network or persistence capability. Demonstrates `Init::has_feature`,
+//! zero network or persistence capability. Demonstrates `Init::has_capability`,
 //! opt-in `subscribe_events` (`WorkspaceChanged`, `MediaClosed`, `MediaEnded`,
 //! `Seeked`), `settings_command_id`, `SetPaused`, `ShowOsd`, `CopyToClipboard`,
 //! additive `Widget::{Row, Badge}`, `OverlayNode::{Circle, Polyline}`, and
@@ -122,12 +122,11 @@ impl WindowState {
             self.workspace.as_ref(),
             self.hud_enabled,
             self.hud_preset_active,
-            init,
         )
         .into_command();
         let mut cmds = vec![badge, sidebar];
-        if include_overlay && (init.protocol == 0 || init.has_capability(Capability::UiOverlay)) {
-            cmds.push(build_overlay(self, init));
+        if include_overlay && init.has_capability(Capability::UiOverlay) {
+            cmds.push(build_overlay(self));
         }
         cmds
     }
@@ -276,7 +275,7 @@ fn handle_window_event(
             }
             handle_action(state, &id, init)
         }
-        HostEvent::ModalSubmit { id, values } if id == SETTINGS_MODAL_ID => {
+        HostEvent::ModalSubmit { id, values, .. } if id == SETTINGS_MODAL_ID => {
             let next_hud = values.get("hud_enabled").map(String::as_str) == Some("true");
             let next_osd = values.get("osd_feedback").map(String::as_str) == Some("true");
             let hud_changed = next_hud != state.hud_enabled;
@@ -284,7 +283,6 @@ fn handle_window_event(
             state.osd_feedback = next_osd;
             let mut cmds = vec![close_modal(Some(SETTINGS_MODAL_ID.into()))];
             cmds.push(feedback_command(
-                init,
                 state.osd_feedback,
                 if state.hud_enabled {
                     "已应用设置（矢量 HUD 开启）"
@@ -310,9 +308,9 @@ fn handle_window_event(
     }
 }
 
-fn feedback_command(init: &Init, prefer_osd: bool, message: impl Into<String>) -> HostCommand {
+fn feedback_command(prefer_osd: bool, message: impl Into<String>) -> HostCommand {
     let msg = message.into();
-    if prefer_osd && init.has_feature("playback_v2") {
+    if prefer_osd {
         playback::show_osd(msg)
     } else {
         toast(msg)
@@ -332,20 +330,15 @@ fn handle_action(
             state.last_tick_ms = None;
             state.pace_samples.clear();
             cmds.push(toast("已重置当前窗口观影计时"));
-            if state.osd_feedback && init.has_feature("playback_v2") {
+            if state.osd_feedback {
                 cmds.push(playback::show_osd("观影计时已归零"));
             }
         }
         "pause_toggle" => {
             let currently_paused = state.snapshot.as_ref().is_some_and(|s| s.paused);
             let target_paused = !currently_paused;
-            if init.has_feature("playback_v2") {
-                cmds.push(playback::set_paused(target_paused));
-            } else {
-                cmds.push(playback::toggle_playback());
-            }
+            cmds.push(playback::set_paused(target_paused));
             cmds.push(feedback_command(
-                init,
                 state.osd_feedback,
                 if target_paused {
                     "已暂停播放"
@@ -356,19 +349,11 @@ fn handle_action(
         }
         "speed_1x" => {
             cmds.push(playback::set_speed(1.0));
-            cmds.push(feedback_command(
-                init,
-                state.osd_feedback,
-                "倍速已重置为 1.0x",
-            ));
+            cmds.push(feedback_command(state.osd_feedback, "倍速已重置为 1.0x"));
         }
         "speed_1_5x" => {
             cmds.push(playback::set_speed(1.5));
-            cmds.push(feedback_command(
-                init,
-                state.osd_feedback,
-                "倍速已切换为 1.5x",
-            ));
+            cmds.push(feedback_command(state.osd_feedback, "倍速已切换为 1.5x"));
         }
         "toggle_subs" => {
             cmds.push(HostCommand::ToggleSubtitles);
@@ -377,7 +362,6 @@ fn handle_action(
             if let Some((start, end)) = compute_ab_window(state.snapshot.as_ref()) {
                 cmds.push(HostCommand::SetAbLoop { start, end });
                 cmds.push(feedback_command(
-                    init,
                     state.osd_feedback,
                     format!(
                         "已设置 A-B 循环：{} – {}",
@@ -391,17 +375,12 @@ fn handle_action(
         }
         "clear_ab" => {
             cmds.push(HostCommand::ClearAbLoop);
-            cmds.push(feedback_command(
-                init,
-                state.osd_feedback,
-                "已清除 A-B 循环",
-            ));
+            cmds.push(feedback_command(state.osd_feedback, "已清除 A-B 循环"));
         }
         "toggle_hud" => {
             state.hud_enabled = !state.hud_enabled;
             sync_overlay = true;
             cmds.push(feedback_command(
-                init,
                 state.osd_feedback,
                 if state.hud_enabled {
                     "已开启视口矢量 HUD"
@@ -411,15 +390,10 @@ fn handle_action(
             ));
         }
         "toggle_hud_preset" => {
-            if init.has_feature("preset_v1") {
-                if state.hud_preset_active {
-                    cmds.push(preset::deactivate_preset());
-                } else {
-                    cmds.push(preset::activate_preset());
-                }
+            if state.hud_preset_active {
+                cmds.push(preset::deactivate_preset());
             } else {
-                state.hud_enabled = !state.hud_enabled;
-                sync_overlay = true;
+                cmds.push(preset::activate_preset());
             }
         }
         "copy_summary" => {
@@ -428,20 +402,15 @@ fn handle_action(
                 state.snapshot.as_ref(),
                 state.workspace.as_ref(),
             );
-            if init.has_feature("clipboard") {
-                cmds.push(playback::copy_to_clipboard(summary));
-                cmds.push(feedback_command(
-                    init,
-                    state.osd_feedback,
-                    "已复制当前窗口媒体摘要",
-                ));
-            } else {
-                cmds.push(toast("当前宿主不支持剪贴板写入特性"));
-            }
+            cmds.push(playback::copy_to_clipboard(summary));
+            cmds.push(feedback_command(
+                state.osd_feedback,
+                "已复制当前窗口媒体摘要",
+            ));
         }
         "open_settings" => {
-            if init.protocol == 0 || init.has_capability(Capability::UiModal) {
-                let mut modal = ModalBuilder::new(SETTINGS_MODAL_ID, "观影统计设置")
+            if init.has_capability(Capability::UiModal) {
+                let modal = ModalBuilder::new(SETTINGS_MODAL_ID, "观影统计设置")
                     .subtitle("配置视口矢量 HUD 与轻提示反馈偏好（由 settings_command_id 触发）")
                     .width(440.0)
                     .max_height(420.0)
@@ -457,20 +426,18 @@ fn handle_action(
                         state.osd_feedback,
                         None,
                     )
-                    .submit_label("应用")
-                    .cancel_label("取消");
-                if init.has_feature("ui_widgets_v2") {
-                    modal = modal.badge(
-                        format!("已探测宿主特性 {} 项", init.features.len()),
+                    .badge(
+                        format!("API v{}", init.api_version),
                         Some(Color::White),
                         Some(Color::Dark),
-                    );
-                }
+                    )
+                    .submit_label("应用")
+                    .cancel_label("取消");
                 cmds.push(modal.into_command());
-            } else if init.has_feature("playback_v2") {
+            } else {
                 cmds.push(playback::focus_sidebar(
                     Some(true),
-                    Some(SidebarTab::Plugins),
+                    Some(SidebarTab::Browse),
                 ));
             }
             return Ok(cmds);
@@ -481,15 +448,17 @@ fn handle_action(
     Ok(cmds)
 }
 
-fn build_overlay(state: &WindowState, init: &Init) -> HostCommand {
+fn build_overlay(state: &WindowState) -> HostCommand {
     if !state.hud_enabled {
         return HostCommand::SetOverlay { nodes: Vec::new() };
     }
     let watched_secs = state.watched_ms / 1000;
     let paused = state.snapshot.as_ref().is_some_and(|s| s.paused);
     let label = format_badge_text(watched_secs, state.snapshot.as_ref());
+    let dot_color = if paused { Color::Muted } else { Color::Accent };
+    let points = build_sparkline_points(&state.pace_samples, 0.72, 0.145, 0.23, 0.045);
 
-    let mut builder = OverlayBuilder::new()
+    OverlayBuilder::new()
         .rect(
             0.70,
             0.04,
@@ -508,17 +477,10 @@ fn build_overlay(state: &WindowState, init: &Init) -> HostCommand {
             None,
             true,
             TextAlign::Left,
-        );
-
-    if init.has_feature("ui_overlay_v2") {
-        let dot_color = if paused { Color::Muted } else { Color::Accent };
-        builder = builder.circle(0.725, 0.072, 0.011, Some(dot_color), None, 0.0, 0.95);
-
-        let points = build_sparkline_points(&state.pace_samples, 0.72, 0.145, 0.23, 0.045);
-        builder = builder.polyline(points, Color::Accent, None, 2.0, false, 0.9);
-    }
-
-    builder.into_command()
+        )
+        .circle(0.725, 0.072, 0.011, Some(dot_color), None, 0.0, 0.95)
+        .polyline(points, Color::Accent, None, 2.0, false, 0.9)
+        .into_command()
 }
 
 fn build_sparkline_points(
@@ -600,7 +562,6 @@ fn build_sidebar(
     workspace: Option<&WorkspaceInfo>,
     hud_enabled: bool,
     hud_preset_active: bool,
-    init: &Init,
 ) -> SidebarBuilder {
     let status_label = match snapshot {
         None => "等待媒体".to_string(),
@@ -616,64 +577,59 @@ fn build_sidebar(
         },
     };
 
-    let mut session_sec = SectionBuilder::new("窗口会话")
-        .stat("累计观影", format_duration_zh(watched_secs), true)
-        .stat("当前状态", status_label.clone(), false);
-
-    if init.has_feature("ui_widgets_v2") {
-        let mut chips = vec![Widget::Badge {
-            text: status_label,
+    let mut chips = vec![Widget::Badge {
+        text: status_label.clone(),
+        color: Some(Color::White),
+        bg: Some(if snapshot.is_some_and(|s| !s.paused) {
+            Color::Accent
+        } else {
+            Color::Dark
+        }),
+        icon: None,
+        action_id: Some("pause_toggle".into()),
+    }];
+    if let Some(tag) = snapshot.and_then(|s| resolution_short_tag(s.video_width, s.video_height)) {
+        chips.push(Widget::Badge {
+            text: tag.into(),
             color: Some(Color::White),
-            bg: Some(if snapshot.is_some_and(|s| !s.paused) {
-                Color::Accent
-            } else {
-                Color::Dark
-            }),
+            bg: Some(Color::Dark),
             icon: None,
-            action_id: Some("pause_toggle".into()),
-        }];
-        if let Some(tag) =
-            snapshot.and_then(|s| resolution_short_tag(s.video_width, s.video_height))
-        {
+            action_id: None,
+        });
+    }
+    if let Some(ws) = workspace {
+        if !ws.locale.is_empty() {
             chips.push(Widget::Badge {
-                text: tag.into(),
-                color: Some(Color::White),
+                text: ws.locale.clone(),
+                color: Some(Color::Muted),
                 bg: Some(Color::Dark),
                 icon: None,
                 action_id: None,
             });
         }
-        if let Some(ws) = workspace {
-            if !ws.locale.is_empty() {
-                chips.push(Widget::Badge {
-                    text: ws.locale.clone(),
-                    color: Some(Color::Muted),
-                    bg: Some(Color::Dark),
-                    icon: None,
-                    action_id: None,
-                });
-            }
-            if !ws.theme_mode.is_empty() {
-                chips.push(Widget::Badge {
-                    text: ws.theme_mode.clone(),
-                    color: Some(Color::Muted),
-                    bg: Some(Color::Dark),
-                    icon: None,
-                    action_id: None,
-                });
-            }
-        }
-        if hud_enabled {
+        if !ws.theme_mode.is_empty() {
             chips.push(Widget::Badge {
-                text: "HUD".into(),
-                color: Some(Color::White),
-                bg: Some(Color::Accent),
+                text: ws.theme_mode.clone(),
+                color: Some(Color::Muted),
+                bg: Some(Color::Dark),
                 icon: None,
-                action_id: Some("toggle_hud".into()),
+                action_id: None,
             });
         }
-        session_sec = session_sec.row(chips, Some(6.0), true);
     }
+    if hud_enabled {
+        chips.push(Widget::Badge {
+            text: "HUD".into(),
+            color: Some(Color::White),
+            bg: Some(Color::Accent),
+            icon: None,
+            action_id: Some("toggle_hud".into()),
+        });
+    }
+    let mut session_sec = SectionBuilder::new("窗口会话")
+        .stat("累计观影", format_duration_zh(watched_secs), true)
+        .stat("当前状态", status_label, false)
+        .row(chips, Some(6.0), true);
 
     if let Some(snap) = snapshot
         && snap.duration.is_finite()
@@ -764,7 +720,7 @@ fn build_sidebar(
     } else {
         icon_button_spec("暂停", "pause_toggle", "pause", false)
     };
-    let mut actions_sec = SectionBuilder::new("安全快捷控制")
+    let actions_sec = SectionBuilder::new("安全快捷控制")
         .button_group(vec![
             pause_btn,
             icon_button_spec("重置计时", "reset", "refresh", false),
@@ -775,26 +731,21 @@ fn build_sidebar(
             icon_button_spec("切换字幕", "toggle_subs", "subtitles", subs_on),
             icon_button_spec(ab_label, ab_action, "repeat", ab_active),
             icon_button_spec("矢量 HUD", "toggle_hud", "layers", hud_enabled),
+        ])
+        .button_group(vec![
+            icon_button_spec(
+                if hud_preset_active {
+                    "退出 HUD 模式"
+                } else {
+                    "HUD 预设"
+                },
+                "toggle_hud_preset",
+                "layers",
+                hud_preset_active,
+            ),
+            icon_button_spec("复制摘要", "copy_summary", "link", false),
+            icon_button_spec("设置", "open_settings", "settings", false),
         ]);
-
-    let mut util_buttons = Vec::new();
-    if init.has_feature("preset_v1") {
-        util_buttons.push(icon_button_spec(
-            if hud_preset_active {
-                "退出 HUD 模式"
-            } else {
-                "HUD 预设"
-            },
-            "toggle_hud_preset",
-            "layers",
-            hud_preset_active,
-        ));
-    }
-    if init.has_feature("clipboard") {
-        util_buttons.push(icon_button_spec("复制摘要", "copy_summary", "link", false));
-    }
-    util_buttons.push(icon_button_spec("设置", "open_settings", "settings", false));
-    actions_sec = actions_sec.button_group(util_buttons);
 
     SidebarBuilder::new("观影统计与媒体概览")
         .section(session_sec)
@@ -935,10 +886,10 @@ mod tests {
     fn badge_text(cmds: &[HostCommand]) -> String {
         cmds.iter()
             .find_map(|cmd| match cmd {
-                HostCommand::SetStatus { badge: Some(badge) } => Some(badge.text.clone()),
+                HostCommand::SetStatuses { badges } => badges.first().map(|b| b.text.clone()),
                 _ => None,
             })
-            .expect("expected SetStatus command")
+            .expect("expected SetStatuses command")
     }
 
     fn sidebar_panel(cmds: &[HostCommand]) -> &SidebarPanel {
@@ -962,27 +913,10 @@ mod tests {
         ])
     }
 
-    fn init_with_full_features() -> HostEvent<Value> {
+    fn init_with_grants() -> HostEvent<Value> {
         let mut ev = init_event(Role::Control);
-        if let HostEvent::Init {
-            capabilities,
-            features,
-            ..
-        } = &mut ev
-        {
+        if let HostEvent::Init { capabilities, .. } = &mut ev {
             *capabilities = manifest_grants();
-            for feat in [
-                "window_scope",
-                "ui_widgets_v2",
-                "ui_overlay_v2",
-                "playback_v2",
-                "workspace_events",
-                "clipboard",
-                "settings_command",
-                "preset_v1",
-            ] {
-                features.insert(feat.into());
-            }
         }
         ev
     }
@@ -1056,7 +990,7 @@ mod tests {
         let gen0 = Generation::default();
         let grants = manifest_grants();
 
-        stats.event(init_with_full_features(), &mut host).unwrap();
+        stats.event(init_with_grants(), &mut host).unwrap();
 
         let rich = PlaybackSnapshot {
             media: Some(Id(1)),
@@ -1199,13 +1133,29 @@ mod tests {
     }
 
     #[test]
-    fn unlocked_features_workspace_events_hud_clipboard_settings_and_graceful_degradation() {
+    fn workspace_events_hud_clipboard_settings_and_capability_fallbacks_work() {
+        let manifest: iris_plugin_sdk::api::v2::Manifest =
+            iris_plugin_sdk::serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        manifest.validate().unwrap();
+        assert_eq!(
+            manifest.api_version.as_deref(),
+            Some(iris_plugin_sdk::api::PLUGIN_API_VERSION)
+        );
+        assert_eq!(
+            manifest
+                .preset
+                .as_ref()
+                .and_then(|p| p.layout.as_ref())
+                .and_then(|l| l.sidebar_mode),
+            Some(SidebarTab::Browse)
+        );
+
         let mut stats = Stats::default();
         let mut host = MockHost::default();
         let gen0 = Generation::default();
         let grants = manifest_grants();
 
-        stats.event(init_with_full_features(), &mut host).unwrap();
+        stats.event(init_with_grants(), &mut host).unwrap();
 
         // WorkspaceChanged updates workspace chips & stat row.
         let ws_cmds = stats
@@ -1220,7 +1170,7 @@ mod tests {
                         fullscreen: false,
                         always_on_top: true,
                         sidebar_open: true,
-                        sidebar_mode: SidebarTab::Plugins,
+                        sidebar_mode: SidebarTab::Browse,
                     },
                 ),
                 &mut host,
@@ -1339,6 +1289,7 @@ mod tests {
                             ("hud_enabled".into(), "false".into()),
                             ("osd_feedback".into(), "false".into()),
                         ]),
+                        action: None,
                     },
                 ),
                 &mut host,
@@ -1355,57 +1306,31 @@ mod tests {
                 .any(|c| matches!(c, HostCommand::SetOverlay { nodes } if nodes.is_empty()))
         );
 
-        // Older host without advertised features degrades safely without emitting newer commands/widgets.
-        let mut legacy = Stats::default();
-        legacy.event(init_event(Role::Control), &mut host).unwrap();
-        let legacy_pause = legacy
-            .event(
-                scoped(
-                    1,
-                    gen0,
-                    HostEvent::Action {
-                        id: "pause_toggle".into(),
-                        value: None,
-                        snapshot: None,
-                    },
-                ),
-                &mut host,
-            )
+        // Without `UiModal`, `open_settings` falls back to focusing the Browse sidebar.
+        let mut no_modal = Stats::default();
+        no_modal
+            .event(init_event(Role::Control), &mut host)
             .unwrap();
-        assert!(
-            legacy_pause
-                .iter()
-                .any(|c| matches!(c, HostCommand::TogglePlayback))
-        );
-        assert!(!legacy_pause.iter().any(|c| matches!(
-            c,
-            HostCommand::SetPaused { .. } | HostCommand::ShowOsd { .. }
-        )));
-        let legacy_copy = legacy
+        let fallback_settings = no_modal
             .event(
                 scoped(
                     1,
                     gen0,
                     HostEvent::Command {
-                        id: "copy_summary".into(),
+                        id: "open_settings".into(),
                         snapshot: None,
                     },
                 ),
                 &mut host,
             )
             .unwrap();
-        assert!(
-            !legacy_copy
-                .iter()
-                .any(|c| matches!(c, HostCommand::CopyToClipboard { .. }))
-        );
-        let legacy_panel = sidebar_panel(&legacy_pause);
-        assert!(
-            !legacy_panel.sections[0]
-                .widgets
-                .iter()
-                .any(|w| matches!(w, Widget::Row { .. } | Widget::Badge { .. }))
-        );
+        assert!(fallback_settings.iter().any(|c| matches!(
+            c,
+            HostCommand::FocusSidebar {
+                open: Some(true),
+                mode: Some(SidebarTab::Browse),
+            }
+        )));
     }
 
     #[test]
@@ -1417,6 +1342,7 @@ mod tests {
             media: Id(1),
             ..gen0
         };
+        stats.event(init_with_grants(), &mut host).unwrap();
 
         host.clock_ms = 1_000;
         let cmds = stats
@@ -1529,7 +1455,7 @@ mod tests {
             media: Id(0),
             seek: Id(0),
         };
-        let _ = stats.event(init_with_full_features(), &mut host).unwrap();
+        let _ = stats.event(init_with_grants(), &mut host).unwrap();
         let cmds = stats
             .event(
                 scoped(

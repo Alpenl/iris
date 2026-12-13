@@ -81,7 +81,7 @@ fn persisted_modes_are_window_scoped_and_late_reads_cannot_override_actions() {
         )
         .unwrap();
     assert!(first_cycle.iter().any(
-        |c| matches!(c, HostCommand::SetStatus { badge: Some(badge) } if badge.text == "黄金分割")
+        |c| matches!(c, HostCommand::SetStatuses { badges } if badges.len() == 1 && badges[0].text == "黄金分割")
     ));
     let stale = plugin
         .event(scoped(2, 1, completion(2, "safe")), &mut host)
@@ -100,6 +100,11 @@ fn persisted_modes_are_window_scoped_and_late_reads_cannot_override_actions() {
         reopened
             .iter()
             .any(|c| matches!(c, HostCommand::SetOverlay { nodes } if nodes.is_empty()))
+    );
+    assert!(
+        reopened
+            .iter()
+            .any(|c| matches!(c, HostCommand::SetStatuses { badges } if badges.is_empty()))
     );
 }
 
@@ -125,39 +130,24 @@ fn extra_windows_past_cap_are_ignored_without_failing_plugin() {
 }
 
 #[test]
-fn settings_command_syncs_sidebar_and_focuses_only_when_host_advertises_feature() {
-    let mut plugin = Guides::default();
-    let mut host = MockHost::default();
-    let without_feature = plugin
-        .event(
-            scoped(
-                1,
-                0,
-                HostEvent::Command {
-                    id: "settings".into(),
-                    snapshot: None,
-                },
-            ),
-            &mut host,
-        )
-        .unwrap();
-    assert!(
-        without_feature
-            .iter()
-            .any(|c| matches!(c, HostCommand::SetSidebar { panel: Some(_) }))
-    );
-    assert!(
-        !without_feature
-            .iter()
-            .any(|c| matches!(c, HostCommand::FocusSidebar { .. }))
+fn settings_command_syncs_sidebar_and_focuses_browse_tab() {
+    let manifest: iris_plugin_sdk::api::v2::Manifest =
+        iris_plugin_sdk::serde_json::from_str(include_str!("../plugin.json")).unwrap();
+    manifest.validate().unwrap();
+    assert_eq!(
+        manifest.api_version.as_deref(),
+        Some(iris_plugin_sdk::api::PLUGIN_API_VERSION)
     );
 
-    let mut init = iris_plugin_sdk::testing::init_event(iris_plugin_sdk::api::v2::Role::Control);
-    if let HostEvent::Init { features, .. } = &mut init {
-        features.insert("settings_command".into());
-    }
-    plugin.event(init, &mut host).unwrap();
-    let with_feature = plugin
+    let mut plugin = Guides::default();
+    let mut host = MockHost::default();
+    plugin
+        .event(
+            iris_plugin_sdk::testing::init_event(iris_plugin_sdk::api::v2::Role::Control),
+            &mut host,
+        )
+        .unwrap();
+    let cmds = plugin
         .event(
             scoped(
                 1,
@@ -170,11 +160,15 @@ fn settings_command_syncs_sidebar_and_focuses_only_when_host_advertises_feature(
             &mut host,
         )
         .unwrap();
-    assert!(with_feature.iter().any(|c| matches!(
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, HostCommand::SetSidebar { panel: Some(_) }))
+    );
+    assert!(cmds.iter().any(|c| matches!(
         c,
         HostCommand::FocusSidebar {
             open: Some(true),
-            mode: Some(SidebarTab::Plugins),
+            mode: Some(SidebarTab::Browse),
         }
     )));
 }

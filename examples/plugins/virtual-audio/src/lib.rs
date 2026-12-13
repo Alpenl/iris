@@ -6,7 +6,7 @@
 //! `MockHost` unit tests.
 use iris_plugin_sdk::{
     api::{
-        RemoteResource, SourceEntryKind,
+        RemoteResource, SourceEntryKind, SourceErrorKind,
         v2::{
             Capability, ErrorCode, Generation, HostCommand, HostEvent, Id, enhance::SubtitleFormat,
             source::PlaylistEntry, stream::StreamContext,
@@ -14,7 +14,7 @@ use iris_plugin_sdk::{
     },
     client::{Host, Init},
     serde_json::Value,
-    source::{PageBuilder, SourceEntryBuilder, StreamBuilder},
+    source::{PageBuilder, SourceEntryBuilder, StreamBuilder, source_error},
     ui::{SectionBuilder, SidebarBuilder, icon_button_spec, playback},
     window::WindowMap,
 };
@@ -398,10 +398,6 @@ impl VirtualAudio {
     }
 }
 
-fn supports_feature(init: &Init, feature: &str) -> bool {
-    init.protocol == 0 || init.has_feature(feature)
-}
-
 fn handle_window(
     state: &mut WindowState,
     window_gen: Generation,
@@ -442,7 +438,7 @@ fn handle_window(
             entry_id,
             action_id,
             ..
-        } => handle_entry_action(state, &source_id, &entry_id, &action_id, init),
+        } => handle_entry_action(state, &source_id, &entry_id, &action_id),
         HostEvent::SourceBrowse {
             request_id,
             source_id,
@@ -496,10 +492,12 @@ fn handle_window(
             ..
         } => {
             if let Some(message) = resolve_error(&source_id, &entry_id, variant.as_deref()) {
-                return Ok(vec![HostCommand::SourceError {
-                    request_id,
-                    message: message.into(),
-                }]);
+                let kind = if variant.is_some() {
+                    SourceErrorKind::Config
+                } else {
+                    SourceErrorKind::NotFound
+                };
+                return Ok(vec![source_error(request_id, message, kind, None)]);
             }
             let preset = find_preset_by_entry(&entry_id).expect("validated by resolve_error");
             let profile = if entry_id == "tone" {
@@ -535,7 +533,6 @@ fn handle_entry_action(
     source_id: &str,
     entry_id: &str,
     action_id: &str,
-    init: &Init,
 ) -> Result<Vec<HostCommand>, ErrorCode> {
     if source_id != "audio" {
         return Ok(Vec::new());
@@ -544,7 +541,7 @@ fn handle_entry_action(
         return Ok(Vec::new());
     };
     match action_id {
-        "play_now" if supports_feature(init, "source_v2") => {
+        "play_now" => {
             state.active_entry = preset.entry_id;
             if preset.entry_id != "tone" {
                 state.profile = preset.profile;
@@ -559,7 +556,7 @@ fn handle_entry_action(
                 ),
             ])
         }
-        "queue_next" if supports_feature(init, "queue_control") => {
+        "queue_next" => {
             let item = playlist_entry_for_preset(preset, state.profile);
             Ok(vec![playback::queue_add(vec![item], true)])
         }
@@ -623,7 +620,7 @@ fn handle_sidebar_action(
             };
             Ok(vec![state.build_sidebar()])
         }
-        "play_active" if supports_feature(init, "source_v2") => {
+        "play_active" => {
             let title = find_preset_by_entry(state.active_entry).map(|p| p.title.to_string());
             Ok(vec![playback::open_source_entry(
                 "audio",
@@ -632,17 +629,14 @@ fn handle_sidebar_action(
                 title,
             )])
         }
-        "queue_all" if supports_feature(init, "queue_control") => {
+        "queue_all" => {
             let items = TONE_PRESETS
                 .iter()
                 .map(|preset| playlist_entry_for_preset(preset, state.profile))
                 .collect();
             Ok(vec![playback::queue_add(items, false)])
         }
-        "attach_caption"
-            if supports_feature(init, "inline_subtitle_blob")
-                && (init.protocol == 0 || init.has_capability(Capability::MediaEnhance)) =>
-        {
+        "attach_caption" if init.has_capability(Capability::MediaEnhance) => {
             let Some((media, generation)) = state.current_media else {
                 return Ok(Vec::new());
             };
@@ -746,18 +740,10 @@ mod tests {
         ])
     }
 
-    fn init_with_features() -> HostEvent<iris_plugin_sdk::serde_json::Value> {
+    fn init_with_grants() -> HostEvent<iris_plugin_sdk::serde_json::Value> {
         let mut ev = init_event(Role::Control);
-        if let HostEvent::Init {
-            capabilities,
-            features,
-            ..
-        } = &mut ev
-        {
+        if let HostEvent::Init { capabilities, .. } = &mut ev {
             *capabilities = manifest_grants();
-            for feat in ["source_v2", "queue_control", "inline_subtitle_blob"] {
-                features.insert(feat.into());
-            }
         }
         ev
     }
@@ -809,6 +795,14 @@ mod tests {
 
     #[test]
     fn sidebar_sliders_source_actions_queue_inline_blob_subtitle_and_stream_context_work() {
+        let manifest: iris_plugin_sdk::api::v2::Manifest =
+            iris_plugin_sdk::serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        manifest.validate().unwrap();
+        assert_eq!(
+            manifest.api_version.as_deref(),
+            Some(iris_plugin_sdk::api::PLUGIN_API_VERSION)
+        );
+
         let mut plugin = VirtualAudio::default();
         let mut host = MockHost::default();
         let gen0 = Generation::default();
@@ -816,7 +810,7 @@ mod tests {
 
         assert!(
             plugin
-                .event(init_with_features(), &mut host)
+                .event(init_with_grants(), &mut host)
                 .unwrap()
                 .is_empty()
         );
@@ -1100,6 +1094,9 @@ mod tests {
         // Isolated StreamStore instance consumes context_blob on StreamInit and replies on StreamRead.
         let mut stream_plugin = VirtualAudio::default();
         let mut stream_host = StreamTestHost::default();
+        stream_plugin
+            .event(init_event(Role::Stream), &mut stream_host)
+            .unwrap();
         stream_host.inner.insert_blob(Id(99), blob_bytes.clone());
         stream_plugin
             .event(

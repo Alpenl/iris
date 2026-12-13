@@ -2,11 +2,11 @@
   "id": "example.nordic-glass",
   "name": "北欧霜镜胶囊",
   "version": "0.1.0",
-  "api_version": "0.0.1",
+  "api_version": "0.0.2",
   "protocol": 2,
   "abi": 2,
   "author": "Iris Examples",
-  "description": "纯声明式冰蓝暗色视觉主题、悬浮沉浸风格建议与圆润安全静态 SVG 图标包示例，不执行 Guest 代码。",
+  "description": "纯声明式冰蓝暗色视觉主题与圆润安全静态 SVG 图标包示例，不执行 Guest 代码。",
   "entry": null,
   "permissions": [
     "ui_theme"
@@ -41,8 +41,6 @@
     "dock_height": 52.0,
     "row_height": 30.0,
     "corner_radius": 14.0,
-    "density": "comfortable",
-    "preferred_chrome_style": "floating",
     "icons": {
       "play": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"currentColor\"><path d=\"M8.2 5.4c-1-.6-2.2.1-2.2 1.3v10.6c0 1.2 1.2 1.9 2.2 1.3l9.2-5.3c1-.6 1-2 0-2.6L8.2 5.4z\"/></svg>",
       "pause": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"currentColor\"><rect x=\"6\" y=\"5\" width=\"4.5\" height=\"14\" rx=\"2.2\"/><rect x=\"13.5\" y=\"5\" width=\"4.5\" height=\"14\" rx=\"2.2\"/></svg>",

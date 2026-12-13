@@ -1,6 +1,6 @@
 use iris_plugin_sdk::{
     api::{Color, OverlayNode, TextAlign, v2::HostCommand},
-    ui::{SectionBuilder, SidebarBuilder, StatusBadgeBuilder, button_spec, toast},
+    ui::{SectionBuilder, SidebarBuilder, StatusBadgeBuilder, button_spec, set_statuses, toast},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -201,7 +201,7 @@ impl GuidesView {
         let nodes = self.mode.nodes();
         if nodes.is_empty() {
             cmds.push(HostCommand::SetOverlay { nodes: Vec::new() });
-            cmds.push(HostCommand::SetStatus { badge: None });
+            cmds.push(set_statuses(Vec::new()));
         } else {
             cmds.push(HostCommand::SetOverlay { nodes });
             cmds.push(
