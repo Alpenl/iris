@@ -17,7 +17,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--no-build", action="store_true", help="Reuse already-built example packages in target/plugin-v2/examples")
     profile = parser.add_mutually_exclusive_group()
-    profile.add_argument("--release", action="store_true", help="Run integration tests in release mode (default, avoids 60s debug Cranelift timeout on virtual-audio)")
+    profile.add_argument("--release", action="store_true", help="Run integration tests in release mode (default, avoids slow debug pulley64 execution on virtual-audio)")
     profile.add_argument("--debug", action="store_true", help="Run integration tests in debug mode instead of release")
     args = parser.parse_args()
     if not args.no_build:
@@ -27,7 +27,7 @@ def main():
         raise SystemExit("Example packages missing; run scripts/build-example-plugins.py first or omit --no-build")
     env = configure_mpv_env(dict(os.environ, IRIS_V2_EXAMPLES=str(examples_dir)))
     if not args.debug:
-        # Integration tests only need optimized Cranelift JIT, not release thin-LTO or debuginfo.
+        # Integration tests only need optimized pulley64 execution, not release thin-LTO or debuginfo.
         # Matches `check.yml`'s `cargo check --release` env so both share `target/release/deps`.
         env.setdefault("CARGO_PROFILE_RELEASE_LTO", "off")
         env.setdefault("CARGO_PROFILE_RELEASE_DEBUG", "0")

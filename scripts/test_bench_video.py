@@ -125,7 +125,7 @@ class VideoBenchmark(unittest.TestCase):
             data["samples"].append(row)
             window = Window(root)
             with (patch.object(b.time, "perf_counter", window.tick), patch.object(b.time, "sleep", window.sleep),
-                  patch.object(b.bench, "prepare_window", lambda _, r: r.update(top_at_start=True, visibility_at_start="visible")),
+                  patch.object(b.bench, "prepare_window", lambda _, r: r.update(top_at_start=True, visibility_at_start="visible", capture="own-window")),
                   patch.object(b.bench, "decode_snapshot", return_value=SimpleNamespace(width=1200, height=660)),
                   patch.object(b.video, "colors", lambda *_: colors(window.frame)),
                   patch.dict(b.perf.JIT, sample_process_metrics=lambda _: (4096, None, window.now / 2))):

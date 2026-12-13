@@ -210,7 +210,6 @@ jobs:
           key: iris-wasm-fixtures-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.wasm_deps_hash }}
           restore-keys: |
             iris-wasm-fixtures-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
-            iris-wasm-fixtures-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Build platform-independent Wasm example and contract fixtures once
         if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && steps.bundle-cache.outputs.cache-hit != 'true'
         shell: bash

@@ -861,7 +861,8 @@ fn side_dir_drawer(
     let popup = div()
         .absolute()
         .top(
-            if model.read(cx).shell_presentation().titlebar == iris_api::TitlebarMode::OverlayHover
+            if model.read(cx).shell_presentation().titlebar
+                == super::chrome::TitlebarState::OverlayHover
             {
                 ThemeTokens::of(cx).titlebar_h
             } else {
@@ -1236,7 +1237,7 @@ pub(in crate::ui) fn render_viewport(
         .when(bottom_drawer_open, |d| {
             let avail_h = available_viewport_height_for_bottom_drawer(
                 f32::from(window.viewport_size().height),
-                pres.titlebar == iris_api::TitlebarMode::Docked,
+                pres.titlebar == super::chrome::TitlebarState::Docked,
                 f32::from(t.titlebar_h),
             );
             let drawer_h = iris_app::compute_bottom_drawer_height(avail_h);

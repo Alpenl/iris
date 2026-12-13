@@ -44,10 +44,10 @@ impl<'de> Deserialize<'de> for Color {
             }
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
                 match v {
-                    "white" | "text" => Ok(Color::White),
+                    "white" => Ok(Color::White),
                     "muted" => Ok(Color::Muted),
                     "dim" => Ok(Color::Dim),
-                    "dark" | "panel" => Ok(Color::Dark),
+                    "dark" => Ok(Color::Dark),
                     "accent" => Ok(Color::Accent),
                     hex if is_valid_hex_color(hex) => Ok(Color::Hex(hex.to_string())),
                     _ => Err(E::custom("invalid color token or hex string")),
@@ -65,56 +65,6 @@ pub enum ThemeMode {
     #[default]
     Dark,
     Light,
-}
-
-/// Global control density multiplier hint for themes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ControlDensity {
-    Compact,
-    #[default]
-    Standard,
-    Comfortable,
-}
-
-/// Suggested host chrome layout style hint for visual themes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChromeStyle {
-    #[default]
-    Standard,
-    Floating,
-    DualRow,
-    Minimal,
-}
-
-/// Declarative titlebar presentation mode for [`UiShellSpec`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TitlebarMode {
-    Docked,
-    OverlayHover,
-    Hidden,
-}
-
-/// Declarative playback dock presentation mode for [`UiShellSpec`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DockMode {
-    Docked,
-    FloatingAutoHide,
-    BottomHover,
-    Hidden,
-}
-
-/// Placement of host navigation/settings entries inside the sidebar when titlebar is hidden.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SidebarEntryPlacement {
-    Auto,
-    Top,
-    Bottom,
-    Hidden,
 }
 
 /// Typed aspect-ratio mode for `HostCommand::SetAspect` and `PresetPlaybackSpec` (never raw mpv strings).
@@ -145,10 +95,8 @@ pub enum QueueOrder {
 #[serde(rename_all = "snake_case")]
 pub enum SidebarTab {
     #[default]
-    Files,
-    Sources,
-    Queue,
-    Plugins,
+    Browse,
+    Playlist,
 }
 
 /// Typed safe audio EQ preset for `HostCommand::SetAudioEqPreset` and `PresetPlaybackSpec`.
@@ -183,82 +131,23 @@ pub enum DeinterlaceMode {
     No,
 }
 
-/// `serde`-only forward-compatible optional enum deserializer:
-/// - `null` or omitted -> `Ok(None)`
-/// - known variant string -> `Ok(Some(v))`
-/// - unknown future string -> `Ok(None)` (degrades safely without failing theme load)
-/// - non-string JSON value (number/bool/array/object) -> `Err`
-pub(crate) fn deserialize_opt_enum_or_none<'de, D, T>(
-    deserializer: D,
-) -> Result<Option<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: for<'a> Deserialize<'a>,
-{
-    struct OptEnumVisitor<T>(std::marker::PhantomData<T>);
-    impl<'de, T: for<'a> Deserialize<'a>> de::Visitor<'de> for OptEnumVisitor<T> {
-        type Value = Option<T>;
-        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            f.write_str("a string or null")
-        }
-        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_some<D2: Deserializer<'de>>(
-            self,
-            deserializer: D2,
-        ) -> Result<Self::Value, D2::Error> {
-            deserializer.deserialize_str(StrOrNoneVisitor(std::marker::PhantomData))
-        }
-        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-            Ok(T::deserialize(de::value::StrDeserializer::<de::value::Error>::new(v)).ok())
-        }
-    }
-    struct StrOrNoneVisitor<T>(std::marker::PhantomData<T>);
-    impl<T: for<'a> Deserialize<'a>> de::Visitor<'_> for StrOrNoneVisitor<T> {
-        type Value = Option<T>;
-        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            f.write_str("a string")
-        }
-        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-            Ok(T::deserialize(de::value::StrDeserializer::<de::value::Error>::new(v)).ok())
-        }
-    }
-    deserializer.deserialize_option(OptEnumVisitor(std::marker::PhantomData))
-}
-
 /// Declarative window shell layout overrides attached to [`UiThemeSpec`].
-/// Unknown cosmetic fields are ignored for forward compatibility (never uses `skip_serializing_if`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct UiShellSpec {
-    #[serde(deserialize_with = "deserialize_opt_enum_or_none")]
-    pub titlebar: Option<TitlebarMode>,
-    #[serde(deserialize_with = "deserialize_opt_enum_or_none")]
-    pub dock: Option<DockMode>,
     /// Hides structural divider lines across host chrome (titlebar/dock borders),
     /// sidebar sections/edges, and dock control-group vertical separators while preserving spacing.
     pub hide_dividers: Option<bool>,
-    #[serde(deserialize_with = "deserialize_opt_enum_or_none")]
-    pub sidebar_entries: Option<SidebarEntryPlacement>,
-    pub viewport_drag_window: Option<bool>,
-    pub fit_window_to_video: Option<bool>,
-    pub sidebar_width: Option<f32>,
     pub floating_dock_max_width: Option<f32>,
     pub dock_margin: Option<f32>,
 }
 
 /// Runtime visual theme palette (`#RRGGBB` / `#RRGGBBAA`), component colours,
 /// layout metrics, typography hints, declarative shell overrides, and validated static SVG icons.
-/// Unknown cosmetic fields are tolerated under host open-key decoding (never uses `skip_serializing_if`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct UiThemeSpec {
     pub name: Option<String>,
-    #[serde(deserialize_with = "deserialize_opt_enum_or_none")]
     pub mode: Option<ThemeMode>,
     pub window_bg: Option<String>,
     pub panel: Option<String>,
@@ -275,7 +164,7 @@ pub struct UiThemeSpec {
     pub danger: Option<String>,
     pub overlay: Option<String>,
     pub scrim: Option<String>,
-    // Component-level color overrides (Theme v2)
+    // Component-level color overrides
     pub titlebar_bg: Option<String>,
     pub dock_bg: Option<String>,
     pub sidebar_bg: Option<String>,
@@ -292,10 +181,6 @@ pub struct UiThemeSpec {
     pub corner_radius: Option<f32>,
     pub corner_radius_md: Option<f32>,
     pub corner_radius_sm: Option<f32>,
-    #[serde(deserialize_with = "deserialize_opt_enum_or_none")]
-    pub density: Option<ControlDensity>,
-    #[serde(deserialize_with = "deserialize_opt_enum_or_none")]
-    pub preferred_chrome_style: Option<ChromeStyle>,
     pub shell: Option<UiShellSpec>,
     pub ui_font: Option<String>,
     pub mono_font: Option<String>,
@@ -329,6 +214,59 @@ pub struct ButtonSpec {
     pub tooltip: Option<String>,
 }
 
+/// Declarative visibility condition evaluated by the host against current modal form values.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldCondition {
+    /// Controlling form widget `id` (e.g. a `Select`, `Toggle`, or `Input` in the same modal).
+    pub field: String,
+    /// Widget is visible when the controlling field's current value matches any entry here.
+    pub equals_any: Vec<String>,
+}
+
+impl FieldCondition {
+    pub fn equals(field: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            equals_any: vec![value.into()],
+        }
+    }
+
+    pub fn equals_any<V: Into<String>>(
+        field: impl Into<String>,
+        values: impl IntoIterator<Item = V>,
+    ) -> Self {
+        Self {
+            field: field.into(),
+            equals_any: values.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// Evaluates this condition against the controlling field's current string value.
+    pub fn matches(&self, current_value: &str) -> bool {
+        self.equals_any.iter().any(|v| v == current_value)
+    }
+}
+
+/// Secondary form-submitting footer action declared on a [`PluginModal`].
+/// Clicking it collects current visible form values and dispatches
+/// `HostEvent::ModalSubmit` with `action: Some(id)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModalAction {
+    pub id: String,
+    pub label: String,
+}
+
+/// Optional status notice rendered in a [`PluginModal`] footer (e.g. connection probe result).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModalStatus {
+    pub text: String,
+    #[serde(default)]
+    pub color: Option<Color>,
+}
+
 /// Unified interactive widget tree used inside both [`SidebarPanel`] and [`PluginModal`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -345,6 +283,8 @@ pub enum Widget {
         size: Option<f32>,
         #[serde(default)]
         bold: bool,
+        #[serde(default)]
+        visible_when: Option<FieldCondition>,
     },
     Stat {
         label: String,
@@ -406,6 +346,8 @@ pub enum Widget {
         /// Optional `action_id` fired immediately on Enter in sidebar mode.
         #[serde(default)]
         action_id: Option<String>,
+        #[serde(default)]
+        visible_when: Option<FieldCondition>,
     },
     Toggle {
         id: String,
@@ -414,6 +356,8 @@ pub enum Widget {
         checked: bool,
         #[serde(default)]
         action_id: Option<String>,
+        #[serde(default)]
+        visible_when: Option<FieldCondition>,
     },
     Select {
         id: String,
@@ -423,6 +367,8 @@ pub enum Widget {
         options: Vec<SelectOption>,
         #[serde(default)]
         action_id: Option<String>,
+        #[serde(default)]
+        visible_when: Option<FieldCondition>,
     },
     ListItem {
         id: String,
@@ -465,6 +411,8 @@ pub enum Widget {
         gap: Option<f32>,
         #[serde(default)]
         wrap: bool,
+        #[serde(default)]
+        visible_when: Option<FieldCondition>,
     },
     /// Vertical layout group (host enforces container nesting depth `<= 4`).
     Column {
@@ -472,6 +420,8 @@ pub enum Widget {
         children: Vec<Widget>,
         #[serde(default)]
         gap: Option<f32>,
+        #[serde(default)]
+        visible_when: Option<FieldCondition>,
     },
     /// Styled container card (host enforces container nesting depth `<= 4`).
     Card {
@@ -485,6 +435,8 @@ pub enum Widget {
         border: Option<Color>,
         #[serde(default)]
         accent: bool,
+        #[serde(default)]
+        visible_when: Option<FieldCondition>,
     },
     /// Custom-colored chip or clickable tag.
     Badge {
@@ -518,6 +470,22 @@ pub enum Widget {
         action_id: Option<String>,
     },
     Divider,
+}
+
+impl Widget {
+    /// Returns the optional visibility condition attached to this widget.
+    pub fn visible_when(&self) -> Option<&FieldCondition> {
+        match self {
+            Self::Label { visible_when, .. }
+            | Self::Input { visible_when, .. }
+            | Self::Toggle { visible_when, .. }
+            | Self::Select { visible_when, .. }
+            | Self::Row { visible_when, .. }
+            | Self::Column { visible_when, .. }
+            | Self::Card { visible_when, .. } => visible_when.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 fn default_slider_step() -> f64 {
@@ -569,6 +537,10 @@ pub struct PluginModal {
     #[serde(default)]
     pub cancel_label: Option<String>,
     #[serde(default)]
+    pub secondary_actions: Vec<ModalAction>,
+    #[serde(default)]
+    pub status: Option<ModalStatus>,
+    #[serde(default)]
     pub timer: Option<ViewTimer>,
     #[serde(default)]
     pub width: Option<f32>,
@@ -616,111 +588,102 @@ pub struct ToolbarButton {
 #[cfg(test)]
 mod tests {
     use super::{
-        ButtonSpec, ChromeStyle, Color, DockMode, PluginModal, SidebarEntryPlacement,
-        SidebarSection, TitlebarMode, UiShellSpec, UiThemeSpec, Widget,
+        ButtonSpec, Color, FieldCondition, ModalAction, ModalStatus, PluginModal, SidebarSection,
+        SidebarTab, ThemeMode, UiShellSpec, UiThemeSpec, Widget,
     };
     use crate::source::RemoteResource;
     use crate::v2::Id;
 
     #[test]
-    fn theme_spec_supports_minimal_shell_and_forward_compat_enum_degradation() {
+    fn theme_spec_and_shell_are_strict_and_reject_removed_fields() {
         let spec: UiThemeSpec = serde_json::from_str(
             r##"{
                 "name": "Slate",
+                "mode": "dark",
                 "danger": "#F87171",
                 "accent_text": "#0B0C0E",
                 "corner_radius": 12.0,
                 "corner_radius_md": 8.0,
                 "corner_radius_sm": 4.0,
-                "preferred_chrome_style": "minimal",
                 "shell": {
-                    "titlebar": "hidden",
-                    "dock": "bottom_hover",
                     "hide_dividers": true,
-                    "sidebar_entries": "bottom",
-                    "viewport_drag_window": true,
-                    "fit_window_to_video": true,
-                    "sidebar_width": 280.0,
-                    "floating_dock_max_width": 0.0,
-                    "dock_margin": 0.0,
-                    "future_shell_opt": "ignored"
-                },
-                "future_theme_opt": 123
+                    "floating_dock_max_width": 840.0,
+                    "dock_margin": 12.0
+                }
             }"##,
         )
         .unwrap();
+        assert_eq!(spec.mode, Some(ThemeMode::Dark));
         assert_eq!(spec.danger.as_deref(), Some("#F87171"));
         assert_eq!(spec.accent_text.as_deref(), Some("#0B0C0E"));
         assert_eq!(spec.corner_radius_md, Some(8.0));
         assert_eq!(spec.corner_radius_sm, Some(4.0));
-        assert_eq!(spec.preferred_chrome_style, Some(ChromeStyle::Minimal));
         assert_eq!(
             spec.shell,
             Some(UiShellSpec {
-                titlebar: Some(TitlebarMode::Hidden),
-                dock: Some(DockMode::BottomHover),
                 hide_dividers: Some(true),
-                sidebar_entries: Some(SidebarEntryPlacement::Bottom),
-                viewport_drag_window: Some(true),
-                fit_window_to_video: Some(true),
-                sidebar_width: Some(280.0),
-                floating_dock_max_width: Some(0.0),
-                dock_margin: Some(0.0),
+                floating_dock_max_width: Some(840.0),
+                dock_margin: Some(12.0),
             })
         );
-        assert_eq!(
-            serde_json::to_string(&[
-                ChromeStyle::Standard,
-                ChromeStyle::Floating,
-                ChromeStyle::DualRow,
-                ChromeStyle::Minimal,
-            ])
-            .unwrap(),
-            r#"["standard","floating","dual_row","minimal"]"#
-        );
 
-        // Unknown visual/shell enum strings degrade safely to None.
-        let future_enums: UiThemeSpec = serde_json::from_str(
-            r#"{
-                "mode": "oled_future",
-                "density": "ultra_dense",
-                "preferred_chrome_style": "glass_v3",
-                "shell": {
-                    "titlebar": "pill_future",
-                    "dock": "orbit_future",
-                    "sidebar_entries": "corner_future"
-                }
-            }"#,
-        )
-        .unwrap();
-        assert_eq!(future_enums.mode, None);
-        assert_eq!(future_enums.density, None);
-        assert_eq!(future_enums.preferred_chrome_style, None);
-        assert_eq!(future_enums.shell, Some(UiShellSpec::default()));
-
-        // Explicit null on optional enums also decodes cleanly to None.
-        let nulls: UiThemeSpec = serde_json::from_str(
-            r#"{"mode":null,"density":null,"preferred_chrome_style":null,"shell":{"titlebar":null,"dock":null,"sidebar_entries":null}}"#,
-        )
-        .unwrap();
+        // Explicit null on optional enums decodes cleanly to None.
+        let nulls: UiThemeSpec = serde_json::from_str(r#"{"mode":null,"shell":null}"#).unwrap();
         assert_eq!(nulls.mode, None);
-        assert_eq!(nulls.shell, Some(UiShellSpec::default()));
+        assert_eq!(nulls.shell, None);
 
-        // Non-string types on optional enums are still strictly rejected.
-        assert!(serde_json::from_str::<UiThemeSpec>(r#"{"mode": 123}"#).is_err());
-        assert!(
-            serde_json::from_str::<UiThemeSpec>(r#"{"preferred_chrome_style": true}"#).is_err()
+        // Removed legacy fields, unknown keys, and unknown enum values are strictly rejected.
+        for rejected in [
+            r#"{"density":"compact"}"#,
+            r#"{"preferred_chrome_style":"floating"}"#,
+            r#"{"future_theme_opt":123}"#,
+            r#"{"mode":"oled_future"}"#,
+            r#"{"mode":123}"#,
+            r#"{"shell":{"titlebar":"hidden"}}"#,
+            r#"{"shell":{"dock":"bottom_hover"}}"#,
+            r#"{"shell":{"sidebar_entries":"bottom"}}"#,
+            r#"{"shell":{"viewport_drag_window":true}}"#,
+            r#"{"shell":{"fit_window_to_video":true}}"#,
+            r#"{"shell":{"sidebar_width":280.0}}"#,
+            r#"{"shell":{"future_shell_opt":"ignored"}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<UiThemeSpec>(rejected).is_err(),
+                "expected rejection for {rejected}"
+            );
+        }
+
+        // SidebarTab strictly supports browse / playlist only.
+        assert_eq!(
+            serde_json::to_string(&[SidebarTab::Browse, SidebarTab::Playlist]).unwrap(),
+            r#"["browse","playlist"]"#
         );
-        assert!(serde_json::from_str::<UiShellSpec>(r#"{"titlebar": ["hidden"]}"#).is_err());
+        for legacy_tab in ["files", "sources", "queue", "plugins"] {
+            let raw = format!(r#""{legacy_tab}""#);
+            assert!(serde_json::from_str::<SidebarTab>(&raw).is_err());
+        }
+
+        // Legacy color aliases are strictly rejected.
+        assert!(serde_json::from_str::<Color>(r#""text""#).is_err());
+        assert!(serde_json::from_str::<Color>(r#""panel""#).is_err());
+        assert_eq!(
+            serde_json::from_str::<Color>(r#""white""#).unwrap(),
+            Color::White
+        );
+        assert_eq!(
+            serde_json::from_str::<Color>(r#""dark""#).unwrap(),
+            Color::Dark
+        );
     }
 
     #[test]
-    fn list_item_thumbnail_and_additive_widgets_roundtrip_and_stay_backwards_compatible() {
-        let legacy_json =
-            r#"{"kind":"list_item","id":"ep1","title":"Episode 1","action_id":"play_ep1"}"#;
-        let legacy: Widget = serde_json::from_str(legacy_json).unwrap();
+    fn widgets_modals_and_conditional_form_contracts_roundtrip() {
+        let minimal_item: Widget = serde_json::from_str(
+            r#"{"kind":"list_item","id":"ep1","title":"Episode 1","action_id":"play_ep1"}"#,
+        )
+        .unwrap();
         assert_eq!(
-            legacy,
+            minimal_item,
             Widget::ListItem {
                 id: "ep1".into(),
                 title: "Episode 1".into(),
@@ -761,12 +724,40 @@ mod tests {
         let decoded: Widget = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, with_thumb);
 
-        // New layout/media widgets and modal/section fields round-trip cleanly.
+        let auth_basic = FieldCondition::equals("auth", "basic");
+        let auth_any = FieldCondition::equals_any("auth", ["basic", "bearer"]);
+        assert!(auth_basic.matches("basic"));
+        assert!(!auth_basic.matches("bearer"));
+        assert!(auth_any.matches("bearer"));
+        assert!(!auth_any.matches("none"));
+
+        let conditional_input = Widget::Input {
+            id: "password".into(),
+            label: Some("Password".into()),
+            value: String::new(),
+            placeholder: "Enter password".into(),
+            secret: true,
+            action_id: None,
+            visible_when: Some(auth_basic.clone()),
+        };
+        assert_eq!(conditional_input.visible_when(), Some(&auth_basic));
+        assert_eq!(Widget::Divider.visible_when(), None);
+
         let modal = PluginModal {
             id: "demo".into(),
             title: "Demo".into(),
             subtitle: None,
             widgets: vec![
+                conditional_input,
+                Widget::Label {
+                    text: "Stored in OS keychain".into(),
+                    muted: true,
+                    mono: false,
+                    color: None,
+                    size: None,
+                    bold: false,
+                    visible_when: Some(auth_any),
+                },
                 Widget::Row {
                     children: vec![
                         Widget::Badge {
@@ -789,24 +780,35 @@ mod tests {
                     ],
                     gap: Some(6.0),
                     wrap: true,
+                    visible_when: None,
                 },
                 Widget::Card {
                     title: Some("Stats".into()),
                     children: vec![Widget::Column {
                         children: vec![Widget::Divider],
                         gap: Some(4.0),
+                        visible_when: None,
                     }],
                     bg: Some(Color::Dark),
                     border: None,
                     accent: true,
+                    visible_when: None,
                 },
             ],
-            submit_label: None,
-            cancel_label: None,
+            submit_label: Some("Save".into()),
+            cancel_label: Some("Cancel".into()),
+            secondary_actions: vec![ModalAction {
+                id: "test".into(),
+                label: "Test Connection".into(),
+            }],
+            status: Some(ModalStatus {
+                text: "Connected · 12 items".into(),
+                color: Some(Color::Hex("#34D399".into())),
+            }),
             timer: None,
             width: Some(640.0),
             max_height: Some(600.0),
-            hide_footer: true,
+            hide_footer: false,
         };
         let modal_roundtrip: PluginModal =
             serde_json::from_str(&serde_json::to_string(&modal).unwrap()).unwrap();
@@ -817,12 +819,23 @@ mod tests {
                 .unwrap();
         assert!(section.collapsible && section.collapsed);
 
-        // Strict deny_unknown_fields on both ListItem and nested RemoteResource.
+        // Strict deny_unknown_fields on widgets, FieldCondition, ModalAction, ModalStatus, and RemoteResource.
         assert!(
             serde_json::from_str::<Widget>(
                 r#"{"kind":"list_item","id":"ep3","title":"Ep 3","action_id":"play","thumbnail":{"url":"https://cdn.example.com/a.jpg","origin_grant":null,"extra":1}}"#,
             )
             .is_err()
         );
+        assert!(
+            serde_json::from_str::<FieldCondition>(
+                r#"{"field":"auth","equals_any":["basic"],"extra":1}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ModalAction>(r#"{"id":"test","label":"Test","extra":1}"#)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<ModalStatus>(r#"{"text":"ok","extra":1}"#).is_err());
     }
 }

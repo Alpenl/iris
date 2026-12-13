@@ -621,13 +621,10 @@ impl WindowShell {
             return;
         };
         if let Some(field_id) = focus_field {
-            let auth = super::plugin_ui::webdav_modal_auth_value(
-                pid,
-                modal,
-                &self.text_inputs.form_fields,
-            );
             let key = format!("modal:{pid}:{}:{field_id}", modal.id);
-            if super::plugin_ui::is_webdav_field_visible(pid, &modal.id, &field_id, &auth)
+            if self
+                .text_inputs
+                .modal_has_visible_input_key(pid, modal, &key)
                 && self.text_inputs.form_fields.contains_key(&key)
             {
                 self.text_inputs.active_form_key = Some(key);
@@ -649,43 +646,21 @@ impl WindowShell {
         }
     }
 
-    /// Sends `ModalSubmit` with optional synthetic fields (e.g. `_probe = "test" | "save"`),
+    /// Sends `ModalSubmit` with an optional secondary action ID (`None` for the primary submit),
     /// keeping the modal open and preserving user-entered `modal:*` fields until the plugin replies.
-    pub(super) fn submit_active_plugin_modal_with_extra(
+    pub(super) fn submit_active_plugin_modal(
         &mut self,
-        extra: &[(&str, &str)],
+        action: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let text_inputs = &self.text_inputs;
         let out = self.app.submit_active_plugin_modal(
-            |pid, modal| {
-                let mut values = text_inputs.collect_modal_values(pid, modal);
-                for &(k, v) in extra {
-                    values.insert(k.to_owned(), v.to_owned());
-                }
-                values
-            },
+            action,
+            |pid, modal| text_inputs.collect_modal_values(pid, modal),
             Instant::now(),
         );
         self.apply_plugin_outcome(out, Some(window), cx);
-    }
-
-    /// Sends `ModalSubmit` while keeping the modal open and preserving user-entered
-    /// `modal:*` fields until the plugin validates and replies `CloseModal`.
-    pub(super) fn submit_active_plugin_modal(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let is_webdav_form = self.plugins().active_modal().is_some_and(|(pid, modal)| {
-            pid == "iris.webdav" && matches!(modal.id.as_str(), "webdav.add" | "webdav.edit")
-        });
-        if is_webdav_form {
-            self.submit_active_plugin_modal_with_extra(&[("_probe", "save")], window, cx);
-        } else {
-            self.submit_active_plugin_modal_with_extra(&[], window, cx);
-        }
     }
 
     /// Opens a plugin's add-location command as an inline 浏览 sidebar form.

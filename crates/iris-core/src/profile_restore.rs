@@ -1,5 +1,5 @@
 //! A restore replaces several profile files. Keep normal saves (including
-//! shutdown and the legacy bookmark migration) out until it commits or recovers.
+//! shutdown) out until it commits or recovers.
 //! Lock a stable sibling, since the data files themselves are replaced by rename.
 
 use std::fs::{self, File};

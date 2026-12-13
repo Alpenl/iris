@@ -82,6 +82,12 @@ checkbox(
 3. 多个输入框共用 `form_focus`。临时菜单打开时，单击另一个可见输入框应直接关闭菜单并把光标放到点击处。用 `active_form_key` 区分目标，刷新后继续在新字段输入。菜单内容、模态遮罩和清除按钮要拦住自己的事件，不能把点击传给下层文件或播放动作。
 4. 沿用 [`TextFieldSpec` 和 `render_text_field`](../crates/iris/src/ui/kit/text_field.rs) 的选区、拖动和输入法处理。输入法组合期间保留候选确认和取消按键，防止误提交或触发播放器快捷键。避免用定时器、下一帧强制聚焦或重放点击补救焦点冲突。
 
+## 插件表单
+
+- 侧栏表单和浮动对话框共用 [提交回调与次要按钮](../crates/iris/src/ui/plugin_ui/mod.rs)。按钮身份由插件 ID、表单 ID 和操作 ID 组成。点击时再次核对当前表单和操作声明，避免重排或换页后触发其他操作。主提交的 `action` 为 `None`，次要操作使用插件声明的 ID。提交期间两者都进入忙碌状态，取消仍可用。
+- [字段缓冲区](../crates/iris/src/ui/kit/text_buffer.rs) 根据 `visible_when` 判断可见性，渲染、Tab、焦点恢复和提交使用同一条件。隐藏字段保留当前草稿，提交时排除。原输入框隐藏后才将焦点交给其他可见输入框，已经离开表单的焦点不应被刷新拉回。
+- 插件通过 `status`、`SourceError.kind` 和 `focus_field` 表达结果与纠错目标。宿主只聚焦当前表单中可见的输入框。协议细节见[插件接口指南](PLUGIN_API_0_0_1_MIGRATION.md)。
+
 ## 隔离预览
 
 按[本地开发步骤](DEVELOPMENT.md#打开控件预览)构建调试版或启用 `devtools` 的开发版。运行 `python3 -B scripts/preview-controls.py --bin target/debug/iris`，Windows 使用 `target/debug/iris.exe`。[脚本](../scripts/preview-controls.py)用临时配置、隐私模式和独立控制端点打开空闲窗口，只挂载[真实控件样例](../crates/iris/src/ui/control_preview/examples.rs)，不挂载工作区动作。

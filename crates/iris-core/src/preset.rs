@@ -21,7 +21,7 @@ use crate::settings::{
     MAX_SUB_BORDER_SIZE, MAX_SUB_POS, MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET, MIN_DIRECTORY_WIDTH,
     MIN_SPEED, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE,
     MIN_SUB_SHADOW_OFFSET, OnEof, OsdAnchor, PhotoDefault, Settings, Side, UiSize, WindowFrame,
-    legacy_chrome_style, sanitize_sub_font,
+    sanitize_sub_font,
 };
 
 pub use runtime::PresetRuntime;
@@ -106,8 +106,6 @@ pub struct LayoutPatch {
     pub photo_filmstrip: Option<bool>,
     pub osd_anchor: Option<OsdAnchor>,
     pub ui_size: Option<UiSize>,
-    #[serde(default, skip_serializing)]
-    pub ui_font_scale: Option<f32>,
 }
 
 /// Sparse playback, subtitle, audio, and photo policy patch.
@@ -360,11 +358,6 @@ pub fn sanitize_preset(preset: &mut WorkspacePreset) {
             .window_size
             .filter(|(w, h)| w.is_finite() && h.is_finite())
             .map(|(w, h)| (w.clamp(480., 7680.), h.clamp(300., 4320.)));
-        if let Some(old) = layout.ui_font_scale.take()
-            && layout.ui_size.is_none()
-        {
-            layout.ui_size = Some(UiSize::from_legacy_scale(old));
-        }
     }
     if let Some(pb) = &mut preset.playback {
         pb.speed = pb
@@ -955,48 +948,9 @@ pub fn validate_custom_presets_list(
     Ok(out)
 }
 
-/// Parses custom presets from already-decoded JSON values, migrating retired layout keys
-/// (`chrome_style`, and the older `hide_titlebar` / `floating_dock`) into
-/// `window_frame` + `dock_style` when both new keys are absent.
-pub(crate) fn parse_custom_presets_from_values(
-    raw_items: Vec<serde_json::Value>,
-) -> Result<Vec<WorkspacePreset>, String> {
-    let mut out = Vec::with_capacity(raw_items.len());
-    for item in raw_items {
-        let legacy = item.get("layout").and_then(|layout| {
-            let set = |k: &str| layout.get(k).is_some_and(|v| !v.is_null());
-            if set("window_frame") || set("dock_style") {
-                return None;
-            }
-            if let Some(name) = layout.get("chrome_style").and_then(|v| v.as_str()) {
-                return legacy_chrome_style(name);
-            }
-            if layout.get("hide_titlebar").and_then(|v| v.as_bool()) == Some(true) {
-                legacy_chrome_style("minimal")
-            } else if layout.get("floating_dock").and_then(|v| v.as_bool()) == Some(true) {
-                legacy_chrome_style("floating")
-            } else {
-                None
-            }
-        });
-        let mut preset: WorkspacePreset =
-            serde_json::from_value(item).map_err(|e| e.to_string())?;
-        if let (Some((frame, dock)), Some(layout)) = (legacy, preset.layout.as_mut()) {
-            layout.window_frame = Some(frame);
-            layout.dock_style = Some(dock);
-        }
-        out.push(preset);
-    }
-    Ok(out)
-}
-
-/// Parses `presets.json`, migrating retired layout keys (`chrome_style`, and the older
-/// `hide_titlebar` / `floating_dock`) into `window_frame` + `dock_style` when both new keys are
-/// absent, so files written by earlier versions load with zero errors.
+/// Parses `presets.json` in a single bounded pass.
 fn parse_persisted_custom_presets(bytes: &[u8]) -> Result<Vec<WorkspacePreset>, String> {
-    let raw_items: Vec<serde_json::Value> =
-        crate::bounded_json::decode(bytes, MAX_PRESETS_FILE_BYTES).map_err(|e| e.to_string())?;
-    parse_custom_presets_from_values(raw_items)
+    crate::bounded_json::decode(bytes, MAX_PRESETS_FILE_BYTES).map_err(|e| e.to_string())
 }
 
 pub(super) const fn default_directory_width() -> f32 {
@@ -1012,7 +966,6 @@ mod tests {
     };
     use crate::catalog::SidebarMode;
     use crate::player::AspectMode;
-    use crate::settings::UiSize;
     use crate::settings::{
         AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_DIRECTORY_WIDTH, DeinterlaceMode,
         DockStyle, FitWindowToVideoPreference, OnEof, Settings, Side, WindowFrame,
@@ -1043,102 +996,6 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("write-blocked"));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), corrupt);
-    }
-
-    #[test]
-    fn legacy_ui_scale_is_migrated_and_not_saved() {
-        let dir = TestDir::new("preset-ui-size");
-        let file = dir.join("presets.json");
-        std::fs::write(
-            &file,
-            r#"[{"id":"old-size","name":"Old","layout":{"ui_font_scale":1.25}}]"#,
-        )
-        .unwrap();
-        let store = PresetManager::load_from(&file);
-        let preset = store.presets.iter().find(|p| p.id == "old-size").unwrap();
-        assert_eq!(preset.layout.as_ref().unwrap().ui_size, Some(UiSize::Large));
-        assert_eq!(preset.layout.as_ref().unwrap().ui_font_scale, None);
-        let saved = serde_json::to_string(preset).unwrap();
-        assert!(!saved.contains("ui_font_scale"));
-        assert!(saved.contains("\"ui_size\":\"large\""));
-    }
-
-    #[test]
-    fn legacy_presets_json_migrates_retired_chrome_keys_without_error() {
-        let dir = TestDir::new("presets-legacy-migrate");
-        let file = dir.join("presets.json");
-        std::fs::write(
-            &file,
-            r#"[
-                {
-                    "id": "old-theater",
-                    "name": "Old Theater",
-                    "builtin": false,
-                    "layout": {
-                        "theme_id": "oled",
-                        "floating_dock": true,
-                        "compact_controls": true,
-                        "layout_template": "iina_floating",
-                        "shell_layout": { "version": 1 }
-                    },
-                    "playback": { "speed": 1.25 }
-                },
-                {
-                    "id": "old-frameless",
-                    "name": "Old Frameless",
-                    "layout": { "hide_titlebar": true }
-                },
-                {
-                    "id": "old-chrome-style",
-                    "name": "Old Chrome Style",
-                    "layout": { "chrome_style": "dual_row", "fit_window_to_video": "auto" }
-                }
-            ]"#,
-        )
-        .unwrap();
-
-        let mgr = PresetManager::load_from(&file);
-        assert!(!mgr.is_write_blocked());
-        assert!(mgr.get("minimal").is_none());
-        let builtin_cinema = mgr.get("cinema").expect("builtin cinema preset");
-        assert_eq!(
-            builtin_cinema.layout.as_ref().unwrap().window_frame,
-            Some(WindowFrame::Frameless)
-        );
-        assert_eq!(
-            builtin_cinema.layout.as_ref().unwrap().fit_window_to_video,
-            None
-        );
-        let theater = mgr.get("old-theater").expect("loaded old-theater");
-        assert!(theater.is_custom());
-        assert_eq!(
-            theater.layout.as_ref().unwrap().window_frame,
-            Some(WindowFrame::Frameless)
-        );
-        assert_eq!(
-            theater.layout.as_ref().unwrap().dock_style,
-            Some(DockStyle::Floating)
-        );
-        assert_eq!(theater.playback.as_ref().unwrap().speed, Some(1.25));
-        let frameless = mgr.get("old-frameless").expect("loaded old-frameless");
-        assert_eq!(
-            frameless.layout.as_ref().unwrap().window_frame,
-            Some(WindowFrame::Frameless)
-        );
-        assert_eq!(
-            frameless.layout.as_ref().unwrap().dock_style,
-            Some(DockStyle::Standard)
-        );
-        let retired = mgr
-            .get("old-chrome-style")
-            .expect("loaded old-chrome-style");
-        let layout = retired.layout.as_ref().unwrap();
-        assert_eq!(layout.window_frame, Some(WindowFrame::Standard));
-        assert_eq!(layout.dock_style, Some(DockStyle::DualRow));
-        assert_eq!(
-            layout.fit_window_to_video,
-            Some(FitWindowToVideoPreference::Off)
-        );
     }
 
     #[test]
@@ -1565,26 +1422,5 @@ mod tests {
         rt.switch_to_preset("default", None, &mut settings, PresetLayout::default());
         assert_eq!(settings.on_eof, OnEof::Next);
         assert_eq!(Settings::load_from(&settings_path).on_eof, OnEof::Next);
-    }
-
-    #[test]
-    fn legacy_three_part_plugin_preset_id_falls_back_to_default_in_runtime() {
-        let dir = TestDir::new("presets-legacy-three-part");
-        let settings_path = dir.join("settings.conf");
-        let mut settings = Settings {
-            active_preset: "plugin:community.bilibili:bilibili_mode".into(),
-            seek_step: 10.0,
-            ..Settings::default()
-        };
-        settings.save_to(&settings_path).unwrap();
-
-        let mut rt = PresetRuntime::new(settings.clone(), Some(settings_path.clone()), false);
-        assert_eq!(rt.baseline().active_preset, "default");
-
-        settings.active_preset = "default".into();
-        settings.seek_step = 5.0;
-        rt.record_user_edit(&settings);
-        assert_eq!(Settings::load_from(&settings_path).active_preset, "default");
-        assert_eq!(Settings::load_from(&settings_path).seek_step, 5.0);
     }
 }

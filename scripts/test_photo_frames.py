@@ -130,13 +130,14 @@ class SwatchTests(unittest.TestCase):
         self.assertTrue(frames.icc_matches(sample, guard.name))
         self.assertFalse(frames.icc_matches(sample, last.name))
 
-    def test_report_checks_both_files_but_reads_old_results(self):
+    def test_report_checks_both_files_and_rejects_missing_digests(self):
         source, snap = self.temp / "red-p3.png", self.temp / "snap.png"
         source.write_bytes(b"source")
         snap.write_bytes(b"frame")
         result = frames.icc_hashes(source, snap)
         verify = REPORT["verify_inputs"]
-        verify({}, source, snap)
+        with self.assertRaisesRegex(RuntimeError, "source_sha256"):
+            verify({}, source, snap)
         verify(result, source, snap)
         for file, key in [(source, "source_sha256"), (snap, "snap_sha256")]:
             original = file.read_bytes()

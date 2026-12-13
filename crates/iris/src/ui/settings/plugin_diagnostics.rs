@@ -8,7 +8,7 @@ use gpui::{
     Styled, Window, div, prelude::FluentBuilder, px, relative,
 };
 use iris_api::v2::LogLevel;
-use iris_app::{MAX_DIAGNOSTIC_LOGS_PER_PLUGIN, PluginLogEntry, QuotaItem, error_code_label_for};
+use iris_app::{MAX_DIAGNOSTIC_LOGS_PER_PLUGIN, PluginLogEntry, QuotaItem, error_code_label};
 use iris_core::locale::UiLocale;
 
 use super::super::WindowShell;
@@ -84,7 +84,7 @@ fn render_quota_tile(
             hbetween(6.)
                 .w_full()
                 .child(
-                    ellipsis_text(s_ws::quota_item_label(loc, item.name))
+                    ellipsis_text(loc.pick(item.name, item.report_name))
                         .flex_1()
                         .text_size(t.text_xs)
                         .text_color(t.text_dim),
@@ -127,7 +127,7 @@ fn render_log_row(
             "#{} [{}] [{}]",
             entry.seq,
             src_label,
-            error_code_label_for(loc, code)
+            error_code_label(loc, code)
         ),
         None => format!("#{} [{}]", entry.seq, src_label),
     };
@@ -245,7 +245,7 @@ pub(super) fn render_plugin_diagnostics_panel(
     let last_error_box = snap.last_error.as_ref().map(|err| {
         let title = s_ws::diag_last_error_title(
             loc,
-            err.code.map(|code| error_code_label_for(loc, code)),
+            err.code.map(|code| error_code_label(loc, code)),
             s_ws::diagnostic_source_label(loc, err.source),
         );
         vstack(3.)

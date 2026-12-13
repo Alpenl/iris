@@ -742,7 +742,6 @@ pub(crate) fn command_name(command: &HostCommand) -> &'static str {
         HostCommand::ShowOsd { .. } => "ShowOsd",
         HostCommand::SetSidebar { .. } => "SetSidebar",
         HostCommand::FocusSidebar { .. } => "FocusSidebar",
-        HostCommand::SetStatus { .. } => "SetStatus",
         HostCommand::SetStatuses { .. } => "SetStatuses",
         HostCommand::SetOverlay { .. } => "SetOverlay",
         HostCommand::SetToolbar { .. } => "SetToolbar",

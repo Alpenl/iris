@@ -293,7 +293,7 @@ def observe(s, path, foreground):
 
 def exercise(binary, album):
     profile = tempfile.TemporaryDirectory(prefix="iris-animation-profile-")
-    with profile, UI["IrisHarnessSession"](binary, timeout=30, native_photos=False, profile=profile) as s:
+    with profile, UI["IrisHarnessSession"](binary, timeout=30, profile=profile) as s:
         reply(s, "focus-window 0")
         before = s.get_prop("loop-file")
         foreground = {}

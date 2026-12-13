@@ -37,6 +37,22 @@ pub enum SourceEntryKind {
     Live,
 }
 
+/// Structured failure category attached to `HostCommand::SourceError` so the host
+/// can offer appropriate recovery actions without sniffing localized error strings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceErrorKind {
+    /// Transient network, timeout, backpressure, or unclassified failure -> Retry.
+    #[default]
+    Network,
+    /// Credentials rejected or missing (e.g. HTTP 401/403) -> Update credentials + Retry.
+    Auth,
+    /// Invalid endpoint, protocol/auth mode, or quota/path configuration -> Retry + Edit settings.
+    Config,
+    /// Target folder or resource was not found (e.g. HTTP 404) -> Retry + Edit settings.
+    NotFound,
+}
+
 /// Quality / CDN route variant for a playable stream (e.g. 4K, 1080P, Backup).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,7 +63,7 @@ pub struct StreamVariant {
 
 #[cfg(test)]
 mod tests {
-    use super::{MediaKind, SourceEntryKind, SourceManageAction, StreamVariant};
+    use super::{MediaKind, SourceEntryKind, SourceErrorKind, SourceManageAction, StreamVariant};
 
     #[test]
     fn shared_source_value_types_roundtrip() {
@@ -67,6 +83,17 @@ mod tests {
             serde_json::to_string(&SourceEntryKind::Live).unwrap(),
             r#""live""#
         );
+        assert_eq!(
+            serde_json::to_string(&[
+                SourceErrorKind::Network,
+                SourceErrorKind::Auth,
+                SourceErrorKind::Config,
+                SourceErrorKind::NotFound,
+            ])
+            .unwrap(),
+            r#"["network","auth","config","not_found"]"#
+        );
+        assert_eq!(SourceErrorKind::default(), SourceErrorKind::Network);
         let variant = StreamVariant {
             id: "1080p".into(),
             label: "1080P".into(),

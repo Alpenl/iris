@@ -29,14 +29,6 @@ use super::super::window_manager::WindowManager;
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
-fn provider_short_name<'a>(plugin_id: &str, spec_label: &'a str) -> &'a str {
-    if plugin_id == "iris.webdav" {
-        "WebDAV"
-    } else {
-        spec_label.trim()
-    }
-}
-
 /// Formats `+ 添加 <Provider>` with proper CJK–ASCII word spacing (e.g. `+ 添加 WebDAV 远程存储`
 /// vs `+ 添加百度网盘`).
 fn format_add_provider_label(loc: UiLocale, provider_label: &str) -> String {
@@ -448,8 +440,8 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let single_provider = providers.len() == 1;
     let provider_buttons = providers.into_iter().enumerate().map(|(i, (pid, spec))| {
+        let short_name = spec.display_short_name().to_owned();
         let cmd = spec.add_command_id;
-        let short_name = provider_short_name(&pid, &spec.label).to_owned();
         let label = format_add_provider_label(loc, &short_name);
         let add = Button::text(
             ("src-provider-add", i),

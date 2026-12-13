@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check centered 1:1 detail in fresh mpv and native photo windows.
+"""Check centered 1:1 detail in a fresh native photo window.
 
 Times from the actual-size key include IPC and sampling. The ready time
 tracks the application's 100% state with no pending decode. The visible
@@ -86,42 +86,40 @@ def matches(frame, actual):
 
 
 def verify_observations(data):
-    if set(data) != {"mpv", "native"}:
-        raise ValueError("both photo backends are required")
-    for name, row in data.items():
-        native = name == "native"
-        times = (row["ack_ms"], row["ready_upper_ms"], row["visible_upper_ms"])
-        if (not all(type(t) in (int, float) and math.isfinite(t) for t in times)
-                or not 0 < times[0] <= times[1] <= times[2] <= TIMEOUT * 1000):
-            raise ValueError("invalid actual-size timing")
-        for actual, frame in ((False, row["fit"]), (True, row["actual"])):
-            expected = ("full" if actual else "fit") if native else "fallback"
-            if (frame["native"] is not native or frame["stage"] != expected
-                    or frame["ready"] is not True or frame["upgrading"] is not False
-                    or frame["path_match"] is not True or frame["source"] != list(SOURCE)
-                    or any(type(v) is not int for v in (*frame["source"], *frame["output"]))):
-                raise ValueError(f"unexpected {name} image or decode stage")
-            w, h = frame["output"]
-            if native and not actual:
-                if not (0 < w < SOURCE[0] and 0 < h < SOURCE[1]
-                        and abs(w * SOURCE[1] - h * SOURCE[0]) <= max(SOURCE)):
-                    raise ValueError("native fit did not use a reduced decode")
-            elif frame["output"] != list(SOURCE):
-                raise ValueError("full-resolution decode missing")
-            sw, sh = frame["surface"]
-            zoom, px, py = frame["view"]
-            if (not all(type(v) in (float, int) and math.isfinite(v) for v in (sw, sh, zoom, px, py))
-                    or min(sw, sh) < 170 or not 0 <= zoom <= 20 or px != 0 or py != 0):
-                raise ValueError("invalid centered image geometry")
-            fit = min(sw / SOURCE[0], sh / SOURCE[1])
-            if fit >= 1 or (not actual and zoom != 0) or (actual and (
-                    frame["label"] != "100%" or not math.isclose(fit * 2 ** zoom, 1, rel_tol=0.002))):
-                raise ValueError("incorrect physical pixel scale")
-            if not matches(frame, actual):
-                raise ValueError(f"wrong {name} center registration or unresolved detail")
+    if set(data) != {"ack_ms", "ready_upper_ms", "visible_upper_ms", "fit", "actual"}:
+        raise ValueError("incomplete native photo detail observations")
+    times = (data["ack_ms"], data["ready_upper_ms"], data["visible_upper_ms"])
+    if (not all(type(t) in (int, float) and math.isfinite(t) for t in times)
+            or not 0 < times[0] <= times[1] <= times[2] <= TIMEOUT * 1000):
+        raise ValueError("invalid actual-size timing")
+    for actual, frame in ((False, data["fit"]), (True, data["actual"])):
+        expected = "full" if actual else "fit"
+        if (frame["native"] is not True or frame["stage"] != expected
+                or frame["ready"] is not True or frame["upgrading"] is not False
+                or frame["path_match"] is not True or frame["source"] != list(SOURCE)
+                or any(type(v) is not int for v in (*frame["source"], *frame["output"]))):
+            raise ValueError("unexpected native image or decode stage")
+        w, h = frame["output"]
+        if not actual:
+            if not (0 < w < SOURCE[0] and 0 < h < SOURCE[1]
+                    and abs(w * SOURCE[1] - h * SOURCE[0]) <= max(SOURCE)):
+                raise ValueError("native fit did not use a reduced decode")
+        elif frame["output"] != list(SOURCE):
+            raise ValueError("full-resolution decode missing")
+        sw, sh = frame["surface"]
+        zoom, px, py = frame["view"]
+        if (not all(type(v) in (float, int) and math.isfinite(v) for v in (sw, sh, zoom, px, py))
+                or min(sw, sh) < 170 or not 0 <= zoom <= 20 or px != 0 or py != 0):
+            raise ValueError("invalid centered image geometry")
+        fit = min(sw / SOURCE[0], sh / SOURCE[1])
+        if fit >= 1 or (not actual and zoom != 0) or (actual and (
+                frame["label"] != "100%" or not math.isclose(fit * 2 ** zoom, 1, rel_tol=0.002))):
+            raise ValueError("incorrect physical pixel scale")
+        if not matches(frame, actual):
+            raise ValueError("wrong native center registration or unresolved detail")
 
 
-def observe(s, path, native, timing, start=None):
+def observe(s, path, timing, start=None):
     actual = start is not None
     snapshot = s.private_dir / "photo-detail.png"
 
@@ -130,7 +128,7 @@ def observe(s, path, native, timing, start=None):
         if not state["media_ready"] or state["photo_upgrading"]:
             return None
         if actual:
-            if state["photo_zoom_label"] != "100%" or (native and state["photo_stage"] != "full"):
+            if state["photo_zoom_label"] != "100%" or state["photo_stage"] != "full":
                 return None
             timing.setdefault("ready_upper_ms", elapsed(start))
         line = UI["reply"](s, "state")
@@ -154,29 +152,23 @@ def observe(s, path, native, timing, start=None):
 
     frame = UI["wait"](capture, lambda f: f and matches(f, actual),
                        "1:1 detail" if actual else "fitted corners", timeout=TIMEOUT)
-    # All synchronous mpv reads happen outside the timed section.
     if actual:
         timing["visible_upper_ms"] = frame.pop("captured_ms")
     frame["path_match"] = path_matches(s, path, {"photo_native": frame["native"]})
-    if not native:
-        frame["source"] = [int(s.get_prop("video-params/" + a)) for a in ("w", "h")]
-        frame["output"] = [int(s.get_prop("video-out-params/" + a)) for a in ("dw", "dh")]
-        frame["surface"] = [int(s.get_prop("osd-" + a)) for a in ("width", "height")]
-        frame["view"] = [float(s.get_prop("video-" + k)) for k in ("zoom", "pan-x", "pan-y")]
     return frame
 
 
-def exercise(binary, path, native):
+def exercise(binary, path):
     profile = tempfile.TemporaryDirectory(prefix="iris-detail-profile-")
-    with profile, UI["IrisHarnessSession"](binary, profile=profile, timeout=TIMEOUT, native_photos=native) as s:
+    with profile, UI["IrisHarnessSession"](binary, profile=profile, timeout=TIMEOUT) as s:
         prepare_window(s, {})
-        PIPELINE["opened"](s, path, native=native)
+        PIPELINE["opened"](s, path, native=True)
         row = {}
-        row["fit"] = observe(s, path, native, row)
+        row["fit"] = observe(s, path, row)
         start = time.perf_counter()
         UI["key"](s, "space")
         row["ack_ms"] = elapsed(start)
-        row["actual"] = observe(s, path, native, row, start)
+        row["actual"] = observe(s, path, row, start)
         return row
 
 
@@ -196,11 +188,10 @@ def main():
         path = Path(folder).resolve() / "detail.png"
         write_fixture(path)
         fixtures = {path.name: run.watch(path)}
-        data = {name: exercise(binary, path, name == "native") for name in ("mpv", "native")}
+        data = exercise(binary, path)
         verify_observations(data)
         run.passed("photo-detail", dict(executable_sha256=exe, fixtures=fixtures, observations=data), exe, fixtures)
-    for name, row in data.items():
-        print(f"{name} centered 1:1 detail observed within {row['visible_upper_ms']:.2f} ms of key dispatch.")
+    print(f"native centered 1:1 detail observed within {data['visible_upper_ms']:.2f} ms of key dispatch.")
 
 
 if __name__ == "__main__":

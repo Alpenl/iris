@@ -312,7 +312,7 @@ def main():
             db = Path(folder) / "annotations.json"
             stars = {photos[-1].as_uri(): {"rating": 5}}
             db.write_text(json.dumps(stars), encoding="utf-8")
-            with UI["IrisHarnessSession"](binary, timeout=30, profile=profile, native_photos=True) as s:
+            with UI["IrisHarnessSession"](binary, timeout=30, profile=profile) as s:
                 data = exercise(s, photos)
             check(json.loads(db.read_text(encoding="utf-8")) == stars, "gallery moved a rating to a hidden photo")
         check(before == inventory(album), "gallery touched its source files")

@@ -48,41 +48,6 @@ pub const fn error_message(code: iris_api::v2::ErrorCode) -> &'static str {
     }
 }
 
-/// Export a single-threaded callback receiving raw JSON (`serde_json::Value`).
-/// Prefer [`export_typed_plugin!`] for standard ABI v2 plugins.
-#[macro_export]
-macro_rules! export_plugin {
-    ($handler:path) => {
-        #[cfg(target_arch = "wasm32")]
-        #[unsafe(no_mangle)]
-        pub extern "C" fn iris_abi_version() -> i32 {
-            $crate::api::v2::ABI_VERSION as i32
-        }
-        #[cfg(target_arch = "wasm32")]
-        #[unsafe(no_mangle)]
-        pub extern "C" fn iris_alloc(len: u32) -> u32 {
-            $crate::guest::allocate(len)
-        }
-        #[cfg(target_arch = "wasm32")]
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn iris_dealloc(ptr: u32, len: u32) {
-            // SAFETY: the host returns exactly the SDK allocation's ptr/len.
-            unsafe { $crate::guest::deallocate(ptr, len) }
-        }
-        #[cfg(target_arch = "wasm32")]
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn iris_on_event(ptr: u32, len: u32) -> u64 {
-            // SAFETY: the host owns a live allocation throughout this callback.
-            unsafe { $crate::guest::dispatch(ptr, len, $handler) }
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        const _: fn() = || {
-            fn check<C>(_: fn($crate::serde_json::Value) -> $crate::api::v2::Reply<C>) {}
-            check($handler);
-        };
-    };
-}
-
 /// Export a typed ABI v2 plugin without intermediate `serde_json::Value` parsing
 /// or `format!("{code:?}")` binary bloat.
 ///

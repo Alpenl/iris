@@ -8,7 +8,7 @@ use gpui::{Context, Window};
 use iris_api::SourceManageAction;
 use iris_app::{
     ActiveSource, BookmarkAction, DirectStreamTarget, MediaOpenCommit, StepAction,
-    parse_direct_stream_input_for,
+    parse_direct_stream_input,
 };
 use iris_core::bookmarks::PinnedBookmark;
 use iris_core::catalog::{CatalogItem, CatalogItemKind, MediaFilter};
@@ -353,7 +353,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let loc = self.ui_locale();
-        match parse_direct_stream_input_for(loc, raw_url, title) {
+        match parse_direct_stream_input(loc, raw_url, title) {
             DirectStreamTarget::Empty => {}
             DirectStreamTarget::LocalPath(path) => self.open_path(&path, cx),
             DirectStreamTarget::InvalidScheme => {

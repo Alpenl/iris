@@ -4,16 +4,17 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use iris_api::v2::{Capability, ErrorCode, Id};
+use iris_api::v2::{Capability, ErrorCode, Id, SourceErrorKind};
 use iris_core::media_uri::MediaUri;
+use iris_plugin_host::SourceError;
 
 use super::PluginController;
 use super::ports::{
     OpenUrlOutcome, PluginBatchOutcome, PluginContext, PluginSideEffect, SessionPort,
 };
 use super::sources::{
-    ActiveSource, PendingBrowseRequest, PendingResolveRequest, PluginSourceView, SOURCE_TIMEOUT,
-    SourceErrorKind, build_browse_target, find_plugin_playlist_index,
+    ActiveSource, PendingBrowseRequest, PendingResolveRequest, PendingSourceErrorTarget,
+    PluginSourceView, SOURCE_TIMEOUT, build_browse_target, find_plugin_playlist_index,
     find_plugin_playlist_index_any, remote_search_query, save_player_progress_sync,
     select_url_resolver, validate_resolve_args,
 };
@@ -48,24 +49,25 @@ impl PluginController {
         active_source: &mut ActiveSource,
         plugin_id: &str,
         request_id: Id,
-        message: String,
+        error: SourceError,
     ) -> (bool, PluginBatchOutcome) {
         let mut out = PluginBatchOutcome::default();
-        let Some(kind) = self.browse.take_error(active_source, plugin_id, request_id) else {
+        let Some(target) = self.browse.take_error(active_source, plugin_id, request_id) else {
             return (false, out);
         };
-        match kind {
-            SourceErrorKind::Resolve => {
+        let toast_message = error.message.clone();
+        match target {
+            PendingSourceErrorTarget::Resolve => {
                 out.effects.push(PluginSideEffect::MediaLoadCancelled);
                 out.domain.playback_changed = true;
             }
-            SourceErrorKind::Browse { source_id } => {
+            PendingSourceErrorTarget::Browse { source_id } => {
                 self.browse.mark_source_failed(plugin_id, &source_id);
                 if let ActiveSource::Plugin(ps) = active_source
                     && ps.plugin_id == plugin_id
                     && ps.source_id == source_id
                 {
-                    ps.error = Some(message.clone());
+                    ps.error = Some(error);
                     ps.next_page = None;
                     let has_last_seen = self.browse.restore_last_seen(
                         plugin_id,
@@ -78,7 +80,7 @@ impl PluginController {
             }
         }
         let prefix = self.locale.pick("数据源错误", "Source Error");
-        out.push_toast(format!("{prefix} · {message}"), false);
+        out.push_toast(format!("{prefix} · {toast_message}"), false);
         (true, out)
     }
 
@@ -93,7 +95,16 @@ impl PluginController {
             .locale
             .pick("数据源请求超时", "Source request timed out")
             .into();
-        let (_, out) = self.handle_source_error(active_source, plugin_id, request_id, msg);
+        let (_, out) = self.handle_source_error(
+            active_source,
+            plugin_id,
+            request_id,
+            SourceError {
+                message: msg,
+                kind: SourceErrorKind::Network,
+                focus_field: None,
+            },
+        );
         out
     }
 

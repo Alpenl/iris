@@ -2,11 +2,11 @@
   "id": "example.slate-minimal",
   "name": "石板极简无边框",
   "version": "0.1.0",
-  "api_version": "0.0.1",
+  "api_version": "0.0.2",
   "protocol": 2,
   "abi": 2,
   "author": "Iris Examples",
-  "description": "纯声明式极简无边框视觉主题与 UiShellSpec 壳层自由度示例（隐藏标题栏、零分割线、贴边底缘悬浮底栏与视口拖拽），不执行 Guest 代码。",
+  "description": "纯声明式极简无边框视觉主题、零分割线壳层外观提示与正交无框观影预设示例，不执行 Guest 代码。",
   "entry": null,
   "permissions": [
     "ui_theme"
@@ -41,15 +41,8 @@
     "dock_height": 36.0,
     "row_height": 26.0,
     "corner_radius": 0.0,
-    "density": "compact",
-    "preferred_chrome_style": "minimal",
     "shell": {
-      "titlebar": "hidden",
-      "dock": "bottom_hover",
       "hide_dividers": true,
-      "sidebar_entries": "bottom",
-      "viewport_drag_window": true,
-      "fit_window_to_video": true,
       "dock_margin": 0.0
     }
   },
@@ -59,8 +52,9 @@
     "icon": "layers",
     "layout": {
       "theme": "self",
-      "chrome_style": "minimal",
-      "fit_window_to_video": "on",
+      "window_frame": "frameless",
+      "dock_style": "standard",
+      "fit_window_to_video": true,
       "directory_open": false
     }
   }

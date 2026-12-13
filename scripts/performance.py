@@ -288,28 +288,25 @@ def ui_profile():
         yield profile
 
 
-def ui_workloads(data, ui, session, movie, photos, *, key_events):
+def ui_workloads(data, ui, session, movie, photos):
     with observation(data, "render") as render:
         ui["reply"](session, "focus-window 0")
         size = session.resize(*UI_SIZE)["window"]
-        supported = key_events and ui["start_render_probe"](session)
+        ui["start_render_probe"](session)
         if movie is not None:
             with observation(data, "video") as row:
                 ui["perf_video"](session, movie, row)
                 fixture(data, "video_output", {k: row["output"][k] for k in ("current-vo", "current-ao", "hwdec-current")})
         with observation(data, "photo") as row:
-            ui["perf_photos"](session, photos, row, key_events=key_events)
-        if not key_events:
-            return
-        if supported and movie and "video" not in data["errors"] and "photo" not in data["errors"]:
+            ui["perf_photos"](session, photos, row)
+        if movie and "video" not in data["errors"] and "photo" not in data["errors"]:
             fixture(data, "render", {"window": size, "video": data["fixtures"].get("video"),
                                      "photos": data["fixtures"]["photo"]})
             state = ui["perf_snapshot"](session)
             render["values"]["gpui.interval_ms"] = [v / 1000 for v in state["render_intervals_us"]]
             render["images"] = {k: state[k] for k in IMAGE_COUNTS}
         else:
-            data["missing"]["render"] = ("incomplete interaction sequence" if supported
-                                          else "devtools does not implement perf-start")
+            data["missing"]["render"] = "incomplete interaction sequence"
 
 
 def preview(data, ui, session, folder, scope, count, row):
@@ -325,22 +322,13 @@ def preview(data, ui, session, folder, scope, count, row):
     ui["key"](session, "t")
     size = session.resize(*UI_SIZE)["window"]
     fixture(data, scope, {"movie": identity, "passes": count, "window": size})
-    try:
-        ui["interaction"](session)
-    except RuntimeError as exc:
-        if "unknown command: interaction" not in str(exc):
-            raise
-        data["missing"][scope] = "requires devtools interaction snapshots"
-        return
-    supported = ui["start_render_probe"](session)
+    ui["interaction"](session)
+    ui["start_render_probe"](session)
     sweep = ui["sweep"] if scope == "timeline" else ui["sweep_covers"]
     row["passes"] = sweep(session, count)
     row["values"][f"{scope}.pass_ms"] = [p["elapsed_ms"] for p in row["passes"] if p["phase"] == "eviction"]
-    if supported:
-        state = ui["perf_snapshot"](session)
-        row["values"].update({f"{scope}.{k}": state[k] for k in IMAGE_COUNTS})
-    else:
-        data["missing"][scope] = "devtools does not implement perf-start"
+    state = ui["perf_snapshot"](session)
+    row["values"].update({f"{scope}.{k}": state[k] for k in IMAGE_COUNTS})
 
 
 def color_fixture(movie):
@@ -402,12 +390,6 @@ def visible_frames(session, movie, row):
 
 def capture_ui(data, args):
     ui = runpy.run_path(str(SCRIPTS / "test-window-interactions.py"))
-    key_events = not args.no_key_events
-    data["fixtures"]["key_events"] = key_events
-    if not key_events:
-        for metric in ("cold.first_interaction_ms", "cold.tab_ms", "warm.first_interaction_ms",
-                       "warm.tab_ms", "photo.flip_ms", "render", "cycles", "timeline", "covers"):
-            data["missing"][metric] = "disabled by --no-key-events"
     binary = args.devtools_bin.resolve(strict=True)
     session_type = ui["IrisHarnessSession"]
     with tempfile.TemporaryDirectory(prefix="iris-perf-media-") as folder:
@@ -433,20 +415,18 @@ def capture_ui(data, args):
                     with ExitStack() as stack:
                         with observation(data, mode) as row:
                             session = stack.enter_context(session_type(binary, profile=profile))
-                            ui["perf_startup"](session, mode, row, key_events=key_events)
+                            ui["perf_startup"](session, mode, row)
                             fixture(data, mode, {"window": row["window"], "sidebar": row["sidebar"]})
                         if "error" in row:
                             data["missing"]["warm"] = "incomplete startup pair"
                             break
                         if mode == "warm":
-                            ui_workloads(data, ui, session, movie, photos, key_events=key_events)
+                            ui_workloads(data, ui, session, movie, photos)
                             if args.visible_frames:
                                 with observation(data, "pixels") as row:
                                     sha = digest(patch) if patch.exists() else color_fixture(patch)
                                     fixture(data, "pixels", {"sha256": sha, "window": session.query_ui_json()["window"]})
                                     visible_frames(session, patch, row)
-        if not key_events:
-            return
         if sys.platform != "darwin" or not args.cycles:
             data["missing"]["cycles"] = "requires macOS and --cycles > 0"
         elif movie:
@@ -586,8 +566,6 @@ def compare(before, after):
                 entry["reason"] = "different binary architecture"
             elif before["harness"]["sha256"] != after["harness"]["sha256"]:
                 entry["reason"] = "different harness"
-            elif binary == "devtools" and before["fixtures"].get("key_events") != after["fixtures"].get("key_events"):
-                entry["reason"] = "different keyboard input mode"
             elif before["fixtures"].get(scope) != after["fixtures"].get(scope):
                 entry["reason"] = "different fixture"
             elif scope in ("video", "render") and before["fixtures"].get("video_output") != after["fixtures"].get("video_output"):
@@ -643,9 +621,7 @@ def main(argv=None):
     for flag in ("--build", "--workload-build", "--devtools-build"):
         cap.add_argument(flag, choices=("release", "debug"), default="release")
     cap.add_argument("--runs", type=int, default=5)
-    cap.add_argument("--cycles", type=int, help="macOS new-window/open/close cycles (default 5)")
-    cap.add_argument("--no-key-events", action="store_true",
-                     help="omit keyboard-driven probes on older devtools builds")
+    cap.add_argument("--cycles", type=int, default=5, help="macOS new-window/open/close cycles (default 5)")
     cap.add_argument("--visible-frames", action="store_true",
                      help="observe color changes in disposable macOS test window snapshots")
     cap.add_argument("--sweep", type=int, default=0, help="oversubscribed timeline passes")
@@ -665,10 +641,6 @@ def main(argv=None):
             else:
                 render_comparison(before, after)
             return 0
-        if args.no_key_events and (not args.devtools_bin or args.cycles or args.sweep or args.covers):
-            parser.error("--no-key-events requires --devtools-bin and excludes cycles, sweeps and covers")
-        if args.cycles is None:
-            args.cycles = 0 if args.no_key_events else 5
         if not 1 <= args.runs <= 100 or not all(0 <= n <= 100 for n in (args.cycles, args.sweep, args.covers)):
             parser.error("runs must be 1–100 and pass counts 0–100")
         if bool(args.devtools_bin) != bool(args.devtools_commit):

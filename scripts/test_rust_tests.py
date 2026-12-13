@@ -127,7 +127,7 @@ class IgnoredCoverageTests(unittest.TestCase):
                      ("iris-app", "player_scoped_plugin"): {"sustained_4k_scoped_transport"}}
         index = json.loads((SCRIPTS.parent / "Resources/Plugins/index.json").read_bytes())
         system, arch = run_evidence.host()
-        smoke = {"status": "ok", "protocol": 2, "abi": 2, "api_version": "0.0.1", "engine": "pulley64",
+        smoke = {"status": "ok", "protocol": 2, "abi": 2, "api_version": "0.0.2", "engine": "pulley64",
                  "os": system, "arch": "aarch64" if arch == "arm64" else arch, "debug": True,
                  "plugins": [{"plugin": row["id"], "content_sha256": row["content_sha256"], "wasm_bytes": 100,
                               "compile_ms": 1.0, "cache_hit_ms": 0.0, "instantiate_ms": 0.1, "callback_ms": 0.2}

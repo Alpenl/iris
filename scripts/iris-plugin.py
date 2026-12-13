@@ -24,7 +24,7 @@ ROOT = SCRIPT_DIR.parent
 
 PROTOCOL_VERSION = 2
 ABI_VERSION = 2
-PLUGIN_API_VERSION = "0.0.1"
+PLUGIN_API_VERSION = "0.0.2"
 MESSAGE_LIMIT = 64 * 1024
 WASM_LIMIT = 16 * 1024 * 1024
 EXPANDED_LIMIT = 64 * 1024 * 1024
@@ -143,7 +143,7 @@ def validate_manifest(manifest: dict, *, allow_official: bool = False) -> None:
     if entry is None and not (manifest.get("theme") or manifest.get("preset")):
         raise ValueError("declarative manifest (entry: null) must define 'theme' or 'preset'")
     if "chrome" in manifest:
-        raise ValueError("manifest 'chrome' field has been retired; use theme.preferred_chrome_style")
+        raise ValueError("manifest 'chrome' field has been retired; use 'theme.shell' or 'preset.layout'")
     permissions = manifest.get("permissions", [])
     if not isinstance(permissions, list) or not all(isinstance(p, str) for p in permissions):
         raise ValueError("manifest 'permissions' must be a list of capability strings")
@@ -321,14 +321,16 @@ mod tests {{
             .on_event(&mut host, scoped_event(1, gen0, ping.clone()))
             .unwrap();
         assert_eq!(cmds.len(), 2);
-        assert!(matches!(cmds[0], HostCommand::SetStatus {{ badge: Some(_) }}));
+        assert!(matches!(&cmds[0], HostCommand::SetStatuses {{ badges }} if badges.len() == 1));
         assert!(matches!(cmds[1], HostCommand::ShowToast {{ .. }}));
 
         let cmds = plugin
             .on_event(&mut host, scoped_event(1, gen1, ping))
             .unwrap();
         match &cmds[0] {{
-            HostCommand::SetStatus {{ badge: Some(b) }} => assert!(b.text.ends_with("1")),
+            HostCommand::SetStatuses {{ badges }} if badges.len() == 1 => {{
+                assert!(badges[0].text.ends_with("1"));
+            }}
             other => panic!("unexpected command: {{other:?}}"),
         }}
 
@@ -350,12 +352,12 @@ def _render_source_lib_rs(plugin_id: str, name: str) -> str:
 
 use iris_plugin_sdk::{{
     api::{{
-        SourceEntryKind,
+        SourceEntryKind, SourceErrorKind,
         v2::{{ErrorCode, HostCommand, HostEvent, Id, stream::StreamContext}},
     }},
     client::Host,
     serde_json::Value,
-    source::{{PageBuilder, SourceEntryBuilder, StreamBuilder}},
+    source::{{PageBuilder, SourceEntryBuilder, StreamBuilder, source_error}},
 }};
 
 pub const SAMPLE_SIZE: usize = 44 + 8000 * 2;
@@ -436,10 +438,12 @@ impl SourcePlugin {{
                 ..
             }} => {{
                 if source_id != "main" || entry_id != ENTRY_ID {{
-                    return Ok(vec![HostCommand::SourceError {{
+                    return Ok(vec![source_error(
                         request_id,
-                        message: "未找到请求的媒体条目".into(),
-                    }}]);
+                        "未找到请求的媒体条目",
+                        SourceErrorKind::NotFound,
+                        None,
+                    )]);
                 }}
                 let context_blob = host.scoped_blob(b"source-v1")?.transfer();
                 let cmd = StreamBuilder::random_access(
@@ -709,8 +713,6 @@ def cmd_init(args: argparse.Namespace) -> Path:
                 "timeline_fill": "#5AA9FF",
                 "timeline_ab": "#EEF2F8",
                 "corner_radius": 10.0,
-                "density": "comfortable",
-                "preferred_chrome_style": "floating",
             },
         }
         validate_manifest(manifest)

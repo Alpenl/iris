@@ -59,6 +59,12 @@ pub(crate) fn manifest(manifest: &iris_api::v2::Manifest) -> Result<(), ErrorCod
     }
     if let Some(provider) = &manifest.source_provider {
         single_line(&provider.label, 256)?;
+        if let Some(short_name) = &provider.short_name {
+            single_line(short_name, 64)?;
+            if short_name.trim().is_empty() {
+                return Err(ErrorCode::InvalidArgument);
+            }
+        }
         identifier(&provider.add_command_id)?;
         if provider.label.trim().is_empty()
             || !manifest
@@ -378,12 +384,6 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
             }
             Ok(())
         }
-        SetStatus { badge } => {
-            if let Some(badge) = badge {
-                validate_status_badge(badge)?;
-            }
-            Ok(())
-        }
         SetStatuses { badges } => {
             if badges.len() > 8 {
                 return Err(ErrorCode::QuotaExceeded);
@@ -430,6 +430,21 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
             if let Some(cancel) = &modal.cancel_label {
                 single_line(cancel, 128)?;
             }
+            if modal.secondary_actions.len() > 8 {
+                return Err(ErrorCode::QuotaExceeded);
+            }
+            let mut action_ids = BTreeSet::new();
+            for action in &modal.secondary_actions {
+                identifier(&action.id)?;
+                single_line(&action.label, 128)?;
+                if action.label.trim().is_empty() || !action_ids.insert(&action.id) {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+            }
+            if let Some(status) = &modal.status {
+                text(&status.text, 512)?;
+                ui::validate_opt_color(status.color.as_ref())?;
+            }
             if let Some(width) = modal.width {
                 finite(f64::from(width), 320., 920.)?;
             }
@@ -464,7 +479,17 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
             .map_err(|_| ErrorCode::InvalidArgument),
         RefreshSource { source_id } => identifier(source_id),
         ProvideSourcePage { page: value, .. } => page(value),
-        SourceError { message, .. } => text(message, 1024),
+        SourceError {
+            message,
+            focus_field,
+            ..
+        } => {
+            text(message, 1024)?;
+            if let Some(field) = focus_field {
+                identifier(field)?;
+            }
+            Ok(())
+        }
         ResolveStream { media, .. } => {
             let stream = &media.stream;
             for value in stream.source_id.iter() {
@@ -827,7 +852,11 @@ mod tests {
             command(&HostCommand::SetTheme {
                 theme: Some(Box::new(iris_api::UiThemeSpec {
                     danger: Some("#F87171".into()),
-                    preferred_chrome_style: Some(iris_api::ChromeStyle::Floating),
+                    shell: Some(iris_api::UiShellSpec {
+                        hide_dividers: Some(true),
+                        floating_dock_max_width: Some(840.0),
+                        dock_margin: Some(12.0),
+                    }),
                     ..Default::default()
                 })),
             }),
@@ -1001,5 +1030,172 @@ mod tests {
             }),
             Err(ErrorCode::Unsupported)
         );
+    }
+
+    #[test]
+    fn api_0_0_2_modal_source_error_and_provider_short_name_validation_boundaries() {
+        use iris_api::{
+            Color, CommandSpec, FieldCondition, ModalAction, ModalStatus, PluginModal,
+            SourceErrorKind, SourceProviderSpec, Widget,
+            v2::{Id, Manifest},
+        };
+
+        // 1. OpenModal validates secondary_actions, status, and visible_when.
+        let valid_modal = PluginModal {
+            id: "webdav.add".into(),
+            title: "Add Server".into(),
+            subtitle: None,
+            widgets: vec![Widget::Input {
+                id: "secret".into(),
+                label: Some("Password".into()),
+                value: String::new(),
+                placeholder: String::new(),
+                secret: true,
+                action_id: None,
+                visible_when: Some(FieldCondition::equals_any("auth", ["basic", "bearer"])),
+            }],
+            submit_label: Some("Save".into()),
+            cancel_label: Some("Cancel".into()),
+            secondary_actions: vec![ModalAction {
+                id: "test_conn".into(),
+                label: "Test Connection".into(),
+            }],
+            status: Some(ModalStatus {
+                text: "Connected (200 OK)".into(),
+                color: Some(Color::Accent),
+            }),
+            timer: None,
+            width: None,
+            max_height: None,
+            hide_footer: false,
+        };
+        assert_eq!(
+            command(&HostCommand::OpenModal {
+                modal: Box::new(valid_modal.clone()),
+            }),
+            Ok(())
+        );
+
+        let mut dup_actions = valid_modal.clone();
+        dup_actions.secondary_actions.push(ModalAction {
+            id: "test_conn".into(),
+            label: "Duplicate".into(),
+        });
+        assert_eq!(
+            command(&HostCommand::OpenModal {
+                modal: Box::new(dup_actions),
+            }),
+            Err(ErrorCode::InvalidArgument)
+        );
+
+        let mut blank_action_label = valid_modal.clone();
+        blank_action_label.secondary_actions[0].label = "   ".into();
+        assert_eq!(
+            command(&HostCommand::OpenModal {
+                modal: Box::new(blank_action_label),
+            }),
+            Err(ErrorCode::InvalidArgument)
+        );
+
+        let mut too_many_actions = valid_modal.clone();
+        too_many_actions.secondary_actions = (0..9)
+            .map(|i| ModalAction {
+                id: format!("act_{i}"),
+                label: format!("Action {i}"),
+            })
+            .collect();
+        assert_eq!(
+            command(&HostCommand::OpenModal {
+                modal: Box::new(too_many_actions),
+            }),
+            Err(ErrorCode::QuotaExceeded)
+        );
+
+        let mut bad_status_color = valid_modal.clone();
+        bad_status_color.status = Some(ModalStatus {
+            text: "Bad".into(),
+            color: Some(Color::Hex("not-hex".into())),
+        });
+        assert_eq!(
+            command(&HostCommand::OpenModal {
+                modal: Box::new(bad_status_color),
+            }),
+            Err(ErrorCode::InvalidArgument)
+        );
+
+        let mut bad_visible_when = valid_modal;
+        bad_visible_when.widgets = vec![Widget::Label {
+            text: "Hint".into(),
+            muted: true,
+            mono: false,
+            color: None,
+            size: None,
+            bold: false,
+            visible_when: Some(FieldCondition {
+                field: "auth".into(),
+                equals_any: Vec::new(),
+            }),
+        }];
+        assert_eq!(
+            command(&HostCommand::OpenModal {
+                modal: Box::new(bad_visible_when),
+            }),
+            Err(ErrorCode::InvalidArgument)
+        );
+
+        // 2. HostCommand::SourceError validates focus_field identifier.
+        assert_eq!(
+            command(&HostCommand::SourceError {
+                request_id: Id(1),
+                message: "Unauthorized".into(),
+                kind: SourceErrorKind::Auth,
+                focus_field: Some("secret".into()),
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            command(&HostCommand::SourceError {
+                request_id: Id(1),
+                message: "Unauthorized".into(),
+                kind: SourceErrorKind::Auth,
+                focus_field: Some("bad field!".into()),
+            }),
+            Err(ErrorCode::InvalidArgument)
+        );
+
+        // 3. Manifest validates SourceProviderSpec.short_name (including bidi control chars).
+        let mut m: Manifest = serde_json::from_str(
+            r#"{
+                "id": "vendor.dav",
+                "name": "WebDAV",
+                "version": "1.0.0",
+                "api_version": "0.0.2",
+                "protocol": 2,
+                "abi": 2,
+                "entry": "plugin.wasm"
+            }"#,
+        )
+        .unwrap();
+        m.commands.push(CommandSpec {
+            id: "add_server".into(),
+            title: "Add Server".into(),
+            subtitle: None,
+            shortcut_hint: None,
+            context_menu: false,
+        });
+        m.source_provider = Some(SourceProviderSpec {
+            label: "WebDAV 远程存储".into(),
+            short_name: Some("WebDAV".into()),
+            add_command_id: "add_server".into(),
+        });
+        assert_eq!(manifest(&m), Ok(()));
+        assert_eq!(
+            m.source_provider.as_ref().unwrap().display_short_name(),
+            "WebDAV"
+        );
+        m.source_provider.as_mut().unwrap().short_name = Some("WebDAV\u{202E}".into());
+        assert_eq!(manifest(&m), Err(ErrorCode::InvalidArgument));
+        m.source_provider.as_mut().unwrap().short_name = Some("   ".into());
+        assert_eq!(manifest(&m), Err(ErrorCode::InvalidArgument));
     }
 }

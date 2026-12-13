@@ -158,15 +158,15 @@ def alpha_visible(sample, mode):
     return all(match(v, [color]*3) for v in values)
 
 
-def backgrounds(s, path, native):
-    PIPE["opened"](s, path, native=native)
+def backgrounds(s, path):
+    PIPE["opened"](s, path, native=True)
     samples = {}
     for mode in ("dark", "light", "checker"):
         check(reply(s, "photo-background " + mode) == "ok", f"unavailable {mode}")
         wait(lambda: interaction(s), lambda r: r["photo_background"] == mode, "background choice")
         samples[mode] = wait(lambda: alpha_samples(s), lambda v: alpha_visible(v, mode),
                              f"{mode} pixels", timeout=10)
-        print(f"{'native' if native else 'mpv'} {mode} at 50% alpha: {samples[mode]['half']}", flush=True)
+        print(f"native {mode} at 50% alpha: {samples[mode]['half']}", flush=True)
     check(reply(s, "photo-background dark") == "ok", "restore dark")
     return samples
 
@@ -255,7 +255,7 @@ def verify_observations(data, platform=None):
 
     require(set(data) == {"default_native", "errors", "shuffle", "dates", "long", "alpha"})
     system = platform or ("macos" if sys.platform == "darwin" else "windows")
-    require(system in {"macos", "windows"} and data["default_native"] is False)
+    require(system in {"macos", "windows"} and data["default_native"] is True)
     errors = data["errors"]
     require(errors["cold"] == [0, 1] and errors["stopped"] is True and len(errors["turns"]) == 2)
     for row, (a, b) in zip(errors["turns"], ((0, 2), (2, 0)), strict=True):
@@ -278,20 +278,20 @@ def verify_observations(data, platform=None):
     require(top[0] == 0 < step[0] < top[1] == step[1] and 0 < resized[0] < resized[1] < top[1]
             and end[0] == end[1] == resized[1] and abs(step[0]/step[1] - resized[0]/resized[1]) < .0001
             and correct_card(tall["first"], "RGRG") and correct_card(tall["last"], "BYBY"))
-    require(set(data["alpha"]) == {"native", "mpv"})
-    for modes in data["alpha"].values():
-        for mode in ("dark", "light", "checker"):
-            require(alpha_visible(modes[mode], mode))
-        a, b, c = (modes[k]["half"] for k in ("dark", "light", "checker"))
-        # Convert INK to the compositor's colour space, blend at 128/255
-        # over black, white, #808080 or #C0C0C0, then sample in sRGB.
-        # The same source maps to (87,177,104) in the Display P3 profile.
-        palettes = [((18, 90, 48), (145, 217, 175), (82, 154, 112), (114, 186, 144))]
-        if system == "macos":
-            palettes.append(((23, 90, 48), (158, 218, 176), (93, 155, 113), (126, 186, 145)))
-        require(any(match(a, dark, 6) and match(b, light, 6)
-                    and any(match(c, gray, 6) for gray in tiles)
-                    for dark, light, *tiles in palettes))
+    modes = data["alpha"]
+    require(isinstance(modes, dict) and set(modes) == {"dark", "light", "checker"})
+    for mode in ("dark", "light", "checker"):
+        require(alpha_visible(modes[mode], mode))
+    a, b, c = (modes[k]["half"] for k in ("dark", "light", "checker"))
+    # Convert INK to the compositor's colour space, blend at 128/255
+    # over black, white, #808080 or #C0C0C0, then sample in sRGB.
+    # The same source maps to (87,177,104) in the Display P3 profile.
+    palettes = [((18, 90, 48), (145, 217, 175), (82, 154, 112), (114, 186, 144))]
+    if system == "macos":
+        palettes.append(((23, 90, 48), (158, 218, 176), (93, 155, 113), (126, 186, 145)))
+    require(any(match(a, dark, 6) and match(b, light, 6)
+                and any(match(c, gray, 6) for gray in tiles)
+                for dark, light, *tiles in palettes))
 
 
 def exercise(binary, root):
@@ -299,22 +299,17 @@ def exercise(binary, root):
     alpha = root / "detail/alpha.png"
     paths = [root / f"dates/{i}.png" for i in range(3)]
     with profile as directory:
-        with UI["IrisHarnessSession"](binary, timeout=30, profile=profile, native_photos=None) as s:
+        with UI["IrisHarnessSession"](binary, timeout=30, profile=profile) as s:
             reply(s, "focus-window 0")
             s.resize(1010, 700)
             results = dict(errors=unreadable(s, root), default_native=interaction(s)["photo_native"])
             results["shuffle"] = shuffle(s, paths)
             results["dates"] = sort_by_date(s, paths)
             results["long"] = long_image(s, root / "detail/tall.png")
-            native = results["default_native"]
-            results["alpha"] = {"native" if native else "mpv": backgrounds(s, alpha, native)}
+            results["alpha"] = backgrounds(s, alpha)
         db = Path(directory) / "annotations.json"
         check(not db.exists() or json.loads(db.read_text(encoding="utf-8")) == {},
               "rating an unreadable file marked the retained picture")
-    with UI["IrisHarnessSession"](binary, timeout=30, native_photos=not native) as s:
-        reply(s, "focus-window 0")
-        s.resize(1010, 700)
-        results["alpha"]["mpv" if native else "native"] = backgrounds(s, alpha, not native)
     return results
 
 

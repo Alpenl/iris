@@ -1179,24 +1179,17 @@ def main():
         for reg_entry in registry_entries:
             reg_id = reg_entry.get("id", "")
             _require(bool(reg_id) and not reg_id.lower().startswith("iris."), f"{registry_path}: reserved id `{reg_id}`")
-            _require("api_version" not in reg_entry, f"{registry_path}: entry `{reg_id}` must omit api_version for <= v0.0.26 clients")
+            _require(
+                reg_entry.get("api_version") == plugin_api_version,
+                f"{registry_path}: entry `{reg_id}` api_version `{reg_entry.get('api_version')}` != PLUGIN_API_VERSION `{plugin_api_version}`",
+            )
             raw_spec = str(reg_entry.get("github_spec", "")).strip()
-            spec_body = raw_spec
+            _require(bool(raw_spec), f"{registry_path}: entry `{reg_id}` missing github_spec")
             if raw_spec.lower().startswith(("https://", "http://")):
                 _require(
                     raw_spec.lower().startswith("https://github.com/"),
                     f"{registry_path}: entry `{reg_id}` github_spec must target github.com: {raw_spec!r}",
                 )
-                spec_body = raw_spec[len("https://github.com/"):]
-            elif raw_spec.lower().startswith("github:"):
-                spec_body = raw_spec[len("github:"):].strip()
-            elif raw_spec.lower().startswith("gh:"):
-                spec_body = raw_spec[len("gh:"):].strip()
-            owner = spec_body.lstrip("/").split("/", 1)[0]
-            _require(
-                owner.lower() == "iris-plugins",
-                f"{registry_path}: entry `{reg_id}` owner `{owner}` must be `iris-plugins`",
-            )
             homepage = str(reg_entry.get("homepage") or "")
             _require(
                 "github.com/alpenl/" not in homepage.lower(),

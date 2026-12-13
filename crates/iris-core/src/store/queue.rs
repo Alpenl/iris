@@ -262,7 +262,7 @@ fn validate_persisted_queue(
         {
             return Err(QueueStoreError::InvalidSchema);
         }
-        let uri = MediaUri::parse_persisted(&raw.uri);
+        let uri = MediaUri::parse(&raw.uri);
         if !is_persistable_uri(&uri) {
             return Err(QueueStoreError::InvalidSchema);
         }

@@ -13,7 +13,7 @@ The quickest start is the template repository: open [iris-plugin-template](https
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-iris-plugin-sdk = "0.0.1"
+iris-plugin-sdk = "0.0.2"
 ```
 
 Build with `cargo build --release --target wasm32-unknown-unknown`, then package `plugin.json` plus the module into an `.irisplugin` (the template ships `pack.py` for this).

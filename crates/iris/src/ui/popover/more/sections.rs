@@ -6,7 +6,7 @@ use gpui::{
     AnyElement, App, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
-use iris_app::playback::video_eq_profile_label_for;
+use iris_app::playback::video_eq_profile_label;
 use iris_app::{EqChannel, UiLocale};
 use iris_core::settings::{OnEof, VideoEqProfile};
 
@@ -396,7 +396,7 @@ pub(super) fn render_eq_section(
                 let active = active_profile == Some(profile);
                 chip_button(
                     ("eq-profile", i),
-                    video_eq_profile_label_for(loc, profile),
+                    video_eq_profile_label(loc, profile),
                     active,
                     t,
                 )
@@ -422,7 +422,7 @@ pub(super) fn render_eq_section(
                 .flex_wrap()
                 .min_h(t.control_h_sm)
                 .child(
-                    ellipsis_text(ch.label_for(loc))
+                    ellipsis_text(ch.label(loc))
                         .flex_1()
                         .min_w(px(72.))
                         .text_size(t.text_sm)

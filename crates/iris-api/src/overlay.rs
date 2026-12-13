@@ -190,7 +190,7 @@ mod tests {
     #[test]
     fn overlay_nodes_deserialize_defaults_and_colors() {
         let json =
-            r#"{"kind":"text","x":0.5,"y":0.1,"text":"01:23:45","color":"text","align":"center"}"#;
+            r#"{"kind":"text","x":0.5,"y":0.1,"text":"01:23:45","color":"white","align":"center"}"#;
         let node: OverlayNode = serde_json::from_str(json).unwrap();
         assert_eq!(
             node,
@@ -211,6 +211,13 @@ mod tests {
                 max_width: None,
             }
         );
+
+        // Removed legacy color aliases are strictly rejected.
+        for legacy in ["text", "panel"] {
+            let raw =
+                format!(r#"{{"kind":"text","x":0.5,"y":0.1,"text":"hi","color":"{legacy}"}}"#);
+            assert!(serde_json::from_str::<OverlayNode>(&raw).is_err());
+        }
 
         let poly: OverlayNode = serde_json::from_str(
             r#"{"kind":"polyline","points":[[0.1,0.5],[0.5,0.2],[0.9,0.5]],"closed":true}"#,

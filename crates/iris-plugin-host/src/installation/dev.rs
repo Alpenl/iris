@@ -140,7 +140,7 @@ impl Installer {
             .record(&plugin_id)
             .map_err(|err| (err, None))?
             .ok_or((ErrorCode::StaleHandle, None))?;
-        let prior_manifest = self.read_prior_manifest(&prior);
+        let prior_manifest = self.read_manifest(&prior);
         let new_permissions: Vec<Capability> = package
             .manifest
             .permissions

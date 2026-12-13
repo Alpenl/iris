@@ -8,7 +8,7 @@ mod protocol;
 
 use iris_plugin_sdk::{
     api::{
-        SourceManageAction,
+        SourceErrorKind, SourceManageAction,
         v2::{ErrorCode, HostCommand, HostEvent, Id, task_result::StoreRead},
     },
     client::{Host, completed},
@@ -179,31 +179,12 @@ impl WebDav {
                 return Ok(browse::error(
                     request,
                     "这个位置的设置刚改过。重新打开它就能看到新的内容。",
+                    SourceErrorKind::Network,
+                    None,
                 ));
             }
-            return Ok(match job.complete(result, host) {
-                Ok(browse::Progress::Pending { commands, next_op }) => {
-                    if let Some(op) = next_op
-                        && let Err(code) = state.ops.track(op, WindowOp::Job(request))
-                    {
-                        host.close(op);
-                        job.cancel(host);
-                        return Ok(browse::failure(request, code));
-                    }
-                    state.jobs.insert(request, job);
-                    commands
-                }
-                Ok(browse::Progress::Finished(commands, cache)) => {
-                    if let Some(cache) = cache {
-                        state.cache = Some(*cache);
-                    }
-                    commands
-                }
-                Err(code) => {
-                    job.cancel(host);
-                    browse::failure(request, code)
-                }
-            });
+            let outcome = job.complete(result, host);
+            return Ok(self.advance_job(state, request, job, outcome, host));
         }
         if let HostEvent::RequestCancelled { request_id } = event {
             state.cancel(request_id, host);
@@ -235,35 +216,23 @@ impl WebDav {
                 return Ok(browse::error(
                     request_id,
                     "这个位置的设置刚改过。重新打开它就能看到新的内容。",
+                    SourceErrorKind::Network,
+                    None,
                 ));
             }
-            return Ok(
-                match job
-                    .authorized(origin, grant, insecure_auth, host)
-                    .and_then(|op| {
-                        state
-                            .ops
-                            .track(op, WindowOp::Job(request_id))
-                            .inspect_err(|_| host.close(op))
-                    }) {
-                    Ok(()) => {
-                        state.jobs.insert(request_id, job);
-                        Vec::new()
-                    }
-                    Err(code) => {
-                        job.cancel(host);
-                        browse::failure(request_id, code)
-                    }
-                },
-            );
+            let outcome = job.authorized(origin, grant, insecure_auth, host);
+            return Ok(self.advance_job(state, request_id, job, outcome, host));
         }
         if !self.loaded {
             let _ = self.reload(Some(window), host);
             return Ok(match event {
                 HostEvent::SourceBrowse { request_id, .. }
-                | HostEvent::SourceResolve { request_id, .. } => {
-                    browse::error(request_id, "WebDAV 的设置还在读取。稍等几秒再试。")
-                }
+                | HostEvent::SourceResolve { request_id, .. } => browse::error(
+                    request_id,
+                    "WebDAV 的设置还在读取。稍等几秒再试。",
+                    SourceErrorKind::Network,
+                    None,
+                ),
                 HostEvent::Command { .. }
                 | HostEvent::SourceManage { .. }
                 | HostEvent::ModalSubmit { .. } => {
@@ -293,7 +262,7 @@ impl WebDav {
                         vec![HostCommand::OpenModal {
                             modal: Box::new(modal::build_modal(
                                 Some(conn),
-                                conn.auth != protocol::WebDavAuth::None,
+                                config::secret_key(conn).is_some(),
                             )),
                         }]
                     }
@@ -304,11 +273,12 @@ impl WebDav {
                     }
                 }
             }
-            HostEvent::ModalSubmit { id, values } => match values.get("_probe").map(String::as_str)
-            {
-                Some("test") => self.start_probe(window, state, &id, &values, false, host),
-                Some("save") => self.start_probe(window, state, &id, &values, true, host),
-                _ => self.save_config(window, state, &id, &values, host),
+            HostEvent::ModalSubmit { id, values, action } => match action.as_deref() {
+                Some(modal::TEST_ACTION_ID) => {
+                    self.start_probe(window, state, &id, &values, false, host)
+                }
+                None => self.start_probe(window, state, &id, &values, true, host),
+                Some(_) => modal::toast("不支持这个表单操作。请重新打开表单后再试。"),
             },
             HostEvent::ModalCancel { id } => {
                 state.cancel_probe(host);
@@ -327,7 +297,12 @@ impl WebDav {
                 filters,
             } => {
                 if !filters.is_empty() {
-                    return Ok(browse::failure(request_id, ErrorCode::InvalidArgument));
+                    return Ok(browse::error(
+                        request_id,
+                        browse::failure_message_for_auth(ErrorCode::InvalidArgument, None),
+                        SourceErrorKind::Config,
+                        None,
+                    ));
                 }
                 let path = protocol::normalize_dav_path(folder_id.as_deref().unwrap_or("/"));
                 if let Some(cursor) = page {
@@ -344,7 +319,7 @@ impl WebDav {
                                 &cursor,
                             )
                         })
-                        .unwrap_or_else(|e| browse::failure(request_id, e)));
+                        .unwrap_or_else(|e| browse::failure(request_id, e, None)));
                 }
                 self.start_job(
                     state,
@@ -366,7 +341,7 @@ impl WebDav {
                 ..
             } => {
                 if variant.is_some() {
-                    return Ok(browse::failure(request_id, ErrorCode::Unsupported));
+                    return Ok(browse::failure(request_id, ErrorCode::Unsupported, None));
                 }
                 self.start_job(
                     state,
@@ -381,6 +356,39 @@ impl WebDav {
             _ => Vec::new(),
         };
         Ok(commands)
+    }
+    fn advance_job(
+        &self,
+        state: &mut WindowState,
+        request: Id,
+        job: browse::Job,
+        outcome: Result<browse::Progress, ErrorCode>,
+        host: &mut impl Host,
+    ) -> Vec<HostCommand> {
+        let auth = job.conn.auth.clone();
+        match outcome {
+            Ok(browse::Progress::Pending { commands, next_op }) => {
+                if let Some(op) = next_op
+                    && let Err(code) = state.ops.track(op, WindowOp::Job(request))
+                {
+                    host.close(op);
+                    job.cancel(host);
+                    return browse::failure(request, code, Some(&auth));
+                }
+                state.jobs.insert(request, job);
+                commands
+            }
+            Ok(browse::Progress::Finished(commands, cache)) => {
+                if let Some(cache) = cache {
+                    state.cache = Some(*cache);
+                }
+                commands
+            }
+            Err(code) => {
+                job.cancel(host);
+                browse::failure(request, code, Some(&auth))
+            }
+        }
     }
     fn start_probe(
         &mut self,
@@ -424,17 +432,18 @@ impl WebDav {
         state.last_probe = None;
         state.probe_seq = state.probe_seq.wrapping_add(1).max(1);
         let seq = state.probe_seq;
+        let auth = validated.conn.auth.clone();
         match probe::ProbeJob::start(seq, modal_id.to_owned(), save_after, validated, host) {
             Ok((job, op)) => {
                 if let Err(code) = state.ops.track(op, WindowOp::Probe(seq)) {
                     host.close(op);
                     job.cancel(host);
-                    return modal::toast(probe::error_message(code));
+                    return modal::toast(probe::error_message(code, Some(&auth)));
                 }
                 state.probe = Some(job);
                 Vec::new()
             }
-            Err(code) => modal::toast(probe::error_message(code)),
+            Err(code) => modal::toast(probe::error_message(code, Some(&auth))),
         }
     }
 
@@ -450,6 +459,7 @@ impl WebDav {
             return Vec::new();
         };
         let seq = job.seq;
+        let auth = job.validated.conn.auth.clone();
         match job
             .authorized(origin, grant, insecure_auth, host)
             .and_then(|op| {
@@ -464,7 +474,7 @@ impl WebDav {
             }
             Err(code) => {
                 job.cancel(host);
-                modal::toast(probe::error_message(code))
+                modal::toast(probe::error_message(code, Some(&auth)))
             }
         }
     }
@@ -485,7 +495,8 @@ impl WebDav {
             if validated.secret.is_none()
                 && validated.conn.auth != protocol::WebDavAuth::None
                 && (current.auth != validated.conn.auth
-                    || Some(config::secret_key(current)) != validated.conn.credential_key)
+                    || config::secret_key(current).is_none()
+                    || config::secret_key(current) != validated.conn.credential_key.as_deref())
             {
                 return Err("这个位置的凭据刚在另一个窗口改过。请重新打开编辑后再保存。");
             }
@@ -521,6 +532,7 @@ impl WebDav {
             state.probe = Some(job);
             return Vec::new();
         }
+        let auth = job.validated.conn.auth.clone();
         match job.complete(result, host) {
             Ok(probe::Progress::Pending { commands, next_op }) => {
                 if let Some(op) = next_op
@@ -528,7 +540,7 @@ impl WebDav {
                 {
                     host.close(op);
                     job.cancel(host);
-                    return modal::toast(probe::error_message(code));
+                    return modal::toast(probe::error_message(code, Some(&auth)));
                 }
                 state.probe = Some(job);
                 commands
@@ -575,7 +587,7 @@ impl WebDav {
                     } else {
                         None
                     };
-                    let has_secret = existing.is_some_and(|c| c.auth != protocol::WebDavAuth::None);
+                    let has_secret = existing.is_some_and(|c| config::secret_key(c).is_some());
                     vec![HostCommand::OpenModal {
                         modal: Box::new(modal::build_modal_with_probe(
                             existing,
@@ -591,7 +603,7 @@ impl WebDav {
             }
             Err(code) => {
                 job.cancel(host);
-                modal::toast(probe::error_message(code))
+                modal::toast(probe::error_message(code, Some(&auth)))
             }
         }
     }
@@ -607,25 +619,28 @@ impl WebDav {
         let count = state.jobs.len() + self.windows.values().map(|w| w.jobs.len()).sum::<usize>();
         let same_intent = state.jobs.values().any(|j| j.same_intent(&intent));
         if same_intent || count >= 8 || state.jobs.contains_key(&request) {
-            return browse::failure(request, ErrorCode::Backpressure);
+            return browse::failure(request, ErrorCode::Backpressure, None);
         }
         let Some(conn) = self.servers.iter().find(|c| c.id == source) else {
             return browse::error(
                 request,
                 "这个 WebDAV 位置已经被移除了。需要的话重新添加一次。",
+                SourceErrorKind::NotFound,
+                None,
             );
         };
+        let auth = conn.auth.clone();
         match browse::Job::start(request, conn.clone(), intent, state.cache.as_ref(), host) {
             Ok((job, op)) => {
                 if let Err(code) = state.ops.track(op, WindowOp::Job(request)) {
                     host.close(op);
                     job.cancel(host);
-                    return browse::failure(request, code);
+                    return browse::failure(request, code, Some(&auth));
                 }
                 state.jobs.insert(request, job);
                 Vec::new()
             }
-            Err(e) => browse::failure(request, e),
+            Err(e) => browse::failure(request, e, Some(&auth)),
         }
     }
 }

@@ -185,11 +185,11 @@ class BundleTests(unittest.TestCase):
         session = fixtures.Receipts()
         self.addCleanup(session.doCleanups)
         session.setUp()
-        session.fault = "legacy"
+        session.fault = "fallback"
         before = session.capture("baseline")
         session.fault = None
-        after = session.capture("candidate", native=True)
-        bundle.write_bundle(self.output, report(), [self.file("mpv.json", before),
+        after = session.capture("candidate")
+        bundle.write_bundle(self.output, report(), [self.file("fallback.json", before),
                                                     self.file("screen.png", png()),
                                                     self.file("native.json", after)])
         result = bundle.verify_bundle(self.output)
@@ -268,12 +268,9 @@ class BundleTests(unittest.TestCase):
         for sample in old["samples"]:
             del sample["top_before"], sample["top_at_start"]
         old["receipt_sha256"] = performance.receipt_digest(old)
-        output = self.root / "mixed.zip"
-        bundle.write_bundle(output, report(), [self.file("old.json", old), self.file("cur.json", current)])
-        mixed = bundle.verify_bundle(output)
-        self.assertEqual(mixed["attachments"][0]["window_policy"], "focus-only")
-        self.assertTrue(all(m["reason"] == "different window visibility policy"
-                            for m in mixed["performance"][0]["metrics"].values()))
+        with self.assertRaises(ValueError):
+            bundle.write_bundle(self.root / "mixed.zip", report(),
+                                [self.file("old.json", old), self.file("cur.json", current)])
 
     def test_large_raw_runs_are_projected_within_the_total_input_and_member_limits(self):
         large = self.file("large.json", json.dumps(capture("a", 22)).encode() + b" " * (1 << 16))

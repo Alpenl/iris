@@ -25,8 +25,8 @@ use self::geometry::{
     WindowSnapshotInput,
 };
 pub(super) use self::pointer::render_top_pill;
-pub(in crate::ui) use self::shell::FloatingDockGeometry;
 use self::shell::should_poll_titlebar_hover;
+pub(in crate::ui) use self::shell::{FloatingDockGeometry, TitlebarState};
 use super::WindowShell;
 use super::state::{PopoverKind, ScrubState};
 use crate::platform;
@@ -730,7 +730,7 @@ impl WindowShell {
                 shell.directory_open && !resolve_sidebar_layout_mode(w, h, fs).is_floating();
             let pres = shell::resolve_shell_presentation(shell, fs, has_media, docked);
             let width = if docked { sidebar_width(w) } else { 0. };
-            let height = if pres.titlebar == iris_api::TitlebarMode::Docked {
+            let height = if pres.titlebar == TitlebarState::Docked {
                 titlebar_h
             } else {
                 0.

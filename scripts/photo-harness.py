@@ -75,7 +75,6 @@ class Iris:
                        IRIS_TEST_VAULT=os.path.join(self.private.name, "vault.json"))
             for stale_var in (
                 "IRIS_LOG",
-                "IRIS_PLUGINS",
                 "IRIS_KEYMAP",
                 "IRIS_PRESETS",
                 "IRIS_EVENTS_LOG",

@@ -1,5 +1,5 @@
 use super::{
-    Binding, Command, Commands, Notice, PluginStatus,
+    Binding, Command, Commands, Notice, PluginStatus, SourceError,
     jobs::{Work, guarded},
     worker::{Window, Worker},
 };
@@ -375,8 +375,6 @@ impl Worker {
         let lease = self.reserve_job_lease()?;
         let review = self.reviews.remove(&id).unwrap().review.unwrap();
         let dev_source = self.dev_review_sources.remove(&id);
-        let is_bundled = review.is_bundled();
-        let bootstrap = self.config.bootstrap.clone();
         let mut installer = self.config.installer.clone();
         let setup = self.config.runtime.clone();
         let result = self.submit_reserved(false, "install", lease, move || Work::Installed {
@@ -389,10 +387,7 @@ impl Worker {
                 for old_id in superseded {
                     super::jobs::remove_installation_data(&setup, &old_id);
                 }
-                if is_bundled && let Some(bootstrap) = bootstrap {
-                    bootstrap.migrate_installed(&installed, &setup)?;
-                }
-                let manifest = installer.read_prior_manifest(&installed).map(Arc::new);
+                let manifest = installer.read_manifest(&installed).map(Arc::new);
                 Ok((installed, manifest))
             }),
         });
@@ -491,6 +486,8 @@ impl Worker {
                     HostCommand::SourceError {
                         request_id,
                         message,
+                        kind,
+                        focus_field,
                     } => {
                         let Some(state) = self.active_window(window) else {
                             return;
@@ -505,14 +502,17 @@ impl Worker {
                                 plugin,
                                 DiagnosticSource::HostError,
                                 ErrorCode::IoError,
-                                &format!("数据源请求 #{}: {message}", request_id.0),
+                                &format!("数据源请求 #{} ({kind:?}): {message}", request_id.0),
                             );
-                            self.error(
+                            self.source_error(
                                 window,
-                                Some(plugin.into()),
-                                Some(*request_id),
-                                ErrorCode::IoError,
-                                Some(message.clone()),
+                                plugin.into(),
+                                *request_id,
+                                SourceError {
+                                    message: message.clone(),
+                                    kind: *kind,
+                                    focus_field: focus_field.clone(),
+                                },
                             );
                         }
                         result
@@ -770,7 +770,6 @@ pub(super) fn is_slot_command(command: &HostCommand) -> bool {
     matches!(
         command,
         HostCommand::SetSidebar { .. }
-            | HostCommand::SetStatus { .. }
             | HostCommand::SetStatuses { .. }
             | HostCommand::SetToolbar { .. }
             | HostCommand::SetOverlay { .. }

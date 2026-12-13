@@ -12,7 +12,7 @@ use std::{sync::Arc, time::Instant};
 /// Executes embedded, digest-verified Wasm in the actual host process. No UI,
 /// installed packages, profile writes, network, credentials or native tools.
 pub fn check() -> Result<serde_json::Value, ErrorCode> {
-    let pins = Bootstrap::embedded(std::path::PathBuf::new())?.pins();
+    let pins = Bootstrap::embedded()?.pins();
     let engine = RuntimeEngine::new()?;
     let ledger = Ledger::default();
     let mut rows = Vec::new();

@@ -12,9 +12,9 @@ use iris_core::library::Kind;
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 use iris_core::player::{
-    AspectMode, Chapter, Command, ExternalTrack, MediaStats, MonitorLutFilter,
-    PlaybackSnapshotInput, PlaybackState, ScopedPlayback, Session, SessionEvent, SessionUpdate,
-    Track, TrackKind, coalesce_updates,
+    Chapter, Command, ExternalTrack, MediaStats, MonitorLutFilter, PlaybackSnapshotInput,
+    PlaybackState, ScopedPlayback, Session, SessionEvent, SessionUpdate, Track, TrackKind,
+    coalesce_updates,
 };
 use iris_core::settings::{Hwdec, OnEof, Settings, SubLang};
 
@@ -33,16 +33,6 @@ pub enum PlayerProgress {
         dur: f64,
         eof: bool,
     },
-}
-
-/// Localized user-facing error description for player commands (`PlayerActionError` and fallbacks).
-pub fn player_action_error_label(err: &anyhow::Error) -> &'static str {
-    crate::i18n::player_action_error_label(UiLocale::ZhHans, err)
-}
-
-/// Locale-parameterized user-facing error description for player commands.
-pub fn player_action_error_label_for(locale: UiLocale, err: &anyhow::Error) -> &'static str {
-    crate::i18n::player_action_error_label(locale, err)
 }
 
 /// Unified headless session port over [`Session`], shared by [`super::PlaybackOrchestrator`],
@@ -503,12 +493,7 @@ impl EqChannel {
     ];
 
     /// Localized label shared by the EQ stepper rows and the OSD.
-    pub fn label(self) -> &'static str {
-        self.label_for(UiLocale::ZhHans)
-    }
-
-    /// Locale-parameterized label for an EQ channel.
-    pub const fn label_for(self, locale: UiLocale) -> &'static str {
+    pub const fn label(self, locale: UiLocale) -> &'static str {
         match self {
             EqChannel::Brightness => locale.pick("亮度", "Brightness"),
             EqChannel::Contrast => locale.pick("对比度", "Contrast"),
@@ -525,24 +510,4 @@ impl EqChannel {
             EqChannel::Gamma => state.eq_gamma,
         }
     }
-}
-
-/// Localized display label for an [`AspectMode`].
-pub fn aspect_label(mode: AspectMode) -> &'static str {
-    crate::i18n::aspect_label(UiLocale::ZhHans, mode)
-}
-
-/// Locale-parameterized display label for an [`AspectMode`].
-pub const fn aspect_label_for(locale: UiLocale, mode: AspectMode) -> &'static str {
-    crate::i18n::aspect_label(locale, mode)
-}
-
-/// Localized display label for an audio or subtitle [`Track`].
-pub fn track_label(track: &Track) -> String {
-    crate::i18n::track_label(UiLocale::ZhHans, track)
-}
-
-/// Locale-parameterized display label for an audio or subtitle [`Track`].
-pub fn track_label_for(locale: UiLocale, track: &Track) -> String {
-    crate::i18n::track_label(locale, track)
 }

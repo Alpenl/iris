@@ -510,7 +510,7 @@ impl Installer {
                     {
                         return Some(manifest.clone());
                     }
-                    self.read_prior_manifest(r).map(std::sync::Arc::new)
+                    self.read_manifest(r).map(std::sync::Arc::new)
                 });
                 InstallationEntry {
                     plugin_id,
@@ -521,7 +521,7 @@ impl Installer {
             .collect())
     }
 
-    pub(crate) fn read_prior_manifest(&self, record: &Installed) -> Option<Manifest> {
+    pub(crate) fn read_manifest(&self, record: &Installed) -> Option<Manifest> {
         let path = self.root.join("objects").join(&record.object);
         let file =
             iris_core::fs_util::retry_sharing_violation(|| std::fs::File::open(&path)).ok()?;
@@ -533,14 +533,16 @@ impl Installer {
         } else {
             Provenance::User
         };
-        Package::read_prior_manifest_from_zip(&bytes, record.digest, &record.plugin_id, provenance)
+        let package = Package::from_zip(&bytes, provenance).ok()?;
+        (package.digest == record.digest && package.manifest.id == record.plugin_id)
+            .then_some(package.manifest)
     }
 
     pub(crate) fn read_prior_permissions(
         &self,
         record: &Installed,
     ) -> Option<BTreeSet<Capability>> {
-        self.read_prior_manifest(record)
+        self.read_manifest(record)
             .map(|m| m.permissions.into_iter().collect())
     }
 

@@ -6,7 +6,7 @@ use iris_plugin_sdk::{
         task::Task,
         task_result::{StoreRead, StoreWrite},
     },
-    client::{Host, Init, completed},
+    client::{Host, completed},
     ops::PendingOps,
     serde_json::Value,
     ui::toast,
@@ -29,7 +29,6 @@ struct WindowState {
 #[derive(Default)]
 pub struct Guides {
     windows: WindowMap<WindowState>,
-    can_focus_sidebar: bool,
 }
 impl Guides {
     pub fn event(
@@ -37,7 +36,6 @@ impl Guides {
         event: HostEvent<Value>,
         host: &mut impl Host,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
-        let can_focus_sidebar = self.can_focus_sidebar;
         match event {
             HostEvent::Window {
                 window,
@@ -59,7 +57,7 @@ impl Guides {
                             }
                         }
                     },
-                    |state| state.event(*body, host, can_focus_sidebar),
+                    |state| state.event(*body, host),
                 )
                 .unwrap_or_else(|| Ok(Vec::new())),
             HostEvent::WindowClosed { window } => {
@@ -68,13 +66,6 @@ impl Guides {
             }
             HostEvent::Shutdown => {
                 self.windows.clear();
-                Ok(Vec::new())
-            }
-            event @ HostEvent::Init { .. } => {
-                if let Some(init) = Init::from_event(&event) {
-                    self.can_focus_sidebar =
-                        init.has_feature("settings_command") || init.has_feature("playback_v2");
-                }
                 Ok(Vec::new())
             }
             _ => Ok(Vec::new()),
@@ -96,7 +87,6 @@ impl WindowState {
         &mut self,
         event: HostEvent<Value>,
         host: &mut impl Host,
-        can_focus_sidebar: bool,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
         let mut commands = Vec::new();
         match event {
@@ -110,12 +100,10 @@ impl WindowState {
             }
             HostEvent::Command { id, .. } | HostEvent::Action { id, .. } if id == "settings" => {
                 commands = self.view.sync_ui(false);
-                if can_focus_sidebar {
-                    commands.push(HostCommand::FocusSidebar {
-                        open: Some(true),
-                        mode: Some(SidebarTab::Plugins),
-                    });
-                }
+                commands.push(HostCommand::FocusSidebar {
+                    open: Some(true),
+                    mode: Some(SidebarTab::Browse),
+                });
             }
             HostEvent::Command { id, .. } | HostEvent::Action { id, .. } => {
                 let mode = if id == "cycle" {

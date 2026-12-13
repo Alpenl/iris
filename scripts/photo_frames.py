@@ -159,10 +159,6 @@ def video_rect(state_line):
 
 def window_width(state_line):
     m = re.search(r"win=\((-?\d+(?:\.\d+)?),", state_line)
-    if m:
-        return float(m.group(1))
-    # Fallback to docked full-width bar bounds when present.
-    m = re.search(r"dir=false .*? dock=Some\(\(0(?:\.0+)?,\s*-?\d+(?:\.\d+)?,\s*(\d+(?:\.\d+)?)", state_line)
     return float(m.group(1)) if m else None
 
 

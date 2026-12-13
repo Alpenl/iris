@@ -4,13 +4,16 @@ use super::{
     protocol::{self, WebDavAuth, WebDavConnection, WebDavListResult},
 };
 use iris_plugin_sdk::{
-    api::v2::{
-        ErrorCode, HostCommand, Id,
-        task::{CredentialBucket, Task},
-        task_result::{HttpResult, OriginResult, ReadResult, StoreRead},
+    api::{
+        SourceErrorKind,
+        v2::{
+            ErrorCode, HostCommand, Id,
+            task::{CredentialBucket, Task},
+            task_result::{HttpResult, OriginResult, ReadResult, StoreRead},
+        },
     },
     client::{Host, completed},
-    ops,
+    ops, source,
 };
 pub(super) use page::Cache;
 use serde_json::Value;
@@ -121,7 +124,7 @@ impl Job {
         grant: Option<Id>,
         insecure: bool,
         host: &mut impl Host,
-    ) -> Result<Id, ErrorCode> {
+    ) -> Result<Progress, ErrorCode> {
         if url::Url::parse(&origin)
             .map_err(|_| ErrorCode::Denied)?
             .origin()
@@ -132,12 +135,49 @@ impl Job {
             return Err(ErrorCode::Denied);
         }
         self.grant = grant;
+        if self.conn.auth == WebDavAuth::None {
+            self.headers.clear();
+            return self.start_propfind_or_finish(host);
+        }
+        let key = config::secret_key(&self.conn)
+            .ok_or(ErrorCode::AuthFailed)?
+            .to_owned();
         self.phase = Phase::Secret;
-        ops::secret_read(
-            host,
-            CredentialBucket::Plugin,
-            config::secret_key(&self.conn),
-        )
+        let op = ops::secret_read(host, CredentialBucket::Plugin, key)?;
+        Ok(Progress::Pending {
+            commands: Vec::new(),
+            next_op: Some(op),
+        })
+    }
+    fn start_propfind_or_finish(&mut self, host: &mut impl Host) -> Result<Progress, ErrorCode> {
+        if let Some(cached) = self.cached.take() {
+            return self.finish(cached);
+        }
+        let mut headers = self.headers.clone();
+        headers.push(("Depth".into(), "1".into()));
+        headers.push((
+            "Content-Type".into(),
+            "application/xml; charset=utf-8".into(),
+        ));
+        let mut body = host.scoped_blob(protocol::PROPFIND_REQUEST_XML)?;
+        let body_id = body.id();
+        let op = body.host().submit(&Task::HttpStart {
+            method: "PROPFIND".into(),
+            url: self.url.to_string(),
+            headers,
+            body_handle: Some(body_id),
+            stream_body: false,
+            // DAV identity is tied to this exact server/root. Configure
+            // its canonical endpoint explicitly instead of forwarding credentials.
+            follow_redirects: false,
+            timeout_ms: Some(30_000),
+            origin_grant: self.grant,
+        })?;
+        self.phase = Phase::Http;
+        Ok(Progress::Pending {
+            commands: Vec::new(),
+            next_op: Some(op),
+        })
     }
     fn request_origin(&mut self) -> Progress {
         self.phase = Phase::WaitingOrigin;
@@ -153,13 +193,14 @@ impl Job {
         let phase = std::mem::replace(&mut self.phase, Phase::Finished);
         let next_op = match phase {
             Phase::Origin => match completed::<OriginResult>(value) {
-                Ok(result) if !self.needs_plaintext_consent() || result.insecure_auth => self
-                    .authorized(
+                Ok(result) if !self.needs_plaintext_consent() || result.insecure_auth => {
+                    return self.authorized(
                         result.origin,
                         Some(result.origin_grant),
                         result.insecure_auth,
                         host,
-                    )?,
+                    );
+                }
                 Ok(_) | Err(ErrorCode::Denied) => return Ok(self.request_origin()),
                 Err(e) => return Err(e),
             },
@@ -173,31 +214,7 @@ impl Job {
                     .auth_headers_with_secret(secret.store_value.as_deref())
                     .into_iter()
                     .collect();
-                if let Some(cached) = self.cached.take() {
-                    return self.finish(cached);
-                }
-                let mut headers = self.headers.clone();
-                headers.push(("Depth".into(), "1".into()));
-                headers.push((
-                    "Content-Type".into(),
-                    "application/xml; charset=utf-8".into(),
-                ));
-                let mut body = host.scoped_blob(protocol::PROPFIND_REQUEST_XML)?;
-                let body_id = body.id();
-                let op = body.host().submit(&Task::HttpStart {
-                    method: "PROPFIND".into(),
-                    url: self.url.to_string(),
-                    headers,
-                    body_handle: Some(body_id),
-                    stream_body: false,
-                    // DAV identity is tied to this exact server/root. Configure
-                    // its canonical endpoint explicitly instead of forwarding credentials.
-                    follow_redirects: false,
-                    timeout_ms: Some(30_000),
-                    origin_grant: self.grant,
-                })?;
-                self.phase = Phase::Http;
-                op
+                return self.start_propfind_or_finish(host);
             }
             Phase::Http => {
                 let response: HttpResult = completed(value)?;
@@ -229,15 +246,52 @@ impl Job {
                             error(
                                 self.request,
                                 "服务器要求用 Digest 方式登录，Iris 现在只支持账号密码（Basic）和令牌（Bearer）。在 NAS 的 WebDAV 设置里打开 Basic 登录后再试。",
+                                SourceErrorKind::Config,
+                                None,
                             ),
                             None,
                         ));
                     }
-                    return Err(if matches!(status, 401 | 403) {
-                        ErrorCode::AuthFailed
-                    } else {
-                        ErrorCode::IoError
-                    });
+                    if matches!(status, 401 | 403) {
+                        return Err(ErrorCode::AuthFailed);
+                    }
+                    if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                        host.close(self.handle.take().unwrap());
+                        return Ok(Progress::Finished(
+                            error(
+                                self.request,
+                                "服务器把地址跳转到了别处。请填 WebDAV 的最终地址再试一次。",
+                                SourceErrorKind::Config,
+                                Some("endpoint".into()),
+                            ),
+                            None,
+                        ));
+                    }
+                    if status == 404 {
+                        host.close(self.handle.take().unwrap());
+                        return Ok(Progress::Finished(
+                            error(
+                                self.request,
+                                "找不到这个目录（HTTP 404）。检查地址和「从哪个文件夹开始」写得对不对。",
+                                SourceErrorKind::NotFound,
+                                Some("base_path".into()),
+                            ),
+                            None,
+                        ));
+                    }
+                    if status == 405 {
+                        host.close(self.handle.take().unwrap());
+                        return Ok(Progress::Finished(
+                            error(
+                                self.request,
+                                "服务器不支持 WebDAV 目录读取（HTTP 405）。请检查地址是不是完整的 WebDAV 路径。",
+                                SourceErrorKind::Config,
+                                Some("endpoint".into()),
+                            ),
+                            None,
+                        ));
+                    }
+                    return Err(ErrorCode::IoError);
                 }
                 if url::Url::parse(&url).map_err(|_| ErrorCode::InvalidArgument)? != self.url {
                     return Err(ErrorCode::Denied);
@@ -303,20 +357,35 @@ impl Job {
         Ok(Progress::Finished(commands, next_cache))
     }
 }
-pub(super) fn error(request_id: Id, message: impl Into<String>) -> Vec<HostCommand> {
-    vec![HostCommand::SourceError {
-        request_id,
-        message: message.into(),
-    }]
+pub(super) fn error(
+    request_id: Id,
+    message: impl Into<String>,
+    kind: SourceErrorKind,
+    focus_field: Option<String>,
+) -> Vec<HostCommand> {
+    vec![source::source_error(request_id, message, kind, focus_field)]
 }
-pub(super) fn failure_message(code: ErrorCode) -> &'static str {
+pub(super) fn auth_focus_field(auth: &WebDavAuth) -> Option<String> {
+    match auth {
+        WebDavAuth::Basic { .. } => Some("password".into()),
+        WebDavAuth::Bearer => Some("token".into()),
+        WebDavAuth::None => None,
+    }
+}
+pub(super) fn failure_message_for_auth(code: ErrorCode, auth: Option<&WebDavAuth>) -> &'static str {
     match code {
         ErrorCode::Denied => {
             "还没允许 Iris 连接这台服务器，或者地址是 http:// 而没允许明文发送密码。重新打开这个位置并在弹出的确认里允许；能用 https:// 的话换成 https://。"
         }
-        ErrorCode::AuthFailed => {
-            "服务器说用户名或密码不对。如果最近在 NAS 上改过密码，这里也要更新。"
-        }
+        ErrorCode::AuthFailed => match auth {
+            Some(WebDavAuth::Bearer) => {
+                "服务器拒绝了这个访问令牌。如果令牌已过期或已重置，请在这里更新。"
+            }
+            Some(WebDavAuth::None) => {
+                "这台服务器需要登录后才能访问。请编辑设置并选择账号密码或令牌登录。"
+            }
+            _ => "服务器说用户名或密码不对。如果最近在 NAS 上改过密码，这里也要更新。",
+        },
         ErrorCode::Backpressure => "同时在读的文件夹太多了。稍等几秒再试。",
         ErrorCode::QuotaExceeded => {
             "这个文件夹里的东西太多，一次读不完。把「从哪个文件夹开始」改到更深一层再试。"
@@ -327,6 +396,17 @@ pub(super) fn failure_message(code: ErrorCode) -> &'static str {
         _ => "没能读到这个文件夹。检查地址对不对、这个账号有没有这个文件夹的权限，再重试。",
     }
 }
-pub(super) fn failure(request: Id, code: ErrorCode) -> Vec<HostCommand> {
-    error(request, failure_message(code))
+pub(super) fn failure(request: Id, code: ErrorCode, auth: Option<&WebDavAuth>) -> Vec<HostCommand> {
+    let (kind, focus_field) = match code {
+        ErrorCode::AuthFailed => (SourceErrorKind::Auth, auth.and_then(auth_focus_field)),
+        ErrorCode::QuotaExceeded => (SourceErrorKind::Config, Some("base_path".into())),
+        ErrorCode::InvalidArgument => (SourceErrorKind::Config, Some("endpoint".into())),
+        _ => (SourceErrorKind::Network, None),
+    };
+    error(
+        request,
+        failure_message_for_auth(code, auth),
+        kind,
+        focus_field,
+    )
 }

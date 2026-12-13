@@ -458,7 +458,7 @@ mod tests {
             audio_codec: Some("aac".into()),
             always_on_top: true,
             sidebar_open: true,
-            sidebar_mode: Some("plugins".into()),
+            sidebar_mode: Some("browse".into()),
             locale: Some("en".into()),
             theme_mode: Some("dark".into()),
             queue_len: 10,

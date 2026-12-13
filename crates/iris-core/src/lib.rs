@@ -11,7 +11,6 @@ pub mod catalog;
 pub mod geometry;
 pub mod input;
 pub mod keymap;
-pub mod legacy;
 pub mod library;
 pub mod locale;
 pub mod logging;

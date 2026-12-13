@@ -5,7 +5,6 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use iris_core::locale::UiLocale;
 use iris_core::player::{
     AspectMode, Command, TrackKind, format_time, step_speed, step_speed_by_cents,
 };
@@ -23,46 +22,6 @@ const SPEED_INITIAL_REPEAT_MAX_GAP: Duration = Duration::from_millis(1200);
 /// Maximum gap between subsequent OS key repeats (covers Windows slowest 2.5Hz
 /// repeat interval while expiring stale ramps if a key-up event is ever missed).
 const SPEED_REPEAT_CONTINUE_MAX_GAP: Duration = Duration::from_millis(600);
-
-/// Localized display label for a [`VideoEqProfile`].
-pub const fn video_eq_profile_label(profile: VideoEqProfile) -> &'static str {
-    crate::i18n::video_eq_profile_label(UiLocale::ZhHans, profile)
-}
-
-/// Locale-parameterized display label for a [`VideoEqProfile`].
-pub const fn video_eq_profile_label_for(locale: UiLocale, profile: VideoEqProfile) -> &'static str {
-    crate::i18n::video_eq_profile_label(locale, profile)
-}
-
-/// Localized display label for a [`DeinterlaceMode`].
-pub const fn deinterlace_label(mode: DeinterlaceMode) -> &'static str {
-    crate::i18n::deinterlace_label(UiLocale::ZhHans, mode)
-}
-
-/// Locale-parameterized display label for a [`DeinterlaceMode`].
-pub const fn deinterlace_label_for(locale: UiLocale, mode: DeinterlaceMode) -> &'static str {
-    crate::i18n::deinterlace_label(locale, mode)
-}
-
-/// Localized display label for an [`AudioChannelsMode`].
-pub const fn audio_channels_label(mode: AudioChannelsMode) -> &'static str {
-    crate::i18n::audio_channels_label(UiLocale::ZhHans, mode)
-}
-
-/// Locale-parameterized display label for an [`AudioChannelsMode`].
-pub const fn audio_channels_label_for(locale: UiLocale, mode: AudioChannelsMode) -> &'static str {
-    crate::i18n::audio_channels_label(locale, mode)
-}
-
-/// Localized display label for an [`AudioEqPreset`].
-pub const fn audio_eq_preset_label(preset: AudioEqPreset) -> &'static str {
-    crate::i18n::audio_eq_preset_label(UiLocale::ZhHans, preset)
-}
-
-/// Locale-parameterized display label for an [`AudioEqPreset`].
-pub const fn audio_eq_preset_label_for(locale: UiLocale, preset: AudioEqPreset) -> &'static str {
-    crate::i18n::audio_eq_preset_label(locale, preset)
-}
 
 impl<S: SessionPort> PlaybackOrchestrator<S> {
     pub(crate) fn execute_command(&mut self, command: Command) -> PlaybackActionOutcome {
@@ -667,7 +626,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             saturation: pick(EqChannel::Saturation),
             gamma: pick(EqChannel::Gamma),
         };
-        let osd = format!("{} · {clamped:+}", channel.label_for(self.locale));
+        let osd = format!("{} · {clamped:+}", channel.label(self.locale));
         self.execute_with_osd(command, Some(osd))
     }
 

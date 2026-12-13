@@ -288,7 +288,7 @@ def check_frameless(session):
             and bool(s["bounds"]["frame_toggle"]) == visible
         ), f"{mode} titlebar visible={visible}")
         errors = ui["validate_ui_snapshot"](snap, expected_titlebar_mode=mode,
-                                             expect_titlebar_hidden=not visible)
+                                             expect_titlebar_visible=visible)
         check(not errors, errors)
         return snap
 
@@ -581,12 +581,11 @@ def elapsed_ms(start):
     return (time.perf_counter_ns() - start) / 1_000_000
 
 
-def perf_startup(session, mode, row, *, key_events=True):
+def perf_startup(session, mode, row):
     first = wait(session.query_ui_json, lambda s: s["renders"] > 0, "render", interval=0.002)
     row["values"][f"{mode}.first_ui_ms"] = elapsed_ms(session.launch_started_ns)
     row.update(renders=[first["renders"]], window=first["window"], sidebar=[first["directory_open"]])
-    if key_events:
-        perf_tab(session, mode, row, first)
+    perf_tab(session, mode, row, first)
     # Make the next launch genuinely warm. Keep this outside every timed region.
     wait(session.query_ui_json, lambda s: {"iris.guides", "iris.webdav"} <= set(s["installed_plugins"]),
          "installed bundled plugins", timeout=20)
@@ -656,7 +655,17 @@ def perf_video(session, movie, row):
     row["values"]["video.seek_to_vo_ms"] = elapsed_ms(start)
 
 
-def perf_photos(session, photos, row, *, key_events=True):
+def perf_photos(session, photos, row):
+    def ready(path, width):
+        state = interaction(session)
+        if not state.get("media_ready") or state.get("photo_upgrading"):
+            return False
+        if state.get("photo_native"):
+            source = state.get("photo_source_size")
+            return (isinstance(source, list) and len(source) == 2 and source[0] == width
+                    and reply(session, f"photo-path-matches {path}") == "true")
+        return at_path(session, path) and session.get_prop("video-params/w") == str(width)
+
     latencies = []
     for index, (path, width) in enumerate(photos):
         start = time.perf_counter_ns()
@@ -664,26 +673,16 @@ def perf_photos(session, photos, row, *, key_events=True):
             session.send(f"open {path}")
         else:
             key(session, "right")
-        wait(lambda: at_path(session, path) and session.get_prop("video-params/w") == str(width),
-             bool, "next photo path and decoded dimensions", interval=0.002)
+        wait(lambda: ready(path, width), bool, "next photo path and decoded dimensions", interval=0.002)
         latencies.append(elapsed_ms(start))
         if index == 0:
             wait(session.query_ui_line, lambda line: f" rows={len(photos) + 1} " in line, "photo scan")
-            if not key_events:
-                break
     row["values"]["photo.open_ms"] = latencies[0]
-    if key_events:
-        row["values"]["photo.flip_ms"] = latencies[1:]
+    row["values"]["photo.flip_ms"] = latencies[1:]
 
 
 def start_render_probe(session):
-    try:
-        check(reply(session, "perf-start") == "ok", "perf-start failed")
-    except RuntimeError as exc:
-        if "unknown command: perf-start" in str(exc):
-            return False
-        raise
-    return True
+    check(reply(session, "perf-start") == "ok", "perf-start failed")
 
 
 def perf_snapshot(session):

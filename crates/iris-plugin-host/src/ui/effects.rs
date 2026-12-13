@@ -177,10 +177,8 @@ fn map_queue_order(order: ApiQueueOrder) -> QueueOrder {
 
 fn map_sidebar_tab(tab: ApiSidebarTab) -> SidebarMode {
     match tab {
-        ApiSidebarTab::Files | ApiSidebarTab::Sources | ApiSidebarTab::Plugins => {
-            SidebarMode::Browse
-        }
-        ApiSidebarTab::Queue => SidebarMode::Playlist,
+        ApiSidebarTab::Browse => SidebarMode::Browse,
+        ApiSidebarTab::Playlist => SidebarMode::Playlist,
     }
 }
 
@@ -349,7 +347,6 @@ pub(super) fn classify_command(
         }),
         // Applied to UI slots by `Slots::apply` before this is consulted.
         HostCommand::SetSidebar { .. }
-        | HostCommand::SetStatus { .. }
         | HostCommand::SetStatuses { .. }
         | HostCommand::SetOverlay { .. }
         | HostCommand::SetToolbar { .. }

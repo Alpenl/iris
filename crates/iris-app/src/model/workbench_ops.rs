@@ -19,9 +19,7 @@ use iris_core::settings::{
 
 use super::AppModel;
 use crate::playback::{PlaybackActionOutcome, SessionPort};
-use crate::plugins::{
-    PluginBatchOutcome, PluginThemeOption, PluginThemeStatus, theme_suggested_layout,
-};
+use crate::plugins::{PluginBatchOutcome, PluginThemeOption, PluginThemeStatus};
 use crate::workbench::{BackupImportOutcome, WorkbenchDomainChanges};
 
 /// Structured error returned when selecting a UI theme is rejected by plugin permissions or validation.
@@ -71,9 +69,6 @@ impl EffectiveShellConfig {
     }
 
     /// Resolves the shell from user settings plus the active theme's appearance hints.
-    /// Theme structure fields (`preferred_chrome_style`, `shell.titlebar` / `dock` /
-    /// `sidebar_entries` / `viewport_drag_window` / `fit_window_to_video` / `sidebar_width`) are
-    /// ignored here; see [`crate::theme_suggested_layout`].
     pub fn resolve(settings: &Settings, theme: Option<&UiThemeSpec>) -> Self {
         Self::resolve_from_hints(settings, theme.and_then(|t| t.shell.as_ref()))
     }
@@ -127,13 +122,6 @@ impl<S> AppModel<S> {
     pub fn active_plugin_theme_name(&self) -> Option<String> {
         self.plugins
             .active_theme_display_name(&self.workbench.settings.theme_id)
-    }
-
-    /// Window layout the active plugin theme recommends, if it declares one. Shown as a
-    /// suggestion only; themes never change the window structure.
-    pub fn theme_suggested_layout(&self) -> Option<(WindowFrame, DockStyle)> {
-        let summary = self.plugins.active_theme_summary()?;
-        theme_suggested_layout(summary.preferred_chrome_style, summary.shell.as_ref())
     }
 
     /// Single authoritative resolution of the active window shell configuration.
@@ -624,17 +612,9 @@ impl<S: SessionPort> AppModel<S> {
                 plugin_outcome.merge(sw.plugin_outcome);
                 outcome.workbench.merge(sw.workbench);
             } else if !self.workbench.is_presets_write_blocked() {
-                if wanted == "minimal" {
-                    self.workbench
-                        .preset_rt
-                        .reset_active_preset_to_default(&mut self.workbench.settings);
-                    let frame_change = self.workbench.set_window_frame(WindowFrame::Frameless);
-                    outcome.workbench.merge(frame_change);
-                } else {
-                    self.workbench
-                        .preset_rt
-                        .reset_active_preset_to_default(&mut self.workbench.settings);
-                }
+                self.workbench
+                    .preset_rt
+                    .reset_active_preset_to_default(&mut self.workbench.settings);
             }
         } else if outcome.presets_changed {
             let cur_active = self.workbench.settings.active_preset.clone();

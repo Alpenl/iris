@@ -105,29 +105,29 @@ impl Resource {
         )
     }
 
-    pub(crate) const fn display_meta(self) -> (&'static str, bool) {
+    pub(crate) const fn display_meta(self) -> (&'static str, &'static str, bool) {
         match self {
-            Self::WasmBytes => ("Wasm 内存", true),
-            Self::HostBytes => ("宿主内存", true),
-            Self::TempBytes => ("临时磁盘", true),
-            Self::OverlayBytes => ("叠层内存", true),
-            Self::ControlStore => ("控制实例", false),
-            Self::StreamStore => ("流实例", false),
-            Self::Task => ("异步任务", false),
-            Self::Handle => ("活跃句柄", false),
-            Self::Http => ("HTTP 连接", false),
-            Self::ControlHttp => ("控制 HTTP", false),
-            Self::WebSocket => ("WebSocket", false),
-            Self::Tcp => ("TCP 连接", false),
-            Self::StreamRead => ("流读取", false),
-            Self::FileHash => ("文件校验", false),
-            Self::Dns => ("DNS 解析", false),
-            Self::Auth => ("认证回调", false),
-            Self::PlaybackSession => ("播放会话", false),
-            Self::StreamEntry => ("流清单条目", false),
-            Self::RelayWorker => ("中继线程", false),
-            Self::OverlayCues => ("弹幕/叠层条数", false),
-            Self::EnhancementTrack => ("外挂轨道", false),
+            Self::WasmBytes => ("Wasm 内存", "Wasm Memory", true),
+            Self::HostBytes => ("宿主内存", "Host Memory", true),
+            Self::TempBytes => ("临时磁盘", "Temp Disk", true),
+            Self::OverlayBytes => ("叠层内存", "Overlay Memory", true),
+            Self::ControlStore => ("控制实例", "Control Instances", false),
+            Self::StreamStore => ("流实例", "Stream Instances", false),
+            Self::Task => ("异步任务", "Async Tasks", false),
+            Self::Handle => ("活跃句柄", "Active Handles", false),
+            Self::Http => ("HTTP 连接", "HTTP Connections", false),
+            Self::ControlHttp => ("控制 HTTP", "Control HTTP", false),
+            Self::WebSocket => ("WebSocket", "WebSocket", false),
+            Self::Tcp => ("TCP 连接", "TCP Connections", false),
+            Self::StreamRead => ("流读取", "Stream Reads", false),
+            Self::FileHash => ("文件校验", "File Hashing", false),
+            Self::Dns => ("DNS 解析", "DNS Lookups", false),
+            Self::Auth => ("认证回调", "Auth Callbacks", false),
+            Self::PlaybackSession => ("播放会话", "Playback Sessions", false),
+            Self::StreamEntry => ("流清单条目", "Stream Entries", false),
+            Self::RelayWorker => ("中继线程", "Relay Workers", false),
+            Self::OverlayCues => ("弹幕/叠层条数", "Overlay Cues", false),
+            Self::EnhancementTrack => ("外挂轨道", "Enhancement Tracks", false),
         }
     }
 

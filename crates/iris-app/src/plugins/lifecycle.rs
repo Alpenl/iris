@@ -36,6 +36,7 @@ impl PluginController {
     pub fn submit_active_modal<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
+        action: Option<String>,
         collect_values: impl FnOnce(&str, &PluginModal) -> BTreeMap<String, String>,
         now: Instant,
     ) -> PluginBatchOutcome {
@@ -55,13 +56,7 @@ impl PluginController {
             return out;
         };
         out.domain.modal_changed = true;
-        let report = self.window.send_user_event(
-            &pid,
-            HostEvent::ModalSubmit {
-                id: modal.id,
-                values,
-            },
-        );
+        let report = self.window.submit_modal(&pid, &modal.id, values, action);
         out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
         out
     }

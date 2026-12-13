@@ -187,7 +187,7 @@ impl<'a> PluginFacts<'a> {
             PluginStatus::Stopping => (s_ws::plugin_status_stopping(loc).to_owned(), false),
             PluginStatus::Disabled => (s_ws::plugin_status_disabled(loc).to_owned(), false),
             PluginStatus::Failed(error) => (
-                s_ws::plugin_status_failed(loc, iris_app::error_code_label_for(loc, *error)),
+                s_ws::plugin_status_failed(loc, iris_app::error_code_label(loc, *error)),
                 true,
             ),
         };

@@ -121,6 +121,14 @@ pub struct ResolvedTimelineMeta {
     pub skip: Vec<SkipRange>,
 }
 
+/// Structured plugin-reported source failure propagated from `HostCommand::SourceError`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceError {
+    pub message: String,
+    pub kind: iris_api::SourceErrorKind,
+    pub focus_field: Option<String>,
+}
+
 pub enum Notice {
     Commands(Commands),
     Page {
@@ -136,6 +144,11 @@ pub enum Notice {
         playback: Playback,
         playlist: Vec<PlaylistEntry>,
         timeline: Option<Box<ResolvedTimelineMeta>>,
+    },
+    SourceError {
+        plugin: String,
+        request: Id,
+        error: SourceError,
     },
     Error {
         plugin: Option<String>,
@@ -186,6 +199,7 @@ impl Notice {
             | Self::GithubUpdated { .. }
             | Self::GithubEscalated { .. }
             | Self::GithubPolicyUpdated(_)
+            | Self::SourceError { .. }
             | Self::Error { .. } => true,
             Self::Commands(_)
             | Self::Page { .. }

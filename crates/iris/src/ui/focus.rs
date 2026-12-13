@@ -325,6 +325,7 @@ mod tests {
                     placeholder: String::new(),
                     secret: false,
                     action_id: None,
+                    visible_when: None,
                 })
                 .into(),
             submit_label: None,
@@ -333,6 +334,8 @@ mod tests {
             width: None,
             max_height: None,
             hide_footer: false,
+            secondary_actions: Vec::new(),
+            status: None,
         };
         let mut inputs = TextInputBuffers::default();
         let mut focus = OverlayFocus::default();

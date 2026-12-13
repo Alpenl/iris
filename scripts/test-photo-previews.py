@@ -193,7 +193,7 @@ def main():
             (album / name).write_bytes(data)
             digests[name] = run.watch(album / name)
         profile = tempfile.TemporaryDirectory(prefix="iris-preview-profile-")
-        with profile, UI["IrisHarnessSession"](binary, timeout=30, profile=profile, native_photos=False) as session:
+        with profile, UI["IrisHarnessSession"](binary, timeout=30, profile=profile) as session:
             observations = exercise(session, album)
         verify_observations(observations)
         run.passed("photo-previews", dict(observations=observations, executable_sha256=executable, fixtures=digests),

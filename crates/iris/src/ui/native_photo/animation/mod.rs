@@ -109,11 +109,7 @@ pub(in crate::ui) struct Decoded {
 }
 
 impl PhotoRequest {
-    pub(in crate::ui) async fn decode_open(
-        self,
-        prepared: &Prepared,
-        native_stills: bool,
-    ) -> Option<Decoded> {
+    pub(in crate::ui) async fn decode_open(self, prepared: &Prepared) -> Option<Decoded> {
         let preview = prepared
             .target()
             .is_some_and(iris_core::photo::is_preview_format);
@@ -131,9 +127,6 @@ impl PhotoRequest {
                     stream: Some((next.stream, next.hold)),
                 });
             }
-        }
-        if !native_stills && !preview {
-            return None;
         }
         let (frame, hit) = self.resolve(prepared).await?;
         Some(Decoded {

@@ -1,5 +1,8 @@
 # 主流社区视频软件交互、快捷键、设置与扩展生态深度调研
 
+> [!NOTE]
+> **历史调研归档**：本文为早期社区竞品调研记录，仅供回溯设计背景；Iris 现行架构与插件契约请以 [ARCHITECTURE.md](../ARCHITECTURE.md)、[DECISIONS.md](../DECISIONS.md) 与 [PLUGINS.md](../PLUGINS.md) 为准。
+
 > 本调研选取社区口碑与活跃度最高的 9 款代表性视频软件/界面生态——**IINA、mpv (+ uosc / ModernX)、PotPlayer、VLC、mpv.net、MPC-BE、Movist Pro、Infuse / VidHub、弹弹play（Dandanplay）**——重点拆解它们在「快捷键体系」「设置信息架构」「人机交互细节」「界面定制与按钮重排」「插件/脚本生态」五个维度的成功经验与踩坑教训，为 Iris 的体验升级和插件定位提供参照。
 
 ---

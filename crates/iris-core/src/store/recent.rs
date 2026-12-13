@@ -1,7 +1,7 @@
 //! Persistent recent-media list (`recent.tsv`) with optional sanitized display titles.
 //!
-//! Row format is 100% backwards-compatible with legacy 1-column `recent.tsv` / `recent_uris.tsv`:
-//! - `<hex_uri>` (legacy or untitled entry)
+//! Row format:
+//! - `<hex_uri>` (untitled entry)
 //! - `<hex_uri>\t<hex_title>` (entry with remembered human-readable title)
 
 use std::collections::{BTreeMap, HashSet};
@@ -89,21 +89,18 @@ pub(super) fn read_recent(
             return RowStatus::NeedsRewrite;
         }
         let mut needs_rewrite = !canonical_hex_matches(raw_uri, &key);
-        let mut has_extra = false;
         if let Some(tail) = extra {
-            if valid_extra_tail(tail) {
-                extras.entry(key.clone()).or_insert_with(|| tail.to_owned());
-                has_extra = true;
-            } else {
+            if !valid_extra_tail(tail) {
                 return RowStatus::Corrupt;
             }
+            extras.insert(key.clone(), tail.to_owned());
         }
         if let Some(raw_title) = opt_title {
             let raw_title = raw_title.trim();
             if raw_title.is_empty() {
                 // An empty title slot is valid as a placeholder before future extra columns.
-                if !has_extra {
-                    needs_rewrite = true;
+                if extra.is_none() {
+                    return RowStatus::Corrupt;
                 }
             } else if let Some(decoded) = decode_hex_utf8(raw_title, MAX_RECENT_TITLE_BYTES)
                 .and_then(|s| sanitize_recent_title(&s))
@@ -183,15 +180,11 @@ pub(super) fn set_existing_recent_title(
     titles: &mut BTreeMap<String, String>,
     key: &str,
     title: &str,
-    only_if_missing: bool,
 ) -> bool {
     let Some(clean) = sanitize_recent_title(title) else {
         return false;
     };
     if !recent.iter().any(|u| u.to_uri_string() == key) {
-        return false;
-    }
-    if only_if_missing && titles.contains_key(key) {
         return false;
     }
     if titles.get(key).map(String::as_str) == Some(clean.as_str()) {
@@ -212,15 +205,21 @@ pub(super) fn prune_recent_titles(recent: &[MediaUri], titles: &mut BTreeMap<Str
 pub(super) fn backfill_plugin_titles<'a>(
     recent: &[MediaUri],
     titles: &mut BTreeMap<String, String>,
-    updates: &mut BTreeMap<String, (String, bool)>,
+    updates: &mut BTreeMap<String, String>,
     plugin_id: &str,
     source_id: &str,
     entries: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> bool {
-    if !recent
-        .iter()
-        .any(|u| matches!(u, MediaUri::Plugin { plugin_id: pid, .. } if pid == plugin_id))
-    {
+    if !recent.iter().any(|u| {
+        matches!(
+            u,
+            MediaUri::Plugin {
+                plugin_id: pid,
+                source_id: sid,
+                ..
+            } if pid == plugin_id && sid == source_id
+        )
+    }) {
         return false;
     }
     let mut by_entry: BTreeMap<&str, &str> = BTreeMap::new();
@@ -242,23 +241,17 @@ pub(super) fn backfill_plugin_titles<'a>(
         else {
             continue;
         };
-        if pid != plugin_id {
+        if pid != plugin_id || sid != source_id {
             continue;
         }
         let Some(&name) = by_entry.get(entry_id.as_str()) else {
             continue;
         };
-        let exact_source = sid == source_id;
-        // Cross-source matching only backfills legacy untitled opaque IDs (e.g. BV/av IDs).
-        if !exact_source && entry_id.starts_with('/') {
-            continue;
-        }
         let key = uri.to_uri_string();
-        let only_if_missing = !exact_source;
-        if set_existing_recent_title(recent, titles, &key, name, only_if_missing)
+        if set_existing_recent_title(recent, titles, &key, name)
             && let Some(clean) = titles.get(&key).cloned()
         {
-            updates.insert(key, (clean, only_if_missing));
+            updates.insert(key, clean);
             changed = true;
         }
     }
@@ -275,28 +268,21 @@ pub(super) fn sync_recent_files(
     clear_all_recent: bool,
     removals: &HashSet<MediaUri>,
     pushes: &[(MediaUri, Option<String>)],
-    title_updates: &BTreeMap<String, (String, bool)>,
+    title_updates: &BTreeMap<String, String>,
 ) -> io::Result<RecentSyncOutcome> {
     let path = dir.join("recent.tsv");
-    let legacy_path = dir.join("recent_uris.tsv");
     let mut recent = Vec::new();
     let mut titles = BTreeMap::new();
     let mut extras = ExtraColumns::new();
     let current_outcome = read_recent(&path, &mut recent, &mut titles, &mut extras)?;
-    let legacy_outcome = read_recent(&legacy_path, &mut recent, &mut titles, &mut extras)?;
-    if current_outcome.corrupt || legacy_outcome.corrupt {
+    if current_outcome.corrupt {
         log::warn!(
             "parsing recent list from {} failed; keeping file intact and blocking writes",
             path.display()
         );
         return Ok(RecentSyncOutcome::WriteBlocked(recent, titles));
     }
-    let legacy = legacy_outcome.existed;
-    if legacy {
-        write_recent(&path, &recent, &titles, &extras)?;
-        fs_util::retry_sharing_violation(|| std::fs::remove_file(&legacy_path))?;
-    }
-    let mut changed = current_outcome.needs_rewrite && !legacy;
+    let mut changed = current_outcome.needs_rewrite;
     if clear_all_recent && (!recent.is_empty() || !titles.is_empty()) {
         recent.clear();
         titles.clear();
@@ -318,8 +304,8 @@ pub(super) fn sync_recent_files(
     for (uri, title) in pushes.iter().rev() {
         changed |= promote_recent(&mut recent, &mut titles, uri, title.as_deref());
     }
-    for (key, (title, only_if_missing)) in title_updates {
-        changed |= set_existing_recent_title(&recent, &mut titles, key, title, *only_if_missing);
+    for (key, title) in title_updates {
+        changed |= set_existing_recent_title(&recent, &mut titles, key, title);
     }
     prune_recent_titles(&recent, &mut titles);
     if changed {

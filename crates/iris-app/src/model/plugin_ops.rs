@@ -293,10 +293,13 @@ impl<S: SessionPort> AppModel<S> {
 
     pub fn submit_active_plugin_modal(
         &mut self,
+        action: Option<String>,
         collect_values: impl FnOnce(&str, &PluginModal) -> BTreeMap<String, String>,
         now: Instant,
     ) -> PluginBatchOutcome {
-        self.run_plugin_outcome(|ctrl, ctx| ctrl.submit_active_modal(ctx, collect_values, now))
+        self.run_plugin_outcome(|ctrl, ctx| {
+            ctrl.submit_active_modal(ctx, action, collect_values, now)
+        })
     }
 
     pub fn cancel_active_plugin_modal(&mut self, now: Instant) -> Option<PluginBatchOutcome> {

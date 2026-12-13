@@ -346,7 +346,6 @@ pub(in crate::ui) fn preset_summary_tags(loc: UiLocale, preset: &WorkspacePreset
                 match dock {
                     DockStyle::Standard => loc.pick("贴底控制栏", "Bottom Bar"),
                     DockStyle::Floating => loc.pick("悬浮胶囊", "Floating Controls"),
-                    DockStyle::DualRow => loc.pick("双行控制栏", "Dual-Row Controls"),
                 }
                 .to_owned(),
             );
@@ -569,8 +568,6 @@ mod tests {
         {
             assert_ne!(tags(id), [id], "{id} shows its raw ID");
         }
-        assert_eq!(tags("nord"), tags("glacier"));
-        assert_eq!(tags("warm"), tags("studio"));
     }
 
     #[test]

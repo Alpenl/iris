@@ -9,8 +9,8 @@ use iris_core::player::{TrackKind, format_time};
 
 use super::super::super::WindowShell;
 use super::super::super::actions::{
-    ClearAbLoop, CycleAbLoop, FitImage, FrameBack, FrameForward, RotateCw, ToggleFilmstrip,
-    ToggleHFlip, ToggleImageSize, TogglePause, ToggleSlideshow, ZoomIn, ZoomOut,
+    ClearAbLoop, CycleAbLoop, FitImage, RotateCw, ToggleFilmstrip, ToggleHFlip, ToggleImageSize,
+    TogglePause, ToggleSlideshow, ZoomIn, ZoomOut,
 };
 use super::super::super::kit::{Button, hstack, icon_on_ghost, text_button, tip};
 use super::super::super::plugin_ui::render_plugin_status_slot;
@@ -75,7 +75,6 @@ fn build_av_tokens(
     let loc = m.ui_locale();
     let session = m.playback_view();
     let state = session.state();
-    let dual_video = vis.show_dual_extras;
     let mut toks: Vec<DockToken<AnyElement>> = Vec::with_capacity(24);
 
     toks.push(DockToken::Item(
@@ -97,23 +96,6 @@ fn build_av_tokens(
     toks.push(DockToken::Item(
         step_button(model, "next", 1, t, cx).into_any_element(),
     ));
-
-    if dual_video && !state.is_live {
-        toks.push(DockToken::Item(
-            text_button("frame-back", "-1f", t, cx)
-                .tooltip(m.act_tip(loc.pick("上一帧", "Previous Frame"), "frame_back"))
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.frame_back(&FrameBack, w, cx);
-                })),
-        ));
-        toks.push(DockToken::Item(
-            text_button("frame-fwd", "+1f", t, cx)
-                .tooltip(m.act_tip(loc.pick("下一帧", "Next Frame"), "frame_forward"))
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.frame_forward(&FrameForward, w, cx);
-                })),
-        ));
-    }
 
     if !state.is_live
         && vis.show_loop
@@ -159,18 +141,6 @@ fn build_av_tokens(
                 }))
         };
         toks.push(DockToken::Item(ab_btn));
-    } else if !state.is_live && state.ab_start.is_none() && dual_video {
-        toks.push(DockToken::Item(
-            text_button("native-ab-set", "A-B", t, cx)
-                .text_color(t.text_dim)
-                .tooltip(m.act_tip(
-                    loc.pick("设置 A / B 点循环", "Set A-B Loop Points"),
-                    "cycle_ab_loop",
-                ))
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.cycle_ab_loop(&CycleAbLoop, w, cx);
-                })),
-        ));
     }
 
     if vis.show_loop {
@@ -389,7 +359,7 @@ fn build_photo_tokens(
         } else {
             (Icon::Play, loc.pick("播放幻灯片", "Start Slideshow"))
         };
-        let interval = m.catalog_ui.slideshow.interval().label_for(loc);
+        let interval = m.catalog_ui.slideshow.interval().label(loc);
         toks.push(DockToken::Item(
             Button::icon(("photo-slideshow", usize::from(playing)), glyph, t)
                 .selected(playing)

@@ -93,7 +93,7 @@ impl Worker {
                 )?;
                 let manifest = match &decision {
                     GithubUpgradeDecision::Applied { installed, .. } => {
-                        installer.read_prior_manifest(installed).map(Arc::new)
+                        installer.read_manifest(installed).map(Arc::new)
                     }
                     _ => None,
                 };

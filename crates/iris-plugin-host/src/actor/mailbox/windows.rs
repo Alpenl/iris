@@ -389,7 +389,6 @@ fn is_context_deliverable_command(command: &HostCommand) -> bool {
             | HostCommand::ProvideSourcePage { .. }
             | HostCommand::SourceError { .. }
             | HostCommand::SetSidebar { .. }
-            | HostCommand::SetStatus { .. }
             | HostCommand::SetStatuses { .. }
             | HostCommand::SetToolbar { .. }
             | HostCommand::SetOverlay { .. }

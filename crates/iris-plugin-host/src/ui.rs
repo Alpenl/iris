@@ -107,7 +107,7 @@ impl WindowSession {
 
     /// Returns `true` only after this window has polled at least once and observed
     /// `plugin` as attached + ready (meaning any replayed global commands such as
-    /// `SetTheme` / `SetPresets` have already been applied to this window's slots).
+    /// `SetTheme` / `SetPreset` have already been applied to this window's slots).
     pub fn is_synced(&self, plugin: &str) -> bool {
         self.catalog_synced && self.enabled(plugin)
     }
@@ -787,6 +787,33 @@ impl WindowSession {
         if let Some(slot) = self.slots.get_mut(id) {
             slot.dismiss_modal();
         }
+    }
+
+    /// Submits a plugin modal form (`action: None` for the primary submit button,
+    /// `Some(action_id)` for a `PluginModal::secondary_actions` button) as a
+    /// user-initiated `HostEvent::ModalSubmit`.
+    pub fn submit_modal(
+        &self,
+        plugin: &str,
+        modal_id: &str,
+        values: BTreeMap<String, String>,
+        action: Option<String>,
+    ) -> PollReport {
+        if super::validation::identifier(modal_id).is_err()
+            || action
+                .as_deref()
+                .is_some_and(|a| super::validation::identifier(a).is_err())
+        {
+            return Self::sent(Some(plugin), Err(ErrorCode::InvalidArgument));
+        }
+        self.send_user_event(
+            plugin,
+            HostEvent::ModalSubmit {
+                id: modal_id.to_owned(),
+                values,
+                action,
+            },
+        )
     }
 
     /// One explicit host selection controls the active plugin theme. Disabled or failed

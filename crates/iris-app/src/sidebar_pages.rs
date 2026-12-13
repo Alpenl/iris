@@ -153,49 +153,6 @@ pub fn browse_locations<'a>(
     out
 }
 
-/// Actionable inline recovery path for a failed plugin source browse request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SourceErrorRecovery {
-    /// Credentials were rejected (401/403 / bad password/token): primary CTA opens
-    /// Edit focused directly on the secret field.
-    UpdateCredentials,
-    /// Endpoint/path/protocol configuration issue (e.g. Digest auth, 404, quota):
-    /// offers Edit Settings alongside Retry.
-    EditSettings,
-    /// Transient / network / timeout / consent failure: primary CTA retries.
-    Retry,
-}
-
-/// Classifies a plugin source error message into its primary inline recovery action.
-pub fn classify_source_error(message: &str, configurable: bool) -> SourceErrorRecovery {
-    if !configurable {
-        return SourceErrorRecovery::Retry;
-    }
-    let lower = message.to_ascii_lowercase();
-    if lower.contains("digest") {
-        return SourceErrorRecovery::EditSettings;
-    }
-    if message.contains("用户名或密码")
-        || message.contains("认证失败")
-        || message.contains("密码或令牌")
-        || lower.contains("unauthorized")
-        || lower.contains("auth failed")
-        || lower.contains("401")
-        || lower.contains("403")
-    {
-        return SourceErrorRecovery::UpdateCredentials;
-    }
-    if message.contains("从哪个文件夹开始")
-        || message.contains("检查地址")
-        || message.contains("地址要以")
-        || message.contains("找不到这个目录")
-        || message.contains("跳转到了别处")
-    {
-        return SourceErrorRecovery::EditSettings;
-    }
-    SourceErrorRecovery::Retry
-}
-
 /// One plugin's sources folded into a single 位置 entry on the browse home.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginLocation<'a> {
@@ -205,27 +162,6 @@ pub struct PluginLocation<'a> {
     pub icon: Option<&'a str>,
     /// Sources in manifest order.
     pub sources: Vec<&'a SourceDescriptor>,
-}
-
-/// Folds `(plugin_id, plugin_name, source)` triples into one location per plugin,
-/// keeping plugin first-appearance order and each plugin's source order.
-pub fn group_sources_by_plugin<'a>(
-    sources: &[(&'a str, &'a str, &'a SourceDescriptor)],
-) -> Vec<PluginLocation<'a>> {
-    let mut out: Vec<PluginLocation<'a>> = Vec::new();
-    for &(pid, pname, desc) in sources {
-        if let Some(loc) = out.iter_mut().find(|l| l.plugin_id == pid) {
-            loc.sources.push(desc);
-        } else {
-            out.push(PluginLocation {
-                plugin_id: pid,
-                plugin_name: pname,
-                icon: desc.icon.as_deref(),
-                sources: vec![desc],
-            });
-        }
-    }
-    out
 }
 
 /// A plugin command shown in the playlist page's action button row.
@@ -517,33 +453,6 @@ mod tests {
     }
 
     #[test]
-    fn sources_fold_into_one_location_per_plugin_in_order() {
-        let a1 = src("fav", "哔哩哔哩 · 收藏", Some("bilibili"));
-        let b1 = src("drama", "红果短剧", Some("film"));
-        let a2 = src("later", "哔哩哔哩 · 稍后再看", Some("clock"));
-        let list = [
-            ("bili", "哔哩哔哩", &a1),
-            ("hg", "红果", &b1),
-            ("bili", "哔哩哔哩", &a2),
-        ];
-        let groups = group_sources_by_plugin(&list);
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].plugin_id, "bili");
-        assert_eq!(groups[0].plugin_name, "哔哩哔哩");
-        assert_eq!(groups[0].icon, Some("bilibili"));
-        assert_eq!(
-            groups[0]
-                .sources
-                .iter()
-                .map(|s| s.id.as_str())
-                .collect::<Vec<_>>(),
-            ["fav", "later"]
-        );
-        assert_eq!(groups[1].plugin_id, "hg");
-        assert_eq!(groups[1].sources.len(), 1);
-    }
-
-    #[test]
     fn browse_locations_promotes_standalone_sources_and_groups_tabbed_plugins() {
         let mut nas_a = src("home-nas", "家里的 NAS", Some("globe"));
         nas_a.configurable = true;
@@ -582,42 +491,6 @@ mod tests {
                 ..
             } if source.id == "work-dav"
         ));
-    }
-
-    #[test]
-    fn classify_source_error_routes_auth_config_and_transient_failures() {
-        assert_eq!(
-            classify_source_error(
-                "服务器说用户名或密码不对。如果最近在 NAS 上改过密码，这里也要更新。",
-                true
-            ),
-            SourceErrorRecovery::UpdateCredentials
-        );
-        assert_eq!(
-            classify_source_error(
-                "服务器要求用 Digest 方式登录，Iris 现在只支持账号密码（Basic）和令牌（Bearer）。",
-                true
-            ),
-            SourceErrorRecovery::EditSettings
-        );
-        assert_eq!(
-            classify_source_error(
-                "这个文件夹里的东西太多，一次读不完。把「从哪个文件夹开始」改到更深一层再试。",
-                true
-            ),
-            SourceErrorRecovery::EditSettings
-        );
-        assert_eq!(
-            classify_source_error(
-                "服务器太久没有回应。确认 NAS 开着、和这台电脑在同一网络，再重试。",
-                true
-            ),
-            SourceErrorRecovery::Retry
-        );
-        assert_eq!(
-            classify_source_error("服务器说用户名或密码不对。", false),
-            SourceErrorRecovery::Retry
-        );
     }
 
     #[test]

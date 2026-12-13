@@ -19,7 +19,7 @@
 
 ![Iris playing a video, with the playlist in the sidebar](docs/images/player-en.webp)
 
-Iris plays video and audio and shows photos on macOS and Windows. [libmpv](https://mpv.io) handles playback and decodes ordinary stills by default, the interface is written in Rust with [GPUI](https://www.gpui.rs), and the picture is drawn in a native layer of its own. Sandboxed WebAssembly plugins add remote sources, themes and overlays.
+Iris plays video and audio and shows photos on macOS and Windows. [libmpv](https://mpv.io) handles video and audio playback (and fallback decoding for unsupported stills), the interface is written in Rust with [GPUI](https://www.gpui.rs), and the picture is drawn in a native layer of its own. Sandboxed WebAssembly plugins add remote sources, themes and overlays.
 
 > [!NOTE]
 > Iris is in early development, and things may still change between versions.
@@ -94,7 +94,7 @@ Compare keeps the left photo fixed. Use the arrows to change the right photo. Zo
 
 Click the zoom percentage and choose **Fit to Width** to read a long image with the wheel. In the More menu, set the transparency background to dark, light or checkerboard. Local GIF, APNG and animated WebP files loop automatically. If a photo fails to open, the arrows continue from the failed item, even when the previous picture stays visible.
 
-**Native (Experimental)** in the zoom menu can show a preview while it decodes more detail. Ordinary stills fall back to mpv. Exit comparison to save a supported native image, and turn off native viewing for LUT previews. Local DNG, CR2, NEF, ARW and JPEG XL previews depend on available decoders. An embedded preview may contain less detail than the original.
+Supported local photos use the native photo pipeline by default, showing a preview while decoding more detail; unsupported formats, sizes or color profiles fall back to mpv automatically. Exit comparison to save a supported native image. Local DNG, CR2, NEF, ARW and JPEG XL previews depend on available decoders, and an embedded preview may contain less detail than the original.
 
 See [all shortcuts](https://iris-plugins.github.io/iris-website/en/guide/shortcuts/), or continue with [Getting started](https://iris-plugins.github.io/iris-website/en/guide/getting-started/). Iris also opens files from the command line: `iris [PATH]`, or `iris -- -clip.mp4` for a path that starts with `-`.
 
@@ -165,7 +165,7 @@ Dependencies point one way: `iris` → `iris-app` → `iris-plugin-host` → `ir
 
 </details>
 
-Design documents, currently in Chinese: [Architecture](docs/ARCHITECTURE.md) · [Decisions and roadmap](docs/DECISIONS.md) · [Design discussions](docs/DISCUSSIONS.md) · [Plugin contract](docs/PLUGINS.md) · [Plugin API 0.0.1 migration](docs/PLUGIN_API_0_0_1_MIGRATION.md) · [Plugin registry](docs/PLUGIN_REGISTRY.md) · [Plugin V2 architecture](docs/PLUGIN_V2_ARCHITECTURE.md) and [decisions](docs/PLUGIN_V2_DECISIONS.md) · [Testing](docs/TESTING.md) · [Changelog](CHANGELOG.md) (in English)
+Design documents, currently in Chinese: [Architecture](docs/ARCHITECTURE.md) · [Decisions and roadmap](docs/DECISIONS.md) · [Design discussions](docs/DISCUSSIONS.md) · [Plugin contract](docs/PLUGINS.md) · [Plugin API 0.0.2 guide](docs/PLUGIN_API_0_0_1_MIGRATION.md) · [Plugin registry](docs/PLUGIN_REGISTRY.md) · [Plugin V2 architecture](docs/PLUGIN_V2_ARCHITECTURE.md) and [decisions](docs/PLUGIN_V2_DECISIONS.md) · [Testing](docs/TESTING.md) · [Changelog](CHANGELOG.md) (in English)
 
 ## License
 

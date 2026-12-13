@@ -1,6 +1,5 @@
 //! Host-embedded official archives and pins. No installation-directory file can
 //! declare itself official. Bootstrap runs on the coordinator's disk worker.
-mod migration;
 pub(crate) mod smoke;
 use super::{
     installation::{Approval, InstallationEntry, Installed, Installer, Review},
@@ -15,7 +14,6 @@ use serde::Deserialize;
 use std::{
     borrow::Cow,
     collections::BTreeMap,
-    path::PathBuf,
     sync::{Arc, OnceLock},
 };
 
@@ -72,13 +70,12 @@ pub(crate) struct BootstrapScan {
 
 #[derive(Clone)]
 pub(crate) struct Bootstrap {
-    legacy_root: PathBuf,
     pins: BTreeMap<String, [u8; 32]>,
     entries: BTreeMap<String, Pin>,
 }
 impl Bootstrap {
     /// Only parses a small embedded index; no filesystem, hashing, or compilation.
-    pub(crate) fn embedded(legacy_root: PathBuf) -> Result<Self, ErrorCode> {
+    pub(crate) fn embedded() -> Result<Self, ErrorCode> {
         let index: Index = iris_core::bounded_json::decode(INDEX, 16 * 1024).map_err(json_error)?;
         if index.schema != 1 || index.packages.len() != 2 {
             return Err(ErrorCode::InvalidArgument);
@@ -110,28 +107,10 @@ impl Bootstrap {
                 },
             );
         }
-        Ok(Self {
-            legacy_root,
-            pins,
-            entries,
-        })
+        Ok(Self { pins, entries })
     }
     pub(crate) fn pins(&self) -> BTreeMap<String, [u8; 32]> {
         self.pins.clone()
-    }
-    pub(crate) fn migrate_installed(
-        &self,
-        installed: &Installed,
-        setup: &Setup,
-    ) -> Result<(), ErrorCode> {
-        if matches!(
-            installed.plugin_id.as_str(),
-            "iris.guides" | WEBDAV_PLUGIN_ID
-        ) {
-            migration::migrate(&self.legacy_root, installed, setup)
-        } else {
-            Ok(())
-        }
     }
     pub(crate) fn scan(
         &self,
@@ -266,7 +245,6 @@ impl Bootstrap {
             }
             _ => installer.install_bundled(bytes, approval())?,
         };
-        self.migrate_installed(&installed, setup)?;
         Ok(Ensured::Ready(Box::new(installed), manifest))
     }
 }

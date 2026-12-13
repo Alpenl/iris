@@ -529,9 +529,7 @@ impl WindowShell {
             "open_next" => self.next_item(&OpenNextMedia, window, cx),
             "open_file" => self.open_file(&OpenFile, window, cx),
             "open_folder" => self.open_folder(&OpenFolder, window, cx),
-            "open_url" | "open_stream_url" => {
-                self.open_stream_url_action(&OpenStreamUrl, window, cx)
-            }
+            "open_url" => self.open_stream_url_action(&OpenStreamUrl, window, cx),
             "new_window" => self.new_window(&NewWindow, window, cx),
             "import_playlist" => self.prompt_import_playlist(window, cx),
             "export_playlist" => self.prompt_export_playlist(window, cx),

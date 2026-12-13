@@ -18,9 +18,7 @@ use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::preset::{
     PresetLayout, PresetManager, PresetRuntime, PresetTransition, is_plugin_preset_id,
 };
-use iris_core::settings::{
-    DEFAULT_WINDOW_SIZE, MAX_SPEED, MIN_SPEED, Settings, SettingsLoad, WindowFrame,
-};
+use iris_core::settings::{DEFAULT_WINDOW_SIZE, MAX_SPEED, MIN_SPEED, Settings, SettingsLoad};
 
 pub use backup::BackupImportOutcome;
 pub use presets::{PresetDeleteStep, PresetSaveStep, PresetSwitchStep};
@@ -31,7 +29,7 @@ pub use settings_ops::{
     SidebarWidthParams, apply_appearance_reset_defaults, compute_auto_sidebar_width,
     compute_bottom_drawer_height, compute_side_drawer_width, max_sidebar_width,
     resolve_responsive_sidebar_width, resolve_sidebar_layout_mode, sidebar_compact_height_at,
-    sidebar_floats_at, sidebar_is_narrow_at,
+    sidebar_is_narrow_at,
 };
 pub use shortcuts::ShortcutRecordOutcome;
 pub use window_fit::{
@@ -369,33 +367,31 @@ impl WorkbenchController {
         // Only new() explicitly requests an in-memory workbench. A live
         // profile without a resolvable destination cannot report a saved edit.
         let blocked = loaded.write_blocked || settings_path.is_none();
+        let wanted = settings.active_preset.trim().to_owned();
+        if wanted.is_empty()
+            || wanted == "default"
+            || (!is_plugin_preset_id(&wanted)
+                && presets.get(&wanted).is_none()
+                && !presets.is_write_blocked())
+        {
+            settings.active_preset = "default".into();
+        }
         let mut preset_rt = PresetRuntime::new(settings.clone(), settings_path.clone(), blocked);
         let mut pending_startup_preset = None;
         let mut startup_preset_transition = None;
         let mut pending_startup_open_source = None;
-        let wanted = settings.active_preset.trim().to_owned();
-        if wanted.is_empty() || wanted == "default" {
-            settings.active_preset = "default".into();
-        } else if is_plugin_preset_id(&wanted) {
-            pending_startup_preset = Some(wanted);
-        } else if let Some(preset) = presets.get(&wanted).cloned() {
-            let initial_layout = PresetLayout {
-                window_size: settings.window_width.zip(settings.window_height),
-                speed: settings.speed.unwrap_or(1.0),
-                ..PresetLayout::default()
-            };
-            let tr = preset_rt.apply_startup_preset(&preset, &mut settings, initial_layout);
-            pending_startup_open_source = tr.open_source.clone();
-            startup_preset_transition = Some(tr);
-        } else if !presets.is_write_blocked() {
-            if wanted == "minimal" {
-                // Retired built-in `minimal` preset: frameless is now an independent window toggle.
-                // Preserve the user's frameless frame without keeping a dangling preset ID.
-                settings.active_preset = "default".into();
-                settings.window_frame = WindowFrame::Frameless;
-                preset_rt = PresetRuntime::new(settings.clone(), settings_path, blocked);
-            } else {
-                settings.active_preset = "default".into();
+        if !wanted.is_empty() && wanted != "default" {
+            if is_plugin_preset_id(&wanted) {
+                pending_startup_preset = Some(wanted);
+            } else if let Some(preset) = presets.get(&wanted).cloned() {
+                let initial_layout = PresetLayout {
+                    window_size: settings.window_width.zip(settings.window_height),
+                    speed: settings.speed.unwrap_or(1.0),
+                    ..PresetLayout::default()
+                };
+                let tr = preset_rt.apply_startup_preset(&preset, &mut settings, initial_layout);
+                pending_startup_open_source = tr.open_source.clone();
+                startup_preset_transition = Some(tr);
             }
         }
         Self {

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, Window};
 use iris_app::{
-    EofOutcome, LocalOpen, MediaOpenCommit, NowPlayingSnapshot, OpenMediaBatchAction, SAVE_EVERY,
+    EofOutcome, MediaOpenCommit, NowPlayingSnapshot, OpenMediaBatchAction, SAVE_EVERY,
     StoreFlushIntent, SubtitleFlushOutcome, plan_open_paths,
 };
 use iris_core::library::Kind;
@@ -500,30 +500,24 @@ impl WindowShell {
     }
 
     pub(crate) fn open_path(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let native = self.photos.enabled() && self.active().video.borrow().is_some();
-        self.start_local_open(path, native, LocalOpen::Select, cx);
+        self.start_local_open(path, true, cx);
     }
 
-    pub(super) fn switch_photo_backend(&mut self, native: bool, cx: &mut Context<Self>) {
+    /// Re-opens the active photo through mpv when the GPU surface rejects presenting a native plane.
+    pub(super) fn fallback_photo_to_mpv(&mut self, cx: &mut Context<Self>) {
         if let Some(path) = self.playback_view().current().map(Path::to_owned) {
-            self.start_local_open(&path, native, LocalOpen::SwitchPhotoBackend, cx);
+            self.start_local_open(&path, false, cx);
         }
     }
 
-    fn start_local_open(
-        &mut self,
-        path: &Path,
-        native: bool,
-        intent: LocalOpen,
-        cx: &mut Context<Self>,
-    ) {
+    fn start_local_open(&mut self, path: &Path, allow_native: bool, cx: &mut Context<Self>) {
         self.end_photo_peek(None, cx);
-        let coalesce = self.playback().should_coalesce_photo_open(path);
+        let coalesce = allow_native && self.playback().should_coalesce_photo_open(path);
         if self.settings().privacy_mode {
             platform::clear_os_recent_documents();
         }
         self.cancel_media_loads();
-        if intent == LocalOpen::Select {
+        if allow_native {
             self.close_plugin_browse();
             self.save_progress_sync();
             if !self.advance_plugin_media(cx) {
@@ -541,7 +535,7 @@ impl WindowShell {
             // A second loadfile during decode can block on mpv's core lock.
             // Give repeated keys one loading-indicator interval to settle.
             if coalesce {
-                let delay = if native {
+                let delay = if allow_native {
                     Duration::from_millis(32)
                 } else {
                     LOCAL_LOAD_DELAY
@@ -556,9 +550,8 @@ impl WindowShell {
                 Some((
                     path.to_owned(),
                     this.catalog().cached_parent_scan(path),
-                    ((native || intent == LocalOpen::Select)
-                        && this.active().video.borrow().is_some())
-                    .then(|| this.photos.request(path)),
+                    (allow_native && this.active().video.borrow().is_some())
+                        .then(|| this.photos.request(path)),
                 ))
             }) else {
                 return;
@@ -569,7 +562,7 @@ impl WindowShell {
                 .spawn(async move {
                     let prepared = player::prepare(&path, cached);
                     let decoded = match (request, &prepared) {
-                        (Some(req), Ok(item)) => req.decode_open(item, native).await,
+                        (Some(req), Ok(item)) => req.decode_open(item).await,
                         _ => None,
                     };
                     (prepared, decoded)
@@ -586,7 +579,7 @@ impl WindowShell {
                             .as_mut()
                             .is_ok_and(|item| result.frame.select(item))
                     });
-                let view = if intent == LocalOpen::SwitchPhotoBackend {
+                let view = if !allow_native {
                     Some(this.active().image)
                 } else {
                     prepared
@@ -594,46 +587,32 @@ impl WindowShell {
                         .ok()
                         .and_then(|item| this.view_for_photo_turn(item))
                 };
-                let compare = this.photos.compare_pending.take() == Some(generation);
                 let was_comparing = this.photos.comparing();
-                let commit = this.app.commit_prepared_local_open(
-                    generation,
-                    prepared,
-                    intent,
-                    Instant::now(),
-                );
+                let commit =
+                    this.app
+                        .commit_prepared_local_open(generation, prepared, Instant::now());
                 let opened = matches!(commit, MediaOpenCommit::Opened { .. });
-                let reusable = !this.settings().privacy_mode
-                    && (intent == LocalOpen::Select || this.photos.reusable);
+                let reusable =
+                    !this.settings().privacy_mode && (allow_native || this.photos.reusable);
                 if opened && let Some(frame) = decoded {
                     this.install_native_photo(frame, reusable, cx);
                 }
                 this.finish_open_with_view(commit, view, cx);
-                if opened && intent == LocalOpen::SwitchPhotoBackend {
+                if opened && !allow_native {
                     this.photos.reusable = reusable;
                 }
-                if compare && !opened {
+                if opened
+                    && was_comparing
+                    && this.playback_view().kind() == Some(Kind::Photo)
+                    && this.playback_view().native_photo_rotation().is_none()
+                {
                     this.show_toast(
-                        this.ui_locale()
-                            .pick("此照片无法并排比较", "This photo cannot be compared"),
+                        this.ui_locale().pick(
+                            "此照片不支持并排比较，已恢复单图",
+                            "Comparison unavailable for this photo",
+                        ),
                         cx,
                     );
-                }
-                if opened
-                    && this.playback_view().kind() == Some(Kind::Photo)
-                    && (compare || was_comparing)
-                {
-                    if this.playback_view().native_photo_rotation().is_none() {
-                        this.show_toast(
-                            this.ui_locale().pick(
-                                "此照片不支持并排比较，已恢复单图",
-                                "Comparison unavailable for this photo",
-                            ),
-                            cx,
-                        );
-                    } else if compare {
-                        this.toggle_photo_compare(cx);
-                    }
                 }
                 if this.playback_view().native_photo_rotation().is_some()
                     && !this.media_load_pending()
@@ -657,7 +636,6 @@ impl WindowShell {
         }
         self.overlays.close_menus();
         let generation = self.app.begin_local_open(paths.first().cloned());
-        let native = self.photos.enabled();
         let request = paths
             .first()
             .filter(|_| self.active().video.borrow().is_some())
@@ -666,7 +644,7 @@ impl WindowShell {
         let task = cx.background_executor().spawn(async move {
             let prepared = player::prepare_queue(paths);
             let decoded = match (request, prepared.as_ref()) {
-                (Some(req), Ok(item)) => req.decode_open(item, native).await,
+                (Some(req), Ok(item)) => req.decode_open(item).await,
                 _ => None,
             };
             (prepared, decoded)

@@ -1,9 +1,7 @@
 //! Bilingual (`zh-Hans` / `en`) playback chrome labels, capability badges, and canonical UI terminology.
 
 use iris_api::v2::Capability;
-pub(in crate::ui) use iris_app::{
-    aspect_label_for as aspect_label, track_label_for as track_label,
-};
+pub(in crate::ui) use iris_app::{aspect_label, track_label};
 use iris_core::catalog::SidebarMode;
 use iris_core::locale::UiLocale;
 use iris_core::player::AudioDevice;

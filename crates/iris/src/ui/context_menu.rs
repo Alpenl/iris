@@ -1629,13 +1629,13 @@ mod tests {
     }
 
     #[test]
-    fn viewport_preset_escape_entries_cover_non_default_presets_and_framelesss() {
+    fn viewport_preset_escape_entries_cover_non_default_presets_and_frameless() {
         assert!(viewport_preset_escape_entries(UiLocale::ZhHans, "default", false).is_empty());
 
-        let minimal_default = viewport_preset_escape_entries(UiLocale::En, "default", true);
-        assert_eq!(minimal_default.len(), 1);
+        let frameless_default = viewport_preset_escape_entries(UiLocale::En, "default", true);
+        assert_eq!(frameless_default.len(), 1);
         assert!(matches!(
-            &minimal_default[0],
+            &frameless_default[0],
             ContextEntry::Item {
                 id,
                 label,

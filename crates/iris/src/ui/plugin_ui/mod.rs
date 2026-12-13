@@ -16,11 +16,10 @@ use gpui::{
     MouseButton, ParentElement, RenderImage, Rgba, SharedString, StatefulInteractiveElement,
     Styled, Svg, Window, canvas, div, prelude::FluentBuilder, px, svg,
 };
-use iris_api::{PluginModal, RemoteResource, SidebarPanel, StatusBadge, Widget};
+use iris_api::{PluginModal, RemoteResource, SidebarPanel, StatusBadge};
 
 use super::WindowShell;
 use super::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
-use super::kit::text_field::TextInputState;
 use super::kit::{Button, ButtonSize, ButtonVariant, ellipsis_text, hstack, tip, vstack};
 use super::state::PopoverKind;
 use super::views::model_listener;
@@ -976,108 +975,71 @@ pub(in crate::ui) fn connected_green(t: ThemeTokens) -> Rgba {
     }
 }
 
-pub(in crate::ui) fn is_webdav_form_modal(pid: &str, modal_id: &str) -> bool {
-    pid == "iris.webdav" && matches!(modal_id, "webdav.add" | "webdav.edit")
+// A rendered click can arrive after a plugin refreshed or replaced its form.
+fn matches_submission(
+    active: Option<(&str, &PluginModal)>,
+    pid: &str,
+    modal_id: &str,
+    action: Option<&str>,
+) -> bool {
+    active.is_some_and(|(owner, modal)| {
+        owner == pid
+            && modal.id == modal_id
+            && action.is_none_or(|id| {
+                !modal.hide_footer && modal.secondary_actions.iter().any(|a| a.id == id)
+            })
+    })
 }
 
-pub(in crate::ui) fn webdav_modal_auth_value(
+fn submit_callback(
+    pid: &str,
+    modal_id: &str,
+    action: Option<String>,
+) -> ModalCallback<WindowShell> {
+    let pid = pid.to_owned();
+    let modal_id = modal_id.to_owned();
+    Rc::new(move |this, w, cx| {
+        if matches_submission(
+            this.plugins().active_modal(),
+            &pid,
+            &modal_id,
+            action.as_deref(),
+        ) {
+            this.submit_active_plugin_modal(action.clone(), w, cx);
+        }
+    })
+}
+
+fn secondary_buttons(
+    model: &Entity<WindowShell>,
     pid: &str,
     modal: &PluginModal,
-    form_fields: &HashMap<String, TextInputState>,
-) -> String {
-    if !is_webdav_form_modal(pid, &modal.id) {
-        return String::new();
-    }
-    let key = format!("modal:{pid}:{}:auth", modal.id);
-    if let Some(st) = form_fields.get(&key) {
-        return st.text().to_owned();
+    size: ButtonSize,
+    busy_tip: Option<&str>,
+    t: ThemeTokens,
+) -> Vec<AnyElement> {
+    if modal.hide_footer {
+        return Vec::new();
     }
     modal
-        .widgets
+        .secondary_actions
         .iter()
-        .find_map(|w| match w {
-            Widget::Select { id, selected, .. } if id == "auth" => Some(selected.clone()),
-            _ => None,
+        .map(|action| {
+            let id = SharedString::from(format!("modal-action:{pid}:{}:{}", modal.id, action.id));
+            let submit = submit_callback(pid, &modal.id, Some(action.id.clone()));
+            Button::text(id, action.label.clone(), ButtonVariant::Secondary, size, t)
+                .when_some(busy_tip, |button, tip| {
+                    button.busy_with_tip(true, tip.to_owned())
+                })
+                .on_click(model_listener(model, move |this, _, w, cx| {
+                    submit(this, w, cx)
+                }))
         })
-        .unwrap_or_else(|| "basic".into())
+        .collect()
 }
 
-pub(in crate::ui) fn is_webdav_field_visible(
-    pid: &str,
-    modal_id: &str,
-    field_id: &str,
-    auth: &str,
-) -> bool {
-    if !is_webdav_form_modal(pid, modal_id) {
-        return true;
-    }
-    match field_id {
-        "username" => auth == "basic",
-        "secret" => auth != "none",
-        _ => true,
-    }
-}
-
-fn prepare_webdav_widgets(
-    pid: &str,
-    modal_id: &str,
-    auth: &str,
-    widgets: Vec<Widget>,
-) -> (Vec<Widget>, Option<String>) {
-    if !is_webdav_form_modal(pid, modal_id) {
-        return (widgets, None);
-    }
-    let mut out = Vec::with_capacity(widgets.len());
-    let mut probe_status = None;
-    let mut skip_secret_hint = false;
-    for widget in widgets {
-        if skip_secret_hint {
-            skip_secret_hint = false;
-            if matches!(widget, Widget::Label { muted: true, .. }) {
-                continue;
-            }
-        }
-        match widget {
-            Widget::Badge { text, .. } if text.starts_with("✓ ") => {
-                probe_status = Some(text);
-            }
-            Widget::Input {
-                id,
-                mut label,
-                value,
-                mut placeholder,
-                secret,
-                action_id,
-            } => {
-                if !is_webdav_field_visible(pid, modal_id, &id, auth) {
-                    if id == "secret" {
-                        skip_secret_hint = true;
-                    }
-                    continue;
-                }
-                if id == "secret" && auth == "bearer" {
-                    label = Some("令牌".into());
-                    placeholder = "输入访问令牌".into();
-                } else if id == "secret" && auth == "basic" {
-                    placeholder = "输入密码".into();
-                }
-                out.push(Widget::Input {
-                    id,
-                    label,
-                    value,
-                    placeholder,
-                    secret,
-                    action_id,
-                });
-            }
-            other => out.push(other),
-        }
-    }
-    (out, probe_status)
-}
-
-/// Inline sidebar form page (`首页 / 添加位置 / WebDAV` or `首页 / <server> / 编辑`)
-/// backed by the active plugin's declarative [`PluginModal`].
+/// Inline sidebar form page (`首页 / 添加位置 / <Provider>` or `首页 / <server> / 编辑`)
+/// backed by the active plugin's declarative [`iris_api::PluginModal`].
 pub(in crate::ui) fn render_inline_plugin_form(
     model: &Entity<WindowShell>,
     window: &Window,
@@ -1168,10 +1130,7 @@ pub(in crate::ui) fn render_inline_plugin_form(
     });
 
     let body: AnyElement = if let Some((pid, modal)) = active_modal {
-        let is_webdav = is_webdav_form_modal(&pid, &modal.id);
-        let auth_val = webdav_modal_auth_value(&pid, &modal, &m.text_inputs.form_fields);
-        let (widgets, probe_status) =
-            prepare_webdav_widgets(&pid, &modal.id, &auth_val, modal.widgets);
+        let widgets = m.text_inputs.filter_visible_modal_widgets(&pid, &modal);
         let is_submitting = m.plugins().modal().is_submitting(&pid, &modal.id);
         let modal_error = m
             .plugins()
@@ -1192,9 +1151,7 @@ pub(in crate::ui) fn render_inline_plugin_form(
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| loc.pick("取消", "Cancel").into());
-        let submit_cb: ModalCallback<WindowShell> = Rc::new(|this, w, cx| {
-            this.submit_active_plugin_modal(w, cx);
-        });
+        let submit_cb = submit_callback(&pid, &modal.id, None);
         let sb_w = m.effective_sidebar_width_for(
             f32::from(window.viewport_size().width),
             m.sidebar_floats(),
@@ -1253,14 +1210,29 @@ pub(in crate::ui) fn render_inline_plugin_form(
                         .child(err.clone()),
                 )
         });
-        let probe_line = probe_status
-            .filter(|_| modal_error.is_none())
-            .map(|status| {
+        let status_line = modal
+            .status
+            .as_ref()
+            .filter(|st| !st.text.trim().is_empty() && modal_error.is_none())
+            .map(|st| {
+                let color = st
+                    .color
+                    .as_ref()
+                    .map(|c| resolve_overlay_color(c, 1.0, t))
+                    .unwrap_or(t.text_dim);
                 div()
                     .text_size(t.text_xs)
-                    .text_color(connected_green(t))
-                    .child(status)
+                    .text_color(color)
+                    .child(st.text.clone())
             });
+        let secondary_buttons = secondary_buttons(
+            model,
+            &pid,
+            &modal,
+            ButtonSize::Sm,
+            is_submitting.then_some(submit_label.as_str()),
+            t,
+        );
         let footer = (!modal.hide_footer).then(|| {
             vstack(6.)
                 .w_full()
@@ -1283,33 +1255,12 @@ pub(in crate::ui) fn render_inline_plugin_form(
                             .busy_with_tip(is_submitting, loc.pick("连接中…", "Connecting…"))
                             .on_click(model_listener(
                                 model,
-                                |this, _, w, cx| {
-                                    this.submit_active_plugin_modal(w, cx);
+                                move |this, _, w, cx| {
+                                    submit_cb(this, w, cx);
                                 },
                             )),
                         )
-                        .when(is_webdav, |d| {
-                            d.child(
-                                Button::text(
-                                    "inline-form-test",
-                                    loc.pick("测试连接", "Test"),
-                                    ButtonVariant::Secondary,
-                                    ButtonSize::Sm,
-                                    t,
-                                )
-                                .busy_with_tip(is_submitting, loc.pick("连接中…", "Connecting…"))
-                                .on_click(model_listener(
-                                    model,
-                                    |this, _, w, cx| {
-                                        this.submit_active_plugin_modal_with_extra(
-                                            &[("_probe", "test")],
-                                            w,
-                                            cx,
-                                        );
-                                    },
-                                )),
-                            )
-                        })
+                        .children(secondary_buttons)
                         .child(
                             Button::text(
                                 "inline-form-cancel",
@@ -1326,7 +1277,7 @@ pub(in crate::ui) fn render_inline_plugin_form(
                             )),
                         ),
                 )
-                .children(probe_line)
+                .children(status_line)
         });
 
         div()
@@ -1442,15 +1393,28 @@ pub(in crate::ui) fn render_plugin_modal(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| loc.pick("取消", "Cancel").into());
 
-    let submit_cb: ModalCallback<WindowShell> = Rc::new(|this, w, cx| {
-        this.submit_active_plugin_modal(w, cx);
-    });
+    let submit_cb = submit_callback(&pid, &modal.id, None);
     let cancel_cb: ModalCallback<WindowShell> = Rc::new(|this, w, cx| {
         this.cancel_active_plugin_modal(Some(w), cx);
     });
+    let secondary_buttons = secondary_buttons(
+        model,
+        &pid,
+        &modal,
+        ButtonSize::Md,
+        is_submitting.then_some(submit_label.as_str()),
+        t,
+    );
+    let status_banner = modal
+        .status
+        .as_ref()
+        .filter(|st| !st.text.trim().is_empty())
+        .map(|st| {
+            let color = st.color.as_ref().map(|c| resolve_overlay_color(c, 1.0, t));
+            (SharedString::from(st.text.clone()), color)
+        });
 
-    let auth_val = webdav_modal_auth_value(&pid, &modal, &m.text_inputs.form_fields);
-    let (widgets, probe_status) = prepare_webdav_widgets(&pid, &modal.id, &auth_val, modal.widgets);
+    let widgets = m.text_inputs.filter_visible_modal_widgets(&pid, &modal);
     let mut widget_nodes: Vec<AnyElement> = Vec::with_capacity(widgets.len());
     let mut missing_thumbs: Vec<(String, RemoteResource)> = Vec::new();
     for (wi, widget) in widgets.into_iter().enumerate() {
@@ -1470,15 +1434,6 @@ pub(in crate::ui) fn render_plugin_modal(
             t,
             cx,
         ));
-    }
-    if let Some(status) = probe_status.filter(|_| modal_error.is_none()) {
-        widget_nodes.push(
-            div()
-                .text_size(t.text_xs)
-                .text_color(connected_green(t))
-                .child(status)
-                .into_any_element(),
-        );
     }
     if !missing_thumbs.is_empty() {
         let weak = model.downgrade();
@@ -1516,6 +1471,8 @@ pub(in crate::ui) fn render_plugin_modal(
     .with_body_scroll_handle(scroll_handle)
     .with_body_children(body_children, 12.)
     .with_error(modal_error)
+    .with_status(status_banner)
+    .with_secondary_buttons(secondary_buttons)
     .with_submit_busy(is_submitting);
     if modal.hide_footer {
         spec.footer = None;
@@ -1533,13 +1490,62 @@ mod tests {
 
     use super::{
         InlineSvgCache, InlineSvgLookup, MAX_INLINE_SVG_GLOBAL, MAX_INLINE_SVG_PER_PLUGIN,
-        MAX_INLINE_SVG_TOTAL_BYTES, MAX_VISIBLE_STATUS_BADGES, is_webdav_field_visible,
-        premul_rgba_to_straight_bgra, prepare_webdav_widgets, resolve_modal_dimensions,
-        status_badge_label_max_w, visible_status_badge_limit, visible_toolbar_limit,
+        MAX_INLINE_SVG_TOTAL_BYTES, MAX_VISIBLE_STATUS_BADGES, premul_rgba_to_straight_bgra,
+        resolve_modal_dimensions, status_badge_label_max_w, visible_status_badge_limit,
+        visible_toolbar_limit,
     };
 
     fn dummy_img(w: u32, h: u32) -> Arc<RenderImage> {
         Arc::new(RenderImage::new([Frame::new(RgbaImage::new(w, h))]))
+    }
+
+    #[test]
+    fn modal_clicks_follow_declared_action_identity_across_refresh() {
+        let mut modal = iris_api::PluginModal {
+            id: "login".into(),
+            title: "Login".into(),
+            secondary_actions: ["test", "help"]
+                .map(|id| iris_api::ModalAction {
+                    id: id.into(),
+                    label: id.into(),
+                })
+                .into(),
+            subtitle: None,
+            widgets: Vec::new(),
+            submit_label: None,
+            cancel_label: None,
+            status: None,
+            timer: None,
+            width: None,
+            max_height: None,
+            hide_footer: false,
+        };
+        let accepts = |owner, modal: &iris_api::PluginModal| {
+            super::matches_submission(Some((owner, modal)), "demo", "login", Some("test"))
+        };
+        assert!(accepts("demo", &modal));
+        modal.secondary_actions.reverse();
+        assert!(accepts("demo", &modal));
+        assert!(!accepts("another", &modal));
+        modal.hide_footer = true;
+        assert!(!accepts("demo", &modal));
+        modal.hide_footer = false;
+        modal.secondary_actions.pop();
+        assert!(!accepts("demo", &modal));
+        assert!(super::matches_submission(
+            Some(("demo", &modal)),
+            "demo",
+            "login",
+            None
+        ));
+        modal.id = "next".into();
+        assert!(!super::matches_submission(
+            Some(("demo", &modal)),
+            "demo",
+            "login",
+            None
+        ));
+        assert!(!super::matches_submission(None, "demo", "login", None));
     }
 
     #[test]
@@ -1717,95 +1723,5 @@ mod tests {
             resolve_modal_dimensions(1280., 800., 36., Some(f32::NAN), Some(f32::INFINITY)),
             (460., 540.)
         );
-    }
-
-    #[test]
-    fn webdav_form_filters_auth_fields_and_extracts_probe_badge() {
-        use iris_api::Widget;
-
-        assert!(is_webdav_field_visible(
-            "iris.webdav",
-            "webdav.add",
-            "username",
-            "basic"
-        ));
-        assert!(is_webdav_field_visible(
-            "iris.webdav",
-            "webdav.add",
-            "secret",
-            "basic"
-        ));
-        assert!(!is_webdav_field_visible(
-            "iris.webdav",
-            "webdav.add",
-            "username",
-            "bearer"
-        ));
-        assert!(is_webdav_field_visible(
-            "iris.webdav",
-            "webdav.add",
-            "secret",
-            "bearer"
-        ));
-        assert!(!is_webdav_field_visible(
-            "iris.webdav",
-            "webdav.add",
-            "secret",
-            "none"
-        ));
-        assert!(is_webdav_field_visible(
-            "other.plugin",
-            "webdav.add",
-            "secret",
-            "none"
-        ));
-
-        let sample = vec![
-            Widget::Input {
-                id: "username".into(),
-                label: Some("用户名".into()),
-                value: String::new(),
-                placeholder: String::new(),
-                secret: false,
-                action_id: None,
-            },
-            Widget::Input {
-                id: "secret".into(),
-                label: Some("密码".into()),
-                value: String::new(),
-                placeholder: String::new(),
-                secret: true,
-                action_id: None,
-            },
-            Widget::Label {
-                text: "存进系统钥匙串".into(),
-                muted: true,
-                mono: false,
-                color: None,
-                size: None,
-                bold: false,
-            },
-            Widget::Badge {
-                text: "✓ 已连通 · 9 项".into(),
-                color: None,
-                bg: None,
-                icon: None,
-                action_id: None,
-            },
-        ];
-
-        let (bearer_widgets, probe) =
-            prepare_webdav_widgets("iris.webdav", "webdav.add", "bearer", sample.clone());
-        assert_eq!(probe.as_deref(), Some("✓ 已连通 · 9 项"));
-        assert_eq!(bearer_widgets.len(), 2);
-        assert!(matches!(
-            &bearer_widgets[0],
-            Widget::Input { id, label, .. } if id == "secret" && label.as_deref() == Some("令牌")
-        ));
-
-        let (none_widgets, probe_none) =
-            prepare_webdav_widgets("iris.webdav", "webdav.add", "none", sample);
-        assert_eq!(probe_none.as_deref(), Some("✓ 已连通 · 9 项"));
-        assert!(none_widgets.is_empty());
     }
 }

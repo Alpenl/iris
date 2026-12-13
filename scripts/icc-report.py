@@ -19,12 +19,9 @@ def latest_results(path):
 
 
 def verify_inputs(result, source, snapshot):
-    # Older runs did not record digests. In new runs both files must still
-    # match even when another capture in the same output folder was interrupted.
-    if "source_sha256" in result or "snap_sha256" in result:
-        for key, digest in icc_hashes(source, snapshot).items():
-            if result.get(key) != digest:
-                raise RuntimeError(f"{key} mismatch for {source.name}. Run photo-harness.py OUTDIR icc again.")
+    for key, digest in icc_hashes(source, snapshot).items():
+        if result.get(key) != digest:
+            raise RuntimeError(f"{key} mismatch for {source.name}. Run photo-harness.py OUTDIR icc again.")
 
 
 def main():
@@ -76,7 +73,9 @@ def main():
                                                 ImageCms.Intent.RELATIVE_COLORIMETRIC)
             expected = ImageCms.applyTransform(Image.new("RGB", (1, 1), pixel), transform).getpixel((0, 0))
             x, y, width, height = result["rect"]
-            logical_width = args.window_width or result.get("window_width") or (x * 2 + width if x > 0 else 1440.0)
+            logical_width = args.window_width or result.get("window_width")
+            if not logical_width or logical_width <= 0:
+                raise RuntimeError(f"Missing window_width for {name}. Run photo-harness.py OUTDIR icc again.")
             scale = image.width / logical_width
             cx, cy = round((x + width / 2) * scale), round((y + height / 2) * scale)
             radius = min(50, int(min(width, height) * scale / 2), cx, cy, image.width - cx, image.height - cy)

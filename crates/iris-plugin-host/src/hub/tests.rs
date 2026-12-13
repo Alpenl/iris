@@ -917,14 +917,11 @@ fn official_upgrade_with_expanded_capabilities_routes_through_hub_review() {
         archive.finish().unwrap().into_inner()
     };
 
-    let b1 = crate::official::Bootstrap::custom(
-        f.root.clone(),
-        vec![(
-            "iris.expand".into(),
-            "1".into(),
-            make_official("1", &[Capability::UiOverlay]),
-        )],
-    )
+    let b1 = crate::official::Bootstrap::custom(vec![(
+        "iris.expand".into(),
+        "1".into(),
+        make_official("1", &[Capability::UiOverlay]),
+    )])
     .unwrap();
     let i1 = Installer::with_bundled(
         f.root.join("packages"),
@@ -944,14 +941,11 @@ fn official_upgrade_with_expanded_capabilities_routes_through_hub_review() {
     drop((c1, hub1));
     wait(|| f.resources.ledger.used(None, Resource::ControlStore) == 0);
 
-    let b2 = crate::official::Bootstrap::custom(
-        f.root.clone(),
-        vec![(
-            "iris.expand".into(),
-            "2".into(),
-            make_official("2", &[Capability::UiOverlay, Capability::Notifications]),
-        )],
-    )
+    let b2 = crate::official::Bootstrap::custom(vec![(
+        "iris.expand".into(),
+        "2".into(),
+        make_official("2", &[Capability::UiOverlay, Capability::Notifications]),
+    )])
     .unwrap();
     let i2 = Installer::with_bundled(
         f.root.join("packages"),

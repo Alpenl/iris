@@ -52,7 +52,6 @@ pub(super) enum PopoverAction {
     KeepPhotoView,
     ComparePhotos,
     Gallery,
-    NativePhotos,
     SetPlaybackMode(OnEof),
     SelectVariant {
         id: String,
@@ -410,12 +409,6 @@ fn build_photo_zoom_model(m: &WindowShell) -> PopoverModel<NeverStatic, ValueRow
             PopoverAction::ComparePhotos,
             m.photos.comparing(),
             m.photos.comparing() || m.can_compare_photos(),
-        ),
-        (
-            loc.pick("原生显示（实验）", "Native (Experimental)"),
-            PopoverAction::NativePhotos,
-            m.photos.enabled(),
-            m.playback_view().current().is_some() && !m.native_photo_required(),
         ),
     ] {
         if available {
@@ -959,10 +952,6 @@ impl WindowShell {
             PopoverAction::ComparePhotos => {
                 self.dismiss_popover(cx);
                 self.toggle_photo_compare(cx);
-            }
-            PopoverAction::NativePhotos => {
-                self.dismiss_popover(cx);
-                self.toggle_native_photos(cx);
             }
             PopoverAction::SetPhotoScale(scale) => {
                 self.dismiss_popover(cx);

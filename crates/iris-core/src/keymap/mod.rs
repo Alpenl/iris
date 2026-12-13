@@ -679,39 +679,8 @@ impl Keymap {
             return custom.clone();
         }
         find_action(action_id)
-            .filter(|entry| !self.photo_default_shadowed(entry, cfg!(target_os = "macos")))
             .map(|entry| entry.key_for_scheme(self.scheme).to_owned())
             .unwrap_or_default()
-    }
-
-    // A culling default yields to existing custom bindings, including the one
-    // being re-recorded. Check overrides only, never recurse into other defaults.
-    fn photo_default_shadowed(&self, entry: &ActionEntry, is_macos: bool) -> bool {
-        if self.overrides.is_empty()
-            || !(PHOTO_RATING_ACTIONS.contains(&entry.id)
-                || matches!(
-                    entry.id,
-                    "photo_undo"
-                        | "photo_redo"
-                        | "photo_shuffle"
-                        | "photo_gallery"
-                        | "photo_reject"
-                        | "photo_compare"
-                        | "photo_keep_view"
-                        | "photo_peek"
-                ))
-            || self.is_overridden(entry.id)
-        {
-            return false;
-        }
-        let Some(chord) = canonicalize_for_host(entry.key_for_scheme(self.scheme), is_macos) else {
-            return false;
-        };
-        self.overrides.iter().any(|(id, key)| {
-            !key.is_empty()
-                && canonicalize_for_host(key, is_macos).as_ref() == Some(&chord)
-                && find_action(id).is_none_or(|other| other.scope_mask() & entry.scope_mask() != 0)
-        })
     }
 
     pub fn set_binding(&mut self, target_id: &str, keystroke: String) {
@@ -940,10 +909,7 @@ impl Keymap {
                 .overrides
                 .get(entry.id)
                 .map_or_else(|| entry.key_for_scheme(self.scheme), String::as_str);
-            if !key.is_empty()
-                && canonicalize_for_host(key, is_macos).as_ref() == Some(&needle)
-                && !self.photo_default_shadowed(entry, is_macos)
-            {
+            if !key.is_empty() && canonicalize_for_host(key, is_macos).as_ref() == Some(&needle) {
                 return Some(ConflictTarget::Action(entry.id));
             }
         }
@@ -978,35 +944,15 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
-    fn photo_rating_defaults_respect_existing_custom_bindings_and_actual_size() {
+    fn photo_rating_defaults_and_mpv_scheme_bindings() {
         let mut km = Keymap::default();
         assert_eq!(km.effective_key("rate_photo_1"), "1");
+        assert_eq!(km.effective_key("clear_photo_rating"), "x");
         let image = "Viewport && media == image";
-        for (owner, key, rating) in [
-            ("photo_next", "1", "rate_photo_1"),
-            ("preset:test", "2", "rate_photo_2"),
-            ("plugin:demo:pick", "3", "rate_photo_3"),
-            ("photo_prev", "secondary-z", "photo_undo"),
-            ("photo_next", "secondary-shift-z", "photo_redo"),
-            ("photo_prev", "shift-p", "photo_shuffle"),
-            ("photo_prev", "shift-g", "photo_gallery"),
-            ("photo_prev", "shift-x", "photo_reject"),
-            ("photo_prev", "c", "photo_compare"),
-            ("photo_prev", "k", "photo_keep_view"),
-            ("photo_prev", "z", "photo_peek"),
-        ] {
-            km.overrides.insert(owner.into(), key.into());
-            assert!(km.effective_key(rating).is_empty());
-            assert!(km.find_conflict(image, key, owner).is_none());
-            assert!(km.force_set_binding(owner, image, key.into()));
-            assert!(!km.is_overridden(rating));
-            km.unbind(owner);
-            assert_eq!(km.effective_key(rating), key);
-            assert_eq!(
-                km.find_conflict(image, key, owner),
-                Some(ConflictTarget::Action(rating))
-            );
-        }
+        assert_eq!(
+            km.find_conflict(image, "1", "photo_next"),
+            Some(ConflictTarget::Action("rate_photo_1"))
+        );
         km.set_binding("toggle_pause", "1".into()); // Disjoint audio/video scope.
         assert_eq!(km.effective_key("rate_photo_1"), "1");
         km.unbind("rate_photo_1");
@@ -1015,18 +961,10 @@ mod tests {
         assert_eq!(km.effective_key("rate_photo_1"), "1");
         km.overrides.insert("rate_photo_4".into(), "u".into());
         assert_eq!(km.effective_key("rate_photo_4"), "u");
-        assert_eq!(km.effective_key("clear_photo_rating"), "x");
         km.overrides.clear();
         km.scheme = KeymapScheme::MpvClassic;
         assert_eq!(km.effective_key("toggle_image_size"), "1");
         assert_eq!(km.effective_key("rate_photo_1"), "secondary-1");
-        for (is_macos, key) in [(true, "cmd-1"), (false, "ctrl-1")] {
-            km.overrides.insert("photo_next".into(), key.into());
-            assert!(
-                km.find_conflict_for_os(image, key, "photo_next", is_macos)
-                    .is_none()
-            );
-        }
     }
 
     #[test]

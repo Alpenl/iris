@@ -151,10 +151,8 @@ impl PhotoRequest {
 pub(super) struct NativePhotos {
     pub(super) background: Option<Arc<PhotoPixels>>,
     pub(super) keep_view: bool,
-    pub(super) prefer_native: Option<bool>,
     pub(super) peek: Option<(String, ImageView)>,
     pub(super) reference: Option<Reference>,
-    pub(super) compare_pending: Option<u64>,
     current: Option<Frame>,
     animation: Option<animation::Animation>,
     // The displayed image survives clearing history, but must never become
@@ -180,13 +178,6 @@ impl Drop for NativePhotos {
 }
 
 impl NativePhotos {
-    pub(super) fn enabled(&self) -> bool {
-        self.comparing()
-            || self
-                .prefer_native
-                .unwrap_or_else(|| std::env::var_os("IRIS_NATIVE_PHOTOS").is_some_and(|v| v == "1"))
-    }
-
     pub(super) fn pin(&self, orientation: Option<OrientationTransform>) -> Option<Reference> {
         Some(Reference {
             frame: self.current.clone()?,
@@ -221,7 +212,6 @@ impl NativePhotos {
     // Cancel pending opens, upgrades and prefetches. The foreground stream
     // still owns the displayed frame until a replacement actually commits.
     pub(super) fn cancel(&mut self) {
-        self.compare_pending = None;
         if let Some(pin) = &mut self.reference {
             pin.requested = 0;
         }
@@ -395,14 +385,6 @@ impl WindowShell {
         )
     }
 
-    pub(super) fn native_photo_required(&self) -> bool {
-        self.photo_animated()
-            || self
-                .playback_view()
-                .current()
-                .is_some_and(is_preview_format)
-    }
-
     pub(super) fn photo_preview_label(&self) -> Option<&'static str> {
         if self.media_load_pending() {
             return None;
@@ -475,7 +457,7 @@ impl WindowShell {
                 .is_none_or(|p| !Weak::ptr_eq(p, &rejected))
             {
                 self.photos.rejected = Some(rejected);
-                self.switch_photo_backend(false, cx);
+                self.fallback_photo_to_mpv(cx);
             }
             return;
         }

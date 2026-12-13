@@ -10,9 +10,9 @@ use std::time::Instant;
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, IntoElement, ParentElement, PathPromptOptions,
-    PromptButton, PromptLevel, RenderOnce, Styled, Window, div, prelude::FluentBuilder, px,
+    RenderOnce, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use iris_core::backup::{BackupError, BackupSelection, MAX_BACKUP_BYTES, prepare_v011_restore};
+use iris_core::backup::{BackupError, BackupSelection, MAX_BACKUP_BYTES};
 use iris_core::fs_util;
 use iris_core::locale::UiLocale;
 
@@ -96,44 +96,6 @@ impl WindowShell {
                 });
                 let loc = self.ui_locale();
                 self.show_toast(s_bk::restored_summary_toast(loc, &outcome.summary), cx);
-            }
-            Err(BackupError::InvalidJson) if sel.presets => {
-                let loc = self.ui_locale();
-                let converted = match prepare_v011_restore(bytes) {
-                    Ok(candidate) => candidate,
-                    Err(err) => {
-                        self.show_error_toast(s_bk::backup_error_message(loc, &err), cx);
-                        return;
-                    }
-                };
-                // No file or clipboard re-read after consent. Only the explicit
-                // second button authorizes writing the exact validated candidate.
-                let reply = window.prompt(
-                    PromptLevel::Warning,
-                    s_bk::legacy_restore_title(loc),
-                    Some(s_bk::legacy_restore_detail(loc, sel.bookmarks)),
-                    &[
-                        PromptButton::cancel(s_str::cancel_label(loc)),
-                        PromptButton::new(s_bk::legacy_restore_button(loc)),
-                    ],
-                    cx,
-                );
-                cx.spawn_in(window, async move |this, cx| {
-                    if let Ok(1) = reply.await {
-                        let _ = this.update_in(cx, |this, window, cx| {
-                            this.restore_selected_backup(
-                                converted.as_bytes(),
-                                BackupSelection {
-                                    presets: false,
-                                    ..sel
-                                },
-                                window,
-                                cx,
-                            );
-                        });
-                    }
-                })
-                .detach();
             }
             Err(err) => {
                 if matches!(

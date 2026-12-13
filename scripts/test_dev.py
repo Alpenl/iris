@@ -240,7 +240,7 @@ class Commands(unittest.TestCase):
     def test_bench_and_compare_photo_use_the_same_harness(self):
         for args, expected in [
             (["bench", "photo"], ["bench"]),
-            (["bench", "photo", "--native", "--bin", "a path"], ["bench", "--native", "--bin", "a path"]),
+            (["bench", "photo", "--smoke", "--bin", "a path"], ["bench", "--smoke", "--bin", "a path"]),
             (["compare", "a", "b", "--photo", "--json"], ["compare", "a", "b", "--json"]),
         ]:
             with self.subTest(args=args), patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 4)) as run:
@@ -897,9 +897,10 @@ class CullingAndBundle(unittest.TestCase):
         observed = dict(frames=frames, sequence=[0, 1, 2, 1, 0, 2, 1, 1], burst=[51, 49], windows=2,
                         full=[[3600, 2400], [3600, 2400]], resident=69120000,
                         peek=["100%", "100%"], held=["100%", "100%"], released=True, restored=[0, 0, 0],
-                        private_reuse=False, private_history=False, mpv=[False, True, False])
+                        private_reuse=False, private_history=False)
         if evidence.host()[0] == "macos":
-            observed["occlusion"] = dict(native=[10, 11, frames["back_to_mpv"]], mpv=[8, 11, frames["first"]])
+            occluded = [[list(swatches[k]) for k in card] for card in pipeline["OCCLUDED_LAYOUT"]]
+            observed["occlusion"] = [10, 11, occluded]
         path = self.path.with_name("photo-pipeline.json")
         fixtures = {}
         with evidence.record_run(self.root, {"photo-pipeline": path}, "release") as run:
@@ -916,7 +917,7 @@ class CullingAndBundle(unittest.TestCase):
         meta = json.loads(sidecar.read_bytes())
         raw = json.loads(path.read_bytes())
         for change in ({"private_history": True}, {"released": False}, {"burst": [49, 51]},
-                       {"private_path": "secret"}, {"windows": 2.0}, {"mpv": [0, 1, 0]}, {"occlusion": {}},
+                       {"private_path": "secret"}, {"windows": 2.0}, {"occlusion": {}},
                        {"frames": dict(frames, pair=frames["pair"][::-1])}):
             changed = dict(raw, observations=dict(observed, **change))
             evidence.write_json(sidecar, dict(meta, result_sha256=evidence.write_json(path, changed)))

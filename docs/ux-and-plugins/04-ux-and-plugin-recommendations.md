@@ -1,5 +1,8 @@
 # Iris 使用体验与插件系统演进建议与优先级路线图
 
+> [!NOTE]
+> **历史调研归档**：本文为 `v0.0.7` 阶段提出的演进建议草案，多项建议（如 `settings.conf` Fail-Closed、单插件单预设、壳层解耦等）已按后续决议落地或调整；现行实现请以 [ARCHITECTURE.md](../ARCHITECTURE.md)、[DECISIONS.md](../DECISIONS.md) 与 [PLUGINS.md](../PLUGINS.md) 为准。
+
 > 本建议严格遵循 [AGENTS.md](../../AGENTS.md) 的工程准则：**不造假想抽象、先修真实缺陷与数据安全红线、在 `v0.0.7` 实机验收（#114）收口后分步推进、保持核心安全边界不倒退**。
 
 ---

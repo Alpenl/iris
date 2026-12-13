@@ -60,6 +60,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chrome::TitlebarState;
 use futures::StreamExt;
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Context, CursorStyle, Entity, ExternalPaths,
@@ -67,7 +68,6 @@ use gpui::{
     RenderImage, Styled, Subscription, Task, WeakEntity, Window, canvas, div,
     prelude::FluentBuilder, px,
 };
-use iris_api::TitlebarMode;
 use iris_app::{
     AppModel, CatalogController, InitialWindowMode, MediaKeyInput, MediaKeyOutcome, OpenOrigin,
     PlaybackController, PlaybackView, PluginController, StartupWorkbench,
@@ -700,7 +700,7 @@ impl WindowShell {
 
     #[inline]
     pub(in crate::ui) fn modal_scrim_top(&self, t: ThemeTokens) -> Pixels {
-        if self.shell_presentation().titlebar == TitlebarMode::Docked {
+        if self.shell_presentation().titlebar == TitlebarState::Docked {
             t.titlebar_h
         } else {
             px(0.)
@@ -789,7 +789,7 @@ impl WindowShell {
         // 1. Main-queue async turn (`dispatch_async_f` via ForegroundExecutor): runs strictly
         //    after AppKit's synchronous `windowDidResize:` calls GPUI's `move_traffic_light()`.
         //    Follow up once after a short delay so `windowDidExitFullScreen:` cannot leave
-        //    traffic lights visible in hidden-titlebar (`Minimal`) windowed mode.
+        //    traffic lights visible in frameless overlay-titlebar windowed mode.
         self.chrome._traffic_lights_resync = Some(cx.spawn_in(window, async move |this, cx| {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.sync_macos_traffic_lights(window, cx);
@@ -1146,72 +1146,7 @@ pub(in crate::ui) fn build_root_key_context(
     root_ctx
 }
 
-/// Returns whether `haystack` contains `lower_needle` (already lowercased), using a
-/// zero-allocation ASCII case-insensitive scan for ASCII needles and a fast exact
-/// substring check for CJK / non-ASCII needles before falling back to Unicode lowercasing.
-#[inline]
-pub(super) fn contains_lowercased_needle(haystack: &str, lower_needle: &str) -> bool {
-    if lower_needle.is_empty() {
-        return true;
-    }
-    if lower_needle.is_ascii() {
-        let nb = lower_needle.as_bytes();
-        let hb = haystack.as_bytes();
-        if hb.len() < nb.len() {
-            return false;
-        }
-        let first = nb[0];
-        let rest = &nb[1..];
-        let last_start = hb.len() - nb.len();
-        if first.is_ascii_lowercase() {
-            let mut i = 0;
-            while i <= last_start {
-                if (hb[i] | 0x20) == first
-                    && (rest.is_empty() || hb[i + 1..i + nb.len()].eq_ignore_ascii_case(rest))
-                {
-                    return true;
-                }
-                i += 1;
-            }
-        } else {
-            let mut pos = 0;
-            while pos <= last_start {
-                let Some(rel) = hb[pos..=last_start].iter().position(|&b| b == first) else {
-                    break;
-                };
-                let i = pos + rel;
-                if rest.is_empty() || hb[i + 1..i + nb.len()].eq_ignore_ascii_case(rest) {
-                    return true;
-                }
-                pos = i + 1;
-            }
-        }
-        // Only two non-ASCII Unicode scalars (`'İ'` U+0130 -> "i\u{0307}", `'K'` U+212A -> "k")
-        // produce ASCII bytes under `str::to_lowercase`.
-        return !haystack.is_ascii()
-            && haystack.contains(['\u{0130}', '\u{212A}'])
-            && haystack.to_lowercase().contains(lower_needle);
-    }
-    if haystack.is_ascii() {
-        return false;
-    }
-    if haystack.contains(lower_needle) {
-        return true;
-    }
-    // Pure CJK / symbol needles contain no lowercase characters (and no U+0307 combining dot
-    // produced by `'İ'.to_lowercase()`), so case-folding `haystack` cannot create a match.
-    if !lower_needle
-        .chars()
-        .any(|c| c.is_lowercase() || c == '\u{0307}')
-    {
-        return false;
-    }
-    // Check both uppercase and titlecase (`Lt`, e.g. `'ǅ'`, `'ᾈ'`) via `to_lowercase()`.
-    haystack.chars().any(|c| {
-        let mut lc = c.to_lowercase();
-        lc.next() != Some(c) || lc.next().is_some()
-    }) && haystack.to_lowercase().contains(lower_needle)
-}
+pub(super) use iris_app::contains_lowercased_needle;
 
 /// Returns whether every whitespace-separated lowercased token in `tokens` matches at least
 /// one string in `fields` (equivalent to searching space-joined fields, with zero per-item
@@ -1462,7 +1397,7 @@ impl Render for IrisWindow {
                 .absolute()
                 .size(px(0.)),
             )
-            .when(pres.titlebar == iris_api::TitlebarMode::Docked, |d| {
+            .when(pres.titlebar == TitlebarState::Docked, |d| {
                 d.child(titlebar::render_titlebar(
                     &self.model,
                     false,

@@ -228,20 +228,12 @@ fn evaluate_preset(preset: &WorkspacePreset, active: &mut Settings) -> Evaluated
     }
 }
 
-fn normalize_legacy_active_preset(settings: &mut Settings) {
-    let trimmed = settings.active_preset.trim();
-    if trimmed.starts_with("plugin:") && !super::is_plugin_preset_id(trimmed) {
-        settings.active_preset = "default".into();
-    }
-}
-
 impl PresetRuntime {
     pub fn new(
-        mut baseline: Settings,
+        baseline: Settings,
         settings_path: Option<PathBuf>,
         settings_write_blocked: bool,
     ) -> Self {
-        normalize_legacy_active_preset(&mut baseline);
         let observed = baseline.disabled_plugins.clone();
         Self {
             plugin_capture_baseline: observed.clone(),
@@ -357,7 +349,6 @@ impl PresetRuntime {
     pub fn reset_baseline_from_import(&mut self, imported: &Settings) {
         self.save_state = SaveState::Clean;
         self.baseline = imported.clone();
-        normalize_legacy_active_preset(&mut self.baseline);
         self.plugin_capture_baseline = imported.disabled_plugins.clone();
         self.observed_plugins = imported.disabled_plugins.clone();
         self.revert = PresetRevert::default();

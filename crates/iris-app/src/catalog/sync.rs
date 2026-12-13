@@ -15,6 +15,7 @@ use iris_plugin_host::catalog_item_from_source_entry;
 use super::{CatalogController, DirRow, PhotoFilter, StepAction};
 use crate::playback::SessionPort;
 use crate::plugins::{ActiveSource, PluginController};
+use crate::text_match::CaseInsensitiveNeedle;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CatalogItemSlot {
@@ -52,69 +53,6 @@ pub(super) struct BuiltRowsKey {
     pub(super) remote_search_matched: bool,
     pub(super) favorite_gen: u64,
     pub(super) favorite_items_len: usize,
-}
-
-fn contains_ascii_ignore_case_raw(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    let nlen = needle_lower.len();
-    if nlen == 0 {
-        return true;
-    }
-    if nlen > haystack.len() {
-        return false;
-    }
-    let first = needle_lower[0];
-    let first_upper = first.to_ascii_uppercase();
-    let last = haystack.len() - nlen;
-    let mut i = 0;
-    while i <= last {
-        let b = haystack[i];
-        if (b == first || b == first_upper)
-            && haystack[i..i + nlen].eq_ignore_ascii_case(needle_lower)
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Zero-allocation case-insensitive substring matcher when ASCII (including mixed CJK+ASCII
-/// haystacks with an ASCII needle), or using a reusable scratch buffer for Unicode needles.
-/// Exact parity with `haystack.to_lowercase().contains(needle_lower)` across all Unicode scalars.
-fn contains_case_insensitive(
-    haystack: &str,
-    needle_lower: &str,
-    ascii_needle: bool,
-    may_fold_non_ascii: bool,
-    scratch: &mut String,
-) -> bool {
-    if needle_lower.is_empty() {
-        return true;
-    }
-    if ascii_needle {
-        if contains_ascii_ignore_case_raw(haystack.as_bytes(), needle_lower.as_bytes()) {
-            return true;
-        }
-        // Only U+0130 ('İ' -> "i\u{0307}") and U+212A ('K' -> "k") lowercase from non-ASCII to ASCII.
-        if haystack.is_ascii()
-            || !may_fold_non_ascii
-            || (!haystack.contains('\u{0130}') && !haystack.contains('\u{212A}'))
-        {
-            return false;
-        }
-    } else if haystack.is_ascii() {
-        return false;
-    }
-    if haystack.contains('\u{03A3}') {
-        return haystack.to_lowercase().contains(needle_lower);
-    }
-    scratch.clear();
-    for ch in haystack.chars() {
-        for lc in ch.to_lowercase() {
-            scratch.push(lc);
-        }
-    }
-    scratch.contains(needle_lower)
 }
 
 /// Background favorite-URI metadata resolution job fenced by monotonic `generation`.
@@ -510,18 +448,8 @@ impl CatalogController {
                     if ps.remote_search_query.as_deref() == Some(trimmed)
             );
         let effective_query = if remote_search_matched { "" } else { trimmed };
-        let needle_lower = if effective_query.is_empty() {
-            String::new()
-        } else {
-            effective_query.to_lowercase()
-        };
-        let ascii_needle = needle_lower.is_ascii();
-        let may_fold_non_ascii = ascii_needle
-            && needle_lower
-                .as_bytes()
-                .iter()
-                .any(|&b| b == b'i' || b == b'k');
-        let has_query = !needle_lower.is_empty();
+        let needle = CaseInsensitiveNeedle::new(effective_query);
+        let has_query = !needle.is_empty();
 
         let raw_items = if self.filter == MediaFilter::FavoritesOnly {
             &self.favorite_items
@@ -591,22 +519,11 @@ impl CatalogController {
                 continue;
             }
             if has_query
-                && !contains_case_insensitive(
-                    &item.name,
-                    &needle_lower,
-                    ascii_needle,
-                    may_fold_non_ascii,
-                    &mut scratch,
-                )
-                && !item.subtitle.as_deref().is_some_and(|sub| {
-                    contains_case_insensitive(
-                        sub,
-                        &needle_lower,
-                        ascii_needle,
-                        may_fold_non_ascii,
-                        &mut scratch,
-                    )
-                })
+                && !needle.matches_with_scratch(&item.name, &mut scratch)
+                && !item
+                    .subtitle
+                    .as_deref()
+                    .is_some_and(|sub| needle.matches_with_scratch(sub, &mut scratch))
             {
                 continue;
             }

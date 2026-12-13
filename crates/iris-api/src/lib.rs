@@ -11,22 +11,24 @@ pub mod workbench;
 pub use manifest::{CommandSpec, SourceProviderSpec, is_valid_id};
 pub use overlay::{OverlayNode, TextAlign};
 pub use preset::{
-    BUILTIN_THEME_IDS, PresetAssOverride, PresetChromeStyle, PresetFitWindow, PresetLayoutSpec,
-    PresetOnEof, PresetOsdAnchor, PresetPhotoDefault, PresetPlaybackSpec, PresetSide, PresetSpec,
-    PresetThemeSpec,
+    BUILTIN_THEME_IDS, PresetAssOverride, PresetDockStyle, PresetLayoutSpec, PresetOnEof,
+    PresetOsdAnchor, PresetPhotoDefault, PresetPlaybackSpec, PresetSide, PresetSpec,
+    PresetThemeSpec, PresetWindowFrame,
 };
-pub use source::{MediaKind, RemoteResource, SourceEntryKind, SourceManageAction, StreamVariant};
+pub use source::{
+    MediaKind, RemoteResource, SourceEntryKind, SourceErrorKind, SourceManageAction, StreamVariant,
+};
 pub use version::{ApiCompatibility, ApiVersion, check_api_compatibility};
 pub use workbench::{
-    AspectMode, AudioChannelsMode, AudioEqPreset, ButtonSpec, ChromeStyle, Color, ControlDensity,
-    DeinterlaceMode, DockMode, PluginModal, QueueOrder, SelectOption, SidebarEntryPlacement,
-    SidebarPanel, SidebarSection, SidebarTab, StatusBadge, ThemeMode, TitlebarMode, ToolbarButton,
-    UiShellSpec, UiThemeSpec, ViewTimer, Widget, is_valid_hex_color,
+    AspectMode, AudioChannelsMode, AudioEqPreset, ButtonSpec, Color, DeinterlaceMode,
+    FieldCondition, ModalAction, ModalStatus, PluginModal, QueueOrder, SelectOption, SidebarPanel,
+    SidebarSection, SidebarTab, StatusBadge, ThemeMode, ToolbarButton, UiShellSpec, UiThemeSpec,
+    ViewTimer, Widget, is_valid_hex_color,
 };
 /// Canonical package/control protocol. ABI has its own versioned constant.
 pub const PROTOCOL_VERSION: u32 = 2;
 /// Canonical plugin interface version decoupled from host application version.
-pub const PLUGIN_API_VERSION: &str = "0.0.1";
+pub const PLUGIN_API_VERSION: &str = "0.0.2";
 
 #[cfg(test)]
 mod tests {

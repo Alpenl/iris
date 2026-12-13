@@ -23,14 +23,6 @@ use crate::playback::{NowPlayingSnapshot, SessionPort, SlideshowState};
 use crate::plugins::PluginBatchOutcome;
 use crate::workbench::WorkbenchDomainChanges;
 
-/// Replacing the renderer for the current photo must not replay history,
-/// queue selection, folder scanning results or plugin media-open side effects.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LocalOpen {
-    Select,
-    SwitchPhotoBackend,
-}
-
 /// Outcome of committing an asynchronous local, multi-queue, or direct remote media open.
 #[derive(Debug)]
 pub enum MediaOpenCommit {
@@ -831,19 +823,12 @@ impl AppModel<Session> {
         &mut self,
         generation: u64,
         prepared: Result<Prepared>,
-        intent: LocalOpen,
         now: Instant,
     ) -> MediaOpenCommit {
         if !self.playback.accept_prepared_load(generation) {
             return MediaOpenCommit::StaleGeneration;
         }
         let result = prepared.and_then(|prepared| {
-            if intent == LocalOpen::SwitchPhotoBackend {
-                self.playback.session_mut().switch_photo_backend(prepared)?;
-                self.playback
-                    .on_media_open_succeeded(self.workbench.settings.photo_default);
-                return Ok(());
-            }
             let resume = self
                 .catalog
                 .resume_for_local(self.workbench.settings.resume_playback, prepared.target());

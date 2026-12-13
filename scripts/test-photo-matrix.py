@@ -271,7 +271,7 @@ def main():
             if item["sha256"] is not None:
                 fixtures[f"image-{i}"] = run.watch(root / item["path"])
                 ensure(fixtures[f"image-{i}"] == item["sha256"], "matrix changed before display")
-        with UI["IrisHarnessSession"](binary, timeout=30, native_photos=True) as session:
+        with UI["IrisHarnessSession"](binary, timeout=30) as session:
             data = exercise(session, root, source, display, args.screenshots)
         summary = verify_observations(data, "macos" if sys.platform == "darwin" else "windows")
         matrix.inventory(root, list(matrix.cases(data["portable"], data["case_pair"])))
