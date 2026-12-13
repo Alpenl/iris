@@ -6,6 +6,29 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.40] — 2026-12-13
+
+**Iris now requires plugin API `0.0.2`.** Third-party plugins and themes built for `0.0.1` need an update before Iris can load them. WebDAV and Guides ship with this release and already use the new API. Plugin authors can follow the [migration guide](https://github.com/Alpenl/iris/blob/v0.0.40/docs/PLUGIN_API_0_0_1_MIGRATION.md).
+
+### Photos and playback
+
+- Supported local photos now open in the native viewer by default. A preview appears while finer detail loads. Iris falls back to mpv for unsupported formats, sizes or color profiles.
+- Switching to mpv keeps photo rotation, mirroring and privacy choices. Changing shortcut presets respects custom navigation keys so turning the page no longer rates a photo by mistake.
+- Frameless windows now fit the video even when its dimensions arrive after you switch modes or close the sidebar. Resizing the window yourself cancels the pending adjustment.
+
+### Controls and plugins
+
+- Narrow windows move plugin actions into the More menu. Short windows scroll the active form field into view. Switching WebDAV sign-in methods keeps typing in the form and clears outdated connection results.
+- Repeating a WebDAV connection test no longer blocks saving. Plugin updates wait until all windows have finished streaming from that plugin before replacing it.
+
+### Settings and updates
+
+- The two-row control bar has been retired. If Iris cannot read a preset, it keeps the original file, loads the readable presets and blocks incomplete exports. You can still restore settings separately.
+- Importing a full settings backup as a shortcut file leaves your shortcuts intact.
+- Iris checks the staged app again before installing an update. On macOS, the first update to a persistent self-signed certificate may prompt for Keychain access. Later updates signed with the same certificate can usually reuse that permission.
+
+---
+
 ## [v0.0.39] — 2026-12-13
 
 ### Frameless windows
