@@ -43,6 +43,9 @@ harness = _load_harness_module()
 def _make_snapshot(**overrides) -> dict:
     snap = {
         "theme_id": "graphite",
+        "ui_size": "small",
+        "layout_scale": 1.,
+        "sizes": {"titlebar_h": 36},
         "active_plugin_theme_loaded": False,
         "window_frame": "standard",
         "dock_style": "standard",
@@ -61,7 +64,6 @@ def _make_snapshot(**overrides) -> dict:
             "titlebar_visible": True,
             "dock_mode": "bottom_hover",
             "hide_dividers": False,
-            "sidebar_entries_visible": False,
             "viewport_drag_window": False,
             "effective_sidebar_width": 280.0,
             "floating_dock_max_width": None,
@@ -79,6 +81,8 @@ def _make_snapshot(**overrides) -> dict:
         },
         "bounds": {
             "settings": {"x": 1404.0, "y": 4.0, "w": 28.0, "h": 28.0},
+            "presets": {"x": 160., "y": 4., "w": 80., "h": 28.},
+            "frame_toggle": {"x": 248., "y": 4., "w": 28., "h": 28.},
             "sidebar_toggle": {"x": 80.0, "y": 4.0, "w": 28.0, "h": 28.0},
             "dock": {"x": 0.0, "y": 856.0, "w": 1440.0, "h": 44.0},
             "more_menu": {"x": 1364.0, "y": 864.0, "w": 28.0, "h": 28.0},
@@ -87,6 +91,9 @@ def _make_snapshot(**overrides) -> dict:
         "plugins": {
             "toolbar_total": 0,
             "toolbar_visible": 0,
+            "toolbar_inline": False,
+            "toolbar_buttons": [],
+            "toolbar_overflow_buttons": [],
             "status_total": 0,
             "overlay_nodes": 0,
             "timed_cues": 0,
@@ -496,7 +503,7 @@ class ValidateUiSnapshotTests(unittest.TestCase):
         self.assertTrue(any("'browse' page" in e for e in errs), msg=errs)
         self.assertTrue(any("status_total=0 < expected minimum 1" in e for e in errs), msg=errs)
 
-    def test_responsive_toolbar_cap_and_legacy_snapshots(self):
+    def test_responsive_toolbar_cap_requires_measured_geometry(self):
         for width, expected in (
             (float("nan"), 2),
             (float("inf"), 2),
@@ -513,35 +520,12 @@ class ValidateUiSnapshotTests(unittest.TestCase):
         ):
             self.assertEqual(harness.visible_toolbar_limit(width), expected, msg=f"width={width!r}")
 
-        for (win_w, win_h), cap in (
-            ((560.0, 320.0), 2),
-            ((1200.0, 760.0), 4),
-            ((1440.0, 900.0), 8),
-        ):
-            base_bounds = {
-                "settings": {"x": win_w - 36.0, "y": 4.0, "w": 28.0, "h": 28.0},
-                "sidebar_toggle": {"x": 80.0, "y": 4.0, "w": 28.0, "h": 28.0},
-                "dock": {"x": 0.0, "y": win_h - 44.0, "w": win_w, "h": 44.0},
-                "more_menu": {"x": win_w - 68.0, "y": win_h - 36.0, "w": 28.0, "h": 28.0},
-                "app_menu": None,
-            }
-            at_cap = _make_snapshot(
-                window={"w": win_w, "h": win_h},
-                bounds=base_bounds,
-                plugins={"toolbar_total": cap + 2, "toolbar_visible": cap},
-            )
-            self.assertEqual(harness.validate_ui_snapshot(at_cap), [], msg=f"width={win_w}, cap={cap}")
-
-            over_cap = _make_snapshot(
-                window={"w": win_w, "h": win_h},
-                bounds=base_bounds,
-                plugins={"toolbar_total": cap + 2, "toolbar_visible": cap + 1},
-            )
-            errs = harness.validate_ui_snapshot(over_cap)
-            self.assertTrue(
-                any(f"toolbar_visible={cap + 1} exceeds cap {cap}" in e for e in errs),
-                msg=f"width={win_w}, errs={errs}",
-            )
+        for width, cap in ((560., 2), (1200., 4), (1440., 8)):
+            at_cap = _toolbar_snapshot("small", 1., width, cap, total=cap + 2)
+            self.assertEqual(harness.validate_ui_snapshot(at_cap), [])
+            over_cap = _toolbar_snapshot("small", 1., width, cap + 1, total=cap + 2)
+            self.assertIn(f"toolbar_visible={cap + 1} exceeds cap {cap}",
+                          str(harness.validate_ui_snapshot(over_cap)))
 
         impossible = _make_snapshot(
             window={"w": 1440.0, "h": 900.0},
@@ -550,14 +534,10 @@ class ValidateUiSnapshotTests(unittest.TestCase):
         errs_impossible = harness.validate_ui_snapshot(impossible)
         self.assertTrue(any("toolbar_visible=4 > toolbar_total=3" in e for e in errs_impossible), msg=errs_impossible)
 
-        # A legacy payload with no size can still rule out eight buttons on a 760px floating dock.
-        old = _make_snapshot(
-            bounds={"dock": [340, 856, 760, 44], "more_menu": None},
-            plugins={"toolbar_total": 12, "toolbar_visible": 8},
-        )
-        self.assertIn("exceeds cap 2", str(harness.validate_ui_snapshot(old)))
-        old.update(dock_visible=False, bounds={**old["bounds"], "dock": None})
-        self.assertEqual(harness.validate_ui_snapshot(old), [])
+        for field in ("ui_size", "layout_scale"):
+            missing = _make_snapshot()
+            del missing[field]
+            self.assertIn(field, str(harness.validate_ui_snapshot(missing)))
 
     def test_toolbar_budget_uses_measured_dock_at_each_scale_and_breakpoint(self):
         # Fixed measured inputs and independently calculated capacities. The
@@ -676,7 +656,7 @@ class ValidateUiSnapshotTests(unittest.TestCase):
 
         slate_frameless = harness.expected_shell_contract("example.slate-minimal", "frameless", "floating")
         self.assertTrue(slate_frameless["frameless"])
-        self.assertEqual(slate_frameless["titlebar_mode"], "hidden")
+        self.assertEqual(slate_frameless["titlebar_mode"], "overlay_hover")
         self.assertTrue(slate_frameless["titlebar_hidden"])
         self.assertEqual(slate_frameless["dock_mode"], "floating_auto_hide")
         self.assertTrue(slate_frameless["hide_dividers"])
@@ -692,12 +672,11 @@ class ValidateUiSnapshotTests(unittest.TestCase):
             dock_visible=True,
             shell={
                 "frameless": True,
-                "titlebar_mode": "hidden",
+                "titlebar_mode": "overlay_hover",
                 "titlebar_hidden": True,
                 "titlebar_visible": False,
                 "dock_mode": "bottom_hover",
                 "hide_dividers": True,
-                "sidebar_entries_visible": False,
                 "viewport_drag_window": True,
                 "effective_sidebar_width": 280.0,
                 "floating_dock_max_width": None,
@@ -715,8 +694,9 @@ class ValidateUiSnapshotTests(unittest.TestCase):
             },
             bounds={
                 "settings": None,
-                # Hosted inside bottom hover dock when titlebar is hidden.
-                "sidebar_toggle": {"x": 12.0, "y": 864.0, "w": 28.0, "h": 28.0},
+                "presets": None,
+                "frame_toggle": None,
+                "sidebar_toggle": None,
                 "dock": {"x": 0.0, "y": 864.0, "w": 1440.0, "h": 36.0},
                 "more_menu": {"x": 1400.0, "y": 864.0, "w": 28.0, "h": 28.0},
                 "app_menu": None,
@@ -740,82 +720,47 @@ class ValidateUiSnapshotTests(unittest.TestCase):
                 expect_translucent_dock=True,
                 expect_borderless_line=True,
                 expected_frameless=True,
-                expected_titlebar_mode="hidden",
+                expected_titlebar_mode="overlay_hover",
                 expect_titlebar_hidden=True,
                 expected_dock_mode="bottom_hover",
                 expect_hide_dividers=True,
-                expect_sidebar_entries_visible=False,
                 expect_viewport_drag_window=True,
                 expected_dock_margin=0.0,
             ),
             [],
         )
 
-        # Open sidebar exposes sidebar fallback entry strip with valid settings & app_menu bounds.
-        slate_open = copy.deepcopy(slate_closed)
-        slate_open["directory_open"] = True
-        slate_open["shell"]["sidebar_entries_visible"] = True
-        slate_open["bounds"]["settings"] = {"x": 244.0, "y": 864.0, "w": 28.0, "h": 28.0}
-        slate_open["bounds"]["app_menu"] = {"x": 6.0, "y": 864.0, "w": 28.0, "h": 28.0}
-        slate_open["bounds"]["dock"] = {"x": 280.0, "y": 864.0, "w": 1160.0, "h": 36.0}
-        slate_open["bounds"]["sidebar_toggle"] = {"x": 292.0, "y": 864.0, "w": 28.0, "h": 28.0}
-        self.assertEqual(
-            harness.validate_ui_snapshot(
-                slate_open,
-                expect_dock_visible=True,
-                expect_directory_open=True,
-                expected_frameless=True,
-                expect_titlebar_hidden=True,
-                expect_hide_dividers=True,
-                expect_sidebar_entries_visible=True,
-                expect_borderless_line=True,
-            ),
-            [],
-        )
+        # The same tools appear on top hover and while browsing a docked sidebar.
+        for sidebar in (False, True):
+            shown = copy.deepcopy(slate_closed)
+            shown["directory_open"] = sidebar
+            mode = "docked" if sidebar else "overlay_hover"
+            shown["shell"].update(titlebar_mode=mode, titlebar_hidden=False, titlebar_visible=True)
+            shown["bounds"].update(_make_snapshot()["bounds"])
+            self.assertEqual(harness.validate_ui_snapshot(
+                shown, expect_directory_open=sidebar, expected_titlebar_mode=mode,
+                expect_titlebar_hidden=False,
+            ), [])
+            for name in ("settings", "frame_toggle", "presets", "sidebar_toggle"):
+                broken = copy.deepcopy(shown)
+                broken["bounds"][name] = None
+                self.assertIn(f"bounds.{name} must be non-null", str(harness.validate_ui_snapshot(broken)))
+                misplaced = [120., 770., 24., 24.]
+                broken["bounds"][name] = misplaced
+                self.assertIn("outside titlebar", str(harness.validate_ui_snapshot(broken)))
+                stale = copy.deepcopy(slate_closed)
+                stale["bounds"][name] = misplaced
+                self.assertIn(f"bounds.{name} must be null", str(harness.validate_ui_snapshot(stale)))
 
-        # Frameless + floating dock hides titlebar and hosts sidebar_toggle inside dock cleanly.
-        floating_dock = _make_snapshot(
-            window_frame="frameless",
-            dock_style="floating",
-            dock_visible=True,
-            shell={
-                "frameless": True,
-                "titlebar_mode": "hidden",
-                "titlebar_hidden": True,
-                "titlebar_visible": False,
-                "dock_mode": "floating_auto_hide",
-                "viewport_drag_window": True,
-            },
-            bounds={
-                "settings": None,
-                "sidebar_toggle": {"x": 352.0, "y": 840.0, "w": 28.0, "h": 28.0},
-                "dock": {"x": 340.0, "y": 836.0, "w": 760.0, "h": 56.0},
-                "more_menu": {"x": 1064.0, "y": 860.0, "w": 28.0, "h": 28.0},
-                "app_menu": None,
-            },
-        )
-        self.assertEqual(
-            harness.validate_ui_snapshot(
-                floating_dock,
-                expect_dock_visible=True,
-                expected_window_frame="frameless",
-                expected_dock_style="floating",
-                expected_frameless=True,
-                expected_titlebar_mode="hidden",
-                expect_titlebar_hidden=True,
-                expected_dock_mode="floating_auto_hide",
-            ),
-            [],
-        )
-
-        # Missing settings anchor when sidebar entry strip is visible must fail.
-        missing_settings = copy.deepcopy(slate_open)
-        missing_settings["bounds"]["settings"] = None
-        errs_missing = harness.validate_ui_snapshot(
-            missing_settings,
-            expect_sidebar_entries_visible=True,
-        )
-        self.assertTrue(any("bounds.settings must be non-null" in e for e in errs_missing), msg=errs_missing)
+        floating = copy.deepcopy(slate_closed)
+        floating["dock_style"] = "floating"
+        floating["shell"]["dock_mode"] = "floating_auto_hide"
+        floating["bounds"]["dock"] = [340, 832, 760, 60]
+        floating["bounds"]["more_menu"] = [1040, 840, 28, 28]
+        self.assertEqual(harness.validate_ui_snapshot(
+            floating, expected_titlebar_mode="overlay_hover", expect_titlebar_hidden=True,
+            expected_dock_mode="floating_auto_hide",
+        ), [])
 
         # Non-transparent border fails borderless check; contradictory shell flags fail.
         bad_border = copy.deepcopy(slate_closed)
@@ -1112,7 +1057,6 @@ state = {{
     "watch_stats": False,
     "hovered": False,
     "bottom_hovered": False,
-    "sidebar_bottom_hovered": False,
     "overlay_nodes": 0,
     "timed_cues": 0,
     "storm": os.environ.get("MOCK_IRIS_STORM") == "1",
@@ -1138,7 +1082,7 @@ def effective_shell():
     frameless = state["window_frame"] == "frameless"
     cfg = {{
         "frameless": frameless,
-        "titlebar_mode": "hidden" if frameless else "docked",
+        "titlebar_mode": "overlay_hover" if frameless and state["media"] and not state["dir_open"] else "docked",
         "dock_mode": "floating_auto_hide" if state["dock_style"] == "floating" else "bottom_hover",
         "hide_dividers": frameless,
         "viewport_drag_window": frameless,
@@ -1233,8 +1177,6 @@ while True:
                 emit("[iris/control] key i handled=true")
             elif arg == "tab":
                 state["dir_open"] = not state["dir_open"]
-                if not state["dir_open"]:
-                    state["sidebar_bottom_hovered"] = False
                 state["renders"] += 1
                 emit("[iris/control] key tab handled=true")
             else:
@@ -1253,36 +1195,19 @@ while True:
             state["window_frame"] = arg
             state["hovered"] = False
             state["bottom_hovered"] = False
-            state["sidebar_bottom_hovered"] = False
             state["renders"] += 1
             emit(f"[iris/control] set_window_frame {{arg}} ok")
         elif cmd == "set_dock_style":
             state["dock_style"] = arg
             state["hovered"] = False
             state["bottom_hovered"] = False
-            state["sidebar_bottom_hovered"] = False
             state["renders"] += 1
             emit(f"[iris/control] set_dock_style {{arg}} ok")
-        elif cmd == "set_chrome_style":
-            legacy_map = {{
-                "auto": ("standard", "standard"),
-                "standard": ("standard", "standard"),
-                "floating": ("frameless", "floating"),
-                "dual_row": ("standard", "dual_row"),
-                "minimal": ("frameless", "standard"),
-            }}
-            state["window_frame"], state["dock_style"] = legacy_map[arg]
-            state["hovered"] = False
-            state["bottom_hovered"] = False
-            state["sidebar_bottom_hovered"] = False
-            state["renders"] += 1
-            emit(f"[iris/control] set_chrome_style {{arg}} ok")
         elif cmd == "move":
             x, y = [float(v) for v in arg.split()]
             state["hovered"] = y <= 44.0
             in_bottom = y >= (state["h"] - 48.0)
             state["bottom_hovered"] = in_bottom and (not state["dir_open"] or x >= 280.0)
-            state["sidebar_bottom_hovered"] = state["dir_open"] and in_bottom and x < 280.0
             emit(f"[iris/control] move {{x}} {{y}}")
         elif cmd == "snap":
             bg = THEMES[state["theme_id"]][1]["window_bg"].lstrip("#")
@@ -1301,27 +1226,17 @@ while True:
             dock_vis = state["media"] is not None and (
                 sh["dock_mode"] not in ("bottom_hover", "floating_auto_hide") or state["bottom_hovered"]
             )
-            title_vis = sh["titlebar_mode"] == "docked"
+            title_vis = sh["titlebar_mode"] == "docked" or state["hovered"]
             title_hidden = not title_vis
-            sb_entries_vis = state["dir_open"] and sh["titlebar_mode"] == "hidden" and state["sidebar_bottom_hovered"]
             dock_h = 68.0 if state["dock_style"] == "dual_row" else (36.0 if state["window_frame"] == "frameless" else 44.0)
             dock_x = sb_w if state["dir_open"] else 0.0
             dock_w = max(0.0, w - dock_x)
             dock = {{"x": dock_x, "y": h - dock_h, "w": dock_w, "h": dock_h}} if dock_vis else None
             more_y = (h - 8.0) if state["shift_more_menu"] else (h - 36.0)
             more = {{"x": w - 68.0, "y": more_y, "w": 28.0, "h": 28.0}} if dock_vis else None
-            if title_vis:
-                settings_b = {{"x": w - 36.0, "y": 4.0, "w": 28.0, "h": 28.0}}
-                sidebar_b = {{"x": 76.0, "y": 4.0, "w": 28.0, "h": 28.0}}
-                app_menu_b = None
-            else:
-                settings_b = ({{"x": sb_w - 34.0, "y": h - 34.0, "w": 28.0, "h": 28.0}} if sb_entries_vis else None)
-                sidebar_b = (
-                    {{"x": dock_x + 10.0, "y": h - dock_h + 4.0, "w": 28.0, "h": 28.0}}
-                    if dock_vis and sh["titlebar_mode"] == "hidden"
-                    else None
-                )
-                app_menu_b = ({{"x": 6.0, "y": h - 34.0, "w": 28.0, "h": 28.0}} if sb_entries_vis else None)
+            def control(x):
+                return {{"x": x, "y": 4., "w": 28., "h": 28.}} if title_vis else None
+            toolbar_active = bool(state["watch_stats"] and dock_vis)
             loaded = active_plugin_theme_loaded()
             if state["theme_id"] in BUILTINS:
                 colors = THEMES[state["theme_id"]][1]
@@ -1349,7 +1264,6 @@ while True:
                     "titlebar_visible": title_vis,
                     "dock_mode": sh["dock_mode"],
                     "hide_dividers": sh["hide_dividers"],
-                    "sidebar_entries_visible": sb_entries_vis,
                     "viewport_drag_window": sh["viewport_drag_window"],
                     "effective_sidebar_width": sb_w,
                     "floating_dock_max_width": None,
@@ -1357,17 +1271,28 @@ while True:
                 }},
                 "colors": colors,
                 "sizes": {{"titlebar_h": 36}},
+                "ui_size": "small",
+                "layout_scale": 1.,
                 "bounds": {{
                     "info": [12, 48, 330, 240] if state.get("info") else None,
-                    "settings": settings_b,
-                    "sidebar_toggle": sidebar_b,
+                    "settings": control(w - 36.),
+                    "frame_toggle": control(w - 68.),
+                    "presets": control(w - 100.),
+                    "sidebar_toggle": control(76.),
                     "dock": dock,
                     "more_menu": more,
-                    "app_menu": app_menu_b,
+                    "app_menu": None,
                 }},
                 "plugins": {{
                     "toolbar_total": 2 if state["watch_stats"] else 0,
-                    "toolbar_visible": 2 if state["watch_stats"] else 0,
+                    "toolbar_visible": 2 if toolbar_active else 0,
+                    "toolbar_inline": toolbar_active,
+                    "toolbar_buttons": [
+                        {{"plugin_id": "stats", "id": str(i), "action_id": str(i),
+                          "bounds": [dock_x + 10 + i * 32, h - dock_h + 2, 28, 28]}}
+                        for i in range(2) if toolbar_active
+                    ],
+                    "toolbar_overflow_buttons": [],
                     "status_total": 1 if state["watch_stats"] else 0,
                     "overlay_nodes": state["overlay_nodes"],
                     "timed_cues": state["timed_cues"],

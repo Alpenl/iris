@@ -479,19 +479,6 @@ impl WorkbenchController {
         WorkbenchDomainChanges::layout()
     }
 
-    pub fn toggle_docked_directory(&mut self) -> (bool, WorkbenchDomainChanges) {
-        self.settings.directory_open = !self.settings.directory_open;
-        self.save_settings();
-        (
-            self.settings.directory_open,
-            WorkbenchDomainChanges::layout(),
-        )
-    }
-
-    pub fn ensure_docked_directory_open(&mut self) -> Option<WorkbenchDomainChanges> {
-        self.set_docked_directory_open(true)
-    }
-
     pub fn set_docked_directory_open(&mut self, open: bool) -> Option<WorkbenchDomainChanges> {
         if self.settings.directory_open == open {
             return None;

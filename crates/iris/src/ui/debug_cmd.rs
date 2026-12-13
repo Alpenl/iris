@@ -5,10 +5,10 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use gpui::{Bounds, Context, Pixels, Window, px, size};
-use iris_api::{DockMode, TitlebarMode};
+use iris_api::TitlebarMode;
 use iris_app::EffectiveShellConfig;
 use iris_core::catalog::SidebarMode;
-use iris_core::settings::{DockStyle, WindowFrame, legacy_chrome_style};
+use iris_core::settings::{DockStyle, WindowFrame};
 
 use super::WindowShell;
 use super::chrome::ToolbarButtonProbe;
@@ -144,12 +144,10 @@ fn titlebar_mode_str(mode: TitlebarMode) -> &'static str {
     }
 }
 
-fn dock_mode_str(mode: DockMode) -> &'static str {
-    match mode {
-        DockMode::Docked => "docked",
-        DockMode::FloatingAutoHide => "floating_auto_hide",
-        DockMode::BottomHover => "bottom_hover",
-        DockMode::Hidden => "hidden",
+fn dock_mode_str(style: DockStyle) -> &'static str {
+    match style {
+        DockStyle::Floating => "floating_auto_hide",
+        DockStyle::Standard | DockStyle::DualRow => "bottom_hover",
     }
 }
 
@@ -234,12 +232,9 @@ struct UiJsonInput<'a> {
     theme_id: &'a str,
     ui_size: iris_core::settings::UiSize,
     active_plugin_theme_loaded: bool,
-    window_frame: WindowFrame,
-    dock_style: DockStyle,
     shell: EffectiveShellConfig,
-    titlebar_hidden: bool,
+    titlebar_mode: TitlebarMode,
     titlebar_visible: bool,
-    sidebar_entries_visible: bool,
     effective_sidebar_width: f32,
     directory_open: bool,
     sidebar_tabs: &'a [SidebarMode],
@@ -252,6 +247,8 @@ struct UiJsonInput<'a> {
     window_h: f32,
     tokens: ThemeTokens,
     bounds_settings: Option<Bounds<Pixels>>,
+    bounds_frame_toggle: Option<Bounds<Pixels>>,
+    bounds_presets: Option<Bounds<Pixels>>,
     bounds_sidebar_toggle: Option<Bounds<Pixels>>,
     bounds_dock: Option<Bounds<Pixels>>,
     bounds_more_menu: Option<Bounds<Pixels>>,
@@ -295,19 +292,19 @@ fn format_ui_json(input: &UiJsonInput<'_>) -> String {
             r#""directory_open":{},"sidebar_tabs":[{}],"dock_visible":{},"chrome_visible":{},"#,
             r#""consent_open":{},"installed_plugins":[{}],"renders":{},"window":{{"w":{:.2},"h":{:.2}}},"#,
             r#""shell":{{"frameless":{},"titlebar_mode":{},"titlebar_hidden":{},"titlebar_visible":{},"#,
-            r#""dock_mode":{},"hide_dividers":{},"sidebar_entries_visible":{},"viewport_drag_window":{},"#,
+            r#""dock_mode":{},"hide_dividers":{},"viewport_drag_window":{},"#,
             r#""fit_window_to_video":{},"effective_sidebar_width":{:.2},"floating_dock_max_width":{},"dock_margin":{}}},"#,
             r#""colors":{{"window_bg":{},"dock_bg":{},"text":{},"text_muted":{},"text_dim":{},"text_faint":{},"#,
             r#""accent":{},"accent_text":{},"danger":{},"line":{},"line_strong":{}}},"#,
-            r#""bounds":{{"settings":{},"sidebar_toggle":{},"dock":{},"more_menu":{},"plugin_overflow":{},"info":{},"app_menu":{}}},"#,
+            r#""bounds":{{"settings":{},"frame_toggle":{},"presets":{},"sidebar_toggle":{},"dock":{},"more_menu":{},"plugin_overflow":{},"info":{},"app_menu":{}}},"#,
             r#""plugins":{{"toolbar_total":{},"toolbar_visible":{},"toolbar_inline":{},"#,
             r#""toolbar_buttons":[{}],"toolbar_overflow_buttons":[{}],"status_total":{},"overlay_nodes":{},"timed_cues":{}}},"#,
             r#""ui_size":{},"layout_scale":{},"sizes":{{"#,
         ),
         json_escape(public_theme_id),
         input.active_plugin_theme_loaded,
-        json_escape(window_frame_str(input.window_frame)),
-        json_escape(dock_style_str(input.dock_style)),
+        json_escape(window_frame_str(s.frame)),
+        json_escape(dock_style_str(s.dock_style)),
         input.directory_open,
         tabs_json,
         input.dock_visible,
@@ -318,13 +315,12 @@ fn format_ui_json(input: &UiJsonInput<'_>) -> String {
         input.window_w,
         input.window_h,
         frameless,
-        json_escape(titlebar_mode_str(s.titlebar)),
-        input.titlebar_hidden,
+        json_escape(titlebar_mode_str(input.titlebar_mode)),
+        !input.titlebar_visible,
         input.titlebar_visible,
-        json_escape(dock_mode_str(s.dock)),
+        json_escape(dock_mode_str(s.dock_style)),
         s.hide_dividers,
-        input.sidebar_entries_visible,
-        s.viewport_drag_window,
+        frameless && input.titlebar_mode != TitlebarMode::Hidden,
         s.fit_window_to_video,
         input.effective_sidebar_width,
         json_opt_f32(s.floating_dock_max_width),
@@ -341,6 +337,8 @@ fn format_ui_json(input: &UiJsonInput<'_>) -> String {
         json_escape(&rgba_to_hex(t.line)),
         json_escape(&rgba_to_hex(t.line_strong)),
         json_bounds(input.bounds_settings),
+        json_bounds(input.bounds_frame_toggle),
+        json_bounds(input.bounds_presets),
         json_bounds(input.bounds_sidebar_toggle),
         json_bounds(input.bounds_dock),
         json_bounds(input.bounds_more_menu),
@@ -489,7 +487,7 @@ impl WindowShell {
                     self.overlays.settings_open,
                     self.overlays.info_open,
                     self.overlays.popover,
-                    self.chrome.chrome_visible,
+                    self.chrome.dock_revealed,
                     window.is_fullscreen(),
                     self.active().rect.get().map(|r| r.0),
                     self.chrome.probes.dock_bounds.get().map(|b| (
@@ -514,11 +512,11 @@ impl WindowShell {
                 let snap = self.app.debug_ui_snapshot();
                 let shell = self.effective_shell_config();
                 eprintln!(
-                    "[iris/control] ui frame={:?} dock_style={:?} tb_mode={:?} dock_mode={:?} hide_div={} dir_open={} seek_step={:.1} top={} filmstrip={} thumbs={} sb_mode={:?} rows={} queue={} search_open={} search_q={:?} palette={} palette_q={:?} scheme={:?} theme={} tb_hover={} ctx_menu={} modal={} consent={} sources={} osd={:?} toast={:?}",
+                    "[iris/control] ui frame={:?} dock_style={:?} tb_mode={:?} dock_mode={} hide_div={} dir_open={} seek_step={:.1} top={} filmstrip={} thumbs={} sb_mode={:?} rows={} queue={} search_open={} search_q={:?} palette={} palette_q={:?} scheme={:?} theme={} tb_hover={} ctx_menu={} modal={} consent={} sources={} osd={:?} toast={:?}",
                     snap.window_frame,
                     snap.dock_style,
-                    shell.titlebar,
-                    shell.dock,
+                    self.shell_presentation().titlebar,
+                    dock_mode_str(shell.dock_style),
                     shell.hide_dividers,
                     snap.directory_open,
                     snap.seek_step,
@@ -746,51 +744,24 @@ impl WindowShell {
                 let status_total = self.visible_status_badges().len();
                 let overlay_nodes = self.plugins().overlay_nodes().count();
                 let timed_cues = self.plugins().overlay_frame().map_or(0, |f| f.cues.len());
-                let dock_visible =
-                    self.dock_is_visible() && (!self.floating_dock_active() || self.chrome_shown());
+                let dock_visible = self.dock_is_visible();
                 let toolbar_inline = dock_visible
                     && self
                         .current_dock_visibility(window)
                         .is_some_and(|v| v.show_plugin_toolbar);
-                let titlebar_visible = pres.docked_titlebar || self.show_overlay_titlebar();
-                let titlebar_hidden = !titlebar_visible;
-                let has_bottom_entries =
-                    self.has_sidebar_bottom_entries(f32::from(vp_size.width), tokens);
-                let sidebar_entries_visible = self.sidebar_is_visible()
-                    && shell.shows_sidebar_entries()
-                    && (!has_bottom_entries
-                        || self.sidebar_bottom_entries_pinned()
-                        || self.chrome.sidebar_bottom_hover
-                        || self.sidebar_bottom_held_by_popover());
-                let bounds_app_menu = if self.overlays.is_app_menu_from_sidebar() {
-                    probes
-                        .anchor_sidebar_app_menu
-                        .get()
-                        .or_else(|| probes.anchor_titlebar_app_menu.get())
-                } else {
-                    probes
-                        .anchor_titlebar_app_menu
-                        .get()
-                        .or_else(|| probes.anchor_sidebar_app_menu.get())
-                };
                 let json = format_ui_json(&UiJsonInput {
                     theme_id: snap.theme_id,
                     ui_size: self.settings().ui_size,
                     active_plugin_theme_loaded: snap.active_plugin_theme_loaded,
-                    window_frame: snap.window_frame,
-                    dock_style: snap.dock_style,
                     shell,
-                    titlebar_hidden,
-                    titlebar_visible,
-                    sidebar_entries_visible,
-                    effective_sidebar_width: self.effective_sidebar_width_for(
-                        f32::from(vp_size.width),
-                        self.is_fullscreen(),
-                    ),
+                    titlebar_mode: pres.titlebar,
+                    titlebar_visible: self.titlebar_visible(),
+                    effective_sidebar_width: self
+                        .effective_sidebar_content_width(f32::from(vp_size.width)),
                     directory_open: snap.directory_open,
                     sidebar_tabs: &snap.sidebar_tabs,
                     dock_visible,
-                    chrome_visible: self.chrome_shown(),
+                    chrome_visible: self.chrome.dock_revealed,
                     consent_open: snap.consent_open,
                     installed_plugins: &snap.installed_plugins,
                     renders: self.chrome.render.render_count(),
@@ -803,7 +774,9 @@ impl WindowShell {
                     bounds_more_menu: probes.anchor_more.get(),
                     bounds_plugin_overflow: probes.anchor_plugin_overflow.get(),
                     bounds_info: probes.info_bounds.get(),
-                    bounds_app_menu,
+                    bounds_app_menu: probes.anchor_titlebar_app_menu.get(),
+                    bounds_frame_toggle: probes.anchor_frame_toggle.get(),
+                    bounds_presets: probes.anchor_presets.get(),
                     toolbar_total,
                     toolbar_inline,
                     toolbar_visible: if toolbar_inline {
@@ -856,15 +829,6 @@ impl WindowShell {
                 }
                 None => {
                     eprintln!("[iris/control] set_dock_style {arg} failed: invalid dock style");
-                }
-            },
-            "set_chrome_style" => match legacy_chrome_style(arg) {
-                Some((frame, dock)) => {
-                    self.set_window_layout_pref(frame, dock, Some(window), cx);
-                    eprintln!("[iris/control] set_chrome_style {arg} ok");
-                }
-                None => {
-                    eprintln!("[iris/control] set_chrome_style {arg} failed: invalid style");
                 }
             },
             "get" => match self.app.debug_mpv_property(arg) {
@@ -988,6 +952,7 @@ mod tests {
     }
 
     use gpui::{Bounds, point, px, size};
+    use iris_api::TitlebarMode;
     use iris_app::EffectiveShellConfig;
     use iris_core::catalog::SidebarMode;
     use iris_core::settings::{DockStyle, WindowFrame};
@@ -1075,12 +1040,14 @@ mod tests {
             theme_id: "plugin:example.cinema-ui",
             ui_size: iris_core::settings::UiSize::Standard,
             active_plugin_theme_loaded: true,
-            window_frame: WindowFrame::Standard,
-            dock_style: DockStyle::Floating,
             shell: EffectiveShellConfig::preset(WindowFrame::Standard, DockStyle::Floating),
-            titlebar_hidden: false,
+            titlebar_mode: TitlebarMode::Docked,
             titlebar_visible: true,
-            sidebar_entries_visible: false,
+            bounds_frame_toggle: Some(Bounds::new(
+                point(px(1368.), px(4.)),
+                size(px(28.), px(28.)),
+            )),
+            bounds_presets: None,
             effective_sidebar_width: 280.0,
             directory_open: false,
             sidebar_tabs: &[SidebarMode::Playlist, SidebarMode::Browse],
@@ -1139,14 +1106,13 @@ mod tests {
             theme_id: "graphite",
             ui_size: iris_core::settings::UiSize::Standard,
             active_plugin_theme_loaded: false,
-            window_frame: WindowFrame::Frameless,
-            dock_style: DockStyle::Standard,
             shell: EffectiveShellConfig::preset(WindowFrame::Frameless, DockStyle::Standard),
-            titlebar_hidden: true,
+            titlebar_mode: TitlebarMode::OverlayHover,
             titlebar_visible: false,
-            sidebar_entries_visible: true,
+            bounds_frame_toggle: None,
+            bounds_presets: None,
             effective_sidebar_width: 240.0,
-            directory_open: true,
+            directory_open: false,
             sidebar_tabs: &[SidebarMode::Playlist, SidebarMode::Browse],
             dock_visible: false,
             chrome_visible: false,
@@ -1156,16 +1122,13 @@ mod tests {
             window_w: 1280.0,
             window_h: 800.0,
             tokens: ThemeTokens::default(),
-            bounds_settings: Some(Bounds::new(
-                point(px(206.), px(764.)),
-                size(px(28.), px(28.)),
-            )),
+            bounds_settings: None,
             bounds_sidebar_toggle: None,
             bounds_dock: None,
             bounds_more_menu: None,
             bounds_plugin_overflow: None,
             bounds_info: None,
-            bounds_app_menu: Some(Bounds::new(point(px(6.), px(764.)), size(px(28.), px(28.)))),
+            bounds_app_menu: None,
             toolbar_total: 0,
             toolbar_visible: 0,
             toolbar_inline: false,
@@ -1182,13 +1145,13 @@ mod tests {
         assert!(min_json.contains("\"window_frame\":\"frameless\""));
         assert!(min_json.contains("\"dock_style\":\"standard\""));
         assert!(min_json.contains("\"frameless\":true"));
-        assert!(min_json.contains("\"titlebar_mode\":\"hidden\""));
+        assert!(min_json.contains("\"titlebar_mode\":\"overlay_hover\""));
         assert!(min_json.contains("\"titlebar_hidden\":true"));
         assert!(min_json.contains("\"dock_mode\":\"bottom_hover\""));
         assert!(min_json.contains("\"hide_dividers\":true"));
         assert!(min_json.contains("\"fit_window_to_video\":false"));
-        assert!(min_json.contains("\"sidebar_entries_visible\":true"));
+        assert!(min_json.contains("\"frame_toggle\":null"));
         assert!(min_json.contains("\"effective_sidebar_width\":240.00"));
-        assert!(min_json.contains("\"app_menu\":{\"x\":6.00,\"y\":764.00"));
+        assert!(min_json.contains("\"app_menu\":null"));
     }
 }

@@ -15,7 +15,7 @@
 | 1.5 | 不做多轨合成的非线性剪辑；mpv 是单管线前向播放，做不了。 | 方向已定 |
 | 1.6 | UI 发语义化命令 → 会话改状态 → 语义事件 → UI 重绘；UI 不直接使用 mpv 属性（渲染层仅持窄能力 `RenderHandle`）；坐标换算显式建模；机制和策略分开。 | 已收口到 `Session` / `RenderHandle` / `geometry.rs` / `input.rs` / `plugin_v2/` |
 | 1.7 | 当前不做：Lua/JS 脚本引擎、SQLite 媒体库、Linux 移植。外部扩展已演进为受控 Wasmtime 沙箱（详见 [PLUGIN_V2_DECISIONS.md](PLUGIN_V2_DECISIONS.md)），取消旧版无沙箱 Python/stdio 子进程模型。 | 已更新（见 `PLUGIN_V2_DECISIONS.md`） |
-| 1.8 | 本体默认界面保持方向 C 的配色与克制风格（细节参照 Zed 和 Sooty：默认直角、小 / 标准 / 大 / 特大四档界面大小（标准档标题栏 macOS 36px / Windows 32px）、60fps 跟手拖拽时间轴、可调宽单顶栏虚拟滚动侧栏），圆角、栏高、色彩与字体分别经 `ThemeTokens`（内置 6 套配色由单测守卫 WCAG AA；插件主题保留原色、半透明与 `#00000000` 无分割线自由度，仅保持 `window_bg` 不透明）和 `ThemeFonts` 统一封装进 `ui/kit/` 原语；外观由 `Theme` 与正交布局设置 `WindowFrame`（`Standard` / `Frameless`）× `DockStyle`（`Standard` / `Floating` / `DualRow`）驱动，`UiShellSpec` 仅直接应用外观提示（`hide_dividers` / `floating_dock_max_width` / `dock_margin`），而 `preferred_chrome_style` 与结构字段（`titlebar` / `dock` / `sidebar_entries` / `viewport_drag_window` / `fit_window_to_video` / `sidebar_width`）仅作 `theme_suggested_layout` 一键建议（旧 `chrome_style` 配置一次性迁移至 `window_frame` + `dock_style`）；带标题栏模式（`WindowFrame::Standard` / `TitlebarMode::Docked`）下 Windows 右上角 `[Pin, Min, Max, Close]` 始终作为 `flex_none` 尾部四控簇连续排列（`Side::Right` 时 `SidebarToggle` 置于分隔线左侧 `right_tools` 内）；无边框模式（`WindowFrame::Frameless` / `TitlebarMode::Hidden`）隐藏标题栏并保持无边框：窗口模式下默认隐藏角部窗口控件，仅在指针移入顶部热区（无阻断浮层时）或停靠侧栏展开（无论 `Side::Left` 或 `Side::Right`）时于双端对称显隐 4 枚窗口控件——macOS 左上角为 3 枚原生红绿灯 + 第 4 枚原生样式蓝色 `Pin` 灯（位置与尺寸运行时取自原生按钮；左停靠侧栏顶部预留无边框 `titlebar_h` 避让头条），Windows 右上角为统一齐高 40px 四连窗口控制条（原生样式 `Pin` 置顶格 + `WindowControlArea::{Min, Max, Close}`，保留 Win11 Snap Layouts 与未最大化 4px `HTTOP` 缩放边；右停靠侧栏顶部预留无边框 `titlebar_h` 避让头条），双端共用指针离窗轮询与同侧顶角 OSD 避让（全屏不受影响）；有媒体时顶部热区悬停另展开与底部悬浮底栏同宽的顶部信息条（面包屑 + 媒体信息，可拖窗）；同时开放视口与空态拖拽、底缘热区悬浮底栏（含 `SidebarToggle`）及侧栏兜底入口条（`Presets`、`Frameless`、`Pin`、`Settings`、`UpdatePill` 与 Windows `☰` 动态锚定应用菜单）。照片的缩放比例按原始像素算，1:1 即 100%。 | 已实现（#141 / #142 与 4 控簇修复待 macOS / Windows 实体机走查；历史 2026-11-23 Windows 11 双屏核验见 `TESTING.md`） |
+| 1.8 | 默认直角，支持小、标准、大、特大四档界面大小。标准档标题栏在 macOS 为 36pt、Windows 为 32px。`ThemeTokens` 和 `ThemeFonts` 统一控件外观。内置配色守卫 WCAG AA，插件保留原色、透明线与半透明表面，窗口背景保持不透明。`WindowFrame`（标准、无边框）与 `DockStyle`（贴底、悬浮、双行）独立选择。主题可以指定分隔线、悬浮控制栏最大宽度及边距，结构字段仅作用户可选建议。窗口模式共用完整顶栏，边框开关固定在工作区与设置之间，侧栏按钮随侧栏方向排列。首页和停靠侧栏始终显示顶栏，单独观看媒体时无边框顶栏悬浮，移到上沿即可唤出。全屏沿用独立控制。切入无边框和收起停靠侧栏时，普通视频窗口按画面比例贴合一次，保持预设指定尺寸和用户的持续贴合偏好。照片的缩放比例按原始像素算，1:1 即 100%。 | 已实现，Windows 实机复核待完成。历史记录见 `TESTING.md`。 |
 
 ## 2. 技术栈与依赖
 
@@ -161,7 +161,7 @@
 ## 10. 待决问题
 
 - **版权安排**：许可证已定为 `MIT OR Apache-2.0`；是否需要 CLA 或版权归属安排仍待决（5.9）。
-- **双平台新功能实机走查**：Windows 11 双屏实体机曾于 2026-11-23 完成历史 72 项测试、原生 D3D11（含连续 3 次设备丢失重置自愈并恢复 `d3d11va` 硬解与看图状态）/跨屏 ICC/WIC 缩略图/窗口控制与 `WM_CLOSE` 落盘/单实例转发及 `iris.webdav` 实测核销（见 `TESTING.md`）；A1 + B2 及 #141 / #142 极简无边框壳层（含 macOS 红绿灯隐藏/全屏恢复、视口拖拽、侧栏兜底入口条、ResetAppearance 叠层逃生与 `scripts/plugin-ui-harness.py`）以及 macOS 触控板双指捏合、系统媒体键仍待在实体 Mac / Windows 设备上人工点验。
+- **双平台新功能实机走查**：Windows 11 双屏实体机曾于 2026-11-23 完成历史 72 项测试、原生 D3D11（含连续 3 次设备丢失重置自愈并恢复 `d3d11va` 硬解与看图状态）/跨屏 ICC/WIC 缩略图/窗口控制与 `WM_CLOSE` 落盘/单实例转发及 `iris.webdav` 实测核销（见 `TESTING.md`）；A1 + B2 及 #141 / #142 的初版无边框布局（现行行为见 1.8）以及 macOS 触控板双指捏合、系统媒体键仍待在实体 Mac / Windows 设备上人工点验。
 - **最低系统版本**：打包脚本当前以 macOS 11 为构建目标；实际支持下限仍需对应系统验证。
 - **商业模式**：是否走 Open-Core，仍未决定。
 - **正式分发签名**：`scripts/release/package.py` 与发行工作流已实现未签名本地包（`--mode local`）及正式签名发布模式（`--mode release`：macOS Developer ID 逐项签名与 `notarytool` 公证装订、Windows Authenticode 签名）；实际产出已签名发行包需提供对应发行证书凭据。

@@ -1360,7 +1360,7 @@ fn theme_layout_is_only_a_suggestion_with_permission_denial_and_reset_appearance
     assert_eq!(shell.dock_style, DockStyle::Standard);
 
     let _ = app.set_dock_style(DockStyle::DualRow);
-    assert!(app.effective_shell_config().dock_is_dual_row());
+    assert_eq!(app.effective_shell_config().dock_style, DockStyle::DualRow);
     let _ = app.set_window_frame(WindowFrame::Frameless);
     assert_eq!(app.effective_shell_config().frame, WindowFrame::Frameless);
 
@@ -1368,7 +1368,7 @@ fn theme_layout_is_only_a_suggestion_with_permission_denial_and_reset_appearance
         .expect("plain theme switch succeeds");
     assert_eq!(app.theme_suggested_layout(), None);
     assert_eq!(app.effective_shell_config().frame, WindowFrame::Frameless);
-    assert!(app.effective_shell_config().dock_is_dual_row());
+    assert_eq!(app.effective_shell_config().dock_style, DockStyle::DualRow);
 
     // 3. Switching to an ungranted `UiTheme` plugin fails with `Denied`, preserving previous `theme_id`!
     app.set_theme_id("plugin:demo.floating-theme")
@@ -1762,14 +1762,10 @@ fn effective_shell_config_follows_settings_and_takes_only_appearance_from_theme(
 
     // 1. Defaults: titlebar docked, bottom hover dock, no drag, no fit.
     let default_cfg = EffectiveShellConfig::resolve(&std_settings, None);
-    assert_eq!(default_cfg.titlebar, TitlebarMode::Docked);
-    assert_eq!(default_cfg.dock, DockMode::BottomHover);
-    assert!(!default_cfg.dock_is_dual_row());
-    assert!(default_cfg.dock_is_hover_overlay());
+    assert_eq!(default_cfg.frame, WindowFrame::Standard);
+    assert_eq!(default_cfg.dock_style, DockStyle::Standard);
     assert!(!default_cfg.hide_dividers);
-    assert!(!default_cfg.viewport_drag_window);
     assert!(!default_cfg.fit_window_to_video);
-    assert!(!default_cfg.shows_sidebar_entries());
 
     // 2. Frame and dock combine independently.
     let dual = EffectiveShellConfig::resolve(
@@ -1780,12 +1776,10 @@ fn effective_shell_config_follows_settings_and_takes_only_appearance_from_theme(
         ),
         None,
     );
-    assert_eq!(dual.titlebar, TitlebarMode::Hidden);
-    assert!(dual.dock_is_dual_row());
+    assert_eq!(dual.frame, WindowFrame::Frameless);
+    assert_eq!(dual.dock_style, DockStyle::DualRow);
     assert!(dual.hide_dividers);
-    assert!(dual.viewport_drag_window);
     assert!(dual.fit_window_to_video);
-    assert!(dual.shows_sidebar_entries());
     let floating = EffectiveShellConfig::resolve(
         &settings(
             WindowFrame::Standard,
@@ -1794,8 +1788,8 @@ fn effective_shell_config_follows_settings_and_takes_only_appearance_from_theme(
         ),
         None,
     );
-    assert_eq!(floating.titlebar, TitlebarMode::Docked);
-    assert_eq!(floating.dock, DockMode::FloatingAutoHide);
+    assert_eq!(floating.frame, WindowFrame::Standard);
+    assert_eq!(floating.dock_style, DockStyle::Floating);
 
     // 3. Theme structure fields are ignored; appearance fields apply and clamp.
     let structural_theme = UiThemeSpec {
@@ -1814,11 +1808,9 @@ fn effective_shell_config_follows_settings_and_takes_only_appearance_from_theme(
         ..Default::default()
     };
     let themed = EffectiveShellConfig::resolve(&std_settings, Some(&structural_theme));
-    assert_eq!(themed.titlebar, TitlebarMode::Docked);
-    assert_eq!(themed.dock, DockMode::BottomHover);
-    assert!(!themed.viewport_drag_window);
+    assert_eq!(themed.frame, WindowFrame::Standard);
+    assert_eq!(themed.dock_style, DockStyle::Standard);
     assert!(!themed.fit_window_to_video);
-    assert!(!themed.shows_sidebar_entries());
     assert!(themed.hide_dividers);
     assert_eq!(themed.floating_dock_max_width, Some(420.0));
     assert_eq!(themed.dock_margin, Some(48.0));

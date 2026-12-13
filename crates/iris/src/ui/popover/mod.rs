@@ -663,11 +663,12 @@ pub(super) fn render_popover(
                 .flatten()
         })
     };
-    let is_top_anchored = anchor.is_some_and(|ab| {
-        let center_y = f32::from(ab.origin.y) + f32::from(ab.size.height) * 0.5;
-        center_y < vh * 0.5
-    });
-    let player_span = (!is_top_anchored && kind != PopoverKind::Presets)
+    let is_top_anchored = kind == PopoverKind::Presets
+        || anchor.is_some_and(|ab| {
+            let center_y = f32::from(ab.origin.y) + f32::from(ab.size.height) * 0.5;
+            center_y < vh * 0.5
+        });
+    let player_span = (!is_top_anchored)
         .then_some(docked_sidebar_w)
         .flatten()
         .map(|sb_w| match dir_side {
@@ -676,14 +677,8 @@ pub(super) fn render_popover(
         });
     let left_px = anchor.map(|ab| {
         if kind == PopoverKind::Presets {
-            let max_l = (vw - pop_w - 8.).max(8.);
-            let anchor_cx = f32::from(ab.origin.x) + f32::from(ab.size.width) * 0.5;
-            if anchor_cx >= vw * 0.5 {
-                let right_aligned = f32::from(ab.origin.x) + f32::from(ab.size.width) - pop_w;
-                right_aligned.clamp(8., max_l)
-            } else {
-                f32::from(ab.origin.x).clamp(8., max_l)
-            }
+            let right = f32::from(ab.origin.x) + f32::from(ab.size.width);
+            (right - pop_w).clamp(8., (vw - pop_w - 8.).max(8.))
         } else {
             let btn_cx = f32::from(ab.origin.x) + f32::from(ab.size.width) * 0.5;
             clamp_popover_left(vw, pop_w, btn_cx, player_span)
@@ -703,7 +698,7 @@ pub(super) fn render_popover(
         (top, base_max_h.min((vh - top - 8.).max(96.)))
     } else {
         let pres = m.shell_presentation();
-        let floating_offset = if pres.dock_floating {
+        let floating_offset = if pres.has_media {
             pres.floating_dock.margin_bottom
         } else {
             0.
@@ -852,7 +847,7 @@ pub(super) fn render_popover(
             MouseButton::Left,
             model_listener(model, |this, _, window, cx| {
                 this.dismiss_popover(cx);
-                this.reconcile_hover_bottom_bars(window, cx);
+                this.reconcile_dock_hover(window, cx);
                 cx.stop_propagation();
                 this.notify_ui(cx);
             }),
@@ -861,7 +856,7 @@ pub(super) fn render_popover(
             MouseButton::Right,
             model_listener(model, |this, _, window, cx| {
                 this.dismiss_popover(cx);
-                this.reconcile_hover_bottom_bars(window, cx);
+                this.reconcile_dock_hover(window, cx);
                 cx.stop_propagation();
                 this.notify_ui(cx);
             }),

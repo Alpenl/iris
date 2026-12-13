@@ -36,8 +36,8 @@ pub use settings_ops::{
 pub use shortcuts::ShortcutRecordOutcome;
 pub use window_fit::{
     FIT_ASPECT_DEADBAND, FitWindowRect, MIN_WINDOW_SIZE, ResizeEdge, WindowFitAnchor, WorkRect,
-    aspect_within_deadband, compute_fitted_window_rect, compute_sidebar_adjusted_window_rect,
-    constrain_aspect_resize_rect, effective_video_display_size, fit_video_viewport_size,
+    aspect_within_deadband, compute_fitted_window_rect, constrain_aspect_resize_rect,
+    effective_video_display_size, fit_video_viewport_size,
 };
 
 /// Domain change summary emitted by workbench settings and keymap commands.

@@ -9,7 +9,6 @@ use gpui::{
     ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Window, div,
     px,
 };
-use iris_api::DockMode;
 use iris_core::bookmarks::PinnedBookmark;
 use iris_core::catalog::QueueItem;
 use iris_core::library::{self, Kind};
@@ -25,7 +24,7 @@ use super::actions::{
 };
 use super::controls::playback_mode_icon;
 use super::kit::list_row::with_kb_focus_ring;
-use super::kit::modal::{menu_divider, menu_row};
+use super::kit::modal::{menu_divider, menu_panel, menu_row};
 use super::kit::{ellipsis_text, hstack};
 use super::nav::ListCursor;
 use super::photo_transfer::CopyPhoto;
@@ -271,24 +270,9 @@ pub(super) fn render_context_menu(
         )
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .child(
-            div()
-                .id("context-menu")
-                .absolute()
+            menu_panel("context-menu", menu_w, max_h, &m.overlays.menu_scroll, t)
                 .left(px(x))
                 .top(px(y))
-                .w(px(menu_w))
-                .max_h(px(max_h))
-                .overflow_y_scroll()
-                .track_scroll(&m.overlays.menu_scroll)
-                .p(px(4.))
-                .flex()
-                .flex_col()
-                .rounded(t.radius_md)
-                .bg(t.panel)
-                .border_1()
-                .border_color(t.line_strong)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .children(items),
         )
         .child(super::kit::list_row::scroll_indicator(
@@ -361,19 +345,15 @@ fn build_context_entries(
                 ));
             }
         }
-        // Escape guardrails: Preset escape (when a non-default preset or non-standard shell is
-        // active), Settings & ResetAppearance are ALWAYS pinned at the bottom of viewport menu;
-        // on Windows when titlebar is hidden, also expose window controls & Quit as escape entries.
+        // Keep the settings and recovery actions accessible even with a custom theme.
+        // Frameless Windows also offers system actions while the header is out of view.
         let loc = m.ui_locale();
-        let pres = m.shell_presentation();
-        let non_standard_shell = pres.windowed_titlebar_hidden
-            || pres.overlay_titlebar_enabled
-            || m.effective_shell_config().dock == DockMode::Hidden;
+        let frameless = m.settings().window_frame == WindowFrame::Frameless;
         entries.push(ContextEntry::Divider);
         entries.extend(viewport_preset_escape_entries(
             loc,
             &m.settings().active_preset,
-            non_standard_shell,
+            frameless,
         ));
         entries.push(ContextEntry::item(
             "cm-vp-settings",
@@ -388,10 +368,10 @@ fn build_context_entries(
             Some(Icon::Sliders),
             super::strings::chrome::reset_appearance_label(loc),
             m.key_hint("reset_appearance"),
-            non_standard_shell,
+            frameless,
             ContextAction::ResetAppearance,
         ));
-        if !platform::IS_MACOS && pres.windowed_titlebar_hidden {
+        if !platform::IS_MACOS && frameless && !m.is_fullscreen() {
             entries.push(ContextEntry::Divider);
             entries.push(ContextEntry::item(
                 "cm-vp-minimize",
@@ -434,7 +414,7 @@ fn build_context_entries(
 fn viewport_preset_escape_entries(
     loc: UiLocale,
     active_preset: &str,
-    non_standard_shell: bool,
+    frameless: bool,
 ) -> Vec<ContextEntry> {
     let mut out = Vec::new();
     let non_default = active_preset != "default";
@@ -448,7 +428,7 @@ fn viewport_preset_escape_entries(
             ContextAction::ReturnDefaultPreset,
         ));
     }
-    if non_default || non_standard_shell {
+    if non_default || frameless {
         out.push(ContextEntry::item(
             "cm-vp-switch-preset",
             Some(Icon::Layers),
@@ -790,11 +770,7 @@ fn viewport_context_entries(
     out.push(ContextEntry::item(
         "cm-vp-frameless",
         Some(Icon::Frameless),
-        if frameless {
-            loc.pick("恢复标准窗口", "Standard Window")
-        } else {
-            loc.pick("无边框窗口", "Frameless Window")
-        },
+        super::strings::chrome::frame_toggle_label(loc, frameless),
         m.key_hint("toggle_window_frame"),
         frameless,
         ContextAction::ToggleWindowFrame,
@@ -1653,7 +1629,7 @@ mod tests {
     }
 
     #[test]
-    fn viewport_preset_escape_entries_cover_non_default_presets_and_non_standard_shells() {
+    fn viewport_preset_escape_entries_cover_non_default_presets_and_framelesss() {
         assert!(viewport_preset_escape_entries(UiLocale::ZhHans, "default", false).is_empty());
 
         let minimal_default = viewport_preset_escape_entries(UiLocale::En, "default", true);

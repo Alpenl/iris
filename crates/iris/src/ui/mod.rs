@@ -224,10 +224,8 @@ impl WindowShell {
         platform::sync_window_icon(window);
         platform::sync_window_appearance(window, initial_tokens.is_dark());
         if platform::IS_MACOS {
-            let show_tl = opening_fullscreen
-                || initial_shell.titlebar != TitlebarMode::Hidden
-                || app.settings().directory_open;
-            platform::sync_traffic_lights(window, show_tl, f32::from(initial_tokens.titlebar_h));
+            // The first frame is the empty window with a full titlebar.
+            platform::sync_traffic_lights(window, true, f32::from(initial_tokens.titlebar_h));
         }
         if app.settings().always_on_top && !(platform::IS_MACOS && opening_fullscreen) {
             platform::set_always_on_top(window, true);
@@ -417,6 +415,22 @@ impl WindowShell {
         }
     }
 
+    fn open_dropped_paths(
+        &mut self,
+        paths: &ExternalPaths,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_active_modal() {
+            return;
+        }
+        let wid = self.window_id;
+        let dropped = paths.paths().to_vec();
+        cx.defer(move |cx| {
+            WindowManager::route_open_paths_from_window(wid, OpenOrigin::DropOnWindow, dropped, cx);
+        });
+    }
+
     pub(super) fn handle_platform_media_key(&mut self, key: MediaKey, cx: &mut Context<Self>) {
         let input = match key {
             MediaKey::Play => MediaKeyInput::Play,
@@ -451,9 +465,6 @@ impl WindowShell {
         }
         self.sync_plugin_modal_focus(window);
         self.sync_theme_tokens(cx);
-        let init_shell = self.effective_shell_config();
-        self.chrome.last_titlebar_hidden = init_shell.titlebar == TitlebarMode::Hidden;
-        self.chrome.startup_synced = true;
         self.reconcile_plugin_presets(Some(window), cx);
         self.app.rebuild_directory_rows();
         self.sync_favorite_scan_handle();
@@ -657,7 +668,7 @@ impl WindowShell {
         self.sync_native_photo(cx);
         let t = ThemeTokens::of(cx);
         let pres = self.shell_presentation();
-        let inset = if pres.dock_floating && self.chrome.chrome_visible {
+        let inset = if self.dock_is_visible() {
             let extra = if pres.floating_dock.margin_bottom > 0. {
                 pres.floating_dock.margin_bottom + 6.
             } else {
@@ -669,7 +680,7 @@ impl WindowShell {
         };
         let rect_h = self.active().rect.get().map(|r| r.0[3]).unwrap_or(0.);
         let height = if self.is_fullscreen() {
-            self.chrome.geometry.last_viewport_height().max(rect_h)
+            f64::from(self.chrome.last_viewport_h).max(rect_h)
         } else {
             rect_h
         };
@@ -678,7 +689,7 @@ impl WindowShell {
 
     #[inline]
     pub(in crate::ui) fn modal_scrim_top(&self, t: ThemeTokens) -> Pixels {
-        if self.shell_presentation().docked_titlebar {
+        if self.shell_presentation().titlebar == TitlebarMode::Docked {
             t.titlebar_h
         } else {
             px(0.)
@@ -701,17 +712,6 @@ impl WindowShell {
             && !self.has_active_modal()
             && self.overlays.popover.is_none()
             && self.overlays.context_menu.is_none()
-            && (!self.windowed_titlebar_hidden()
-                || (self.docked_sidebar_open()
-                    && self.effective_shell_config().shows_sidebar_entries()))
-    }
-
-    pub(in crate::ui) fn show_overlay_titlebar(&self) -> bool {
-        self.overlay_titlebar_enabled()
-            && !self.has_active_modal()
-            && (self.chrome.titlebar_hover
-                || self.app_menu_visible()
-                || self.overlays.popover == Some(state::PopoverKind::Presets))
     }
 
     /// Returns `Some(new_title)` only when the desired window title differs from `current`,
@@ -798,37 +798,43 @@ impl WindowShell {
         });
     }
 
+    /// GPUI can paint a new size before delivering its bounds notification.
+    /// Both paths must cross the drawer breakpoint on the same frame.
+    fn changed_viewport(&self, window: &Window) -> Option<(f32, f32)> {
+        let size = window.viewport_size();
+        let w = f32::from(size.width);
+        let h = f32::from(size.height);
+        (w.is_finite()
+            && h.is_finite()
+            && w > 0.
+            && h > 0.
+            && (w != self.chrome.last_viewport_w || h != self.chrome.last_viewport_h))
+            .then_some((w, h))
+    }
+
+    fn apply_viewport_size(&mut self, (w, h): (f32, f32)) {
+        self.chrome.last_viewport_w = w;
+        self.chrome.last_viewport_h = h;
+        if !self.sidebar_floats() && self.overlays.dir_popup.is_open() {
+            self.overlays.dir_popup = chrome::DirectoryPopup::Hidden;
+            self.catalog_ui.sidebar_kb_active = false;
+            self.catalog_ui.source_tab_dropdown_open = false;
+        }
+    }
+
     pub(in crate::ui) fn sync_window_and_viewport(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let vp_size = window.viewport_size();
-        let vp_w = f32::from(vp_size.width);
-        let vp_h = f32::from(vp_size.height);
-        let mut vp_changed = false;
-        if vp_w.is_finite() && vp_w > 0. {
-            self.chrome.last_viewport_w = vp_w;
-            vp_changed = true;
-        }
-        if vp_h.is_finite() && vp_h > 0. {
-            self.chrome.last_viewport_h = vp_h;
-            vp_changed = true;
+        if let Some(size) = self.changed_viewport(window) {
+            self.apply_viewport_size(size);
         }
         self.sync_fullscreen(window, cx);
         self.reconcile_app_menu();
         if self.plugins().modal().focus_pending() {
             self.sync_plugin_modal_focus(window);
         }
-        if vp_changed && !self.sidebar_floats() && self.overlays.dir_popup.is_open() {
-            // Widened past the dock threshold (and non-portrait): docked sidebar takes over.
-            self.overlays.dir_popup = chrome::DirectoryPopup::Hidden;
-            self.catalog_ui.sidebar_kb_active = false;
-            self.catalog_ui.source_tab_dropdown_open = false;
-        }
-        self.chrome
-            .geometry
-            .set_viewport_height(f32::from(vp_size.height) as f64);
         let user_resized = self.snapshot_window_state(window, cx);
         let scale = window.scale_factor() as f64;
         self.chrome.geometry.set_scale(scale);
@@ -1240,40 +1246,8 @@ impl Render for IrisWindow {
                 }
             });
         }
-        let live_vp = window.viewport_size();
-        let live_vw = f32::from(live_vp.width);
-        let live_vh = f32::from(live_vp.height);
-        let (update_vw, update_vh, clear_sb_bottom) = {
-            let m = self.model.read(cx);
-            (
-                live_vw.is_finite()
-                    && live_vw > 0.
-                    && (m.chrome.last_viewport_w - live_vw).abs() > 0.5,
-                live_vh.is_finite()
-                    && live_vh > 0.
-                    && (m.chrome.last_viewport_h - live_vh).abs() > 0.5,
-                m.chrome.sidebar_bottom_hover && !m.sidebar_is_visible(),
-            )
-        };
-        if update_vw || update_vh || clear_sb_bottom {
-            self.model.update(cx, |m, _| {
-                if update_vw {
-                    m.chrome.last_viewport_w = live_vw;
-                }
-                if update_vh {
-                    m.chrome.last_viewport_h = live_vh;
-                }
-                if (update_vw || update_vh) && !m.sidebar_floats() && m.overlays.dir_popup.is_open()
-                {
-                    // Widened past the dock threshold (and non-portrait): docked sidebar takes over.
-                    m.overlays.dir_popup = chrome::DirectoryPopup::Hidden;
-                    m.catalog_ui.sidebar_kb_active = false;
-                    m.catalog_ui.source_tab_dropdown_open = false;
-                }
-                if clear_sb_bottom {
-                    m.chrome.sidebar_bottom_hover = false;
-                }
-            });
+        if let Some(size) = self.model.read(cx).changed_viewport(window) {
+            self.model.update(cx, |m, _| m.apply_viewport_size(size));
         }
 
         if !platform::IS_MACOS
@@ -1377,8 +1351,6 @@ impl Render for IrisWindow {
 
         let fullscreen = m.is_fullscreen();
         let pres = m.shell_presentation();
-        let dock_bottom_docked =
-            !fullscreen && pres.dock_visible && !pres.dock_floating && !m.gallery_open();
         let recorder_focused = m.text_inputs.recorder_focus.is_focused(window);
         let recording = m.overlays.is_recording(recorder_focused);
         let probes_reset = m.chrome.probes.clone();
@@ -1452,24 +1424,7 @@ impl Render for IrisWindow {
         let palette_open = m.overlays.palette_open;
 
         actions::bind_window_actions(root, &self.model)
-            .on_drop(model_listener(
-                &self.model,
-                |this, paths: &ExternalPaths, _window, cx| {
-                    if this.has_active_modal() {
-                        return;
-                    }
-                    let wid = this.window_id;
-                    let dropped = paths.paths().to_vec();
-                    cx.defer(move |cx| {
-                        WindowManager::route_open_paths_from_window(
-                            wid,
-                            OpenOrigin::DropOnWindow,
-                            dropped,
-                            cx,
-                        );
-                    });
-                },
-            ))
+            .on_drop(model_listener(&self.model, WindowShell::open_dropped_paths))
             .when(resizing, |d| d.cursor(CursorStyle::ResizeLeftRight))
             .when(hide_cursor, |d| d.cursor(CursorStyle::None))
             // Reset frame layout probes at the start of prepaint so hidden controls report `None`.
@@ -1481,7 +1436,7 @@ impl Render for IrisWindow {
                 .absolute()
                 .size(px(0.)),
             )
-            .when(pres.docked_titlebar, |d| {
+            .when(pres.titlebar == iris_api::TitlebarMode::Docked, |d| {
                 d.child(titlebar::render_titlebar(
                     &self.model,
                     false,
@@ -1502,9 +1457,6 @@ impl Render for IrisWindow {
                     .flex()
                     .flex_col()
                     .child(viewport::render_viewport(&self.model, window, cx))
-                    .when(dock_bottom_docked, |d| {
-                        d.child(controls::render_dock(&self.model, false, window, cx))
-                    })
                     .into_any_element();
                 let row = div().flex_1().min_h(px(0.)).flex();
                 if dir_side == Side::Left {
@@ -1513,19 +1465,11 @@ impl Render for IrisWindow {
                     row.child(player).children(sidebar)
                 }
             })
-            // Layer 1.5: frameless overlay titlebar or Minimal-mode corner window controls
+            // The same titlebar overlays media without resizing its surface.
             // (always below anchored overlays & modals)
             .when(show_overlay_tb, |d| {
                 d.child(div().absolute().top_0().left_0().right_0().occlude().child(
                     titlebar::render_titlebar(&self.model, true, pin_opacity, window, cx),
-                ))
-            })
-            .when(self.model.read(cx).show_minimal_window_controls(), |d| {
-                d.child(titlebar::render_minimal_window_controls(
-                    &self.model,
-                    pin_opacity,
-                    window,
-                    cx,
                 ))
             })
             // Layer 2: anchored overlays (Popover, ContextMenu & Windows App Menu) on #root
@@ -1580,24 +1524,7 @@ impl Render for IrisWindow {
                         .bg(tint)
                         .opacity(0.)
                         .drag_over::<ExternalPaths>(|style, _, _, _| style.opacity(1.))
-                        .on_drop(model_listener(
-                            &self.model,
-                            |this, paths: &ExternalPaths, _window, cx| {
-                                if this.has_active_modal() {
-                                    return;
-                                }
-                                let wid = this.window_id;
-                                let dropped = paths.paths().to_vec();
-                                cx.defer(move |cx| {
-                                    WindowManager::route_open_paths_from_window(
-                                        wid,
-                                        OpenOrigin::DropOnWindow,
-                                        dropped,
-                                        cx,
-                                    );
-                                });
-                            },
-                        ))
+                        .on_drop(model_listener(&self.model, WindowShell::open_dropped_paths))
                         .child(
                             div()
                                 .px(px(14.))

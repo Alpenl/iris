@@ -38,7 +38,7 @@ Iris 可以播放视频和音频，也可以看照片。[libmpv](https://mpv.io)
 
 <table>
 <tr>
-<td width="50%" valign="top"><img src="docs/images/floating-zh.webp" alt="无边框窗口和悬浮控制栏"><br><b>无边框窗口和悬浮控制栏。</b>两种窗口和三种控制栏可以自由组合。</td>
+<td width="50%" valign="top"><img src="docs/images/floating-zh.webp" alt="无边框窗口和悬浮控制栏"><br><b>无边框窗口和悬浮控制栏。</b>点工作区旁的按钮即可切换无边框。单独观看时，指针移到上沿可唤出同一排按钮。</td>
 <td width="50%" valign="top"><img src="docs/images/photos-zh.webp" alt="照片、缩略图条和拍摄信息"><br><b>看照片。</b>识别内嵌色彩配置，显示拍摄信息和缩略图条，围绕指针缩放。</td>
 </tr>
 <tr>

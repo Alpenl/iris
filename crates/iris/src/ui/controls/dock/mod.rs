@@ -6,11 +6,11 @@ mod rows;
 use crate::ui::kit::IconSize;
 use gpui::{
     AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use iris_core::library::Kind;
 use iris_core::player::format_time;
-use iris_core::settings::{DockStyle, Side};
+use iris_core::settings::DockStyle;
 
 use super::super::WindowShell;
 use super::super::actions::{ToggleFavorite, ToggleFullscreen, ToggleInfo};
@@ -18,7 +18,7 @@ use super::super::kit::{ghost, icon, icon_button, icon_on_ghost, tip};
 use super::super::plugin_ui::MAX_VISIBLE_STATUS_BADGES;
 use super::super::state::PopoverKind;
 use super::super::views::model_listener;
-use super::timeline::render_timeline_inline;
+use super::timeline::render_timeline;
 use super::{anchor_wrap, dock_row_pad_x, dock_sep};
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
@@ -34,7 +34,6 @@ pub(in crate::ui) struct DockSlotOccupancy {
     pub(in crate::ui) toolbar_buttons: usize,
     pub(in crate::ui) status_badges: usize,
     pub(in crate::ui) has_stream_variant: bool,
-    pub(in crate::ui) has_dock_sidebar_toggle: bool,
 }
 
 impl DockSlotOccupancy {
@@ -44,7 +43,6 @@ impl DockSlotOccupancy {
         toolbar_buttons: TOOLBAR_BASELINE_BUTTONS,
         status_badges: MAX_VISIBLE_STATUS_BADGES,
         has_stream_variant: true,
-        has_dock_sidebar_toggle: false,
     };
 
     /// Normalized logical width reclaimed when optional plugin/stream slots are empty or sparse.
@@ -59,13 +57,7 @@ impl DockSlotOccupancy {
         } else {
             0.0
         };
-        let reclaimed = free_tb + free_status + free_variant;
-        let extra_sidebar = if self.has_dock_sidebar_toggle {
-            28.0
-        } else {
-            0.0
-        };
-        (reclaimed - extra_sidebar).max(0.0)
+        free_tb + free_status + free_variant
     }
 }
 
@@ -93,7 +85,6 @@ pub(in crate::ui) enum DockOverflowControl {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui) struct DockVisibility {
     pub(in crate::ui) compact: bool,
-    pub(in crate::ui) show_time_total: bool,
     pub(in crate::ui) show_dual_extras: bool,
     pub(in crate::ui) show_subtitles: bool,
     pub(in crate::ui) show_audio_track: bool,
@@ -224,7 +215,6 @@ impl DockVisibility {
         match kind {
             Kind::Video => Self {
                 compact,
-                show_time_total: w >= 540. || floating,
                 show_dual_extras: dual_row && raw_w >= 780.,
                 show_subtitles: w >= 520.,
                 show_audio_track: w >= 560.,
@@ -247,7 +237,6 @@ impl DockVisibility {
             },
             Kind::Audio => Self {
                 compact,
-                show_time_total: w >= 520. || floating,
                 show_dual_extras: false,
                 show_subtitles: false,
                 show_audio_track: w >= 520.,
@@ -270,7 +259,6 @@ impl DockVisibility {
             },
             Kind::Photo => Self {
                 compact,
-                show_time_total: false,
                 show_dual_extras: false,
                 show_subtitles: false,
                 show_audio_track: false,
@@ -480,7 +468,7 @@ pub(super) fn render_floating_timeline_row(
                     .text_color(t.accent)
                     .child("● LIVE"),
             )
-            .child(render_timeline_inline(model, true, t, cx))
+            .child(render_timeline(model, t, cx))
             .into_any_element();
     }
     let elapsed = format_time(state.time_pos);
@@ -517,7 +505,7 @@ pub(super) fn render_floating_timeline_row(
                 .text_color(t.text)
                 .child(elapsed),
         )
-        .child(render_timeline_inline(model, true, t, cx))
+        .child(render_timeline(model, t, cx))
         .child(
             div()
                 .id("float-time-right")
@@ -551,110 +539,14 @@ pub(super) fn render_floating_timeline_row(
 pub(super) fn render_dock_controls_row(
     model: &Entity<WindowShell>,
     kind: Kind,
-    style: DockStyle,
     vis: DockVisibility,
     hide_dividers: bool,
     window: &Window,
     cx: &App,
 ) -> Vec<AnyElement> {
     let t = ThemeTokens::of(cx);
-    let tokens = match kind {
-        Kind::Video | Kind::Audio => rows::build_av_tokens(model, kind, style, vis, t, window, cx),
-        Kind::Photo => rows::build_photo_tokens(model, vis, t, window, cx),
-    };
+    let tokens = rows::build_tokens(model, kind, vis, t, window, cx);
     materialize_tokens(tokens, vis.compact, hide_dividers, t)
-}
-
-pub(super) fn render_time_readout(
-    model: &Entity<WindowShell>,
-    m: &WindowShell,
-    show_total: bool,
-    compact: bool,
-    t: ThemeTokens,
-    cx: &App,
-) -> AnyElement {
-    let loc = m.ui_locale();
-    let state = m.playback_view().state();
-    let mono_font = ThemeFonts::of(cx).mono;
-    if state.is_live {
-        return div()
-            .id("time-live")
-            .flex_none()
-            .whitespace_nowrap()
-            .px(px(6.))
-            .font_family(mono_font)
-            .text_size(t.text_sm)
-            .text_color(t.accent)
-            .child("● LIVE")
-            .into_any_element();
-    }
-    let elapsed = format_time(state.time_pos);
-    let total = if m.chrome.show_remaining && state.duration > 0. {
-        format!(
-            "-{}",
-            format_time((state.duration - state.time_pos).max(0.))
-        )
-    } else if state.duration > 0. {
-        format_time(state.duration)
-    } else {
-        "--:--".into()
-    };
-    let font_px = f32::from(t.text_sm);
-    let left_min_w = timestamp_min_w(state.duration, state.time_pos, false, 0., font_px);
-    let right_min_w = timestamp_min_w(state.duration, state.time_pos, true, 0., font_px);
-    div()
-        .id("time-readout")
-        .h(t.control_h_md)
-        .px(px(if compact { 4. } else { 6. }))
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .rounded(t.radius_sm)
-        .font_family(mono_font)
-        .text_size(t.text_sm)
-        .whitespace_nowrap()
-        .when(show_total, |d| {
-            d.cursor_pointer()
-                .hover(|s| s.bg(t.hover))
-                .tooltip(tip(
-                    loc.pick("点击切换剩余 / 总时长", "Toggle Remaining / Total"),
-                    None,
-                ))
-                .on_click(model_listener(model, |this, _, _, cx| {
-                    this.chrome.show_remaining = !this.chrome.show_remaining;
-                    this.notify_ui(cx);
-                }))
-        })
-        .child(
-            div()
-                .flex_none()
-                .min_w(px(left_min_w))
-                .flex()
-                .items_center()
-                .when(show_total, |d| d.justify_end())
-                .whitespace_nowrap()
-                .text_color(t.text)
-                .child(elapsed),
-        )
-        .when(show_total, |d| {
-            d.child(
-                div()
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .text_color(t.text_faint)
-                    .child("/"),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .min_w(px(right_min_w))
-                    .whitespace_nowrap()
-                    .text_color(t.text_dim)
-                    .child(total),
-            )
-        })
-        .into_any_element()
 }
 
 pub(super) fn render_favorite_button(
@@ -729,43 +621,6 @@ pub(super) fn render_more_button(
         .on_click(model_listener(model, |this, _, w, cx| {
             this.toggle_popover(PopoverKind::More, w, cx);
         }));
-    anchor_wrap(slot, btn).into_any_element()
-}
-
-pub(super) fn render_dock_sidebar_button(
-    model: &Entity<WindowShell>,
-    m: &WindowShell,
-    t: ThemeTokens,
-) -> AnyElement {
-    let loc = m.ui_locale();
-    let dir_open = m.sidebar_is_visible();
-    let left_side = m.settings().directory_side == Side::Left;
-    let slot = m.chrome.probes.anchor_sidebar_toggle.clone();
-    let glyph = if left_side {
-        Icon::PanelLeft
-    } else {
-        Icon::PanelRight
-    };
-    let btn = icon_button(
-        (
-            "dock-dir",
-            usize::from(dir_open) * 2 + usize::from(!left_side),
-        ),
-        glyph,
-        dir_open,
-        t,
-    )
-    .tooltip(tip(
-        if dir_open {
-            loc.pick("收起侧栏", "Hide Sidebar")
-        } else {
-            loc.pick("展开侧栏", "Show Sidebar")
-        },
-        m.key_hint("toggle_directory"),
-    ))
-    .on_click(model_listener(model, |this, _, w, cx| {
-        this.toggle_directory_with_kb(false, w, cx);
-    }));
     anchor_wrap(slot, btn).into_any_element()
 }
 

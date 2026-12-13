@@ -99,7 +99,10 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     );
     let _ = wb.set_theme_id("nord");
     let _ = wb.set_osd_anchor(OsdAnchor::BottomCenter);
-    let _ = wb.toggle_docked_directory();
+    let opened = wb.set_docked_directory_open(true).unwrap();
+    assert!(opened.layout_changed);
+    assert!(wb.settings().directory_open);
+    assert!(wb.set_docked_directory_open(true).is_none());
     let _ = wb.set_seek_step(15.0);
 
     let style_changes = wb.set_dock_style(DockStyle::DualRow);

@@ -451,8 +451,8 @@ pub(in crate::ui) const fn window_layout_section_title(loc: UiLocale) -> &'stati
 
 pub(in crate::ui) const fn window_layout_section_hint(loc: UiLocale) -> &'static str {
     loc.pick(
-        "无边框隐藏标题栏，拖动画面即可移动窗口；插件主题只改配色，不会切换这里",
-        "Frameless hides the titlebar and lets you drag the picture to move the window; plugin themes only change colors, never these",
+        "无边框播放时，将指针移到顶部可显示工具栏，拖动画面可移动窗口。展开停靠侧栏后，工具栏保持显示。",
+        "In frameless playback, move to the top to show the toolbar or drag the picture to move the window. The toolbar stays visible with a docked sidebar.",
     )
 }
 

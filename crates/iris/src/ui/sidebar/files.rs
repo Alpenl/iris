@@ -10,7 +10,7 @@ use gpui::{
     MouseDownEvent, ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled,
     Window, div, prelude::FluentBuilder, px, svg, uniform_list,
 };
-use iris_api::v2::source::EntryActionSpec;
+use iris_api::v2::source::SourceEntry;
 use iris_app::sidebar_pages::{
     SourceErrorRecovery, classify_source_error, is_standalone_location_source,
 };
@@ -78,13 +78,32 @@ fn item_meta(item: &CatalogItem) -> Option<SharedString> {
     item_meta_with_description(item, None)
 }
 
+fn source_entry<'a>(m: &'a WindowShell, uri: &MediaUri) -> Option<&'a SourceEntry> {
+    let MediaUri::Plugin {
+        plugin_id,
+        source_id,
+        entry_id,
+    } = uri
+    else {
+        return None;
+    };
+    m.plugins()
+        .source_entry_for_plugin(plugin_id, source_id, entry_id)
+}
+
+fn entry_text(text: Option<&str>) -> Option<String> {
+    text.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 fn entry_action_buttons(
     model: &Entity<WindowShell>,
     id_prefix: &'static str,
     ix: usize,
     uri: &MediaUri,
-    folder_id: Option<String>,
-    actions: &[EntryActionSpec],
+    m: &WindowShell,
+    entry: Option<&SourceEntry>,
     t: ThemeTokens,
 ) -> Vec<AnyElement> {
     let MediaUri::Plugin {
@@ -95,7 +114,15 @@ fn entry_action_buttons(
     else {
         return Vec::new();
     };
-    actions
+    let Some(entry) = entry else {
+        return Vec::new();
+    };
+    let folder_id = match m.catalog().active_source() {
+        ActiveSource::Plugin(ps) => ps.folder_id.as_ref(),
+        ActiveSource::Local => None,
+    };
+    entry
+        .actions
         .iter()
         .take(3)
         .enumerate()
@@ -103,7 +130,7 @@ fn entry_action_buttons(
             let pid = plugin_id.clone();
             let sid = source_id.clone();
             let eid = entry_id.clone();
-            let fid = folder_id.clone();
+            let fid = folder_id.cloned();
             let aid = action.id.clone();
             let svg_path = action
                 .icon
@@ -1057,42 +1084,10 @@ fn folder_item_row(
         CatalogItemKind::Folder { folder_id } => folder_id.clone(),
         CatalogItemKind::Media(_) => None,
     };
-    let (playable_folder, actions, entry_badge, entry_desc, active_folder_id) = {
-        let m = model.read(cx);
-        let active_fid = match m.catalog().active_source() {
-            ActiveSource::Plugin(ps) => ps.folder_id.clone(),
-            ActiveSource::Local => None,
-        };
-        if let MediaUri::Plugin {
-            plugin_id,
-            source_id,
-            entry_id,
-        } = &item.uri
-            && let Some(entry) = m
-                .plugins()
-                .source_entry_for_plugin(plugin_id, source_id, entry_id)
-        {
-            (
-                entry.playable_folder,
-                entry.actions.clone(),
-                entry
-                    .badge
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                entry
-                    .description
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                active_fid,
-            )
-        } else {
-            (false, Vec::new(), None, None, active_fid)
-        }
-    };
+    let m = model.read(cx);
+    let entry = source_entry(m, &item.uri);
+    let entry_desc = entry.and_then(|e| entry_text(e.description.as_deref()));
+    let entry_badge = entry.and_then(|e| entry_text(e.badge.as_deref()));
     let sub = item
         .subtitle
         .as_deref()
@@ -1101,7 +1096,7 @@ fn folder_item_row(
         .or(entry_desc.as_deref())
         .map(|s| SharedString::from(s.to_owned()));
     let badge_el = entry_badge.map(|b| badge_pill(b, false, t, cx).into_any_element());
-    let play_btn = if playable_folder
+    let play_btn = if entry.is_some_and(|e| e.playable_folder)
         && let MediaUri::Plugin {
             plugin_id,
             source_id,
@@ -1124,15 +1119,7 @@ fn folder_item_row(
     } else {
         None
     };
-    let action_btns = entry_action_buttons(
-        model,
-        "dir-folder-act",
-        ix,
-        &item.uri,
-        active_folder_id,
-        &actions,
-        t,
-    );
+    let action_btns = entry_action_buttons(model, "dir-folder-act", ix, &item.uri, m, entry, t);
     let on_menu = context_menu_listener(model, item.uri.clone(), title.clone(), None, fid_menu);
     folder_row(
         ("dir-folder", ix),
@@ -1223,41 +1210,9 @@ fn media_item_row(
         }
     };
     let store = m.catalog().store();
-    let (entry_watched, entry_actions, entry_badge, entry_desc, active_folder_id) = {
-        let active_fid = match m.catalog().active_source() {
-            ActiveSource::Plugin(ps) => ps.folder_id.clone(),
-            ActiveSource::Local => None,
-        };
-        if let MediaUri::Plugin {
-            plugin_id,
-            source_id,
-            entry_id,
-        } = &item.uri
-            && let Some(entry) = m
-                .plugins()
-                .source_entry_for_plugin(plugin_id, source_id, entry_id)
-        {
-            (
-                entry.watched_ratio,
-                entry.actions.clone(),
-                entry
-                    .badge
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                entry
-                    .description
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                active_fid,
-            )
-        } else {
-            (None, Vec::new(), None, None, active_fid)
-        }
-    };
+    let entry = source_entry(m, &item.uri);
+    let entry_desc = entry.and_then(|e| entry_text(e.description.as_deref()));
+    let entry_badge = entry.and_then(|e| entry_text(e.badge.as_deref()));
     let star_btn = favorite_star(
         model,
         ix,
@@ -1266,15 +1221,7 @@ fn media_item_row(
         ctx.t,
     );
     let badge_el = entry_badge.map(|b| badge_pill(b, false, ctx.t, cx).into_any_element());
-    let action_btns = entry_action_buttons(
-        model,
-        "dir-media-act",
-        ix,
-        &item.uri,
-        active_folder_id,
-        &entry_actions,
-        ctx.t,
-    );
+    let action_btns = entry_action_buttons(model, "dir-media-act", ix, &item.uri, m, entry, ctx.t);
     let trailing = if badge_el.is_none() && action_btns.is_empty() {
         star_btn
     } else {
@@ -1295,7 +1242,9 @@ fn media_item_row(
         is_current: ctx.cur_uri == Some(&item.uri),
         kb_focused: ctx.focused_ix == Some(ix),
         is_live: item.is_live,
-        progress: store.progress_ratio(&item.uri).or(entry_watched),
+        progress: store
+            .progress_ratio(&item.uri)
+            .or_else(|| entry.and_then(|e| e.watched_ratio)),
         trailing: Some(trailing),
         density: ctx.density,
     };

@@ -38,7 +38,7 @@ The packages aren't signed or notarized yet, so the system blocks the first laun
 
 <table>
 <tr>
-<td width="50%" valign="top"><img src="docs/images/floating-en.webp" alt="Frameless window with floating controls"><br><b>Frameless window, floating controls.</b> Two window styles and three control styles can be combined freely.</td>
+<td width="50%" valign="top"><img src="docs/images/floating-en.webp" alt="Frameless window with floating controls"><br><b>Frameless window, floating controls.</b> Use the button next to the workspace picker to toggle the frame. Move the pointer to the top edge during playback to reveal the same controls.</td>
 <td width="50%" valign="top"><img src="docs/images/photos-en.webp" alt="Photo view with a filmstrip and photo details"><br><b>Photos.</b> Embedded color profiles, shooting details, a filmstrip and zoom around the pointer.</td>
 </tr>
 <tr>

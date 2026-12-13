@@ -2,10 +2,9 @@
 //! `ThemeTokens`, `ThemeFonts`, `rebind_keys`, `always_on_top`, and UI repaint
 //! notifications, delegating all settings/theme/chrome-style logic to [`iris_app::AppModel`].
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gpui::{Context, Window};
-use iris_api::TitlebarMode;
 use iris_app::{
     EffectiveShellConfig, PresetSwitchOutcome, WorkbenchDomainChanges, WorkbenchSyncSnapshot,
 };
@@ -40,9 +39,6 @@ impl WindowShell {
                     .strip_prefix("plugin:")
                     .is_some_and(|pid| self.plugins().is_plugin_attaching_or_loading(pid)));
         if preserve_peer_plugin_theme {
-            if self.chrome.startup_synced {
-                self.sync_shell_transitions(cx);
-            }
             return;
         }
         let _ = crate::assets::set_theme_icon_overrides(plugin_theme.as_ref().map(|p| &p.icons));
@@ -54,24 +50,59 @@ impl WindowShell {
         );
         cx.set_global(tokens);
         cx.set_global(fonts);
-        if self.chrome.startup_synced {
-            self.sync_shell_transitions(cx);
-        }
     }
 
-    pub(in crate::ui) fn sync_shell_transitions(&mut self, cx: &mut Context<Self>) {
-        self.reconcile_app_menu();
-        let now_hidden = self.effective_shell_config().titlebar == TitlebarMode::Hidden;
-        let entered_hidden = !self.chrome.last_titlebar_hidden && now_hidden;
-        self.chrome.last_titlebar_hidden = now_hidden;
-        if entered_hidden && !self.chrome.shown_minimal_sidebar_hint && !self.sidebar_is_visible() {
-            self.chrome.shown_minimal_sidebar_hint = true;
-            let loc = self.ui_locale();
-            let key = self.key_hint("toggle_directory");
-            let msg =
-                super::strings::chrome::minimal_sidebar_hint(loc, key.as_ref().map(AsRef::as_ref));
-            self.show_osd_for(msg, Duration::from_millis(4200), cx);
+    /// Sibling windows and local changes use the same chrome and geometry rules.
+    /// Saving settings and forwarding changes remain the originating window's job.
+    fn apply_shell_changes(
+        &mut self,
+        changes: &WorkbenchDomainChanges,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if !changes.theme_changed && !changes.layout_changed {
+            if let Some(size) = changes.window_resize {
+                self.apply_preset_window_resize(size, window, cx);
+            }
+            return;
         }
+        let previous = self.effective_shell_config();
+        if changes.theme_changed {
+            self.sync_theme_tokens(cx);
+        } else {
+            self.refresh_cached_shell_config();
+        }
+        let current = self.effective_shell_config();
+        if self.playback_view().kind().is_none() {
+            self.chrome.dock_revealed = false;
+        } else if changes.theme_changed || previous.dock_style != current.dock_style {
+            self.reveal_dock(cx);
+        }
+        self.reconcile_app_menu();
+        if platform::IS_MACOS {
+            self.chrome.traffic_lights_epoch = self.chrome.traffic_lights_epoch.wrapping_add(1);
+            if let Some(w) = window.as_deref() {
+                self.sync_macos_traffic_lights(w, cx);
+            }
+        }
+        if self.titlebar_hover_poll_active() {
+            self.arm_chrome_hide(cx);
+        }
+        if let Some(size) = changes.window_resize {
+            self.apply_preset_window_resize(size, window, cx);
+        } else {
+            let snap = current.frame == WindowFrame::Frameless
+                && (previous.frame != current.frame
+                    || (previous.directory_open
+                        && !current.directory_open
+                        && !self.sidebar_floats()));
+            if let Some(window) = window {
+                self.update_window_fit(window, snap, cx);
+            } else {
+                self.schedule_sync_window_fit(snap, cx);
+            }
+        }
+        self.sync_viewport_effects(cx);
     }
 
     /// Applies pure headless [`WorkbenchDomainChanges`] onto GPUI globals, key bindings,
@@ -99,44 +130,7 @@ impl WindowShell {
         {
             platform::set_always_on_top(w, pinned);
         }
-        if changes.theme_changed {
-            self.sync_theme_tokens(cx);
-            if self.auto_hide_chrome_active() && self.dock_is_visible() {
-                self.reveal_dock(cx);
-            }
-        } else if changes.layout_changed {
-            self.refresh_cached_shell_config();
-            if self.chrome.startup_synced {
-                self.sync_shell_transitions(cx);
-            }
-        }
-        if changes.theme_changed || changes.layout_changed {
-            if !self.auto_hide_chrome_active() || !self.dock_is_visible() {
-                self.chrome.chrome_visible = false;
-            }
-            if !self.chrome.startup_synced {
-                self.reconcile_app_menu();
-            }
-            if platform::IS_MACOS {
-                self.chrome.traffic_lights_epoch = self.chrome.traffic_lights_epoch.wrapping_add(1);
-                if let Some(w) = window.as_deref() {
-                    self.sync_macos_traffic_lights(w, cx);
-                }
-            }
-            if self.titlebar_hover_poll_active() {
-                self.arm_chrome_hide(cx);
-            }
-            if let Some(size) = changes.window_resize {
-                self.apply_preset_window_resize(size, window.as_deref_mut(), cx);
-            } else if let Some(w) = window.as_deref() {
-                self.sync_window_fit(w, cx);
-            } else {
-                self.schedule_sync_window_fit(cx);
-            }
-            self.sync_viewport_effects(cx);
-        } else if let Some(size) = changes.window_resize {
-            self.apply_preset_window_resize(size, window.as_deref_mut(), cx);
-        }
+        self.apply_shell_changes(&changes, window.as_deref_mut(), cx);
         if changes.locale_changed
             || changes.theme_changed
             || changes.always_on_top_changed.is_some()
@@ -156,40 +150,13 @@ impl WindowShell {
     pub(super) fn apply_synced_workbench_snapshot(
         &mut self,
         snap: &WorkbenchSyncSnapshot,
-        window: Option<&mut Window>,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         let was_private = self.settings().privacy_mode;
         let changes = self.app.apply_workbench_sync_snapshot(snap);
         self.apply_privacy_transition(was_private, cx);
-        if changes.theme_changed {
-            self.sync_theme_tokens(cx);
-            if self.auto_hide_chrome_active() && self.dock_is_visible() {
-                self.reveal_dock(cx);
-            }
-        } else if changes.layout_changed {
-            self.refresh_cached_shell_config();
-            if self.chrome.startup_synced {
-                self.sync_shell_transitions(cx);
-            }
-        }
-        if changes.theme_changed || changes.layout_changed {
-            if !self.auto_hide_chrome_active() || !self.dock_is_visible() {
-                self.chrome.chrome_visible = false;
-            }
-            if platform::IS_MACOS {
-                self.chrome.traffic_lights_epoch = self.chrome.traffic_lights_epoch.wrapping_add(1);
-                if let Some(w) = window.as_deref() {
-                    self.sync_macos_traffic_lights(w, cx);
-                }
-            }
-            if let Some(w) = window.as_deref() {
-                self.sync_window_fit(w, cx);
-            } else {
-                self.schedule_sync_window_fit(cx);
-            }
-            self.sync_viewport_effects(cx);
-        }
+        self.apply_shell_changes(&changes, window.as_deref_mut(), cx);
         if changes.locale_changed || changes.theme_changed || changes.layout_changed {
             self.broadcast_workspace_changed_now(window, cx);
         }
@@ -221,20 +188,11 @@ impl WindowShell {
     pub(in crate::ui) fn set_window_frame_pref(
         &mut self,
         frame: WindowFrame,
-        mut window: Option<&mut Window>,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let entering_frameless = self.settings().window_frame != WindowFrame::Frameless
-            && frame == WindowFrame::Frameless;
         let wb = self.app.set_window_frame(frame);
-        self.apply_workbench_changes(wb, window.as_deref_mut(), cx);
-        if entering_frameless {
-            if let Some(w) = window.as_deref() {
-                self.fit_window_to_active_video_once(w, cx);
-            } else {
-                self.schedule_fit_window_to_active_video_once(cx);
-            }
-        }
+        self.apply_workbench_changes(wb, window, cx);
     }
 
     /// Flips between the standard titlebar and frameless window (palette, shortcut, context menu).
@@ -258,33 +216,17 @@ impl WindowShell {
     ) {
         let wb = self.app.set_dock_style(style);
         self.apply_workbench_changes(wb, window, cx);
-        if self.auto_hide_chrome_active() && self.dock_is_visible() {
-            self.reveal_dock(cx);
-        }
     }
 
     pub(in crate::ui) fn set_window_layout_pref(
         &mut self,
         frame: WindowFrame,
         style: DockStyle,
-        mut window: Option<&mut Window>,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let entering_frameless = self.settings().window_frame != WindowFrame::Frameless
-            && frame == WindowFrame::Frameless;
-        let dock_changed = self.settings().dock_style != style;
         let wb = self.app.set_window_layout(frame, style);
-        self.apply_workbench_changes(wb, window.as_deref_mut(), cx);
-        if entering_frameless {
-            if let Some(w) = window.as_deref() {
-                self.fit_window_to_active_video_once(w, cx);
-            } else {
-                self.schedule_fit_window_to_active_video_once(cx);
-            }
-        }
-        if dock_changed && self.auto_hide_chrome_active() && self.dock_is_visible() {
-            self.reveal_dock(cx);
-        }
+        self.apply_workbench_changes(wb, window, cx);
     }
 
     pub(in crate::ui) fn set_fit_window_to_video_pref(
@@ -424,7 +366,7 @@ impl WindowShell {
     pub(super) fn set_sidebar_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
         self.app.set_sidebar_mode(mode);
         if !self.sidebar_floats() {
-            if let Some(wb) = self.app.workbench_mut().ensure_docked_directory_open() {
+            if let Some(wb) = self.app.workbench_mut().set_docked_directory_open(true) {
                 self.apply_workbench_changes(wb, None, cx);
             }
         } else {
@@ -488,15 +430,6 @@ impl WindowShell {
             }
         }
         self.chrome.geometry.last_window_size()
-    }
-
-    pub(in crate::ui) fn active_preset_localized_name(&self) -> String {
-        let loc = self.ui_locale();
-        let active_id = self.settings().active_preset.as_str();
-        self.app
-            .find_preset(active_id)
-            .map(|p| p_str::preset_display_name(loc, &p))
-            .unwrap_or_else(|| p_str::default_preset_name(loc).to_owned())
     }
 
     pub(in crate::ui) fn apply_preset_switch_outcome(

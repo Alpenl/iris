@@ -291,6 +291,24 @@ pub(super) fn render_empty_state(
     let confirm_recent = m.is_confirming("clear-recent");
     let mono_font = ThemeFonts::of(cx).mono;
 
+    let shortcut_link = |id: &'static str, glyph: Icon, label: &'static str| {
+        div()
+            .id(id)
+            .px(px(8.))
+            .py(px(3.))
+            .rounded(t.radius_sm)
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .cursor_pointer()
+            .text_size(t.text_sm)
+            .text_color(t.text_faint)
+            .hover(|s| s.bg(t.hover).text_color(t.text))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(icon(glyph, IconSize::Sm, t.text_faint, t))
+            .child(label)
+    };
+
     let cta_btn = |id: &'static str,
                    glyph: Icon,
                    accent_icon: bool,
@@ -423,26 +441,14 @@ pub(super) fn render_empty_state(
                                 .gap_x(px(14.))
                                 .gap_y(px(4.))
                                 .child(
-                                    div()
-                                        .id("browse-sources-link")
-                                        .px(px(8.))
-                                        .py(px(3.))
-                                        .rounded(t.radius_sm)
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.))
-                                        .cursor_pointer()
-                                        .text_size(t.text_sm)
-                                        .text_color(t.text_faint)
-                                        .hover(|s| s.bg(t.hover).text_color(t.text))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .child(icon(Icon::Bookmark, IconSize::Sm, t.text_faint, t))
-                                        .child(loc.pick(
+                                    shortcut_link(
+                                        "browse-sources-link",
+                                        Icon::Bookmark,
+                                        loc.pick(
                                             "管理 WebDAV / 云盘 / 插件数据源 →",
                                             "Manage WebDAV / Cloud / Plugin Sources →",
-                                        ))
+                                        ),
+                                    )
                                         .on_click(model_listener(model, |this, _, _, cx| {
                                             this.catalog_ui.hovered_queue_row = None;
                                             this.catalog_ui.hovered_recent_row = None;
@@ -453,26 +459,11 @@ pub(super) fn render_empty_state(
                                         })),
                                 )
                                 .child(
-                                    div()
-                                        .id("empty-open-palette")
-                                        .px(px(8.))
-                                        .py(px(3.))
-                                        .rounded(t.radius_sm)
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.))
-                                        .cursor_pointer()
-                                        .text_size(t.text_sm)
-                                        .text_color(t.text_faint)
-                                        .hover(|s| s.bg(t.hover).text_color(t.text))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .child(icon(Icon::Command, IconSize::Sm, t.text_faint, t))
-                                        .child(button_title(
-                                            loc,
-                                            "open_palette",
-                                        ))
+                                    shortcut_link(
+                                        "empty-open-palette",
+                                        Icon::Command,
+                                        button_title(loc, "open_palette"),
+                                    )
                                         .when_some(palette_key, |d, k| {
                                             d.child(
                                                 div()
@@ -743,7 +734,9 @@ pub(super) fn photo_failure(
             .absolute()
             .left_0()
             .right_0()
-            .top(px(if m.show_minimal_top_bar() { 50. } else { 12. }))
+            .top(px(m
+                .shell_presentation()
+                .inspector_top(m.is_fullscreen(), &t)))
             .px(px(12.))
             .flex()
             .justify_center()
@@ -874,11 +867,7 @@ pub(super) fn render_photo_filmstrip(
     let cur_ix = m.app.selected_photo_index()?;
     let vp_w = f32::from(window.viewport_size().width);
     let pres = m.shell_presentation();
-    let sidebar_w = if m.docked_sidebar_open() {
-        m.effective_sidebar_width_for(vp_w, false)
-    } else {
-        0.
-    };
+    let sidebar_w = m.docked_sidebar_width(vp_w);
     let window_len = photo_filmstrip_window_len((vp_w - sidebar_w).max(0.));
     if window_len == 0 {
         return None;
@@ -887,7 +876,7 @@ pub(super) fn render_photo_filmstrip(
         .saturating_sub(window_len / 2)
         .min(photos.len().saturating_sub(window_len));
     let slice = &photos[start..(start + window_len).min(photos.len())];
-    let bottom = if pres.dock_floating && m.chrome.chrome_visible {
+    let bottom = if m.dock_is_visible() {
         let extra = if pres.floating_dock.margin_bottom > 0. {
             pres.floating_dock.margin_bottom + 8.
         } else {

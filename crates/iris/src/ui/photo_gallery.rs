@@ -472,7 +472,10 @@ pub(super) fn render(
         .flex()
         .flex_col()
         .px(px(12.))
-        .when(m.show_minimal_top_bar(), |d| d.pt(px(42.)))
+        .when(
+            m.shell_presentation().titlebar == iris_api::TitlebarMode::OverlayHover,
+            |d| d.pt(t.titlebar_h),
+        )
         .on_mouse_down(
             MouseButton::Left,
             model_listener(model, |this, _, window, cx| {

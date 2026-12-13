@@ -56,7 +56,7 @@ impl WindowShell {
             self.step_timed_overlay_frame(cx);
         }
         if changes.loaded_or_reconfigured || changes.other_session_changed {
-            self.schedule_sync_window_fit(cx);
+            self.schedule_sync_window_fit(false, cx);
         }
         if changes.loaded_or_reconfigured
             || changes.buffering_changed
@@ -84,7 +84,7 @@ impl WindowShell {
                 stats_refreshed = true;
                 tick_dirty = true;
             }
-            if self.chrome_shown() || changes.media_kind == Some(Kind::Audio) {
+            if self.dock_is_visible() || changes.media_kind == Some(Kind::Audio) {
                 let sec = t.max(0.).floor() as i64;
                 let bar_px = if report.duration > 0. {
                     let logical_w = self
@@ -129,7 +129,7 @@ impl WindowShell {
             tick_dirty = true;
         }
         if report.cache_duration_changed
-            && self.chrome_shown()
+            && self.dock_is_visible()
             && !report.paused
             && report.duration > 0.
         {
@@ -199,7 +199,7 @@ impl WindowShell {
             &changes,
             tick_dirty,
             stats_refreshed,
-            self.chrome_shown(),
+            self.dock_is_visible(),
             self.overlays.settings_open,
             self.overlays.popover.is_some(),
         ) {
@@ -254,7 +254,7 @@ impl WindowShell {
         self.photos.peek = None;
         if self.playback_view().native_photo_rotation().is_some() {
             self.catalog_ui.slideshow.photo_ready(Instant::now());
-            self.schedule_sync_window_fit(cx);
+            self.schedule_sync_window_fit(false, cx);
         }
         self.overlays.info_scroll.set_offset(Default::default());
         if self.playback_view().kind() != Some(Kind::Photo) {
@@ -721,7 +721,7 @@ impl WindowShell {
                     this.pump_thumbnail_queue(cx);
                     if changed
                         && (this.gallery_open()
-                            || (this.chrome_shown() && this.settings().photo_filmstrip))
+                            || (this.dock_is_visible() && this.settings().photo_filmstrip))
                     {
                         this.notify_ui(cx);
                     }
