@@ -644,17 +644,7 @@ impl WindowShell {
                     .geometry
                     .last_window_size()
                     .map_or(960., |(w, _)| w);
-                let shell = self.effective_shell_config();
-                let floating_geom = super::chrome::resolve_floating_dock_geometry(shell);
-                let dock_floating = self.is_fullscreen() || shell.dock_is_hover_overlay();
-                super::chrome::compute_dock_available_width(
-                    total,
-                    self.is_fullscreen(),
-                    self.docked_sidebar_open(),
-                    self.effective_sidebar_width_for(total, self.sidebar_floats()),
-                    dock_floating,
-                    floating_geom,
-                )
+                self.dock_width_for(total)
             });
         let scale = self.settings().ui_size.layout_scale();
         if raw_w.is_finite() {

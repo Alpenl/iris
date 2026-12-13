@@ -3,17 +3,12 @@
 //! and the drag-resize handle.
 
 mod catalog_sync;
-mod entries;
 mod files;
 mod playlist;
 mod queue;
 mod sources;
 
 use crate::ui::kit::IconSize;
-pub(in crate::ui) use entries::{
-    can_merge_entries_into_controls_header, sidebar_bottom_entries_pinned,
-    sidebar_entries_bar_height,
-};
 pub(in crate::ui) use playlist::{
     PlaylistFocusTarget, PlaylistNavKey, clamp_playlist_focus, initial_playlist_focus,
     step_playlist_focus,
@@ -30,10 +25,6 @@ use iris_core::library::{SortBy, SortOrder};
 use iris_core::locale::UiLocale;
 use iris_core::settings::Side;
 
-use self::entries::{
-    render_minimal_controls_crown, render_sidebar_entries, resolve_sidebar_entries_position,
-    should_show_sidebar_bottom_entries,
-};
 use super::context_menu::{ContextMenu, ContextTarget};
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::kit::{compact_icon_button, ellipsis_text, icon, tip};
@@ -41,34 +32,9 @@ use super::state::BrowsePage;
 use super::views::model_listener;
 use super::{IrisWindow, WindowShell};
 use crate::assets::Icon;
-use crate::platform;
 use crate::theme::ThemeTokens;
 
 const SIDEBAR_RESIZE_HANDLE_W: f32 = 4.;
-
-/// Returns whether the docked sidebar must reserve a dedicated frameless `t.titlebar_h` top
-/// header spacer for Minimal-mode (`TitlebarMode::Hidden`) window controls:
-/// - macOS (`is_macos = true`): top-left 4 controls (3 native traffic lights + `Pin`) on `Side::Left`.
-/// - Windows (`is_macos = false`): top-right 4 controls (`Pin` + `Min`/`Max`/`Close`) on `Side::Right`.
-///
-/// Reserving a full-width top header spacer instead of taking horizontal padding from `mode_strip`
-/// or `sidebar_entries` keeps sidebar tabs and fallback entries uncrushed even at minimum `160px`
-/// width, while keeping opposite-side sidebars and fullscreen floating sidebars untouched.
-pub(in crate::ui) fn sidebar_needs_window_controls_header(
-    is_macos: bool,
-    windowed_titlebar_hidden: bool,
-    floating: bool,
-    side: Side,
-) -> bool {
-    if !windowed_titlebar_hidden || floating {
-        return false;
-    }
-    if is_macos {
-        side == Side::Left
-    } else {
-        side == Side::Right
-    }
-}
 
 fn open_sidebar_folder_menu(
     this: &mut WindowShell,
@@ -574,9 +540,7 @@ pub(in crate::ui) fn render_sidebar(
     let m = model.read(cx);
     let loc = m.ui_locale();
     let t = ThemeTokens::of(cx);
-    let shell = m.effective_shell_config();
-    let hide_dividers = shell.hide_dividers;
-    let entries_pos = resolve_sidebar_entries_position(shell);
+    let hide_dividers = m.hide_shell_dividers();
     let mode = m.app.sidebar_mode();
     let vw = f32::from(window.viewport_size().width);
     let vh = f32::from(window.viewport_size().height);
@@ -588,22 +552,6 @@ pub(in crate::ui) fn render_sidebar(
     };
     let side = m.settings().directory_side;
     let queue_len = m.catalog().queue().len();
-    // A side drawer in a window (not fullscreen, not bottom drawer) still sits under window controls.
-    let needs_controls_header = !bottom_drawer
-        && sidebar_needs_window_controls_header(
-            platform::IS_MACOS,
-            m.windowed_titlebar_hidden(),
-            m.is_fullscreen(),
-            side,
-        );
-    let merge_entries_into_crown = can_merge_entries_into_controls_header(
-        platform::IS_MACOS,
-        shell,
-        needs_controls_header,
-        width,
-        f32::from(t.control_h_sm),
-        f32::from(t.control_h_md),
-    );
     let drawer_handle = bottom_drawer.then(|| {
         div()
             .w_full()
@@ -615,37 +563,6 @@ pub(in crate::ui) fn render_sidebar(
             .justify_center()
             .child(div().w(px(32.)).h(px(4.)).rounded_full().bg(t.line_strong))
     });
-    let controls_header_spacer = if merge_entries_into_crown {
-        Some(render_minimal_controls_crown(model, width, window, cx))
-    } else if needs_controls_header {
-        Some(
-            div()
-                .id("sidebar-window-controls-spacer")
-                .w_full()
-                .h(t.titlebar_h)
-                .flex_none()
-                .when(platform::IS_MACOS, |d| {
-                    d.on_mouse_down(
-                        MouseButton::Left,
-                        model_listener(model, |this, ev: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            if this.has_blocking_overlay() {
-                                return;
-                            }
-                            if ev.click_count >= 2 {
-                                this.active_mut().pending_win_drag_origin = None;
-                                platform::titlebar_double_click(window);
-                            } else {
-                                this.active_mut().pending_win_drag_origin = Some(ev.position);
-                            }
-                        }),
-                    )
-                }),
-        )
-    } else {
-        None
-    };
-
     let mode_strip = page_switch(model, mode, queue_len, compact_header, loc, t);
 
     let scrollbar_right_inset = if !floating && !bottom_drawer && side == Side::Left {
@@ -692,28 +609,6 @@ pub(in crate::ui) fn render_sidebar(
         }
         _ => None,
     };
-
-    let pres = m.shell_presentation();
-    let pin_bottom_entries =
-        sidebar_bottom_entries_pinned(pres.docked_titlebar, &m.settings().active_preset);
-    let show_bottom_entries = should_show_sidebar_bottom_entries(
-        merge_entries_into_crown,
-        entries_pos,
-        pres.docked_titlebar,
-        &m.settings().active_preset,
-        m.chrome.sidebar_bottom_hover,
-        m.sidebar_bottom_held_by_popover(),
-    );
-    let bottom_entries = show_bottom_entries.then(|| {
-        render_sidebar_entries(
-            model,
-            pin_bottom_entries,
-            floating,
-            width,
-            scrollbar_right_inset,
-            cx,
-        )
-    });
 
     let body = match (mode, browse_page) {
         (SidebarMode::Playlist, _) => {
@@ -776,11 +671,9 @@ pub(in crate::ui) fn render_sidebar(
         )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .children(drawer_handle)
-        .children(controls_header_spacer)
         .child(mode_strip)
         .children(mode_actions)
         .child(body)
-        .children(bottom_entries)
         .when(!floating && !bottom_drawer, |d| {
             let handle = div()
                 .id("sidebar-resize-handle")
@@ -831,57 +724,6 @@ pub(in crate::ui) fn render_sidebar(
 
 #[cfg(test)]
 mod tests {
-    use iris_core::settings::Side;
-
-    use super::sidebar_needs_window_controls_header;
-
-    #[test]
-    fn sidebar_window_controls_header_reserves_matching_platform_side_only_in_windowed_minimal() {
-        // Non-hidden titlebar modes (`Standard` / `Floating` / `DualRow`) and fullscreen floating
-        // sidebars never add a top spacer on either OS or side.
-        for is_macos in [true, false] {
-            for side in [Side::Left, Side::Right] {
-                assert!(!sidebar_needs_window_controls_header(
-                    is_macos, false, false, side
-                ));
-                assert!(!sidebar_needs_window_controls_header(
-                    is_macos, true, true, side
-                ));
-                assert!(!sidebar_needs_window_controls_header(
-                    is_macos, false, true, side
-                ));
-            }
-        }
-
-        // macOS windowed Minimal reserves top clearance on Side::Left only (for 3 traffic lights + Pin).
-        assert!(sidebar_needs_window_controls_header(
-            true,
-            true,
-            false,
-            Side::Left
-        ));
-        assert!(!sidebar_needs_window_controls_header(
-            true,
-            true,
-            false,
-            Side::Right
-        ));
-
-        // Windows windowed Minimal reserves top clearance on Side::Right only (for Pin + Min/Max/Close).
-        assert!(!sidebar_needs_window_controls_header(
-            false,
-            true,
-            false,
-            Side::Left
-        ));
-        assert!(sidebar_needs_window_controls_header(
-            false,
-            true,
-            false,
-            Side::Right
-        ));
-    }
-
     #[test]
     fn compact_sidebar_chrome_metrics_tighten_header_for_short_windows() {
         let normal = super::sidebar_chrome_metrics(false);

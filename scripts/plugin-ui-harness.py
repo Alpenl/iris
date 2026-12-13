@@ -91,7 +91,7 @@ WINDOW_LAYOUTS: tuple[tuple[str, str], ...] = tuple(
     (frame, dock) for frame in WINDOW_FRAMES for dock in DOCK_STYLES
 )
 TITLEBAR_MODES: frozenset[str] = frozenset({"docked", "overlay_hover", "hidden"})
-DOCK_MODES: frozenset[str] = frozenset({"docked", "floating_auto_hide", "bottom_hover", "hidden"})
+DOCK_MODES: frozenset[str] = frozenset({"floating_auto_hide", "bottom_hover"})
 
 MIN_TEXT_CONTRAST = 4.5
 MIN_DIM_TEXT_CONTRAST = 3.0
@@ -124,7 +124,6 @@ REQUIRED_SHELL_KEYS: tuple[str, ...] = (
     "titlebar_visible",
     "dock_mode",
     "hide_dividers",
-    "sidebar_entries_visible",
     "viewport_drag_window",
     "effective_sidebar_width",
     "floating_dock_max_width",
@@ -525,14 +524,12 @@ def _f32(value: float) -> float:
 def _toolbar_cap(snapshot: dict[str, Any], errors: list[str]) -> int | None:
     size = snapshot.get("ui_size")
     scale = UI_LAYOUT_SCALES.get(size) if isinstance(size, str) else None
-    measured = "toolbar_inline" in snapshot["plugins"]
-    if scale is None and ("ui_size" in snapshot or measured or "layout_scale" in snapshot):
+    if scale is None:
         errors.append(f"missing or invalid ui_size for toolbar measurement: {size!r}")
         return None
-    if "layout_scale" in snapshot or measured:
-        actual = snapshot.get("layout_scale")
-        if not _is_real_number(actual) or not math.isclose(actual, scale, abs_tol=1e-6):
-            errors.append(f"layout_scale={actual!r} disagrees with ui_size={size!r}")
+    actual = snapshot.get("layout_scale")
+    if not _is_real_number(actual) or not math.isclose(actual, scale, abs_tol=1e-6):
+        errors.append(f"layout_scale={actual!r} disagrees with ui_size={size!r}")
     if snapshot["dock_visible"] is not True:
         return None
     bounds = snapshot["bounds"]
@@ -540,9 +537,7 @@ def _toolbar_cap(snapshot: dict[str, Any], errors: list[str]) -> int | None:
         dock = normalize_rect(bounds.get("dock")) if isinstance(bounds, dict) else None
         if dock is None or dock[2] <= 0 or dock[3] <= 0:
             raise ValueError("missing or non-positive dock bounds")
-        # Legacy snapshots without ui_size can only prove the most permissive
-        # cap. A floating dock or docked sidebar is already reflected in dock.w.
-        normalized = _f32(_f32(dock[2]) / _f32(scale or 1.0))
+        normalized = _f32(_f32(dock[2]) / _f32(scale))
         if not math.isfinite(normalized) or normalized <= 0:
             raise ValueError("dock width outside the f32 range")
     except (OverflowError, ValueError) as exc:
@@ -561,13 +556,7 @@ def _validate_toolbar(snapshot: dict[str, Any], tolerance: float) -> list[str]:
     if cap is not None and visible > cap:
         errors.append(f"plugins.toolbar_visible={visible} exceeds cap {cap} for measured dock")
     if "toolbar_inline" not in plugins:
-        # Earlier devtools reported a theoretical slot count even when hidden.
-        if "toolbar_buttons" in plugins or "toolbar_overflow_buttons" in plugins:
-            errors.append("plugins.toolbar_inline missing from measured toolbar snapshot")
-        if cap is None and visible > 12:
-            errors.append(f"plugins.toolbar_visible={visible} exceeds global cap 12")
-        return errors
-
+        return errors + ["plugins.toolbar_inline missing from measured toolbar snapshot"]
     inline = plugins["toolbar_inline"]
     if not isinstance(inline, bool):
         return errors + ["plugins.toolbar_inline must be a bool"]
@@ -635,7 +624,6 @@ def validate_ui_snapshot(
     expect_titlebar_hidden: bool | None = None,
     expected_dock_mode: str | None = None,
     expect_hide_dividers: bool | None = None,
-    expect_sidebar_entries_visible: bool | None = None,
     expect_viewport_drag_window: bool | None = None,
     expected_dock_margin: float | None = None,
     require_plugins_tab: bool = False,
@@ -726,7 +714,6 @@ def validate_ui_snapshot(
     # 1b. Shell layout probes (`ui_json.shell.*`)
     shell = snapshot["shell"]
     titlebar_hidden = False
-    sidebar_entries_visible = False
     if not isinstance(shell, dict):
         errors.append(f"shell must be a dict, got {type(shell).__name__}")
     else:
@@ -739,7 +726,6 @@ def validate_ui_snapshot(
                 "titlebar_hidden",
                 "titlebar_visible",
                 "hide_dividers",
-                "sidebar_entries_visible",
                 "viewport_drag_window",
             ):
                 if not isinstance(shell[bkey], bool):
@@ -773,7 +759,6 @@ def validate_ui_snapshot(
                     errors.append(f"shell.{opt_num} must be null or non-negative finite, got {val!r}")
 
             titlebar_hidden = shell["titlebar_hidden"] is True
-            sidebar_entries_visible = shell["sidebar_entries_visible"] is True
 
             if expected_frameless is not None and shell["frameless"] is not expected_frameless:
                 errors.append(f"expected shell.frameless={expected_frameless!r}, got {shell['frameless']!r}")
@@ -792,14 +777,6 @@ def validate_ui_snapshot(
             if expect_hide_dividers is not None and shell["hide_dividers"] is not expect_hide_dividers:
                 errors.append(
                     f"expected shell.hide_dividers={expect_hide_dividers!r}, got {shell['hide_dividers']!r}"
-                )
-            if (
-                expect_sidebar_entries_visible is not None
-                and shell["sidebar_entries_visible"] is not expect_sidebar_entries_visible
-            ):
-                errors.append(
-                    f"expected shell.sidebar_entries_visible={expect_sidebar_entries_visible!r}, "
-                    f"got {shell['sidebar_entries_visible']!r}"
                 )
             if (
                 expect_viewport_drag_window is not None
@@ -827,43 +804,30 @@ def validate_ui_snapshot(
     if not isinstance(bounds, dict):
         errors.append(f"bounds must be a dict, got {type(bounds).__name__}")
     else:
-        settings_rect = bounds.get("settings")
-        sidebar_rect = bounds.get("sidebar_toggle")
         dock_rect = bounds.get("dock")
         more_rect = bounds.get("more_menu")
-        app_menu_rect = bounds.get("app_menu")
-
-        titlebar_mode = shell.get("titlebar_mode") if isinstance(shell, dict) else None
-        settings_required = (not titlebar_hidden) or sidebar_entries_visible
-        sidebar_toggle_required = (not titlebar_hidden) or (
-            titlebar_mode == "hidden" and snapshot["dock_visible"] is True
-        )
-
-        if settings_rect is None:
-            if settings_required:
-                errors.append("bounds.settings must be non-null")
-        elif window_size is not None and not bounds_within_window(
-            settings_rect, window_size, tolerance=bounds_tolerance
-        ):
-            errors.append(
-                f"bounds.settings {settings_rect!r} is non-positive or outside window {window_size!r}"
-            )
-
-        if sidebar_rect is None:
-            if sidebar_toggle_required:
-                errors.append("bounds.sidebar_toggle must be non-null")
-        elif window_size is not None and not bounds_within_window(
-            sidebar_rect, window_size, tolerance=bounds_tolerance
-        ):
-            errors.append(
-                f"bounds.sidebar_toggle {sidebar_rect!r} is non-positive or outside window {window_size!r}"
-            )
-
-        if settings_rect is not None and sidebar_rect is not None:
-            if bounds_overlap(settings_rect, sidebar_rect):
-                errors.append(
-                    f"bounds.settings {settings_rect!r} overlaps bounds.sidebar_toggle {sidebar_rect!r}"
-                )
+        controls = ["settings", "frame_toggle", "presets", "sidebar_toggle"]
+        if bounds.get("app_menu") is not None:
+            controls.append("app_menu")
+        bar_h = snapshot.get("sizes", {}).get("titlebar_h") if isinstance(snapshot.get("sizes"), dict) else None
+        for index, name in enumerate(controls):
+            rect = bounds.get(name)
+            if titlebar_hidden:
+                if rect is not None:
+                    errors.append(f"bounds.{name} must be null when the titlebar is hidden")
+                continue
+            if rect is None:
+                errors.append(f"bounds.{name} must be non-null")
+                continue
+            if window_size is not None and not bounds_within_window(rect, window_size, tolerance=bounds_tolerance):
+                errors.append(f"bounds.{name} {rect!r} is non-positive or outside window {window_size!r}")
+            elif _is_real_number(bar_h) and window_size and not bounds_within_rect(
+                rect, (0, 0, window_size[0], bar_h), tolerance=bounds_tolerance
+            ):
+                errors.append(f"bounds.{name} {rect!r} outside titlebar")
+            for other in controls[:index] + ["dock", "more_menu"]:
+                if bounds_overlap(rect, bounds.get(other)):
+                    errors.append(f"bounds.{name} {rect!r} overlaps bounds.{other} {bounds[other]!r}")
 
         if expect_empty_state or snapshot["dock_visible"] is False:
             if dock_rect is not None:
@@ -876,16 +840,6 @@ def validate_ui_snapshot(
             ):
                 errors.append(f"bounds.dock {dock_rect!r} outside window {window_size!r}")
 
-        if dock_rect is not None:
-            if settings_rect is not None and bounds_overlap(settings_rect, dock_rect):
-                errors.append(f"bounds.settings {settings_rect!r} overlaps bounds.dock {dock_rect!r}")
-            # When the titlebar is visible, sidebar_toggle lives in the titlebar and must stay disjoint
-            # from the dock. When the titlebar is hidden (Minimal), sidebar_toggle is hosted inside the dock.
-            if not titlebar_hidden and sidebar_rect is not None and bounds_overlap(sidebar_rect, dock_rect):
-                errors.append(
-                    f"bounds.sidebar_toggle {sidebar_rect!r} overlaps bounds.dock {dock_rect!r}"
-                )
-
         if more_rect is not None:
             if window_size is not None and not bounds_within_window(
                 more_rect, window_size, tolerance=bounds_tolerance
@@ -897,20 +851,6 @@ def validate_ui_snapshot(
                 errors.append(
                     f"bounds.more_menu {more_rect!r} lies outside bounds.dock {dock_rect!r}"
                 )
-            if settings_rect is not None and bounds_overlap(settings_rect, more_rect):
-                errors.append(
-                    f"bounds.settings {settings_rect!r} overlaps bounds.more_menu {more_rect!r}"
-                )
-            if sidebar_rect is not None and bounds_overlap(sidebar_rect, more_rect):
-                errors.append(
-                    f"bounds.sidebar_toggle {sidebar_rect!r} overlaps bounds.more_menu {more_rect!r}"
-                )
-
-        if app_menu_rect is not None:
-            if window_size is not None and not bounds_within_window(
-                app_menu_rect, window_size, tolerance=bounds_tolerance
-            ):
-                errors.append(f"bounds.app_menu {app_menu_rect!r} outside window {window_size!r}")
 
     # 3. Color guardrails (danger red hue, contrast, luminance monotonicity, dock translucency)
     colors = snapshot["colors"]
@@ -1533,7 +1473,7 @@ def expected_shell_contract(theme_id: str, window_frame: str, dock_style: str) -
     frameless = window_frame == "frameless"
     contract: dict[str, Any] = {
         "frameless": frameless,
-        "titlebar_mode": "hidden" if frameless else "docked",
+        "titlebar_mode": "overlay_hover" if frameless else "docked",
         "titlebar_hidden": frameless,
         "dock_mode": "floating_auto_hide" if dock_style == "floating" else "bottom_hover",
         "hide_dividers": frameless,
@@ -1731,14 +1671,6 @@ class IrisHarnessSession:
     def set_dock_style(self, style: str, settle_s: float = 0.12) -> tuple[bool, str]:
         self.send(f"set_dock_style {style}")
         _, line = self.wait_for("[iris/control] set_dock_style")
-        ok = re.search(r"\b(?:failed|error)\b", line, re.IGNORECASE) is None
-        if ok and settle_s > 0:
-            time.sleep(settle_s)
-        return ok, line
-
-    def set_chrome_style(self, style: str, settle_s: float = 0.12) -> tuple[bool, str]:
-        self.send(f"set_chrome_style {style}")
-        _, line = self.wait_for("[iris/control] set_chrome_style")
         ok = re.search(r"\b(?:failed|error)\b", line, re.IGNORECASE) is None
         if ok and settle_s > 0:
             time.sleep(settle_s)
@@ -2029,6 +1961,13 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             expect_directory_open=False,
             bounds_tolerance=bounds_tolerance,
         )
+        iris.set_window_frame("frameless", settle_s=settle_s)
+        empty_errors.extend(validate_ui_snapshot(
+            iris.query_ui_json(), expect_empty_state=True, expect_dock_visible=False,
+            expected_window_frame="frameless", expected_titlebar_mode="docked",
+            expect_titlebar_hidden=False, bounds_tolerance=bounds_tolerance,
+        ))
+        iris.set_window_frame("standard", settle_s=settle_s)
         report["stages"]["empty_state"] = {
             "ok": not empty_errors,
             "errors": empty_errors,
@@ -2282,7 +2221,7 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "failures": sweep_failures,
         }
 
-        # Stage 4b: Frameless / slate-minimal hidden-titlebar & sidebar fallback entry strip probe.
+        # Stage 4b: the same controls dock over the sidebar and float over the video.
         iris.resize(1440, 900, settle_s=resize_settle_s)
         slate_loaded = any(spec.plugin_id == "example.slate-minimal" for spec in loaded_example_themes)
         minimal_theme = "example.slate-minimal" if slate_loaded else "graphite"
@@ -2298,25 +2237,24 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         )
         iris.set_window_frame("frameless", settle_s=0.0)
         iris.set_dock_style("standard", settle_s=settle_s)
-        win_w, win_h = normalize_window_size(iris.query_ui_json()["window"])
-        iris.move_mouse(win_w / 2 - 12, win_h - 10)
-        iris.move_mouse(win_w / 2, win_h - 10)
-        if settle_s > 0:
-            time.sleep(settle_s)
-        minimal_closed = iris.query_ui_json()
-        if minimal_closed.get("directory_open") is True:
-            iris.send_key("tab")
-            if settle_s > 0:
-                time.sleep(settle_s)
-            iris.move_mouse(win_w / 2 - 12, win_h - 10)
-            iris.move_mouse(win_w / 2, win_h - 10)
-            minimal_closed = iris.query_ui_json()
         minimal_contract = expected_shell_contract(minimal_theme, "frameless", "standard")
-        minimal_errors.extend(
-            validate_ui_snapshot(
-                minimal_closed,
-                expect_dock_visible=True,
-                expect_directory_open=False,
+        if iris.query_ui_json()["directory_open"]:
+            iris.send_key("tab")
+            time.sleep(settle_s)
+        for sidebar, top in ((False, False), (False, True), (True, False)):
+            if sidebar:
+                iris.send_key("tab")
+                time.sleep(settle_s)
+            win_w, win_h = normalize_window_size(iris.query_ui_json()["window"])
+            y = 8.0 if top else win_h - 10
+            iris.move_mouse(win_w / 2 - 12, y)
+            iris.move_mouse(win_w / 2, y)
+            time.sleep(settle_s)
+            snap = iris.query_ui_json()
+            minimal_errors.extend(validate_ui_snapshot(
+                snap,
+                expect_dock_visible=None if top else True,
+                expect_directory_open=sidebar,
                 expected_theme_id=minimal_theme,
                 expect_active_plugin_theme_loaded=slate_loaded,
                 expected_colors=minimal_expected_colors,
@@ -2325,87 +2263,18 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 expect_translucent_dock=slate_loaded,
                 expect_borderless_line=slate_loaded,
                 expected_frameless=True,
-                expected_titlebar_mode="hidden",
-                expect_titlebar_hidden=True,
+                expected_titlebar_mode="docked" if sidebar else "overlay_hover",
+                expect_titlebar_hidden=not (sidebar or top),
                 expected_dock_mode="bottom_hover",
                 expect_hide_dividers=True,
-                expect_sidebar_entries_visible=False,
                 expect_viewport_drag_window=True,
                 expected_dock_margin=minimal_contract["dock_margin"],
                 bounds_tolerance=bounds_tolerance,
-            )
-        )
-        iris.send_key("tab")
-        if settle_s > 0:
-            time.sleep(max(settle_s, 0.12))
-        # Probe 1: hover video bottom reveal zone -> window bottom dock visible alongside open sidebar.
+            ))
+        if iris.query_ui_json()["directory_open"]:
+            iris.send_key("tab")
+            time.sleep(settle_s)
         win_w, win_h = normalize_window_size(iris.query_ui_json()["window"])
-        iris.move_mouse(win_w / 2 - 12, win_h - 10)
-        iris.move_mouse(win_w / 2, win_h - 10)
-        if settle_s > 0:
-            time.sleep(settle_s)
-        minimal_open = iris.query_ui_json()
-        minimal_errors.extend(
-            validate_ui_snapshot(
-                minimal_open,
-                expect_dock_visible=True,
-                expect_directory_open=True,
-                expected_theme_id=minimal_theme,
-                expect_active_plugin_theme_loaded=slate_loaded,
-                expected_colors=minimal_expected_colors,
-                expected_window_frame="frameless",
-                expected_dock_style="standard",
-                expect_translucent_dock=slate_loaded,
-                expect_borderless_line=slate_loaded,
-                expected_frameless=True,
-                expected_titlebar_mode="hidden",
-                expect_titlebar_hidden=True,
-                expected_dock_mode="bottom_hover",
-                expect_hide_dividers=True,
-                expect_viewport_drag_window=True,
-                expected_dock_margin=minimal_contract["dock_margin"],
-                bounds_tolerance=bounds_tolerance,
-            )
-        )
-        # Probe 2: hover inside sidebar bottom hotzone -> hover-revealed sidebar-entries-bottom
-        # exposes bounds.settings while window bottom dock hides immediately.
-        sb_shell = minimal_open.get("shell") if isinstance(minimal_open, dict) else None
-        sb_w = (
-            float(sb_shell["effective_sidebar_width"])
-            if isinstance(sb_shell, dict)
-            and _is_real_number(sb_shell.get("effective_sidebar_width"))
-            and float(sb_shell["effective_sidebar_width"]) > 40.0
-            else 256.0
-        )
-        sb_x = max(24.0, min(sb_w * 0.5, 120.0))
-        iris.move_mouse(max(10.0, sb_x - 12.0), win_h - 10)
-        iris.move_mouse(sb_x, win_h - 10)
-        if settle_s > 0:
-            time.sleep(settle_s)
-        minimal_open_sidebar = iris.query_ui_json()
-        minimal_errors.extend(
-            validate_ui_snapshot(
-                minimal_open_sidebar,
-                expect_dock_visible=False,
-                expect_directory_open=True,
-                expected_theme_id=minimal_theme,
-                expect_active_plugin_theme_loaded=slate_loaded,
-                expected_colors=minimal_expected_colors,
-                expected_window_frame="frameless",
-                expected_dock_style="standard",
-                expect_translucent_dock=slate_loaded,
-                expect_borderless_line=slate_loaded,
-                expected_frameless=True,
-                expected_titlebar_mode="hidden",
-                expect_titlebar_hidden=True,
-                expected_dock_mode="bottom_hover",
-                expect_hide_dividers=True,
-                expect_sidebar_entries_visible=True,
-                expect_viewport_drag_window=True,
-                expected_dock_margin=minimal_contract["dock_margin"],
-                bounds_tolerance=bounds_tolerance,
-            )
-        )
         # Issue #245: the top controls must never cover the inspector close button.
         # Check the rendered geometry both before and after revealing the titlebar.
         if iris.send_key("i"):
@@ -2429,10 +2298,6 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 iris.send_key("i")
         else:
             minimal_errors.append("could not open inspector in frameless mode")
-        if minimal_open_sidebar.get("directory_open") is True:
-            iris.send_key("tab")
-            if settle_s > 0:
-                time.sleep(settle_s)
         report["stages"]["minimal_shell"] = {
             "ok": not minimal_errors,
             "theme_id": minimal_theme,

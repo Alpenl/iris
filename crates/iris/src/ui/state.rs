@@ -86,7 +86,6 @@ pub(in crate::ui) mod settings_keys {
 /// State of the anchored Windows in-window App Menu popup.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::ui) struct AppMenuState {
-    pub(in crate::ui) from_sidebar: bool,
     pub(in crate::ui) index: Option<usize>,
 }
 
@@ -421,21 +420,14 @@ impl OverlayState {
         self.app_menu.take().is_some()
     }
 
-    pub(in crate::ui) fn open_app_menu(&mut self, from_sidebar: bool) {
+    pub(in crate::ui) fn open_app_menu(&mut self) {
         self.close_menus();
         self.palette_open = false;
         self.close_settings();
         self.dialog = None;
         self.dialog_error = None;
         self.reset_menu_scroll();
-        self.app_menu = Some(AppMenuState {
-            from_sidebar,
-            index: None,
-        });
-    }
-
-    pub(in crate::ui) fn is_app_menu_from_sidebar(&self) -> bool {
-        self.app_menu.is_some_and(|menu| menu.from_sidebar)
+        self.app_menu = Some(AppMenuState::default());
     }
 
     pub(super) fn close_menus(&mut self) {

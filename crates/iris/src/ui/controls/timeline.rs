@@ -18,11 +18,6 @@ use super::super::kit::ellipsis_text;
 use super::super::views::model_listener;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
-/// Height of the timeline's hit area, which straddles the bar's top edge.
-const SEAM_HIT: f32 = 14.;
-/// How much of that hit area lies above the bar, over the picture (leaving `4px` inside
-/// the dock top margin so `28px` control buttons in the `36px` dock are never overlapped).
-const SEAM_ABOVE: f32 = 10.;
 /// Maximum logical dimensions of the timeline hover video preview thumbnail card.
 const PREVIEW_MAX_W: f32 = 160.;
 const PREVIEW_MAX_H: f32 = 90.;
@@ -345,87 +340,21 @@ impl WindowShell {
     }
 }
 
-pub(super) fn render_timeline(
-    model: &Entity<WindowShell>,
-    seam_bottom: bool,
-    t: ThemeTokens,
-    cx: &App,
-) -> impl IntoElement {
-    render_timeline_impl(
-        model,
-        TimelineRenderMode::Seam {
-            bottom: seam_bottom,
-        },
-        t,
-        cx,
-    )
-}
-
-pub(super) fn render_timeline_inline(
-    model: &Entity<WindowShell>,
-    pill: bool,
-    t: ThemeTokens,
-    cx: &App,
-) -> AnyElement {
-    render_timeline_impl(model, TimelineRenderMode::Inline { pill }, t, cx)
-}
-
-#[derive(Clone, Copy)]
-enum TimelineRenderMode {
-    Seam { bottom: bool },
-    Inline { pill: bool },
-}
-
-fn render_timeline_impl(
-    model: &Entity<WindowShell>,
-    mode: TimelineRenderMode,
-    t: ThemeTokens,
-    cx: &App,
-) -> AnyElement {
+pub(super) fn render_timeline(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> AnyElement {
     let m = model.read(cx);
     let session = m.playback_view();
     let state = session.state();
     let slot = m.chrome.probes.progress_bounds.clone();
-    let is_inline = matches!(mode, TimelineRenderMode::Inline { .. });
-    let is_pill = matches!(mode, TimelineRenderMode::Inline { pill: true });
-    let seam_bottom = matches!(mode, TimelineRenderMode::Seam { bottom: true });
-    let hit_h = if is_inline { 18. } else { SEAM_HIT };
-    let live_track_h = if is_pill { 4. } else { 3. };
-    let live_track_top = if is_inline {
-        ((hit_h - live_track_h) * 0.5).floor()
-    } else {
-        SEAM_ABOVE
-    };
+    let hit_h: f32 = 18.;
+    let live_track_h = 4.;
+    let live_track_top = (hit_h - live_track_h) * 0.5;
+    let timeline = |id: &'static str| div().id(id).relative().flex_1().min_w(px(64.)).h(px(hit_h));
     let track_radius = pill_track_radius(t);
 
     if state.is_live {
         let mut live_tint = t.accent;
         live_tint.a = 0.45;
-        let base = if is_inline {
-            div()
-                .id("timeline-live")
-                .relative()
-                .flex_1()
-                .min_w(px(64.))
-                .h(px(hit_h))
-        } else if seam_bottom {
-            div()
-                .id("timeline-live")
-                .absolute()
-                .bottom(px(-SEAM_ABOVE))
-                .left_0()
-                .right_0()
-                .h(px(hit_h))
-        } else {
-            div()
-                .id("timeline-live")
-                .absolute()
-                .top(px(-SEAM_ABOVE))
-                .left_0()
-                .right_0()
-                .h(px(hit_h))
-        };
-        return base
+        return timeline("timeline-live")
             .child(
                 canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {})
                     .absolute()
@@ -439,7 +368,7 @@ fn render_timeline_impl(
                     .left_0()
                     .right_0()
                     .h(px(live_track_h))
-                    .when(is_pill, |d| d.rounded(track_radius))
+                    .rounded(track_radius)
                     .bg(t.timeline_track),
             )
             .child(
@@ -449,7 +378,7 @@ fn render_timeline_impl(
                     .left_0()
                     .right_0()
                     .h(px(live_track_h))
-                    .when(is_pill, |d| d.rounded(track_radius))
+                    .rounded(track_radius)
                     .bg(live_tint),
             )
             .child(
@@ -459,7 +388,7 @@ fn render_timeline_impl(
                     .right_0()
                     .w(px(8.))
                     .h(px(live_track_h))
-                    .when(is_pill, |d| d.rounded(track_radius))
+                    .rounded(track_radius)
                     .bg(t.accent),
             )
             .into_any_element();
@@ -474,21 +403,8 @@ fn render_timeline_impl(
         duration,
     );
     let active = valid_dur && (m.chrome.scrub.timeline_hover || m.chrome.scrub.seeking);
-    let track = if is_pill {
-        if active { 6. } else { 4. }
-    } else if active {
-        5.
-    } else {
-        3.
-    };
-    let track_top = if is_inline {
-        ((hit_h - track) * 0.5).floor()
-    } else if active {
-        SEAM_ABOVE - 1.
-    } else {
-        SEAM_ABOVE
-    };
-
+    let track = if active { 6. } else { 4. };
+    let track_top = (hit_h - track) * 0.5;
     let track_w = m
         .chrome
         .probes
@@ -510,7 +426,7 @@ fn render_timeline_impl(
                     .left(relative(lo))
                     .w(relative(hi - lo))
                     .h(px(track))
-                    .when(is_pill, |d| d.rounded(track_radius))
+                    .rounded(track_radius)
                     .bg(fill)
                     .into_any_element()
             })
@@ -741,20 +657,12 @@ fn render_timeline_impl(
                     BubbleAlign::Center => col.items_center(),
                     BubbleAlign::End => col.items_end(),
                 };
-                if seam_bottom {
-                    col.child(pill).child(thumb_box).into_any_element()
-                } else {
-                    col.child(thumb_box).child(pill).into_any_element()
-                }
+                col.child(thumb_box).child(pill).into_any_element()
             } else {
                 pill.into_any_element()
             };
             let bubble = bubble_wrap.child(content);
-            Some(if seam_bottom {
-                bubble.top(px(hit_h + 4.))
-            } else {
-                bubble.bottom(px(hit_h + 4.))
-            })
+            Some(bubble.bottom(px(hit_h + 4.)))
         })
         .flatten();
 
@@ -768,32 +676,8 @@ fn render_timeline_impl(
         cx,
     );
 
-    let root = if is_inline {
-        div()
-            .id("timeline")
-            .relative()
-            .flex_1()
-            .min_w(px(64.))
-            .h(px(hit_h))
-    } else if seam_bottom {
-        div()
-            .id("timeline")
-            .absolute()
-            .bottom(px(-SEAM_ABOVE))
-            .left_0()
-            .right_0()
-            .h(px(hit_h))
-    } else {
-        div()
-            .id("timeline")
-            .absolute()
-            .top(px(-SEAM_ABOVE))
-            .left_0()
-            .right_0()
-            .h(px(hit_h))
-    };
-
-    root.when(valid_dur, |d| d.cursor_pointer())
+    timeline("timeline")
+        .when(valid_dur, |d| d.cursor_pointer())
         .on_hover(model_listener(model, |this, hovered: &bool, _, cx| {
             let dur = this.playback_view().state().duration;
             let next = *hovered && dur.is_finite() && dur > 0.;
@@ -837,7 +721,7 @@ fn render_timeline_impl(
                 .left_0()
                 .right_0()
                 .h(px(track))
-                .when(is_pill, |d| d.rounded(track_radius))
+                .rounded(track_radius)
                 .bg(t.timeline_track),
         )
         .when(buf_pct > 0., |d| {
@@ -848,7 +732,7 @@ fn render_timeline_impl(
                     .left_0()
                     .w(relative(buf_pct))
                     .h(px(track))
-                    .when(is_pill, |d| d.rounded(track_radius))
+                    .rounded(track_radius)
                     .bg(t.timeline_buffer),
             )
         })
@@ -859,7 +743,7 @@ fn render_timeline_impl(
                 .left_0()
                 .w(relative(pct))
                 .h(px(track))
-                .when(is_pill, |d| d.rounded(track_radius))
+                .rounded(track_radius)
                 .bg(t.timeline_fill),
         )
         .children(chapter_marks)
@@ -879,7 +763,7 @@ fn render_timeline_impl(
             )
         })
         .when(valid_dur, |d| {
-            d.child(if is_pill {
+            d.child({
                 let (thumb_w, thumb_h, thumb_r) = pill_thumb_geometry(t, active);
                 div()
                     .absolute()
@@ -889,15 +773,6 @@ fn render_timeline_impl(
                     .w(px(thumb_w))
                     .h(px(thumb_h))
                     .rounded(thumb_r)
-                    .bg(t.timeline_fill)
-            } else {
-                div()
-                    .absolute()
-                    .top(px(track_top - 3.))
-                    .left(relative(pct))
-                    .ml(px(-1.))
-                    .w(px(2.))
-                    .h(px(track + 6.))
                     .bg(t.timeline_fill)
             })
         })

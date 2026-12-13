@@ -19,19 +19,6 @@ use crate::ui::views::model_listener;
 
 const SEEK_DRAG_INTERVAL: Duration = Duration::from_millis(40);
 
-/// Returns whether a Minimal-mode top-corner OSD/toast pill sits on the same corner as the
-/// visible Minimal window controls (top-left on macOS, top-right on Windows) and must shift
-/// below `titlebar_h + 12`.
-fn should_shift_minimal_osd_below_controls(
-    is_macos: bool,
-    anchor: OsdAnchor,
-    minimal_controls_visible: bool,
-) -> bool {
-    minimal_controls_visible
-        && ((is_macos && anchor == OsdAnchor::TopLeft)
-            || (!is_macos && anchor == OsdAnchor::TopRight))
-}
-
 /// Renders independent feedback layers:
 /// 1) Persistent status pill (`缓冲中…` / `加载中…`) that never gets clobbered by transient OSD.
 /// 2) Transient OSD / Toast banner anchored according to `OsdAnchor`, with error-toast click-to-copy.
@@ -61,7 +48,7 @@ pub(in crate::ui) fn render_top_pill(
     let pres = m.shell_presentation();
     let top_margin = if fullscreen {
         FLOAT_GAP
-    } else if pres.docked_titlebar || m.show_overlay_titlebar() || m.show_minimal_top_bar() {
+    } else if m.titlebar_visible() {
         f32::from(t.titlebar_h) + 12.
     } else {
         12.
@@ -78,13 +65,9 @@ pub(in crate::ui) fn render_top_pill(
 
     if let Some((msg, is_toast, is_error)) = banner {
         let bottom_margin = if anchor == OsdAnchor::BottomCenter {
-            let mut margin = if pres.dock_visible {
-                m.effective_dock_height(t) + 16.
-            } else {
-                16.
-            };
-            if pres.dock_floating {
-                margin += pres.floating_dock.margin_bottom;
+            let mut margin = 16.;
+            if pres.has_media {
+                margin += m.effective_dock_height(t) + pres.floating_dock.margin_bottom;
             }
             if m.photo_filmstrip_visible() {
                 margin += 58.;
@@ -101,12 +84,6 @@ pub(in crate::ui) fn render_top_pill(
             );
         let pill_top = if fs_chip_side_matches {
             top_margin + f32::from(t.control_h_md) + 8.
-        } else if should_shift_minimal_osd_below_controls(
-            platform::IS_MACOS,
-            anchor,
-            m.show_minimal_window_controls(),
-        ) {
-            f32::from(t.titlebar_h) + 12.
         } else {
             top_margin
         };
@@ -350,8 +327,7 @@ impl WindowShell {
     pub(in crate::ui) fn has_pointer_hover_state(&self) -> bool {
         self.chrome.mouse_pos.is_some()
             || self.chrome.titlebar_hover
-            || self.chrome.sidebar_bottom_hover
-            || (self.auto_hide_chrome_active() && self.chrome.chrome_visible)
+            || self.chrome.dock_revealed
             || self.chrome.scrub.timeline_hover
             || self.catalog_ui.hovered_queue_row.is_some()
             || self.catalog_ui.hovered_recent_row.is_some()
@@ -389,42 +365,21 @@ impl WindowShell {
         let tl_changed = std::mem::take(&mut self.chrome.scrub.timeline_hover);
         let queue_hover_changed = self.catalog_ui.hovered_queue_row.take().is_some();
         let recent_hover_changed = self.catalog_ui.hovered_recent_row.take().is_some();
-        let mut effects_changed = false;
-        let dock_changed = if self.auto_hide_chrome_active()
-            && self.chrome.chrome_visible
-            && !self.dock_held_by_interaction()
-        {
-            self.chrome.chrome_visible = false;
-            effects_changed = true;
-            true
-        } else {
-            false
-        };
-        let sb_bottom_changed =
-            if self.chrome.sidebar_bottom_hover && !self.sidebar_bottom_held_by_popover() {
-                self.chrome.sidebar_bottom_hover = false;
-                true
-            } else {
-                false
-            };
-        let mut dirty = tb_changed
-            || tl_changed
-            || dock_changed
-            || sb_bottom_changed
-            || queue_hover_changed
-            || recent_hover_changed;
+        let dock_changed =
+            !self.dock_held_by_interaction() && std::mem::take(&mut self.chrome.dock_revealed);
+        let mut dirty =
+            tb_changed || tl_changed || dock_changed || queue_hover_changed || recent_hover_changed;
         if self.overlays.dir_popup == DirectoryPopup::Hover && self.directory_hover_allowed(window)
         {
             self.overlays.dir_popup = DirectoryPopup::Hidden;
             self.sync_view_timer(cx);
             self.arm_chrome_hide(cx);
             dirty = true;
-        } else if self.hover_bottom_bar_visible()
-            || (self.is_fullscreen() && self.chrome.cursor_visible)
+        } else if self.chrome.dock_revealed || (self.is_fullscreen() && self.chrome.cursor_visible)
         {
             self.arm_chrome_hide(cx);
         }
-        if effects_changed {
+        if dock_changed {
             self.sync_viewport_effects(cx);
         }
         if dirty {
@@ -453,14 +408,9 @@ impl WindowShell {
             && self.directory_hover_allowed(window)
         {
             let viewport = window.viewport_size();
-            let dock_excl = if self.chrome.chrome_visible {
-                let pres = self.shell_presentation();
+            let dock_excl = if self.dock_is_visible() {
                 self.effective_dock_height(t)
-                    + if pres.dock_floating {
-                        pres.floating_dock.margin_bottom
-                    } else {
-                        0.
-                    }
+                    + self.shell_presentation().floating_dock.margin_bottom
             } else {
                 0.
             };
@@ -499,10 +449,7 @@ impl WindowShell {
             && ev.position.y <= px(hot_h);
         if in_hot != self.chrome.titlebar_hover {
             self.chrome.titlebar_hover = in_hot;
-            if self.overlay_titlebar_enabled()
-                || self.windowed_titlebar_hidden()
-                || self.is_fullscreen()
-            {
+            if self.shell_presentation().titlebar != iris_api::TitlebarMode::Docked {
                 self.notify_ui(cx);
             }
         }
@@ -522,8 +469,7 @@ impl WindowShell {
                 self.chrome.resizing_dir = None;
                 let wb = self.app.workbench_mut().commit_directory_width();
                 self.apply_workbench_changes(wb, Some(window), cx);
-                self.sync_window_fit(window, cx);
-                self.reconcile_hover_bottom_bars(window, cx);
+                self.reconcile_dock_hover(window, cx);
                 self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
@@ -537,7 +483,7 @@ impl WindowShell {
                 self.set_volume_from_x(ev.position.x, cx);
             } else {
                 self.chrome.scrub.dragging_volume = false;
-                self.reconcile_hover_bottom_bars(window, cx);
+                self.reconcile_dock_hover(window, cx);
                 self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
@@ -556,7 +502,7 @@ impl WindowShell {
                 self.finish_seek(ev.position.x, cx);
             }
             self.notify_ui(cx);
-        } else if self.chrome_shown() && self.chrome.scrub.timeline_hover {
+        } else if self.dock_is_visible() && self.chrome.scrub.timeline_hover {
             self.request_timeline_preview_at(ev.position.x, cx);
             self.notify_ui(cx);
         }
@@ -577,9 +523,7 @@ impl WindowShell {
                 self.active_mut().pending_click_origin = None;
                 self.chrome.scrub.click_seq += 1;
                 platform::begin_window_drag(window);
-                if self.auto_hide_chrome_active() {
-                    self.wake_cursor(cx);
-                }
+                self.wake_cursor(cx);
                 return;
             }
             if let Some(origin) = self.active().drag_origin
@@ -602,31 +546,13 @@ impl WindowShell {
             }
         }
         let vp = window.viewport_size();
-        let has_sb_bottom = self.has_sidebar_bottom_entries(f32::from(vp.width), t);
-        let in_sb_bottom = has_sb_bottom
-            && !self.has_blocking_overlay()
-            && self.pointer_in_sidebar_bottom_zone(ev.position, vp, t);
-        if in_sb_bottom {
-            if !self.chrome.sidebar_bottom_hover {
-                self.chrome.sidebar_bottom_hover = true;
-                self.notify_ui(cx);
-            }
-            self.arm_chrome_hide(cx);
-        } else if self.chrome.sidebar_bottom_hover
-            && (!has_sb_bottom || !self.sidebar_bottom_held_by_popover())
-        {
-            self.chrome.sidebar_bottom_hover = false;
-            self.notify_ui(cx);
-        }
-
-        if self.auto_hide_chrome_active() {
+        if self.is_fullscreen() || self.playback_view().kind().is_some() {
             let in_dock_zone = !self.has_blocking_overlay()
                 && self.pointer_in_dock_reveal_zone(ev.position, vp, t);
-            if in_dock_zone && (!self.is_fullscreen() || wake_chrome || self.chrome.chrome_visible)
-            {
+            if in_dock_zone && (!self.is_fullscreen() || wake_chrome || self.chrome.dock_revealed) {
                 self.reveal_dock(cx);
             } else {
-                if !in_dock_zone && self.chrome.chrome_visible && !self.dock_held_by_interaction() {
+                if !in_dock_zone && self.chrome.dock_revealed && !self.dock_held_by_interaction() {
                     self.hide_dock_immediately(cx);
                 }
                 if self.is_fullscreen() {
@@ -678,7 +604,6 @@ impl WindowShell {
         if self.chrome.resizing_dir.take().is_some() {
             let wb = self.app.workbench_mut().commit_directory_width();
             self.apply_workbench_changes(wb, Some(window), cx);
-            self.sync_window_fit(window, cx);
             self.wake_cursor(cx);
             self.notify_ui(cx);
         }
@@ -694,7 +619,7 @@ impl WindowShell {
         }
         let seek_released = self.chrome.scrub.seeking;
         self.finish_seek(ev.position.x, cx);
-        if volume_released || seek_released || self.hover_bottom_bar_visible() {
+        if volume_released || seek_released || self.chrome.dock_revealed {
             let vp = window.viewport_size();
             if ev.position.x >= px(0.)
                 && ev.position.y >= px(0.)
@@ -705,7 +630,7 @@ impl WindowShell {
             } else {
                 self.chrome.mouse_pos = None;
             }
-            self.reconcile_hover_bottom_bars(window, cx);
+            self.reconcile_dock_hover(window, cx);
         }
     }
 
@@ -737,70 +662,6 @@ impl WindowShell {
 
 #[cfg(test)]
 mod tests {
-    use iris_core::settings::OsdAnchor;
-
-    use super::should_shift_minimal_osd_below_controls;
-
-    #[test]
-    fn minimal_osd_shifts_below_visible_platform_corner_controls_only() {
-        // Hidden controls never shift OSD.
-        for is_macos in [true, false] {
-            for anchor in [
-                OsdAnchor::TopCenter,
-                OsdAnchor::TopLeft,
-                OsdAnchor::TopRight,
-                OsdAnchor::BottomCenter,
-            ] {
-                assert!(!should_shift_minimal_osd_below_controls(
-                    is_macos, anchor, false
-                ));
-            }
-        }
-
-        // macOS shifts TopLeft only; Windows shifts TopRight only.
-        assert!(should_shift_minimal_osd_below_controls(
-            true,
-            OsdAnchor::TopLeft,
-            true
-        ));
-        assert!(!should_shift_minimal_osd_below_controls(
-            true,
-            OsdAnchor::TopRight,
-            true
-        ));
-        assert!(!should_shift_minimal_osd_below_controls(
-            true,
-            OsdAnchor::TopCenter,
-            true
-        ));
-        assert!(!should_shift_minimal_osd_below_controls(
-            true,
-            OsdAnchor::BottomCenter,
-            true
-        ));
-
-        assert!(should_shift_minimal_osd_below_controls(
-            false,
-            OsdAnchor::TopRight,
-            true
-        ));
-        assert!(!should_shift_minimal_osd_below_controls(
-            false,
-            OsdAnchor::TopLeft,
-            true
-        ));
-        assert!(!should_shift_minimal_osd_below_controls(
-            false,
-            OsdAnchor::TopCenter,
-            true
-        ));
-        assert!(!should_shift_minimal_osd_below_controls(
-            false,
-            OsdAnchor::BottomCenter,
-            true
-        ));
-    }
-
     #[test]
     fn fullscreen_side_hover_is_disabled_in_bottom_drawer_mode() {
         assert!(super::should_allow_directory_hover(false, false, false));

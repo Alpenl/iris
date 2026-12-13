@@ -73,6 +73,9 @@ def check_focus(session):
     key(session, f"{MOD}-p")
     for length, stroke in enumerate(("p", "space", "a"), 1):
         key(session, stroke)
+        if length == 1:
+            # Discovery can invalidate an empty plugin modal while the user types.
+            check(reply(session, "refresh-plugin-modal") == "true", "modal refresh was not consumed")
         state = interaction(session)
         check(state["palette_open"] and state["palette_focus"] and not state["viewport_focus"], state)
         check(state["query_chars"] == length and state["pause_dispatches"] == count, state)
@@ -100,6 +103,82 @@ def click(session, bounds):
     x = bounds["x"] + bounds["w"] / 2
     y = bounds["y"] + bounds["h"] / 2
     reply(session, f"click {x:.1f} {y:.1f}")
+
+
+def check_frameless(session):
+    # Use rendered hit targets, including while the header overlays the video.
+    def header(mode, visible=True):
+        snap = wait(session.query_ui_json, lambda s: (
+            s["shell"]["titlebar_mode"] == mode and s["shell"]["titlebar_visible"] == visible
+            and bool(s["bounds"]["frame_toggle"]) == visible
+        ), f"{mode} titlebar visible={visible}")
+        errors = ui["validate_ui_snapshot"](snap, expected_titlebar_mode=mode,
+                                             expect_titlebar_hidden=not visible)
+        check(not errors, errors)
+        return snap
+
+    def video_rect():
+        match = re.search(r"video_rect=Some[(](\[[^]]+\])[)]", reply(session, "state"))
+        return json.loads(match[1]) if match else None
+
+    def fitted():
+        return wait(video_rect, lambda r: (
+            r and r[0] == r[1] == 0 and abs(r[2] - r[3] * 16 / 9) <= 1
+        ), "16:9 video filling the entire frameless window")
+
+    session.resize(1080, 480)
+    if not session.query_ui_json()["directory_open"]:
+        key(session, "tab")
+    click(session, header("docked")["bounds"]["frame_toggle"])
+    wait(session.query_ui_json, lambda s: s["window_frame"] == "frameless", "frameless mode")
+    wait(video_rect, lambda r: r and r[0] > 0 and r[1] > 0 and abs(r[2] - r[3] * 16 / 9) <= 1,
+         "docked sidebar and header excluded from video fit")
+    click(session, header("docked")["bounds"]["sidebar_toggle"])
+    session.move_mouse(380, 220)
+    first = fitted()
+    closed = header("overlay_hover", False)
+    check(not closed["shell"]["fit_window_to_video"], "single fit enabled the continuous lock")
+    check(first[2:] == [closed["window"][k] for k in ("w", "h")], closed["window"])
+
+    session.move_mouse(380, 8)
+    hover = header("overlay_hover")
+    check(video_rect() == first, "revealing the header moved the video")
+    click(session, hover["bounds"]["presets"])
+    session.move_mouse(380, 220)
+    wait(lambda: reply(session, "state"), lambda r: "popover=Some(Presets)" in r, "preset menu")
+    header("overlay_hover")
+    key(session, "escape")
+    # Wait until the popover backdrop has left the rendered hit-test tree.
+    header("overlay_hover", False)
+    session.move_mouse(350, 8)
+    click(session, header("overlay_hover")["bounds"]["settings"])
+    wait(lambda: reply(session, "state"), lambda r: "settings=true" in r, "settings from overlay")
+    session.move_mouse(380, 220)
+    key(session, "escape")
+    header("overlay_hover", False)
+    session.move_mouse(380, 10)
+    click(session, header("overlay_hover")["bounds"]["sidebar_toggle"])
+    header("docked")
+    session.move_mouse(380, 220)
+    key(session, "tab")
+    header("overlay_hover", False)
+    check(fitted() == first, "repeated sidebar toggle changed the fitted window")
+
+    # A manual resize must remain free. A floating drawer must consume no video space.
+    small = session.resize(480, 320)
+    check(abs(small["window"]["h"] - 320) <= 1, small["window"])
+    key(session, "tab")
+    wait(lambda: reply(session, "state"), lambda r: "popup=true" in r, "bottom drawer")
+    key(session, "tab")
+    wait(lambda: reply(session, "state"), lambda r: "popup=false" in r, "dismiss bottom drawer")
+    session.move_mouse(200, 8)
+    compact = header("overlay_hover")
+    check(compact["window"] == small["window"], compact["window"])
+    click(session, compact["bounds"]["frame_toggle"])
+    wait(session.query_ui_json, lambda s: s["window_frame"] == "standard", "return to standard")
+    header("docked")
+    session.resize(1200, 660)
+    return {"video_rect": first, "drawer_window": small["window"]}
 
 
 def check_toolbar(session):
@@ -360,6 +439,7 @@ def main():
         else:
             report = {
                 "focus": check_focus(session),
+                "frameless": check_frameless(session),
                 "toolbar": check_toolbar(session),
                 "privacy": check_privacy(session, movie, args.close_first),
             }

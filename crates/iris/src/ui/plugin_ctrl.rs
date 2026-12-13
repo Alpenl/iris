@@ -108,14 +108,6 @@ impl WindowShell {
             || self.app_menu_visible()
     }
 
-    pub(super) fn sidebar_is_visible(&self) -> bool {
-        if self.sidebar_floats() {
-            self.overlays.dir_popup.is_open()
-        } else {
-            self.settings().directory_open
-        }
-    }
-
     fn spawn_plugin_source_timeout(
         &self,
         plugin_id: String,
@@ -156,7 +148,7 @@ impl WindowShell {
             outcome.dirty_slots,
             outcome.status_changed,
             &d,
-            self.chrome_shown(),
+            self.dock_is_visible(),
             sidebar_plugins_visible,
         );
 
@@ -515,7 +507,8 @@ impl WindowShell {
         }
 
         let needs_modal_sync = self.plugins().modal().focus_pending() || d.consent_changed;
-        let needs_focus_reconcile = d.consent_changed || d.modal_changed || d.close_overlays;
+        // A deferred modal dismissal may be consumed by a later, unrelated poll.
+        let needs_focus_reconcile = needs_modal_sync || d.modal_changed || d.close_overlays;
         if let Some(window) = window {
             self.chrome.pending_focus_reconcile = false;
             if needs_modal_sync {
@@ -524,13 +517,12 @@ impl WindowShell {
             if needs_focus_reconcile {
                 self.reconcile_input_focus(window, cx);
             }
-        } else if needs_modal_sync || needs_focus_reconcile {
+        } else if needs_focus_reconcile {
             self.chrome.pending_focus_reconcile = true;
             dirty = true;
         }
         if (d.modal_changed || d.consent_changed || d.close_overlays)
             && !self.has_blocking_overlay()
-            && self.auto_hide_chrome_active()
         {
             self.wake_cursor(cx);
         }
@@ -582,10 +574,8 @@ impl WindowShell {
         if !self.app.take_plugin_modal_focus_pending() {
             return;
         }
-        if let Some((pid, modal)) = self.app.plugins().active_modal() {
-            let pid = pid.to_owned();
-            let modal_id = modal.id.clone();
-            if self.is_inline_form_expecting(&pid) {
+        let focus_field = match self.app.plugins().active_modal() {
+            Some((pid, _)) if self.is_inline_form_expecting(pid) => {
                 self.overlays.close_menus();
                 self.overlays.close_settings();
                 self.overlays.palette_open = false;
@@ -595,51 +585,43 @@ impl WindowShell {
                 self.app.set_sidebar_mode(SidebarMode::Browse);
                 self.catalog_ui.browse_page = BrowsePage::InlineForm;
                 self.catalog_ui.browse_page_gen = self.catalog().dir_generation();
-                let focus_field = self
-                    .catalog_ui
+                self.catalog_ui
                     .inline_form
                     .as_mut()
-                    .and_then(|f| f.focus_field.take());
-                let modal_ref = self.app.plugins().active_modal();
-                let mut focus_input = self.text_inputs.sync_plugin_modal(modal_ref);
-                if let Some(field_id) = focus_field {
-                    let visible = self.app.plugins().active_modal().is_some_and(|(p, md)| {
-                        let auth_val = super::plugin_ui::webdav_modal_auth_value(
-                            p,
-                            md,
-                            &self.text_inputs.form_fields,
-                        );
-                        super::plugin_ui::is_webdav_field_visible(p, &md.id, &field_id, &auth_val)
-                    });
-                    let target_key = format!("modal:{pid}:{modal_id}:{field_id}");
-                    if visible && self.text_inputs.form_fields.contains_key(&target_key) {
-                        self.text_inputs.active_form_key = Some(target_key);
-                        focus_input = true;
-                    }
-                }
-                let current_modal_input = self
-                    .text_inputs
-                    .active_form_key
-                    .as_deref()
-                    .is_some_and(|key| key.starts_with("modal:"))
-                    && self.text_inputs.form_focus.is_focused(window);
-                if focus_input {
-                    self.text_inputs.form_focus.focus(window);
-                } else if !current_modal_input {
-                    self.focus.focus(window);
-                }
-                return;
+                    .and_then(|f| f.focus_field.take())
             }
-            self.overlays.close_all();
-        }
+            Some(_) => {
+                self.overlays.close_all();
+                None
+            }
+            None => None,
+        };
         let modal = self.app.plugins().active_modal();
-        let focus_input = self.text_inputs.sync_plugin_modal(modal);
-        let current_modal_input = modal.is_some()
-            && self
-                .text_inputs
-                .active_form_key
-                .as_deref()
-                .is_some_and(|key| key.starts_with("modal:"))
+        let mut focus_input = self.text_inputs.sync_plugin_modal(modal);
+        // Plugin discovery can refresh an empty modal slot while another field is active.
+        // Drop stale fields above and let reconcile_input_focus handle dismissal.
+        let Some((pid, modal)) = modal else {
+            return;
+        };
+        if let Some(field_id) = focus_field {
+            let auth = super::plugin_ui::webdav_modal_auth_value(
+                pid,
+                modal,
+                &self.text_inputs.form_fields,
+            );
+            let key = format!("modal:{pid}:{}:{field_id}", modal.id);
+            if super::plugin_ui::is_webdav_field_visible(pid, &modal.id, &field_id, &auth)
+                && self.text_inputs.form_fields.contains_key(&key)
+            {
+                self.text_inputs.active_form_key = Some(key);
+                focus_input = true;
+            }
+        }
+        let current_modal_input = self
+            .text_inputs
+            .active_form_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("modal:"))
             && self.text_inputs.form_focus.is_focused(window);
         if focus_input {
             self.text_inputs.form_focus.focus(window);

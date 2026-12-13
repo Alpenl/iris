@@ -7,8 +7,8 @@
 use std::fmt;
 use std::time::Instant;
 
+use iris_api::UiThemeSpec;
 use iris_api::v2::ErrorCode;
-use iris_api::{DockMode, TitlebarMode, UiThemeSpec};
 use iris_core::backup::{BackupError, BackupSelection};
 use iris_core::catalog::SidebarMode;
 use iris_core::player::Command;
@@ -46,10 +46,8 @@ impl std::error::Error for ThemeSelectError {}
 pub struct EffectiveShellConfig {
     pub frame: WindowFrame,
     pub dock_style: DockStyle,
-    pub titlebar: TitlebarMode,
-    pub dock: DockMode,
+    pub directory_open: bool,
     pub hide_dividers: bool,
-    pub viewport_drag_window: bool,
     pub fit_window_to_video: bool,
     /// Floating dock max width: `Some(0.0)` = full-width, `Some(420.0..=1600.0)` = custom cap, `None` = default.
     pub floating_dock_max_width: Option<f32>,
@@ -64,17 +62,8 @@ impl EffectiveShellConfig {
         Self {
             frame,
             dock_style,
-            titlebar: if frameless {
-                TitlebarMode::Hidden
-            } else {
-                TitlebarMode::Docked
-            },
-            dock: match dock_style {
-                DockStyle::Floating => DockMode::FloatingAutoHide,
-                DockStyle::Standard | DockStyle::DualRow => DockMode::BottomHover,
-            },
+            directory_open: false,
             hide_dividers: frameless,
-            viewport_drag_window: frameless,
             fit_window_to_video: false,
             floating_dock_max_width: None,
             dock_margin: None,
@@ -94,6 +83,7 @@ impl EffectiveShellConfig {
         shell: Option<&iris_api::UiShellSpec>,
     ) -> Self {
         let mut cfg = Self::preset(settings.window_frame, settings.dock_style);
+        cfg.directory_open = settings.directory_open;
         cfg.fit_window_to_video = settings.fit_window_to_video == FitWindowToVideoPreference::On;
         if let Some(shell) = shell {
             if let Some(hide_dividers) = shell.hide_dividers {
@@ -115,24 +105,6 @@ impl EffectiveShellConfig {
                 .map(|v| v.clamp(0.0, 48.0));
         }
         cfg
-    }
-
-    /// Sidebar view entries move into the sidebar when the titlebar that normally holds them is hidden.
-    pub const fn shows_sidebar_entries(&self) -> bool {
-        matches!(self.titlebar, TitlebarMode::Hidden)
-    }
-
-    /// Returns `true` when the playback dock should keep its 2-row (`DualRow`) layout while visible.
-    pub const fn dock_is_dual_row(&self) -> bool {
-        matches!(self.dock_style, DockStyle::DualRow)
-    }
-
-    /// Returns `true` when the bottom playback/status dock reveals on hover as a zero-height overlay.
-    pub const fn dock_is_hover_overlay(&self) -> bool {
-        matches!(
-            self.dock,
-            DockMode::BottomHover | DockMode::FloatingAutoHide
-        )
     }
 }
 

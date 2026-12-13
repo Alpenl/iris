@@ -337,6 +337,33 @@ pub(in crate::ui) fn modal_shell(
         .into_any_element()
 }
 
+/// Both the app and context menus consume clicks inside the scrollable panel.
+/// Only their outer scrims dismiss a menu.
+pub(in crate::ui) fn menu_panel(
+    id: &'static str,
+    width: f32,
+    max_height: f32,
+    scroll: &ScrollHandle,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .absolute()
+        .w(px(width))
+        .max_h(px(max_height))
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        .p(px(4.))
+        .flex()
+        .flex_col()
+        .rounded(t.radius_md)
+        .bg(t.panel)
+        .border_1()
+        .border_color(t.line_strong)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+}
+
 pub(in crate::ui) fn menu_row(
     id: impl Into<ElementId>,
     glyph: Option<Icon>,

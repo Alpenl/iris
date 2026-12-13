@@ -51,7 +51,7 @@ impl WindowShell {
             self.step_timed_overlay_frame(cx);
         }
         if changes.loaded_or_reconfigured || changes.other_session_changed {
-            self.schedule_sync_window_fit(cx);
+            self.schedule_sync_window_fit(false, cx);
         }
         if changes.loaded_or_reconfigured
             || changes.buffering_changed
@@ -79,7 +79,7 @@ impl WindowShell {
                 stats_refreshed = true;
                 tick_dirty = true;
             }
-            if self.chrome_shown() || changes.media_kind == Some(Kind::Audio) {
+            if self.dock_is_visible() || changes.media_kind == Some(Kind::Audio) {
                 let sec = t.max(0.).floor() as i64;
                 let bar_px = if report.duration > 0. {
                     let logical_w = self
@@ -124,7 +124,7 @@ impl WindowShell {
             tick_dirty = true;
         }
         if report.cache_duration_changed
-            && self.chrome_shown()
+            && self.dock_is_visible()
             && !report.paused
             && report.duration > 0.
         {
@@ -194,7 +194,7 @@ impl WindowShell {
             &changes,
             tick_dirty,
             stats_refreshed,
-            self.chrome_shown(),
+            self.dock_is_visible(),
             self.overlays.settings_open,
             self.overlays.popover.is_some(),
         ) {
@@ -498,7 +498,7 @@ impl WindowShell {
                 let _ = this.update(cx, |this, cx| {
                     let changed = this.catalog_ui.thumbs.finish(batch_gen, path, decoded);
                     this.pump_thumbnail_queue(cx);
-                    if changed && this.chrome_shown() && this.settings().photo_filmstrip {
+                    if changed && this.dock_is_visible() && this.settings().photo_filmstrip {
                         this.notify_ui(cx);
                     }
                 });

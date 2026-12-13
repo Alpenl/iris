@@ -14,7 +14,6 @@ use gpui::{
     div, prelude::FluentBuilder, px,
 };
 use iris_core::library::Kind;
-use iris_core::settings::DockStyle;
 
 pub(in crate::ui) use dock::{DockOverflowControl, DockSlotOccupancy, DockVisibility};
 #[cfg(test)]
@@ -48,10 +47,6 @@ pub(super) fn anchor_wrap(
 /// so left/right edges align vertically to the pixel across macOS and Windows.
 pub(super) const fn dock_row_pad_x(compact: bool) -> f32 {
     if compact { 8. } else { 10. }
-}
-
-pub(super) fn dock_uses_floating_timeline(style: DockStyle, dock_floating: bool) -> bool {
-    dock_floating || style == DockStyle::Floating
 }
 
 // The container and its non-shrinking ruler must reserve the same height.
@@ -92,51 +87,17 @@ impl WindowShell {
         }
     }
 
-    /// Dock is hidden when no media is loaded (empty state) OR `DockMode::Hidden` is active.
-    pub(in crate::ui) fn dock_is_visible(&self) -> bool {
-        self.shell_presentation().dock_visible
-    }
-
-    /// Floating / bottom-hover dock overlay is active during fullscreen or `FloatingAutoHide` / `BottomHover`.
-    pub(in crate::ui) fn floating_dock_active(&self) -> bool {
-        self.shell_presentation().dock_floating
-    }
-
     pub(in crate::ui) fn effective_dock_height(&self, t: ThemeTokens) -> f32 {
-        let pres = self.shell_presentation();
-        if !pres.dock_visible {
-            return 0.;
-        }
-        let Some(kind) = self.playback_view().kind() else {
-            return 0.;
-        };
         let base = f32::from(t.dock_h);
-        let has_timeline = matches!(kind, Kind::Video | Kind::Audio);
-        if !has_timeline {
-            return base;
-        }
-        let shell = self.effective_shell_config();
-        let style = shell.dock_style;
-        if dock_uses_floating_timeline(style, pres.dock_floating) {
-            base + floating_timeline_height(t.ui_scale)
-        } else if shell.dock_is_dual_row() {
-            base + 18.
-        } else {
-            base
+        match self.playback_view().kind() {
+            Some(Kind::Video | Kind::Audio) => base + floating_timeline_height(t.ui_scale),
+            Some(Kind::Photo) => base,
+            None => 0.,
         }
     }
 
     pub(in crate::ui) fn dock_available_width(&self, window: &Window) -> f32 {
-        let pres = self.shell_presentation();
-        let vw = f32::from(window.viewport_size().width);
-        super::chrome::compute_dock_available_width(
-            vw,
-            self.is_fullscreen(),
-            self.docked_sidebar_open(),
-            self.effective_sidebar_width_for(vw, self.sidebar_floats()),
-            pres.dock_floating,
-            pres.floating_dock,
-        )
+        self.dock_width_for(f32::from(window.viewport_size().width))
     }
 
     pub(in crate::ui) fn dock_slot_occupancy(&self) -> DockSlotOccupancy {
@@ -152,7 +113,6 @@ impl WindowShell {
             toolbar_buttons: self.visible_toolbar_buttons().len(),
             status_badges: self.visible_status_badges().len(),
             has_stream_variant,
-            has_dock_sidebar_toggle: self.windowed_titlebar_hidden(),
         }
     }
 
@@ -179,21 +139,16 @@ impl WindowShell {
 
 pub(in crate::ui) fn render_dock(
     model: &Entity<WindowShell>,
-    floating: bool,
+    kind: Kind,
     window: &Window,
     cx: &App,
 ) -> impl IntoElement + use<> {
     let m = model.read(cx);
     let t = ThemeTokens::of(cx);
-    let kind = m.playback_view().kind().unwrap_or(Kind::Video);
-    let shell = m.effective_shell_config();
-    let style = shell.dock_style;
     let vis = m.dock_visibility_for_kind(kind, window);
     let pres = m.shell_presentation();
     let has_timeline = matches!(kind, Kind::Video | Kind::Audio);
-    let capsule = floating && pres.floating_dock.capsule;
-    let use_floating_timeline = dock_uses_floating_timeline(style, floating);
-    let show_seam_timeline = has_timeline && !use_floating_timeline && style == DockStyle::Standard;
+    let capsule = pres.floating_dock.capsule;
     let total_h = m.effective_dock_height(t);
     let pad_x = dock_row_pad_x(vis.compact);
     let gap_x = if vis.compact { 2. } else { 4. };
@@ -201,7 +156,7 @@ pub(in crate::ui) fn render_dock(
     let dock_slot = m.chrome.probes.dock_bounds.clone();
 
     let controls_children =
-        dock::render_dock_controls_row(model, kind, style, vis, hide_dividers, window, cx);
+        dock::render_dock_controls_row(model, kind, vis, hide_dividers, window, cx);
     let controls_row = div()
         .id("dock-row-controls")
         .w_full()
@@ -214,32 +169,8 @@ pub(in crate::ui) fn render_dock(
         .gap(px(gap_x))
         .children(controls_children);
 
-    let top_timeline_row = if !has_timeline {
-        None
-    } else if use_floating_timeline {
-        Some(dock::render_floating_timeline_row(
-            model,
-            vis.compact,
-            t,
-            cx,
-        ))
-    } else if shell.dock_is_dual_row() {
-        Some(
-            div()
-                .id("dock-row-timeline")
-                .w_full()
-                .h(px(18.))
-                .px(px(pad_x))
-                .flex()
-                .items_center()
-                .child(timeline::render_timeline_inline(model, false, t, cx))
-                .into_any_element(),
-        )
-    } else {
-        None
-    };
-
-    let seam_timeline = show_seam_timeline.then(|| timeline::render_timeline(model, false, t, cx));
+    let top_timeline_row =
+        has_timeline.then(|| dock::render_floating_timeline_row(model, vis.compact, t, cx));
     let floating_bg = if t.dock_bg.a < 0.99 {
         t.dock_bg
     } else {
@@ -254,21 +185,15 @@ pub(in crate::ui) fn render_dock(
         .flex()
         .flex_col()
         .justify_center()
-        .when(capsule, |d| {
-            d.rounded(t.radius_lg)
-                .bg(floating_bg)
-                .when(!hide_dividers, |d| d.border_1().border_color(t.line_strong))
-        })
-        .when(floating && !capsule, |d| {
-            d.bg(floating_bg)
-                .border_t_1()
-                .border_color(if hide_dividers { t.line } else { t.line_strong })
-        })
-        .when(!floating, |d| {
-            d.bg(t.dock_bg)
-                .when(!show_seam_timeline && !hide_dividers, |d| {
-                    d.border_t_1().border_color(t.line)
-                })
+        .bg(floating_bg)
+        .when(capsule, |d| d.rounded(t.radius_lg))
+        .when(!hide_dividers, |d| {
+            let d = d.border_color(t.line_strong);
+            if capsule {
+                d.border_1()
+            } else {
+                d.border_t_1()
+            }
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
@@ -279,7 +204,6 @@ pub(in crate::ui) fn render_dock(
         )
         .children(top_timeline_row)
         .child(controls_row)
-        .children(seam_timeline)
 }
 
 pub(super) fn render_volume(
@@ -432,9 +356,8 @@ pub(super) fn render_volume(
 
 #[cfg(test)]
 mod tests {
-    use iris_core::settings::DockStyle;
 
-    use super::{dock_row_pad_x, dock_uses_floating_timeline};
+    use super::dock_row_pad_x;
 
     #[test]
     fn floating_timeline_reserves_its_scaled_height_above_the_controls() {
@@ -450,19 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn hover_overlay_av_docks_unify_on_integrated_floating_timeline_and_symmetric_padding() {
-        // Docked (non-floating) Standard and DualRow keep seam / flat inline timelines.
-        assert!(!dock_uses_floating_timeline(DockStyle::Standard, false,));
-        assert!(!dock_uses_floating_timeline(DockStyle::DualRow, false,));
-        // All hover-overlay AV docks (Standard, DualRow, Floating) enclose their
-        // timeline inside the 2-row hover dock box so there is zero seam-overhang hazard.
-        for style in [DockStyle::Standard, DockStyle::DualRow, DockStyle::Floating] {
-            assert!(
-                dock_uses_floating_timeline(style, true),
-                "expected integrated floating timeline for hover {style:?}"
-            );
-        }
-        assert!(dock_uses_floating_timeline(DockStyle::Floating, false,));
+    fn timeline_and_controls_share_row_padding() {
         assert_eq!(dock_row_pad_x(true), 8.0);
         assert_eq!(dock_row_pad_x(false), 10.0);
     }

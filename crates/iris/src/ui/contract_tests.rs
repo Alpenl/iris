@@ -1431,21 +1431,18 @@ fn app_menu_state_is_mutually_exclusive_with_menus_and_modals_and_dismisses_on_e
     let mut overlay = OverlayState::default();
     let mut buffers = TextInputBuffers::default();
 
-    overlay.open_app_menu(true);
+    overlay.open_app_menu();
     assert!(overlay.app_menu.is_some());
-    assert!(overlay.is_app_menu_from_sidebar());
     assert!(overlay.has_menu_or_modal());
 
     // Opening a popover closes AppMenu automatically.
     overlay.toggle_popover(PopoverKind::Speed);
     assert!(overlay.app_menu.is_none());
-    assert!(!overlay.is_app_menu_from_sidebar());
     assert_eq!(overlay.popover, Some(PopoverKind::Speed));
 
-    // Re-opening AppMenu closes popover and resets sidebar anchor flag.
-    overlay.open_app_menu(false);
+    // Re-opening AppMenu closes the popover.
+    overlay.open_app_menu();
     assert!(overlay.app_menu.is_some());
-    assert!(!overlay.is_app_menu_from_sidebar());
     assert_eq!(overlay.popover, None);
 
     // Context menu supersedes AppMenu cleanly.
@@ -1457,27 +1454,27 @@ fn app_menu_state_is_mutually_exclusive_with_menus_and_modals_and_dismisses_on_e
     assert!(overlay.context_menu.is_some());
 
     // Opening palette or settings closes AppMenu via close_all().
-    overlay.open_app_menu(true);
+    overlay.open_app_menu();
     assert!(overlay.toggle_palette());
     assert!(overlay.app_menu.is_none());
-    overlay.open_app_menu(true);
+    overlay.open_app_menu();
     overlay.open_settings(Some(SettingsTab::General));
     assert!(overlay.app_menu.is_none());
 
     // Opening AppMenu while Settings or a Dialog is open closes those modals symmetrically.
-    overlay.open_app_menu(false);
+    overlay.open_app_menu();
     assert!(overlay.app_menu.is_some());
     assert!(!overlay.settings_open);
     overlay.open_dialog(BuiltinDialog::OpenUrl);
     assert!(overlay.app_menu.is_none());
     assert!(overlay.dialog.is_some());
-    overlay.open_app_menu(true);
+    overlay.open_app_menu();
     assert!(overlay.app_menu.is_some());
     assert!(overlay.dialog.is_none());
     overlay.close_app_menu();
 
     // Esc peels AppMenu before Popover/MediaInfo and after ContextMenu.
-    overlay.open_app_menu(true);
+    overlay.open_app_menu();
     overlay.info_open = true;
     assert_eq!(
         overlay.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false),
@@ -1567,7 +1564,6 @@ fn dock_slot_reclamation_popover_clamping_and_sidebar_nav_firewall_hold_under_sc
         toolbar_buttons: 0,
         status_badges: 0,
         has_stream_variant: false,
-        has_dock_sidebar_toggle: false,
     };
     let one_tb_slots = DockSlotOccupancy {
         toolbar_buttons: 1,
@@ -1819,7 +1815,7 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
 
     // PopoverKind::Presets is mutually exclusive with AppMenu/Settings/ContextMenu and
     // dismisses on Escape cleanly.
-    ov.open_app_menu(false);
+    ov.open_app_menu();
     assert!(ov.app_menu.is_some());
     ov.toggle_popover(PopoverKind::Presets);
     assert_eq!(ov.popover, Some(PopoverKind::Presets));

@@ -62,7 +62,7 @@ Iris is a desktop media player for macOS and Windows. Playback is handled by [li
 
 ### Customization
 
-- In **Settings → Appearance → Theme & Fonts**, pair a **Standard** or **Frameless** window with **Bottom Bar**, **Floating**, or **Dual Row** controls. In Frameless mode, drag the picture to move the window and move the pointer to the top edge to reveal window controls.
+- In **Settings → Appearance → Theme & Fonts**, pair a **Standard** or **Frameless** window with **Bottom Bar**, **Floating**, or **Dual Row** controls. Use the button next to the workspace picker to toggle **Frameless**. The full top bar stays visible on the home screen and when the sidebar is docked. During playback, move the pointer to the top edge to reveal it or drag the picture to move the window. Closing the docked sidebar fits the window to the video once.
 - On macOS the blue button beside the three native window controls toggles always on top in both modes. Hover over the group to reveal the symbols. A dark inner ring marks a pinned window.
 - Choose a light or dark palette, custom fonts, and a UI size (**Small**, **Standard**, **Large**, or **Extra large**). Theme packages can also supply validated SVG icons.
 - **Bilingual UI (`简体中文` / `English`).** Follow OS locale or live-switch in Settings across UI chrome, settings, and native menus.
