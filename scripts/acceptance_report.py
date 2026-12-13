@@ -183,11 +183,9 @@ def _verify(target: Path, meta: dict, raw) -> dict:
     if kind == "photo-detail":
         observed = raw["observations"]
         DETAIL["verify_observations"](observed)
-        times = {backend: {key: observed[backend][key] for key in ("ack_ms", "ready_upper_ms", "visible_upper_ms")}
-                 for backend in ("mpv", "native")}
+        times = {key: observed[key] for key in ("ack_ms", "ready_upper_ms", "visible_upper_ms")}
         return {"summary": f'Centered 1:1 single-pixel detail verified. First matching capture within '
-                           f'{times["mpv"]["visible_upper_ms"]:.1f} ms on mpv and '
-                           f'{times["native"]["visible_upper_ms"]:.1f} ms on native.',
+                           f'{times["visible_upper_ms"]:.1f} ms.',
                 "observations": times}
     if kind == "photo-matrix":
         measured = PHOTO_MATRIX["verify_observations"](raw["observations"], meta["platform"])
@@ -203,7 +201,7 @@ def _verify(target: Path, meta: dict, raw) -> dict:
         observed = raw["observations"]
         PIPELINE["verify_observations"](observed, meta["platform"])
         return {"summary": "Native photos, screen samples, side-by-side comparison, hold to inspect, 100 queued keys, "
-                           "private mode, replacement, disconnection and mpv round trip verified.",
+                           "private mode, replacement and disconnection verified.",
                 "observations": observed}
     if kind == "photo-culling":
         observed = raw["observations"]

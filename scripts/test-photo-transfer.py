@@ -245,7 +245,7 @@ def main():
         executable = watch(binary)
         fixtures = {key: watch(path) for key, path in inputs.items()}
         with (receiver(root, nonce, oriented, args.allow_desktop) as board,
-              UI["IrisHarnessSession"](binary, timeout=20, profile=profile, native_photos=True) as session):
+              UI["IrisHarnessSession"](binary, timeout=20, profile=profile) as session):
             data = exercise(session, board, root, inputs, args.release)
         data["originals_unchanged"] = (set(album.iterdir()) == {p for p in inputs.values() if p.parent == album}
                                        and all(file_sha256(p) == fixtures[k] for k, p in inputs.items() if p.parent == album))

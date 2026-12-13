@@ -82,7 +82,8 @@ class IrisPluginCliTests(unittest.TestCase):
             if template == "theme":
                 self.assertIsNone(manifest["entry"])
                 self.assertNotIn("chrome", manifest)
-                self.assertEqual(manifest["theme"]["preferred_chrome_style"], "floating")
+                self.assertNotIn("density", manifest["theme"])
+                self.assertNotIn("preferred_chrome_style", manifest["theme"])
                 self.assertEqual(manifest["theme"]["danger"], "#F87171")
                 self.assertFalse((proj / "Cargo.toml").exists())
             else:
@@ -94,6 +95,11 @@ class IrisPluginCliTests(unittest.TestCase):
                 lib_rs = (proj / "src/lib.rs").read_text(encoding="utf-8")
                 self.assertIn("MockHost", lib_rs)
                 self.assertIn("export_typed_plugin!", lib_rs)
+                self.assertNotIn("HostCommand::SetStatus ", lib_rs)
+                if template == "basic":
+                    self.assertIn("HostCommand::SetStatuses", lib_rs)
+                else:
+                    self.assertIn("SourceErrorKind::NotFound", lib_rs)
                 # Supply a valid minimal Wasm module for --no-build packaging.
                 (proj / "plugin.wasm").write_bytes(iris_plugin.WASM_MAGIC + b"\x00")
 
@@ -330,7 +336,13 @@ class IrisPluginCliTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "presets"):
             iris_plugin.validate_manifest(legacy_plural)
 
-        for bad_api in (None, "", "1", "01.0.0", "0.0.1-alpha"):
+        retired_chrome = {**preset_only, "chrome": {"titlebar": "hidden"}}
+        with self.assertRaises(ValueError) as ctx:
+            iris_plugin.validate_manifest(retired_chrome)
+        self.assertIn("chrome", str(ctx.exception))
+        self.assertNotIn("preferred_chrome_style", str(ctx.exception))
+
+        for bad_api in (None, "", "1", "01.0.0", "0.0.2-alpha"):
             invalid = {**preset_only, "api_version": bad_api}
             if bad_api is None:
                 invalid.pop("api_version")

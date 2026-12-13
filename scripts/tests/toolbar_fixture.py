@@ -26,7 +26,7 @@ def build_toolbar_fixture(directory: Path) -> Path:
         "id": PLUGIN_ID,
         "name": "Toolbar action probe",
         "version": "0.1.0",
-        "api_version": "0.0.1",
+        "api_version": "0.0.2",
         "protocol": 2,
         "abi": 2,
         "entry": "plugin.wasm",

@@ -54,18 +54,21 @@ class Workload(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "fixture link"):
                 bench.album(root, "jpg", False, create=False, directory_size=24)
 
-    def test_backend_override_and_platform_default_ignore_inherited_flags(self):
+    def test_harness_strips_stale_env_vars_without_injecting_native_flag(self):
         profile = tempfile.TemporaryDirectory()
         self.enterContext(profile)
-        with patch.dict(os.environ, {"IRIS_NATIVE_PHOTOS": "stale"}), patch.object(
+        with patch.dict(os.environ, {"IRIS_LOG": "stale", "IRIS_EVENTS_LOG": "stale",
+                                     "IRIS_KEYMAP": "stale"}), patch.object(
                 bench.subprocess, "Popen", side_effect=RuntimeError("probe")) as popen:
             for reusable in (profile, None):
-                for enabled, expected in ((False, "0"), (True, "1"), (None, None)):
-                    with self.assertRaisesRegex(RuntimeError, "probe"):
-                        bench.UI["IrisHarnessSession"](Path("iris"), profile=reusable, native_photos=enabled)
-                    env = popen.call_args.kwargs["env"]
-                    self.assertEqual(env.get("IRIS_NATIVE_PHOTOS"), expected)
-                    self.assertEqual(os.environ["IRIS_NATIVE_PHOTOS"], "stale")
+                with self.assertRaisesRegex(RuntimeError, "probe"):
+                    bench.UI["IrisHarnessSession"](Path("iris"), profile=reusable)
+                env = popen.call_args.kwargs["env"]
+                self.assertNotIn("IRIS_NATIVE_PHOTOS", env)
+                self.assertNotIn("IRIS_LOG", env)
+                self.assertNotIn("IRIS_EVENTS_LOG", env)
+                self.assertNotIn("IRIS_KEYMAP", env)
+                self.assertEqual(os.environ["IRIS_LOG"], "stale")
 
     def test_windows_requires_explicit_on_screen_capture_before_launch(self):
         with patch.object(bench, "os", Mock(name="Windows")) as windows, patch.object(bench, "capture") as capture:
@@ -107,11 +110,10 @@ class Clock:
 
 class FakeWindow:
     """Script the private devtools stream and one stale frame per transition."""
-    def __init__(self, binary, *, profile, timeout, native_photos, fault=None, directory_size=None):
+    def __init__(self, binary, *, profile, timeout, fault=None, directory_size=None):
         self.private_dir = Path(profile.name)
         self.queue = []
         self.fault = fault
-        self.native = native_photos
         self.timeout = timeout
         self.path_timeouts = []
         self.top = fault == "already_pinned"
@@ -172,16 +174,19 @@ class FakeWindow:
         elif command == "interaction":
             self.probes += 1
             self.pending = self.probes < 3
-            state = {"media_ready": not self.pending}
-            if self.fault != "legacy":
-                state.update(photo_target_index=0 if self.fault == "wrong_target" else self.current,
-                             photo_ready_index=None if self.pending else self.current, photo_cache_hits=2)
-            if self.native and self.fault != "legacy":
-                w = self.cards[self.current]["width"]
-                state.update(photo_native=self.fault != "fallback", photo_upgrading=self.probes < 4,
-                             photo_stage="fallback" if self.fault == "fallback" else "fit",
-                             photo_source_size=[w, self.height], photo_output_size=[w // 2, self.height // 2],
-                             photo_committed_index=self.current)
+            w = self.cards[self.current]["width"]
+            state = {
+                "media_ready": not self.pending,
+                "photo_target_index": 0 if self.fault == "wrong_target" else self.current,
+                "photo_ready_index": None if self.pending else self.current,
+                "photo_committed_index": self.current,
+                "photo_cache_hits": 2,
+                "photo_native": self.fault != "fallback",
+                "photo_upgrading": self.probes < 4,
+                "photo_stage": "fallback" if self.fault == "fallback" else "fit",
+                "photo_source_size": [w, self.height],
+                "photo_output_size": [w // 2, self.height // 2],
+            }
             line = "interaction " + json.dumps(state)
         elif command == "window-visibility":
             line = "window-visibility " + ("occluded" if self.fault == "stale" else "private control detail")
@@ -192,12 +197,11 @@ class FakeWindow:
         elif command == "state":
             width = self.cards[self.current]["width"]
             line = (f"state video=({width}, {self.height}) video_rect=Some([0, 0, 120, 90]) "
-                    f"dock=None renders={self.probes} win=(120,90)")
+                    f"dock=None renders={self.probes} win=(120,90) capture=own-window")
             self.visibility_checks += 1
             hidden = ((self.fault == "initially_hidden" and self.visibility_checks == 1)
                       or (self.fault == "window_lost" and hasattr(self, "folder")))
-            if self.fault != "old_window":
-                line += " visibility=" + ("occluded" if hidden else "visible")
+            line += " visibility=" + ("occluded" if hidden else "visible")
         else:
             line = command + " ok"
         self.queue.append((bench.time.perf_counter(), bench.PREFIX + line))
@@ -218,7 +222,7 @@ class FakeWindow:
         return True
 
     def get_prop(self, prop):
-        if self.native and self.fault not in ("fallback", "legacy"):
+        if self.fault != "fallback":
             raise AssertionError("native photo has no mpv entry")
         if self.frames < 2 or self.pending:
             raise AssertionError("mpv queried before ready and correct pixels")
@@ -268,10 +272,10 @@ class Receipts(unittest.TestCase):
                 patch.object(bench, "decode_snapshot", frame), patch.dict(bench.UI, IrisHarnessSession=session)):
             self.enterContext(mock)
 
-    def capture(self, label, *, failed=False, native=False):
+    def capture(self, label, *, failed=False):
         workload = ["--directory-size", str(self.directory_size)] if self.directory_size else ["--smoke"]
         status = bench.main(["bench", label, "--bin", str(self.binary), "--results-dir", str(self.folder),
-                             *workload, "--allow-desktop-capture", *(["--native"] if native else [])])
+                             *workload, "--allow-desktop-capture"])
         self.assertEqual(status, 1 if failed else 0)
         self.assertTrue((self.folder / f"{label}.md").is_file())
         return json.loads((self.folder / f"{label}.json").read_text(encoding="utf-8"))
@@ -333,9 +337,6 @@ class Receipts(unittest.TestCase):
         damaged["receipt_sha256"] = bench.perf.receipt_digest(damaged)
         with self.assertRaisesRegex(ValueError, "visibility"):
             bench.verify(damaged)
-        self.fault = "old_window"
-        old = self.capture("old")
-        self.assertEqual(bench.compare(old, before)["reason"], "different window visibility policy")
         self.fault = "window_lost"
         lost = self.capture("interrupted", failed=True)
         for sample in lost["samples"]:
@@ -356,10 +357,9 @@ class Receipts(unittest.TestCase):
                 self.assertEqual(window.pin_keys, [] if fault == "missing_top" else ["t"])
 
     def test_failed_pixel_check_records_bounded_diagnostic_only_and_preserves_timeout(self):
-        for native, fault in ((False, "stale"), (True, "stale"), (False, "stale_no_path")):
+        for fault in ("stale", "stale_no_path"):
             self.fault = fault
-            label = f"{fault}-{native}"
-            data = self.capture(label, native=native, failed=True)
+            data = self.capture(fault, failed=True)
             self.assertNotIn("private control detail", json.dumps(data))
             self.assertNotIn(str(self.folder), json.dumps(data))
             self.assertFalse(data["metrics"])
@@ -369,45 +369,35 @@ class Receipts(unittest.TestCase):
                 self.assertNotIn("path_match", row)
                 self.assertNotIn("path_ms", row)
                 self.assertEqual(row["visibility_after_failure"], "occluded" if fault == "stale" else None)
-                self.assertIs(row["path_match_after_failure"], True if fault == "stale" else None)
+                self.assertIs(row["path_match_after_failure"], True)
                 self.assertEqual(window.path_timeouts, [1.0])
                 self.assertEqual(window.timeout, bench.TIMEOUT)
-            report = (self.folder / f"{label}.md").read_text(encoding="utf-8")
+            report = (self.folder / f"{fault}.md").read_text(encoding="utf-8")
             self.assertIn("video=[1200, 900]", report)
-            self.assertIn(f"renders(first ready → last)=3 → {8 if native else 7}", report)
+            self.assertIn("renders(first ready → last)=3 → 8", report)
             self.assertIn("renders(first ready → last)=3 → 5", report)
             self.assertIn("captures=5, size=[120, 90] → [120, 90]", report)
 
-    def test_snapshot_backend_is_bound_to_receipts_and_comparisons(self):
-        old = self.capture("legacy")
-        updated = copy.deepcopy(old)
+    def test_snapshot_backend_and_window_policy_are_strictly_verified(self):
+        current = self.capture("current")
+        updated = copy.deepcopy(current)
         for sample in updated["samples"]:
             sample["capture"] = "own-window-sck"
         bench.record_capture(updated)
         self.assertEqual(updated["capture"], "own-window-sck")
         updated["receipt_sha256"] = bench.perf.receipt_digest(updated)
-        result = bench.compare(old, updated)
+        result = bench.compare(current, updated)
         self.assertEqual(result["reason"], "different host or capture mechanism")
         self.assertFalse(any("delta" in metric for metric in result["metrics"].values()))
         updated["samples"][0]["capture"] = "own-window"
         updated["receipt_sha256"] = bench.perf.receipt_digest(updated)
         with self.assertRaisesRegex(ValueError, "snapshot backend"):
             bench.verify(updated)
-
-    def test_legacy_receipts_remain_comparable_only_with_the_same_window_policy(self):
-        current = self.capture("current")
-        old = copy.deepcopy(current)
-        del old["window_policy"]
-        for sample in old["samples"]:
-            del sample["top_before"], sample["top_at_start"]
-        old["harness"]["sha256"]["bench_photo.py"] = "0" * 64
-        old["receipt_sha256"] = bench.perf.receipt_digest(old)
-        self.assertIn("delta", bench.compare(old, old)["metrics"]["jpg.burst.ack_ms"])
-        result = bench.compare(old, current)
-        self.assertEqual(result["window_policy"], ["focus-only", "focus-and-pin"])
-        self.assertEqual(result["reason"], "different window visibility policy")
-        self.assertFalse(any("delta" in pair for pair in result["metrics"].values()))
-        self.assertIn("focus-only", bench.markdown(old, current))
+        missing_policy = copy.deepcopy(current)
+        del missing_policy["window_policy"]
+        missing_policy["receipt_sha256"] = bench.perf.receipt_digest(missing_policy)
+        with self.assertRaisesRegex(ValueError, "window policy"):
+            bench.verify(missing_policy)
         for key in ("top_before", "top_at_start"):
             broken = copy.deepcopy(current)
             del broken["samples"][0][key]
@@ -415,40 +405,28 @@ class Receipts(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "window pin evidence"):
                 bench.verify(broken)
 
-    def test_legacy_has_no_fabricated_target_or_cache_result(self):
-        self.fault = "legacy"
-        data = self.capture("legacy")
-        for key in ("jpg.photo_cache_hits", "jpg.photo_cancelled", "jpg.burst.target_ms"):
-            self.assertIn("missing", data["metrics"][key])
-        self.assertIn("p90", data["metrics"]["jpg.burst.ready_ms"])
-
-    def test_waits_for_native_upgrade_and_never_labels_a_fit_frame_full_resolution(self):
-        before = self.capture("before")
-        after = self.capture("native", native=True)
-        self.assertTrue(after["native"])
-        self.assertTrue(all(window.native for window in self.windows[2:]))
-        result = bench.compare(before, after)
-        self.assertIn("jpg fit 1200×900 → 600×450", result["outputs"][1])
+    def test_waits_for_native_upgrade_and_accepts_explicit_mpv_fallback(self):
+        native = self.capture("native")
+        self.assertIn("jpg fit 1200×900 → 600×450", bench.quality(native))
+        self.assertLess(native["metrics"]["jpg.open.ready_ms"]["p50"],
+                        native["metrics"]["jpg.open.settled_ms"]["p50"])
+        self.fault = "fallback"
+        fallback = self.capture("fallback")
+        self.assertIn("jpg fallback 1200×900 → 1200×900", bench.quality(fallback))
+        result = bench.compare(fallback, native)
         self.assertIn("delta", result["metrics"]["jpg.burst.ack_ms"])
         self.assertNotIn("delta", result["metrics"]["jpg.burst.full_geometry_ms"])
-        self.assertLess(after["metrics"]["jpg.open.ready_ms"]["p50"], after["metrics"]["jpg.open.settled_ms"]["p50"])
-        self.fault = "fallback"
-        fallback = self.capture("fallback", native=True)
-        self.assertIn("jpg fallback 1200×900 → 1200×900", bench.quality(fallback))
-        for fault in ("legacy", "path"):
-            self.fault = fault
-            self.capture(f"native-{fault}", native=True, failed=True)
 
     def test_no_hidden_retry_or_partial_delta_on_failure(self):
         before = self.capture("before")
-        for fault in ("stale", "path", "key", "width", "wrong_target"):
+        for fault in ("stale", "path", "key", "wrong_target"):
             with self.subTest(fault=fault):
                 self.fault = fault
                 after = self.capture(fault, failed=True)
                 self.assertEqual(len(bench.failures(after)), 2)
                 self.assertEqual(len(after["samples"][0]["rows"][0]["frames"]), 5 if fault == "stale" else 2)
                 self.assertEqual(bench.compare(before, after)["reason"], "incomplete capture")
-        self.assertEqual(len(self.windows), 12)
+        self.assertEqual(len(self.windows), 10)
 
     def test_offline_comparison_validates_raw_frame_path_summary_and_comparability(self):
         before = self.capture("before")

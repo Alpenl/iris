@@ -86,12 +86,11 @@ WATCH_STATS_DIR_NAME = "watch-stats"
 WATCH_STATS_PLUGIN_ID = "example.watch-stats"
 
 WINDOW_FRAMES: tuple[str, ...] = ("standard", "frameless")
-DOCK_STYLES: tuple[str, ...] = ("standard", "floating", "dual_row")
+DOCK_STYLES: tuple[str, ...] = ("standard", "floating")
 WINDOW_LAYOUTS: tuple[tuple[str, str], ...] = tuple(
     (frame, dock) for frame in WINDOW_FRAMES for dock in DOCK_STYLES
 )
 TITLEBAR_MODES: frozenset[str] = frozenset({"docked", "overlay_hover", "hidden"})
-DOCK_MODES: frozenset[str] = frozenset({"floating_auto_hide", "bottom_hover"})
 
 MIN_TEXT_CONTRAST = 4.5
 MIN_DIM_TEXT_CONTRAST = 3.0
@@ -105,7 +104,6 @@ REQUIRED_UI_JSON_KEYS: tuple[str, ...] = (
     "window_frame",
     "dock_style",
     "directory_open",
-    "sidebar_tabs",
     "dock_visible",
     "chrome_visible",
     "consent_open",
@@ -120,11 +118,10 @@ REQUIRED_UI_JSON_KEYS: tuple[str, ...] = (
 REQUIRED_SHELL_KEYS: tuple[str, ...] = (
     "frameless",
     "titlebar_mode",
-    "titlebar_hidden",
     "titlebar_visible",
-    "dock_mode",
     "hide_dividers",
     "viewport_drag_window",
+    "fit_window_to_video",
     "effective_sidebar_width",
     "floating_dock_max_width",
     "dock_margin",
@@ -330,11 +327,7 @@ def normalize_rect(rect: Any) -> tuple[float, float, float, float] | None:
     if rect is None:
         return None
     if isinstance(rect, dict):
-        x = rect.get("x")
-        y = rect.get("y")
-        w = rect.get("w") if "w" in rect else rect.get("width")
-        h = rect.get("h") if "h" in rect else rect.get("height")
-        vals = (x, y, w, h)
+        vals = (rect.get("x"), rect.get("y"), rect.get("w"), rect.get("h"))
     elif isinstance(rect, (list, tuple)) and len(rect) == 4:
         vals = tuple(rect)
     else:
@@ -347,9 +340,7 @@ def normalize_rect(rect: Any) -> tuple[float, float, float, float] | None:
 def normalize_window_size(window: Any) -> tuple[float, float]:
     """Normalize a window size object to positive ``(w, h)`` floats."""
     if isinstance(window, dict):
-        w = window.get("w") if "w" in window else window.get("width")
-        h = window.get("h") if "h" in window else window.get("height")
-        vals = (w, h)
+        vals = (window.get("w"), window.get("h"))
     elif isinstance(window, (list, tuple)) and len(window) == 2:
         vals = tuple(window)
     else:
@@ -621,12 +612,10 @@ def validate_ui_snapshot(
     expect_borderless_line: bool = False,
     expected_frameless: bool | None = None,
     expected_titlebar_mode: str | None = None,
-    expect_titlebar_hidden: bool | None = None,
-    expected_dock_mode: str | None = None,
+    expect_titlebar_visible: bool | None = None,
     expect_hide_dividers: bool | None = None,
     expect_viewport_drag_window: bool | None = None,
     expected_dock_margin: float | None = None,
-    require_plugins_tab: bool = False,
     min_status_total: int | None = None,
     max_overlay_nodes: int | None = None,
     max_timed_cues: int | None = None,
@@ -691,11 +680,8 @@ def validate_ui_snapshot(
     if not _is_non_negative_int(snapshot["renders"]):
         errors.append(f"renders must be a non-negative int, got {snapshot['renders']!r}")
 
-    sidebar_tabs = snapshot["sidebar_tabs"]
-    if not isinstance(sidebar_tabs, list) or not all(isinstance(t, str) for t in sidebar_tabs):
-        errors.append(f"sidebar_tabs must be a list of strings, got {sidebar_tabs!r}")
-    elif require_plugins_tab and "browse" not in sidebar_tabs:
-        errors.append(f"expected 'browse' page (plugins live there) in sidebar_tabs, got {sidebar_tabs!r}")
+    if "sidebar_tabs" in snapshot:
+        errors.append("snapshot contains retired key: sidebar_tabs")
 
     if expect_empty_state:
         if expect_directory_open is None and snapshot["directory_open"] is not False:
@@ -713,37 +699,29 @@ def validate_ui_snapshot(
 
     # 1b. Shell layout probes (`ui_json.shell.*`)
     shell = snapshot["shell"]
-    titlebar_hidden = False
+    titlebar_visible = True
     if not isinstance(shell, dict):
         errors.append(f"shell must be a dict, got {type(shell).__name__}")
     else:
         missing_shell = [key for key in REQUIRED_SHELL_KEYS if key not in shell]
+        unexpected_shell = [key for key in shell if key not in REQUIRED_SHELL_KEYS]
         if missing_shell:
             errors.append(f"shell missing required keys: {', '.join(missing_shell)}")
-        else:
+        if unexpected_shell:
+            errors.append(f"shell has unexpected keys: {', '.join(sorted(unexpected_shell))}")
+        if not missing_shell:
             for bkey in (
                 "frameless",
-                "titlebar_hidden",
                 "titlebar_visible",
                 "hide_dividers",
                 "viewport_drag_window",
+                "fit_window_to_video",
             ):
                 if not isinstance(shell[bkey], bool):
                     errors.append(f"shell.{bkey} must be a bool, got {shell[bkey]!r}")
 
             if shell["titlebar_mode"] not in TITLEBAR_MODES:
                 errors.append(f"invalid shell.titlebar_mode={shell['titlebar_mode']!r}")
-            if shell["dock_mode"] not in DOCK_MODES:
-                errors.append(f"invalid shell.dock_mode={shell['dock_mode']!r}")
-            if (
-                isinstance(shell["titlebar_hidden"], bool)
-                and isinstance(shell["titlebar_visible"], bool)
-                and shell["titlebar_hidden"] == shell["titlebar_visible"]
-            ):
-                errors.append(
-                    f"shell.titlebar_hidden={shell['titlebar_hidden']!r} contradicts "
-                    f"shell.titlebar_visible={shell['titlebar_visible']!r}"
-                )
             if isinstance(shell["frameless"], bool) and window_frame in WINDOW_FRAMES:
                 if shell["frameless"] != (window_frame == "frameless"):
                     errors.append(
@@ -758,7 +736,7 @@ def validate_ui_snapshot(
                 if val is not None and (not _is_real_number(val) or float(val) < 0.0):
                     errors.append(f"shell.{opt_num} must be null or non-negative finite, got {val!r}")
 
-            titlebar_hidden = shell["titlebar_hidden"] is True
+            titlebar_visible = shell["titlebar_visible"] is True
 
             if expected_frameless is not None and shell["frameless"] is not expected_frameless:
                 errors.append(f"expected shell.frameless={expected_frameless!r}, got {shell['frameless']!r}")
@@ -766,13 +744,9 @@ def validate_ui_snapshot(
                 errors.append(
                     f"expected shell.titlebar_mode={expected_titlebar_mode!r}, got {shell['titlebar_mode']!r}"
                 )
-            if expect_titlebar_hidden is not None and shell["titlebar_hidden"] is not expect_titlebar_hidden:
+            if expect_titlebar_visible is not None and shell["titlebar_visible"] is not expect_titlebar_visible:
                 errors.append(
-                    f"expected shell.titlebar_hidden={expect_titlebar_hidden!r}, got {shell['titlebar_hidden']!r}"
-                )
-            if expected_dock_mode is not None and shell["dock_mode"] != expected_dock_mode:
-                errors.append(
-                    f"expected shell.dock_mode={expected_dock_mode!r}, got {shell['dock_mode']!r}"
+                    f"expected shell.titlebar_visible={expect_titlebar_visible!r}, got {shell['titlebar_visible']!r}"
                 )
             if expect_hide_dividers is not None and shell["hide_dividers"] is not expect_hide_dividers:
                 errors.append(
@@ -812,7 +786,7 @@ def validate_ui_snapshot(
         bar_h = snapshot.get("sizes", {}).get("titlebar_h") if isinstance(snapshot.get("sizes"), dict) else None
         for index, name in enumerate(controls):
             rect = bounds.get(name)
-            if titlebar_hidden:
+            if not titlebar_visible:
                 if rect is not None:
                     errors.append(f"bounds.{name} must be null when the titlebar is hidden")
                 continue
@@ -987,8 +961,7 @@ def validate_reset_appearance_recovery(
         expected_dock_style="standard",
         expected_frameless=False,
         expected_titlebar_mode="docked",
-        expect_titlebar_hidden=False,
-        expected_dock_mode="bottom_hover",
+        expect_titlebar_visible=True,
         expect_hide_dividers=False,
         expect_viewport_drag_window=False,
         max_overlay_nodes=0,
@@ -1470,12 +1443,12 @@ def discover_plugin_artifact(
 
 def expected_shell_contract(theme_id: str, window_frame: str, dock_style: str) -> dict[str, Any]:
     """Compute expected ``ui_json.shell.*`` probe values matching ``EffectiveShellConfig::resolve``."""
+    _ = dock_style
     frameless = window_frame == "frameless"
     contract: dict[str, Any] = {
         "frameless": frameless,
         "titlebar_mode": "overlay_hover" if frameless else "docked",
-        "titlebar_hidden": frameless,
-        "dock_mode": "floating_auto_hide" if dock_style == "floating" else "bottom_hover",
+        "titlebar_visible": not frameless,
         "hide_dividers": frameless,
         "viewport_drag_window": frameless,
         "dock_margin": None,
@@ -1505,7 +1478,6 @@ class IrisHarnessSession:
         timeout: float = 20.0,
         log_path: Path | None = None,
         profile: tempfile.TemporaryDirectory[str] | None = None,
-        native_photos: bool | None = False,
     ) -> None:
         # Path.name drops all parent directories. Reject that mistake before
         # launching Iris with a profile relative to the caller's checkout.
@@ -1553,19 +1525,12 @@ class IrisHarnessSession:
             )
             for stale_var in (
                 "IRIS_LOG",
-                "IRIS_PLUGINS",
                 "IRIS_KEYMAP",
                 "IRIS_PRESETS",
                 "IRIS_EVENTS_LOG",
                 "GPUI_DISABLE_DIRECT_COMPOSITION",
             ):
                 env.pop(stale_var, None)
-            # Baselines explicitly select the backend. None exercises the
-            # platform default without inheriting an override from the shell.
-            if native_photos is None:
-                env.pop("IRIS_NATIVE_PHOTOS", None)
-            else:
-                env["IRIS_NATIVE_PHOTOS"] = "1" if native_photos else "0"
             self.launch_started_ns = time.perf_counter_ns()
             self.proc = subprocess.Popen(
                 [str(self.binary)],
@@ -2001,7 +1966,7 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         empty_errors.extend(validate_ui_snapshot(
             iris.query_ui_json(), expect_empty_state=True, expect_dock_visible=False,
             expected_window_frame="frameless", expected_titlebar_mode="docked",
-            expect_titlebar_hidden=False, bounds_tolerance=bounds_tolerance,
+            expect_titlebar_visible=True, bounds_tolerance=bounds_tolerance,
         ))
         iris.set_window_frame("standard", settle_s=settle_s)
         report["stages"]["empty_state"] = {
@@ -2211,8 +2176,7 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                             expect_borderless_line=expect_borderless,
                             expected_frameless=shell_expect["frameless"],
                             expected_titlebar_mode=shell_expect["titlebar_mode"],
-                            expect_titlebar_hidden=shell_expect["titlebar_hidden"],
-                            expected_dock_mode=shell_expect["dock_mode"],
+                            expect_titlebar_visible=shell_expect["titlebar_visible"],
                             expect_hide_dividers=shell_expect["hide_dividers"],
                             expect_viewport_drag_window=shell_expect["viewport_drag_window"],
                             expected_dock_margin=shell_expect["dock_margin"],
@@ -2260,20 +2224,20 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         # Stage 4b: the same controls dock over the sidebar and float over the video.
         iris.resize(1440, 900, settle_s=resize_settle_s)
         slate_loaded = any(spec.plugin_id == "example.slate-minimal" for spec in loaded_example_themes)
-        minimal_theme = "example.slate-minimal" if slate_loaded else "graphite"
-        minimal_expected_colors = example_theme_colors.get(minimal_theme)
-        minimal_errors: list[str] = []
+        frameless_theme = "example.slate-minimal" if slate_loaded else "graphite"
+        frameless_expected_colors = example_theme_colors.get(frameless_theme)
+        frameless_errors: list[str] = []
         _select_theme_with_retry(
             iris,
-            minimal_theme,
+            frameless_theme,
             timeout=args.timeout,
             settle_s=settle_s,
             expect_plugin_theme=slate_loaded,
-            expected_colors=minimal_expected_colors,
+            expected_colors=frameless_expected_colors,
         )
         iris.set_window_frame("frameless", settle_s=0.0)
         iris.set_dock_style("standard", settle_s=settle_s)
-        minimal_contract = expected_shell_contract(minimal_theme, "frameless", "standard")
+        frameless_contract = expected_shell_contract(frameless_theme, "frameless", "standard")
         if iris.query_ui_json()["directory_open"]:
             iris.send_key("tab")
             time.sleep(settle_s)
@@ -2287,24 +2251,23 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             iris.move_mouse(win_w / 2, y)
             time.sleep(settle_s)
             snap = iris.query_ui_json()
-            minimal_errors.extend(validate_ui_snapshot(
+            frameless_errors.extend(validate_ui_snapshot(
                 snap,
                 expect_dock_visible=None if top else True,
                 expect_directory_open=sidebar,
-                expected_theme_id=minimal_theme,
+                expected_theme_id=frameless_theme,
                 expect_active_plugin_theme_loaded=slate_loaded,
-                expected_colors=minimal_expected_colors,
+                expected_colors=frameless_expected_colors,
                 expected_window_frame="frameless",
                 expected_dock_style="standard",
                 expect_translucent_dock=slate_loaded,
                 expect_borderless_line=slate_loaded,
                 expected_frameless=True,
                 expected_titlebar_mode="docked" if sidebar else "overlay_hover",
-                expect_titlebar_hidden=not (sidebar or top),
-                expected_dock_mode="bottom_hover",
+                expect_titlebar_visible=sidebar or top,
                 expect_hide_dividers=True,
                 expect_viewport_drag_window=True,
-                expected_dock_margin=minimal_contract["dock_margin"],
+                expected_dock_margin=frameless_contract["dock_margin"],
                 bounds_tolerance=bounds_tolerance,
             ))
         if iris.query_ui_json()["directory_open"]:
@@ -2322,24 +2285,24 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     snap = iris.query_ui_json()
                     hover = "true" if y == 8.0 else "false"
                     if f"tb_hover={hover}" not in iris.query_ui_line():
-                        minimal_errors.append(f"expected titlebar hover={hover} at y={y}")
+                        frameless_errors.append(f"expected titlebar hover={hover} at y={y}")
                     rect = normalize_rect(snap["bounds"].get("info"))
                     if rect is None or rect[1] < snap["sizes"]["titlebar_h"]:
-                        minimal_errors.append(f"inspector overlaps top controls or is missing: {rect}")
+                        frameless_errors.append(f"inspector overlaps top controls or is missing: {rect}")
                     else:
                         inspector_y.append(rect[1])
                 if len(set(inspector_y)) > 1:
-                    minimal_errors.append(f"inspector moved during top hover: {inspector_y}")
+                    frameless_errors.append(f"inspector moved during top hover: {inspector_y}")
             finally:
                 iris.send_key("i")
         else:
-            minimal_errors.append("could not open inspector in frameless mode")
-        report["stages"]["minimal_shell"] = {
-            "ok": not minimal_errors,
-            "theme_id": minimal_theme,
-            "errors": minimal_errors,
+            frameless_errors.append("could not open inspector in frameless mode")
+        report["stages"]["frameless_shell"] = {
+            "ok": not frameless_errors,
+            "theme_id": frameless_theme,
+            "errors": frameless_errors,
         }
-        report["failures"].extend(f"minimal_shell: {e}" for e in minimal_errors)
+        report["failures"].extend(f"frameless_shell: {e}" for e in frameless_errors)
 
         # Stage 5: ResetAppearance, overlay-clear & visual pixel recovery verification.
         iris.resize(1440, 900, settle_s=resize_settle_s)
@@ -2412,7 +2375,6 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             plugin_check_snap,
             expect_dock_visible=True,
             expect_directory_open=False,
-            require_plugins_tab=True,
             min_status_total=1 if watch_stats_loaded else None,
             bounds_tolerance=bounds_tolerance,
         )
@@ -2431,7 +2393,6 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "ok": not plugin_errors,
             "watch_stats_loaded": watch_stats_loaded,
             "plugins": idle_after.get("plugins"),
-            "sidebar_tabs": idle_after.get("sidebar_tabs"),
             "renders_before": idle_before.get("renders"),
             "renders_after": idle_after.get("renders"),
             "renders_delta": (

@@ -256,7 +256,6 @@ jobs:
           key: iris-rust-source-registry-v2-${{ runner.os }}-${{ runner.arch }}-${{ needs.resolve.outputs.rust_registry_hash }}
           restore-keys: |
             iris-rust-source-registry-v2-${{ runner.os }}-${{ runner.arch }}-
-            iris-rust-source-registry-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: Collect verified Rust notices and corresponding source archive
         shell: bash
         run: |

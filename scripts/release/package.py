@@ -1053,12 +1053,6 @@ def main():
     parser.add_argument("--defer-rust-source", action="store_true", help="Defer Rust license gate, notices, and vendor archive reuse until --finalize-unsigned --resume --reuse-rust (only allowed with --prepare-only)")
     parser.add_argument("--defer-official-plugins", action="store_true", help="Defer canonical official Wasm plugin verification until --finalize-unsigned --resume with IRIS_VERIFIED_OFFICIAL_PLUGINS (only allowed with --prepare-only)")
     parser.add_argument("--warm-cache-only", action="store_true", help="Verify SDK and compile release binary to warm Cargo cache without writing checkpoints or source archives (only allowed with --prepare-only --defer-rust-source --defer-official-plugins)")
-    parser.add_argument(
-        "--source-mode",
-        choices=["embedded", "sidecar"],
-        default="sidecar",
-        help="sidecar (default) ships source archives alongside the installers; embedded includes them in compliance/"
-    )
     args = parser.parse_args()
     if args.defer_media_verify and not args.prepare_only:
         parser.error("--defer-media-verify is only allowed with --prepare-only")
@@ -1140,9 +1134,8 @@ def main():
         return
     checkpoint = output / "package-checkpoint.json"
     identity = {"application": application_inputs(), "sdk_manifest": sha(compliance / "build-manifest.json"),
-                "mode": args.mode, "version": args.version, "target": manifest["target"]}
-    identity["source_mode"] = args.source_mode
-    identity["media_source"] = media_digest
+                "mode": args.mode, "version": args.version, "target": manifest["target"],
+                "media_source": media_digest}
     state = {"identity": identity}
     if checkpoint.exists():
         state = json.loads(checkpoint.read_text(encoding="utf-8"))
@@ -1356,25 +1349,21 @@ def main():
             shutil.rmtree(stage)
         executable, frameworks = stage_payload(payload, built, windows, args.version)
         shutil.copytree(notices, packaged_notices)
-        if args.source_mode == "embedded":
-            for name, file in sources.items():
-                shutil.copy2(file, packaged_notices / name)
-        else:
-            (packaged_notices / "CORRESPONDING-SOURCE.txt").write_text(
-                "Full third-party license notices, pinned upstream revisions (sources.lock.json), and\n"
-                "build configuration are embedded in this compliance/ directory.\n"
-                "Download these exact corresponding source archives from the same GitHub Release as\n"
-                "this Iris distribution:\n"
-                + "".join(f"{sha(sources[name])}  {filename}\n" for name, filename in sorted(source_names.items())),
-                encoding="utf-8",
-                newline="\n",
-            )
+        (packaged_notices / "CORRESPONDING-SOURCE.txt").write_text(
+            "Full third-party license notices, pinned upstream revisions (sources.lock.json), and\n"
+            "build configuration are embedded in this compliance/ directory.\n"
+            "Download these exact corresponding source archives from the same GitHub Release as\n"
+            "this Iris distribution:\n"
+            + "".join(f"{sha(sources[name])}  {filename}\n" for name, filename in sorted(source_names.items())),
+            encoding="utf-8",
+            newline="\n",
+        )
         graph = windows_dependencies(executable, prefix, manifest, frameworks) if windows else mac_dependencies(
             executable, prefix, manifest, frameworks, manifest["target"].removeprefix("macos-"))
         package = sign_payload(payload, executable, frameworks, packaged_notices, graph,
                                target, args.mode, args.version, windows, output)
         # Execute the actual staged/signed host before notarizing or checkpointing.
-        # A codesign verification alone cannot prove that JIT mappings are permitted.
+        # A codesign verification alone cannot prove that the pulley64 plugin runtime boots cleanly.
         check_plugin_runtime(payload, windows, output)
         notarize_payload(payload, package, windows, release, output)
         state.update(payload=tree_hashes(stage), manifest=package)
@@ -1410,12 +1399,11 @@ def main():
             run(["codesign", "--verify", "--strict", setup])
             run(["xcrun", "stapler", "validate", setup])
 
-    if args.source_mode == "sidecar":
-        for name, file in sources.items():
-            shutil.copy2(file, output / source_names[name])
+    for name, file in sources.items():
+        shutil.copy2(file, output / source_names[name])
     for binary in (zip_path, setup):
         bundle = {**package, "binary_sha256": state["distributions"][binary.name], "media_build": manifest,
-                  "corresponding_source": source_names if args.source_mode == "sidecar" else "embedded"}
+                  "corresponding_source": source_names}
         if release and not windows and binary == setup:
             bundle["disk_image_notarization"] = "accepted-and-stapled"
         (output / (binary.name + ".build-manifest.json")).write_text(
