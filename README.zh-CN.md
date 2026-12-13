@@ -19,7 +19,7 @@
 
 ![Iris 正在播放视频，侧栏显示播放列表](docs/images/player-zh.webp)
 
-Iris 可以播放视频和音频，也可以看照片。[libmpv](https://mpv.io) 负责音视频播放和常规静态照片的默认解码，界面用 Rust 和 [GPUI](https://www.gpui.rs) 编写，画面在单独的原生图层里显示。远程来源、主题和画面叠层由 WebAssembly 沙箱里的插件提供。
+Iris 可以播放视频和音频，也可以看照片。[libmpv](https://mpv.io) 负责音视频播放以及不支持静态照片的回退解码，界面用 Rust 和 [GPUI](https://www.gpui.rs) 编写，画面在单独的原生图层里显示。远程来源、主题和画面叠层由 WebAssembly 沙箱里的插件提供。
 
 > [!NOTE]
 > Iris 还在早期开发阶段，版本之间可能有较大改动。
@@ -92,7 +92,7 @@ Iris 可以播放视频和音频，也可以看照片。[libmpv](https://mpv.io)
 
 点缩放百分比选择「适应宽度」，再用滚轮阅读长图。「更多」菜单可把透明区域背景切换为深色、浅色或棋盘格。本地 GIF、APNG 和动态 WebP 会自动循环。遇到坏图时，画面可能保留上一张，方向键从出错的位置继续翻页。
 
-点缩放百分比还可为当前窗口开启「原生显示（实验）」。照片会先显示预览，放大时再补充细节。不支持的常规静态图会回到 mpv。退出比较后可为支持的原生图片截图，预览 LUT 需关闭原生显示。本地 DNG、CR2、NEF、ARW 和 JPEG XL 的预览能力取决于可用的解码器，内嵌预览的细节可能少于原图。
+受支持的本地照片默认启用原生照片管线，会先显示预览，放大时再补充细节；不支持的格式、尺寸或色彩配置会自动回退到 mpv。退出比较后可为支持的原生图片截图。本地 DNG、CR2、NEF、ARW 和 JPEG XL 的预览能力取决于可用的解码器，内嵌预览的细节可能少于原图。
 
 完整列表见[快捷键与鼠标](https://iris-plugins.github.io/iris-website/guide/shortcuts/)，更多用法从[快速上手](https://iris-plugins.github.io/iris-website/guide/getting-started/)开始。也可以在命令行里打开文件：`iris [路径]`；路径以 `-` 开头时用 `iris -- -clip.mp4`。
 
@@ -150,18 +150,18 @@ crates/
 ├── iris-updater/          客户端自动更新（只依赖 iris-base）：Ed25519 签名清单校验、
 │                          流式 SHA-256 下载暂存与跨平台原地替换
 │  # 插件接口与官方插件
-├── iris-api/              宿主与插件共用的协议（protocol: 2 / ABI: 2 / 接口 0.0.1，仅依赖 serde，
+├── iris-api/              宿主与插件共用的协议（protocol: 2 / ABI: 2 / 接口 0.0.2，仅依赖 serde，
 │                          已发布 crates.io）
-├── iris-plugin-sdk/       Wasm 插件（Guest 侧）开发 SDK（0.0.1，已发布 crates.io）
+├── iris-plugin-sdk/       Wasm 插件（Guest 侧）开发 SDK（0.0.2，已发布 crates.io）
 ├── iris-plugin-webdav/    官方 WebDAV 数据源插件（iris.webdav，独立版本 0.1.0）
 └── iris-plugin-guides/    官方构图辅助线插件（iris.guides，独立版本 0.1.0）
 examples/
-├── registry.json          兼容 <= v0.0.26 客户端的社区目录镜像（仅 iris-plugins/*，schema_version = 1）
+├── registry.json          社区发现目录样例（schema_version = 1，api_version = 0.0.2）
 └── plugins/               宿主回归测试夹具（写插件请用 iris-plugins 组织的模板）
     ├── slate-minimal/     纯声明式极简无边框 Theme v2 + 单工作区预设示例
     ├── daylight-studio/   纯声明式浅色 Theme v2 + 细线 SVG 图标包示例
-    ├── nordic-glass/      纯声明式冰蓝暗色 Theme v2 + IINA 悬浮双行胶囊示例
-    ├── pot-studio/        纯声明式高密度双行工作台 Theme v2 示例
+    ├── nordic-glass/      纯声明式冰蓝暗色 Theme v2 + 圆润 SVG 图标包示例
+    ├── pot-studio/        纯声明式紧凑暗色 Theme v2 + 锐利几何 SVG 图标包示例
     ├── cinema-ui/         纯声明式暗琥珀主题示例（不含 Wasm 代码）
     ├── watch-stats/       观影计时与富播放快照 Rust Wasm 插件示例
     └── virtual-audio/     虚拟音频流与 SDK 构建器 Rust Wasm 插件示例
@@ -173,7 +173,7 @@ scripts/                   项目检查与构建工具
 
 </details>
 
-设计文档：[架构](docs/ARCHITECTURE.md) · [决策与路线图](docs/DECISIONS.md) · [决议讨论录](docs/DISCUSSIONS.md) · [插件契约](docs/PLUGINS.md) · [插件 API 0.0.1 迁移](docs/PLUGIN_API_0_0_1_MIGRATION.md) · [社区插件目录规范](docs/PLUGIN_REGISTRY.md) · [Plugin V2 架构](docs/PLUGIN_V2_ARCHITECTURE.md)与[决议](docs/PLUGIN_V2_DECISIONS.md) · [测试](docs/TESTING.md) · [变更日志](CHANGELOG.md)（英文）
+设计文档：[架构](docs/ARCHITECTURE.md) · [决策与路线图](docs/DECISIONS.md) · [决议讨论录](docs/DISCUSSIONS.md) · [插件契约](docs/PLUGINS.md) · [插件 API 0.0.2 升级指南](docs/PLUGIN_API_0_0_1_MIGRATION.md) · [社区插件目录规范](docs/PLUGIN_REGISTRY.md) · [Plugin V2 架构](docs/PLUGIN_V2_ARCHITECTURE.md)与[决议](docs/PLUGIN_V2_DECISIONS.md) · [测试](docs/TESTING.md) · [变更日志](CHANGELOG.md)（英文）
 
 ## 许可
 

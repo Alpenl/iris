@@ -63,17 +63,62 @@ pub(super) fn open_add_dialog(session: &mut WindowSession) -> String {
 #[test]
 #[ignore = "build official packages with scripts/test-plugin-v2-official.py"]
 fn official_webdav_long_named_connection_can_be_saved_and_edited() {
+    let server = webdav::Server::new();
     let fixture = Fixture::load("IRIS_V2_WEBDAV_PACKAGE");
     let mut session = fixture.open_window();
     let id = open_add_dialog(&mut session);
+    let initial_modal = session.active_modal().unwrap().1;
+    assert!(
+        initial_modal
+            .secondary_actions
+            .iter()
+            .any(|action| action.id == "test"),
+        "webdav add modal should declare a secondary 'test' action"
+    );
     let name = "abcdefghijklmnopqrstuvwxyz123456";
     let mut values = BTreeMap::from([
         ("name".into(), name.into()),
-        ("endpoint".into(), "https://nas.example/dav/".into()),
+        ("endpoint".into(), format!("{}/dav/", server.origin)),
         ("auth".into(), "basic".into()),
-        ("username".into(), "test".into()),
+        ("username".into(), "user".into()),
         ("password".into(), "password".into()),
     ]);
+    let sent = session.send_to(
+        "iris.webdav",
+        HostEvent::ModalSubmit {
+            id: id.clone(),
+            values: values.clone(),
+            action: Some("test".into()),
+        },
+    );
+    assert!(sent.notices.is_empty());
+
+    let mut review = None;
+    wait(|| {
+        for notice in poll(&mut session).notices {
+            if let Notice::Origin(r) = notice {
+                review = Some(r);
+            }
+        }
+        review.is_some()
+    });
+    let review = review.take().unwrap();
+    assert!(review.private && review.plaintext);
+    session.confirm_origin(review.id, true, true).unwrap();
+    drop(review);
+
+    wait(|| {
+        poll(&mut session);
+        session
+            .active_modal()
+            .and_then(|(_, modal)| modal.status.as_ref())
+            .is_some_and(|status| status.text.contains("已连通"))
+    });
+    assert!(
+        session.media_sources().is_empty(),
+        "secondary test action must not persist the connection"
+    );
+
     let sent = session.send_to(
         "iris.webdav",
         HostEvent::ModalSubmit {
