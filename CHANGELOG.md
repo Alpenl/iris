@@ -6,6 +6,21 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.39] — 2026-12-13
+
+### Frameless windows
+
+- Switch between standard and frameless windows with the button next to the workspace picker. The full top bar stays visible on the home screen and while the sidebar is docked. When watching media on its own, move the pointer to the top edge to reveal the same controls without shifting the picture.
+- Entering frameless mode or closing a docked sidebar now fits the window to the video once. This removes the extra space left by the sidebar when the screen and minimum window size allow it. Your continuous fit preference stays unchanged.
+- Narrow windows keep the sidebar in a drawer. Opening or closing it leaves the window size alone.
+
+### Controls
+
+- Find the sidebar button on the same side of the top bar in both window modes. The media controls keep their space for playback, photo tools and plugins.
+- The media inspector stays clear of the top bar, and opening the workspace menu keeps its button visible.
+
+---
+
 ## [v0.0.38] — 2026-12-13
 
 You can update directly from v0.0.35. Packaging checks stopped v0.0.36 and v0.0.37 before publication. We restored a missing dependency license and registered the Windows system library used to check display color profiles. CI now checks both before tagging.
