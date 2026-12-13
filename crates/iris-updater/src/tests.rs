@@ -174,7 +174,7 @@ fn semver_parses_stable_tags_and_rejects_prerelease_or_malformed_strings() {
 }
 
 #[test]
-fn trusted_url_policy_and_target_asset_selection_prefer_signed_packages() {
+fn trusted_url_policy_and_canonical_target_asset_selection() {
     assert!(
         parse_trusted_update_url(
             "https://github.com/Alpenl/iris/releases/latest/download/latest.json",
@@ -195,86 +195,12 @@ fn trusted_url_policy_and_target_asset_selection_prefer_signed_packages() {
     );
     assert!(parse_trusted_update_url("http://user@127.0.0.1:18080/latest.json", true).is_err());
 
-    let sha_a = "a".repeat(64);
-    let sha_b = "b".repeat(64);
-    let sha_c = "c".repeat(64);
-    let assets = vec![
-        LatestManifestAsset {
-            name: "Iris-0.0.5-macos-arm64-local.zip".into(),
-            url: "https://github.com/Alpenl/iris/releases/download/v0.0.5/Iris-0.0.5-macos-arm64-local.zip".into(),
-            sha256: sha_a.clone(),
-            size: Some(100),
-        },
-        LatestManifestAsset {
-            name: "Iris-0.0.5-macos-arm64-release.zip".into(),
-            url: "https://github.com/Alpenl/iris/releases/download/v0.0.5/Iris-0.0.5-macos-arm64-release.zip".into(),
-            sha256: sha_b.clone(),
-            size: Some(120),
-        },
-        LatestManifestAsset {
-            name: "Iris-0.0.5-windows-x86_64-local-setup.exe".into(),
-            url: "https://github.com/Alpenl/iris/releases/download/v0.0.5/Iris-0.0.5-windows-x86_64-local-setup.exe".into(),
-            sha256: sha_c.clone(),
-            size: Some(200),
-        },
-        LatestManifestAsset {
-            name: "Iris-0.0.5-windows-x86_64-local.zip".into(),
-            url: "https://github.com/Alpenl/iris/releases/download/v0.0.5/Iris-0.0.5-windows-x86_64-local.zip".into(),
-            sha256: sha_a.clone(),
-            size: Some(180),
-        },
-    ];
-
-    let mac_sel = select_asset_for_target(
-        "0.0.5",
-        PlatformTarget::MacosArm64,
-        &InstallTargetKind::MacAppBundle {
-            app_bundle: PathBuf::from("/Applications/Iris.app"),
-        },
-        &assets,
-    )
-    .unwrap();
-    assert!(mac_sel.signed);
-    assert_eq!(mac_sel.kind, TargetAssetKind::MacAppZip);
-    assert_eq!(mac_sel.sha256, sha_b);
-
-    let win_inno = select_asset_for_target(
-        "0.0.5",
-        PlatformTarget::WindowsX86_64,
-        &InstallTargetKind::WindowsInnoInstaller {
-            app_dir: PathBuf::from(r"C:\Users\u\AppData\Local\Programs\Iris"),
-            exe_path: PathBuf::from(r"C:\Users\u\AppData\Local\Programs\Iris\iris.exe"),
-        },
-        &assets,
-    )
-    .unwrap();
-    assert_eq!(win_inno.kind, TargetAssetKind::WindowsSetupExe);
-    assert_eq!(win_inno.sha256, sha_c);
-
-    let win_portable = select_asset_for_target(
-        "0.0.5",
-        PlatformTarget::WindowsX86_64,
-        &InstallTargetKind::WindowsPortableDir {
-            app_dir: PathBuf::from(r"D:\Tools\Iris"),
-            exe_path: PathBuf::from(r"D:\Tools\Iris\iris.exe"),
-        },
-        &assets,
-    )
-    .unwrap();
-    assert_eq!(win_portable.kind, TargetAssetKind::WindowsPortableZip);
-    assert_eq!(win_portable.sha256, sha_a);
-}
-
-#[test]
-fn target_asset_selection_prefers_clean_names_and_does_not_fallback_portable_to_setup() {
     let sha_clean_arm = "1".repeat(64);
     let sha_clean_x64 = "2".repeat(64);
     let sha_clean_setup = "3".repeat(64);
-    let sha_legacy_rel = "4".repeat(64);
-    let sha_legacy_loc = "5".repeat(64);
     let sha_clean_portable = "6".repeat(64);
 
-    let clean_and_legacy_assets = vec![
+    let assets = vec![
         LatestManifestAsset {
             name: "Iris-0.0.7-macos-arm64.dmg".into(),
             url: "https://github.com/Alpenl/iris/releases/download/v0.0.7/Iris-0.0.7-macos-arm64.dmg".into(),
@@ -286,18 +212,6 @@ fn target_asset_selection_prefers_clean_names_and_does_not_fallback_portable_to_
             url: "https://github.com/Alpenl/iris/releases/download/v0.0.7/Iris-0.0.7-macos-arm64.zip".into(),
             sha256: sha_clean_arm.clone(),
             size: Some(300),
-        },
-        LatestManifestAsset {
-            name: "Iris-0.0.7-macos-arm64-release.zip".into(),
-            url: "https://github.com/Alpenl/iris/releases/download/v0.0.7/Iris-0.0.7-macos-arm64-release.zip".into(),
-            sha256: sha_legacy_rel.clone(),
-            size: Some(305),
-        },
-        LatestManifestAsset {
-            name: "Iris-0.0.7-macos-arm64-local.zip".into(),
-            url: "https://github.com/Alpenl/iris/releases/download/v0.0.7/Iris-0.0.7-macos-arm64-local.zip".into(),
-            sha256: sha_legacy_loc.clone(),
-            size: Some(306),
         },
         LatestManifestAsset {
             name: "Iris-0.0.7-macos-x86_64.dmg".into(),
@@ -317,22 +231,16 @@ fn target_asset_selection_prefers_clean_names_and_does_not_fallback_portable_to_
             sha256: sha_clean_setup.clone(),
             size: Some(250),
         },
-        LatestManifestAsset {
-            name: "Iris-0.0.7-windows-x86_64-release-setup.exe".into(),
-            url: "https://github.com/Alpenl/iris/releases/download/v0.0.7/Iris-0.0.7-windows-x86_64-release-setup.exe".into(),
-            sha256: sha_legacy_rel.clone(),
-            size: Some(255),
-        },
     ];
 
-    // Clean macOS ARM64 & Intel zip names win over legacy `-release`/`-local` names and ignore `.dmg`.
+    // Canonical macOS ARM64 & Intel zip names match and ignore `.dmg`.
     let mac_arm = select_asset_for_target(
         "0.0.7",
         PlatformTarget::MacosArm64,
         &InstallTargetKind::MacAppBundle {
             app_bundle: PathBuf::from("/Applications/Iris.app"),
         },
-        &clean_and_legacy_assets,
+        &assets,
     )
     .unwrap();
     assert_eq!(mac_arm.name, "Iris-0.0.7-macos-arm64.zip");
@@ -345,14 +253,13 @@ fn target_asset_selection_prefers_clean_names_and_does_not_fallback_portable_to_
         &InstallTargetKind::MacAppBundle {
             app_bundle: PathBuf::from("/Applications/Iris.app"),
         },
-        &clean_and_legacy_assets,
+        &assets,
     )
     .unwrap();
     assert_eq!(mac_x64.name, "Iris-0.0.7-macos-x86_64.zip");
     assert_eq!(mac_x64.kind, TargetAssetKind::MacAppZip);
     assert_eq!(mac_x64.sha256, sha_clean_x64);
 
-    // Clean Windows setup installer wins over legacy `-release-setup.exe`.
     let win_inno = select_asset_for_target(
         "0.0.7",
         PlatformTarget::WindowsX86_64,
@@ -360,7 +267,7 @@ fn target_asset_selection_prefers_clean_names_and_does_not_fallback_portable_to_
             app_dir: PathBuf::from(r"C:\Users\u\AppData\Local\Programs\Iris"),
             exe_path: PathBuf::from(r"C:\Users\u\AppData\Local\Programs\Iris\iris.exe"),
         },
-        &clean_and_legacy_assets,
+        &assets,
     )
     .unwrap();
     assert_eq!(win_inno.name, "Iris-0.0.7-windows-x86_64-setup.exe");
@@ -376,12 +283,12 @@ fn target_asset_selection_prefers_clean_names_and_does_not_fallback_portable_to_
             app_dir: PathBuf::from(r"D:\Tools\Iris"),
             exe_path: PathBuf::from(r"D:\Tools\Iris\iris.exe"),
         },
-        &clean_and_legacy_assets,
+        &assets,
     );
     assert!(win_portable_missing.is_none());
 
-    // When a clean Windows portable `.zip` IS listed, portable installs prefer it.
-    let mut with_portable = clean_and_legacy_assets;
+    // When a canonical Windows portable `.zip` IS listed, portable installs select it.
+    let mut with_portable = assets;
     with_portable.push(LatestManifestAsset {
         name: "Iris-0.0.7-windows-x86_64.zip".into(),
         url:
@@ -403,6 +310,25 @@ fn target_asset_selection_prefers_clean_names_and_does_not_fallback_portable_to_
     assert_eq!(win_portable_clean.name, "Iris-0.0.7-windows-x86_64.zip");
     assert_eq!(win_portable_clean.kind, TargetAssetKind::WindowsPortableZip);
     assert_eq!(win_portable_clean.sha256, sha_clean_portable);
+
+    // Non-canonical suffixed filenames are not matched.
+    let non_canonical = vec![LatestManifestAsset {
+        name: "Iris-0.0.7-macos-arm64-release.zip".into(),
+        url: "https://github.com/Alpenl/iris/releases/download/v0.0.7/Iris-0.0.7-macos-arm64-release.zip".into(),
+        sha256: "4".repeat(64),
+        size: Some(305),
+    }];
+    assert!(
+        select_asset_for_target(
+            "0.0.7",
+            PlatformTarget::MacosArm64,
+            &InstallTargetKind::MacAppBundle {
+                app_bundle: PathBuf::from("/Applications/Iris.app"),
+            },
+            &non_canonical,
+        )
+        .is_none()
+    );
 }
 
 #[test]
@@ -1480,7 +1406,6 @@ fn delta_selection_enforces_version_platform_inno_compat_and_size_savings() {
         sha256: "a".repeat(64),
         size: Some(30_000_000),
         kind: TargetAssetKind::MacAppZip,
-        signed: true,
     };
     let full_win = ReleaseAssetSpec {
         name: "Iris-0.0.18-windows-x86_64-setup.exe".into(),
@@ -1488,7 +1413,6 @@ fn delta_selection_enforces_version_platform_inno_compat_and_size_savings() {
         sha256: "b".repeat(64),
         size: Some(25_000_000),
         kind: TargetAssetKind::WindowsSetupExe,
-        signed: true,
     };
     let deltas = vec![
         LatestManifestDelta {

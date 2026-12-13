@@ -61,20 +61,6 @@ pub enum UiSize {
 impl UiSize {
     pub const ALL: [Self; 4] = [Self::Small, Self::Standard, Self::Large, Self::XLarge];
 
-    pub fn from_legacy_scale(scale: f32) -> Self {
-        if !scale.is_finite() {
-            Self::Standard
-        } else if scale < 0.98 {
-            Self::Small
-        } else if scale < 1.18 {
-            Self::Standard
-        } else if scale < 1.33 {
-            Self::Large
-        } else {
-            Self::XLarge
-        }
-    }
-
     pub const fn layout_scale(self) -> f32 {
         (match self {
             Self::Small => 12.,
@@ -126,21 +112,6 @@ pub enum DockStyle {
     Standard,
     /// Rounded capsule floating above the bottom edge.
     Floating,
-    /// Two rows: timeline above, controls below.
-    DualRow,
-}
-
-/// Maps a retired single `chrome_style` value (`settings.conf`, `presets.json`) onto the
-/// frame + dock pair. `auto` followed the plugin theme, which no longer changes the window
-/// structure, so it becomes the standard pair.
-pub fn legacy_chrome_style(name: &str) -> Option<(WindowFrame, DockStyle)> {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "auto" | "follow_theme" | "standard" => Some((WindowFrame::Standard, DockStyle::Standard)),
-        "floating" => Some((WindowFrame::Frameless, DockStyle::Floating)),
-        "dual_row" | "dual-row" => Some((WindowFrame::Standard, DockStyle::DualRow)),
-        "minimal" => Some((WindowFrame::Frameless, DockStyle::Standard)),
-        _ => None,
-    }
 }
 
 /// User preference for resizing and aspect-locking the windowed frame to the active video.
@@ -149,10 +120,8 @@ pub fn legacy_chrome_style(name: &str) -> Option<(WindowFrame, DockStyle)> {
 pub enum FitWindowToVideoPreference {
     /// Always fit windowed playback to the video's display aspect ratio.
     On,
-    /// Never resize or aspect-lock the window to the video. Retired `auto` (follow the plugin
-    /// theme) reads as off: themes no longer change the window.
+    /// Never resize or aspect-lock the window to the video.
     #[default]
-    #[serde(alias = "auto", alias = "follow_layout")]
     Off,
 }
 
@@ -536,8 +505,7 @@ pub enum AutoUpdateMode {
     Off,
 }
 
-/// Conf-file spelling of an enum setting. Every listed name is accepted on load;
-/// the first name listed for a variant is the one written.
+/// Canonical conf-file spelling of an enum setting (one name per variant).
 pub(super) trait ConfEnum: Copy + PartialEq + 'static {
     const NAMES: &'static [(&'static str, Self)];
 
@@ -560,10 +528,7 @@ impl ConfEnum for Side {
 impl ConfEnum for SidebarRowDensity {
     const NAMES: &'static [(&'static str, Self)] = &[
         ("comfortable", SidebarRowDensity::Comfortable),
-        ("expanded", SidebarRowDensity::Comfortable),
-        ("large", SidebarRowDensity::Comfortable),
         ("compact", SidebarRowDensity::Compact),
-        ("standard", SidebarRowDensity::Compact),
     ];
 }
 
@@ -578,11 +543,8 @@ impl ConfEnum for OnEof {
 }
 
 impl ConfEnum for Hwdec {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("auto-safe", Hwdec::AutoSafe),
-        ("no", Hwdec::Off),
-        ("off", Hwdec::Off),
-    ];
+    const NAMES: &'static [(&'static str, Self)] =
+        &[("auto-safe", Hwdec::AutoSafe), ("no", Hwdec::Off)];
 }
 
 impl ConfEnum for SubLang {
@@ -643,7 +605,6 @@ impl ConfEnum for ScreenshotFormat {
     const NAMES: &'static [(&'static str, Self)] = &[
         ("png", ScreenshotFormat::Png),
         ("jpg", ScreenshotFormat::Jpg),
-        ("jpeg", ScreenshotFormat::Jpg),
         ("webp", ScreenshotFormat::Webp),
     ];
 }
@@ -673,46 +634,30 @@ impl ConfEnum for DockStyle {
     const NAMES: &'static [(&'static str, Self)] = &[
         ("standard", DockStyle::Standard),
         ("floating", DockStyle::Floating),
-        ("dual_row", DockStyle::DualRow),
-        ("dual-row", DockStyle::DualRow),
     ];
 }
 
 impl ConfEnum for FitWindowToVideoPreference {
     const NAMES: &'static [(&'static str, Self)] = &[
         ("on", FitWindowToVideoPreference::On),
-        ("true", FitWindowToVideoPreference::On),
-        ("yes", FitWindowToVideoPreference::On),
         ("off", FitWindowToVideoPreference::Off),
-        ("false", FitWindowToVideoPreference::Off),
-        ("no", FitWindowToVideoPreference::Off),
-        ("auto", FitWindowToVideoPreference::Off),
-        ("follow_layout", FitWindowToVideoPreference::Off),
     ];
 }
 
 impl ConfEnum for OsdAnchor {
     const NAMES: &'static [(&'static str, Self)] = &[
         ("top_center", OsdAnchor::TopCenter),
-        ("top-center", OsdAnchor::TopCenter),
         ("top_left", OsdAnchor::TopLeft),
-        ("top-left", OsdAnchor::TopLeft),
         ("top_right", OsdAnchor::TopRight),
-        ("top-right", OsdAnchor::TopRight),
         ("bottom_center", OsdAnchor::BottomCenter),
-        ("bottom-center", OsdAnchor::BottomCenter),
     ];
 }
 
 impl ConfEnum for AutoUpdateMode {
     const NAMES: &'static [(&'static str, Self)] = &[
         ("auto", AutoUpdateMode::AutoDownload),
-        ("auto_download", AutoUpdateMode::AutoDownload),
         ("notify", AutoUpdateMode::NotifyOnly),
-        ("notify_only", AutoUpdateMode::NotifyOnly),
         ("off", AutoUpdateMode::Off),
-        ("false", AutoUpdateMode::Off),
-        ("disabled", AutoUpdateMode::Off),
     ];
 }
 
@@ -720,7 +665,6 @@ impl ConfEnum for AssOverride {
     const NAMES: &'static [(&'static str, Self)] = &[
         ("no", AssOverride::No),
         ("scale", AssOverride::Scale),
-        ("yes", AssOverride::Scale),
         ("force", AssOverride::Force),
         ("strip", AssOverride::Strip),
     ];
@@ -730,17 +674,13 @@ impl ConfEnum for DeinterlaceMode {
     const NAMES: &'static [(&'static str, Self)] = &[
         ("auto", DeinterlaceMode::Auto),
         ("yes", DeinterlaceMode::Yes),
-        ("on", DeinterlaceMode::Yes),
         ("no", DeinterlaceMode::No),
-        ("off", DeinterlaceMode::No),
     ];
 }
 
 impl ConfEnum for AudioChannelsMode {
     const NAMES: &'static [(&'static str, Self)] = &[
         ("auto-safe", AudioChannelsMode::AutoSafe),
-        ("auto_safe", AudioChannelsMode::AutoSafe),
-        ("auto", AudioChannelsMode::AutoSafe),
         ("stereo", AudioChannelsMode::Stereo),
         ("mono", AudioChannelsMode::Mono),
     ];
@@ -751,24 +691,15 @@ impl ConfEnum for AudioEqPreset {
         ("flat", AudioEqPreset::Flat),
         ("voice", AudioEqPreset::Voice),
         ("bass_boost", AudioEqPreset::BassBoost),
-        ("bass-boost", AudioEqPreset::BassBoost),
         ("cinema", AudioEqPreset::Cinema),
         ("late_night", AudioEqPreset::LateNight),
-        ("late-night", AudioEqPreset::LateNight),
     ];
 }
 
 impl ConfEnum for AppLocale {
     const NAMES: &'static [(&'static str, Self)] = &[
         ("system", AppLocale::System),
-        ("auto", AppLocale::System),
         ("zh-hans", AppLocale::ZhHans),
-        ("zh-Hans", AppLocale::ZhHans),
-        ("zh_hans", AppLocale::ZhHans),
-        ("zh-cn", AppLocale::ZhHans),
-        ("zh", AppLocale::ZhHans),
         ("en", AppLocale::En),
-        ("en-us", AppLocale::En),
-        ("en-US", AppLocale::En),
     ];
 }

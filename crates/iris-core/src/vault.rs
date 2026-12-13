@@ -158,7 +158,7 @@ fn update_index(index: &mut CredentialIndex, scope: &str, key: &str, present: bo
 #[cfg(any(windows, test))]
 fn windows_target_name(scope: &str, key: &str) -> Vec<u16> {
     // Credential Manager compares TargetName case-insensitively. Encode the
-    // original UTF-8 bytes in lowercase hex in a namespace disjoint from v1.
+    // original UTF-8 bytes in lowercase hex.
     const PREFIX: &str = "app.iris.vault.v2:";
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut target = Vec::with_capacity(PREFIX.len() + 2 * (scope.len() + key.len()) + 2);
@@ -218,13 +218,6 @@ mod os_store {
         CredDeleteW, CredFree, CredReadW, CredWriteW,
     };
 
-    fn legacy_target(scope: &str, key: &str) -> Vec<u16> {
-        format!("app.iris.player.{scope}/{key}")
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect()
-    }
-
     pub fn set(scope: &str, key: &str, secret: &str) -> Result<(), String> {
         let bytes = secret.as_bytes();
         if bytes.len() > CRED_MAX_CREDENTIAL_BLOB_SIZE as usize {
@@ -250,50 +243,7 @@ mod os_store {
         if ok == 0 {
             return Err(io::Error::last_os_error().to_string());
         }
-        // New writes retire the exact legacy target, preventing a later fallback
-        // from resurrecting the previous value. Other legacy owners are untouched.
-        delete_legacy(scope, key)
-    }
-
-    fn read<T>(
-        target: &[u16],
-        inspect: impl FnOnce(&CREDENTIALW) -> T,
-    ) -> Result<Option<T>, String> {
-        let mut credential: *mut CREDENTIALW = std::ptr::null_mut();
-        let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) };
-        if ok == 0 {
-            let error = io::Error::last_os_error();
-            return if error.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
-                Ok(None)
-            } else {
-                Err(error.to_string())
-            };
-        }
-        if credential.is_null() {
-            return Err("CredReadW returned a null credential".into());
-        }
-        let value = inspect(unsafe { &*credential });
-        unsafe { CredFree(credential as *const c_void) };
-        Ok(Some(value))
-    }
-
-    fn utf16_matches(actual: *const u16, expected: impl Iterator<Item = u16>) -> bool {
-        if actual.is_null() {
-            return false;
-        }
-        // Both expected strings include their terminator. A shorter actual
-        // string first differs at its terminator, before advancing past it.
-        for (index, unit) in expected.enumerate() {
-            if unsafe { *actual.add(index) } != unit {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn owned_legacy(cred: &CREDENTIALW, target: &[u16], key: &str) -> bool {
-        utf16_matches(cred.TargetName, target.iter().copied())
-            && utf16_matches(cred.UserName, key.encode_utf16().chain(std::iter::once(0)))
+        Ok(())
     }
 
     fn secret(cred: &CREDENTIALW) -> Result<String, String> {
@@ -312,18 +262,27 @@ mod os_store {
     }
 
     pub fn get(scope: &str, key: &str) -> Result<Option<String>, String> {
-        if let Some(value) = read(&super::windows_target_name(scope, key), secret)? {
-            return value.map(Some);
+        let target = super::windows_target_name(scope, key);
+        let mut credential: *mut CREDENTIALW = std::ptr::null_mut();
+        let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) };
+        if ok == 0 {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
+                Ok(None)
+            } else {
+                Err(error.to_string())
+            };
         }
-        let target = legacy_target(scope, key);
-        read(&target, |cred| {
-            owned_legacy(cred, &target, key).then(|| secret(cred))
-        })?
-        .flatten()
-        .transpose()
+        if credential.is_null() {
+            return Err("CredReadW returned a null credential".into());
+        }
+        let value = secret(unsafe { &*credential });
+        unsafe { CredFree(credential as *const c_void) };
+        value.map(Some)
     }
 
-    fn delete_target(target: &[u16]) -> Result<(), String> {
+    pub fn delete(scope: &str, key: &str) -> Result<(), String> {
+        let target = super::windows_target_name(scope, key);
         let ok = unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) };
         if ok != 0 {
             return Ok(());
@@ -334,21 +293,6 @@ mod os_store {
         } else {
             Err(error.to_string())
         }
-    }
-
-    fn delete_legacy(scope: &str, key: &str) -> Result<(), String> {
-        let target = legacy_target(scope, key);
-        // Both stored fields must match exactly: the target verifies casing,
-        // and the username verifies the boundary between scope and key.
-        if read(&target, |cred| owned_legacy(cred, &target, key))? == Some(true) {
-            delete_target(&target)?;
-        }
-        Ok(())
-    }
-
-    pub fn delete(scope: &str, key: &str) -> Result<(), String> {
-        delete_legacy(scope, key)?;
-        delete_target(&super::windows_target_name(scope, key))
     }
 }
 

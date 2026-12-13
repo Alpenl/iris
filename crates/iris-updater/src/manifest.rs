@@ -359,9 +359,8 @@ fn fetch_from_github_api(
     })
 }
 
-/// Selects the optimal release asset for `(version, platform, install_target)`, preferring
-/// clean filenames (`Iris-{version}-{slug}.zip` / `Iris-{version}-{slug}-setup.exe`) first,
-/// with fallback to legacy `-release` (signed) and `-local` (unsigned) names.
+/// Selects the canonical release asset for `(version, platform, install_target)`:
+/// `Iris-{version}-{slug}.zip` or `Iris-{version}-{slug}-setup.exe`.
 ///
 /// For [`InstallTargetKind::WindowsPortableDir`], only portable `.zip` assets match; if a
 /// release ships only the Windows installer (`-setup.exe`), this returns `None` so portable
@@ -374,79 +373,34 @@ pub fn select_asset_for_target(
     assets: &[LatestManifestAsset],
 ) -> Option<ReleaseAssetSpec> {
     let slug = platform.slug();
-    let candidates: Vec<(String, TargetAssetKind, bool)> = match platform {
-        PlatformTarget::MacosArm64 | PlatformTarget::MacosX86_64 => vec![
-            (
-                format!("Iris-{version}-{slug}.zip"),
-                TargetAssetKind::MacAppZip,
-                false,
-            ),
-            (
-                format!("Iris-{version}-{slug}-release.zip"),
-                TargetAssetKind::MacAppZip,
-                true,
-            ),
-            (
-                format!("Iris-{version}-{slug}-local.zip"),
-                TargetAssetKind::MacAppZip,
-                false,
-            ),
-        ],
+    let (expected_name, kind) = match platform {
+        PlatformTarget::MacosArm64 | PlatformTarget::MacosX86_64 => (
+            format!("Iris-{version}-{slug}.zip"),
+            TargetAssetKind::MacAppZip,
+        ),
         PlatformTarget::WindowsX86_64 => match install_target {
-            InstallTargetKind::WindowsPortableDir { .. } => vec![
-                (
-                    format!("Iris-{version}-{slug}.zip"),
-                    TargetAssetKind::WindowsPortableZip,
-                    false,
-                ),
-                (
-                    format!("Iris-{version}-{slug}-release.zip"),
-                    TargetAssetKind::WindowsPortableZip,
-                    true,
-                ),
-                (
-                    format!("Iris-{version}-{slug}-local.zip"),
-                    TargetAssetKind::WindowsPortableZip,
-                    false,
-                ),
-            ],
+            InstallTargetKind::WindowsPortableDir { .. } => (
+                format!("Iris-{version}-{slug}.zip"),
+                TargetAssetKind::WindowsPortableZip,
+            ),
             InstallTargetKind::WindowsInnoInstaller { .. }
             | InstallTargetKind::MacAppBundle { .. }
-            | InstallTargetKind::Unsupported { .. } => vec![
-                (
-                    format!("Iris-{version}-{slug}-setup.exe"),
-                    TargetAssetKind::WindowsSetupExe,
-                    false,
-                ),
-                (
-                    format!("Iris-{version}-{slug}-release-setup.exe"),
-                    TargetAssetKind::WindowsSetupExe,
-                    true,
-                ),
-                (
-                    format!("Iris-{version}-{slug}-local-setup.exe"),
-                    TargetAssetKind::WindowsSetupExe,
-                    false,
-                ),
-            ],
+            | InstallTargetKind::Unsupported { .. } => (
+                format!("Iris-{version}-{slug}-setup.exe"),
+                TargetAssetKind::WindowsSetupExe,
+            ),
         },
     };
 
-    for (expected_name, kind, signed) in candidates {
-        if let Some(found) = assets.iter().find(|a| a.name == expected_name)
-            && let Some(sha256) = normalize_sha256_hex(&found.sha256)
-        {
-            return Some(ReleaseAssetSpec {
-                name: found.name.clone(),
-                url: found.url.clone(),
-                sha256,
-                size: found.size,
-                kind,
-                signed,
-            });
-        }
-    }
-    None
+    let found = assets.iter().find(|a| a.name == expected_name)?;
+    let sha256 = normalize_sha256_hex(&found.sha256)?;
+    Some(ReleaseAssetSpec {
+        name: found.name.clone(),
+        url: found.url.clone(),
+        sha256,
+        size: found.size,
+        kind,
+    })
 }
 
 /// Selects a signed incremental `.delta.zip` matching `(current_version, platform, install_target)`

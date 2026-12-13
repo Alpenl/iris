@@ -44,14 +44,8 @@ const MAX_RECORD_KEY: usize = 128 * 1024;
 const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 // Two fixed-point f64 fields (up to 313 bytes each), flag and separators.
 const MAX_RECORD_FIELDS: usize = 640;
-const MAX_EXTRA_COLUMNS_BYTES: usize = 4096;
 
 type Records = BTreeMap<String, Record>;
-type ExtraColumns = BTreeMap<String, String>;
-
-fn valid_extra_tail(tail: &str) -> bool {
-    tail.len() <= MAX_EXTRA_COLUMNS_BYTES && !tail.chars().any(|c| c.is_control() && c != '\t')
-}
 
 #[derive(Clone, Debug, Default)]
 struct RecordEdit {
@@ -77,8 +71,7 @@ impl ProgressFlush {
         }
         let path = self.dir.join("records.tsv");
         let mut records = Records::new();
-        let mut extras = ExtraColumns::new();
-        let outcome = Store::read_records(&path, &mut records, &mut extras).ok()?;
+        let outcome = Store::read_records(&path, &mut records).ok()?;
         if outcome.corrupt {
             log::warn!("refusing to overwrite corrupt records.tsv during background flush");
             return None;
@@ -110,7 +103,7 @@ impl ProgressFlush {
             if self.cancel.is_cancelled() {
                 return None;
             }
-            Store::write_records(&path, &records, &extras).ok()?;
+            Store::write_records(&path, &records).ok()?;
         }
         Some(applied)
     }
@@ -154,7 +147,7 @@ pub struct Store {
     in_flight_abort: Option<CancelToken>,
     recent_pushes: Vec<(MediaUri, Option<String>)>,
     recent_removals: HashSet<MediaUri>,
-    recent_title_updates: BTreeMap<String, (String, bool)>,
+    recent_title_updates: BTreeMap<String, String>,
     clear_all_progress: bool,
     refresh_records: bool,
     refresh_recent: bool,
@@ -183,13 +176,8 @@ impl Store {
             Ok(_lock) => store.sync(dir),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 // Each canonical file is atomically replaced. Read the last complete
-                // snapshots now, and defer any migration or writes until we own the lock.
-                let mut ignored_extras = ExtraColumns::new();
-                match Self::read_records(
-                    &dir.join("records.tsv"),
-                    &mut store.records,
-                    &mut ignored_extras,
-                ) {
+                // snapshots now, and defer writes until we own the lock.
+                match Self::read_records(&dir.join("records.tsv"), &mut store.records) {
                     Ok(outcome) => {
                         if outcome.corrupt {
                             store.records_write_blocked = true;
@@ -201,12 +189,10 @@ impl Store {
                     }
                 }
                 store.rebuild_fast_records();
-                let mut ignored_recent_extras = ExtraColumns::new();
                 match read_recent(
                     &dir.join("recent.tsv"),
                     &mut store.recent,
                     &mut store.recent_titles,
-                    &mut ignored_recent_extras,
                 ) {
                     Ok(outcome) => {
                         if outcome.corrupt {
@@ -267,15 +253,11 @@ impl Store {
             .collect()
     }
 
-    fn read_records(
-        path: &Path,
-        out: &mut Records,
-        extras: &mut ExtraColumns,
-    ) -> io::Result<TsvReadOutcome> {
+    fn read_records(path: &Path, out: &mut Records) -> io::Result<TsvReadOutcome> {
         let mut bytes = record_bytes(out);
         read_tsv(path, |line| {
-            let mut fields = line.splitn(5, '\t');
-            let (Some(raw), Some(favorite @ ("0" | "1")), Some(position), Some(duration), tail) = (
+            let mut fields = line.split('\t');
+            let (Some(raw), Some(favorite @ ("0" | "1")), Some(position), Some(duration), None) = (
                 fields.next(),
                 fields.next(),
                 fields.next(),
@@ -302,15 +284,6 @@ impl Store {
                 return RowStatus::NeedsRewrite;
             }
             let mut needs_rewrite = !canonical_hex_matches(raw, &key);
-            if let Some(extra) = tail {
-                if valid_extra_tail(extra) {
-                    extras.insert(key.clone(), extra.to_owned());
-                } else {
-                    return RowStatus::Corrupt;
-                }
-            } else {
-                extras.remove(&key);
-            }
             let cost = key.len() * 2 + MAX_RECORD_FIELDS;
             if out
                 .insert(
@@ -402,7 +375,6 @@ impl Store {
             || !self.recent_title_updates.is_empty()
             || self.edits.is_empty()
             || self.edits.values().any(|e| e.favorite.is_some())
-            || self.dir_has_legacy()?
         {
             return None;
         }
@@ -420,11 +392,6 @@ impl Store {
             edits: self.edits.clone(),
             cancel,
         })
-    }
-
-    fn dir_has_legacy(&self) -> Option<bool> {
-        let dir = self.target_dir()?;
-        Some(dir.join("uri_records.tsv").exists())
     }
 
     pub fn finish_progress_flush(&mut self, applied: Option<BTreeMap<String, (f64, f64)>>) {
@@ -485,10 +452,8 @@ impl Store {
             return Ok(());
         }
         let path = dir.join("records.tsv");
-        let legacy_path = dir.join("uri_records.tsv");
         let mut records = Records::new();
-        let mut extras = ExtraColumns::new();
-        let legacy_outcome = match Self::read_records(&legacy_path, &mut records, &mut extras) {
+        let current_outcome = match Self::read_records(&path, &mut records) {
             Ok(outcome) => outcome,
             Err(e) => {
                 if self.refresh_records {
@@ -498,17 +463,7 @@ impl Store {
                 return Err(e);
             }
         };
-        let current_outcome = match Self::read_records(&path, &mut records, &mut extras) {
-            Ok(outcome) => outcome,
-            Err(e) => {
-                if self.refresh_records {
-                    self.records_write_blocked = true;
-                    self.refresh_records = false;
-                }
-                return Err(e);
-            }
-        };
-        if legacy_outcome.corrupt || current_outcome.corrupt {
+        if current_outcome.corrupt {
             log::warn!(
                 "parsing records from {} failed; keeping file intact and blocking writes",
                 path.display()
@@ -522,15 +477,7 @@ impl Store {
             return Ok(());
         }
         self.records_write_blocked = false;
-        let legacy = legacy_outcome.existed;
-        if legacy {
-            // Commit the merged base and retire the old file before accepting deletes.
-            // Repeating this pair after interruption is idempotent.
-            prune_records(&mut records, &self.edits);
-            Self::write_records(&path, &records, &extras)?;
-            fs_util::retry_sharing_violation(|| std::fs::remove_file(&legacy_path))?;
-        }
-        let mut changed = current_outcome.needs_rewrite && !legacy;
+        let mut changed = current_outcome.needs_rewrite;
         if self.clear_all_progress {
             changed |= clear_record_progress(&mut records) > 0;
         }
@@ -561,7 +508,7 @@ impl Store {
         }
         changed |= prune_records(&mut records, &self.edits);
         if changed {
-            Self::write_records(&path, &records, &extras)?;
+            Self::write_records(&path, &records)?;
         }
         self.records = records;
         self.rebuild_fast_records();
@@ -572,22 +519,17 @@ impl Store {
         Ok(())
     }
 
-    fn write_records(path: &Path, records: &Records, extras: &ExtraColumns) -> io::Result<()> {
+    fn write_records(path: &Path, records: &Records) -> io::Result<()> {
         let mut text = String::with_capacity(records.len() * 96);
         for (k, r) in records {
             push_hex(k.as_bytes(), &mut text);
-            let _ = write!(
+            let _ = writeln!(
                 text,
                 "\t{}\t{:.3}\t{:.3}",
                 u8::from(r.favorite),
                 r.position,
                 r.duration
             );
-            if let Some(tail) = extras.get(k) {
-                text.push('\t');
-                text.push_str(tail);
-            }
-            text.push('\n');
         }
         fs_util::atomic_write(path, text)
     }

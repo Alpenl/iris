@@ -1370,13 +1370,8 @@ fn stage_windows_portable_zip(archive_path: &Path, extract_dir: &Path) -> Result
         verify_pe_executable_magic(&nested_exe)?;
         return Ok("extracted/Iris".to_owned());
     }
-    let flat_exe = extract_dir.join("iris.exe");
-    if flat_exe.is_file() {
-        verify_pe_executable_magic(&flat_exe)?;
-        return Ok("extracted".to_owned());
-    }
     Err(StageError::InvalidArchive(
-        "iris.exe not found inside Windows portable update archive".into(),
+        "Iris/iris.exe not found inside Windows portable update archive".into(),
     )
     .into())
 }

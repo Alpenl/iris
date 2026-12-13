@@ -214,8 +214,8 @@ pub struct Annotations {
     #[serde(default)]
     pub rating: u8,
     pub color: Option<ColorLabel>,
-    /// Host-only culling flag. Keep existing unflagged records byte-compatible.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Host-only culling flag.
+    #[serde(default)]
     pub rejected: bool,
     #[serde(default)]
     pub markers: BTreeMap<String, TimeMarker>,

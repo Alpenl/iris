@@ -197,7 +197,6 @@ mod tests {
         let legacy = apply(AnnotationEdit::Photo(color)).unwrap();
         let path = dir.path().join("annotations.json");
         let before = std::fs::read_to_string(&path).unwrap();
-        assert!(!before.contains(r#""rejected":"#));
         let rejection = PhotoMarkChange::Rejected {
             before: false,
             after: true,

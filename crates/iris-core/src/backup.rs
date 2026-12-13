@@ -15,9 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::bookmarks::PinnedBookmark;
 use crate::bounded_json::{self, BoundedJsonError};
 use crate::keymap::{Keymap, KeymapScheme};
-use crate::preset::{
-    WorkspacePreset, parse_custom_presets_from_values, validate_custom_presets_list,
-};
+use crate::preset::{WorkspacePreset, validate_custom_presets_list};
 use crate::settings::Settings;
 
 /// Current portable configuration backup schema version.
@@ -329,165 +327,37 @@ fn validate_bookmarks(raw: &[PinnedBookmark]) -> Result<Vec<PinnedBookmark>, Bac
     Ok(out)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawProfileBundle {
-    schema_version: u32,
-    app_version: String,
-    #[serde(default)]
-    exported_unix_secs: Option<u64>,
-    sections: RawBackupSections,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct RawBackupSections {
-    settings_conf: Option<String>,
-    keymap_json: Option<String>,
-    bookmarks: Option<Vec<PinnedBookmark>>,
-    presets: Option<Vec<serde_json::Value>>,
-}
-
-/// Builds a separate, validated candidate for a *confirmed* partial restore. Only
-/// v0.0.11 shipped these retired sections. Never alias them to modern presets or
-/// let their presence relax the normal importer’s schema.
-pub fn prepare_v011_restore(bytes: &[u8]) -> Result<String, BackupError> {
-    let mut doc: serde_json::Value =
-        bounded_json::decode(bytes, MAX_BACKUP_BYTES).map_err(|err| match err {
-            BoundedJsonError::QuotaExceeded => BackupError::TooLarge,
-            BoundedJsonError::Invalid => BackupError::InvalidJson,
-        })?;
-    if doc["app_version"] != "0.0.11" || doc["schema_version"] != BACKUP_SCHEMA_VERSION {
-        return Err(BackupError::InvalidJson);
-    }
-    let sections = doc
-        .get_mut("sections")
-        .and_then(|v| v.as_object_mut())
-        .ok_or(BackupError::InvalidJson)?;
-    let old_presets = sections.remove("custom_presets");
-    let old_layout = sections.remove("shell_layout");
-    if (old_presets.is_none() && old_layout.is_none())
-        || old_presets.is_some_and(|v| !v.is_array())
-        || old_layout.is_some_and(|v| !v.is_object())
-        || sections.contains_key("presets")
-    {
-        return Err(BackupError::InvalidJson);
-    }
-
-    if let Some(conf) = sections.get_mut("settings_conf") {
-        let raw = conf.as_str().ok_or(BackupError::InvalidJson)?;
-        *conf = serde_json::Value::String(v011_settings(raw)?);
-    }
-    let json = serde_json::to_string(&doc).map_err(|_| BackupError::InvalidJson)?;
-    // Reject extra keys inside retained objects, including individual bookmarks.
-    let _: ProfileBundle = bounded_json::decode_exact(json.as_bytes(), MAX_BACKUP_BYTES)
-        .map_err(|_| BackupError::InvalidJson)?;
-    let candidate = inspect_backup_bundle(json.as_bytes())?;
-    if let Some(km) = candidate.bundle.sections.keymap_json {
-        let map: serde_json::Value = bounded_json::decode(km.as_bytes(), MAX_BACKUP_BYTES)
-            .map_err(|_| BackupError::InvalidKeymap("invalid keymap".into()))?;
-        if !map
-            .as_object()
-            .is_some_and(|m| m.len() == 2 && m.contains_key("scheme"))
-            || map["overrides"].as_object().map(|m| m.len())
-                != candidate.summary.keymap_override_count
-        {
-            return Err(BackupError::InvalidKeymap(
-                "unsupported legacy keymap".into(),
-            ));
-        }
-    }
-    Ok(json)
-}
-
-// Frozen v0.0.11 settings::FIELDS. Reject misspelled or newer keys rather than
-// importing defaults for a configuration the compatibility path cannot interpret.
-fn v011_settings(raw: &str) -> Result<String, BackupError> {
-    const KEYS: &str = "
-    directory_side directory_width directory_open remember_window_size window_width
-    window_height volume speed remember_speed on_eof seek_step hwdec resume_playback
-    sub_lang sub_scale sub_pos sub_font sub_border_size sub_shadow_offset sub_back_opacity
-    sub_ass_override deinterlace audio_channels audio_eq_preset video_wheel ctrl_wheel
-    shift_wheel middle_click video_double_click side_buttons single_click_pause
-    photo_double_click_actual fullscreen_hide_ms photo_default sort_by sort_order
-    screenshot_subs screenshot_format screenshot_dir always_on_top photo_filmstrip
-    disabled_plugins theme_id active_preset floating_dock hide_titlebar show_titlebar_meta
-    compact_controls layout_template osd_anchor audio_device volume_boost
-    audio_pitch_correction ui_font_scale ui_font mono_font auto_update locale
-    ";
-    let mut seen = BTreeSet::new();
-    let mut result = String::new();
-    if has_conf_forbidden_chars(raw) {
-        return Err(BackupError::InvalidSettings("invalid characters".into()));
-    }
-    for line in raw.lines().filter(|line| !line.trim().is_empty()) {
-        let key = line
-            .split_once('=')
-            .map(|(key, _)| key.trim())
-            .unwrap_or_default();
-        if !KEYS.split_ascii_whitespace().any(|k| k == key) || !seen.insert(key) {
-            return Err(BackupError::InvalidSettings(
-                "unknown or duplicate legacy key".into(),
-            ));
-        }
-        // A retired id can collide with an unrelated current preset.
-        if !matches!(
-            key,
-            "active_preset"
-                | "floating_dock"
-                | "hide_titlebar"
-                | "show_titlebar_meta"
-                | "compact_controls"
-                | "layout_template"
-        ) {
-            result.push_str(line);
-            result.push('\n');
-        }
-    }
-    if result.is_empty() {
-        return Err(BackupError::InvalidSettings(
-            "no compatible settings".into(),
-        ));
-    }
-    Ok(result)
-}
-
 /// Decodes and validates a [`ProfileBundle`] from raw UTF-8 JSON bytes without mutating disk or stores.
 pub fn inspect_backup_bundle(bytes: &[u8]) -> Result<ValidatedBundle, BackupError> {
-    let raw: RawProfileBundle =
+    let mut bundle: ProfileBundle =
         bounded_json::decode(bytes, MAX_BACKUP_BYTES).map_err(|err| match err {
             BoundedJsonError::QuotaExceeded => BackupError::TooLarge,
             BoundedJsonError::Invalid => BackupError::InvalidJson,
         })?;
-    if raw.schema_version != BACKUP_SCHEMA_VERSION {
-        return Err(BackupError::UnsupportedSchemaVersion(raw.schema_version));
+    if bundle.schema_version != BACKUP_SCHEMA_VERSION {
+        return Err(BackupError::UnsupportedSchemaVersion(bundle.schema_version));
     }
-    if has_control_or_bidi(&raw.app_version) || raw.app_version.len() > 64 {
+    if has_control_or_bidi(&bundle.app_version) || bundle.app_version.len() > 64 {
         return Err(BackupError::InvalidJson);
     }
-    if raw.sections.settings_conf.is_none()
-        && raw.sections.keymap_json.is_none()
-        && raw.sections.bookmarks.is_none()
-        && raw.sections.presets.is_none()
-    {
+    if bundle.sections.is_empty() {
         return Err(BackupError::EmptyBundle);
     }
 
-    let settings = match &raw.sections.settings_conf {
+    let settings = match &bundle.sections.settings_conf {
         Some(conf) => {
             if has_conf_forbidden_chars(conf) {
                 return Err(BackupError::InvalidSettings(
                     "settings_conf contains disallowed control or bidi characters".into(),
                 ));
             }
-            let parsed =
-                Settings::parse_backup_conf_text(conf).map_err(BackupError::InvalidSettings)?;
+            let parsed = Settings::parse_conf_text(conf).map_err(BackupError::InvalidSettings)?;
             Some(parsed)
         }
         None => None,
     };
 
-    let keymap = match &raw.sections.keymap_json {
+    let keymap = match &bundle.sections.keymap_json {
         Some(raw_km) => Some(
             Keymap::validate_import_json(raw_km)
                 .map_err(|e| BackupError::InvalidKeymap(e.to_string()))?,
@@ -495,30 +365,19 @@ pub fn inspect_backup_bundle(bytes: &[u8]) -> Result<ValidatedBundle, BackupErro
         None => None,
     };
 
-    let bookmarks = match &raw.sections.bookmarks {
+    let bookmarks = match &bundle.sections.bookmarks {
         Some(list) => Some(validate_bookmarks(list)?),
         None => None,
     };
 
-    let presets = match raw.sections.presets {
-        Some(raw_list) => {
-            let migrated =
-                parse_custom_presets_from_values(raw_list).map_err(BackupError::InvalidPresets)?;
-            Some(validate_custom_presets_list(migrated).map_err(BackupError::InvalidPresets)?)
+    let presets = match bundle.sections.presets.take() {
+        Some(list) => {
+            let validated =
+                validate_custom_presets_list(list).map_err(BackupError::InvalidPresets)?;
+            bundle.sections.presets = Some(validated.clone());
+            Some(validated)
         }
         None => None,
-    };
-
-    let bundle = ProfileBundle {
-        schema_version: raw.schema_version,
-        app_version: raw.app_version,
-        exported_unix_secs: raw.exported_unix_secs,
-        sections: BackupSections {
-            settings_conf: raw.sections.settings_conf,
-            keymap_json: raw.sections.keymap_json,
-            bookmarks: raw.sections.bookmarks,
-            presets: presets.clone(),
-        },
     };
 
     let summary = BackupSummary {
@@ -622,166 +481,60 @@ mod tests {
     }
 
     #[test]
-    fn reject_settings_that_cannot_survive_a_backup_import() {
-        for conf in ["ui_size = huge", "future_hdr_profile = custom"] {
-            let input = serde_json::json!({
-                "schema_version": 1,
-                "app_version":"0.0.99",
-                "sections": {"settings_conf":conf}
-            });
-            assert!(
-                matches!(
-                    inspect_backup_bundle(input.to_string().as_bytes()),
-                    Err(BackupError::InvalidSettings(_))
-                ),
-                "{conf}"
-            );
-        }
-    }
-
-    #[test]
     fn inspect_rejects_oversize_unknown_fields_duplicates_bad_schema_and_bidi() {
         // Oversize > 2 MiB
         let big = vec![b' '; MAX_BACKUP_BYTES + 1];
         assert_eq!(inspect_backup_bundle(&big), Err(BackupError::TooLarge));
 
         // Unknown top-level field
-        let unknown = br#"{"schema_version":1,"app_version":"0.0.11","extra":true,"sections":{"settings_conf":"theme_id = oled\n"}}"#;
+        let unknown = br#"{"schema_version":1,"app_version":"0.0.40","extra":true,"sections":{"settings_conf":"theme_id = oled\n"}}"#;
         assert_eq!(
             inspect_backup_bundle(unknown),
             Err(BackupError::InvalidJson)
         );
 
-        // Unknown retired section (`custom_presets` / `shell_layout`) rejected strictly
-        let retired_section =
-            br#"{"schema_version":1,"app_version":"0.0.11","sections":{"custom_presets":[]}}"#;
+        // Unknown section rejected strictly
+        let unknown_section =
+            br#"{"schema_version":1,"app_version":"0.0.40","sections":{"custom_presets":[]}}"#;
         assert_eq!(
-            inspect_backup_bundle(retired_section),
+            inspect_backup_bundle(unknown_section),
             Err(BackupError::InvalidJson)
         );
 
         // Duplicate JSON keys
-        let dup = br#"{"schema_version":1,"schema_version":1,"app_version":"0.0.11","sections":{"settings_conf":"theme_id = oled\n"}}"#;
+        let dup = br#"{"schema_version":1,"schema_version":1,"app_version":"0.0.40","sections":{"settings_conf":"theme_id = oled\n"}}"#;
         assert_eq!(inspect_backup_bundle(dup), Err(BackupError::InvalidJson));
 
         // Unsupported schema version
-        let v2 = br#"{"schema_version":2,"app_version":"0.0.11","sections":{"settings_conf":"theme_id = oled\n"}}"#;
+        let v2 = br#"{"schema_version":2,"app_version":"0.0.40","sections":{"settings_conf":"theme_id = oled\n"}}"#;
         assert_eq!(
             inspect_backup_bundle(v2),
             Err(BackupError::UnsupportedSchemaVersion(2))
         );
 
         // Empty sections
-        let empty = br#"{"schema_version":1,"app_version":"0.0.11","sections":{}}"#;
+        let empty = br#"{"schema_version":1,"app_version":"0.0.40","sections":{}}"#;
         assert_eq!(inspect_backup_bundle(empty), Err(BackupError::EmptyBundle));
 
+        // Malformed settings syntax rejected
+        let bad_conf = br#"{"schema_version":1,"app_version":"0.0.40","sections":{"settings_conf":"missing_equals\n"}}"#;
+        assert!(matches!(
+            inspect_backup_bundle(bad_conf),
+            Err(BackupError::InvalidSettings(_))
+        ));
+
         // Bidi override inside settings_conf
-        let bidi_conf = "{\"schema_version\":1,\"app_version\":\"0.0.11\",\"sections\":{\"settings_conf\":\"theme_id = oled\\u202e\\n\"}}";
+        let bidi_conf = "{\"schema_version\":1,\"app_version\":\"0.0.40\",\"sections\":{\"settings_conf\":\"theme_id = oled\\u202e\\n\"}}";
         assert!(matches!(
             inspect_backup_bundle(bidi_conf.as_bytes()),
             Err(BackupError::InvalidSettings(_))
         ));
 
         // Private tokenized bookmark URI rejected
-        let priv_bm = br#"{"schema_version":1,"app_version":"0.0.11","sections":{"bookmarks":[{"id":"bm-1","name":"Secret","uri":"https://a.test/v.mp4?token=123"}]}}"#;
+        let priv_bm = br#"{"schema_version":1,"app_version":"0.0.40","sections":{"bookmarks":[{"id":"bm-1","name":"Secret","uri":"https://a.test/v.mp4?token=123"}]}}"#;
         assert!(matches!(
             inspect_backup_bundle(priv_bm),
             Err(BackupError::InvalidBookmarks(_))
         ));
-    }
-
-    #[test]
-    fn v011_compatibility_never_accepts_ambiguous_or_unknown_sections() {
-        for sections in [
-            r#"{"custom_presets":[],"presets":[],"settings_conf":"speed = 1.5"}"#,
-            r#"{"custom_presets":[],"future":{},"settings_conf":"speed = 1.5"}"#,
-            r#"{"shell_layout":{},"custom_presets":[]}"#,
-            r#"{"custom_presets":null,"settings_conf":"speed = 1.5"}"#,
-            r#"{"custom_presets":[],"custom_presets":[],"settings_conf":"speed = 1.5"}"#,
-            r#"{"custom_presets":[],"settings_conf":"future = yes"}"#,
-            r#"{"custom_presets":[],"settings_conf":"speed = 1.5\nspeed = 2.0"}"#,
-            r#"{"custom_presets":[],"keymap_json":"{\"scheme\":\"iina\",\"overrides\":{},\"extra\":1}"}"#,
-            r#"{"shell_layout":{},"bookmarks":[{"id":"one","name":"A","uri":"file:///clips","extra":1}]}"#,
-        ] {
-            let raw =
-                format!(r#"{{"schema_version":1,"app_version":"0.0.11","sections":{sections}}}"#);
-            assert!(
-                super::prepare_v011_restore(raw.as_bytes()).is_err(),
-                "{sections}"
-            );
-        }
-        let modern = br#"{"schema_version":1,"app_version":"0.0.34","sections":{"custom_presets":[],"settings_conf":"speed = 1.5"}}"#;
-        assert_eq!(
-            super::prepare_v011_restore(modern),
-            Err(BackupError::InvalidJson)
-        );
-    }
-
-    #[test]
-    fn inspect_migrates_legacy_preset_chrome_style_hide_titlebar_and_floating_dock() {
-        use crate::settings::{DockStyle, FitWindowToVideoPreference, WindowFrame};
-
-        let legacy_bundle = br#"{
-            "schema_version": 1,
-            "app_version": "0.0.30",
-            "sections": {
-                "presets": [
-                    {
-                        "id": "legacy-floating",
-                        "name": "Legacy Floating",
-                        "layout": {
-                            "theme_id": "oled",
-                            "chrome_style": "floating",
-                            "fit_window_to_video": "auto"
-                        }
-                    },
-                    {
-                        "id": "legacy-dual",
-                        "name": "Legacy Dual",
-                        "layout": {
-                            "chrome_style": "dual_row"
-                        }
-                    },
-                    {
-                        "id": "legacy-titlebar",
-                        "name": "Legacy Hide Titlebar",
-                        "layout": {
-                            "hide_titlebar": true
-                        }
-                    },
-                    {
-                        "id": "legacy-dock",
-                        "name": "Legacy Floating Dock",
-                        "layout": {
-                            "floating_dock": true
-                        }
-                    }
-                ]
-            }
-        }"#;
-
-        let parsed = inspect_backup_bundle(legacy_bundle).expect("legacy bundle parses");
-        let presets = parsed.presets.as_ref().expect("presets section");
-        assert_eq!(presets.len(), 4);
-
-        let p0 = presets[0].layout.as_ref().unwrap();
-        assert_eq!(p0.window_frame, Some(WindowFrame::Frameless));
-        assert_eq!(p0.dock_style, Some(DockStyle::Floating));
-        assert_eq!(
-            p0.fit_window_to_video,
-            Some(FitWindowToVideoPreference::Off)
-        );
-
-        let p1 = presets[1].layout.as_ref().unwrap();
-        assert_eq!(p1.window_frame, Some(WindowFrame::Standard));
-        assert_eq!(p1.dock_style, Some(DockStyle::DualRow));
-
-        let p2 = presets[2].layout.as_ref().unwrap();
-        assert_eq!(p2.window_frame, Some(WindowFrame::Frameless));
-        assert_eq!(p2.dock_style, Some(DockStyle::Standard));
-
-        let p3 = presets[3].layout.as_ref().unwrap();
-        assert_eq!(p3.window_frame, Some(WindowFrame::Frameless));
-        assert_eq!(p3.dock_style, Some(DockStyle::Floating));
     }
 }

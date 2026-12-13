@@ -229,12 +229,9 @@ impl MediaUri {
         }
     }
 
-    /// Parses a canonical URI string (`file://`, `plugin://`, `http(s)://`) or local path.
-    /// Legacy persisted schemes (`webdav://`) are handled by [`Self::parse_persisted`].
+    /// Parses a canonical URI string (`file://`, `iris-plugin://`, `http(s)://`) or local path.
     pub fn parse(s: &str) -> Self {
-        if let Some(rest) =
-            strip_prefix_ci(s, "iris-plugin://").or_else(|| strip_prefix_ci(s, "plugin://"))
-        {
+        if let Some(rest) = strip_prefix_ci(s, "iris-plugin://") {
             let mut parts = rest.splitn(3, '/');
             let plugin_id = parts
                 .next()
@@ -315,18 +312,6 @@ impl MediaUri {
         MediaUri::Local(PathBuf::new())
     }
 
-    /// Parses a persisted URI string, upgrading legacy `webdav://` / `iris-webdav://` records
-    /// from earlier Iris versions into canonical `MediaUri::Plugin` form.
-    pub fn parse_persisted(raw: &str) -> Self {
-        crate::legacy::webdav::upgrade_legacy_uri(raw)
-            .map(|u| MediaUri::Plugin {
-                plugin_id: u.plugin_id.to_owned(),
-                source_id: u.source_id,
-                entry_id: u.entry_id,
-            })
-            .unwrap_or_else(|| Self::parse(raw))
-    }
-
     /// Converts an unambiguous local file URL. Remote authorities, relative
     /// paths, generated separators and URL options cannot enter this path.
     pub fn local_file_uri_path(s: &str) -> Option<PathBuf> {
@@ -359,31 +344,6 @@ impl MediaUri {
             return None;
         }
         path.is_absolute().then_some(path)
-    }
-
-    // Older records could serialize an explicit Windows UNC path using URL's
-    // remote FILE authority. Keep this compatibility confined to stored data.
-    #[cfg(windows)]
-    pub(crate) fn legacy_unc_file_uri_path(s: &str) -> Option<PathBuf> {
-        let rest = strip_prefix_ci(s, "file://")?;
-        let (host, tail) = rest.split_once('/')?;
-        if host.is_empty()
-            || host.eq_ignore_ascii_case("localhost")
-            || !host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-            || tail.is_empty()
-            || !valid_file_url_tail(tail)
-        {
-            return None;
-        }
-        let url = Url::parse(s).ok()?;
-        if url.path().trim_start_matches('/').is_empty() || url.path().starts_with("//") {
-            return None;
-        }
-        let path = url.to_file_path().ok()?;
-        matches!(path.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::UNC(_, share) if !share.is_empty()))
-            .then_some(path)
     }
 
     /// Direct URLs with userinfo, queries or fragments are session-only. Parameter
@@ -482,7 +442,7 @@ impl Serialize for MediaUri {
 impl<'de> Deserialize<'de> for MediaUri {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
-        Ok(MediaUri::parse_persisted(&raw))
+        Ok(MediaUri::parse(&raw))
     }
 }
 
@@ -527,9 +487,6 @@ fn starts_with_known_scheme(s: &str) -> bool {
         "file://",
         "http://",
         "https://",
-        "webdav://",
-        "iris-webdav://",
-        "plugin://",
         "iris-plugin://",
         "iris-local:",
         "iris-local-windows:",
@@ -616,32 +573,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_webdav_uris_upgrade_losslessly_via_parse_persisted() {
-        let parsed =
-            MediaUri::parse_persisted("webdav://home-nas/Movies/Sci%20Fi%20%231/ep%2002.mkv");
-        assert_eq!(
-            parsed,
-            MediaUri::Plugin {
-                plugin_id: "iris.webdav".into(),
-                source_id: "home-nas".into(),
-                entry_id: "/Movies/Sci Fi #1/ep 02.mkv".into(),
-            }
-        );
-        assert_eq!(parsed.display_name(), "ep 02.mkv");
-        assert_eq!(parsed.as_local_path(), None);
-
-        let root = MediaUri::parse_persisted("webdav://home-nas");
-        assert_eq!(
-            root,
-            MediaUri::Plugin {
-                plugin_id: "iris.webdav".into(),
-                source_id: "home-nas".into(),
-                entry_id: "/".into(),
-            }
-        );
-    }
-
-    #[test]
     fn local_urls_require_an_unambiguous_local_path() {
         for value in [
             "file://server/share/clip.mp4",
@@ -705,10 +636,6 @@ mod tests {
         let encoded = ordinary.to_uri_string();
         assert!(encoded.starts_with("iris-local:"));
         assert_eq!(MediaUri::parse(&encoded), ordinary);
-        assert_eq!(
-            MediaUri::legacy_unc_file_uri_path("file://nas/media/clip.mp4").as_deref(),
-            ordinary.as_local_path()
-        );
         use std::os::windows::ffi::OsStringExt;
         let opaque = MediaUri::from(PathBuf::from(std::ffi::OsString::from_wide(&[0xd800, 65])));
         assert_eq!(MediaUri::parse(&opaque.to_uri_string()), opaque);
