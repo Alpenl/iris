@@ -24,6 +24,6 @@ Once both crates are published at 0.0.2, you can use `iris-plugin-sdk = "0.0.2"`
 
 This crate tracks the Iris plugin interface version (`PLUGIN_API_VERSION`), not the Iris app version. Iris refuses plugins whose `api_version` it does not support, and says which side needs updating. See the [compatibility table](https://iris-plugins.github.io/iris-website/plugins/overview/).
 
-Docs: [plugin guide](https://iris-plugins.github.io/iris-website/en/plugins/overview/) · [manifest reference](https://iris-plugins.github.io/iris-website/en/reference/manifest/) · [examples](https://github.com/Alpenl/iris/tree/main/examples/plugins)
+Docs: [plugin guide](https://iris-plugins.github.io/iris-website/en/plugins/overview/) · [manifest reference](https://iris-plugins.github.io/iris-website/en/reference/manifest/) · templates: [Rust plugin](https://github.com/iris-plugins/iris-plugin-template) · [theme](https://github.com/iris-plugins/iris-theme-template)
 
 Licensed under MIT or Apache-2.0, at your option.
