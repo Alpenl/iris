@@ -12,7 +12,9 @@ use iris_core::settings::Settings;
 use iris_core::store::FolderSkip;
 
 use super::super::WindowShell;
-use super::super::kit::form::{chip_button, segmented, setting_row, stepper_box, toggle};
+use super::super::kit::form::{
+    StepAvailability, chip_button, segmented, setting_row, stepper_box, toggle,
+};
 use super::super::kit::{hstack, section_label, tab_strip_item, vstack};
 use super::super::state::PlaybackView;
 use super::super::strings::settings::{self as s_str, media as s_media};
@@ -122,6 +124,7 @@ fn folder_skip_controls(
             } else {
                 ("folder-outro", rule.outro_seconds)
             };
+            let steps = StepAvailability::between(seconds, 0, u16::MAX);
             let step = |delta: i16| {
                 let value = seconds.saturating_add_signed(delta);
                 edit(if intro {
@@ -139,18 +142,27 @@ fn folder_skip_controls(
             let display = s_media::folder_skip_value(loc, seconds);
             let (label, hint) = s_media::folder_skip_copy(loc, intro);
             let control = hstack(6.)
-                .child(chip_button((id, 2usize), "−10s", false, t).on_click(step(-10)))
+                .child(
+                    chip_button((id, 2usize), "−10s", false, t)
+                        .disabled(!steps.decrease)
+                        .on_click(step(-10)),
+                )
                 .child(stepper_box(
                     (id, 0usize),
                     (id, 1usize),
                     display,
+                    steps,
                     t.window_bg,
                     t,
                     cx,
                     step(-1),
                     step(1),
                 ))
-                .child(chip_button((id, 3usize), "+10s", false, t).on_click(step(10)));
+                .child(
+                    chip_button((id, 3usize), "+10s", false, t)
+                        .disabled(!steps.increase)
+                        .on_click(step(10)),
+                );
             setting_row(label, hint, control, t)
         }))
 }

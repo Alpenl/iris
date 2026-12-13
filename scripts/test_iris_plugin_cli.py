@@ -6,6 +6,8 @@ from importlib.util import module_from_spec, spec_from_file_location
 import io
 import json
 import os
+import re
+import subprocess
 from pathlib import Path
 import socket
 import sys
@@ -45,7 +47,7 @@ class IrisPluginCliTests(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def test_init_all_three_templates_and_pack_deterministically(self):
-        sdk_stub = Path("/opt/iris/crates/iris-plugin-sdk")
+        sdk = iris_plugin.ROOT / "crates/iris-plugin-sdk"
         for template in ("basic", "source", "theme"):
             proj = self.root / f"proj-{template}"
             pid = f"vendor.sample-{template}"
@@ -59,7 +61,7 @@ class IrisPluginCliTests(unittest.TestCase):
                 "--template",
                 template,
                 "--sdk-path",
-                str(sdk_stub),
+                str(sdk),
                 "--version",
                 "1.2.3",
                 "--author",
@@ -90,7 +92,7 @@ class IrisPluginCliTests(unittest.TestCase):
                 self.assertEqual(manifest["entry"], "plugin.wasm")
                 self.assertTrue((proj / "rust-toolchain.toml").is_file())
                 cargo = tomllib.loads((proj / "Cargo.toml").read_text(encoding="utf-8"))
-                self.assertEqual(cargo["dependencies"]["iris-plugin-sdk"]["path"], sdk_stub.as_posix())
+                self.assertEqual(cargo["dependencies"]["iris-plugin-sdk"]["path"], "vendor/iris-plugin-sdk")
                 self.assertEqual(cargo["lib"]["crate-type"], ["cdylib", "rlib"])
                 lib_rs = (proj / "src/lib.rs").read_text(encoding="utf-8")
                 self.assertIn("MockHost", lib_rs)
@@ -146,6 +148,69 @@ class IrisPluginCliTests(unittest.TestCase):
             self.assertTrue((dev_stage / "plugin.json").is_file())
             self.assertTrue((dev_stage / "assets/info.txt").is_file())
             self.assertEqual((dev_stage / "plugin.wasm").is_file(), template != "theme")
+
+    def test_manifest_fields_match_the_serialized_api_and_every_example(self):
+        # Each of these deny_unknown_fields structs currently uses unrenamed public fields.
+        api = SCRIPT_DIR.parent / "crates/iris-api/src"
+        types = {
+            "plugin": ("v2/manifest.rs", "Manifest"),
+            "network": ("v2/manifest.rs", "NetworkDeclaration"),
+            "host_rule": ("v2/manifest.rs", "HostRule"),
+            "sources": ("v2/source.rs", "SourceDescriptor"),
+            "commands": ("manifest.rs", "CommandSpec"),
+            "source_provider": ("manifest.rs", "SourceProviderSpec"),
+            "theme": ("workbench.rs", "UiThemeSpec"),
+            "theme.shell": ("workbench.rs", "UiShellSpec"),
+            "preset": ("preset.rs", "PresetSpec"),
+            "preset.layout": ("preset.rs", "PresetLayoutSpec"),
+            "preset.playback": ("preset.rs", "PresetPlaybackSpec"),
+        }
+        self.assertEqual(iris_plugin.MANIFEST_FIELDS.keys(), types.keys())
+        for section, (path, name) in types.items():
+            with self.subTest(section=section):
+                body = (api / path).read_text(encoding="utf-8").split("pub struct " + name + " {", 1)[1].split("\n}", 1)[0]
+                fields = set(re.findall(r"(?m)^\s*pub (\w+):", body))
+                self.assertEqual(set(iris_plugin.MANIFEST_FIELDS[section].split()), fields)
+        root = SCRIPT_DIR.parent
+        for template in [*root.glob("examples/plugins/*/plugin.json"), *root.glob("crates/iris-plugin-*/plugin.json")]:
+            with self.subTest(template=template):
+                iris_plugin.validate_manifest(json.loads(template.read_bytes()), allow_official=True)
+
+    def test_generated_release_and_local_packer_reject_the_same_invalid_manifests(self):
+        project = self.root / "declarative"
+        code, _, err = self._run_cli("init", str(project), "--id", "vendor.strict", "--name", "Strict",
+                                     "--template", "theme")
+        self.assertEqual(code, 0, err)
+        packer = project / ".github/iris-plugin.py"
+        self.assertEqual(packer.read_bytes(), (SCRIPT_DIR / "iris-plugin.py").read_bytes())
+        self.assertIn(".github/iris-plugin.py pack . --release",
+                      (project / ".github/workflows/release.yml").read_text())
+        path = project / "plugin.json"
+        base = json.loads(path.read_bytes())
+        for extra, key in [
+            ({"theme": {"future_palette_hint": "#112233"}}, "future_palette_hint"),
+            ({"theme": {"density": "compact"}}, "density"),
+            ({"theme": {"shell": {"titlebar": "hidden"}}}, "titlebar"),
+            ({"preset": {"name": "x", "layout": {"chrome_style": "floating"}}}, "chrome_style"),
+            ({"preset": {"name": "x", "layout": {"dock_style": "dual_row"}}}, "dock_style"),
+            ({"commands": [{"id": "x", "title": "X", "future": 1}]}, "future"),
+            ({"api_version": "0.0.1"}, "api_version"),
+        ]:
+            with self.subTest(key=key):
+                path.write_text(json.dumps(base | extra), encoding="utf-8")
+                code, _, err = self._run_cli("pack", str(project), "--no-build")
+                self.assertNotEqual(code, 0)
+                self.assertIn(key, err)
+                self.assertFalse((project / "dist").exists())
+        result = subprocess.run([sys.executable, "-B", packer, "pack", ".", "--release"], cwd=project,
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("api_version", result.stderr)
+        self.assertFalse((project / "dist").exists())
+        path.write_text(json.dumps(base), encoding="utf-8")
+        subprocess.run([sys.executable, "-B", packer, "pack", ".", "--release"], cwd=project,
+                       capture_output=True, check=True)
+        self.assertTrue((project / "dist/SHA256SUMS").is_file())
 
     def test_init_and_pack_reject_reserved_iris_namespace_and_invalid_ids(self):
         for bad_id in ("iris.official", "IRIS.Sneaky", "bad..id", "-leading", "trailing-", "has space", "vendor.CON", "a" * 65):
@@ -269,31 +334,27 @@ class IrisPluginCliTests(unittest.TestCase):
         code_bad, _, _ = self._run_cli("reload", "iris.webdav", "--control", str(sock_path))
         self.assertNotEqual(code_bad, 0)
 
-    def test_init_fallback_sdk_dep_uses_crates_io_version(self):
-        empty_repo = self.root / "outside-checkout"
-        empty_repo.mkdir()
+    def test_wasm_template_build_inputs_are_portable_and_match_the_selected_api(self):
         proj = self.root / "standalone-plugin"
-        with patch.object(iris_plugin, "ROOT", empty_repo):
-            self.assertEqual(
-                iris_plugin._resolve_sdk_dep(proj, None),
-                f'"{iris_plugin.PLUGIN_API_VERSION}"',
-            )
-            code, _, err = self._run_cli(
-                "init",
-                str(proj),
-                "--id",
-                "vendor.standalone",
-                "--name",
-                "Standalone",
-                "--template",
-                "basic",
-            )
-        self.assertEqual(code, 0, msg=f"standalone init failed: {err}")
-        cargo = tomllib.loads((proj / "Cargo.toml").read_text(encoding="utf-8"))
-        self.assertEqual(
-            cargo["dependencies"]["iris-plugin-sdk"],
-            iris_plugin.PLUGIN_API_VERSION,
-        )
+        args = ["init", str(proj), "--id", "vendor.standalone", "--name", "Standalone"]
+        with patch.object(iris_plugin, "ROOT", self.root / "outside-checkout"):
+            code, _, err = self._run_cli(*args)
+            self.assertNotEqual(code, 0)
+            self.assertIn("--sdk-path", err)
+        code, _, err = self._run_cli(*args)
+        self.assertEqual(code, 0, err)
+        moved = proj.rename(self.root / "other-runner")
+        cargo = tomllib.loads((moved / "Cargo.toml").read_text(encoding="utf-8"))
+        guest = moved / cargo["dependencies"]["iris-plugin-sdk"]["path"]
+        self.assertTrue(guest.is_relative_to(moved))
+        for name in ("iris-api", "iris-plugin-sdk"):
+            snapshot = guest.parent / name
+            original = iris_plugin.ROOT / "crates" / name
+            for path in (original / "Cargo.toml", *(original / "src").rglob("*.rs")):
+                self.assertEqual((snapshot / path.relative_to(original)).read_bytes(), path.read_bytes())
+            self.assertFalse((snapshot / "target").exists())
+        for notice in ("LICENSE-APACHE", "LICENSE-MIT"):
+            self.assertTrue((guest.parent / notice).is_file())
 
     def test_check_devtools_gates_keeps_dev_sideload_a_runtime_setting(self):
         valid_pkgs = {
@@ -314,6 +375,89 @@ class IrisPluginCliTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "missing devtools cfg gate"):
             check_project.check_control_gate("crates/iris-app/src/model/debug.rs",
                                              "impl AppModel<Session> { pub fn debug_mpv_command() {} }")
+
+    def test_declarative_types_and_enums_match_the_api(self):
+        api = SCRIPT_DIR.parent / "crates/iris-api/src"
+        source = "\n".join((api / name).read_text(encoding="utf-8") for name in ("workbench.rs", "preset.rs"))
+        non_optional = set()
+        enums = set()
+        for section, name in (("theme", "UiThemeSpec"), ("theme.shell", "UiShellSpec"),
+                              ("preset", "PresetSpec"), ("preset.layout", "PresetLayoutSpec"),
+                              ("preset.playback", "PresetPlaybackSpec")):
+            body = source.split(f"pub struct {name} {{", 1)[1].split("\n}", 1)[0]
+            fields = {}
+            for key, kind in re.findall(r"(?m)^\s*pub (\w+): (.+),$", body):
+                if kind.startswith("Option<"):
+                    kind = kind[7:-1]
+                else:
+                    non_optional.add(f"{section}.{key}")
+                fields[key] = kind
+                if f"pub enum {kind} {{" in source:
+                    enums.add(kind)
+            self.assertEqual(iris_plugin.UI_FIELD_TYPES[section], fields, section)
+        self.assertEqual(iris_plugin.UI_NON_OPTIONAL, non_optional)
+        self.assertEqual(iris_plugin.UI_ENUMS.keys(), enums)
+        for name, values in iris_plugin.UI_ENUMS.items():
+            if name == "PresetThemeSpec":
+                ids = source.split("pub const BUILTIN_THEME_IDS:", 1)[1].split(";", 1)[0]
+                expected = ["self", *re.findall(r'"(\w+)"', ids)]
+            else:
+                body = source.split(f"pub enum {name} {{", 1)[1].split("\n}", 1)[0]
+                variants = re.findall(r"(?m)^\s*(\w+),$", body)
+                expected = [re.sub(r"(?<!^)([A-Z])", r"_\1", v).lower() for v in variants]
+            self.assertCountEqual(values, expected, name)
+
+    def test_validate_manifest_checks_declarative_types_and_preserves_optional_nulls(self):
+        base = {"id": "vendor.ui", "name": "UI", "version": "1", "protocol": 2, "abi": 2,
+                "api_version": iris_plugin.PLUGIN_API_VERSION, "entry": None, "permissions": ["ui_theme"]}
+        iris_plugin.validate_manifest(base | {"theme": {}, "preset": None})
+        iris_plugin.validate_manifest(base | {"theme": None, "preset": {"name": "Study", "layout": None}})
+        iris_plugin.validate_manifest(base | {
+            "theme": {"mode": None, "icons": {}, "shell": {"hide_dividers": False, "dock_margin": None}},
+            "preset": {"name": "Study", "layout": {"theme": " self ", "window_size": [960, 540.5]},
+                       "playback": {"on_eof": None, "speed": 1, "aspect": "ratio16x9", "sub_pos": 80,
+                                    "audio_eq_preset": "late_night", "volume_boost": False}},
+        })
+        for section, key, value in [
+            ("theme", "mode", "oled_future"), ("theme", "mode", 123), ("theme", "accent", 0),
+            ("theme", "icons", None), ("theme", "icons", {"play": 4}), ("theme", "row_height", True),
+            ("theme.shell", "hide_dividers", 0), ("theme.shell", "dock_margin", "8"),
+            ("preset", "name", None), ("preset.layout", "theme", "plugin:other"),
+            ("preset.layout", "fit_window_to_video", "off"), ("preset.layout", "sidebar_mode", "plugins"),
+            ("preset.layout", "window_size", [900]), ("preset.layout", "window_size", [900, False]),
+            ("preset.playback", "on_eof", "future_mode"), ("preset.playback", "aspect", "16:9"),
+            ("preset.playback", "audio_channels", 1), ("preset.playback", "speed", True),
+            ("preset.playback", "seek_step", float("inf")), ("preset.playback", "sub_pos", 80.0),
+            ("preset.playback", "sub_pos", 2**63), ("preset.playback", "sub_back_opacity", 256),
+            ("preset.playback", "single_click_pause", 1),
+        ]:
+            with self.subTest(section=section, key=key, value=value):
+                manifest = base | {"theme": {}, "preset": {"name": "Study"}}
+                target = manifest
+                for part in section.split("."):
+                    target = target.setdefault(part, {})
+                target[key] = value
+                with self.assertRaisesRegex(ValueError, re.escape(f"{section}.{key}")):
+                    iris_plugin.validate_manifest(manifest)
+
+    def test_standalone_theme_pack_checks_values_without_rust(self):
+        project = self.root / "standalone-theme"
+        code, _, err = self._run_cli("init", str(project), "--id", "vendor.theme", "--name", "Theme",
+                                     "--template", "theme")
+        self.assertEqual(code, 0, err)
+        path = project / "plugin.json"
+        base = json.loads(path.read_bytes())
+        for mode in ("oled_future", "light"):
+            path.write_text(json.dumps(base | {"theme": {"mode": mode}}), encoding="utf-8")
+            result = subprocess.run([sys.executable, "-B", ".github/iris-plugin.py", "pack", ".", "--release"],
+                                    cwd=project, env={**os.environ, "PATH": ""}, capture_output=True, text=True)
+            if mode == "light":
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue((project / "dist/SHA256SUMS").is_file())
+            else:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("theme.mode", result.stderr)
+                self.assertFalse((project / "dist").exists())
 
     def test_validate_manifest_allows_declarative_preset_only_package(self):
         preset_only = {

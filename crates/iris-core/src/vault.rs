@@ -510,55 +510,50 @@ impl CredentialVault {
         }
     }
 
-    /// Lists all stored `(key, secret)` pairs in `scope` (e.g. `"plugin.<id>"`).
-    pub fn list_scope(&self, scope: &str) -> BTreeMap<String, String> {
-        let Ok(scope) = validate_id_part("scope", scope) else {
-            return BTreeMap::new();
-        };
-        let out = match &self.backend {
+    /// Remove this exact scope under one writer lock, without fetching the
+    /// secrets. Keep the index on any OS-store failure so deletion can be retried.
+    pub fn delete_scope(&self, scope: &str) -> Result<()> {
+        let scope = validate_id_part("scope", scope)?;
+        match &self.backend {
             VaultBackend::InMemory(store) => {
-                let guard = store.lock().unwrap_or_else(|e| e.into_inner());
-                guard.get(scope).cloned().unwrap_or_default()
+                store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(scope);
             }
             #[cfg(any(debug_assertions, feature = "devtools"))]
             VaultBackend::TestFile(path) => {
-                let read = || -> Result<BTreeMap<String, String>> {
-                    let _lock = try_vault_read_lock(&test_file_lock_path(path))?;
-                    let secrets: ScopedSecrets = read_json_map(path)?;
-                    Ok(secrets.get(scope).cloned().unwrap_or_default())
-                };
-                read().unwrap_or_else(|e| {
-                    log_read_error(e);
-                    BTreeMap::new()
-                })
+                let _lock = test_file_lock(path)?;
+                let mut secrets: ScopedSecrets = read_json_map(path)?;
+                if secrets.remove(scope).is_some() {
+                    write_json_private(path, &secrets)?;
+                }
             }
             VaultBackend::System => {
-                let read = || -> Result<BTreeMap<String, String>> {
-                    let dir = system_dir()?;
-                    let _lock = try_vault_read_lock(&dir.join("vault.lock"))?;
-                    let mut index: CredentialIndex = read_json_map(&index_path(&dir))?;
-                    let mut out = BTreeMap::new();
-                    for key in index.remove(scope).into_iter().flatten() {
-                        match os_store::get(scope, &key) {
-                            Ok(Some(val)) => {
-                                out.insert(key, val);
-                            }
-                            Ok(None) => {}
-                            Err(e) => log_read_error(anyhow::Error::msg(e)),
-                        }
+                let dir = system_dir()?;
+                let _lock = vault_lock(&dir.join("vault.lock"))?;
+                let path = index_path(&dir);
+                let mut index: CredentialIndex = read_json_map(&path)?;
+                if let Some(keys) = index.remove(scope) {
+                    if keys.len() > MAX_SECRETS_PER_SCOPE
+                        || keys
+                            .iter()
+                            .any(|key| validate_id_part("key", key).ok() != Some(key.as_str()))
+                    {
+                        return Err(vault_err(
+                            VaultErrorKind::InvalidArgument,
+                            "invalid credential index",
+                        ));
                     }
-                    Ok(out)
-                };
-                read().unwrap_or_else(|e| {
-                    log_read_error(e);
-                    BTreeMap::new()
-                })
+                    for key in keys {
+                        os_store::delete(scope, &key)
+                            .map_err(|e| vault_err(VaultErrorKind::Backend, e))?;
+                    }
+                    write_json_private(&path, &index)?;
+                }
             }
-        };
-        for secret in out.values() {
-            crate::logging::record_secret_value(secret);
         }
-        out
+        Ok(())
     }
 }
 
@@ -624,6 +619,7 @@ mod tests {
                 .is_err()
         );
         assert!(vault.set_secret("scope", "key", None).is_err());
+        assert!(vault.delete_scope("scope").is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"broken JSON");
 
         let previous = br#"{"scope":{"old_key":"saved"}}"#;
@@ -650,12 +646,18 @@ mod tests {
             vault.get_secret("scope", "old_key").as_deref(),
             Some("saved")
         );
-        assert_eq!(vault.list_scope("scope").len(), 1);
+        assert!(vault.delete_scope("scope").is_err());
         assert!(vault.set_secret("scope", "new_key", Some("new")).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), previous);
         drop(lock);
         vault.set_secret("scope", "new_key", Some("new")).unwrap();
-        assert_eq!(vault.list_scope("scope").len(), 2);
+        assert_eq!(
+            vault.try_get_secret("scope", "new_key").unwrap().as_deref(),
+            Some("new")
+        );
+        vault.delete_scope("scope").unwrap();
+        assert!(vault.try_get_secret("scope", "old_key").unwrap().is_none());
+        assert!(vault.try_get_secret("scope", "new_key").unwrap().is_none());
     }
 
     #[test]
@@ -677,10 +679,11 @@ mod tests {
             clone.get_secret("plugin.cloud", "access_token").as_deref(),
             Some("tok_123")
         );
-        let listed = clone.list_scope("plugin.cloud");
-        assert_eq!(listed.len(), 2);
         assert_eq!(
-            listed.get("refresh_token").map(String::as_str),
+            clone
+                .try_get_secret("plugin.cloud", "refresh_token")
+                .unwrap()
+                .as_deref(),
             Some("ref_456")
         );
 
@@ -689,7 +692,27 @@ mod tests {
             .set_secret("plugin.cloud", "access_token", None)
             .unwrap();
         assert_eq!(vault.get_secret("plugin.cloud", "access_token"), None);
-        assert_eq!(vault.list_scope("plugin.cloud").len(), 1);
+        assert!(
+            vault
+                .try_get_secret("plugin.cloud", "refresh_token")
+                .unwrap()
+                .is_some()
+        );
+        vault.delete_scope("plugin.cloud").unwrap();
+        vault.delete_scope("plugin.cloud").unwrap();
+        assert!(
+            clone
+                .try_get_secret("plugin.cloud", "refresh_token")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            clone
+                .try_get_secret("plugin.other", "api_key")
+                .unwrap()
+                .as_deref(),
+            Some("k_999")
+        );
 
         // Exact 2048-byte secret succeeds; 2049-byte secret fails closed.
         let max_ok = "a".repeat(MAX_SECRET_BYTES);

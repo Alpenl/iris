@@ -29,7 +29,6 @@ pub(super) enum RowStatus {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct TsvReadOutcome {
-    pub existed: bool,
     pub needs_rewrite: bool,
     pub corrupt: bool,
 }
@@ -46,11 +45,7 @@ pub(super) fn read_tsv(
     };
     let mut reader = io::BufReader::new(file);
     let mut line = Vec::new();
-    let mut outcome = TsvReadOutcome {
-        existed: true,
-        needs_rewrite: false,
-        corrupt: false,
-    };
+    let mut outcome = TsvReadOutcome::default();
     loop {
         line.clear();
         let n = reader

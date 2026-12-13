@@ -411,12 +411,7 @@ pub(super) fn settings_general(
             .into_any_element(),
         GeneralView::DataBackup => vstack(14.)
             .w_full()
-            .child(render_backup_section(
-                model,
-                m.overlays.backup_include_bookmarks,
-                loc,
-                t,
-            ))
+            .child(render_backup_section(model, loc, t))
             .child(data_section(
                 model,
                 m.is_confirming("prune-missing"),

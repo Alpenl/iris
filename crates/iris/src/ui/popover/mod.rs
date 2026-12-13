@@ -30,7 +30,7 @@ use super::kit::modal::menu_divider;
 use super::kit::{ellipsis_text, icon, tip};
 use super::nav::ListCursor;
 use super::plugin_ui::overlay::resolve_overlay_color;
-use super::plugin_ui::{plugin_icon_svg, visible_status_badge_limit, visible_toolbar_limit};
+use super::plugin_ui::plugin_icon_svg;
 use super::state::PopoverKind;
 use super::strings::settings::media::on_eof_label;
 use super::views::model_listener;
@@ -276,13 +276,103 @@ struct VariantRow {
     active: bool,
 }
 
+/// Both More (the whole slot is hidden) and +N (some badges fit) use the
+/// same keyboard action and visual row, including non-interactive badges.
+struct PluginStatusRow {
+    plugin_id: String,
+    badge: iris_api::StatusBadge,
+}
+
+impl PluginStatusRow {
+    fn into_node<S, A>(
+        self,
+        read_only: impl FnOnce(Self) -> S,
+        clickable: impl FnOnce(Self) -> A,
+    ) -> ScrollNode<S, A> {
+        if let Some(action_id) = self.badge.action_id.clone() {
+            ScrollNode::Action {
+                label: self.badge.text.clone().into(),
+                action: PopoverAction::PluginToolbar {
+                    plugin_id: self.plugin_id.clone(),
+                    action_id,
+                },
+                row: clickable(self),
+            }
+        } else {
+            ScrollNode::Static(read_only(self))
+        }
+    }
+
+    fn render(
+        self,
+        model: &Entity<WindowShell>,
+        action: Option<(PopoverAction, bool)>,
+        t: ThemeTokens,
+        cx: &App,
+    ) -> AnyElement {
+        let loc = model.read(cx).ui_locale();
+        let pid = &self.plugin_id;
+        let badge = &self.badge;
+        let custom_col = badge
+            .color
+            .as_ref()
+            .map(|c| resolve_overlay_color(c, 1.0, t));
+        let dot_col = custom_col.unwrap_or(if badge.accent { t.accent } else { t.text_faint });
+        let text_col = custom_col.unwrap_or(if badge.accent { t.text } else { t.text_muted });
+        let tip_str = badge.tooltip.clone().unwrap_or_else(|| {
+            format!(
+                "{} · {} ({pid})",
+                loc.pick("插件状态", "Plugin Status"),
+                badge.text
+            )
+        });
+        let stable_id = SharedString::from(format!("plugin-st-ov:{pid}:{}", badge.id));
+        let row = div()
+            .id(stable_id)
+            .h(t.row_h)
+            .w_full()
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(t.radius_sm)
+            .font_family(ThemeFonts::of(cx).mono)
+            .text_size(t.text_sm)
+            .text_color(text_col)
+            .tooltip(tip(tip_str, None))
+            .child(div().flex_none().size(px(6.)).bg(dot_col))
+            .child(ellipsis_text(badge.text.clone()).flex_1());
+        let Some((action, focused)) = action else {
+            return row.cursor_default().into_any_element();
+        };
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        let row = row.when_some(badge.action_id.as_deref(), |row, id| {
+            row.relative().child(super::chrome::plugin_button_probe(
+                &model.read(cx).chrome.probes.status_buttons,
+                pid,
+                &badge.id,
+                id,
+            ))
+        });
+        with_kb_focus_ring(
+            row.cursor_pointer()
+                .hover(|s| s.bg(t.hover))
+                .active(|s| s.bg(t.selected))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+            focused,
+            t,
+        )
+        .on_click(model_listener(model, move |this, _, w, cx| {
+            this.execute_popover_action(action.clone(), w, cx);
+        }))
+        .into_any_element()
+    }
+}
+
 enum PluginOverflowStatic {
     Header(&'static str),
     Divider,
-    ReadOnlyStatus {
-        plugin_id: String,
-        badge: iris_api::StatusBadge,
-    },
+    ReadOnlyStatus(PluginStatusRow),
     Empty,
 }
 
@@ -291,10 +381,7 @@ enum PluginOverflowAction {
         plugin_id: String,
         button: iris_api::ToolbarButton,
     },
-    Status {
-        plugin_id: String,
-        badge: iris_api::StatusBadge,
-    },
+    Status(PluginStatusRow),
 }
 
 pub(super) fn popover_header(
@@ -525,27 +612,31 @@ fn build_plugin_overflow_model_from_items(
             )));
         }
         for (plugin_id, badge) in status_items {
-            if let Some(action_id) = badge.action_id.clone() {
-                nodes.push(ScrollNode::Action {
-                    label: badge.text.clone().into(),
-                    action: PopoverAction::PluginToolbar {
-                        plugin_id: plugin_id.clone(),
-                        action_id,
-                    },
-                    row: PluginOverflowAction::Status { plugin_id, badge },
-                });
-            } else {
-                nodes.push(ScrollNode::Static(PluginOverflowStatic::ReadOnlyStatus {
-                    plugin_id,
-                    badge,
-                }));
-            }
+            nodes.push(PluginStatusRow { plugin_id, badge }.into_node(
+                PluginOverflowStatic::ReadOnlyStatus,
+                PluginOverflowAction::Status,
+            ));
         }
     }
     if nodes.is_empty() {
         nodes.push(ScrollNode::Static(PluginOverflowStatic::Empty));
     }
     (header_title, PopoverModel::scroll_only(nodes))
+}
+
+// Hidden groups already live in More and must not leak into another slot's +N.
+fn inline_plugin_overflow<T: Clone>(
+    items: Vec<(&str, &T)>,
+    inline: Option<usize>,
+) -> Vec<(String, T)> {
+    let Some(visible) = inline else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .skip(visible)
+        .map(|(pid, item)| (pid.to_owned(), item.clone()))
+        .collect()
 }
 
 fn build_plugin_overflow_model(
@@ -555,21 +646,15 @@ fn build_plugin_overflow_model(
     &'static str,
     PopoverModel<PluginOverflowStatic, PluginOverflowAction>,
 ) {
-    let norm_w = m.plugin_slot_norm_width(Some(window));
-    let tb_limit = visible_toolbar_limit(norm_w);
-    let st_limit = visible_status_badge_limit(norm_w);
-    let toolbar_items = m
-        .visible_toolbar_buttons()
-        .into_iter()
-        .skip(tb_limit)
-        .map(|(pid, b)| (pid.to_string(), b.clone()))
-        .collect();
-    let status_items = m
-        .visible_status_badges()
-        .into_iter()
-        .skip(st_limit)
-        .map(|(pid, b)| (pid.to_string(), b.clone()))
-        .collect();
+    let layout = m.current_dock_visibility(window);
+    let toolbar_items = inline_plugin_overflow(
+        m.visible_toolbar_buttons(),
+        layout.and_then(|v| v.toolbar_inline),
+    );
+    let status_items = inline_plugin_overflow(
+        m.visible_status_badges(),
+        layout.and_then(|v| v.status_inline),
+    );
     build_plugin_overflow_model_from_items(toolbar_items, status_items, m.ui_locale())
 }
 
@@ -613,7 +698,6 @@ pub(super) fn render_popover(
 ) -> impl IntoElement {
     let m = model.read(cx);
     let t = ThemeTokens::of(cx);
-    let mono_font = ThemeFonts::of(cx).mono;
     let focused_ix = m.overlays.popover_index;
     let pop_scale = t.ui_scale.max(1.0);
 
@@ -805,7 +889,7 @@ pub(super) fn render_popover(
                         div()
                             .flex_none()
                             .whitespace_nowrap()
-                            .font_family(mono_font)
+                            .font_family(ThemeFonts::of(cx).mono)
                             .text_size(t.text_xs)
                             .text_color(t.accent)
                             .child(format!("{}/{total} · Enter", ix + 1)),
@@ -1377,41 +1461,8 @@ fn render_plugin_overflow_popover(
 ) -> impl IntoElement {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let mono_font = ThemeFonts::of(cx).mono;
     let focused_ix = m.overlays.popover_index;
     let scroll_nodes = overflow_model.into_render_parts(focused_ix).scroll;
-
-    let render_status_base = |pid: &str, badge: &iris_api::StatusBadge| {
-        let custom_col = badge
-            .color
-            .as_ref()
-            .map(|c| resolve_overlay_color(c, 1.0, t));
-        let dot_col = custom_col.unwrap_or(if badge.accent { t.accent } else { t.text_faint });
-        let text_col = custom_col.unwrap_or(if badge.accent { t.text } else { t.text_muted });
-        let tip_str = badge.tooltip.clone().unwrap_or_else(|| {
-            format!(
-                "{} · {} ({pid})",
-                loc.pick("插件状态", "Plugin Status"),
-                badge.text
-            )
-        });
-        let stable_id = SharedString::from(format!("plugin-st-ov:{pid}:{}", badge.id));
-        div()
-            .id(stable_id)
-            .h(t.row_h)
-            .w_full()
-            .px(px(10.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .rounded(t.radius_sm)
-            .font_family(mono_font.clone())
-            .text_size(t.text_sm)
-            .text_color(text_col)
-            .tooltip(tip(tip_str, None))
-            .child(div().flex_none().size(px(6.)).bg(dot_col))
-            .child(ellipsis_text(badge.text.clone()).flex_1())
-    };
 
     let children: Vec<AnyElement> = scroll_nodes
         .into_iter()
@@ -1429,10 +1480,8 @@ fn render_plugin_overflow_popover(
                 .text_color(t.text_faint)
                 .child(loc.pick("没有更多插件项", "No overflow plugin items"))
                 .into_any_element(),
-            RenderScrollNode::Static(PluginOverflowStatic::ReadOnlyStatus { plugin_id, badge }) => {
-                render_status_base(&plugin_id, &badge)
-                    .cursor_default()
-                    .into_any_element()
+            RenderScrollNode::Static(PluginOverflowStatic::ReadOnlyStatus(row)) => {
+                row.render(model, None, t, cx)
             }
             RenderScrollNode::Action(item) => {
                 let action = item.action;
@@ -1456,10 +1505,11 @@ fn render_plugin_overflow_popover(
                             SharedString::from(format!("plugin-tb-ov:{plugin_id}:{}", button.id));
                         let row = div().id(stable_id);
                         #[cfg(any(debug_assertions, feature = "devtools"))]
-                        let row = row.relative().child(super::chrome::toolbar_button_probe(
+                        let row = row.relative().child(super::chrome::plugin_button_probe(
                             &m.chrome.probes.toolbar_overflow_buttons,
                             &plugin_id,
-                            &button,
+                            &button.id,
+                            &button.action_id,
                         ));
                         with_kb_focus_ring(
                             row.h(t.row_h)
@@ -1489,19 +1539,9 @@ fn render_plugin_overflow_popover(
                         }))
                         .into_any_element()
                     }
-                    PluginOverflowAction::Status { plugin_id, badge } => with_kb_focus_ring(
-                        render_status_base(&plugin_id, &badge)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.hover))
-                            .active(|s| s.bg(t.selected))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
-                        item.kb_focused,
-                        t,
-                    )
-                    .on_click(model_listener(model, move |this, _, w, cx| {
-                        this.execute_popover_action(action.clone(), w, cx);
-                    }))
-                    .into_any_element(),
+                    PluginOverflowAction::Status(row) => {
+                        row.render(model, Some((action, item.kb_focused)), t, cx)
+                    }
                 }
             }
         })

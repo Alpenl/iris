@@ -264,6 +264,9 @@ impl<S> AppModel<S> {
         app_version: &str,
         selection: BackupSelection,
     ) -> Result<String, BackupError> {
+        if selection.bookmarks && self.catalog.locations().is_write_blocked() {
+            return Err(BackupError::WriteBlocked(vec!["locations.json"]));
+        }
         self.workbench
             .export_profile_bundle_json(app_version, selection, self.catalog.bookmarks())
     }

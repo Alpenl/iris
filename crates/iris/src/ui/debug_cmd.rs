@@ -13,8 +13,7 @@ use iris_core::catalog::SidebarMode;
 use iris_core::settings::{DockStyle, WindowFrame};
 
 use super::WindowShell;
-use super::chrome::{TitlebarState, ToolbarButtonProbe};
-use super::controls::visible_toolbar_count_for_width;
+use super::chrome::{PluginButtonProbe, TitlebarState};
 use crate::platform;
 use crate::theme::{BUILTIN_THEMES, ThemeTokens, rgba_to_hex};
 
@@ -173,7 +172,7 @@ pub(super) fn json_bounds(rect: Option<Bounds<Pixels>>) -> String {
     debug_json_rect(to_debug_rect(rect))
 }
 
-fn to_toolbar_buttons<'a>(buttons: &'a [ToolbarButtonProbe]) -> Vec<DebugToolbarButtonJson<'a>> {
+fn to_plugin_buttons<'a>(buttons: &'a [PluginButtonProbe]) -> Vec<DebugToolbarButtonJson<'a>> {
     buttons
         .iter()
         .map(|button| DebugToolbarButtonJson {
@@ -215,9 +214,11 @@ struct UiJsonInput<'a> {
     toolbar_total: usize,
     toolbar_visible: usize,
     toolbar_inline: bool,
-    toolbar_buttons: &'a [ToolbarButtonProbe],
-    toolbar_overflow_buttons: &'a [ToolbarButtonProbe],
+    toolbar_buttons: &'a [PluginButtonProbe],
+    toolbar_overflow_buttons: &'a [PluginButtonProbe],
     status_total: usize,
+    status_visible: usize,
+    status_buttons: &'a [PluginButtonProbe],
     overlay_nodes: usize,
     timed_cues: usize,
 }
@@ -283,9 +284,11 @@ fn format_ui_json(input: &UiJsonInput<'_>) -> String {
             toolbar_total: input.toolbar_total,
             toolbar_visible: input.toolbar_visible,
             toolbar_inline: input.toolbar_inline,
-            toolbar_buttons: to_toolbar_buttons(input.toolbar_buttons),
-            toolbar_overflow_buttons: to_toolbar_buttons(input.toolbar_overflow_buttons),
+            toolbar_buttons: to_plugin_buttons(input.toolbar_buttons),
+            toolbar_overflow_buttons: to_plugin_buttons(input.toolbar_overflow_buttons),
             status_total: input.status_total,
+            status_visible: input.status_visible,
+            status_buttons: to_plugin_buttons(input.status_buttons),
             overlay_nodes: input.overlay_nodes,
             timed_cues: input.timed_cues,
         },
@@ -686,10 +689,10 @@ impl WindowShell {
                 let overlay_nodes = self.plugins().overlay_nodes().count();
                 let timed_cues = self.plugins().overlay_frame().map_or(0, |f| f.cues.len());
                 let dock_visible = self.dock_is_visible();
-                let toolbar_inline = dock_visible
-                    && self
-                        .current_dock_visibility(window)
-                        .is_some_and(|v| v.show_plugin_toolbar);
+                let layout = self
+                    .current_dock_visibility(window)
+                    .filter(|_| dock_visible);
+                let toolbar_inline = layout.and_then(|v| v.toolbar_inline);
                 let json = format_ui_json(&UiJsonInput {
                     theme_id: snap.theme_id,
                     ui_size: self.settings().ui_size,
@@ -719,18 +722,13 @@ impl WindowShell {
                     bounds_frame_toggle: probes.anchor_frame_toggle.get(),
                     bounds_presets: probes.anchor_presets.get(),
                     toolbar_total,
-                    toolbar_inline,
-                    toolbar_visible: if toolbar_inline {
-                        visible_toolbar_count_for_width(
-                            toolbar_total,
-                            self.plugin_slot_norm_width(Some(window)),
-                        )
-                    } else {
-                        0
-                    },
+                    toolbar_inline: toolbar_inline.is_some(),
+                    toolbar_visible: toolbar_inline.unwrap_or_default(),
+                    status_visible: layout.and_then(|v| v.status_inline).unwrap_or_default(),
                     toolbar_buttons: &probes.toolbar_buttons.borrow(),
                     toolbar_overflow_buttons: &probes.toolbar_overflow_buttons.borrow(),
                     status_total,
+                    status_buttons: &probes.status_buttons.borrow(),
                     overlay_nodes,
                     timed_cues,
                 });
@@ -949,7 +947,7 @@ mod tests {
 
     #[test]
     fn toolbar_probes_keep_exact_width_and_expire_before_the_next_frame() {
-        use super::super::chrome::{LayoutProbes, ToolbarButtonProbe};
+        use super::super::chrome::{LayoutProbes, PluginButtonProbe};
 
         let probes = LayoutProbes::default();
         let bounds = Bounds::new(point(px(20.), px(32.)), size(px(1119.9999), px(28.)));
@@ -957,8 +955,12 @@ mod tests {
         let invalid = Bounds::new(point(px(0.), px(0.)), size(px(f32::NAN), px(1.)));
         assert_eq!(super::json_bounds(Some(invalid)), "null");
         probes.anchor_plugin_overflow.set(Some(bounds));
-        for group in [&probes.toolbar_buttons, &probes.toolbar_overflow_buttons] {
-            group.borrow_mut().push(ToolbarButtonProbe {
+        for group in [
+            &probes.toolbar_buttons,
+            &probes.toolbar_overflow_buttons,
+            &probes.status_buttons,
+        ] {
+            group.borrow_mut().push(PluginButtonProbe {
                 plugin_id: "example.test".into(),
                 id: "button\"1".into(),
                 action_id: "action\n1".into(),
@@ -997,6 +999,8 @@ mod tests {
                 toolbar_buttons: &group.borrow(),
                 toolbar_overflow_buttons: &[],
                 status_total: 0,
+                status_visible: 0,
+                status_buttons: &[],
                 overlay_nodes: 0,
                 timed_cues: 0,
             });
@@ -1008,6 +1012,7 @@ mod tests {
         assert!(probes.anchor_plugin_overflow.get().is_none());
         assert!(probes.toolbar_buttons.borrow().is_empty());
         assert!(probes.toolbar_overflow_buttons.borrow().is_empty());
+        assert!(probes.status_buttons.borrow().is_empty());
     }
 
     #[test]
@@ -1054,6 +1059,8 @@ mod tests {
             toolbar_buttons: &[],
             toolbar_overflow_buttons: &[],
             status_total: 2,
+            status_visible: 0,
+            status_buttons: &[],
             overlay_nodes: 3,
             timed_cues: 1,
         });
@@ -1114,6 +1121,8 @@ mod tests {
             toolbar_buttons: &[],
             toolbar_overflow_buttons: &[],
             status_total: 0,
+            status_visible: 0,
+            status_buttons: &[],
             overlay_nodes: 0,
             timed_cues: 0,
         });

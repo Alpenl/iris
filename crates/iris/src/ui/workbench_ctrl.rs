@@ -96,10 +96,23 @@ impl WindowShell {
                     || (previous.directory_open
                         && !current.directory_open
                         && !self.sidebar_floats()));
+            if previous.frame != current.frame
+                || previous.directory_open != current.directory_open
+                || previous.fit_window_to_video != current.fit_window_to_video
+            {
+                // Bind the request before deferring window access. The next load must
+                // never inherit an earlier gesture, even if its dimensions arrive first.
+                let generation = if snap {
+                    self.frameless_video_generation()
+                } else {
+                    None
+                };
+                self.chrome.geometry.request_video_snap(generation);
+            }
             if let Some(window) = window {
-                self.update_window_fit(window, snap, cx);
+                self.sync_window_fit(window, cx);
             } else {
-                self.schedule_sync_window_fit(snap, cx);
+                self.schedule_sync_window_fit(cx);
             }
         }
         self.sync_viewport_effects(cx);

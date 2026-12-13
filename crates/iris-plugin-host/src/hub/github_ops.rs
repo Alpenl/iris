@@ -126,7 +126,10 @@ impl Worker {
             Ok((GithubUpgradeDecision::UpToDate, _)) => {}
             Ok((GithubUpgradeDecision::Applied { installed, version }, manifest)) => {
                 let installed = *installed;
-                if self.shutdown || cancelled || self.uninstalling.contains(&installed.plugin_id) {
+                if self.shutdown
+                    || cancelled
+                    || self.uninstalling.contains_key(&installed.plugin_id)
+                {
                     return;
                 }
                 let Some(state) = self.plugins.get_mut(&installed.plugin_id) else {
@@ -176,7 +179,7 @@ impl Worker {
             )) => {
                 if self.shutdown
                     || cancelled
-                    || self.uninstalling.contains(&plugin_id)
+                    || self.uninstalling.contains_key(&plugin_id)
                     || !self.plugins.contains_key(&plugin_id)
                 {
                     return;

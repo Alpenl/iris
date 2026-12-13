@@ -452,7 +452,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             return None;
         }
         self.last_now_playing = now;
-        Some(compute_now_playing(&self.session))
+        Some(compute_now_playing(self.view()))
     }
 
     /// Evaluates [`should_recover_after_gpu_reset`] and triggers `Session::recover_unloaded_after_gpu_reset`

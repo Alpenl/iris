@@ -31,6 +31,8 @@ pub enum PluginGithubCardState {
 }
 
 struct StagedIdleUpdate {
+    manual: bool,
+    retry_card: Option<PluginGithubCardState>,
     version: String,
     download_url: String,
     bytes: Vec<u8>,
@@ -167,7 +169,7 @@ impl PluginController {
     }
 
     /// Drains queued events from a shared app-level [`PluginUpdaterHandle`] on the
-    /// deterministic target window chosen by `WindowManager`, deferring automatic hot-reloads
+    /// deterministic target window chosen by `WindowManager`, deferring hot-reloads
     /// whenever the plugin is actively playing in *any* open window.
     pub fn drain_shared_github_updater_events<P: SessionPort>(
         &mut self,
@@ -270,17 +272,15 @@ impl PluginController {
             if only_plugin.is_none() && !gh.auto_update {
                 continue;
             }
-            let Some(manifest) = info
-                .manifest
-                .as_deref()
-                .or_else(|| info.binding.as_ref().map(|b| b.manifest.as_ref()))
-            else {
-                continue;
-            };
+            // Provenance belongs to the verified installation record. A broken
+            // package must not hide the update that can repair it after review.
             targets.push(GithubCheckTarget {
                 plugin_id: info.id.clone(),
-                plugin_name: manifest.name.clone(),
-                current_version: manifest.version.clone(),
+                plugin_name: self.display_name(&info.id),
+                current_version: info
+                    .manifest
+                    .as_ref()
+                    .map(|manifest| manifest.version.clone()),
                 source: gh.clone(),
             });
         }
@@ -337,7 +337,9 @@ impl PluginController {
             );
             return out;
         };
-        let Some(meta) = entry.meta.clone() else {
+        let (Some(meta), PluginGithubCardState::PendingPermissionReview { version, .. }) =
+            (entry.meta.clone(), &entry.card)
+        else {
             self.github.escalated.insert(plugin_id.to_owned(), entry);
             out.push_toast(
                 self.locale.pick(
@@ -350,6 +352,7 @@ impl PluginController {
         };
         match self.github.handle.start_review_fetch(
             plugin_id.to_owned(),
+            version.clone(),
             meta.download_url,
             meta.source,
         ) {
@@ -481,10 +484,15 @@ impl PluginController {
                 );
                 if let Err(err) =
                     self.window
-                        .apply_github_update(staged.bytes, staged.source, false)
+                        .apply_github_update(staged.bytes, staged.source, staged.manual)
                 {
-                    self.github.in_flight_upgrade_meta.remove(&pid);
-                    log::warn!("GitHub deferred update submission failed for {pid}: {err:?}");
+                    let meta = self.github.in_flight_upgrade_meta.remove(&pid);
+                    if let Some(card) = staged.retry_card {
+                        self.github
+                            .escalated
+                            .insert(pid.clone(), EscalatedGithubUpgrade { card, meta });
+                    }
+                    log::warn!("GitHub update submission failed for {pid}: {err:?}");
                     let err_label = crate::i18n::error_code_label(self.locale, err);
                     let plugin_name = self.display_name(&pid);
                     let msg = match self.locale {
@@ -555,7 +563,6 @@ impl PluginController {
                 }
                 PluginUpdaterEvent::PluginUpdateFetched {
                     plugin_id,
-                    plugin_name,
                     new_version,
                     download_url,
                     bytes,
@@ -576,91 +583,57 @@ impl PluginController {
                         log::info!("Automatic update cancelled (policy changed): {plugin_id}");
                         continue;
                     }
-                    let playing_elsewhere =
-                        active_plugins_elsewhere.is_some_and(|active| active.contains(&plugin_id));
+                    // Every check goes through the same playback-idle gate.
+                    // Keep the trigger for policy enforcement and permission review.
+                    // A background batch may complete while a user-requested
+                    // upgrade is waiting for playback. Preserve the user's choice.
                     if !manual
-                        && (playing_elsewhere
-                            || self.is_plugin_actively_playing(ctx.player, &plugin_id))
+                        && self
+                            .github
+                            .deferred_idle
+                            .get(&plugin_id)
+                            .is_some_and(|u| u.manual)
                     {
-                        self.github.deferred_idle.insert(
-                            plugin_id,
-                            StagedIdleUpdate {
-                                version: new_version.clone(),
-                                download_url,
-                                bytes,
-                                source,
-                            },
-                        );
-                        out.status_changed = true;
-                        log::info!(
-                            "github plugin {plugin_name} v{new_version} staged until active playback ends"
-                        );
+                        continue;
+                    }
+                    let retry_card = if manual
+                        && self
+                            .github
+                            .fetching_review
+                            .get(&plugin_id)
+                            .and_then(|entry| entry.meta.as_ref())
+                            .is_some_and(|m| m.source == source)
+                    {
+                        self.github
+                            .fetching_review
+                            .remove(&plugin_id)
+                            .map(|r| r.card)
                     } else {
-                        self.github.in_flight_upgrade_meta.insert(
-                            plugin_id.clone(),
-                            PendingGithubReviewMeta {
-                                download_url,
-                                source: source.clone(),
-                            },
-                        );
-                        if let Err(err) = self.window.apply_github_update(bytes, source, manual) {
-                            self.github.in_flight_upgrade_meta.remove(&plugin_id);
-                            log::warn!("GitHub update submission failed for {plugin_id}: {err:?}");
-                            let err_label = crate::i18n::error_code_label(self.locale, err);
-                            let msg = match self.locale {
-                                iris_core::locale::UiLocale::ZhHans => {
-                                    format!("应用 {plugin_name} 更新失败 · {err_label}")
-                                }
-                                iris_core::locale::UiLocale::En => {
-                                    format!(
-                                        "Failed to apply update for {plugin_name} · {err_label}"
-                                    )
-                                }
-                            };
-                            out.push_toast(msg, true);
-                        }
-                    }
+                        None
+                    };
+                    self.github.deferred_idle.insert(
+                        plugin_id,
+                        StagedIdleUpdate {
+                            manual,
+                            retry_card,
+                            version: new_version,
+                            download_url,
+                            bytes,
+                            source,
+                        },
+                    );
+                    out.status_changed = true;
                 }
-                PluginUpdaterEvent::ReviewFetched { plugin_id, result } => {
-                    let entry = self.github.fetching_review.remove(&plugin_id);
-                    match result {
-                        Ok((bytes, source)) => {
-                            if let Some(meta) = entry.as_ref().and_then(|e| e.meta.clone()) {
-                                self.github
-                                    .in_flight_upgrade_meta
-                                    .insert(plugin_id.clone(), meta);
-                            }
-                            if let Err(err) = self.window.apply_github_update(bytes, source, true) {
-                                self.github.in_flight_upgrade_meta.remove(&plugin_id);
-                                if let Some(entry) = entry {
-                                    self.github.escalated.insert(plugin_id.clone(), entry);
-                                }
-                                out.status_changed = true;
-                                let prefix = self.locale.pick(
-                                    "无法打开插件升级权限审核",
-                                    "Unable to open plugin upgrade review",
-                                );
-                                out.push_toast(
-                                    format!(
-                                        "{prefix} · {}",
-                                        crate::i18n::error_code_label(self.locale, err)
-                                    ),
-                                    true,
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            if let Some(entry) = entry {
-                                self.github.escalated.insert(plugin_id, entry);
-                            }
-                            out.status_changed = true;
-                            let prefix = self.locale.pick(
-                                "重新下载插件升级包失败",
-                                "Failed to re-download plugin upgrade",
-                            );
-                            out.push_toast(format!("{prefix} · {err}"), true);
-                        }
+                PluginUpdaterEvent::ReviewFetchFailed { plugin_id, error } => {
+                    if let Some(entry) = self.github.fetching_review.remove(&plugin_id) {
+                        self.github.escalated.insert(plugin_id, entry);
                     }
+                    out.status_changed = true;
+                    let prefix = self.locale.pick(
+                        "重新下载插件升级包失败",
+                        "Failed to re-download plugin upgrade",
+                    );
+                    out.push_toast(format!("{prefix} · {error}"), true);
                 }
                 PluginUpdaterEvent::PluginCheckFailed {
                     plugin_name,
@@ -719,6 +692,7 @@ impl PluginController {
                 }
             }
         }
+        out.merge(self.flush_idle_github_updates_ref(ctx.player, active_plugins_elsewhere));
         out
     }
 }
@@ -756,6 +730,8 @@ mod tests {
             ctrl.github.deferred_idle.insert(
                 "test.github".into(),
                 StagedIdleUpdate {
+                    manual: false,
+                    retry_card: None,
                     version: "2".into(),
                     download_url:
                         "https://github.com/Owner/Repo/releases/download/v2/test.github.irisplugin"

@@ -41,6 +41,7 @@ use crate::plugins::{
 use crate::workbench::{StartupWorkbench, WindowStateSnapshot};
 
 mod photo_edits;
+mod photo_fallback;
 
 struct TempAppDir {
     path: PathBuf,
@@ -913,15 +914,15 @@ fn plugin_modal_async_submit_debounces_and_clears_on_error_or_cancel() {
         "duplicate submit while in-flight must be debounced"
     );
 
-    modal_state.clear_submitting_for("iris.webdav");
+    modal_state.fail_submission_for("iris.webdav", None);
     assert!(
         modal_state
             .begin_submit("iris.webdav", &modal, raw)
             .is_some(),
         "retry proceeds after validation error clears in-flight state"
     );
-    modal_state.set_error("验证失败");
-    modal_state.clear_feedback();
+    modal_state.fail_submission_for("iris.webdav", Some("验证失败"));
+    modal_state.on_edit();
     assert!(!modal_state.is_submitting("iris.webdav", "webdav-auth"));
     assert!(modal_state.error().is_none());
 
@@ -1044,9 +1045,9 @@ fn stream_meta_playlist_search_scoped_guards_and_consent_isolation_contracts() {
             .begin_submit("iris.webdav", &modal, BTreeMap::new())
             .is_some()
     );
-    assert!(!modal_state.clear_submitting_for("other.plugin"));
+    assert!(!modal_state.fail_submission_for("other.plugin", None));
     assert!(modal_state.is_submitting("iris.webdav", "webdav-auth"));
-    assert!(modal_state.clear_submitting_for("iris.webdav"));
+    assert!(modal_state.fail_submission_for("iris.webdav", None));
     assert!(!modal_state.is_submitting("iris.webdav", "webdav-auth"));
 
     // 5. GPU reset recovery generation fencing & restored-vid skip
@@ -1085,6 +1086,31 @@ fn stream_meta_playlist_search_scoped_guards_and_consent_isolation_contracts() {
         false,
         false
     ));
+}
+
+#[test]
+fn untitled_plugin_media_uses_display_locale_without_inventing_source_metadata() {
+    use iris_core::locale::UiLocale;
+
+    let dir = TempAppDir::new("plugin-display-title");
+    let (mut app, _, _, _) = build_test_app_model(&dir, Rc::default());
+    let session = app.playback.session_mut();
+    session.local_path = None;
+    session.has_scoped = true;
+    session.title = None;
+    for (locale, expected) in [
+        (UiLocale::En, "Plugin Media"),
+        (UiLocale::ZhHans, "插件媒体"),
+    ] {
+        app.playback.set_locale(locale);
+        assert_eq!(app.playback_view().current_title(), Some(expected));
+        assert_eq!(app.current_now_playing_snapshot().unwrap().title, expected);
+        assert_eq!(app.playback_view().source_title(), None);
+    }
+    app.playback.session_mut().title = Some("Plugin Media".into());
+    assert_eq!(app.playback_view().current_title(), Some("Plugin Media"));
+    assert_eq!(app.playback_view().source_title(), Some("Plugin Media"));
+    app.shutdown_plugins();
 }
 
 #[test]
@@ -2131,8 +2157,52 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
     assert_eq!(app.settings().theme_id, "plugin:vendor.nord-test");
     assert_eq!(app.settings().directory_side, Side::Right);
 
-    let (rejected, _, _) = app.uninstall_plugin("vendor.nord-test", false, now);
-    assert!(!rejected);
+    // Block the archive write. Neither enqueuing the command nor polling
+    // through the temporary Stopping state may discard this preset.
+    let archive = dir.join("plugins-v2/plugins-v2/archived/vendor.nord-test.json");
+    std::fs::create_dir_all(&archive).unwrap();
+    let _ = app.uninstall_plugin("vendor.nord-test", true, now);
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    let mut failed = false;
+    loop {
+        let (out, wb) = app.poll_plugins(Instant::now());
+        assert!(!out.domain.uninstalled_changed && !wb.changed);
+        failed |= out.effects.iter().any(|e| {
+            matches!(
+                e,
+                crate::plugins::PluginSideEffect::ShowToast { message, is_error: true }
+                    if (message.contains("重试") || message.contains("retry"))
+                        && !message.contains("plugins-v2")
+            )
+        });
+        let _ = app.reconcile_plugin_presets(None, Instant::now());
+        assert_eq!(app.settings().active_preset, themed_id);
+        assert_eq!(app.settings().theme_id, "plugin:vendor.nord-test");
+        if failed && app.find_preset(&themed_id).is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "failed uninstall was not recoverable"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::fs::remove_dir(&archive).unwrap();
+    app.workbench.pending_startup_open_source = Some(("vendor.nord-test".into(), "feed".into()));
+    let _ = app.uninstall_plugin("vendor.nord-test", false, now);
+    assert_eq!(app.settings().active_preset, themed_id);
+    assert!(app.workbench.pending_startup_open_source.is_some());
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let (out, wb) = app.poll_plugins(Instant::now());
+        if out.domain.uninstalled_changed {
+            assert!(wb.changed);
+            break;
+        }
+        assert!(Instant::now() < deadline, "uninstall did not complete");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(app.workbench.pending_startup_open_source.is_none());
     assert_eq!(app.settings().active_preset, "default");
     assert_eq!(app.settings().theme_id, "nord");
     assert_eq!(app.workbench().baseline_settings().theme_id, "nord");
@@ -2251,10 +2321,13 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
         .expect("switch to study");
     assert!(app.workbench.pending_startup_open_source.is_none());
 
-    // Uninstalling a plugin also clears any pending_startup_open_source owned by that plugin.
+    // A request for a missing plugin cannot confirm the removal of a pending source.
     app.workbench.pending_startup_open_source = Some(("vendor.late".into(), "feed".into()));
     let _ = app.uninstall_plugin("vendor.late", false, now);
-    assert!(app.workbench.pending_startup_open_source.is_none());
+    assert_eq!(
+        app.workbench.pending_startup_open_source.take(),
+        Some(("vendor.late".into(), "feed".into()))
+    );
 
     // 3. Rejecting an unavailable preset theme falls back to a valid plugin baseline theme AND
     //    `select_active_theme()` returns `Some(UiThemeSpec)` (preserving cached shell config too).

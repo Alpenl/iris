@@ -1,7 +1,7 @@
 //! Portable configuration backup & restore card in Settings -> General -> Data & Backup.
 //!
-//! Exports and restores `settings.conf`, `keymap.json`, and optional `locations.json`
-//! bookmarks via JSON files or clipboard while strictly excluding credentials,
+//! Exports and restores selected settings, shortcuts, presets and bookmarks
+//! via JSON files or clipboard while strictly excluding credentials,
 //! plugin secrets/cookies, watch history, and queue data.
 
 use std::io::Read as _;
@@ -28,13 +28,6 @@ use crate::theme::ThemeTokens;
 const CONFIRM_IMPORT_FILE_KEY: &str = "backup-import-file";
 const CONFIRM_IMPORT_CLIPBOARD_KEY: &str = "backup-import-clipboard";
 
-fn backup_selection(include_bookmarks: bool) -> BackupSelection {
-    BackupSelection {
-        bookmarks: include_bookmarks,
-        ..BackupSelection::default()
-    }
-}
-
 fn ensure_json_extension(path: PathBuf) -> PathBuf {
     let has_json = path
         .extension()
@@ -57,15 +50,6 @@ fn read_bounded_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 }
 
 impl WindowShell {
-    fn backup_include_bookmarks(&self) -> bool {
-        self.overlays.backup_include_bookmarks
-    }
-
-    fn apply_imported_backup(&mut self, bytes: &[u8], window: &mut Window, cx: &mut Context<Self>) {
-        let sel = backup_selection(self.backup_include_bookmarks());
-        self.restore_selected_backup(bytes, sel, window, cx);
-    }
-
     fn restore_selected_backup(
         &mut self,
         bytes: &[u8],
@@ -113,7 +97,7 @@ impl WindowShell {
     }
 
     fn prompt_export_backup_file(&mut self, cx: &mut Context<Self>) {
-        let sel = backup_selection(self.backup_include_bookmarks());
+        let sel = self.overlays.backup_selection;
         let json = match self
             .app
             .export_profile_bundle_json(env!("CARGO_PKG_VERSION"), sel)
@@ -152,6 +136,7 @@ impl WindowShell {
 
     fn prompt_import_backup_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let loc = self.ui_locale();
+        let selection = self.overlays.backup_selection;
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -170,7 +155,7 @@ impl WindowShell {
                 .spawn(async move { read_bounded_file(&path) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match loaded {
-                Ok(bytes) => this.apply_imported_backup(&bytes, window, cx),
+                Ok(bytes) => this.restore_selected_backup(&bytes, selection, window, cx),
                 Err(err) => {
                     log::warn!("reading config backup failed: {err}");
                     let loc = this.ui_locale();
@@ -185,22 +170,39 @@ impl WindowShell {
 #[derive(IntoElement)]
 struct BackupSection {
     model: Entity<WindowShell>,
-    include_bookmarks: bool,
     loc: UiLocale,
     t: ThemeTokens,
 }
 
 impl RenderOnce for BackupSection {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Self {
-            model,
-            include_bookmarks,
-            loc,
-            t,
-        } = self;
+        let Self { model, loc, t } = self;
         let m = model.read(cx);
+        let selection = m.overlays.backup_selection;
         let confirm_import_file = m.is_confirming(CONFIRM_IMPORT_FILE_KEY);
         let confirm_import_clipboard = m.is_confirming(CONFIRM_IMPORT_CLIPBOARD_KEY);
+        let option = |id: &'static str,
+                      label: &'static str,
+                      field: fn(&mut BackupSelection) -> &mut bool| {
+            let mut remaining = selection;
+            let checked = std::mem::take(field(&mut remaining));
+            div().flex_1().min_w(px(0.)).child(checkbox(
+                id,
+                checked,
+                label,
+                t,
+                (!remaining.any()).then(|| s_bk::keep_one_section(loc).into()),
+                model_listener(&model, move |this, &next, _, cx| {
+                    let mut selection = this.overlays.backup_selection;
+                    *field(&mut selection) = next;
+                    if selection.any() && selection != this.overlays.backup_selection {
+                        this.overlays.backup_selection = selection;
+                        this.overlays.pending_confirm = None;
+                        this.notify_ui(cx);
+                    }
+                }),
+            ))
+        };
 
         let import_file_btn = Button::text(
             "backup-import-file",
@@ -248,7 +250,12 @@ impl RenderOnce for BackupSection {
                 this.show_error_toast(s_str::clipboard_no_text(cur), cx);
                 return;
             };
-            this.apply_imported_backup(raw.as_bytes(), window, cx);
+            this.restore_selected_backup(
+                raw.as_bytes(),
+                this.overlays.backup_selection,
+                window,
+                cx,
+            );
         }));
 
         surface_card(10., t)
@@ -269,17 +276,42 @@ impl RenderOnce for BackupSection {
                             .child(s_bk::backup_section_hint(loc)),
                     ),
             )
-            .child(checkbox(
-                "backup-toggle-bookmarks",
-                include_bookmarks,
-                s_bk::include_bookmarks_label(loc),
-                t,
-                None,
-                model_listener(&model, |this, &next, _, cx| {
-                    this.overlays.backup_include_bookmarks = next;
-                    this.notify_ui(cx);
-                }),
-            ))
+            .child(
+                hstack(8.)
+                    .w_full()
+                    .child(option(
+                        "backup-toggle-settings",
+                        s_bk::settings_label(loc),
+                        |s| &mut s.settings,
+                    ))
+                    .child(option(
+                        "backup-toggle-keymap",
+                        s_bk::keymap_label(loc),
+                        |s| &mut s.keymap,
+                    )),
+            )
+            .child(
+                hstack(8.)
+                    .w_full()
+                    .child(option(
+                        "backup-toggle-presets",
+                        s_bk::presets_label(loc),
+                        |s| &mut s.presets,
+                    ))
+                    .child(option(
+                        "backup-toggle-bookmarks",
+                        s_bk::bookmarks_label(loc),
+                        |s| &mut s.bookmarks,
+                    )),
+            )
+            .when(m.app.workbench().is_presets_write_blocked(), |d| {
+                d.child(
+                    div()
+                        .text_size(t.text_xs)
+                        .text_color(t.danger)
+                        .child(s_bk::presets_protected(loc)),
+                )
+            })
             .child(
                 hstack(6.)
                     .w_full()
@@ -298,7 +330,7 @@ impl RenderOnce for BackupSection {
                         t,
                         &model,
                         |this, cx| {
-                            let sel = backup_selection(this.backup_include_bookmarks());
+                            let sel = this.overlays.backup_selection;
                             match this
                                 .app
                                 .export_profile_bundle_json(env!("CARGO_PKG_VERSION"), sel)
@@ -324,7 +356,7 @@ impl RenderOnce for BackupSection {
                     div()
                         .text_size(t.text_xs)
                         .text_color(t.danger)
-                        .child(s_bk::confirm_restore_warning(loc, include_bookmarks)),
+                        .child(s_bk::confirm_restore_warning(loc, selection)),
                 )
             })
     }
@@ -332,13 +364,11 @@ impl RenderOnce for BackupSection {
 
 pub(super) fn render_backup_section(
     model: &Entity<WindowShell>,
-    include_bookmarks: bool,
     loc: UiLocale,
     t: ThemeTokens,
 ) -> AnyElement {
     BackupSection {
         model: model.clone(),
-        include_bookmarks,
         loc,
         t,
     }
@@ -349,7 +379,7 @@ pub(super) fn render_backup_section(
 mod tests {
     use std::path::PathBuf;
 
-    use super::{backup_selection, ensure_json_extension};
+    use super::{BackupSelection, UiLocale, ensure_json_extension, s_bk};
 
     #[test]
     fn ensure_json_extension_appends_without_corrupting_dotted_filenames() {
@@ -376,10 +406,33 @@ mod tests {
     }
 
     #[test]
-    fn backup_selection_honors_bookmarks_checkbox() {
-        let without = backup_selection(false);
-        assert!(without.settings && without.keymap && !without.bookmarks);
-        let with = backup_selection(true);
-        assert!(with.settings && with.keymap && with.bookmarks);
+    fn restore_confirmation_names_only_selected_sections() {
+        for locale in [UiLocale::ZhHans, UiLocale::En] {
+            for bits in 1..16 {
+                let selection = BackupSelection {
+                    settings: bits & 1 != 0,
+                    keymap: bits & 2 != 0,
+                    presets: bits & 4 != 0,
+                    bookmarks: bits & 8 != 0,
+                };
+                let warning = s_bk::confirm_restore_warning(locale, selection);
+                assert_eq!(
+                    warning.contains(s_bk::settings_label(locale)),
+                    selection.settings
+                );
+                assert_eq!(
+                    warning.contains(s_bk::keymap_label(locale)),
+                    selection.keymap
+                );
+                assert_eq!(
+                    warning.contains(s_bk::presets_label(locale)),
+                    selection.presets
+                );
+                assert_eq!(
+                    warning.contains(s_bk::bookmarks_label(locale)),
+                    selection.bookmarks
+                );
+            }
+        }
     }
 }

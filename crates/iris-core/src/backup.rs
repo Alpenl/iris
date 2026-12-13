@@ -329,16 +329,50 @@ fn validate_bookmarks(raw: &[PinnedBookmark]) -> Result<Vec<PinnedBookmark>, Bac
 
 /// Decodes and validates a [`ProfileBundle`] from raw UTF-8 JSON bytes without mutating disk or stores.
 pub fn inspect_backup_bundle(bytes: &[u8]) -> Result<ValidatedBundle, BackupError> {
-    let mut bundle: ProfileBundle =
+    inspect_selected_backup(bytes, BackupSelection::all())
+}
+
+/// Check the entire JSON envelope and all duplicate keys and size limits.
+/// Only selected sections must match their content schemas. A malformed
+/// selected section aborts the whole restore before any write is prepared.
+pub fn inspect_selected_backup(
+    bytes: &[u8],
+    selection: BackupSelection,
+) -> Result<ValidatedBundle, BackupError> {
+    let mut document: serde_json::Value =
         bounded_json::decode(bytes, MAX_BACKUP_BYTES).map_err(|err| match err {
             BoundedJsonError::QuotaExceeded => BackupError::TooLarge,
             BoundedJsonError::Invalid => BackupError::InvalidJson,
         })?;
+    let fields = document
+        .get_mut("sections")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or(BackupError::InvalidJson)?;
+    if !selection.settings {
+        fields.remove("settings_conf");
+    }
+    if !selection.keymap {
+        fields.remove("keymap_json");
+    }
+    if !selection.bookmarks {
+        fields.remove("bookmarks");
+    }
+    // Decode presets separately to report an invalid entry as a section
+    // error, so the user can choose to restore the other sections.
+    let presets = fields.remove("presets");
+    let mut bundle: ProfileBundle =
+        serde_json::from_value(document).map_err(|_| BackupError::InvalidJson)?;
     if bundle.schema_version != BACKUP_SCHEMA_VERSION {
         return Err(BackupError::UnsupportedSchemaVersion(bundle.schema_version));
     }
     if has_control_or_bidi(&bundle.app_version) || bundle.app_version.len() > 64 {
         return Err(BackupError::InvalidJson);
+    }
+    if selection.presets
+        && let Some(raw) = presets
+    {
+        bundle.sections.presets = serde_json::from_value(raw)
+            .map_err(|_| BackupError::InvalidPresets("invalid preset data".into()))?;
     }
     if bundle.sections.is_empty() {
         return Err(BackupError::EmptyBundle);
@@ -479,6 +513,33 @@ mod tests {
         assert_eq!(full_parsed.summary.preset_count, Some(0));
         assert_eq!(full_parsed.summary.section_count(), 4);
         assert_eq!(full_parsed.bookmarks.as_ref().unwrap()[0].id, "bm-1");
+    }
+
+    #[test]
+    fn section_selection_never_skips_envelope_or_quota_checks() {
+        let settings_only = BackupSelection {
+            settings: true,
+            keymap: false,
+            bookmarks: false,
+            presets: false,
+        };
+        let parse = |json: &str| super::inspect_selected_backup(json.as_bytes(), settings_only);
+        let partial = r#"{"schema_version":1,"app_version":"1","sections":{"settings_conf":"theme_id = daylight","keymap_json":"broken","bookmarks":false,"presets":[{}]}}"#;
+        let decoded = parse(partial).unwrap();
+        assert_eq!(decoded.summary.section_count(), 1);
+        assert_eq!(decoded.settings.unwrap().theme_id, "daylight");
+        assert!(
+            decoded.keymap.is_none() && decoded.bookmarks.is_none() && decoded.presets.is_none()
+        );
+        assert!(inspect_backup_bundle(partial.as_bytes()).is_err());
+        let duplicate = partial.replace("[{}]", r#"[{"id":"a","id":"b"}]"#);
+        assert_eq!(parse(&duplicate), Err(BackupError::InvalidJson));
+        let unknown = partial.replace("presets", "other");
+        assert_eq!(parse(&unknown), Err(BackupError::InvalidJson));
+        assert_eq!(
+            parse(&" ".repeat(MAX_BACKUP_BYTES + 1)),
+            Err(BackupError::TooLarge)
+        );
     }
 
     #[test]

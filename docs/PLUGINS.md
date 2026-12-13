@@ -14,14 +14,19 @@
 
 在「设置 → 插件 → 已安装」点击任一插件行进入**插件详情页**，可集中查看运行状态、提供的功能（主题/数据源/命令快捷入口，若清单声明了 `settings_command_id` 则额外呈现一键「插件设置 / Settings」按钮直接派发该命令）、GitHub 来源与更新策略、已授予权限、删除入口以及可展开的**运行诊断**抽屉：宿主为每个插件维护 64 条有界环形日志缓冲（统一经 `iris_core::logging::redact_text` 脱敏、剥离控制/双向字符并按 512B 截断，限流丢弃计入 `dropped_logs`），集中记录 `HostCommand::Log`、`GuestError`、命令校验失败与 Wasm trap；抽屉同步展示实时 `Ledger` 各类配额占用，并支持刷新、清空与一键复制脱敏诊断报告。
 
-从 GitHub 安装且未锁定 `#tag` 的插件默认开启后台自动更新（启动延迟与 12h 周期检查，也可在「已安装」顶栏全局或插件详情页「来源与更新」中点击「检查更新」、切换「自动更新：开/关」或「解除版本锁定」）：同源（同一 `owner/repo` + 同一 `plugin.id`）新版本通过 `SHA-256`、`api_version` 兼容性（`check_api_compatibility`）与 Wasm 编译校验且权限/静态网络声明未扩张时，自动保留原 `installation_id`（登录态 Cookie、系统凭据与插件配置完整继承）热重载生效；若新版本要求更高宿主接口版本，后台检查会静默跳过并保留现有工作版本（手动检查则提示需升级 Iris）；若插件当前正在播放媒体，自动暂存至播完或切集后无感切换；若新版本请求新增权限或变更网络范围，则挂起显示「审核新权限」，批准后再生效。更新失败保留已安装版本。禁用/卸载撤销该安装的窗口、流、网络和 UI 贡献，后台资源结束后释放配额。
+从 GitHub 安装且未锁定 `#tag` 的插件默认开启自动更新。Iris 会在启动后和每 12 小时检查一次。可在「已安装」中检查全部插件，或在详情页的「来源与更新」中单独检查、开关自动更新和解除版本锁定。
+
+- 只有同一 `owner/repo` 和插件 ID 的候选包通过 SHA-256、接口版本、清单和模块校验后，才能进入更新流程。正常更新沿用 `installation_id`，保留登录状态和配置。候选需要更高接口版本时，后台检查跳过，手动检查会提示升级 Iris。
+- 新增权限或网络范围变化时，需要用户重新审核。若旧包已无法解析，但仍有可验证的 GitHub 安装记录，仍可查找同源更新。此时必须重新审核新包，宿主不会为了读出版本号而运行旧包。
+- 手动和自动检查都可以在播放时下载。只要有窗口仍在使用该插件供流，就等相关播放结束后再替换。更新失败保留原安装。
+- 卸载保留数据时，先写好恢复记录再移除安装记录。恢复记录损坏时会阻止重装，保留原件。选择删除数据时，凭据、状态或网络授权清理失败会报告错误，保留原身份供重试。已删除的部分无法回滚。
 
 社区插件仓库只需在 GitHub Releases 上传 `<id>-v<version>.irisplugin`（可选同时附 `<id>.irisplugin`）及标准 `SHA256SUMS` 校验文件，即可获得零 API 配额消耗的安装与自动更新支持。
 
 | 包/功能 | 实现 |
 |---|---|
 | `iris.guides` | 官方 Rust/SDK Wasm：构图参考线与交互叠层（支持 `settings_command_id`） |
-| `iris.webdav` | 官方 Rust/SDK Wasm：多连接、授权 Origin、凭据、分页目录、`playable_folder`、播放与外挂字幕；通过 `source_provider.short_name = "WebDAV"`、声明式表单 `visible_when` / `secondary_actions` / `status` 与结构化 `SourceError` 交互，宿主零硬编码 |
+| `iris.webdav` | 官方 Rust/SDK Wasm 支持多连接、授权 Origin、凭据、分页目录、媒体播放与外挂字幕。目录项只用于进入下一层，不能直接播放整个目录。通过 `source_provider.short_name = "WebDAV"`、声明式表单 `visible_when` / `secondary_actions` / `status` 与结构化 `SourceError` 交互，宿主零硬编码 |
 | A-B 循环 | 原生 Session 能力；不再依赖计时插件 |
 | `example.watch-stats` | 窗口计时与媒体概览：演示 opt-in `subscribe_events`（`workspace_changed`/`media_closed`/`media_ended`/`seeked`）、`settings_command_id`、单插件工作区预设（`Manifest.preset` + 单元事件 `PresetActivated`/`PresetDeactivated` + `ActivatePreset { active }`）、`Widget::{Row, Badge}`、矢量 HUD（`OverlayNode::{Circle, Polyline}`）、`SetPaused`/`ShowOsd`/`CopyToClipboard`；不持久化、不联网 |
 | `example.virtual-audio` | 独立 StreamStore 的 RandomAccess PCM 示例：演示 `OpenSourceEntry`、`QueueAdd`、`SourceEntry.badge`/`actions`（`SourceEntryAction`）、内联 `EnhancementResource::Blob` WebVTT 字幕附加、连续滑块与列表缩略图占位，无外网请求 |
@@ -35,9 +40,11 @@
 
 用户包存放于应用数据目录 `plugins-v2/`（开发时可用 `IRIS_PLUGINS_V2` 指定受管安装目录）；不要手工修改其中的安装授权记录。状态位于 `plugin-v2-state/`，临时产物位于 `plugin-v2-temp/`。敏感凭据按安装身份保存在系统凭据库，不降级写明文。
 
-## 2. 从公开 SDK 开始
+## 2. 选择与宿主接口对应的 SDK
 
-外部作者从 [iris-plugin-template](https://github.com/iris-plugins/iris-plugin-template) 开始，SDK 走 crates.io：`iris-plugin-sdk = "0.0.2"`（它会带上同版本的 `iris-api`）。两个 crate 的版本跟随插件接口版本，不跟随宿主版本，由 `.github/workflows/plugin-sdk-publish.yml` 发布（推 `plugin-sdk-v<版本>` 标签或手动触发，只上传 crates.io 上还没有的版本；凭据走 crates.io Trusted Publishing，不存长期 token）。**发布后**，只要改了 `crates/iris-api` 或 `crates/iris-plugin-sdk` 里会进入发布包的内容，就要在发版前把对应 crate 的版本号加一（`0.0.x` 下每次加一都视为不兼容版本，外部插件需手动升级依赖），否则 crates.io 上的旧版本与仓库源码不一致。下面的脚本用于本仓库内开发：
+当前源码使用 `0.0.2`。在 [iris-api](https://crates.io/crates/iris-api) 和 [iris-plugin-sdk](https://crates.io/crates/iris-plugin-sdk) 均发布对应版本前，使用同一次检出的本地 SDK。在仓库中运行 `init` 创建 `basic` 或 `source` 项目时，脚手架会把这两个 crate 的源码和许可证放入项目的 `vendor/`。将该目录和 `.github/` 一并提交到插件仓库，开发机和 CI 就能使用同一份源码。它们不会进入安装包。单独复制脚本时，用 `--sdk-path /绝对路径/iris/crates/iris-plugin-sdk` 指向匹配版本的检出目录。纯主题项目无需 SDK。仅在两个包都已发布后，才可在独立工程中使用 `iris-plugin-sdk = "0.0.2"`。SDK 会引入对应版本的 `iris-api`。
+
+使用 [iris-plugin-template](https://github.com/iris-plugins/iris-plugin-template) 时也要核对依赖和清单接口版本。两个 crate 的版本跟随插件接口版本，不跟随宿主版本，由 `.github/workflows/plugin-sdk-publish.yml` 发布（推 `plugin-sdk-v<版本>` 标签或手动触发，只上传 crates.io 上还没有的版本；凭据走 crates.io Trusted Publishing，不存长期 token）。**发布后**，只要改了 `crates/iris-api` 或 `crates/iris-plugin-sdk` 里会进入发布包的内容，就要在发版前把对应 crate 的版本号加一（`0.0.x` 下每次加一都视为不兼容版本，外部插件需手动升级依赖），否则 crates.io 上的旧版本与仓库源码不一致。下面的脚本用于本仓库内开发：
 
 ```text
 rustup target add wasm32-unknown-unknown
@@ -49,7 +56,9 @@ python -B scripts/build-example-plugins.py
 python -B scripts/test-plugin-v2-examples.py --release   # 默认即为 --release
 ```
 
-示例输出为 `target/plugin-v2/examples/*.irisplugin`，源代码见 [examples/plugins](../examples/plugins/README.md)（宿主回归测试用，写新插件请用上面的模板）。零第三方依赖 CLI `scripts/iris-plugin.py` 提供项目脚手架（`init`，内置 `MockHost` 单测、`rust-toolchain.toml` 与 GitHub Release 打包工作流）、确定性打包（`pack`，校验符号链接、路径、Wasm 魔数与体积限制，生成 Stored ZIP `<id>-v<version>.irisplugin`、`SHA256SUMS` 及可选 `--dev-dir`）以及经 `IRIS_CONTROL` 触发的 `open`/`reload`。Rust Guest 使用 `iris-plugin-sdk` 的 `export_typed_plugin!`、`guest::dispatch_typed` 与 `client::{Host, WasmHost, ScopedBlob, Init, crypto}`，并可直接复用高层辅助模块：`window::WindowMap`（4 窗口上限与 `Generation` 代次重置）、`ops::*`（`PendingOps` 及类型化 HTTP/WS/TCP/Auth/Artifact/Hash/StateList 辅助）、`ui::{ModalBuilder, SidebarBuilder, SectionBuilder, StatusBadgeBuilder, ToolbarButtonBuilder, OverlayBuilder, playback}`（支持 `ModalBuilder::*_when`、`secondary_action`、`status`）、`source::{PageBuilder, SourceEntryBuilder, StreamBuilder, source_error}`（内置 40 KiB JSON 与 128 条目分页预算，支持 `badge`/`description`/`watched_ratio`/`action`/`playable_folder`/`breadcrumbs`/`fallback_url`/`start_position`/`chapters` 与结构化 `SourceError`）以及原生单测替身 `testing::MockHost`（`#[cfg(not(target_arch = "wasm32"))]`）。目标为 `wasm32-unknown-unknown`，无 WASI。C 的最小 ABI 夹具见 `crates/iris-plugin-sdk/tests/fixtures/contract.c`。官方 WebDAV 展示完整异步任务、Origin 确认、凭据、条件显隐表单、次级探测动作、状态保存和目录分页。
+示例输出为 `target/plugin-v2/examples/*.irisplugin`，源代码见 [examples/plugins](../examples/plugins/README.md)（宿主回归测试用，写新插件请用上面的模板）。脚手架把生成时的同一份打包工具保存在 `.github/iris-plugin.py`。生成的发布工作流与本地打包都会在归档前检查清单字段和接口版本。升级接口时同步更新该脚本，确保 CI 能访问 `Cargo.toml` 声明的 SDK 路径或已发布依赖。宿主安装时仍会独立验证权限和内容。
+
+零第三方依赖 CLI `scripts/iris-plugin.py` 提供项目脚手架（`init`，内置 `MockHost` 单测、`rust-toolchain.toml` 与 GitHub Release 打包工作流）、确定性打包（`pack`，校验符号链接、路径、Wasm 魔数与体积限制，生成 Stored ZIP `<id>-v<version>.irisplugin`、`SHA256SUMS` 及可选 `--dev-dir`）以及经 `IRIS_CONTROL` 触发的 `open`/`reload`。Rust Guest 使用 `iris-plugin-sdk` 的 `export_typed_plugin!`、`guest::dispatch_typed` 与 `client::{Host, WasmHost, ScopedBlob, Init, crypto}`，并可直接复用高层辅助模块：`window::WindowMap`（4 窗口上限与 `Generation` 代次重置）、`ops::*`（`PendingOps` 及类型化 HTTP/WS/TCP/Auth/Artifact/Hash/StateList 辅助）、`ui::{ModalBuilder, SidebarBuilder, SectionBuilder, StatusBadgeBuilder, ToolbarButtonBuilder, OverlayBuilder, playback}`（支持 `ModalBuilder::*_when`、`secondary_action`、`status`）、`source::{PageBuilder, SourceEntryBuilder, StreamBuilder, source_error}`（内置 40 KiB JSON 与 128 条目分页预算，支持 `badge`/`description`/`watched_ratio`/`action`/`playable_folder`/`breadcrumbs`/`fallback_url`/`start_position`/`chapters` 与结构化 `SourceError`）以及原生单测替身 `testing::MockHost`（`#[cfg(not(target_arch = "wasm32"))]`）。目标为 `wasm32-unknown-unknown`，无 WASI。C 的最小 ABI 夹具见 `crates/iris-plugin-sdk/tests/fixtures/contract.c`。官方 WebDAV 展示完整异步任务、Origin 确认、凭据、条件显隐表单、次级探测动作、状态保存和目录分页。
 
 包为 ZIP（Stored/Deflate）：根目录 `plugin.json`、可选 `plugin.wasm` 和 `assets/`。可执行 entry 必须为 `plugin.wasm`；纯主题不需要 entry。包校验拒绝路径穿越、链接、重复路径、ZIP64、过大条目及不支持的 ABI。安装容量、压缩/展开限制以架构规范为准。
 
@@ -81,8 +90,8 @@ python -B scripts/test-plugin-v2-examples.py --release   # 默认即为 --releas
 - `notifications` 除 `ShowToast` 外另开放 `ShowOsd` 轻提示；`ui_sidebar` 开放 `FocusSidebar`；无需额外权限即可使用 `CopyToClipboard`（≤ 64 KiB UTF-8），但宿主强制校验当前事件回合为真实用户交互（`Command` / 点击 `Action` / `ModalSubmit` / `SourceEntryAction`），严禁 `Tick` / `ViewTimer` / `Completed` 后台静默写剪贴板。
 
 **声明式 UI 槽位、增量控件与矢量叠层（两层自由度哲学）**：
-- **侧栏与弹窗（`UiSidebar` / `UiModal`）**：单面板上限为 **64** 分区、**512** 控件、容器嵌套深度 **≤ 4**；共用 `Widget` 控件树支持布局与富媒原语 `Row`、`Column`、`Card`、`Badge`、`Image`（远端 `NetHttp` 缩略图或安全子集静态内联 SVG，二选一），7 类表单/布局控件（`Label`/`Input`/`Toggle`/`Select`/`Row`/`Column`/`Card`）支持通用声明式条件显隐 `visible_when: Option<FieldCondition>`（同步控制渲染、Tab 焦点轮转与提交值收集），并为 `Label`/`Stat`/`Progress`/`Button`/`ListItem`/`StatusBadge`/`ToolbarButton` 提供色彩、禁用、提示与次级操作等可选样式字段；`SidebarSection` 支持 `collapsible`/`collapsed` 折叠；`PluginModal` 支持自定义 `width`（`320..=920`）、`max_height`（`240..=820`）、`hide_footer`、次级提交动作 `secondary_actions: Vec<ModalAction>`（点击时收集当前可见字段并派发 `HostEvent::ModalSubmit { action: Some(id), .. }`，主提交 `action: None`）与页脚状态行 `status: Option<ModalStatus>`；`ViewTimer` 最小间隔为 `250..=300_000 ms`（隐藏面板自动停表）。侧栏提供「播放列表 / 浏览」（`SidebarTab::{Playlist, Browse}`）两页；数据源提供方在 `Manifest.source_provider` 可声明可选 `short_name`，失败时通过结构化 `HostCommand::SourceError { request_id, message, kind: SourceErrorKind, focus_field }` 驱动侧栏恢复与表单字段聚焦。
-- **底栏状态与工具栏槽位（`UiStatus` / `UiToolbar`）** 随底栏可用宽度变化。`UiStatus` 显示 **2 至 6** 枚徽标，每个插件经 `SetStatuses` 最多声明 **8** 枚。`UiToolbar` 有独立的内联槽位，底栏过窄时所有按钮移入「更多」。槽位可用时，按实测底栏逻辑宽度除以界面缩放比例计算。归一化宽度小于 1120 时最多显示 **2** 枚，达到 1120、1440、1760 时分别增至 **4、8、12** 枚。多出的按钮和徽标由 `+N` 打开 `PluginOverflow` 浮层。按钮 ID 与 `plugin_id` 一起标识操作。
+- **侧栏与弹窗（`UiSidebar` / `UiModal`）**：单面板上限为 **64** 分区、**512** 控件、容器嵌套深度 **≤ 4**；共用 `Widget` 控件树支持布局与富媒原语 `Row`、`Column`、`Card`、`Badge`、`Image`（远端 `NetHttp` 缩略图或安全子集静态内联 SVG，二选一）。仅在 `PluginModal`（含在侧栏中内联显示的弹窗）中，7 类表单/布局控件（`Label`/`Input`/`Toggle`/`Select`/`Row`/`Column`/`Card`）支持通用声明式条件显隐 `visible_when: Option<FieldCondition>`，同步控制渲染、Tab 焦点轮转与提交值收集。普通 `SidebarPanel` 不求值这些条件，插件应在生成面板时自行选择可见控件。宿主为 `Label`/`Stat`/`Progress`/`Button`/`ListItem`/`StatusBadge`/`ToolbarButton` 提供色彩、禁用、提示与次级操作等可选样式字段；`SidebarSection` 支持 `collapsible`/`collapsed` 折叠；`PluginModal` 支持自定义 `width`（`320..=920`）、`max_height`（`240..=820`）、`hide_footer`、次级提交动作 `secondary_actions: Vec<ModalAction>`（点击时收集当前可见字段并派发 `HostEvent::ModalSubmit { action: Some(id), .. }`，主提交 `action: None`）与页脚状态行 `status: Option<ModalStatus>`；`ViewTimer` 最小间隔为 `250..=300_000 ms`（隐藏面板自动停表）。侧栏提供「播放列表 / 浏览」（`SidebarTab::{Playlist, Browse}`）两页；数据源提供方在 `Manifest.source_provider` 可声明可选 `short_name`，失败时通过结构化 `HostCommand::SourceError { request_id, message, kind: SourceErrorKind, focus_field }` 驱动侧栏恢复与表单字段聚焦。
+- **底栏状态与工具栏槽位（`UiStatus` / `UiToolbar`）** 随底栏可用宽度变化。`UiStatus` 在有可用槽位时显示 **2 至 6** 枚徽标，每个插件经 `SetStatuses` 最多声明 **8** 枚。`UiToolbar` 有独立的内联槽位，底栏过窄时通过「更多」访问隐藏的插件按钮和状态徽标。槽位可用时，按实测底栏逻辑宽度除以界面缩放比例计算。归一化宽度小于 1120 时最多显示 **2** 枚，达到 1120、1440、1760 时分别增至 **4、8、12** 枚。多出的按钮和徽标由 `+N` 打开 `PluginOverflow` 浮层。按钮 ID 与 `plugin_id` 一起标识操作。
 - **视口叠层（`UiOverlay` / `TimedOverlay`）**：解除大面积 `OverlayNode::Box` 透明度封顶与强制边框，上限提升至 **256** 节点、总元素成本 **2,048**、`Bars` **256** 柱，并对齐校验与渲染边界（`Box` 圆角 `0..=64` / 描边 `0..=16`、`Line` 线宽 `0.5..=16`、`Text` 字号 `8..=160`、`Grid` `1..=32`、`Crosshair` `0.005..=1.0`）；支持矢量折线/多边形 `OverlayNode::Polyline`（≤ 256 点）与正圆 `OverlayNode::Circle`，`TimedOverlay` 文本弹幕/字幕（`CueContent::Text`）支持独立 `opacity` 与 `bg` 背景色。为确保完全可恢复，全局逃生键 `⌘⌥⇧R` / `Ctrl+Alt+Shift+R`（`ResetAppearance`）除禁用主题插件与关闭弹窗外，会同步清空全部静态与时间轴叠层，并自动禁用持有大面积不透明视口遮罩（`w * h > 0.65 && fill && opacity > 0.75`）的非主题插件以阻断重绘循环（良性参考线插件如 `iris.guides` 保持启用）。
 
 **纯声明式与运行期主题及壳层契约（`UiThemeSpec` + `UiShellSpec`）**：

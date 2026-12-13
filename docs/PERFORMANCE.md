@@ -4,22 +4,22 @@
 
 ## 复现步骤
 
-在同一台机器、同一电源状态和显示设置下，用同一份脚本采集。不要同时编译或运行另一组测量。以下示例假设两个版本的可执行文件分别位于 `$BIN/v0.0.34` 和 `$BIN/v0.0.35`。macOS 的发行程序可直接指向 `Iris.app/Contents/MacOS/iris`。
+在同一台机器、同一电源状态和显示设置下，用同一份脚本采集。不要同时编译或运行另一组测量。以下示例假设两个版本的可执行文件分别位于 `$BIN/v0.0.38` 和 `$BIN/v0.0.39`。macOS 的发行程序可直接指向 `Iris.app/Contents/MacOS/iris`。
 
 ```bash
-for tag in v0.0.34 v0.0.35
+for tag in v0.0.38 v0.0.39
 do
   python3 -B scripts/performance.py capture "$tag" \
     --bin "$BIN/$tag/iris" --runs 5 --results-dir target/performance
 done
-python3 -B scripts/performance.py compare v0.0.34 v0.0.35 --results-dir target/performance
+python3 -B scripts/performance.py compare v0.0.38 v0.0.39 --results-dir target/performance
 ```
 
 `compare --json` 输出逐项新旧数据、差值或无法对照的原因。默认目录是 `target/performance`。已有同名文件时采集会退出，复测请换目录。非版本标签可用 `capture trial-1 --commit <Git修订> ...`，正式版本标签必须与本地 tag 指向相同的提交。
 
 ### 扩展采集
 
-将以下可选参数追加到每次 `capture`。三个二进制都应来自同一产品提交，分别保留，避免相互覆盖。
+将以下可选参数追加到每次 `capture`。每个版本的三个程序都应来自该版本同一产品提交，分别保留，避免相互覆盖。实窗扩展要求两个开发版均支持 `perf-start`，上例的 v0.0.38 和 v0.0.39 均有此命令。v0.0.34、v0.0.35 等尚无该命令的版本只运行基础采集，省略实窗参数。
 
 - `--workload-bin "$BIN/$tag/performance"` 运行无界面目录、队列和插件发现基准。在每个对应的干净检出中放入本工具同一份 `crates/iris-app/examples/performance.rs`，使用 `IRIS_BENCH_COMMIT=$(git rev-parse HEAD) cargo build --locked --release -p iris-app --example performance`。保留 `target/release/examples/performance`。旧版本如无此文件，仅复制这个示例。构建按 [TESTING.md](TESTING.md) 准备 libmpv。
 - `--devtools-bin "$BIN/$tag/iris-devtools" --devtools-commit "$tag"` 使用同版本 `cargo build --locked --release --features devtools` 的程序。需要图形会话、PATH 中的 ffmpeg 和 ffprobe，编码器需支持 libx264 和 AAC。保持测试窗口可见，避免遮挡、睡眠或用户输入。控制命令经 Iris 私有测试端点发送。
@@ -32,12 +32,29 @@ python3 -B scripts/performance.py compare v0.0.34 v0.0.35 --results-dir target/p
 
 `bench photo` 用两批独立进程分别测响应和可见画面（默认走原生照片管线，并记录不支持格式时的 mpv 回退）。准备 FFmpeg 和可见的空闲桌面。Windows 上请仅在隔离桌面为每次采集加 `--allow-desktop-capture`。下面的 HEIC 生成需要 macOS 的 `sips`。其他平台可先测 `--formats jpg`，也可通过 `--fixtures-dir` 复用同一份已生成的素材目录。
 
+在仓库根目录用 Bash 执行下列命令。示例比较 v0.0.39 与当前已提交的 HEAD。若两者没有产品代码差异，请选择有差异的基线。先从两个确定的提交分别构建，再用当前脚本和同一批素材测量。工具会拒绝用相同二进制摘要代表不同提交。
+
 ```bash
-cargo build --locked -p iris --features iris/devtools
-python3 -B scripts/dev.py bench photo base --commit <base> --runs 3 --formats jpg,heic
-python3 -B scripts/dev.py bench photo head --commit HEAD --runs 3 --formats jpg,heic
+set -eu
+base=$(git rev-parse 'v0.0.39^{commit}')
+head=$(git rev-parse HEAD)
+test "$base" != "$head"
+work=$(mktemp -d)
+for label in base head
+do
+  revision=$base
+  if [ "$label" = head ]; then revision=$head; fi
+  git worktree add --detach "$work/$label" "$revision"
+  (cd "$work/$label" && cargo build --locked --target-dir "$work/$label/target" -p iris --features iris/devtools)
+  cp "$work/$label/target/debug/iris" "$work/iris-$label"
+  git worktree remove "$work/$label"
+done
+python3 -B scripts/dev.py bench photo base --commit "$base" --bin "$work/iris-base" --runs 3 --formats jpg,heic
+python3 -B scripts/dev.py bench photo head --commit "$head" --bin "$work/iris-head" --runs 3 --formats jpg,heic
 python3 -B scripts/dev.py compare base head --photo
 ```
+
+保留 `$work/iris-base` 和 `$work/iris-head` 以供复查。测量脚本只读这两个文件，构建目录之间不会覆盖产物。
 
 默认写入 `target/performance/photo/`。每次使用新标签，保留 JSON 原始观测和 Markdown 汇总。`--smoke` 每种格式仅用四张小图打通流程。完整组有 20 张带纹理和四角色块的约 48 MP 图片，前两张同尺寸但排列不同。每轮含首次打开、单步往返和连续换向，按键间隔 50、80 或 120 毫秒。每组独立启动应用，系统文件缓存和解码器可能已预热。要比较发布优化级别，用 `--release` 构建同样带开发工具的程序，采集时改用 `--build release`。
 

@@ -161,6 +161,11 @@ pub enum Notice {
     OriginClosed(Id),
     Installed(Installed),
     Uninstalled(String),
+    UninstallFailed {
+        plugin: String,
+        keep_data: bool,
+        code: ErrorCode,
+    },
     GithubUpdated {
         installed: Installed,
         version: String,
@@ -196,6 +201,7 @@ impl Notice {
             | Self::OriginClosed(_)
             | Self::Installed(_)
             | Self::Uninstalled(_)
+            | Self::UninstallFailed { .. }
             | Self::GithubUpdated { .. }
             | Self::GithubEscalated { .. }
             | Self::GithubPolicyUpdated(_)
@@ -334,6 +340,7 @@ enum Command {
     Uninstall {
         window: Id,
         plugin: String,
+        installation_id: String,
         keep_data: bool,
     },
     Reload {

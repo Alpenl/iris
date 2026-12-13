@@ -13,11 +13,15 @@ use iris_core::locale::UiLocale;
 use iris_core::player::AudioDevice;
 use iris_core::settings::{
     AssOverride, DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS,
-    DEFAULT_SUB_SHADOW_OFFSET, Settings,
+    DEFAULT_SUB_SHADOW_OFFSET, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_POS,
+    MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS,
+    MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET, Settings,
 };
 
 use super::super::WindowShell;
-use super::super::kit::form::{chip_button, segmented, setting_row, stepper_for, toggle};
+use super::super::kit::form::{
+    StepAvailability, chip_button, segmented, setting_row, stepper_for, toggle,
+};
 use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::super::kit::{
     ellipsis_text, hbetween, hstack, icon, section_label, tab_strip_item, vstack,
@@ -267,6 +271,11 @@ fn sub_style_section(
             stepper_for(
                 "set-sub-border",
                 format!("{:.1}", s.sub_border_size),
+                StepAvailability::between(
+                    s.sub_border_size,
+                    MIN_SUB_BORDER_SIZE,
+                    MAX_SUB_BORDER_SIZE,
+                ),
                 (s.sub_border_size - DEFAULT_SUB_BORDER_SIZE).abs() > 0.01,
                 loc,
                 t,
@@ -283,6 +292,11 @@ fn sub_style_section(
             stepper_for(
                 "set-sub-shadow",
                 format!("{:.1}", s.sub_shadow_offset),
+                StepAvailability::between(
+                    s.sub_shadow_offset,
+                    MIN_SUB_SHADOW_OFFSET,
+                    MAX_SUB_SHADOW_OFFSET,
+                ),
                 (s.sub_shadow_offset - DEFAULT_SUB_SHADOW_OFFSET).abs() > 0.01,
                 loc,
                 t,
@@ -299,6 +313,11 @@ fn sub_style_section(
             stepper_for(
                 "set-sub-back-opacity",
                 format!("{}%", s.sub_back_opacity),
+                StepAvailability::between(
+                    s.sub_back_opacity,
+                    MIN_SUB_BACK_OPACITY,
+                    MAX_SUB_BACK_OPACITY,
+                ),
                 s.sub_back_opacity != DEFAULT_SUB_BACK_OPACITY,
                 loc,
                 t,
@@ -413,6 +432,7 @@ fn render_subtitles_page(
             stepper_for(
                 "set-sub-scale",
                 format!("{:.2}×", s.sub_scale),
+                StepAvailability::between(s.sub_scale, MIN_SUB_SCALE, MAX_SUB_SCALE),
                 (s.sub_scale - 1.0).abs() > 0.01,
                 loc,
                 t,
@@ -429,6 +449,7 @@ fn render_subtitles_page(
             stepper_for(
                 "set-sub-pos",
                 format!("{}%", s.sub_pos),
+                StepAvailability::between(s.sub_pos, MIN_SUB_POS, MAX_SUB_POS),
                 s.sub_pos != DEFAULT_SUB_POS,
                 loc,
                 t,

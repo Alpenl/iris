@@ -108,7 +108,9 @@ pub const fn should_prevent_display_sleep(kind: Option<Kind>, state: &PlaybackSt
 }
 
 /// Computes the target Now Playing metadata snapshot for `session`, or `None` when idle/photo/unloaded.
-pub fn compute_now_playing<S: SessionPort>(session: &S) -> Option<NowPlayingSnapshot> {
+pub fn compute_now_playing<S: SessionPort>(
+    session: PlaybackView<'_, S>,
+) -> Option<NowPlayingSnapshot> {
     match session.kind() {
         Some(kind @ (Kind::Video | Kind::Audio)) if session.state().loaded => {
             let title = session.current_title().map(str::to_owned).or_else(|| {
@@ -283,7 +285,7 @@ impl<S> PlaybackOrchestrator<S> {
 impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// Read-only, non-blocking view of the session for renderers.
     pub fn view(&self) -> PlaybackView<'_, S> {
-        PlaybackView::new(&self.session)
+        PlaybackView::new(&self.session, self.locale)
     }
 
     /// Only repeated local photo turns contend with an earlier still decode.

@@ -30,14 +30,14 @@ use crate::playback::{
     PlaybackOrchestrator, PlaybackView, SessionPort, VideoAttachSlot, WindowShutdownCoordinator,
 };
 use crate::plugins::{PluginContext, PluginController};
-use crate::updater::{UpdateApplyAction, UpdaterController, UpdaterTransition};
+use crate::updater::{UpdaterController, UpdaterTransition};
 use crate::window_routing::WindowOccupancy;
 use crate::workbench::{
     StartupWorkbench, WindowStateSnapshot, WorkbenchController, WorkbenchDomainChanges,
     WorkbenchSyncSnapshot,
 };
 
-pub use catalog_ops::MediaOpenCommit;
+pub use catalog_ops::{LocalOpenIntent, MediaOpenCommit};
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub use debug::{
     DebugBoundsJson, DebugColorsJson, DebugPluginsJson, DebugRect, DebugShellJson, DebugSizesJson,
@@ -221,10 +221,6 @@ impl<S> AppModel<S> {
         self.updater.mirror_state(next)
     }
 
-    pub fn prepare_update_relaunch(&self) -> UpdateApplyAction {
-        self.updater.prepare_relaunch()
-    }
-
     pub fn clone_workbench_for_secondary_window(&self) -> StartupWorkbench {
         let mut startup = self.workbench.clone_for_secondary_window();
         let locations = self.catalog.locations();
@@ -391,7 +387,7 @@ impl<S: SessionPort> AppModel<S> {
     /// Computes the current Now Playing metadata snapshot for this window without
     /// mutating throttle timers (used by app-level macOS Now Playing arbitration).
     pub fn current_now_playing_snapshot(&self) -> Option<crate::playback::NowPlayingSnapshot> {
-        crate::playback::compute_now_playing(self.playback.session())
+        crate::playback::compute_now_playing(self.playback.view())
     }
 
     /// Applies a sibling window's [`WorkbenchSyncSnapshot`] in memory (no disk write),

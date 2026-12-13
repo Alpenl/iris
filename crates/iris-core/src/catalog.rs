@@ -11,12 +11,14 @@ use serde::{Deserialize, Serialize};
 use crate::library::{Entry, FolderEntry, Kind, SortBy, SortOrder, natural_cmp};
 use crate::media_uri::MediaUri;
 
-/// Active sidebar page: what plays next (`Playlist`) or finding something else (`Browse`).
+/// Active sidebar page. Stored names belong to the preset format, independently
+/// of the names presented in the UI or in the plugin API.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum SidebarMode {
+    #[serde(rename = "queue")]
     Playlist,
     #[default]
+    #[serde(rename = "files")]
     Browse,
 }
 
@@ -1123,14 +1125,14 @@ mod tests {
     #[test]
     fn sidebar_mode_serde_uses_canonical_names() {
         for (raw, mode) in [
-            ("\"browse\"", SidebarMode::Browse),
-            ("\"playlist\"", SidebarMode::Playlist),
+            ("\"files\"", SidebarMode::Browse),
+            ("\"queue\"", SidebarMode::Playlist),
         ] {
             assert_eq!(serde_json::from_str::<SidebarMode>(raw).unwrap(), mode);
             assert_eq!(serde_json::to_string(&mode).unwrap(), raw);
         }
-        for legacy in ["\"files\"", "\"sources\"", "\"plugins\"", "\"queue\""] {
-            assert!(serde_json::from_str::<SidebarMode>(legacy).is_err());
+        for unknown in ["\"browse\"", "\"sources\"", "\"plugins\"", "\"playlist\""] {
+            assert!(serde_json::from_str::<SidebarMode>(unknown).is_err());
         }
         assert_eq!(SidebarMode::default(), SidebarMode::Browse);
     }

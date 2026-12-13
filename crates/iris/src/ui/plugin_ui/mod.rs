@@ -624,40 +624,12 @@ impl WindowShell {
             .inline_svgs
             .retain_owners(|owner| active_owners.iter().any(|active| active == owner));
     }
-
-    /// Returns the dock's logical available width normalized to 1.0× UI scale (matching
-    /// `DockVisibility::for_scaled_width`), preferring the live `dock_bounds` probe and falling
-    /// back to `dock_available_width(window)` or the last known window width.
-    pub(in crate::ui) fn plugin_slot_norm_width(&self, window: Option<&Window>) -> f32 {
-        let raw_w = self
-            .chrome
-            .probes
-            .dock_bounds
-            .get()
-            .map(|b| f32::from(b.size.width))
-            .filter(|w| w.is_finite() && *w > 0.)
-            .or_else(|| window.map(|w| self.dock_available_width(w)))
-            .unwrap_or_else(|| {
-                let total = self
-                    .chrome
-                    .geometry
-                    .last_window_size()
-                    .map_or(960., |(w, _)| w);
-                self.dock_width_for(total)
-            });
-        let scale = self.settings().ui_size.layout_scale();
-        if raw_w.is_finite() {
-            raw_w.max(0.) / scale
-        } else {
-            0.
-        }
-    }
 }
 
 pub(in crate::ui) fn render_plugin_status_slot(
     model: &Entity<WindowShell>,
     compact: bool,
-    window: &Window,
+    limit: usize,
     cx: &App,
 ) -> Option<impl IntoElement> {
     let m = model.read(cx);
@@ -674,7 +646,6 @@ pub(in crate::ui) fn render_plugin_status_slot(
     let t = ThemeTokens::of(cx);
     let mono_font = ThemeFonts::of(cx).mono;
     let total = badges.len();
-    let limit = visible_status_badge_limit(m.plugin_slot_norm_width(Some(window)));
     let label_max_w = status_badge_label_max_w(compact, t.ui_scale);
     let overflow_count = total.saturating_sub(limit);
     if overflow_count == 0 {
@@ -719,8 +690,17 @@ pub(in crate::ui) fn render_plugin_status_slot(
                     )
                 });
                 let status_id = SharedString::from(format!("plugin-st:{pid}:{}", badge.id));
-                div()
-                    .id(status_id)
+                let button = div().id(status_id);
+                #[cfg(any(debug_assertions, feature = "devtools"))]
+                let button = button.when_some(action.as_deref(), |button, id| {
+                    button.relative().child(super::chrome::plugin_button_probe(
+                        &m.chrome.probes.status_buttons,
+                        &pid,
+                        &badge.id,
+                        id,
+                    ))
+                });
+                button
                     .flex_none()
                     .h(t.control_h_sm)
                     .px(px(7.))
@@ -1038,6 +1018,26 @@ fn secondary_buttons(
         .collect()
 }
 
+/// Keep each top-level widget a direct scroll child in both presentations.
+/// `modal_input_targets` uses this ordering, including the optional subtitle.
+fn modal_body_children(
+    subtitle: Option<String>,
+    mut widgets: Vec<AnyElement>,
+    t: ThemeTokens,
+) -> Vec<AnyElement> {
+    if let Some(subtitle) = subtitle.filter(|s| !s.trim().is_empty()) {
+        widgets.insert(
+            0,
+            div()
+                .text_size(t.text_sm)
+                .text_color(t.text_dim)
+                .child(subtitle)
+                .into_any_element(),
+        );
+    }
+    widgets
+}
+
 /// Inline sidebar form page (`首页 / 添加位置 / <Provider>` or `首页 / <server> / 编辑`)
 /// backed by the active plugin's declarative [`iris_api::PluginModal`].
 pub(in crate::ui) fn render_inline_plugin_form(
@@ -1210,21 +1210,17 @@ pub(in crate::ui) fn render_inline_plugin_form(
                         .child(err.clone()),
                 )
         });
-        let status_line = modal
-            .status
-            .as_ref()
-            .filter(|st| !st.text.trim().is_empty() && modal_error.is_none())
-            .map(|st| {
-                let color = st
-                    .color
-                    .as_ref()
-                    .map(|c| resolve_overlay_color(c, 1.0, t))
-                    .unwrap_or(t.text_dim);
-                div()
-                    .text_size(t.text_xs)
-                    .text_color(color)
-                    .child(st.text.clone())
-            });
+        let status_line = m.plugins().modal().status(&modal).map(|st| {
+            let color = st
+                .color
+                .as_ref()
+                .map(|c| resolve_overlay_color(c, 1.0, t))
+                .unwrap_or(t.text_dim);
+            div()
+                .text_size(t.text_xs)
+                .text_color(color)
+                .child(st.text.clone())
+        });
         let secondary_buttons = secondary_buttons(
             model,
             &pid,
@@ -1280,29 +1276,28 @@ pub(in crate::ui) fn render_inline_plugin_form(
                 .children(status_line)
         });
 
+        let modal_key = format!("{}:{pid}:{}", pid.len(), modal.id);
+        let children = modal_body_children(modal.subtitle, widget_nodes, t);
         div()
             .id("sidebar-inline-form-scroll")
             .w_full()
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
+            .track_scroll(&m.text_inputs.modal_scroll_for(&modal_key))
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .w_full()
-                    .flex_none()
-                    .p(px(10.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .when_some(modal.subtitle.filter(|s| !s.trim().is_empty()), |d, sub| {
-                        d.child(div().text_size(t.text_xs).text_color(t.text_dim).child(sub))
-                    })
-                    .children(widget_nodes)
-                    .children(error_banner)
-                    .children(footer),
+            .px(px(10.))
+            .pt(px(10.))
+            .gap(px(8.))
+            .children(
+                children
+                    .into_iter()
+                    .map(|child| div().w_full().flex_none().flex().flex_col().child(child)),
             )
+            .children(error_banner.map(|error| error.flex_none()))
+            .children(footer.map(|footer| footer.flex_none()))
+            .child(div().flex_none().h(px(2.)))
             .into_any_element()
     } else {
         vstack(10.)
@@ -1405,14 +1400,10 @@ pub(in crate::ui) fn render_plugin_modal(
         is_submitting.then_some(submit_label.as_str()),
         t,
     );
-    let status_banner = modal
-        .status
-        .as_ref()
-        .filter(|st| !st.text.trim().is_empty())
-        .map(|st| {
-            let color = st.color.as_ref().map(|c| resolve_overlay_color(c, 1.0, t));
-            (SharedString::from(st.text.clone()), color)
-        });
+    let status_banner = m.plugins().modal().status(&modal).map(|st| {
+        let color = st.color.as_ref().map(|c| resolve_overlay_color(c, 1.0, t));
+        (SharedString::from(st.text.clone()), color)
+    });
 
     let widgets = m.text_inputs.filter_visible_modal_widgets(&pid, &modal);
     let mut widget_nodes: Vec<AnyElement> = Vec::with_capacity(widgets.len());
@@ -1444,17 +1435,7 @@ pub(in crate::ui) fn render_plugin_modal(
         });
     }
 
-    let mut body_children: Vec<AnyElement> = Vec::with_capacity(widget_nodes.len() + 1);
-    if let Some(sub) = modal.subtitle.filter(|s| !s.trim().is_empty()) {
-        body_children.push(
-            div()
-                .text_size(t.text_sm)
-                .text_color(t.text_dim)
-                .child(sub)
-                .into_any_element(),
-        );
-    }
-    body_children.extend(widget_nodes);
+    let body_children = modal_body_children(modal.subtitle, widget_nodes, t);
 
     let mut spec = ModalShellSpec::dialog(
         "plugin-modal",

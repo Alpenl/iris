@@ -177,7 +177,7 @@ impl DirectoryPopup {
 }
 
 #[cfg(any(debug_assertions, feature = "devtools"))]
-pub(super) struct ToolbarButtonProbe {
+pub(super) struct PluginButtonProbe {
     pub(super) plugin_id: String,
     pub(super) id: String,
     pub(super) action_id: String,
@@ -185,7 +185,7 @@ pub(super) struct ToolbarButtonProbe {
 }
 
 #[cfg(any(debug_assertions, feature = "devtools"))]
-type ToolbarButtonProbes = Rc<std::cell::RefCell<Vec<ToolbarButtonProbe>>>;
+type PluginButtonProbes = Rc<std::cell::RefCell<Vec<PluginButtonProbe>>>;
 
 #[cfg(any(debug_assertions, feature = "devtools"))]
 type PhotoButtonProbes = Rc<std::cell::RefCell<Vec<(&'static str, usize, Bounds<Pixels>)>>>;
@@ -193,22 +193,23 @@ type PhotoButtonProbes = Rc<std::cell::RefCell<Vec<(&'static str, usize, Bounds<
 /// Measure the button itself, clipped to the current dock or scroll viewport.
 /// The absolute canvas contributes no width and does not register a hit target.
 #[cfg(any(debug_assertions, feature = "devtools"))]
-pub(super) fn toolbar_button_probe(
-    probes: &ToolbarButtonProbes,
+pub(super) fn plugin_button_probe(
+    probes: &PluginButtonProbes,
     plugin_id: &str,
-    button: &iris_api::ToolbarButton,
+    id: &str,
+    action_id: &str,
 ) -> impl gpui::IntoElement + use<> {
     use gpui::Styled;
 
     let probes = probes.clone();
     let plugin_id = plugin_id.to_owned();
-    let id = button.id.clone();
-    let action_id = button.action_id.clone();
+    let id = id.to_owned();
+    let action_id = action_id.to_owned();
     gpui::canvas(
         move |rect, window, _| {
             let bounds = rect.intersect(&window.content_mask().bounds);
             if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
-                probes.borrow_mut().push(ToolbarButtonProbe {
+                probes.borrow_mut().push(PluginButtonProbe {
                     plugin_id,
                     id,
                     action_id,
@@ -252,9 +253,11 @@ pub(super) struct LayoutProbes {
     pub(super) anchor_variants: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_plugin_overflow: Rc<Cell<Option<Bounds<Pixels>>>>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
-    pub(super) toolbar_buttons: ToolbarButtonProbes,
+    pub(super) toolbar_buttons: PluginButtonProbes,
     #[cfg(any(debug_assertions, feature = "devtools"))]
-    pub(super) toolbar_overflow_buttons: ToolbarButtonProbes,
+    pub(super) toolbar_overflow_buttons: PluginButtonProbes,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) status_buttons: PluginButtonProbes,
     pub(super) anchor_presets: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_frame_toggle: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_settings: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -290,6 +293,7 @@ impl LayoutProbes {
             self.photo_sort.set(None);
             self.toolbar_buttons.borrow_mut().clear();
             self.toolbar_overflow_buttons.borrow_mut().clear();
+            self.status_buttons.borrow_mut().clear();
         }
         self.anchor_presets.set(None);
         self.anchor_frame_toggle.set(None);
@@ -744,12 +748,21 @@ impl WindowShell {
         self.fit_insets_resolver(cx)(size.width.into(), size.height.into())
     }
 
-    pub(in crate::ui) fn schedule_sync_window_fit(&self, snap: bool, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn frameless_video_generation(&self) -> Option<u64> {
+        let view = self.playback_view();
+        (self.effective_shell_config().frame == iris_core::settings::WindowFrame::Frameless
+            && view.kind() == Some(Kind::Video)
+            && !view.is_failed()
+            && !self.media_load_pending())
+        .then(|| self.playback().load_generation())
+    }
+
+    pub(in crate::ui) fn schedule_sync_window_fit(&self, cx: &mut Context<Self>) {
         let window_handle = self.window_handle;
         cx.spawn(async move |this, cx| {
             let _ = window_handle.update(cx, |_, window, app| {
                 let _ = this.update(app, |this, cx| {
-                    this.update_window_fit(window, snap, cx);
+                    this.sync_window_fit(window, cx);
                 });
             });
         })
@@ -812,15 +825,6 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn sync_window_fit(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.update_window_fit(window, false, cx);
-    }
-
-    pub(in crate::ui) fn update_window_fit(
-        &mut self,
-        window: &Window,
-        snap: bool,
-        cx: &mut Context<Self>,
-    ) {
         let fs = window.is_fullscreen();
         let max = !fs
             && (platform::is_window_maximized(window)
@@ -836,6 +840,11 @@ impl WindowShell {
             active_video: self.active_video_with_key(),
             actual_bounds: bounds_to_window_rect(window.bounds()),
         };
+        let generation = self.frameless_video_generation();
+        let snap = self
+            .chrome
+            .geometry
+            .take_ready_video_snap(generation, input);
         let plan = self.chrome.geometry.plan_window_fit(
             input,
             || active_display_work_bounds(window, cx),

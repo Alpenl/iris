@@ -119,12 +119,16 @@ impl WorkbenchController {
     }
 
     pub fn export_keymap_json(&self) -> Result<String, String> {
-        let prefix = self
-            .locale
-            .pick("导出快捷键失败", "Failed to export shortcuts");
-        self.keymap
-            .export_json()
-            .map_err(|e| format!("{prefix}: {e}"))
+        self.keymap.export_json().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                self.locale.pick(
+                    "未能完整读取快捷键，请先保留并修复 keymap.json，再导出。",
+                    "Shortcuts could not be read. Keep a copy of keymap.json and repair it before exporting.",
+                ).to_owned()
+            } else {
+                self.locale.pick("导出快捷键失败", "Failed to export shortcuts").to_owned()
+            }
+        })
     }
 
     pub fn import_keymap_json(

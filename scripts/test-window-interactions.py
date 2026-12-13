@@ -10,6 +10,8 @@ resource use across builds. They do not impose hardware-dependent memory gates.
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
@@ -20,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from threading import Event, Thread
 import time
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -298,6 +301,83 @@ def click(session, bounds):
     reply(session, f"click {x:.1f} {y:.1f}")
 
 
+def wait_frameless_rect(session):
+    return wait(lambda: video_rect(session), lambda r: (
+        r and r[0] == r[1] == 0 and abs(r[2] - r[3] * 16 / 9) <= 1
+    ), "16:9 video filling the entire frameless window")
+
+
+def check_frameless_during_load(session, movie):
+    """Hold the first byte until both layout changes have been painted."""
+    requested, release = Event(), Event()
+    data = movie.read_bytes()
+
+    class Movie(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path != "/video.mp4":
+                return self.send_error(404)
+            requested.set()
+            if not release.wait(20):
+                return self.send_error(408)
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            # mpv can close a probe request before reading the entire clip.
+            with suppress(BrokenPipeError, ConnectionResetError):
+                self.wfile.write(data)
+
+    show_test_window(session)
+    if not session.query_ui_json()["directory_open"]:
+        key(session, "tab")
+    with ThreadingHTTPServer(("127.0.0.1", 0), Movie) as server:
+        worker = Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            key(session, f"{MOD}-u")
+            wait(lambda: interaction(session), lambda r: r["form_focus"], "URL input")
+            for char in f"http://127.0.0.1:{server.server_port}/video.mp4":
+                key(session, char)
+            key(session, "enter")
+            check(requested.wait(6), "no request for the test movie")
+            # Network I/O can start before the dialog backdrop leaves the hit-test tree.
+            # Size the test window after submission and use only a subsequent layout.
+            wait(lambda: interaction(session), lambda r: not r["dialog_open"], "URL dialog closed")
+            before = session.query_ui_json()["renders"]
+            session.resize(1080, 480, settle_s=0)
+            start = wait(session.query_ui_json, lambda u: (
+                u["renders"] > before and u["directory_open"] and u["bounds"]["frame_toggle"]
+                and abs(u["window"]["w"] - 1080) <= 2 and abs(u["window"]["h"] - 480) <= 2
+            ), "painted frame toggle after URL submission")
+            check(not start["shell"]["fit_window_to_video"], "expected continuous fit to be off")
+            click(session, start["bounds"]["frame_toggle"])
+            docked = wait(session.query_ui_json, lambda u: (
+                u["renders"] > start["renders"] and u["window_frame"] == "frameless"
+                and u["bounds"]["sidebar_toggle"]
+            ), "frameless with docked sidebar")
+            click(session, docked["bounds"]["sidebar_toggle"])
+            wait(session.query_ui_json, lambda u: (
+                u["renders"] > docked["renders"] and not u["directory_open"]
+            ), "painted viewport with sidebar closed")
+            check(not interaction(session)["media_ready"], "movie already loaded before first byte")
+            release.set()
+            wait(lambda: interaction(session), lambda r: r["media_ready"], "stream loaded")
+            rect = wait_frameless_rect(session)
+            session.move_mouse(380, 8)
+            header = wait(session.query_ui_json, lambda u: u["bounds"]["frame_toggle"], "hover titlebar")
+            check(not header["shell"]["fit_window_to_video"], "one-shot fit left the lock on")
+            click(session, header["bounds"]["frame_toggle"])
+            wait(session.query_ui_json, lambda u: u["window_frame"] == "standard", "return to standard")
+            return rect
+        finally:
+            release.set()
+            server.shutdown()
+            worker.join()
+
+
 def check_frameless(session):
     # Use rendered hit targets, including while the header overlays the video.
     def header(mode, visible=True):
@@ -310,11 +390,6 @@ def check_frameless(session):
         check(not errors, errors)
         return snap
 
-    def fitted():
-        return wait(lambda: video_rect(session), lambda r: (
-            r and r[0] == r[1] == 0 and abs(r[2] - r[3] * 16 / 9) <= 1
-        ), "16:9 video filling the entire frameless window")
-
     session.resize(1080, 480)
     if not session.query_ui_json()["directory_open"]:
         key(session, "tab")
@@ -324,7 +399,7 @@ def check_frameless(session):
          "docked sidebar and header excluded from video fit")
     click(session, header("docked")["bounds"]["sidebar_toggle"])
     session.move_mouse(380, 220)
-    first = fitted()
+    first = wait_frameless_rect(session)
     closed = header("overlay_hover", False)
     check(not closed["shell"]["fit_window_to_video"], "single fit enabled the continuous lock")
     check(first[2:] == [closed["window"][k] for k in ("w", "h")], closed["window"])
@@ -351,7 +426,7 @@ def check_frameless(session):
     session.move_mouse(380, 220)
     key(session, "tab")
     header("overlay_hover", False)
-    check(fitted() == first, "repeated sidebar toggle changed the fitted window")
+    check(wait_frameless_rect(session) == first, "repeated sidebar toggle changed the fitted window")
 
     # A manual resize must remain free. A floating drawer must consume no video space.
     small = session.resize(480, 320)
@@ -414,6 +489,39 @@ def check_toolbar(session):
         click(session, items[0]["bounds"])
         wait(visible_dock, lambda s: picked(s, expected + 1), "overflow plugin reply")
         results.append({"width": width, "size": size, "inline": expected, "overflow": expected + 1})
+
+    # The status-only action moves from the dock to More. A toolbar +N
+    # trigger remains mounted at this width and must not duplicate the action.
+    wide = wait(visible_dock, lambda s: s["plugins"]["status_buttons"], "inline status")
+    buttons = wide["plugins"]["status_buttons"]
+    check(wide["plugins"]["status_visible"] == len(buttons) == 1, buttons)
+    check(buttons[0]["action_id"] == "pick-11", buttons)
+    click(session, buttons[0]["bounds"])
+    inline = wait(visible_dock, lambda s: picked(s, 11), "inline status reply")
+    click(session, inline["plugins"]["toolbar_buttons"][0]["bounds"])
+    wait(visible_dock, lambda s: picked(s, 1), "reset fixture selection")
+    session.resize(700, 480)
+    narrow = wait(visible_dock, lambda s: (
+        s["plugins"]["status_total"] == 1 and s["plugins"]["status_visible"] == 0
+        and s["bounds"]["plugin_overflow"] and s["bounds"]["more_menu"]
+    ), "narrow dock with hidden status group")
+    check(not narrow["plugins"]["status_buttons"], narrow["plugins"])
+    click(session, narrow["bounds"]["plugin_overflow"])
+    overflow = wait(session.query_ui_json, lambda s: s["plugins"]["toolbar_overflow_buttons"],
+                    "toolbar-only +N menu")
+    check(not overflow["plugins"]["status_buttons"], overflow["plugins"])
+    key(session, "escape")
+    snap = wait(visible_dock, lambda s: not s["plugins"]["toolbar_overflow_buttons"],
+                "closed +N menu")
+    click(session, snap["bounds"]["more_menu"])
+    more = wait(session.query_ui_json, lambda s: s["plugins"]["status_buttons"],
+                "status action in More")
+    items = more["plugins"]["status_buttons"]
+    check(len(items) == 1 and items[0]["action_id"] == "pick-11", items)
+    click(session, items[0]["bounds"])
+    wait(visible_dock, lambda s: picked(s, 11), "More status reply")
+    results.append({"status": "pick-11", "inline_width": 960, "more_width": 700})
+    session.resize(960, 700)
     return results
 
 
@@ -780,6 +888,8 @@ def main():
         if args.covers:
             for i in range(1, COVERS):
                 os.link(movie, folder / f"clip-{i:03}.mp4")
+        if not (args.sweep or args.covers):
+            pending_fit = check_frameless_during_load(session, movie)
         session.open_and_wait(movie)
         check(session.pause_playback(), "pause failed")
         wait(lambda: session.get_prop("pause"), lambda value: value == "yes", "initial pause")
@@ -793,6 +903,7 @@ def main():
             report = {
                 "focus": check_focus(session),
                 "search_focus": check_search_focus(session),
+                "frameless_during_load": pending_fit,
                 "frameless": check_frameless(session),
                 "toolbar": check_toolbar(session),
                 "privacy": check_privacy(session, movie, args.close_first),

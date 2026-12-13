@@ -69,7 +69,7 @@ jobs:
         run: |
           set -euo pipefail
           CARGO_VER="$(python3 -B -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"])')"
-          if [[ "${GITHUB_REF:-}" == refs/tags/v0.0.* ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == push && "${GITHUB_REF:-}" == refs/tags/v0.0.* ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
             if [[ "$VERSION" != "$CARGO_VER" ]]; then
               echo "Tag version ($VERSION) does not match Cargo.toml workspace version ($CARGO_VER)" >&2

@@ -122,7 +122,7 @@ fn update_check_rejects_zip_accepted_by_decoder_but_not_preflight() {
         let target = GithubCheckTarget {
             plugin_id: "test.example".into(),
             plugin_name: "test".into(),
-            current_version: "1.0.0".into(),
+            current_version: Some("1.0.0".into()),
             source: GithubSourceRecord {
                 owner: "test".into(),
                 repo: "example".into(),
@@ -153,7 +153,7 @@ fn api_incompatibility_skips_background_update_and_errors_on_manual_and_install(
     let make_target = || GithubCheckTarget {
         plugin_id: "test.example".into(),
         plugin_name: "test".into(),
-        current_version: "1.0.0".into(),
+        current_version: Some("1.0.0".into()),
         source: GithubSourceRecord {
             owner: "test".into(),
             repo: "example".into(),
@@ -353,7 +353,7 @@ fn manual_update_check_upgrades_queued_background_check_and_merges_targets() {
     let make_target = |id: &str, ver: &str| GithubCheckTarget {
         plugin_id: id.into(),
         plugin_name: id.into(),
-        current_version: ver.into(),
+        current_version: Some(ver.into()),
         source: GithubSourceRecord {
             owner: "owner".into(),
             repo: "repo".into(),
@@ -388,7 +388,7 @@ fn manual_update_check_upgrades_queued_background_check_and_merges_targets() {
         assert!(check.0, "queued check must be upgraded to manual: true");
         assert_eq!(check.1.len(), 2);
         assert_eq!(check.1[0].plugin_id, "p.one");
-        assert_eq!(check.1[0].current_version, "1.0.1");
+        assert_eq!(check.1[0].current_version.as_deref(), Some("1.0.1"));
         assert_eq!(check.1[1].plugin_id, "p.two");
     }
 

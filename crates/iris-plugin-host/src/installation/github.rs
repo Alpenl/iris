@@ -207,8 +207,8 @@ impl Installer {
         let prev_pin = Some((prior.installation_id.clone(), prior.digest));
         drop(package);
 
-        let (installed, _) = self
-            .install_reviewed_with_github(
+        let installed = self
+            .install_from(
                 &bytes,
                 Approval {
                     digest,
@@ -216,10 +216,10 @@ impl Installer {
                     network,
                     previous: prev_pin,
                 },
-                false,
+                Provenance::User,
                 Some(updated_github),
-                Some(&Some(prior)),
-                None,
+                Some(super::InstallationState::active(prior)),
+                |_| Err(ErrorCode::StaleHandle),
             )
             .map_err(|error| {
                 // The locked commit detected a changed record; report Cancelled if policy now blocks automatic updates.

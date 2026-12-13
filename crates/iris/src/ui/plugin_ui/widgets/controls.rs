@@ -12,7 +12,7 @@ use gpui::{
     px, relative,
 };
 
-use super::super::super::kit::form::{checkbox_row, chip_button, stepper_box};
+use super::super::super::kit::form::{StepAvailability, checkbox_row, chip_button, stepper_box};
 use super::super::super::kit::text_buffer::format_slider_value;
 use super::super::super::kit::text_field::{FormEnterCallback, TextFieldSpec, render_text_field};
 use super::super::super::kit::{badge_pill, hbetween, hstack, surface_card, tip, vstack};
@@ -118,13 +118,17 @@ impl WidgetCx<'_> {
                 .and_then(|k| this.text_inputs.form_fields.get(k))
                 .and_then(|s| s.text().trim().parse::<f64>().ok())
                 .map_or(cur_val, |v| finite_value(v, lo, hi, cur_val));
-            step_dispatch(this, step_clamped(base, delta, lo, hi), w, cx);
+            let next = step_clamped(base, delta, lo, hi);
+            if next != base {
+                step_dispatch(this, next, w, cx);
+            }
         });
         let dec_cb = step_cb.clone();
         let controls = stepper_box(
             widget_element_id("pl-sldr-dec", &self.scope, None),
             widget_element_id("pl-sldr-inc", &self.scope, None),
             readout,
+            StepAvailability::between(cur_val, lo, hi),
             self.rest_bg,
             t,
             self.cx,

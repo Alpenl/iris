@@ -134,7 +134,7 @@ pub fn parse_direct_stream_input(
             .map(str::to_owned)
             .unwrap_or_else(|| parsed.host_str().unwrap_or(fallback_title).to_owned())
     });
-    let kind = library::kind_of(Path::new(&name)).unwrap_or(Kind::Video);
+    let kind = library::stream_kind(&parsed);
     DirectStreamTarget::Remote(Box::new(RemoteMediaRequest {
         uri: MediaUri::HttpUrl(clean_url.clone()),
         title: name,

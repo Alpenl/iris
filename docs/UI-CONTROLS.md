@@ -50,21 +50,30 @@ Button::text("upd-check-btn", label, ButtonVariant::Secondary, ButtonSize::Md, t
 [`toggle` 和 `checkbox`](../crates/iris/src/ui/kit/form.rs) 接收当前布尔值和可选的禁用原因。可用时回调收到 `&bool` 表示目标值。禁用时只保留提示和事件隔离。[`checkbox` 的备份选项](../crates/iris/src/ui/settings/backup.rs)直接保存目标值。
 
 ```rust
+let selection = m.overlays.backup_selection;
+let mut remaining = selection;
+remaining.bookmarks = false;
 checkbox(
     "backup-toggle-bookmarks",
-    include_bookmarks,
-    s_bk::include_bookmarks_label(loc),
+    selection.bookmarks,
+    s_bk::bookmarks_label(loc),
     t,
-    None,
+    (!remaining.any()).then(|| s_bk::keep_one_section(loc).into()),
     model_listener(&model, |this, &next, _, cx| {
-        this.overlays.backup_include_bookmarks = next;
-        this.notify_ui(cx);
+        let mut selection = this.overlays.backup_selection;
+        selection.bookmarks = next;
+        if selection.any() && selection != this.overlays.backup_selection {
+            this.overlays.backup_selection = selection;
+            this.overlays.pending_confirm = None;
+            this.notify_ui(cx);
+        }
     }),
 )
 ```
 
 - 含图标、文字和空白的整行使用 `checkbox_row(row, checked, t, on_change)`。让行接收一次点击，尾部勾选标记只负责显示。互斥选项用 `segmented`，重复点击当前选项不派发变更。
 - 若命令的语义是翻转最新状态，如[记住播放速度](../crates/iris/src/ui/settings/playback.rs)，让控制器读取执行时的值。用旧渲染值反推并写回会丢掉连续操作。
+- [步进控件](../crates/iris/src/ui/kit/form.rs)的两个方向分别由 `StepAvailability::between` 判断可用性。上下限取自执行操作时使用的同一组常量或插件声明。到达边界的方向不响应点击，另一个方向和重置仍按当前值独立判断。插件步进还要在量化后比较新旧值，结果相同就不派发。
 - [插件控件](../crates/iris/src/ui/plugin_ui/widgets/controls.rs)沿用插件、页面或弹窗和字段的作用域。提交前复核活动弹窗身份，交给 [`dispatch_widget_value`](../crates/iris/src/ui/plugin_ui/widgets.rs) 区分草稿更新和插件动作。弹窗内没有显式动作时只更新草稿，保留宿主授权和提交边界。
 
 ## 身份、重排与短期反馈
@@ -74,6 +83,12 @@ checkbox(
 - 尾部动作使用 `with_hover_actions` 和 GPUI 的 `group_hover`。隐藏时用 `invisible` 排除点击，显示时为动作留出空间，移出后还原标题、进度和角标。避免把悬停行号存进窗口，再在滚动和切页时逐处清空。
 - [`CopyButton`](../crates/iris/src/ui/kit/copy.rs) 用 `RenderOnce` 和按 ID 保存的一个可取消任务显示两秒反馈。[插件诊断](../crates/iris/src/ui/settings/plugin_diagnostics.rs)按插件区分，备份按操作区分。生成内容并发出剪贴板写入请求后才返回成功。GPUI 不提供系统写入确认。连击重新计时，失败清掉旧成功并保留错误提示，卸载时取消任务。反馈状态不保存报告正文。
 - 切换主题、语言、尺寸或选中态时沿用原 ID。确实需要结束旧生命周期时才换键。例如重置预览会清理样例，照片[缩放按钮](../crates/iris/src/ui/controls/dock/rows.rs)仅在边界提示变化时换键，以清除 GPUI 仍在显示的旧提示。
+
+## 底栏空间和窗口尺寸
+
+- [底栏布局](../crates/iris/src/ui/controls/dock/mod.rs)根据媒体、停靠方式、可用宽度和界面缩放统一分配插件工具栏与状态组。两组独立计算。`Some(n)` 表示前 n 项在底栏，其余进入 `+N`。`None` 表示整组进入「更多」。[菜单](../crates/iris/src/ui/popover/mod.rs)和底栏使用同一份规则，单个动作只出现一次。只读状态保留说明，不占用键盘动作序号。
+- [无边框贴合](../crates/iris/src/ui/chrome/geometry.rs)在进入无边框或收起停靠侧栏时记录当前视频的加载代次。解码器延后给出尺寸时仍可执行一次，按目标窗口重新计算侧栏占位。换片、离开无边框、用户主动调整大小或进入全屏和最大化时放弃旧请求。单次贴合不改变持续贴合偏好。
+- [窗口回归](../scripts/test-window-interactions.py)使用独立测试插件，按 `ui_json` 中控件经裁切后的实际坐标点击。核对插件回复、`status_visible` 和 `status_buttons`，覆盖状态在底栏、整组移入「更多」、工具栏 `+N` 同时可用三种情形。总数只能说明插件已声明控件。
 
 ## 菜单和输入焦点
 
@@ -85,7 +100,9 @@ checkbox(
 ## 插件表单
 
 - 侧栏表单和浮动对话框共用 [提交回调与次要按钮](../crates/iris/src/ui/plugin_ui/mod.rs)。按钮身份由插件 ID、表单 ID 和操作 ID 组成。点击时再次核对当前表单和操作声明，避免重排或换页后触发其他操作。主提交的 `action` 为 `None`，次要操作使用插件声明的 ID。提交期间两者都进入忙碌状态，取消仍可用。
-- [字段缓冲区](../crates/iris/src/ui/kit/text_buffer.rs) 根据 `visible_when` 判断可见性，渲染、Tab、焦点恢复和提交使用同一条件。隐藏字段保留当前草稿，提交时排除。原输入框隐藏后才将焦点交给其他可见输入框，已经离开表单的焦点不应被刷新拉回。
+- [字段缓冲区](../crates/iris/src/ui/kit/text_buffer.rs) 根据 `visible_when` 判断可见性，渲染、Tab、焦点恢复和提交使用同一条件。隐藏字段保留当前草稿，提交时排除。本地编辑和插件刷新都要立即重算可见字段。焦点仍在原字段时保留，原字段隐藏后优先转交给原位置附近新出现的输入框。已经离开表单的焦点不应被刷新拉回。
+- 侧栏和浮窗都将 `modal_scroll` 挂到表单内容本身。副标题和每个可见顶层控件分别作为直接子项，嵌套输入框使用所属顶层项的滚动索引。Tab、Shift+Tab、条件切换和错误定位都应把目标滚入可视范围。
+- [表单状态](../crates/iris-app/src/plugins/modal.rs)把本次提交与当前草稿分开处理。当前插件重复返回相同表单也表示本次提交已收到回复。其他插件的安装或刷新不能解除忙碌状态。编辑任意字段立即作废上次的成功或错误提示，异步请求仍在执行时继续禁止重复提交。只有当前草稿的结果才能作为验证反馈。
 - 插件通过 `status`、`SourceError.kind` 和 `focus_field` 表达结果与纠错目标。宿主只聚焦当前表单中可见的输入框。协议细节见[插件接口指南](PLUGIN_API_0_0_1_MIGRATION.md)。
 
 ## 隔离预览

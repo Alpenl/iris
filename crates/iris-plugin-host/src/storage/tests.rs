@@ -353,8 +353,21 @@ fn credential_buckets_and_installation_identity_never_alias() {
         .unwrap()["store_value"],
         "private-token"
     );
-    let saved = f.vault.list_scope(&f.storage.scope());
-    assert_eq!(saved.len(), 1);
+    let canonical = f.grant.confirmed_origin(same).unwrap().display();
+    let digest = ring::digest::digest(&ring::digest::SHA256, canonical.as_bytes());
+    let hash = digest
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let key = format!("o.{hash}.token");
+    assert_eq!(
+        f.vault
+            .try_get_secret(&f.storage.scope(), &key)
+            .unwrap()
+            .as_deref(),
+        Some("private-token")
+    );
     let replacement = Storage::new(
         f.root.clone(),
         "ffffffffffffffffffffffffffffffff".into(),
@@ -364,7 +377,7 @@ fn credential_buckets_and_installation_identity_never_alias() {
     .unwrap();
     assert!(
         f.vault
-            .try_get_secret(&replacement.scope(), saved.keys().next().unwrap())
+            .try_get_secret(&replacement.scope(), &key)
             .unwrap()
             .is_none()
     );

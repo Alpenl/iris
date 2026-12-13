@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, Window};
 use iris_app::{
-    EofOutcome, MediaOpenCommit, NowPlayingSnapshot, OpenMediaBatchAction, SAVE_EVERY,
-    StoreFlushIntent, SubtitleFlushOutcome, plan_open_paths,
+    EofOutcome, LocalOpenIntent, MediaOpenCommit, NowPlayingSnapshot, OpenMediaBatchAction,
+    SAVE_EVERY, StoreFlushIntent, SubtitleFlushOutcome, plan_open_paths,
 };
 use iris_core::library::Kind;
 use iris_core::player::{self, SessionUpdate};
@@ -56,7 +56,7 @@ impl WindowShell {
             self.step_timed_overlay_frame(cx);
         }
         if changes.loaded_or_reconfigured || changes.other_session_changed {
-            self.schedule_sync_window_fit(false, cx);
+            self.schedule_sync_window_fit(cx);
         }
         if changes.loaded_or_reconfigured
             || changes.buffering_changed
@@ -254,7 +254,7 @@ impl WindowShell {
         self.photos.peek = None;
         if self.playback_view().native_photo_rotation().is_some() {
             self.catalog_ui.slideshow.photo_ready(Instant::now());
-            self.schedule_sync_window_fit(false, cx);
+            self.schedule_sync_window_fit(cx);
         }
         self.overlays.info_scroll.set_offset(Default::default());
         if self.playback_view().kind() != Some(Kind::Photo) {
@@ -342,6 +342,20 @@ impl WindowShell {
     ) {
         match commit {
             MediaOpenCommit::StaleGeneration => return,
+            MediaOpenCommit::PhotoRecovered => {
+                // Preserve the user's view and cache policy. In particular, a
+                // cleared history must not become reusable on a renderer change.
+                let reusable = self.photos.reusable && !self.settings().privacy_mode;
+                self.chrome.render.reset();
+                self.sync_photo_load_ui(cx);
+                let before = self.active().image;
+                self.sync_viewport_effects(cx);
+                let after = self.active().image;
+                if (before.zoom, before.pan) == (after.zoom, after.pan) {
+                    self.apply_image_view(cx);
+                }
+                self.photos.reusable = reusable;
+            }
             MediaOpenCommit::Opened {
                 queued_count,
                 flush_idle_subtitles,
@@ -500,24 +514,25 @@ impl WindowShell {
     }
 
     pub(crate) fn open_path(&mut self, path: &Path, cx: &mut Context<Self>) {
-        self.start_local_open(path, true, cx);
+        self.start_local_open(path, LocalOpenIntent::Select, cx);
     }
 
-    /// Re-opens the active photo through mpv when the GPU surface rejects presenting a native plane.
+    /// Switch the active photo to mpv if the GPU surface rejected its native plane.
     pub(super) fn fallback_photo_to_mpv(&mut self, cx: &mut Context<Self>) {
         if let Some(path) = self.playback_view().current().map(Path::to_owned) {
-            self.start_local_open(&path, false, cx);
+            self.start_local_open(&path, LocalOpenIntent::PhotoFallback, cx);
         }
     }
 
-    fn start_local_open(&mut self, path: &Path, allow_native: bool, cx: &mut Context<Self>) {
+    fn start_local_open(&mut self, path: &Path, intent: LocalOpenIntent, cx: &mut Context<Self>) {
         self.end_photo_peek(None, cx);
-        let coalesce = allow_native && self.playback().should_coalesce_photo_open(path);
+        let selecting = intent == LocalOpenIntent::Select;
+        let coalesce = selecting && self.playback().should_coalesce_photo_open(path);
         if self.settings().privacy_mode {
             platform::clear_os_recent_documents();
         }
         self.cancel_media_loads();
-        if allow_native {
+        if selecting {
             self.close_plugin_browse();
             self.save_progress_sync();
             if !self.advance_plugin_media(cx) {
@@ -533,14 +548,11 @@ impl WindowShell {
 
         cx.spawn(async move |this, cx| {
             // A second loadfile during decode can block on mpv's core lock.
-            // Give repeated keys one loading-indicator interval to settle.
+            // Let a short burst of repeated navigation keys settle.
             if coalesce {
-                let delay = if allow_native {
-                    Duration::from_millis(32)
-                } else {
-                    LOCAL_LOAD_DELAY
-                };
-                cx.background_executor().timer(delay).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(32))
+                    .await;
             }
             // Check before taking the directory snapshot or probing the file.
             // Commit checks again in case navigation continued during prepare.
@@ -550,7 +562,7 @@ impl WindowShell {
                 Some((
                     path.to_owned(),
                     this.catalog().cached_parent_scan(path),
-                    (allow_native && this.active().video.borrow().is_some())
+                    (selecting && this.active().video.borrow().is_some())
                         .then(|| this.photos.request(path)),
                 ))
             }) else {
@@ -579,28 +591,26 @@ impl WindowShell {
                             .as_mut()
                             .is_ok_and(|item| result.frame.select(item))
                     });
-                let view = if !allow_native {
-                    Some(this.active().image)
-                } else {
-                    prepared
-                        .as_ref()
-                        .ok()
-                        .and_then(|item| this.view_for_photo_turn(item))
-                };
+                let view = prepared
+                    .as_ref()
+                    .ok()
+                    .filter(|_| selecting)
+                    .and_then(|item| this.view_for_photo_turn(item));
                 let was_comparing = this.photos.comparing();
-                let commit =
-                    this.app
-                        .commit_prepared_local_open(generation, prepared, Instant::now());
-                let opened = matches!(commit, MediaOpenCommit::Opened { .. });
-                let reusable =
-                    !this.settings().privacy_mode && (allow_native || this.photos.reusable);
+                let commit = this.app.commit_prepared_local_open(
+                    generation,
+                    prepared,
+                    intent,
+                    Instant::now(),
+                );
+                let opened = matches!(
+                    commit,
+                    MediaOpenCommit::Opened { .. } | MediaOpenCommit::PhotoRecovered
+                );
                 if opened && let Some(frame) = decoded {
-                    this.install_native_photo(frame, reusable, cx);
+                    this.install_native_photo(frame, !this.settings().privacy_mode, cx);
                 }
                 this.finish_open_with_view(commit, view, cx);
-                if opened && !allow_native {
-                    this.photos.reusable = reusable;
-                }
                 if opened
                     && was_comparing
                     && this.playback_view().kind() == Some(Kind::Photo)

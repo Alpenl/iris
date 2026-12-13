@@ -36,6 +36,46 @@ fn scrub_current_files_even_past_the_recent_limit() {
 }
 
 #[test]
+fn recent_validates_public_rows_before_deduplication_and_truncation() {
+    let first = hex_str("first.mp4");
+    let title = hex_str("First");
+    let prefix = format!("{first}\t{title}\tfuture\tdata\n");
+    let full = (1..MAX_RECENT).fold(prefix.clone(), |mut text, i| {
+        push_hex(format!("clip-{i}.mp4").as_bytes(), &mut text);
+        text.push('\n');
+        text
+    });
+    for (start, key) in [(&prefix, first.clone()), (&full, hex_str("last.mp4"))] {
+        for suffix in ["\tzz", "\t\tfuture\0column", "\t"] {
+            let dir = TestDir::new("recent-invalid-discarded");
+            let path = dir.join("recent.tsv");
+            let original = format!("{start}{key}{suffix}\n");
+            std::fs::write(&path, &original).unwrap();
+            let mut store = Store::load_from_dir(dir.path());
+            assert!(store.is_recent_write_blocked());
+            assert_eq!(
+                store.recent_title(&MediaUri::parse("first.mp4")),
+                Some("First")
+            );
+            store.push_recent(&MediaUri::parse("new.mp4"));
+            store.save_on_shutdown();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+
+    let dir = TestDir::new("recent-valid-duplicate");
+    let path = dir.join("recent.tsv");
+    std::fs::write(
+        &path,
+        format!("{prefix}{first}\t{}\tsecond\n", hex_str("Duplicate")),
+    )
+    .unwrap();
+    let store = Store::load_from_dir(dir.path());
+    assert!(!store.is_recent_write_blocked());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), prefix);
+}
+
+#[test]
 fn session_only_links_never_become_records_or_history() {
     let dir = TestDir::new("store-privacy");
     let mut store = Store::load_from_dir(dir.path());

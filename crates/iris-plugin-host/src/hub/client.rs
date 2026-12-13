@@ -268,6 +268,12 @@ impl Client {
             state.wake_pending = true;
         }
         drop(state);
+        // A slow window can drain an old uninstall after a sibling already
+        // reinstalled the same plugin. Never tear down that new installation.
+        out.retain(|notice| match notice {
+            Notice::Uninstalled(id) => !self.catalog().plugins.iter().any(|p| p.id == *id),
+            _ => true,
+        });
         if rearm {
             let _ = inbox.wake.unbounded_send(());
         }
@@ -622,12 +628,18 @@ impl Client {
         })
     }
 
-    pub(crate) fn uninstall(&self, plugin: &str, keep_data: bool) -> Result<(), ErrorCode> {
+    pub(crate) fn uninstall(
+        &self,
+        plugin: &str,
+        installation_id: &str,
+        keep_data: bool,
+    ) -> Result<(), ErrorCode> {
         let (_, inbox) = self.live()?;
         super::super::validation::identifier(plugin)?;
         self.queue(Command::Uninstall {
             window: inbox.id,
             plugin: plugin.into(),
+            installation_id: installation_id.to_owned(),
             keep_data,
         })
     }

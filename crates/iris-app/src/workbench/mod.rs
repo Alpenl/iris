@@ -483,14 +483,21 @@ impl WorkbenchController {
     /// Returns config filenames whose disk copies failed to load/parse and are protected
     /// by Fail-Closed write blocking.
     pub fn write_blocked_configs(&self) -> Vec<&'static str> {
+        self.blocked_profile_sections(iris_core::backup::BackupSelection::all())
+    }
+
+    fn blocked_profile_sections(
+        &self,
+        selection: iris_core::backup::BackupSelection,
+    ) -> Vec<&'static str> {
         let mut blocked = Vec::new();
-        if self.is_settings_write_blocked() {
+        if selection.settings && self.is_settings_write_blocked() {
             blocked.push("settings.conf");
         }
-        if self.keymap.is_write_blocked() {
+        if selection.keymap && self.keymap.is_write_blocked() {
             blocked.push("keymap.json");
         }
-        if self.presets.is_write_blocked() {
+        if selection.presets && self.presets.is_write_blocked() {
             blocked.push("presets.json");
         }
         blocked

@@ -37,7 +37,7 @@ pub(super) fn build_tokens(
     cx: &App,
 ) -> Vec<DockToken<AnyElement>> {
     let mut toks = match kind {
-        Kind::Video | Kind::Audio => build_av_tokens(model, kind, vis, t, window, cx),
+        Kind::Video | Kind::Audio => build_av_tokens(model, kind, vis, t, cx),
         Kind::Photo => build_photo_tokens(model, vis, t, window, cx),
     };
     let m = model.read(cx);
@@ -50,8 +50,8 @@ pub(super) fn build_tokens(
         toks.push(DockToken::Item(render_info_button(model, m, t)));
     }
 
-    if vis.show_plugin_toolbar
-        && let Some(tb) = render_plugin_toolbar_slot(model, vis.compact, t, window, cx)
+    if let Some(visible) = vis.toolbar_inline
+        && let Some(tb) = render_plugin_toolbar_slot(model, vis.compact, t, visible, cx)
     {
         toks.push(DockToken::Separator);
         toks.push(DockToken::Item(tb.into_any_element()));
@@ -68,7 +68,6 @@ fn build_av_tokens(
     kind: Kind,
     vis: DockVisibility,
     t: ThemeTokens,
-    window: &Window,
     cx: &App,
 ) -> Vec<DockToken<AnyElement>> {
     let m = model.read(cx);
@@ -153,8 +152,8 @@ fn build_av_tokens(
 
     toks.push(DockToken::Spacer);
 
-    if vis.show_plugin_status
-        && let Some(status_el) = render_plugin_status_slot(model, vis.compact, window, cx)
+    if let Some(visible) = vis.status_inline
+        && let Some(status_el) = render_plugin_status_slot(model, vis.compact, visible, cx)
     {
         toks.push(DockToken::Item(status_el.into_any_element()));
         toks.push(DockToken::Separator);
@@ -375,8 +374,8 @@ fn build_photo_tokens(
 
     toks.push(DockToken::Spacer);
 
-    if vis.show_plugin_status
-        && let Some(status_el) = render_plugin_status_slot(model, vis.compact, window, cx)
+    if let Some(visible) = vis.status_inline
+        && let Some(status_el) = render_plugin_status_slot(model, vis.compact, visible, cx)
     {
         toks.push(DockToken::Item(status_el.into_any_element()));
         toks.push(DockToken::Separator);

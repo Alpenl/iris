@@ -1,5 +1,6 @@
 mod concurrency;
 mod github;
+mod modal;
 mod resolver_consent;
 mod support;
 
@@ -248,7 +249,7 @@ fn modal_submit_validation_failure_preserves_state_until_close_modal() {
     );
 
     // 2. User edits field -> inline error clears -> valid submit closes modal!
-    rig.ctrl.modal_mut().clear_feedback();
+    rig.ctrl.modal_mut().on_edit();
     assert_eq!(rig.ctrl.modal().error(), None);
     user_fields.insert("secret".into(), "goodpass".into());
     let _ = rig.ctrl.submit_active_modal(

@@ -91,7 +91,7 @@ pub enum PresetOrigin {
 
 /// Sparse appearance, shell chrome, sidebar, and optional window-size patch.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct LayoutPatch {
     pub theme_id: Option<String>,
     pub window_frame: Option<WindowFrame>,
@@ -110,7 +110,7 @@ pub struct LayoutPatch {
 
 /// Sparse playback, subtitle, audio, and photo policy patch.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PlaybackPatch {
     pub speed: Option<f64>,
     pub on_eof: Option<OnEof>,
@@ -134,7 +134,7 @@ pub struct PlaybackPatch {
 
 /// Explicit plugin enable/disable delta (used only by built-in and user custom presets).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PluginPatch {
     pub enable_plugins: Vec<String>,
     pub disable_plugins: Vec<String>,
@@ -142,6 +142,7 @@ pub struct PluginPatch {
 
 /// Named sparse workspace preset (`1B+` model).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspacePreset {
     pub id: String,
     pub name: String,
@@ -469,47 +470,17 @@ impl PresetManager {
                 };
             }
         };
-        if text.len() > MAX_PRESETS_FILE_BYTES {
+        let read = read_custom_presets(text.as_bytes(), &mut presets);
+        if let Err(err) = &read {
             log::warn!(
-                "presets file {} exceeds {} byte limit; blocking writes",
-                path.display(),
-                MAX_PRESETS_FILE_BYTES
+                "cannot read all presets from {} ({err}); keeping file intact and blocking writes",
+                path.display()
             );
-            return Self {
-                presets,
-                backing_path: Some(path.to_path_buf()),
-                write_blocked: true,
-            };
-        }
-        let parsed = match parse_persisted_custom_presets(text.as_bytes()) {
-            Ok(list) => list,
-            Err(err) => {
-                log::warn!(
-                    "parsing presets from {} failed ({err}); keeping file intact and blocking writes",
-                    path.display()
-                );
-                return Self {
-                    presets,
-                    backing_path: Some(path.to_path_buf()),
-                    write_blocked: true,
-                };
-            }
-        };
-        for mut preset in parsed {
-            if !is_valid_custom_slug(&preset.id) || presets.iter().any(|p| p.id == preset.id) {
-                continue;
-            }
-            preset.origin = PresetOrigin::Custom;
-            sanitize_preset(&mut preset);
-            presets.push(preset);
-            if presets.iter().filter(|p| p.is_custom()).count() >= MAX_CUSTOM_PRESETS {
-                break;
-            }
         }
         Self {
             presets,
             backing_path: Some(path.to_path_buf()),
-            write_blocked: false,
+            write_blocked: read.is_err(),
         }
     }
 
@@ -900,7 +871,7 @@ impl PresetManager {
     /// Validate a restore's original file with the same parser used at startup.
     pub fn to_persisted_json(&self, original: Option<&str>) -> std::io::Result<String> {
         if let Some(text) = original {
-            parse_persisted_custom_presets(text.as_bytes())
+            read_custom_presets(text.as_bytes(), &mut Vec::new())
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         }
         let custom: Vec<&WorkspacePreset> = self.presets.iter().filter(|p| p.is_custom()).collect();
@@ -948,9 +919,34 @@ pub fn validate_custom_presets_list(
     Ok(out)
 }
 
-/// Parses `presets.json` in a single bounded pass.
-fn parse_persisted_custom_presets(bytes: &[u8]) -> Result<Vec<WorkspacePreset>, String> {
-    crate::bounded_json::decode(bytes, MAX_PRESETS_FILE_BYTES).map_err(|e| e.to_string())
+/// Keep independent, valid entries usable in read-only mode. Any unreadable
+/// row makes the entire file unsafe to replace, including during restore.
+fn read_custom_presets(bytes: &[u8], out: &mut Vec<WorkspacePreset>) -> Result<(), String> {
+    let rows: Vec<serde_json::Value> =
+        crate::bounded_json::decode(bytes, MAX_PRESETS_FILE_BYTES).map_err(|e| e.to_string())?;
+    if rows.len() > MAX_CUSTOM_PRESETS {
+        return Err("custom preset limit exceeded".into());
+    }
+    let mut complete = true;
+    for row in rows {
+        let Ok(mut preset) = serde_json::from_value::<WorkspacePreset>(row) else {
+            complete = false;
+            continue;
+        };
+        if !is_valid_custom_slug(&preset.id)
+            || PresetManager::is_builtin_id(&preset.id)
+            || out.iter().any(|p| p.id == preset.id)
+        {
+            complete = false;
+            continue;
+        }
+        sanitize_preset(&mut preset);
+        out.push(preset);
+    }
+    if !complete {
+        return Err("invalid or duplicate custom preset".into());
+    }
+    Ok(())
 }
 
 pub(super) const fn default_directory_width() -> f32 {

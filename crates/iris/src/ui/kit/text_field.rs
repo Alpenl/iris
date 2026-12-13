@@ -112,6 +112,16 @@ impl TextInputHub {
         self.modal_scroll.clone()
     }
 
+    pub(in crate::ui) fn reveal_modal_input(&self, pid: &str, modal: &iris_api::PluginModal) {
+        if let Some((_, Some(index))) = self
+            .modal_input_targets(pid, modal)
+            .into_iter()
+            .find(|(key, _)| self.active_form_key.as_ref() == Some(key))
+        {
+            self.modal_scroll.scroll_to_item(index);
+        }
+    }
+
     pub(in crate::ui) fn reset_text_interaction(&mut self) {
         self.dragging_slot = None;
         self.active_layout.borrow_mut().take();
@@ -257,7 +267,14 @@ fn on_slot_edited(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<Wi
             if shell.text_inputs.active_form_key.as_deref() == Some(settings_keys::GLOBAL_SEARCH) {
                 shell.overlays.settings_search_index = None;
             }
-            shell.app.clear_plugin_modal_error();
+            if shell
+                .text_inputs
+                .active_form_key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("modal:"))
+            {
+                shell.plugin_modal_draft_changed();
+            }
             shell.overlays.dialog_error = None;
         }
     }

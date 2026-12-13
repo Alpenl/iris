@@ -15,7 +15,9 @@ use iris_core::settings::DockStyle;
 use super::super::WindowShell;
 use super::super::actions::{ToggleFavorite, ToggleFullscreen, ToggleInfo};
 use super::super::kit::{Button, icon, icon_on_ghost, tip};
-use super::super::plugin_ui::MAX_VISIBLE_STATUS_BADGES;
+use super::super::plugin_ui::{
+    MAX_VISIBLE_STATUS_BADGES, visible_status_badge_limit, visible_toolbar_limit,
+};
 use super::super::state::PopoverKind;
 use super::super::views::model_listener;
 use super::timeline::render_timeline;
@@ -73,6 +75,7 @@ pub(in crate::ui) enum DockOverflowControl {
     Favorite,
     MediaInfo,
     PluginToolbar,
+    PluginStatus,
     PhotoZoom,
     PhotoFit,
     PhotoActualSize,
@@ -93,8 +96,10 @@ pub(in crate::ui) struct DockVisibility {
     pub(in crate::ui) show_volume_bars: bool,
     pub(in crate::ui) show_favorite: bool,
     pub(in crate::ui) show_info: bool,
-    pub(in crate::ui) show_plugin_status: bool,
-    pub(in crate::ui) show_plugin_toolbar: bool,
+    /// None routes the entire group to More. Otherwise the first N items are
+    /// mounted on the dock and only the remaining items go to its +N menu.
+    pub(in crate::ui) status_inline: Option<usize>,
+    pub(in crate::ui) toolbar_inline: Option<usize>,
     pub(in crate::ui) show_stream_variant: bool,
     pub(in crate::ui) show_photo_zoom_pct: bool,
     pub(in crate::ui) show_photo_slideshow: bool,
@@ -199,6 +204,10 @@ impl DockVisibility {
                 },
             ),
         };
+        let status_inline =
+            show_plugin_status.then(|| slots.status_badges.min(visible_status_badge_limit(raw_w)));
+        let toolbar_inline =
+            show_plugin_toolbar.then(|| slots.toolbar_buttons.min(visible_toolbar_limit(raw_w)));
         // Keep compact spacing/readout tied to true geometric width so `HH:MM:SS` docks stay
         // unclipped across the non-compact transition while wide `Floating` capsules keep
         // normal spacing and volume readout, and reclaim unused plugin/variant budget (`w`).
@@ -219,8 +228,8 @@ impl DockVisibility {
                 show_volume_bars: w >= 640.,
                 show_favorite: w >= 760.,
                 show_info: w >= 900.,
-                show_plugin_status,
-                show_plugin_toolbar,
+                status_inline,
+                toolbar_inline,
                 show_stream_variant: w >= 560.,
                 show_photo_zoom_pct: false,
                 show_photo_slideshow: false,
@@ -240,8 +249,8 @@ impl DockVisibility {
                 show_volume_bars: w >= 600.,
                 show_favorite: w >= 700.,
                 show_info: w >= 840.,
-                show_plugin_status,
-                show_plugin_toolbar,
+                status_inline,
+                toolbar_inline,
                 show_stream_variant: w >= 540.,
                 show_photo_zoom_pct: false,
                 show_photo_slideshow: false,
@@ -261,8 +270,8 @@ impl DockVisibility {
                 show_volume_bars: false,
                 show_favorite: w >= 720.,
                 show_info: w >= 860.,
-                show_plugin_status,
-                show_plugin_toolbar,
+                status_inline,
+                toolbar_inline,
                 show_stream_variant: false,
                 show_photo_zoom_pct: w >= 540.,
                 show_photo_slideshow: w >= 800.,
@@ -301,7 +310,14 @@ impl DockVisibility {
                 (self.show_loop, DockOverflowControl::Loop),
                 (self.show_favorite, DockOverflowControl::Favorite),
                 (self.show_info, DockOverflowControl::MediaInfo),
-                (self.show_plugin_toolbar, DockOverflowControl::PluginToolbar),
+                (
+                    self.toolbar_inline.is_some(),
+                    DockOverflowControl::PluginToolbar,
+                ),
+                (
+                    self.status_inline.is_some(),
+                    DockOverflowControl::PluginStatus,
+                ),
             ],
             Kind::Audio => &[
                 (self.show_audio_track, DockOverflowControl::AudioTrack),
@@ -311,7 +327,14 @@ impl DockVisibility {
                 (self.show_loop, DockOverflowControl::Loop),
                 (self.show_favorite, DockOverflowControl::Favorite),
                 (self.show_info, DockOverflowControl::MediaInfo),
-                (self.show_plugin_toolbar, DockOverflowControl::PluginToolbar),
+                (
+                    self.toolbar_inline.is_some(),
+                    DockOverflowControl::PluginToolbar,
+                ),
+                (
+                    self.status_inline.is_some(),
+                    DockOverflowControl::PluginStatus,
+                ),
             ],
             Kind::Photo => &[
                 (self.show_photo_zoom_pct, DockOverflowControl::PhotoZoom),
@@ -325,7 +348,14 @@ impl DockVisibility {
                 ),
                 (self.show_favorite, DockOverflowControl::Favorite),
                 (self.show_info, DockOverflowControl::MediaInfo),
-                (self.show_plugin_toolbar, DockOverflowControl::PluginToolbar),
+                (
+                    self.toolbar_inline.is_some(),
+                    DockOverflowControl::PluginToolbar,
+                ),
+                (
+                    self.status_inline.is_some(),
+                    DockOverflowControl::PluginStatus,
+                ),
             ],
         };
         pairs

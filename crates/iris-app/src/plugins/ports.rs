@@ -86,6 +86,7 @@ pub enum PluginSideEffect {
     CopyToClipboard {
         text: String,
     },
+    PluginUninstalled(String),
     ActivatePluginPreset {
         plugin_id: String,
         active: bool,

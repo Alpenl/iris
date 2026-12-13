@@ -542,14 +542,26 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
     blocked_wb.set_resolved_locale(UiLocale::ZhHans);
     assert!(
         blocked_wb
-            .import_keymap_json("{}")
+            .export_keymap_json()
+            .unwrap_err()
+            .contains("保留")
+    );
+    assert!(
+        blocked_wb
+            .import_keymap_json(r#"{"scheme":"iris_default","overrides":{}}"#)
             .unwrap_err()
             .contains("写入保护")
     );
     blocked_wb.set_resolved_locale(UiLocale::En);
     assert!(
         blocked_wb
-            .import_keymap_json("{}")
+            .export_keymap_json()
+            .unwrap_err()
+            .contains("Keep a copy")
+    );
+    assert!(
+        blocked_wb
+            .import_keymap_json(r#"{"scheme":"iris_default","overrides":{}}"#)
             .unwrap_err()
             .contains("write-blocked")
     );
@@ -575,6 +587,68 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
             .contains("Failed to save keymap.json")
     );
     assert_eq!(io_wb.keymap().scheme, KeymapScheme::Iina);
+}
+
+#[test]
+fn custom_chord_wins_when_switching_schemes_without_masking_other_media() {
+    let dir = TempWorkbenchDir::new("switch-shortcut-scheme");
+    let file = dir.join("keymap.json");
+    let mut wb = WorkbenchController::new(Settings::default(), Keymap::load_from(&file));
+    let image = "Viewport && media == image";
+    let mac = cfg!(target_os = "macos");
+    assert!(matches!(
+        wb.record_normalized_shortcut("toggle_pause", "Viewport && media == video", "2", mac),
+        ShortcutRecordOutcome::Bound { .. }
+    ));
+    assert_eq!(wb.keymap().effective_key("rate_photo_2"), "2");
+    wb.set_keymap_scheme(KeymapScheme::MpvClassic);
+    assert!(matches!(
+        wb.record_normalized_shortcut("photo_next", image, "2", mac),
+        ShortcutRecordOutcome::Bound { .. }
+    ));
+    wb.set_keymap_scheme(KeymapScheme::IrisDefault);
+    assert_eq!(wb.key_hint_string("photo_next", mac).as_deref(), Some("2"));
+    assert_eq!(wb.key_hint_string("rate_photo_2", mac), None);
+    for km in [wb.keymap(), &Keymap::load_from(&file)] {
+        assert_eq!(km.effective_key("photo_next"), "2");
+        assert_eq!(km.effective_key("toggle_pause"), "2");
+        assert_eq!(km.effective_key("rate_photo_2"), "");
+        assert_eq!(km.find_conflict(image, "2", "photo_next"), None);
+        assert_eq!(
+            km.find_conflict(image, "2", "rate_photo_2"),
+            Some(ConflictTarget::Action("photo_next")),
+        );
+        assert!(!km.is_overridden("rate_photo_2"));
+    }
+    wb.reset_shortcut_binding("photo_next");
+    assert_eq!(wb.keymap().effective_key("rate_photo_2"), "2");
+}
+
+#[test]
+fn shortcut_import_rejects_profile_bundles_without_resetting_active_bindings() {
+    let dir = TempWorkbenchDir::new("keymap-clipboard");
+    let file = dir.join("keymap.json");
+    let mut wb = StartupWorkbench::from_paths(dir.join("settings.conf"), file.clone()).workbench;
+    wb.set_keymap_scheme(KeymapScheme::MpvClassic);
+    wb.unbind_shortcut("photo_next");
+    let before = std::fs::read(&file).unwrap();
+    let original = wb.keymap().clone();
+    let profile = wb
+        .export_profile_bundle_json(env!("CARGO_PKG_VERSION"), Default::default(), &[])
+        .unwrap();
+    for bad in [
+        profile.as_str(),
+        "{}",
+        r#"{"scheme":"iina"}"#,
+        r#"{"scheme":"iina","overrides":{},"other":true}"#,
+    ] {
+        assert!(wb.import_keymap_json(bad).is_err());
+        assert_eq!(wb.keymap(), &original);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert_eq!(Keymap::load_from(&file), original);
+    }
+    let json = wb.export_keymap_json().unwrap();
+    assert_eq!(wb.import_keymap_json(&json).unwrap().0, 1);
 }
 
 #[test]

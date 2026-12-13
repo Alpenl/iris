@@ -4,7 +4,7 @@
 use crate::ui::kit::IconSize;
 use gpui::{
     App, Entity, InteractiveElement, IntoElement, ParentElement, ScrollWheelEvent, SharedString,
-    Styled, Window, prelude::FluentBuilder, px,
+    Styled, prelude::FluentBuilder, px,
 };
 use iris_core::{library::Kind, settings::OnEof};
 
@@ -12,7 +12,7 @@ use super::super::WindowShell;
 use super::super::actions::CyclePlaybackMode;
 use super::super::kit::{Button, ellipsis_text, hstack, icon, text_button, tip};
 use super::super::plugin_ui::overlay::resolve_overlay_color;
-use super::super::plugin_ui::{plugin_icon_svg, visible_toolbar_limit};
+use super::super::plugin_ui::plugin_icon_svg;
 use super::super::state::PopoverKind;
 use super::super::strings::settings::media::on_eof_label;
 use super::super::views::model_listener;
@@ -20,16 +20,11 @@ use super::anchor_wrap;
 use crate::assets::Icon;
 use crate::theme::ThemeTokens;
 
-/// Inline count before `+N` when the dock has room for the toolbar slot.
-pub(in crate::ui) fn visible_toolbar_count_for_width(total: usize, norm_width: f32) -> usize {
-    total.min(visible_toolbar_limit(norm_width))
-}
-
 pub(super) fn render_plugin_toolbar_slot(
     model: &Entity<WindowShell>,
     compact: bool,
     t: ThemeTokens,
-    window: &Window,
+    visible: usize,
     cx: &App,
 ) -> Option<impl IntoElement> {
     let m = model.read(cx);
@@ -43,7 +38,6 @@ pub(super) fn render_plugin_toolbar_slot(
         return None;
     }
     let total = buttons.len();
-    let visible = visible_toolbar_count_for_width(total, m.plugin_slot_norm_width(Some(window)));
     let overflow = total.saturating_sub(visible);
 
     let items = buttons.into_iter().take(visible).map(|(pid, btn)| {
@@ -57,10 +51,11 @@ pub(super) fn render_plugin_toolbar_slot(
             .to_string();
         let stable_id = SharedString::from(format!("plugin-tb:{pid}:{}", btn.id));
         #[cfg(any(debug_assertions, feature = "devtools"))]
-        let probe = super::super::chrome::toolbar_button_probe(
+        let probe = super::super::chrome::plugin_button_probe(
             &m.chrome.probes.toolbar_buttons,
             &pid,
-            &btn,
+            &btn.id,
+            &btn.action_id,
         );
         let act = btn.action_id;
         let icon_path = btn

@@ -165,6 +165,8 @@ pub struct DebugPluginsJson<'a> {
     pub toolbar_buttons: Vec<DebugToolbarButtonJson<'a>>,
     pub toolbar_overflow_buttons: Vec<DebugToolbarButtonJson<'a>>,
     pub status_total: usize,
+    pub status_visible: usize,
+    pub status_buttons: Vec<DebugToolbarButtonJson<'a>>,
     pub overlay_nodes: usize,
     pub timed_cues: usize,
 }
@@ -641,6 +643,8 @@ mod tests {
                 }],
                 toolbar_overflow_buttons: Vec::new(),
                 status_total: 0,
+                status_visible: 0,
+                status_buttons: Vec::new(),
                 overlay_nodes: 0,
                 timed_cues: 0,
             },

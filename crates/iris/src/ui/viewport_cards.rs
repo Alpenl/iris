@@ -134,12 +134,12 @@ pub(super) fn render_media_error_card(
     let loc = m.ui_locale();
     let session = m.playback_view();
     let retry_uri = session.current_media_uri();
-    let retry_title = session.current_title().map(str::to_string);
+    let retry_title = session.source_title().map(str::to_string);
     let name = session
         .current()
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned())
-        .or_else(|| retry_title.clone())
+        .or_else(|| session.current_title().map(str::to_string))
         .or_else(|| retry_uri.as_ref().map(MediaUri::display_name))
         .unwrap_or_else(|| loc.pick("当前媒体", "Current Media").into());
 

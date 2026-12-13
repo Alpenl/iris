@@ -59,6 +59,7 @@ SCRIPT_INPUTS = {
     "scripts/release/check-release-gate.py",
     "scripts/release/install-inno.ps1",
     "scripts/release/package.py",
+    "scripts/release/package_manifest.py",
     "scripts/release/publish_release.py",
     "scripts/release/release_notes.py",
     "scripts/release/sign-latest-manifest.py",

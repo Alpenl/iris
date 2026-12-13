@@ -1,9 +1,15 @@
 """Print release notes shared by GitHub Releases and the signed update manifest."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+
+if __package__:
+    from .package_manifest import AD_HOC_SIGNING, CONTINUITY_SIGNING, MACOS_RUST_TARGETS
+else:
+    from package_manifest import AD_HOC_SIGNING, CONTINUITY_SIGNING, MACOS_RUST_TARGETS
 
 
 def changes_for_version(changelog: str, version: str) -> str:
@@ -25,8 +31,8 @@ def macos_local_note(version: str, downloads: Path, expected_sha256: str) -> str
     if expected_sha256 and not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256):
         raise ValueError("Invalid macOS signing certificate fingerprint")
     fingerprint = expected_sha256.lower() or None
-    signing = "self-signed-keychain-continuity" if fingerprint else "ad-hoc-local-not-developer-id"
-    for target in ("macos-arm64", "macos-x86_64"):
+    signing = CONTINUITY_SIGNING if fingerprint else AD_HOC_SIGNING
+    for target, rust_target in MACOS_RUST_TARGETS.items():
         stem = f"Iris-{version}-{target}"
         folder = downloads / f"{stem}-local"
         sums = {}
@@ -38,10 +44,13 @@ def macos_local_note(version: str, downloads: Path, expected_sha256: str) -> str
         for ext in ("dmg", "zip"):
             binary = f"{stem}.{ext}"
             path = folder / f"{binary}.build-manifest.json"
-            info = json.loads(path.read_text(encoding="utf-8"))
-            if (info.get("target"), info.get("version"), info.get("mode")) != (target, version, "local"):
+            raw = path.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != sums.get(path.name):
+                raise ValueError(f"macOS manifest digest mismatch for {binary}")
+            info = json.loads(raw)
+            if (info.get("target"), info.get("version"), info.get("mode")) != (rust_target, version, "local"):
                 raise ValueError(f"Unexpected macOS build manifest for {binary}")
-            if (path.name not in sums or binary not in sums or not (folder / binary).is_file()
+            if (binary not in sums or not (folder / binary).is_file()
                     or info.get("binary_sha256") != sums[binary]):
                 raise ValueError(f"macOS binary digest mismatch for {binary}")
             if (info.get("signing") != signing or info.get("signing_certificate_sha256") != fingerprint

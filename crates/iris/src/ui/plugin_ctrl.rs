@@ -128,8 +128,11 @@ impl WindowShell {
     /// Drains background plugin messages (`cx.spawn_in` wakeup), auto-focusing
     /// newly opened modals and repainting only when visible UI state changed.
     pub(super) fn poll_plugins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (outcome, _) = self.app.poll_plugins(Instant::now());
+        let (outcome, wb) = self.app.poll_plugins(Instant::now());
         self.apply_plugin_outcome(outcome, Some(window), cx);
+        if wb.changed {
+            self.apply_workbench_changes(wb, Some(window), cx);
+        }
         self.try_dispatch_pending_launch_action(Some(window), cx);
     }
 
@@ -448,6 +451,21 @@ impl WindowShell {
                 PluginSideEffect::ResetThumbnails => {
                     self.plugin_ui.thumbnails.reset();
                 }
+                PluginSideEffect::PluginUninstalled(pid) => {
+                    self.clear_plugin_sidebar_runtime(&pid);
+                    if self.overlays.plugin_detail.as_deref() == Some(pid.as_str()) {
+                        self.overlays.plugin_detail = None;
+                        self.overlays.reset_settings_scroll();
+                    }
+                    let wid = self.window_id;
+                    cx.defer(move |cx| {
+                        WindowManager::broadcast_plugin_lifecycle(
+                            wid,
+                            PluginLifecycleBroadcast::Uninstalled(pid),
+                            cx,
+                        );
+                    });
+                }
                 PluginSideEffect::ActivatePluginPreset { plugin_id, active } => {
                     let win_size = self.current_window_size_for_preset(window.as_deref());
                     if let Some(switch_out) = self
@@ -566,6 +584,17 @@ impl WindowShell {
         }
     }
 
+    pub(in crate::ui) fn plugin_modal_draft_changed(&mut self) {
+        self.app.plugin_modal_edited();
+        let Some((pid, modal)) = self.app.plugins().active_modal() else {
+            return;
+        };
+        if self.text_inputs.reconcile_modal_input(pid, modal, false) {
+            self.text_inputs.reset_text_interaction();
+            self.text_inputs.reveal_modal_input(pid, modal);
+        }
+    }
+
     pub(super) fn sync_plugin_modal_focus(&mut self, window: &mut Window) {
         if self.has_host_consent() {
             self.overlays.close_app_menu();
@@ -643,6 +672,7 @@ impl WindowShell {
                 .is_some_and(|key| self.is_form_key_visible(key))
         {
             self.text_inputs.form_focus.focus(window);
+            self.text_inputs.reveal_modal_input(pid, modal);
         }
     }
 
@@ -873,28 +903,8 @@ impl WindowShell {
     }
 
     pub(super) fn uninstall_plugin(&mut self, id: &str, keep_data: bool, cx: &mut Context<Self>) {
-        let (rejected, out, wb) = self.app.uninstall_plugin(id, keep_data, Instant::now());
-        if rejected {
-            self.apply_plugin_outcome(out, None, cx);
-            return;
-        }
-        self.clear_plugin_sidebar_runtime(id);
-        if self.overlays.plugin_detail.as_deref() == Some(id) {
-            self.overlays.plugin_detail = None;
-        }
+        let out = self.app.uninstall_plugin(id, keep_data, Instant::now());
         self.apply_plugin_outcome(out, None, cx);
-        self.apply_workbench_changes(wb, None, cx);
-        self.reconcile_plugin_presets(None, cx);
-        let wid = self.window_id;
-        let pid = id.to_owned();
-        cx.defer(move |cx| {
-            WindowManager::broadcast_plugin_lifecycle(
-                wid,
-                PluginLifecycleBroadcast::Uninstalled(pid),
-                cx,
-            );
-        });
-        self.notify_ui(cx);
     }
 
     pub(super) fn reload_plugins(&mut self, cx: &mut Context<Self>) {
@@ -935,15 +945,14 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.poll_plugins(window, cx);
         match event {
             PluginLifecycleBroadcast::Disabled(pid) => {
                 self.clear_plugin_sidebar_runtime(pid);
             }
             PluginLifecycleBroadcast::Uninstalled(pid) => {
-                self.clear_plugin_sidebar_runtime(pid);
-                if self.overlays.plugin_detail.as_deref() == Some(pid.as_str()) {
-                    self.overlays.plugin_detail = None;
-                    self.overlays.reset_settings_scroll();
+                if !self.app.plugins().list().iter().any(|p| p.id == *pid) {
+                    self.clear_plugin_sidebar_runtime(pid);
                 }
             }
             PluginLifecycleBroadcast::Reloaded(enabled_ids) => {
@@ -959,7 +968,6 @@ impl WindowShell {
                 self.plugin_ui.active_slider_drag = None;
             }
         }
-        self.poll_plugins(window, cx);
         let detail_missing = self
             .overlays
             .plugin_detail

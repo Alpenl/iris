@@ -199,7 +199,7 @@ impl Session {
         let attachment_count = playback.attachments.len();
         let kind = playback.kind;
         let is_live = playback.is_live;
-        let title = playback.title.clone();
+        let title = (!playback.title.trim().is_empty()).then(|| playback.title.clone());
         let photo = playback.photo.clone();
         self.prepare_enhancements_for_load();
         let ops = self.machine.begin_load(
@@ -207,7 +207,7 @@ impl Session {
             MediaIdentity {
                 local_path: None,
                 uri: uri.to_uri_string(),
-                title: Some(title),
+                title,
                 private_identity: false,
                 kind,
                 photo,

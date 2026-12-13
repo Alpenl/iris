@@ -8,6 +8,11 @@ use crate::locale::AppLocale;
 pub const MIN_SPEED: f64 = 0.25;
 pub const MAX_SPEED: f64 = 4.0;
 
+/// Symmetric command and control limits. Delays are in seconds.
+pub const MAX_SUB_DELAY: f64 = 60.0;
+pub const MAX_AUDIO_DELAY: f64 = 10.0;
+pub const MAX_VIDEO_EQ: i64 = 100;
+
 pub const DEFAULT_SUB_SCALE: f64 = 1.0;
 pub const MIN_SUB_SCALE: f64 = 0.5;
 pub const MAX_SUB_SCALE: f64 = 2.5;

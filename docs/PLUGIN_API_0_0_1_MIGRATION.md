@@ -79,7 +79,7 @@
 
 ### 2.2 更新 `iris-plugin-sdk` / `iris-api` 依赖
 
-外部插件直接从 crates.io 引入 `iris-plugin-sdk = "0.0.2"`（仓库内示例与官方插件使用工作区路径依赖）：
+接口升级期间，独立插件可以使用同一版本源码中的 SDK。假设 Iris 仓库与插件项目位于同一父目录，依赖写法如下。
 
 ```toml
 [package]
@@ -88,8 +88,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-iris-plugin-sdk = "0.0.2"
+iris-plugin-sdk = { path = "../iris/crates/iris-plugin-sdk" }
 ```
+
+等 `iris-api` 与 `iris-plugin-sdk` 都发布 0.0.2 后，可改用 `iris-plugin-sdk = "0.0.2"`。发布步骤见[插件开发指南](PLUGINS.md)。
 
 ### 2.3 `0.0.1 → 0.0.2` 破坏性变更对照表
 

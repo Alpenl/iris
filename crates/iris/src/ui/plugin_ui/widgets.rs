@@ -154,8 +154,18 @@ fn dispatch_widget_value(
     let (pid, id, action_id, modal_key) = target;
     let explicit_act = action_id.filter(|a| !a.is_empty());
     if let Some(mk) = modal_key {
-        this.app.clear_plugin_modal_error();
+        if !this.plugins().active_modal().is_some_and(|(owner, modal)| {
+            owner == pid && mk == format!("modal:{pid}:{}:{id}", modal.id)
+        }) || this
+            .text_inputs
+            .form_fields
+            .get(mk)
+            .is_none_or(|field| field.text() == next_val)
+        {
+            return;
+        }
         this.set_form_value(mk, next_val.clone());
+        this.plugin_modal_draft_changed();
         this.reconcile_input_focus(w, cx);
         if let Some(act) = explicit_act {
             this.invoke_plugin_widget_action(pid, act, Some(next_val), w, cx);

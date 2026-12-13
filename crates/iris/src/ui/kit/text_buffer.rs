@@ -762,6 +762,9 @@ pub(in crate::ui) struct TextInputBuffers {
     pub(in crate::ui) form_fields: HashMap<String, TextInputState>,
     pub(in crate::ui) active_form_key: Option<String>,
     active_modal_tag: Option<(String, String)>,
+    // Last presented order lets a replacement field inherit the hidden input's
+    // position even after the values controlling visibility have changed.
+    modal_input_order: Vec<String>,
 }
 
 impl TextInputBuffers {
@@ -779,6 +782,7 @@ impl TextInputBuffers {
     pub(in crate::ui) fn clear_modal_fields(&mut self) {
         self.form_fields.retain(|k, _| !k.starts_with("modal:"));
         self.active_modal_tag = None;
+        self.modal_input_order.clear();
         if self
             .active_form_key
             .as_deref()
@@ -943,10 +947,6 @@ impl TextInputBuffers {
             self.active_modal_tag = Some((pid.to_string(), modal.id.clone()));
         }
         let modal_prefix = format!("modal:{pid}:{}:", modal.id);
-        let was_focused = self
-            .active_form_key
-            .as_deref()
-            .is_some_and(|key| key.starts_with(&modal_prefix));
         let was_empty = self.active_form_key.is_none()
             && !self
                 .form_fields
@@ -999,20 +999,44 @@ impl TextInputBuffers {
             self.form_fields
                 .retain(|k, _| !k.starts_with(&modal_prefix) || live_keys.contains(k));
         }
-        // Tab navigation and refresh must agree about the first visible input.
-        // Never reclaim focus from a different field or after an explicit blur.
-        if same && !was_empty && !was_focused {
-            return false;
-        }
-        let targets = self.modal_input_targets(pid, modal);
-        if same
-            && targets
+        self.reconcile_modal_input(pid, modal, !same || was_empty)
+    }
+
+    /// Re-evaluate the same visible input list after a local edit and a plugin
+    /// presentation. A draft edit must never take focus from another surface.
+    pub(in crate::ui) fn reconcile_modal_input(
+        &mut self,
+        pid: &str,
+        modal: &PluginModal,
+        opening: bool,
+    ) -> bool {
+        let targets = self
+            .modal_input_targets(pid, modal)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        let previous = std::mem::replace(&mut self.modal_input_order, targets);
+        let targets = &self.modal_input_order;
+        if opening {
+            self.active_form_key = targets.first().cloned();
+        } else {
+            let Some(focused) = &self.active_form_key else {
+                return false;
+            };
+            if targets.contains(focused) {
+                return false;
+            }
+            let Some(index) = previous.iter().position(|key| key == focused) else {
+                return false;
+            };
+            // Prefer the replacement branch, not a persistent field that moved
+            // up when multiple inputs disappeared (e.g. a public folder name).
+            self.active_form_key = targets
                 .iter()
-                .any(|(key, _)| self.active_form_key.as_ref() == Some(key))
-        {
-            return false;
+                .enumerate()
+                .min_by_key(|(i, key)| (previous.contains(key), i.abs_diff(index)))
+                .map(|(_, key)| key.clone());
         }
-        self.active_form_key = targets.into_iter().next().map(|(key, _)| key);
         self.active_form_key.is_some()
     }
 
@@ -1743,6 +1767,74 @@ mod tests {
     }
 
     #[test]
+    fn replacing_a_conditional_input_keeps_focus_near_its_previous_position() {
+        use super::{PluginModal, TextInputBuffers, Widget};
+        use iris_api::FieldCondition;
+        let input = |id: &str, when: Option<&str>, secret| Widget::Input {
+            id: id.into(),
+            label: None,
+            value: String::new(),
+            placeholder: String::new(),
+            secret,
+            action_id: None,
+            visible_when: when.map(|value| FieldCondition {
+                field: "custom".into(),
+                equals_any: vec![value.into()],
+            }),
+        };
+        let modal = PluginModal {
+            id: "form".into(),
+            title: "Form".into(),
+            subtitle: None,
+            widgets: vec![
+                input("name", None, false),
+                Widget::Toggle {
+                    id: "custom".into(),
+                    label: "Use token".into(),
+                    checked: false,
+                    action_id: None,
+                    visible_when: None,
+                },
+                input("user", Some("false"), false),
+                input("password", Some("false"), true),
+                input("token", Some("true"), true),
+                input("folder", None, false),
+            ],
+            submit_label: None,
+            cancel_label: None,
+            secondary_actions: Vec::new(),
+            status: None,
+            timer: None,
+            width: None,
+            max_height: None,
+            hide_footer: false,
+        };
+        for field in ["user", "password"] {
+            let mut buffers = TextInputBuffers::default();
+            buffers.sync_plugin_modal(Some(("demo", &modal)));
+            buffers.active_form_key = Some(format!("modal:demo:form:{field}"));
+            buffers.form_fields.insert(
+                "modal:demo:form:custom".into(),
+                TextInputState::with_text("true"),
+            );
+            assert!(buffers.reconcile_modal_input("demo", &modal, false));
+            assert_eq!(
+                buffers.active_form_key.as_deref(),
+                Some("modal:demo:form:token")
+            );
+            buffers.form_fields.insert(
+                "modal:demo:form:custom".into(),
+                TextInputState::with_text("false"),
+            );
+            assert!(buffers.sync_plugin_modal(Some(("demo", &modal))));
+            assert_eq!(
+                buffers.active_form_key.as_deref(),
+                Some("modal:demo:form:user")
+            );
+        }
+    }
+
+    #[test]
     fn visible_when_drives_filtering_focus_targets_and_submitted_values() {
         use super::{PluginModal, TextInputBuffers, Widget};
         use iris_api::{FieldCondition, SelectOption};
@@ -1869,7 +1961,8 @@ mod tests {
             "modal:demo.src:connect:auth".into(),
             TextInputState::with_text("token"),
         );
-        assert!(buffers.sync_plugin_modal(Some(("demo.src", &modal))));
+        // This is a local selection. No plugin refresh is required for focus transfer.
+        assert!(buffers.reconcile_modal_input("demo.src", &modal, false));
         assert_eq!(
             buffers.active_form_key.as_deref(),
             Some("modal:demo.src:connect:token")
@@ -1894,7 +1987,7 @@ mod tests {
             "modal:demo.src:connect:auth".into(),
             TextInputState::with_text("none"),
         );
-        assert!(!buffers.sync_plugin_modal(Some(("demo.src", &modal))));
+        assert!(!buffers.reconcile_modal_input("demo.src", &modal, false));
         assert_eq!(buffers.active_form_key, None);
         assert_eq!(
             buffers
@@ -1906,5 +1999,13 @@ mod tests {
         let none_vals = buffers.collect_modal_values("demo.src", &modal);
         assert_eq!(none_vals.len(), 1);
         assert_eq!(none_vals.get("auth").map(String::as_str), Some("none"));
+
+        // Once the user has left the form, changing visibility cannot take focus.
+        buffers.form_fields.insert(
+            "modal:demo.src:connect:auth".into(),
+            TextInputState::with_text("token"),
+        );
+        assert!(!buffers.reconcile_modal_input("demo.src", &modal, false));
+        assert_eq!(buffers.active_form_key, None);
     }
 }

@@ -5,6 +5,7 @@ wasm32-unknown-unknown Rust target installed. Pass the printed archive path
 to install_dev_plugin. After clicking button-N, wait for the first toolbar
 ID to change to picked-N before clicking a different button. The action
 IDs, labels and number of buttons stay fixed, including on narrow windows.
+The separate status badge reports picked-11 and has no matching toolbar action.
 """
 
 import argparse
@@ -30,7 +31,7 @@ def build_toolbar_fixture(directory: Path) -> Path:
         "protocol": 2,
         "abi": 2,
         "entry": "plugin.wasm",
-        "permissions": ["ui_toolbar"],
+        "permissions": ["ui_toolbar", "ui_status"],
     }
     target = directory / f"{PLUGIN_ID}.irisplugin"
     with tempfile.TemporaryDirectory(dir=directory) as scratch:

@@ -12,15 +12,6 @@ pub const fn default_plugin_media_title(locale: UiLocale) -> &'static str {
     locale.pick("插件媒体", "Plugin Media")
 }
 
-/// Returns `true` when `title` is empty/whitespace or matches either localized default plugin
-/// media fallback title (`"插件媒体"` / `"Plugin Media"`).
-pub fn is_default_plugin_media_title(title: &str) -> bool {
-    let trimmed = title.trim();
-    trimmed.is_empty()
-        || trimmed == default_plugin_media_title(UiLocale::ZhHans)
-        || trimmed == default_plugin_media_title(UiLocale::En)
-}
-
 /// Human-readable description of a plugin v2 [`ErrorCode`].
 pub const fn error_code_label(locale: UiLocale, code: ErrorCode) -> &'static str {
     match code {
@@ -299,11 +290,6 @@ mod tests {
     fn playback_and_sidebar_labels_localize_cleanly() {
         assert_eq!(default_plugin_media_title(UiLocale::ZhHans), "插件媒体");
         assert_eq!(default_plugin_media_title(UiLocale::En), "Plugin Media");
-        assert!(super::is_default_plugin_media_title(""));
-        assert!(super::is_default_plugin_media_title("   "));
-        assert!(super::is_default_plugin_media_title("插件媒体"));
-        assert!(super::is_default_plugin_media_title(" Plugin Media "));
-        assert!(!super::is_default_plugin_media_title("Episode 01"));
         assert_eq!(aspect_label(UiLocale::En, AspectMode::Original), "Original");
         assert_eq!(
             aspect_label(UiLocale::En, AspectMode::FillCrop),

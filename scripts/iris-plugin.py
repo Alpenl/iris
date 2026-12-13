@@ -103,27 +103,149 @@ def validate_archive_path(name: str) -> None:
         raise ValueError(f"unsupported archive entry path {name!r} (only plugin.json, plugin.wasm, assets/* allowed)")
 
 
-def _is_strict_semver3(value: object) -> bool:
-    if not isinstance(value, str) or not value or len(value.encode("utf-8")) > 32 or not value.isascii():
-        return False
-    parts = value.split(".")
-    if len(parts) != 3:
-        return False
-    u64_max = (1 << 64) - 1
-    return all(
-        part.isdigit() and (len(part) == 1 or not part.startswith("0")) and int(part) <= u64_max
-        for part in parts
-    )
+# The standalone packager has no Rust toolchain requirement for themes. Its field
+# sets are checked against the API structs by test_iris_plugin_cli.py.
+MANIFEST_FIELDS = {
+    "plugin": """id name version protocol abi api_version author description entry permissions network
+                 commands sources source_provider theme url_patterns sensitive_keys subscribe_events
+                 settings_command_id preset""",
+    "network": "net_public net_hosts public_ports tcp_targets",
+    "host_rule": "host schemes ports",
+    "commands": "id title subtitle shortcut_hint context_menu",
+    "sources": "id name subtitle icon badge supports_search requires_auth auth_command_id configurable removable",
+    "source_provider": "label short_name add_command_id",
+}
+
+
+# Keep the serialized Rust type beside each declarative field. The standalone
+# packer needs only these tables, never the checkout or a Rust toolchain.
+UI_FIELD_TYPES = {
+    "theme": {
+        **dict.fromkeys("""name window_bg panel hover selected line line_strong text text_muted text_dim
+                           text_faint accent accent_text danger overlay scrim titlebar_bg dock_bg sidebar_bg
+                           card_bg timeline_track timeline_buffer timeline_fill timeline_ab timeline_marker
+                           ui_font mono_font""".split(), "String"),
+        **dict.fromkeys("""titlebar_height dock_height row_height corner_radius
+                           corner_radius_md corner_radius_sm""".split(), "f32"),
+        "mode": "ThemeMode", "shell": "UiShellSpec", "icons": "BTreeMap<String, String>",
+    },
+    "theme.shell": {"hide_dividers": "bool", "floating_dock_max_width": "f32", "dock_margin": "f32"},
+    "preset": {
+        "name": "String", "description": "String", "icon": "String", "open_source_id": "String",
+        "layout": "PresetLayoutSpec", "playback": "PresetPlaybackSpec",
+    },
+    "preset.layout": {
+        "theme": "PresetThemeSpec", "window_frame": "PresetWindowFrame", "dock_style": "PresetDockStyle",
+        "fit_window_to_video": "bool", "directory_side": "PresetSide", "directory_width": "f32",
+        "directory_open": "bool", "sidebar_mode": "SidebarTab", "always_on_top": "bool",
+        "photo_filmstrip": "bool", "osd_anchor": "PresetOsdAnchor", "window_size": "[f32; 2]",
+        "exclusive_sidebar": "bool",
+    },
+    "preset.playback": {
+        "speed": "f64", "on_eof": "PresetOnEof", "seek_step": "f64", "sub_scale": "f64",
+        "sub_pos": "i64", "sub_border_size": "f64", "sub_shadow_offset": "f64",
+        "sub_back_opacity": "u8", "sub_ass_override": "PresetAssOverride",
+        "deinterlace": "DeinterlaceMode", "audio_channels": "AudioChannelsMode",
+        "audio_eq_preset": "AudioEqPreset", "volume_boost": "bool", "audio_pitch_correction": "bool",
+        "aspect": "AspectMode", "photo_default": "PresetPhotoDefault", "single_click_pause": "bool",
+    },
+}
+MANIFEST_FIELDS.update({section: " ".join(fields) for section, fields in UI_FIELD_TYPES.items()})
+UI_NON_OPTIONAL = {"theme.icons", "preset.name"}
+UI_ENUMS = {
+    "ThemeMode": ("dark", "light"),
+    "PresetThemeSpec": ("self", "graphite", "oled", "studio", "glacier", "daylight", "paper"),
+    "PresetWindowFrame": ("standard", "frameless"),
+    "PresetDockStyle": ("standard", "floating"),
+    "PresetSide": ("left", "right"),
+    "SidebarTab": ("browse", "playlist"),
+    "PresetOsdAnchor": ("top_center", "top_left", "top_right", "bottom_center"),
+    "PresetOnEof": ("pause", "next", "repeat_all", "loop", "shuffle"),
+    "PresetAssOverride": ("no", "scale", "force", "strip"),
+    "DeinterlaceMode": ("auto", "yes", "no"),
+    "AudioChannelsMode": ("auto_safe", "stereo", "mono"),
+    "AudioEqPreset": ("flat", "voice", "bass_boost", "cinema", "late_night"),
+    "AspectMode": ("original", "ratio16x9", "ratio4x3", "ratio21x9", "fill_crop"),
+    "PresetPhotoDefault": ("fit", "actual"),
+}
+
+
+def _valid_ui_value(kind, value):
+    if kind in UI_ENUMS:
+        if kind == "PresetThemeSpec" and isinstance(value, str):
+            value = value.strip()
+        return value in UI_ENUMS[kind]
+    if kind == "bool":
+        return type(value) is bool
+    if kind == "String":
+        return isinstance(value, str)
+    if kind == "BTreeMap<String, String>":
+        return isinstance(value, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in value.items())
+    if kind == "[f32; 2]":
+        return isinstance(value, list) and len(value) == 2 and all(_valid_ui_value("f32", v) for v in value)
+    # Python treats bool as an int. Serde accepts integer literals for floats,
+    # but not booleans or floating-point literals for integer fields.
+    if kind == "u8":
+        return type(value) is int and 0 <= value <= 255
+    if kind == "i64":
+        return type(value) is int and -(2**63) <= value < 2**63
+    if kind in ("f32", "f64"):
+        return type(value) in (int, float) and abs(value) <= (3.4028235e38 if kind == "f32" else sys.float_info.max)
+    raise ValueError(f"unsupported declarative type {kind}")
+
+
+def _check_fields(value, section):
+    if not isinstance(value, dict):
+        raise ValueError(f"{section} must be an object")
+    unknown = sorted(value.keys() - set(MANIFEST_FIELDS[section].split()))
+    if unknown:
+        raise ValueError(f"unknown {section} fields: {', '.join(unknown)}")
+    if section not in UI_FIELD_TYPES:
+        return
+    if section == "preset" and "name" not in value:
+        raise ValueError("missing preset.name")
+    for key, item in value.items():
+        path = f"{section}.{key}"
+        if item is None and path not in UI_NON_OPTIONAL:
+            continue
+        if path in UI_FIELD_TYPES:
+            _check_fields(item, path)
+        elif not _valid_ui_value(UI_FIELD_TYPES[section][key], item):
+            raise ValueError(f"invalid {path}")
+
+
+def _validate_manifest_fields(manifest):
+    _check_fields(manifest, "plugin")
+    for section in ("source_provider", "theme", "preset"):
+        if manifest.get(section) is not None:
+            _check_fields(manifest[section], section)
+    network = manifest.get("network", {})
+    _check_fields(network, "network")
+    for parent, key, section in ((manifest, "sources", "sources"), (manifest, "commands", "commands"),
+                                 (network, "net_hosts", "host_rule"), (network, "tcp_targets", "host_rule")):
+        values = parent.get(key, [])
+        if not isinstance(values, list):
+            raise ValueError(f"{key} must be a list")
+        for value in values:
+            _check_fields(value, section)
+
+
+def _unique_object(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("duplicate field in plugin.json")
+    return value
 
 
 def validate_manifest(manifest: dict, *, allow_official: bool = False) -> None:
     if not isinstance(manifest, dict):
         raise ValueError("plugin.json must be a JSON object")
-    if manifest.get("protocol") != PROTOCOL_VERSION or manifest.get("abi") != ABI_VERSION:
+    if (type(manifest.get("protocol")) is not int or manifest["protocol"] != PROTOCOL_VERSION
+            or type(manifest.get("abi")) is not int or manifest["abi"] != ABI_VERSION):
         raise ValueError(f"manifest must declare protocol={PROTOCOL_VERSION} and abi={ABI_VERSION}")
-    api_version = manifest.get("api_version")
-    if not _is_strict_semver3(api_version):
-        raise ValueError("manifest 'api_version' must be a strict major.minor.patch SemVer string")
+    if manifest.get("api_version") != PLUGIN_API_VERSION:
+        raise ValueError(f"manifest must declare api_version={PLUGIN_API_VERSION}")
+    _validate_manifest_fields(manifest)
     validate_plugin_id(manifest.get("id", ""), allow_official=allow_official)
     name = manifest.get("name")
     if not isinstance(name, str) or not name.strip() or len(name.encode("utf-8")) > 256:
@@ -135,15 +257,13 @@ def validate_manifest(manifest: dict, *, allow_official: bool = False) -> None:
         raise ValueError("manifest 'version' must be a non-empty string (<= 64 UTF-8 bytes)")
     if any(ord(ch) < 32 for ch in version):
         raise ValueError("manifest 'version' must not contain control characters")
-    if "presets" in manifest:
-        raise ValueError("manifest 'presets' field has been retired; use singular 'preset'")
+    if any(ch in version for ch in "/\\:"):
+        raise ValueError("manifest 'version' contains an invalid filename character")
     entry = manifest.get("entry")
     if entry is not None and entry != "plugin.wasm":
         raise ValueError(f"manifest 'entry' must be null or 'plugin.wasm', got {entry!r}")
-    if entry is None and not (manifest.get("theme") or manifest.get("preset")):
+    if entry is None and manifest.get("theme") is None and manifest.get("preset") is None:
         raise ValueError("declarative manifest (entry: null) must define 'theme' or 'preset'")
-    if "chrome" in manifest:
-        raise ValueError("manifest 'chrome' field has been retired; use 'theme.shell' or 'preset.layout'")
     permissions = manifest.get("permissions", [])
     if not isinstance(permissions, list) or not all(isinstance(p, str) for p in permissions):
         raise ValueError("manifest 'permissions' must be a list of capability strings")
@@ -155,7 +275,7 @@ def validate_manifest(manifest: dict, *, allow_official: bool = False) -> None:
 
 
 def canonical_manifest_bytes(manifest: dict) -> bytes:
-    data = (json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    data = (json.dumps(manifest, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
     if len(data) > MESSAGE_LIMIT:
         raise ValueError(f"plugin.json exceeds MESSAGE_LIMIT ({MESSAGE_LIMIT} bytes)")
     return data
@@ -176,34 +296,64 @@ def _rust_escape(text: str) -> str:
     return text.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def _resolve_sdk_dep(target_dir: Path, sdk_path: Path | None) -> str:
-    if sdk_path is not None:
-        return f'{{ path = "{_toml_escape(sdk_path.as_posix())}" }}'
-    local_sdk = ROOT / "crates/iris-plugin-sdk"
-    if (local_sdk / "Cargo.toml").is_file():
-        try:
-            rel = Path(os.path.relpath(local_sdk.resolve(), target_dir.resolve())).as_posix()
-        except ValueError:
-            rel = local_sdk.resolve().as_posix()
-        return f'{{ path = "{_toml_escape(rel)}" }}'
-    return f'"{PLUGIN_API_VERSION}"'
+def _scaffold_sdk(target: Path, sdk_path: Path | None) -> None:
+    """Make the guest buildable from its own checkout, including on a clean CI runner."""
+    sdk = sdk_path or ROOT / "crates/iris-plugin-sdk"
+    crates = {"iris-plugin-sdk": sdk, "iris-api": sdk.parent / "iris-api"}
+    files = {}
+    for name, src in crates.items():
+        manifest = src / "Cargo.toml"
+        if not manifest.is_file() or not (src / "src/lib.rs").is_file():
+            raise ValueError(f"missing {name} source; pass --sdk-path /path/to/iris/crates/iris-plugin-sdk")
+        package = tomllib.loads(manifest.read_text(encoding="utf-8")).get("package", {})
+        if (package.get("name"), package.get("version")) != (name, PLUGIN_API_VERSION):
+            raise ValueError(f"expected {name} {PLUGIN_API_VERSION} at {src}")
+        # Only include the two crates' source and notices. Never copy build artifacts or local config.
+        for path in (manifest, src / "README.md", *(src / "src").rglob("*.rs")):
+            files[Path(name) / path.relative_to(src)] = path
+    for notice in ("LICENSE-APACHE", "LICENSE-MIT"):
+        files[Path(notice)] = sdk.parent.parent / notice
+
+    vendor = target / "vendor"
+    if vendor.is_symlink():
+        raise ValueError("vendor must not be a symlink")
+    for relative, src in files.items():
+        dest = vendor / relative
+        if (src.is_symlink() or not src.is_file() or dest.is_symlink()
+                or dest.resolve() != vendor.resolve() / relative):
+            raise ValueError(f"invalid SDK file: {relative}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dest)
 
 
-def _render_cargo_toml(crate_name: str, version: str, description: str, sdk_dep: str) -> str:
+def _render_cargo_toml(crate_name: str, version: str, description: str) -> str:
     return f"""[workspace]
+resolver = "2"
+default-members = ["."]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
 
 [package]
 name = "{_toml_escape(crate_name)}"
 version = "{_toml_escape(version)}"
-edition = "2024"
-rust-version = "1.100"
+edition.workspace = true
+rust-version.workspace = true
 description = "{_toml_escape(description)}"
+
+[lints]
+workspace = true
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-iris-plugin-sdk = {sdk_dep}
+iris-plugin-sdk = {{ path = "vendor/iris-plugin-sdk" }}
 
 [profile.release]
 opt-level = "z"
@@ -559,9 +709,16 @@ mod tests {{
 """
 
 
-def _render_release_workflow(plugin_id: str, crate_name: str | None) -> str:
-    if crate_name is None:
-        return f"""name: Release Iris Plugin
+def _render_release_workflow(plugin_id: str, wasm: bool) -> str:
+    build = f"""      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install {PINNED_TOOLCHAIN} --profile minimal
+          rustup default {PINNED_TOOLCHAIN}
+          rustup target add wasm32-unknown-unknown
+      - name: Run unit tests
+        run: cargo test
+""" if wasm else ""
+    return f"""name: Release Iris Plugin
 
 on:
   push:
@@ -577,93 +734,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Package deterministic .irisplugin and SHA256SUMS
-        run: |
-          python3 - <<'PY'
-          import hashlib, json, pathlib, zipfile
-          manifest = json.loads(pathlib.Path("plugin.json").read_text(encoding="utf-8"))
-          out = pathlib.Path("dist")
-          out.mkdir(exist_ok=True)
-          archive_name = f"{{manifest['id']}}-v{{manifest['version']}}.irisplugin"
-          archive_path = out / archive_name
-          parts = {{"plugin.json": (json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\\n").encode("utf-8")}}
-          assets = pathlib.Path("assets")
-          if assets.is_dir():
-              for p in sorted(assets.rglob("*")):
-                  if p.is_file() and not p.is_symlink():
-                      parts[p.as_posix()] = p.read_bytes()
-          with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_STORED) as zf:
-              for name, data in sorted(parts.items()):
-                  info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
-                  info.create_system = 3
-                  info.external_attr = 0o100644 << 16
-                  zf.writestr(info, data)
-          digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
-          (out / "SHA256SUMS").write_text(f"{{digest}}  {{archive_name}}\\n", encoding="utf-8", newline="\\n")
-          PY
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist/{plugin_id}-v*.irisplugin
-            dist/SHA256SUMS
-"""
-    lib_name = crate_name.replace("-", "_")
-    return f"""name: Release Iris Plugin
-
-on:
-  push:
-    tags:
-      - "v*"
-  workflow_dispatch:
-
-permissions:
-  contents: write
-
-jobs:
-  build-and-release:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Rust toolchain
-        run: |
-          rustup toolchain install {PINNED_TOOLCHAIN} --profile minimal
-          rustup default {PINNED_TOOLCHAIN}
-          rustup target add wasm32-unknown-unknown
-      - name: Run unit tests
-        run: cargo test
-      - name: Build Wasm module
-        run: cargo build --release --target wasm32-unknown-unknown
-      - name: Package deterministic .irisplugin and SHA256SUMS
-        run: |
-          python3 - <<'PY'
-          import hashlib, json, pathlib, zipfile
-          manifest = json.loads(pathlib.Path("plugin.json").read_text(encoding="utf-8"))
-          wasm = pathlib.Path("target/wasm32-unknown-unknown/release/{lib_name}.wasm").read_bytes()
-          assert wasm.startswith(b"\\x00asm\\x01\\x00\\x00\\x00"), "invalid wasm header"
-          out = pathlib.Path("dist")
-          out.mkdir(exist_ok=True)
-          archive_name = f"{{manifest['id']}}-v{{manifest['version']}}.irisplugin"
-          archive_path = out / archive_name
-          parts = {{
-              "plugin.json": (json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\\n").encode("utf-8"),
-              "plugin.wasm": wasm,
-          }}
-          assets = pathlib.Path("assets")
-          if assets.is_dir():
-              for p in sorted(assets.rglob("*")):
-                  if p.is_file() and not p.is_symlink():
-                      parts[p.as_posix()] = p.read_bytes()
-          with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_STORED) as zf:
-              for name, data in sorted(parts.items()):
-                  info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
-                  info.create_system = 3
-                  info.external_attr = 0o100644 << 16
-                  zf.writestr(info, data)
-          digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
-          (out / "SHA256SUMS").write_text(f"{{digest}}  {{archive_name}}\\n", encoding="utf-8", newline="\\n")
-          PY
+{build}      - name: Validate and package deterministic .irisplugin and SHA256SUMS
+        run: python3 -B .github/iris-plugin.py pack . --release
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
@@ -686,8 +758,15 @@ def cmd_init(args: argparse.Namespace) -> Path:
         raise FileExistsError(f"target directory {target} is not empty (pass --force to overwrite)")
     target.mkdir(parents=True, exist_ok=True)
 
+    if args.template != "theme":
+        _scaffold_sdk(target, args.sdk_path)
     workflow_dir = target / ".github/workflows"
     workflow_dir.mkdir(parents=True, exist_ok=True)
+    # Pin the same offline CLI that generated the project for its release workflow.
+    shutil.copyfile(Path(__file__), workflow_dir.parent / "iris-plugin.py")
+    (workflow_dir / "release.yml").write_text(
+        _render_release_workflow(args.id, args.template != "theme"), encoding="utf-8", newline="\n"
+    )
 
     if args.template == "theme":
         manifest = {
@@ -719,14 +798,10 @@ def cmd_init(args: argparse.Namespace) -> Path:
         (target / "plugin.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n"
         )
-        (workflow_dir / "release.yml").write_text(
-            _render_release_workflow(args.id, None), encoding="utf-8", newline="\n"
-        )
         (target / ".gitignore").write_text("/dist\n", encoding="utf-8", newline="\n")
         return target
 
     crate_name = crate_name_from_id(args.id)
-    sdk_dep = _resolve_sdk_dep(target, args.sdk_path)
     (target / "src").mkdir(parents=True, exist_ok=True)
 
     if args.template == "basic":
@@ -779,7 +854,7 @@ def cmd_init(args: argparse.Namespace) -> Path:
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n"
     )
     (target / "Cargo.toml").write_text(
-        _render_cargo_toml(crate_name, args.version, manifest["description"], sdk_dep),
+        _render_cargo_toml(crate_name, args.version, manifest["description"]),
         encoding="utf-8",
         newline="\n",
     )
@@ -789,9 +864,6 @@ def cmd_init(args: argparse.Namespace) -> Path:
         newline="\n",
     )
     (target / "src/lib.rs").write_text(lib_rs, encoding="utf-8", newline="\n")
-    (workflow_dir / "release.yml").write_text(
-        _render_release_workflow(args.id, crate_name), encoding="utf-8", newline="\n"
-    )
     (target / ".gitignore").write_text("/target\n/dist\n", encoding="utf-8", newline="\n")
     return target
 
@@ -944,7 +1016,7 @@ def cmd_pack(args: argparse.Namespace) -> dict:
     raw_manifest = manifest_path.read_bytes()
     if len(raw_manifest) > MESSAGE_LIMIT:
         raise ValueError(f"plugin.json exceeds MESSAGE_LIMIT ({MESSAGE_LIMIT} bytes)")
-    manifest = json.loads(raw_manifest.decode("utf-8"))
+    manifest = json.loads(raw_manifest.decode("utf-8"), object_pairs_hook=_unique_object)
     validate_manifest(manifest)
 
     manifest_bytes = canonical_manifest_bytes(manifest)
@@ -1072,7 +1144,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="basic",
         help="Plugin template: basic, source, or theme",
     )
-    p_init.add_argument("--sdk-path", type=Path, default=None, help="Local path to iris-plugin-sdk crate")
+    p_init.add_argument("--sdk-path", type=Path, default=None, help="Use the API and SDK sources from this checkout (path to crates/iris-plugin-sdk)")
     p_init.add_argument("--version", default="0.1.0", help="Initial plugin semver version")
     p_init.add_argument("--author", default="", help="Optional plugin author name")
     p_init.add_argument("--force", action="store_true", help="Allow scaffolding into a non-empty directory")

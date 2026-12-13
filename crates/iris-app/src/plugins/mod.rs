@@ -318,8 +318,8 @@ impl PluginController {
         self.window.is_synced(plugin_id)
     }
 
-    /// Returns `true` when `plugin_id` is enabled in the catalog and still loading or
-    /// awaiting this window's initial `attach_window` replay.
+    /// Keep the preset while an enabled plugin is transitioning. A pending
+    /// uninstall may fail and the same installation will be attached again.
     pub fn is_plugin_attaching_or_loading(&self, plugin_id: &str) -> bool {
         self.list().iter().any(|p| {
             p.id == plugin_id
@@ -328,8 +328,8 @@ impl PluginController {
                     p.status,
                     iris_plugin_host::PluginStatus::Dormant
                         | iris_plugin_host::PluginStatus::Loading
+                        | iris_plugin_host::PluginStatus::Stopping
                 ) || (p.status == iris_plugin_host::PluginStatus::Ready
-                    && p.binding.as_ref().is_some_and(|b| b.is_live())
                     && !self.window.is_synced(plugin_id)))
         })
     }

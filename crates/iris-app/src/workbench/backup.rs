@@ -8,7 +8,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use iris_core::backup::{
-    BackupError, BackupSelection, BackupSummary, export_profile_bundle, inspect_backup_bundle,
+    BackupError, BackupSelection, BackupSummary, export_profile_bundle, inspect_selected_backup,
     serialize_profile_bundle,
 };
 use iris_core::bookmarks::{LocationStore, PinnedBookmark};
@@ -153,14 +153,17 @@ impl WorkbenchController {
         selection: BackupSelection,
         bookmarks: &[PinnedBookmark],
     ) -> Result<String, BackupError> {
-        let custom_presets = self.presets.custom_presets();
+        let blocked = self.blocked_profile_sections(selection);
+        if !blocked.is_empty() {
+            return Err(BackupError::WriteBlocked(blocked));
+        }
         let bundle = export_profile_bundle(
             app_version,
             selection,
             self.preset_rt.baseline(),
             &self.keymap,
             bookmarks,
-            &custom_presets,
+            self.presets.list(),
         )?;
         serialize_profile_bundle(&bundle)
     }
@@ -179,56 +182,36 @@ impl WorkbenchController {
         if !selection.any() {
             return Err(BackupError::EmptyBundle);
         }
-        let parsed = inspect_backup_bundle(bytes)?;
-
-        let want_settings = selection.settings && parsed.settings.is_some();
-        let want_keymap = selection.keymap && parsed.keymap.is_some();
-        let want_bookmarks = selection.bookmarks && parsed.bookmarks.is_some();
-        let want_presets = selection.presets && parsed.presets.is_some();
-
-        if !(want_settings || want_keymap || want_bookmarks || want_presets) {
-            return Err(BackupError::EmptyBundle);
-        }
+        let parsed = inspect_selected_backup(bytes, selection)?;
 
         // Fail-Closed check across ALL targeted stores BEFORE any mutation.
-        let mut blocked: Vec<&'static str> = Vec::new();
-        if want_settings && self.is_settings_write_blocked() {
-            blocked.push("settings.conf");
-        }
-        if want_keymap && self.keymap.is_write_blocked() {
-            blocked.push("keymap.json");
-        }
-        if want_bookmarks && locations.is_write_blocked() {
+        let mut blocked = self.blocked_profile_sections(BackupSelection {
+            settings: parsed.settings.is_some(),
+            keymap: parsed.keymap.is_some(),
+            bookmarks: parsed.bookmarks.is_some(),
+            presets: parsed.presets.is_some(),
+        });
+        if parsed.bookmarks.is_some() && locations.is_write_blocked() {
             blocked.push("locations.json");
-        }
-        if want_presets && self.presets.is_write_blocked() {
-            blocked.push("presets.json");
         }
         if !blocked.is_empty() {
             return Err(BackupError::WriteBlocked(blocked));
         }
 
-        let next_settings = parsed.settings.filter(|_| want_settings);
-        let staged_keymap = parsed
-            .keymap
-            .filter(|_| want_keymap)
-            .map(|(scheme, overrides)| {
-                let mut candidate = self.keymap.clone();
-                candidate.scheme = scheme;
-                candidate.overrides = overrides;
-                candidate
-            });
-        let staged_locations = parsed
-            .bookmarks
-            .filter(|_| want_bookmarks)
-            .map(|bookmarks| {
-                let mut candidate = locations.clone();
-                candidate.bookmarks = bookmarks;
-                candidate
-            });
+        let next_settings = parsed.settings;
+        let staged_keymap = parsed.keymap.map(|(scheme, overrides)| {
+            let mut candidate = self.keymap.clone();
+            candidate.scheme = scheme;
+            candidate.overrides = overrides;
+            candidate
+        });
+        let staged_locations = parsed.bookmarks.map(|bookmarks| {
+            let mut candidate = locations.clone();
+            candidate.bookmarks = bookmarks;
+            candidate
+        });
         let staged_presets = parsed
             .presets
-            .filter(|_| want_presets)
             .map(|items| {
                 let count = items.len();
                 self.presets
@@ -363,6 +346,113 @@ mod tests {
     }
 
     #[test]
+    fn layout_records_use_stable_sidebar_ids_across_save_export_and_restore() {
+        use iris_core::catalog::SidebarMode;
+
+        let src = unique_dir("preset-layout-source");
+        let dst = unique_dir("preset-layout-destination");
+        let open = |dir: &std::path::Path| {
+            StartupWorkbench::from_paths(dir.join("settings.conf"), dir.join("keymap.json"))
+                .workbench
+        };
+        let layouts = r#"[
+            {"id":"desk","name":"Desk","layout":{"dock_style":"standard","sidebar_mode":"files"}},
+            {"id":"cinema-list","name":"List","layout":{"dock_style":"floating","sidebar_mode":"queue"}}
+        ]"#;
+        std::fs::write(src.join("presets.json"), layouts).unwrap();
+        let source = open(&src);
+        assert!(!source.is_presets_write_blocked());
+        assert_eq!(source.presets().custom_presets().len(), 2);
+        let json = source
+            .export_profile_bundle_json("1", BackupSelection::default(), &[])
+            .unwrap();
+        let mut target = open(&dst);
+        let mut locations = LocationStore::load_from(&dst.join("locations.json"));
+        let restored = target
+            .import_profile_bundle_bytes(
+                json.as_bytes(),
+                BackupSelection::default(),
+                &mut locations,
+            )
+            .unwrap();
+        assert_eq!(restored.summary.preset_count, Some(2));
+        let reopened = open(&dst);
+        for (id, mode) in [
+            ("desk", SidebarMode::Browse),
+            ("cinema-list", SidebarMode::Playlist),
+        ] {
+            let layout = reopened.presets().get(id).unwrap().layout.as_ref().unwrap();
+            assert_eq!(layout.sidebar_mode, Some(mode));
+        }
+        assert_eq!(
+            std::fs::read_to_string(src.join("presets.json")).unwrap(),
+            layouts
+        );
+        std::fs::remove_dir_all(src).unwrap();
+        std::fs::remove_dir_all(dst).unwrap();
+    }
+
+    #[test]
+    fn incomplete_preset_files_are_read_only_and_never_exported_as_a_replacement() {
+        let dir = unique_dir("preset-protected");
+        let file = dir.join("presets.json");
+        let open = || {
+            StartupWorkbench::from_paths(dir.join("settings.conf"), dir.join("keymap.json"))
+                .workbench
+        };
+        let mut locations = LocationStore::load_from(&dir.join("locations.json"));
+        let without_presets = BackupSelection {
+            presets: false,
+            ..Default::default()
+        };
+        let mixed = r#"[
+            {"id":"bad","name":"Bad","layout":{"dock_style":"unsupported"}},
+            {"id":"desk","name":"Desk","layout":{"sidebar_mode":"files"}}
+        ]"#;
+        for original in ["{ broken", mixed] {
+            std::fs::write(&file, original).unwrap();
+            let wb = open();
+            assert!(wb.is_presets_write_blocked());
+            assert_eq!(wb.presets().get("desk").is_some(), original == mixed);
+            assert_eq!(
+                wb.export_profile_bundle_json("1", BackupSelection::default(), &[]),
+                Err(BackupError::WriteBlocked(vec!["presets.json"]))
+            );
+            let partial = wb
+                .export_profile_bundle_json("1", without_presets, &[])
+                .unwrap();
+            let selected = iris_core::backup::inspect_backup_bundle(partial.as_bytes()).unwrap();
+            assert!(selected.presets.is_none());
+            assert!(selected.settings.is_some());
+            assert!(wb.presets().save().is_err());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        }
+        let target = r#"[{"id":"kept","name":"Kept"}]"#;
+        std::fs::write(&file, target).unwrap();
+        let mut wb = open();
+        let incoming = format!(
+            r#"{{"schema_version":1,"app_version":"1","sections":{{"settings_conf":"theme_id = daylight\n","presets":{mixed}}}}}"#
+        );
+        assert!(matches!(
+            wb.import_profile_bundle_bytes(
+                incoming.as_bytes(),
+                BackupSelection::default(),
+                &mut locations
+            ),
+            Err(BackupError::InvalidPresets(_))
+        ));
+        assert_eq!(wb.settings().theme_id, "graphite");
+        let restored = wb
+            .import_profile_bundle_bytes(incoming.as_bytes(), without_presets, &mut locations)
+            .unwrap();
+        assert!(restored.settings_changed && !restored.presets_changed);
+        assert_eq!(open().settings().theme_id, "daylight");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), target);
+        assert!(open().presets().get("kept").is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn backup_export_import_roundtrip_and_fail_closed_write_blocked_refusal() {
         let src_dir = unique_dir("src");
         let mut src = StartupWorkbench::from_paths(
@@ -394,6 +484,10 @@ mod tests {
         )
         .workbench;
         let mut blocked_loc = LocationStore::load_from(&blocked_dir.join("locations.json"));
+        assert_eq!(
+            blocked_wb.export_profile_bundle_json("1", BackupSelection::default(), &[]),
+            Err(BackupError::WriteBlocked(vec!["keymap.json"])),
+        );
 
         let err = blocked_wb
             .import_profile_bundle_bytes(

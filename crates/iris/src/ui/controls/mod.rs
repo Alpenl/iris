@@ -19,8 +19,6 @@ pub(in crate::ui) use dock::{DockOverflowControl, DockSlotOccupancy, DockVisibil
 #[cfg(test)]
 pub(in crate::ui) use dock::{DockToken, collapse_dock_tokens};
 pub(in crate::ui) use fields::playback_mode_icon;
-#[cfg(any(test, debug_assertions, feature = "devtools"))]
-pub(in crate::ui) use fields::visible_toolbar_count_for_width;
 
 use super::WindowShell;
 use super::actions::ToggleMute;

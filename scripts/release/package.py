@@ -41,6 +41,7 @@ sys.dont_write_bytecode = True
 os.environ.setdefault("NoDefaultCurrentDirectoryInExePath", "1")
 sys.path.insert(0, str(Path(__file__).parent))
 import macos_identity
+from package_manifest import AD_HOC_SIGNING, CONTINUITY_SIGNING, RUST_TARGETS
 from plugin_runtime import verify_runtime_receipt
 from importlib.util import spec_from_file_location, module_from_spec
 _spec = spec_from_file_location("media_recipe", Path(__file__).with_name("build-media.py"))
@@ -51,8 +52,6 @@ run = _media.run
 SIGNING_ENV = ("IRIS_WINDOWS_PFX", "IRIS_WINDOWS_PFX_PASSWORD", "IRIS_TIMESTAMP_URL",
                "IRIS_MAC_SIGN_IDENTITY", "IRIS_NOTARY_PROFILE", "IRIS_NOTARY_KEYCHAIN",
                *macos_identity.ENV_NAMES)
-CONTINUITY_SIGNING = "self-signed-keychain-continuity"
-AD_HOC_SIGNING = "ad-hoc-local-not-developer-id"
 DMG_CREATE_RETRY_DELAYS = (2.0, 5.0, 10.0)
 
 
@@ -1154,7 +1153,7 @@ def main():
         env = {key: value for key, value in os.environ.items() if key not in SIGNING_ENV}
         env["MPV_LIB_DIR"] = str(prefix / "lib")
         env["PKG_CONFIG_PATH"] = str(prefix / "lib/pkgconfig")
-        target = {"windows-x86_64": "x86_64-pc-windows-msvc", "macos-arm64": "aarch64-apple-darwin", "macos-x86_64": "x86_64-apple-darwin"}[manifest["target"]]
+        target = RUST_TARGETS[manifest["target"]]
         if windows:
             env["RUSTFLAGS"] = "-C target-feature=+crt-static -C link-arg=/PDBALTPATH:%_PDB%"
         else:
@@ -1274,7 +1273,7 @@ def main():
     env = {key: value for key, value in os.environ.items() if key not in SIGNING_ENV}
     env["MPV_LIB_DIR"] = str(prefix / "lib")
     env["PKG_CONFIG_PATH"] = str(prefix / "lib/pkgconfig")
-    target = {"windows-x86_64": "x86_64-pc-windows-msvc", "macos-arm64": "aarch64-apple-darwin", "macos-x86_64": "x86_64-apple-darwin"}[manifest["target"]]
+    target = RUST_TARGETS[manifest["target"]]
     if windows:
         # Avoid shipping an untracked VCRUNTIME DLL; strip host absolute PDB path from PE debug directory.
         env["RUSTFLAGS"] = "-C target-feature=+crt-static -C link-arg=/PDBALTPATH:%_PDB%"

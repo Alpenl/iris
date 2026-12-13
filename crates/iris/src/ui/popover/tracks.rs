@@ -8,10 +8,13 @@ use gpui::{
 use iris_app::UiLocale;
 use iris_app::playback::{audio_channels_label, audio_eq_preset_label};
 use iris_core::player::TrackKind;
-use iris_core::settings::{AudioChannelsMode, AudioEqPreset, DEFAULT_SUB_POS, DEFAULT_SUB_SCALE};
+use iris_core::settings::{
+    AudioChannelsMode, AudioEqPreset, DEFAULT_SUB_POS, DEFAULT_SUB_SCALE, MAX_AUDIO_DELAY,
+    MAX_SUB_DELAY, MAX_SUB_POS, MAX_SUB_SCALE, MIN_SUB_POS, MIN_SUB_SCALE,
+};
 
 use super::super::WindowShell;
-use super::super::kit::form::{chip_button, segmented, stepper_for};
+use super::super::kit::form::{StepAvailability, chip_button, segmented, stepper_for};
 use super::super::kit::list_row::{select_row, with_kb_focus_ring};
 use super::super::kit::tip;
 use super::super::views::model_listener;
@@ -198,7 +201,7 @@ pub(super) fn render_sub_popover(
     let loc = m.ui_locale();
     let state = m.playback_view().state();
     let delay = state.sub_delay;
-    let sub_pos = state.sub_pos;
+    let sub_pos = m.settings().sub_pos;
     let sub_scale = m.settings().sub_scale;
     let focused_ix = m.overlays.popover_index;
     let scroll_handle = m.overlays.menu_scroll.clone();
@@ -380,6 +383,7 @@ pub(super) fn render_sub_popover(
             track_adjustment_row(loc.pick("时间偏移", "Delay"), t).child(stepper_for(
                 "sub-delay",
                 format!("{delay:+.1}s"),
+                StepAvailability::between(delay, -MAX_SUB_DELAY, MAX_SUB_DELAY),
                 delay.abs() > 0.001,
                 loc,
                 t,
@@ -405,6 +409,7 @@ pub(super) fn render_sub_popover(
             track_adjustment_row(loc.pick("垂直位置", "Position"), t).child(stepper_for(
                 "sub-pos",
                 format!("{sub_pos}%"),
+                StepAvailability::between(sub_pos, MIN_SUB_POS, MAX_SUB_POS),
                 sub_pos != DEFAULT_SUB_POS,
                 loc,
                 t,
@@ -433,6 +438,7 @@ pub(super) fn render_sub_popover(
             track_adjustment_row(loc.pick("字幕缩放", "Scale"), t).child(stepper_for(
                 "sub-scale",
                 format!("{sub_scale:.2}×"),
+                StepAvailability::between(sub_scale, MIN_SUB_SCALE, MAX_SUB_SCALE),
                 (sub_scale - DEFAULT_SUB_SCALE).abs() > 0.01,
                 loc,
                 t,
@@ -648,6 +654,7 @@ pub(super) fn render_audio_popover(
             track_adjustment_row(loc.pick("音画同步", "A/V Sync"), t).child(stepper_for(
                 "audio-delay",
                 format!("{audio_delay:+.2}s"),
+                StepAvailability::between(audio_delay, -MAX_AUDIO_DELAY, MAX_AUDIO_DELAY),
                 audio_delay.abs() > 0.001,
                 loc,
                 t,

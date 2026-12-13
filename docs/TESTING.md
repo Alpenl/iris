@@ -80,6 +80,8 @@ cargo build --locked -p iris --features iris/devtools
 python3 -B scripts/test-folder-skips.py --bin target/debug/iris
 ```
 
+预设回归覆盖标准、悬浮、播放列表、未保存布局和含无效条目的混合文件。核对完整恢复后重新打开的预设数量。对混合文件，检查可读条目仍在、原件字节不变、带预设的导出失败，取消选择预设后仍能单独恢复设置。还要把整包粘贴到快捷键导入页，确认导入被拒且原绑定不变。
+
 备份测试在临时配置目录中启动独立子进程，分别在替换各个文件之后直接退出，再用新进程启动。检查原文件字节、原先不存在的文件、隐私设置、未完成恢复的写保护和外部编辑。磁盘满和权限故障通过注入模拟。锁竞争使用实际文件锁，Windows 另测禁止共享删除的占用句柄。不要在个人配置目录里制造故障。
 
 实窗脚本需要可见桌面及带 libx264 的 FFmpeg，Windows 路径为 `target/debug/iris.exe`。脚本在独立配置里生成本地视频并检查实际播放时间、后端 EOF 和暂停状态。核对用户回拉、手动跳进片尾、子目录和隐私模式，并对照媒体文件清单和哈希。结果与运行信息分别写入 `target/v2-contracts/folder-skips.json` 和同名 `.evidence.json`。手动补测时，在设置 → 播放 → 视频修改秒数，确认其他窗口同步、重启保留、清除后不再跳过。
@@ -132,7 +134,7 @@ python3 -B scripts/dev.py report --require-pipeline --require-detail --require-c
 
 | 组 | 实际检查 |
 |---|---|
-| `pipeline` | 在默认原生照片路径（及不支持格式的 mpv 回退路径）核对目标像素、快速反向翻页、同名替换、访问中断、隐私与多窗口行为。macOS 还检查隐藏期间换图和重新显示。 |
+| `pipeline` | 只在原生照片路径核对目标像素、快速反向翻页、同名替换、访问中断、隐私与多窗口行为。macOS 还检查隐藏期间换图和重新显示。要验证 mpv 回退，请另跑 `--mixed-media` 启用的 `mode` 长图场景。 |
 | `detail` | 将 4096 × 3072 测试图从适应窗口切到 1:1。核对中心单像素交替条纹和四处定位色块，避免把预览放大当成原图。 |
 | `culling` | 核对筛选、评分后自动前进、淘汰、撤销与重做。另一窗口取消淘汰后，原窗口不能撤销旧值。重启后再隐藏已淘汰并双向翻页，核对原图、评分、色标和时间标记，最后检查隐私模式。 |
 | `animation` | 用 GIF、APNG 和动态 WebP 确认实际帧、循环、暂停与恢复。切回静态 PNG 和 WebP 时保留过渡采样，要求加载后 1 秒内采到正确像素，保持一整段停留时间后再次核对。只允许原画面或已知加载遮罩出现在目标之前。 |
@@ -187,7 +189,7 @@ python3 -B scripts/dev.py report --require-matrix
 
 `target/v2-contracts/photo-mode.json` 记录观测值。同名 `.evidence.json` 记录提交、宿主与素材摘要。用 `report` 查看该项是否有效。需要验证 EXIF 方向、HEIC、色彩和翻页延迟时再运行下面的专项脚本。
 
-`scripts/photo-harness.py` 启动独立的 Iris 测试实例，使用私有 Unix socket 或 Windows 命名管道，并通过 `IRIS_SETTINGS`、`IRIS_LOG_DIR` 隔离设置和日志。它把窗口调成 1440×900，通过 `open` / `get` / `state` / `snap` / `key` 驱动测试。运行中不要操作测试窗口。
+`scripts/photo-harness.py` 启动独立的 Iris 测试实例，使用私有 Unix socket 或 Windows 命名管道，并通过 `IRIS_SETTINGS`、`IRIS_LOG_DIR` 隔离设置和日志。它把窗口调成 1440×900，通过 `open`、`interaction`、`photo-path-matches`、`get`、`state`、`snap`、`key` 驱动测试。运行中不要操作测试窗口。
 
 ```bash
 cargo build --release --features devtools
@@ -196,16 +198,16 @@ python3 scripts/photo-harness.py out/ exif heic icc huge flip ui-flip
 python3 scripts/icc-report.py out/
 ```
 
-- 测试项可以单独运行。使用 `probe` 核对首张照片的尺寸、方向和画面色块，保存截图与媒体属性。
-- `python3 -B scripts/photo-harness.py --bin target/debug/iris out/ transforms` 只需启用 WebP 的 Pillow 和可截图的桌面，跳过上面的素材生成步骤。它为 JPEG、PNG、WebP、TIFF 各生成 8 种 EXIF 方向，逐次核对开图、翻转、旋转后的四个角及输出角度。只看一个角无法区分部分旋转和镜像。
-- `exif` 校验 JPEG 方向 1、3、6、8 和 HEIC 方向 6。等待滤镜输出角度和截图的四个象限同时符合测试图案，黑屏、上一张残影或错误方向会使检查失败。安装 Pillow 可加快截图解码。
+- 测试项可以单独运行。使用 `probe` 核对首张照片的尺寸、方向和画面色块，保存截图与媒体属性。`renderer` 记录当前后端，原生图记录源尺寸与实际解码尺寸，只有 mpv 后端读取 mpv 属性。
+- `python3 -B scripts/photo-harness.py --bin target/debug/iris out/ transforms` 只需启用 WebP 的 Pillow 和可截图的桌面，跳过上面的素材生成步骤。它为 JPEG、PNG、WebP、TIFF 各生成 8 种 EXIF 方向，逐次核对开图、翻转、旋转后的四个角。原生解码还核对应用 EXIF 后的源尺寸，mpv 解码另核对输出角度。只看一个角无法区分部分旋转和镜像。
+- `exif` 校验 JPEG 方向 1、3、6、8 和 HEIC 方向 6。原生解码按应用 EXIF 后的源尺寸校验，mpv 解码按滤镜输出角度校验。两者都要求截图的四个象限符合图案，黑屏、上一张残影或错误方向会使检查失败。安装 Pillow 可加快截图解码。
 - `heic` 用小图和 48 MP 分块图核对窗口尺寸与画面色块。切换到大图时，上一张残留的色块读数不能作为成功证据。
 - 输出：`out/results.json`（每次运行追加一行 JSON）、`out/<测试>-<文件>.png` 截图、`out/iris-stderr.log`。
 - `--bin PATH` 可以换一个二进制，用来对比改动前后（例如先把旧版复制出来）。
 - `huge` 按图像在留黑边视口内的位置采样，核对灰底、网格及右下角红块。`icc` 在同色样本间插入不同色块，避免把旧画面当作新结果。精确对色前还会核对源图及截图的 SHA-256。
-- `flip` 要求每种格式的 20 个文件齐全。首帧、19 次单步、回退和连按 10 次后的路径及尺寸都要匹配。翻页计时截止到 mpv 报出目标文件的 `video-params`，不含纹理上传和上屏。
+- `flip` 要求每种格式的 20 个文件齐全。首帧、19 次单步、回退和连按 10 次后的路径及尺寸都要匹配。翻页计时截止到当前渲染后端确认目标身份、尺寸和就绪状态。原生路径等待图片升级结束后检查 `photo_source_size` 和 `photo-path-matches`。回退路径读取 mpv 的 `path` 和 `video-params/w`。
 - `ui-flip` 使用同一批图片，记录 19 次单步和一次间隔 50 毫秒的 10 次连按。`ack_ms` 是按键发出到确认的最长时间，连按时先全部发送，再逐条核对并保存 `key_replies_ms`。`ready_ms` 从最后一次按键算到目标就绪。`worst_reply_ms` 是按键确认后最慢一次界面查询的往返时间，`probes` 是查询次数。
-  - 每轮查询后间隔 10 毫秒，只读 `state` 和 `interaction` 缓存，直到宽度匹配且 `media_ready` 为真。计时结束后再用 mpv 核对路径和宽度，避免同步读属性本身阻塞界面。
+  - 每轮查询后间隔 10 毫秒，只读 `state` 和 `interaction` 缓存，直到宽度匹配且 `media_ready` 为真。原生图片同时等待 `photo_upgrading` 结束。计时结束后按当前渲染后端核对路径和源宽，避免同步读属性本身阻塞界面。
   - 指标包含进程间通信和调度，不能推断像素上屏时间。比较时请使用相同机器、媒体、窗口和构建配置，分别查看两种格式的分布，保留 `results.json` 原始行。
 - `scripts/icc-report.py out/` 使用 Pillow / LittleCMS（`python3 -m pip install Pillow`）将源配置文件转换到显示器色域，与截图内视频区中心最多 100×100 像素的平均值比较。默认允许 3 个色阶误差。脚本优先使用截图内嵌的 ICC，未标记截图需传 `--display-profile 路径`，确认显示器以 sRGB 输出时可传 `--assume-srgb`。
 - Windows 的 `snap` 截取可见桌面矩形。确保窗口置顶且无遮挡，并在校验未标记截图时指定采集所用的显示器配置文件。
@@ -268,9 +270,10 @@ python3 -B scripts/test-window-interactions.py --bin target/debug/iris --output-
 python3 -B scripts/test-window-interactions.py --bin target/debug/iris --close-first --output-report target/windows-first.json
 ```
 
+- 先让本机 HTTP 服务暂缓发送视频首字节，关闭持续贴合，进入无边框并收起停靠侧栏。确认视频还没就绪，再放行字节。视频应填满窗口，画面比例为 16∶9，持续贴合仍保持关闭。
 - 以 `1080×480` 窗口播放 16∶9 测试视频，打开停靠侧栏，点击顶栏边框按钮。分别核对停靠与收起后的 `video_rect`。在上沿唤出顶栏，依次实点工作区、设置、侧栏，检查画面没有移动，收起两次的尺寸相同。手动改为 `480×320` 后，开关底部抽屉应保持窗口大小，点击边框按钮应恢复标准模式。
 - 在命令面板键入 `p`，执行 `refresh-plugin-modal` 模拟发现插件时刷新空弹窗，再输入空格和 `a`。核对焦点、缓冲区和暂停命令计数。退出面板后按两次空格，播放器应各收到一次切换，实际暂停状态先关再开。
-- `scripts/tests/toolbar_fixture.py` 编译只有工具栏权限的测试插件。底栏实宽 1440 时，四档字号应分别容纳 8、4、4、2 个按钮。宽 960、标准字号时应为 2 个。逐组点击最后一个内联按钮和第一个溢出项，核对插件回传的动作编号。独立的快照反例见 `scripts/test_plugin_ui_harness.py`。`TOOLBAR_BASELINE_BUTTONS` 只用于估算可收回的宽度。
+- `scripts/tests/toolbar_fixture.py` 编译只有工具栏和状态权限的测试插件。底栏实宽 1440 时，四档字号应分别容纳 8、4、4、2 个按钮。宽 960、标准字号时应为 2 个。逐组点击最后一个内联按钮和第一个溢出项，核对插件回传的动作编号。再把窗口从 960 缩到 700，检查独立状态按钮移到「更多」、不在工具栏的 +N 菜单中重复显示，并点击核对插件回执。独立的快照反例见 `scripts/test_plugin_ui_harness.py`。`TOOLBAR_BASELINE_BUTTONS` 只用于估算可收回的宽度。
 - 两个窗口各自保留音量、暂停状态和预览。把临时保存目标改成目录，开启隐私模式，确认两窗运行时生效且显示待保存。打开设置，点击「重试保存」，验证写入仍失败时保留提示。恢复原路径后再次点击，核对文件已保存隐私选择，两窗都解除待保存状态。关掉隐私模式再读一次文件。每次切换都应使各窗的旧预览失效一次，当前视频仍可生成新帧。另用 `iris-app` 的双窗测试导入两份隐私选项相反的备份，重复投递同一快照，核对旧任务不会回填或改写公共队列。
 - `interaction` 仅在调试或 `devtools` 构建可用。观察实际绘制的悬停图像 ID 和时间桶、滚动区域内已绘制的目录封面以及缓存项数。只有命中目标桶的画面才算通过。相邻桶占位、请求已发出、仅仅进入缓存都不够。
 
@@ -330,7 +333,7 @@ python3 -B scripts/build-official-plugins.py --check --output Resources/Plugins
 | 窄窗溢出与分隔线折叠 | 缩窄窗口至 `560×320` / `480px`，验证底栏无 `\| \|` 冗余分隔线、隐藏控件完整收纳进 `MoreMenu` 顶部且弹窗坐标不偏移 | 未执行（以 CI 为准） | 通过（v0.0.29 历史实窗基线） |
 | 主题对比度、字体与叠层护栏 | 5 套示例主题下 `danger` 保持红相、`cinema-ui`/`nordic-glass`/`slate-minimal` 保留半透明底栏、全局字体受 `ThemeFonts` 控制、`iris.guides` 斜线参考线正常，且 `ResetAppearance` 清空全部静/动态叠层并自动禁用大面积不透明遮罩循环插件 | 未执行（以 CI 为准） | 部分通过（v0.0.29 色彩/对比度/无边框壳层通过；本机桌面会话 `snap` 返回 `0x80070005`，未执行像素差对拍） |
 | 多插件槽位封顶与零空转 | 并发挂载多插件时 `UiStatus` 宽度响应式 `2..=6`、`UiToolbar` 宽度响应式 `2/4/8/12` + `+N` 溢出浮层正常；隐藏插件侧栏静置 2s `renders` 增量为 `0` | 未执行（以 CI 为准） | 部分通过（v0.0.29 隐藏侧栏静置 2.0s `renders` 增量为 `0`；未构建 `watch-stats` Wasm 槽位压测） |
-| Fail-Closed 保护、`ResetAppearance` 与便携备份 | 损坏或含非法键的 `settings.conf` 触发 Fail-Closed 且零覆盖写回；`⌘⌥⇧R` / `Ctrl+Alt+Shift+R` 一键恢复默认外观；便携备份严格打包 4 段配置（`settings`/`keymap`/`presets`/可选 `locations`）并排除凭据与记录 | 未执行（以 CI 为准） | 通过（v0.0.29 `Ctrl+Alt+Shift+R` 恢复 + 损坏 `settings.conf` Fail-Closed 字节零改写） |
+| Fail-Closed 保护、`ResetAppearance` 与便携备份 | 损坏或含非法键的 `settings.conf` 触发 Fail-Closed 且零覆盖写回；`⌘⌥⇧R` / `Ctrl+Alt+Shift+R` 一键恢复默认外观；便携备份只打包选中的设置、快捷键、预设和书签，排除凭据与记录 | 未执行（以 CI 为准） | 通过（v0.0.29 `Ctrl+Alt+Shift+R` 恢复 + 损坏 `settings.conf` Fail-Closed 字节零改写） |
 
 ## 解析器语料回放与回环 Relay 合成吞吐基线（R-01）
 

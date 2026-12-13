@@ -588,7 +588,9 @@ fn uninstall_supports_full_wipe_and_optional_credential_retention_with_opt_in_re
     let binding = client.catalog().plugins[0].binding.clone().unwrap();
 
     // Official iris.* plugins are rejected with Denied.
-    client.uninstall("iris.guides", false).unwrap();
+    client
+        .uninstall("iris.guides", &record.installation_id, false)
+        .unwrap();
     wait(|| {
         client.poll().iter().any(|n| {
             matches!(
@@ -603,7 +605,9 @@ fn uninstall_supports_full_wipe_and_optional_credential_retention_with_opt_in_re
     });
 
     // 1. Uninstall with keep_data=true keeps state, origins, and vault secrets archived.
-    client.uninstall("test.uninstall", true).unwrap();
+    client
+        .uninstall("test.uninstall", &record.installation_id, true)
+        .unwrap();
     wait(|| !binding.is_live());
     wait(|| {
         client
@@ -652,7 +656,9 @@ fn uninstall_supports_full_wipe_and_optional_credential_retention_with_opt_in_re
 
     // 3. Uninstall with keep_data=true, then reinstall with keep_identity=false:
     //    must issue a fresh identity AND scrub the declined archived state/vault secrets.
-    client.uninstall("test.uninstall", true).unwrap();
+    client
+        .uninstall("test.uninstall", &record.installation_id, true)
+        .unwrap();
     wait(|| {
         client
             .poll()
@@ -669,13 +675,49 @@ fn uninstall_supports_full_wipe_and_optional_credential_retention_with_opt_in_re
         }
         summary2.is_some()
     });
-    assert!(summary2.unwrap().archived.is_some());
+    let retained = summary2.unwrap().archived.clone().unwrap();
+    // Declining restoration still needs a recoverable identity when the
+    // purge cannot run. A later review must offer the same archive again.
+    let guard = iris_core::fs_util::lock_file(&state_file.with_extension("lock")).unwrap();
     client
         .approve(
             review_id2,
             BTreeSet::from([Capability::Notifications]),
             false,
         )
+        .unwrap();
+    wait(|| {
+        client.poll().iter().any(|n| matches!(n,
+        Notice::Error { request: Some(req), code: ErrorCode::Backpressure, .. } if *req == review_id2
+    ))
+    });
+    assert!(f.installer.record("test.uninstall").unwrap().is_none());
+    assert_eq!(
+        f.installer.archived("test.uninstall").unwrap().as_ref(),
+        Some(&retained)
+    );
+    assert!(state_file.exists() && origin_file.exists());
+    assert_eq!(
+        f.setup.vault.get_secret(&scope, "bili.session").as_deref(),
+        Some("sess=1")
+    );
+    assert_eq!(
+        std::fs::read_dir(f.root.join("packages/objects"))
+            .unwrap()
+            .count(),
+        0
+    );
+    drop(guard);
+    let retry = client.review(pkg_path).unwrap();
+    wait(|| {
+        client.poll().iter().any(|n| {
+            matches!(n,
+                Notice::Review(r) if r.id == retry && r.archived.as_ref() == Some(&retained)
+            )
+        })
+    });
+    client
+        .approve(retry, BTreeSet::from([Capability::Notifications]), false)
         .unwrap();
     wait(|| ready(&client, "test.uninstall"));
     let fresh = f.installer.record("test.uninstall").unwrap().unwrap();
@@ -694,7 +736,9 @@ fn uninstall_supports_full_wipe_and_optional_credential_retention_with_opt_in_re
         .state_directory
         .join(format!("{}.json", fresh.installation_id));
     std::fs::write(&fresh_state, b"{}").unwrap();
-    client.uninstall("test.uninstall", false).unwrap();
+    client
+        .uninstall("test.uninstall", &fresh.installation_id, false)
+        .unwrap();
     wait(|| {
         client
             .poll()
@@ -707,6 +751,172 @@ fn uninstall_supports_full_wipe_and_optional_credential_retention_with_opt_in_re
 
     drop((client, binding, summary, hub));
     wait(|| f.resources.ledger.used(None, Resource::HostBytes) == 0);
+}
+
+#[test]
+fn corrupt_archive_blocks_both_review_and_commit_without_consuming_the_original() {
+    let mut f = Fixture::new();
+    let id = "test.retained";
+    let package = package(id);
+    let installed = f.install_bytes(&package);
+    let path = f.root.join("candidate.irisplugin");
+    std::fs::write(&path, package).unwrap();
+    f.installer
+        .uninstall(&installed, true, |_| panic!("unexpected purge"))
+        .unwrap();
+    let archive = f.root.join("packages/archived/test.retained.json");
+    let original = std::fs::read(&archive).unwrap();
+    let review = |installer: &Installer| {
+        crate::installation::Review::read(
+            &path,
+            installer,
+            &f.resources,
+            &iris_base::rt::CancelToken::new(),
+        )
+    };
+    let restore = review(&f.installer).unwrap();
+    let discard = review(&f.installer).unwrap();
+    assert_eq!(
+        restore.archived().unwrap().installation_id,
+        installed.installation_id
+    );
+    let broken = &original[..original.len() - 1];
+    std::fs::write(&archive, broken).unwrap();
+    for (pending, keep) in [(restore, true), (discard, false)] {
+        assert!(
+            pending
+                .approve_with_cleanup(&mut f.installer, BTreeSet::new(), keep, |_| panic!(
+                    "unexpected purge"
+                ))
+                .is_err()
+        );
+        assert!(f.installer.record(id).unwrap().is_none());
+        assert_eq!(std::fs::read(&archive).unwrap(), broken);
+    }
+    assert!(review(&f.installer).is_err());
+    assert_eq!(std::fs::read(&archive).unwrap(), broken);
+    std::fs::write(&archive, original).unwrap();
+    let recovered = review(&f.installer)
+        .unwrap()
+        .approve_with_cleanup(&mut f.installer, BTreeSet::new(), true, |_| {
+            panic!("unexpected purge")
+        })
+        .unwrap();
+    assert_eq!(recovered.installation_id, installed.installation_id);
+}
+
+#[test]
+fn uninstall_partial_wipe_reports_failure_and_retries_the_same_identity() {
+    let mut f = Fixture::new();
+    let id = "test.retry";
+    let record = f.install(id);
+    let scope = format!("plugin-v2.{}", record.installation_id);
+    f.setup
+        .vault
+        .set_secret(&scope, "session", Some("saved"))
+        .unwrap();
+    f.setup
+        .vault
+        .set_secret("other", "session", Some("untouched"))
+        .unwrap();
+    let name = format!("{}.json", record.installation_id);
+    let state = f.setup.state_directory.join(&name);
+    let origins = f.setup.state_directory.join("origins").join(&name);
+    let temp = f.setup.temporary_directory.join(&record.installation_id);
+    std::fs::create_dir_all(&temp).unwrap();
+    std::fs::create_dir_all(origins.parent().unwrap()).unwrap();
+    std::fs::write(&state, b"{}").unwrap();
+    std::fs::write(&origins, b"{}").unwrap();
+    let hub = f.hub();
+    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    wait(|| ready(&client, id));
+    let lock = iris_core::fs_util::lock_file(&origins.with_extension("lock")).unwrap();
+    client
+        .uninstall(id, &record.installation_id, false)
+        .unwrap();
+    wait(|| {
+        let notices = client.poll();
+        assert!(!notices.iter().any(|n| matches!(n, Notice::Uninstalled(_))));
+        notices.iter().any(|n| {
+            matches!(n, Notice::UninstallFailed {
+            plugin, keep_data: false, code: ErrorCode::Backpressure,
+        } if plugin == id)
+        })
+    });
+    assert_eq!(f.installer.record(id).unwrap().as_ref(), Some(&record));
+    assert!(!state.exists() && origins.exists() && temp.exists());
+    assert_eq!(
+        f.setup.vault.get_secret(&scope, "session").as_deref(),
+        Some("saved")
+    );
+    drop(lock);
+    wait(|| ready(&client, id));
+    client
+        .uninstall(id, &record.installation_id, false)
+        .unwrap();
+    wait(|| {
+        client
+            .poll()
+            .iter()
+            .any(|n| matches!(n, Notice::Uninstalled(pid) if pid == id))
+    });
+    assert!(f.installer.record(id).unwrap().is_none());
+    assert!(f.installer.archived(id).unwrap().is_none());
+    assert!(!state.exists() && !origins.exists() && !temp.exists());
+    assert_eq!(f.setup.vault.get_secret(&scope, "session"), None);
+    assert_eq!(
+        f.setup.vault.get_secret("other", "session").as_deref(),
+        Some("untouched")
+    );
+}
+
+#[test]
+fn uninstall_notice_cannot_clear_a_sibling_reinstallation() {
+    let mut f = Fixture::new();
+    let id = "test.sibling";
+    let original = f.install(id);
+    let path = f.root.join("candidate.irisplugin");
+    std::fs::write(&path, package(id)).unwrap();
+    let hub = f.hub();
+    let (a, _) = hub.open_window(Generation::default(), None).unwrap();
+    let (b, _) = hub.open_window(Generation::default(), None).unwrap();
+    wait(|| ready(&a, id));
+    a.uninstall(id, &original.installation_id, false).unwrap();
+    wait(|| {
+        client_inbox(&a)
+            .lock()
+            .notices
+            .iter()
+            .any(|n| matches!(n, Notice::Uninstalled(pid) if pid == id))
+    });
+    let review = b.review(path).unwrap();
+    wait(|| {
+        b.poll()
+            .iter()
+            .any(|n| matches!(n, Notice::Review(r) if r.id == review))
+    });
+    b.approve(review, BTreeSet::from([Capability::Notifications]), false)
+        .unwrap();
+    wait(|| ready(&b, id));
+    assert_ne!(
+        f.installer.record(id).unwrap().unwrap().installation_id,
+        original.installation_id
+    );
+    assert!(!a.poll().iter().any(|n| matches!(n, Notice::Uninstalled(_))));
+    // A confirmation from an old window must not remove a fresh identity.
+    a.uninstall(id, &original.installation_id, false).unwrap();
+    wait(|| {
+        a.poll().iter().any(|n| {
+            matches!(n, Notice::Error {
+        plugin: Some(pid), code: ErrorCode::StaleHandle, ..
+    } if pid == id)
+        })
+    });
+    assert_ne!(
+        f.installer.record(id).unwrap().unwrap().installation_id,
+        original.installation_id
+    );
+    assert!(ready(&a, id));
 }
 
 #[test]

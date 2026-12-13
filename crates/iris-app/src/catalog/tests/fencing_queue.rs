@@ -341,6 +341,33 @@ fn async_generation_fencing_discards_stale_local_refresh_plugin_page_and_favorit
 }
 
 #[test]
+fn remote_playlist_titles_do_not_reclassify_streams_when_opened() {
+    for (file, title, expected) in [
+        ("cover.png", "封面", Kind::Photo),
+        ("track.MP3?preview=cover.jpg", "Audio URL", Kind::Audio),
+        ("clip.mp4", "poster.png", Kind::Video),
+    ] {
+        let text = format!("#EXTM3U\n#EXTINF:-1,{title}\nhttps://cdn.example.com/{file}\n");
+        let parsed =
+            iris_core::playlist::parse_local_playlist(text.as_bytes(), std::path::Path::new("."))
+                .unwrap();
+        let item = parsed.entries.into_iter().next().unwrap().into_queue_item();
+        assert_eq!(item.kind, expected);
+        let MediaUri::HttpUrl(url) = &item.uri else {
+            panic!("expected HTTP item")
+        };
+        let DirectStreamTarget::Remote(request) =
+            parse_direct_stream_input(iris_core::locale::UiLocale::En, url, Some(item.title))
+        else {
+            panic!("expected remote request")
+        };
+        assert_eq!(request.kind, expected);
+        assert_eq!(request.title, title);
+        assert_eq!(request.uri, item.uri);
+    }
+}
+
+#[test]
 fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
     let server = LoopbackMediaServer::start(b"FAKEVIDEO".to_vec());
     let mut rig = CatalogRig::new("catalog-queue-step");

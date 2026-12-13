@@ -289,7 +289,7 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
         entry_id: "secret-ep".into(),
     };
     let public_http = MediaUri::HttpUrl("https://cdn.example.com/public_talk.mp4".into());
-    let placeholder_plugin = MediaUri::Plugin {
+    let untitled_plugin = MediaUri::Plugin {
         plugin_id: "demo.pub".into(),
         source_id: "s".into(),
         entry_id: "clip-1".into(),
@@ -309,12 +309,8 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
     );
     rig.catalog
         .record_media_opened(Some(public_http.clone()), true, Some("Public Talk"), false);
-    rig.catalog.record_media_opened(
-        Some(placeholder_plugin.clone()),
-        true,
-        Some("插件媒体"),
-        false,
-    );
+    rig.catalog
+        .record_media_opened(Some(untitled_plugin.clone()), true, None, false);
     assert!(!rig.catalog.record_progress(
         Some(PlayerProgress::Uri {
             uri: secret_http.to_uri_string(),
@@ -357,7 +353,7 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
     assert!((final_store.resume(&public_http) - 88.0).abs() < 0.01);
     assert!(final_store.recent().contains(&public_http));
     assert_eq!(final_store.recent_title(&public_http), Some("Public Talk"));
-    assert_eq!(final_store.recent_title(&placeholder_plugin), None);
+    assert_eq!(final_store.recent_title(&untitled_plugin), None);
     assert!(!final_store.recent().contains(&secret_http));
     assert!(!final_store.recent().contains(&private_plugin));
 
@@ -424,6 +420,36 @@ fn flush_on_shutdown_waits_for_a_briefly_held_records_lock() {
     assert_eq!(
         Store::load_from_dir(&rig.data_dir()).resume_path(&clip),
         95.0
+    );
+}
+
+#[test]
+fn supplied_remote_titles_can_match_translated_labels_without_exposing_private_uris() {
+    let mut rig = CatalogRig::new("remote-titles");
+    for (index, title) in ["插件媒体", "Plugin Media"].into_iter().enumerate() {
+        for uri in [
+            MediaUri::HttpUrl(format!("https://cdn.example.com/{index}.mp4")),
+            MediaUri::Plugin {
+                plugin_id: "demo.pub".into(),
+                source_id: "s".into(),
+                entry_id: format!("clip-{index}"),
+            },
+        ] {
+            rig.catalog
+                .record_media_opened(Some(uri.clone()), true, Some(title), false);
+            assert_eq!(
+                Store::load_from_dir(&rig.data_dir()).recent_title(&uri),
+                Some(title)
+            );
+        }
+    }
+    let private = MediaUri::HttpUrl("https://cdn.example.com/a.mp4?token=secret".into());
+    rig.catalog
+        .record_media_opened(Some(private.clone()), true, Some("Plugin Media"), false);
+    assert!(
+        !Store::load_from_dir(&rig.data_dir())
+            .recent()
+            .contains(&private)
     );
 }
 

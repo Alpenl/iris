@@ -13,10 +13,12 @@ use gpui::{
 };
 use iris_app::{PluginThemeOption, WorkbenchDomainChanges};
 use iris_core::locale::UiLocale;
-use iris_core::settings::{DockStyle, Settings, UiSize, WindowFrame};
+use iris_core::settings::{
+    DockStyle, MAX_DIRECTORY_WIDTH, MIN_DIRECTORY_WIDTH, Settings, UiSize, WindowFrame,
+};
 
 use super::super::WindowShell;
-use super::super::kit::form::{chip_button, segmented, setting_row, stepper_for};
+use super::super::kit::form::{StepAvailability, chip_button, segmented, setting_row, stepper_for};
 use super::super::kit::text_field::{
     FormEnterCallback, TextFieldKind, TextFieldSpec, render_text_field,
 };
@@ -444,6 +446,7 @@ fn render_layout_overlays_page(
             stepper_for(
                 "set-dir-width",
                 width_display,
+                StepAvailability::between(eff_w, MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH),
                 !s.directory_width_auto,
                 loc,
                 t,

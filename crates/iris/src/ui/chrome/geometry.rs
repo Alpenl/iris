@@ -308,6 +308,8 @@ fn resolve_window_bounds_apply(
 /// Runtime tracking for `#155` window fit-to-video and interactive aspect locking.
 #[derive(Default)]
 struct FitTracker {
+    /// A single frameless layout gesture, scoped to the load awaiting its video dimensions.
+    snap_generation: Option<u64>,
     fitted_video: Option<(u64, u32, u32)>,
     /// Unclamped user-chosen video viewport size (from manual drag resize or `LastCustom`),
     /// preserved across video switches so clamping a tall portrait video never shrinks
@@ -621,6 +623,34 @@ impl WindowGeometryState {
         resolved
     }
 
+    pub(in crate::ui) fn request_video_snap(&mut self, generation: Option<u64>) {
+        self.fit.snap_generation = generation;
+    }
+
+    pub(super) fn take_ready_video_snap(
+        &mut self,
+        generation: Option<u64>,
+        input: WindowFitInput,
+    ) -> bool {
+        let Some(pending) = self.fit.snap_generation.take() else {
+            return false;
+        };
+        if generation != Some(pending)
+            || input.fullscreen
+            || input.maximized
+            || input.resizing_sidebar
+            || self.is_pending_startup()
+            || self.has_pending_exit_bounds()
+        {
+            return false;
+        }
+        if input.active_video.is_none() || !input.actual_bounds.has_positive_geometry() {
+            self.fit.snap_generation = Some(pending);
+            return false;
+        }
+        true
+    }
+
     /// A frameless layout change can request a single fit using the insets of the
     /// proposed window. Only continuous fit owns the native aspect lock.
     pub(super) fn plan_window_fit(
@@ -864,6 +894,7 @@ impl WindowGeometryState {
         if !dw.is_finite() || !dh.is_finite() || dw < 480. || dh < 300. {
             return WindowFitPlan::noop();
         }
+        self.fit.snap_generation = None;
         let display = self.effective_windowed_display(input.raw_display, input.fullscreen, now);
         let work = display.usable_work_rect();
         let (cw, ch) = input.chrome_insets;
@@ -967,6 +998,7 @@ impl WindowGeometryState {
         input: WindowCycleInput,
         now: Instant,
     ) -> WindowCyclePlan {
+        self.fit.snap_generation = None;
         if input.fullscreen && self.has_pending_exit_bounds() {
             return WindowCyclePlan::Noop;
         }
@@ -1081,6 +1113,7 @@ impl WindowGeometryState {
                         (px - rect.x).abs() > 2.0 || (py - rect.y).abs() > 2.0
                     });
                     if size_changed {
+                        self.fit.snap_generation = None;
                         let (cw, ch) = input.chrome_insets;
                         self.fit.user_desired_video_size =
                             Some(((rect.w - cw).max(1.0), (rect.h - ch).max(1.0)));
@@ -2216,6 +2249,114 @@ mod tests {
             .expect("returning to 16:9 must restore landscape aspect");
         assert!((restored.w - 960.).abs() <= 2.0);
         assert!((restored.h - 540.).abs() <= 2.0);
+    }
+
+    #[test]
+    fn frameless_snap_waits_for_dimensions_only_on_the_original_load() {
+        let now = Instant::now();
+        let display = macos_desktop_display();
+        let mut geom = WindowGeometryState::new(2., initial_normal(), false);
+        let bounds = WindowRect {
+            x: 80.,
+            y: 100.,
+            w: 1080.,
+            h: 480.,
+        };
+        let loading = WindowFitInput {
+            enabled: false,
+            fullscreen: false,
+            maximized: false,
+            resizing_sidebar: false,
+            chrome_insets: (0., 0.),
+            active_video: None,
+            actual_bounds: bounds,
+        };
+        let ready = WindowFitInput {
+            active_video: Some(ActiveVideoFit {
+                size: (1920., 1080.),
+                key: (42, 1920, 1080),
+            }),
+            ..loading
+        };
+
+        geom.request_video_snap(Some(42));
+        assert!(!geom.take_ready_video_snap(Some(42), loading));
+        assert!(
+            geom.plan_window_fit(loading, || display, None, now)
+                .schedule_bounds
+                .is_none()
+        );
+        assert!(geom.take_ready_video_snap(Some(42), ready));
+        let target = geom
+            .plan_window_fit(ready, || display, Some(&|_, _| (0., 0.)), now)
+            .schedule_bounds
+            .expect("late dimensions must trigger the original snap");
+        assert!(((target.w / target.h) - 16. / 9.).abs() < 0.01);
+        assert!(!geom.take_ready_video_snap(Some(42), ready));
+        assert!(!geom.fit.last_enabled);
+        assert!(geom.fit.last_aspect_lock.is_none());
+
+        for (generation, next) in [
+            (
+                Some(43),
+                WindowFitInput {
+                    active_video: Some(ActiveVideoFit {
+                        size: (1920., 1080.),
+                        key: (43, 1920, 1080),
+                    }),
+                    ..loading
+                },
+            ),
+            (None, loading), // home, non-video, failed load, or leaving frameless
+            (
+                Some(42),
+                WindowFitInput {
+                    fullscreen: true,
+                    ..loading
+                },
+            ),
+            (
+                Some(42),
+                WindowFitInput {
+                    maximized: true,
+                    ..loading
+                },
+            ),
+            (
+                Some(42),
+                WindowFitInput {
+                    resizing_sidebar: true,
+                    ..loading
+                },
+            ),
+        ] {
+            geom.request_video_snap(Some(42));
+            assert!(!geom.take_ready_video_snap(generation, next));
+            assert!(!geom.take_ready_video_snap(Some(42), ready));
+        }
+
+        // Manual sizing while the decoder is still waiting takes precedence.
+        let mut geom = WindowGeometryState::new(2., initial_normal(), false);
+        let initial = WindowSnapshotInput {
+            fullscreen: false,
+            maximized: false,
+            bounds,
+            restore_bounds: bounds,
+            fit_enabled: false,
+            active_video: None,
+            chrome_insets: (0., 0.),
+        };
+        geom.record_window_snapshot(initial, || display, now);
+        geom.request_video_snap(Some(42));
+        assert!(geom.record_window_snapshot(
+            WindowSnapshotInput {
+                bounds: WindowRect { w: 900., ..bounds },
+                ..initial
+            },
+            || display,
+            now
+        ));
+        assert!(!geom.take_ready_video_snap(Some(42), ready));
     }
 
     #[test]

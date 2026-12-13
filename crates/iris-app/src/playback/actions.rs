@@ -9,8 +9,8 @@ use iris_core::player::{
     AspectMode, Command, TrackKind, format_time, step_speed, step_speed_by_cents,
 };
 use iris_core::settings::{
-    AudioChannelsMode, AudioEqPreset, DEFAULT_MAX_VOLUME, DeinterlaceMode, MAX_SUB_POS,
-    MIN_SUB_POS, Settings, VideoEqProfile,
+    AudioChannelsMode, AudioEqPreset, DEFAULT_MAX_VOLUME, DeinterlaceMode, MAX_AUDIO_DELAY,
+    MAX_SUB_DELAY, MAX_SUB_POS, MAX_VIDEO_EQ, MIN_SUB_POS, Settings, VideoEqProfile,
 };
 
 use super::ports::{EqChannel, MediaKeyInput, MediaKeyOutcome, PlaybackActionOutcome, SessionPort};
@@ -480,8 +480,8 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn adjust_sub_delay(&mut self, delta_sec: f64) -> PlaybackActionOutcome {
-        let next =
-            (((self.session.state().sub_delay + delta_sec) * 100.).round() / 100.).clamp(-60., 60.);
+        let next = (((self.session.state().sub_delay + delta_sec) * 100.).round() / 100.)
+            .clamp(-MAX_SUB_DELAY, MAX_SUB_DELAY);
         let prefix = self.locale.pick("字幕偏移", "Sub Delay");
         self.execute_with_osd(
             Command::SetSubDelay(next),
@@ -505,7 +505,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     pub fn adjust_audio_delay(&mut self, delta_sec: f64) -> PlaybackActionOutcome {
         let next = (((self.session.state().audio_delay + delta_sec) * 100.).round() / 100.)
-            .clamp(-10., 10.);
+            .clamp(-MAX_AUDIO_DELAY, MAX_AUDIO_DELAY);
         let prefix = self.locale.pick("音画同步", "Audio Delay");
         self.execute_with_osd(
             Command::SetAudioDelay(next),
@@ -615,7 +615,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// Sets one EQ channel to `value` (clamped to mpv's −100..=100), carrying the
     /// other three over from current state so callers never assemble `SetVideoEq`.
     pub fn set_video_eq(&mut self, channel: EqChannel, value: i64) -> PlaybackActionOutcome {
-        let clamped = value.clamp(-100, 100);
+        let clamped = value.clamp(-MAX_VIDEO_EQ, MAX_VIDEO_EQ);
         let st = self.session.state();
         let pick = |ch: EqChannel| {
             if ch == channel { clamped } else { ch.value(st) }

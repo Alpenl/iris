@@ -65,7 +65,7 @@ pub enum PlaylistEntry {
         kind: Kind,
     },
     Remote {
-        url: String,
+        url: url::Url,
         title: Option<String>,
     },
 }
@@ -82,8 +82,8 @@ impl PlaylistEntry {
                 QueueItem::new(uri, label, kind)
             }
             Self::Remote { url, title } => {
-                let kind = infer_remote_kind(&url);
-                let uri = MediaUri::HttpUrl(url);
+                let kind = library::stream_kind(&url);
+                let uri = MediaUri::HttpUrl(url.into());
                 let label = title
                     .filter(|t| !t.is_empty())
                     .unwrap_or_else(|| uri.display_name());
@@ -187,10 +187,7 @@ pub fn parse_local_playlist(
                             limit: MAX_PLAYLIST_ENTRIES,
                         });
                     }
-                    entries.push(PlaylistEntry::Remote {
-                        url: parsed.to_string(),
-                        title,
-                    });
+                    entries.push(PlaylistEntry::Remote { url: parsed, title });
                 }
                 Err(_) => skipped_count += 1,
             }
@@ -346,18 +343,6 @@ fn resolve_local_entry_path(line: &str, base_dir: &Path) -> Option<PathBuf> {
     Some(library::safe_resolve_path(&joined))
 }
 
-fn infer_remote_kind(url: &str) -> Kind {
-    url::Url::parse(url)
-        .ok()
-        .and_then(|parsed| {
-            parsed
-                .path_segments()
-                .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
-                .and_then(|seg| library::kind_of(Path::new(seg)))
-        })
-        .unwrap_or(Kind::Video)
-}
-
 fn is_hls_manifest_tag(line: &str) -> bool {
     const TAGS: &[&str] = &[
         "#EXT-X-TARGETDURATION",
@@ -508,7 +493,7 @@ mod tests {
         assert_eq!(
             parsed.entries[2],
             PlaylistEntry::Remote {
-                url: "https://cdn.example.com/live/ch1.m3u8".into(),
+                url: "https://cdn.example.com/live/ch1.m3u8".parse().unwrap(),
                 title: Some("Remote Stream".into()),
             }
         );
@@ -726,7 +711,9 @@ mod tests {
         assert_eq!(
             entries[2],
             PlaylistEntry::Remote {
-                url: "https://media.example.com/live/stream.m3u8".into(),
+                url: "https://media.example.com/live/stream.m3u8"
+                    .parse()
+                    .unwrap(),
                 title: Some("Live Channel".into()),
             }
         );

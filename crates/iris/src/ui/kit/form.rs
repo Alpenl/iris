@@ -1,7 +1,6 @@
 //! Reusable form controls (`setting_row`, `toggle`, `checkbox`, `segmented`, `stepper_for`)
 //! backed by [`ThemeTokens`] radii and colors, decoupled from any concrete root view.
 
-use crate::ui::kit::IconSize;
 use gpui::{
     App, ClickEvent, Context, Div, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Rgba, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
@@ -245,11 +244,48 @@ pub(in crate::ui) fn segmented<V: 'static, T: Copy + PartialEq + 'static>(
         }))
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::ui) struct StepAvailability {
+    pub(in crate::ui) decrease: bool,
+    pub(in crate::ui) increase: bool,
+}
+
+impl StepAvailability {
+    pub(in crate::ui) fn between<T: PartialOrd>(value: T, min: T, max: T) -> Self {
+        Self {
+            decrease: value > min,
+            increase: value < max,
+        }
+    }
+
+    fn button(
+        self,
+        id: impl Into<ElementId>,
+        increment: bool,
+        t: ThemeTokens,
+        click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> gpui::AnyElement {
+        let (icon, enabled) = if increment {
+            (Icon::Plus, self.increase)
+        } else {
+            (Icon::Minus, self.decrease)
+        };
+        Button::compact_icon(id, icon, t)
+            .rounded_none()
+            .when(increment, |b| b.border_l_1().border_color(t.line))
+            .when(!increment, |b| b.border_r_1().border_color(t.line))
+            .disabled(!enabled)
+            .stop_mouse_down(MouseButton::Left)
+            .on_click_in_row(click)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::ui) fn stepper_box(
     dec_id: impl Into<ElementId>,
     inc_id: impl Into<ElementId>,
     display: impl Into<SharedString>,
+    steps: StepAvailability,
     bg: Rgba,
     t: ThemeTokens,
     cx: &App,
@@ -257,21 +293,6 @@ pub(in crate::ui) fn stepper_box(
     on_inc: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
     let mono_font = ThemeFonts::of(cx).mono;
-    let step_btn = |btn_id: ElementId, glyph: Icon, right_border: bool| {
-        div()
-            .id(btn_id)
-            .size(t.control_h_sm)
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .when(right_border, |d| d.border_r_1().border_color(t.line))
-            .when(!right_border, |d| d.border_l_1().border_color(t.line))
-            .hover(|s| s.bg(t.hover))
-            .child(icon(glyph, IconSize::Sm, t.text_dim, t))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-    };
     div()
         .flex_none()
         .flex()
@@ -281,7 +302,7 @@ pub(in crate::ui) fn stepper_box(
         .border_1()
         .border_color(t.line_strong)
         .bg(bg)
-        .child(step_btn(dec_id.into(), Icon::Minus, true).on_click(on_dec))
+        .child(steps.button(dec_id, false, t, on_dec))
         .child(
             div()
                 .min_w(px(56.))
@@ -295,13 +316,14 @@ pub(in crate::ui) fn stepper_box(
                 .whitespace_nowrap()
                 .child(display.into()),
         )
-        .child(step_btn(inc_id.into(), Icon::Plus, false).on_click(on_inc))
+        .child(steps.button(inc_id, true, t, on_inc))
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(in crate::ui) fn stepper_for(
     id: &'static str,
     display: impl Into<SharedString>,
+    steps: StepAvailability,
     can_reset: bool,
     loc: UiLocale,
     t: ThemeTokens,
@@ -338,6 +360,7 @@ pub(in crate::ui) fn stepper_for(
             (id, 0usize),
             (id, 1usize),
             display,
+            steps,
             t.window_bg,
             t,
             cx,
@@ -351,7 +374,7 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    use super::{check_request, toggle};
+    use super::{StepAvailability, check_request, toggle};
     use crate::theme::ThemeTokens;
     use gpui::{CursorStyle, InteractiveElement, Styled, div};
 
@@ -370,6 +393,22 @@ mod tests {
         assert_eq!(activate(Some("Submitting…".into()), true), None);
         assert_eq!(activate(None, true), Some(true));
         assert_eq!(activate(None, true), Some(false));
+    }
+
+    #[test]
+    fn bounded_steppers_attach_only_handlers_that_can_change_the_value() {
+        let t = ThemeTokens::default();
+        for (current, dec, inc) in [(0, false, true), (50, true, true), (100, true, false)] {
+            let steps = StepAvailability::between(current, 0, 100);
+            for (increment, enabled) in [(false, dec), (true, inc)] {
+                let listener = Rc::new(Cell::new(0));
+                let calls = listener.clone();
+                let _button = steps.button("step", increment, t, move |_, _, _| {
+                    calls.set(calls.get() + 1)
+                });
+                assert_eq!(Rc::strong_count(&listener), 1 + usize::from(enabled));
+            }
+        }
     }
 
     #[test]

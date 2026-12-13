@@ -85,33 +85,36 @@ pub(super) fn read_recent(
         if key.is_empty() || key.len() > MAX_RECORD_KEY {
             return RowStatus::Corrupt;
         }
-        if !uri.may_share_identity() || out.len() >= MAX_RECENT || out.contains(&uri) {
+        if !uri.may_share_identity() {
             return RowStatus::NeedsRewrite;
         }
+        // Validate the whole public row before deduplication or truncation can
+        // authorize a rewrite. A rejected row must not change the first row.
+        if extra.is_some_and(|tail| !valid_extra_tail(tail)) {
+            return RowStatus::Corrupt;
+        }
         let mut needs_rewrite = !canonical_hex_matches(raw_uri, &key);
-        if let Some(tail) = extra {
-            if !valid_extra_tail(tail) {
-                return RowStatus::Corrupt;
+        let title = match opt_title.map(str::trim) {
+            None => None,
+            Some("") if extra.is_some() => None,
+            Some(raw_title) => {
+                let Some(decoded) = decode_hex_utf8(raw_title, MAX_RECENT_TITLE_BYTES)
+                    .and_then(|s| sanitize_recent_title(&s))
+                else {
+                    return RowStatus::Corrupt;
+                };
+                needs_rewrite |= !canonical_hex_matches(raw_title, &decoded);
+                Some(decoded)
             }
+        };
+        if out.len() >= MAX_RECENT || out.contains(&uri) {
+            return RowStatus::NeedsRewrite;
+        }
+        if let Some(tail) = extra {
             extras.insert(key.clone(), tail.to_owned());
         }
-        if let Some(raw_title) = opt_title {
-            let raw_title = raw_title.trim();
-            if raw_title.is_empty() {
-                // An empty title slot is valid as a placeholder before future extra columns.
-                if extra.is_none() {
-                    return RowStatus::Corrupt;
-                }
-            } else if let Some(decoded) = decode_hex_utf8(raw_title, MAX_RECENT_TITLE_BYTES)
-                .and_then(|s| sanitize_recent_title(&s))
-            {
-                if !canonical_hex_matches(raw_title, &decoded) {
-                    needs_rewrite = true;
-                }
-                titles.entry(key).or_insert(decoded);
-            } else {
-                return RowStatus::Corrupt;
-            }
+        if let Some(title) = title {
+            titles.insert(key, title);
         }
         out.push(uri);
         if needs_rewrite {

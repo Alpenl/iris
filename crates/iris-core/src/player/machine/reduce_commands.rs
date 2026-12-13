@@ -9,8 +9,9 @@ use crate::player::model::{AspectMode, Command, PlayerActionError};
 use crate::player::mpv_path;
 use crate::settings::{
     BOOST_MAX_VOLUME, DEFAULT_MAX_VOLUME, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_SHADOW_OFFSET,
-    MAX_SPEED, MAX_SUB_BORDER_SIZE, MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET, MIN_SPEED,
-    MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, sanitize_sub_font, sub_back_color_hex,
+    MAX_AUDIO_DELAY, MAX_SPEED, MAX_SUB_BORDER_SIZE, MAX_SUB_DELAY, MAX_SUB_POS,
+    MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ, MIN_SPEED, MIN_SUB_BORDER_SIZE, MIN_SUB_POS,
+    MIN_SUB_SHADOW_OFFSET, sanitize_sub_font, sub_back_color_hex,
 };
 
 impl PlayerMachine {
@@ -22,10 +23,10 @@ impl PlayerMachine {
         gamma: i64,
     ) -> Vec<MpvOp> {
         let (b, c, s, g) = (
-            brightness.clamp(-100, 100),
-            contrast.clamp(-100, 100),
-            saturation.clamp(-100, 100),
-            gamma.clamp(-100, 100),
+            brightness.clamp(-MAX_VIDEO_EQ, MAX_VIDEO_EQ),
+            contrast.clamp(-MAX_VIDEO_EQ, MAX_VIDEO_EQ),
+            saturation.clamp(-MAX_VIDEO_EQ, MAX_VIDEO_EQ),
+            gamma.clamp(-MAX_VIDEO_EQ, MAX_VIDEO_EQ),
         );
         self.state.eq_brightness = b;
         self.state.eq_contrast = c;
@@ -290,8 +291,8 @@ impl PlayerMachine {
                 if !delta.is_finite() {
                     return Some(Ok(Vec::new()));
                 }
-                let next =
-                    (((self.state.sub_delay + delta) * 100.).round() / 100.).clamp(-60., 60.);
+                let next = (((self.state.sub_delay + delta) * 100.).round() / 100.)
+                    .clamp(-MAX_SUB_DELAY, MAX_SUB_DELAY);
                 self.state.sub_delay = next;
                 Some(Ok(vec![MpvOp::SetPropertyF64Async {
                     name: "sub-delay".into(),
@@ -300,7 +301,7 @@ impl PlayerMachine {
             }
             Command::SetSubDelay(d) => {
                 let next = if d.is_finite() {
-                    ((d * 100.).round() / 100.).clamp(-60., 60.)
+                    ((d * 100.).round() / 100.).clamp(-MAX_SUB_DELAY, MAX_SUB_DELAY)
                 } else {
                     0.
                 };
@@ -366,8 +367,8 @@ impl PlayerMachine {
                 if !delta.is_finite() {
                     return Some(Ok(Vec::new()));
                 }
-                let next =
-                    (((self.state.audio_delay + delta) * 100.).round() / 100.).clamp(-10., 10.);
+                let next = (((self.state.audio_delay + delta) * 100.).round() / 100.)
+                    .clamp(-MAX_AUDIO_DELAY, MAX_AUDIO_DELAY);
                 self.state.audio_delay = next;
                 Some(Ok(vec![MpvOp::SetPropertyF64Async {
                     name: "audio-delay".into(),
@@ -376,7 +377,7 @@ impl PlayerMachine {
             }
             Command::SetAudioDelay(d) => {
                 let next = if d.is_finite() {
-                    ((d * 100.).round() / 100.).clamp(-10., 10.)
+                    ((d * 100.).round() / 100.).clamp(-MAX_AUDIO_DELAY, MAX_AUDIO_DELAY)
                 } else {
                     0.
                 };

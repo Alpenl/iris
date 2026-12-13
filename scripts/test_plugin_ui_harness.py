@@ -93,6 +93,7 @@ def _make_snapshot(**overrides) -> dict:
             "toolbar_buttons": [],
             "toolbar_overflow_buttons": [],
             "status_total": 0,
+            "status_visible": 0,
             "overlay_nodes": 0,
             "timed_cues": 0,
         },
@@ -610,6 +611,15 @@ class ValidateUiSnapshotTests(unittest.TestCase):
             bad = _toolbar_snapshot("xlarge", 17/12, 1440, 2)
             bad[field] = value
             self.assertIn(field, str(harness.validate_ui_snapshot(bad)))
+
+    def test_status_slot_count_tracks_visibility_separately_from_registered_badges(self):
+        snapshot = _make_snapshot(plugins={"status_total": 1, "status_visible": 0})
+        self.assertEqual(harness.validate_ui_snapshot(snapshot), [])
+        snapshot["plugins"]["status_visible"] = 2
+        self.assertIn("status_visible=2 exceeds status_total", str(harness.validate_ui_snapshot(snapshot)))
+        snapshot["plugins"]["status_visible"] = 1
+        snapshot["dock_visible"] = False
+        self.assertIn("status_visible must be zero", str(harness.validate_ui_snapshot(snapshot)))
 
     def test_toolbar_probes_are_distinct_from_the_model_and_scoped_to_the_plugin(self):
         snapshot = _toolbar_snapshot("xlarge", 17/12, 1440, 2)
@@ -1292,6 +1302,7 @@ while True:
                     ],
                     "toolbar_overflow_buttons": [],
                     "status_total": 1 if state["watch_stats"] else 0,
+                    "status_visible": 1 if toolbar_active and dock_w >= 760 else 0,
                     "overlay_nodes": state["overlay_nodes"],
                     "timed_cues": state["timed_cues"],
                 }},

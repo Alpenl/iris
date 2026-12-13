@@ -102,6 +102,15 @@ pub fn kind_of(path: &Path) -> Option<Kind> {
     }
 }
 
+/// Stream classification uses only the URL path. A playlist title, query
+/// string or fragment can contain unrelated file names.
+pub fn stream_kind(url: &url::Url) -> Kind {
+    url.path_segments()
+        .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
+        .and_then(|segment| kind_of(Path::new(segment)))
+        .unwrap_or(Kind::Video)
+}
+
 fn meta_size_and_mtime(meta: Option<std::fs::Metadata>) -> (u64, u64) {
     meta.map_or((0, 0), |m| {
         let secs = m

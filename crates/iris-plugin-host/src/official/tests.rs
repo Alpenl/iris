@@ -315,16 +315,16 @@ fn expanded_official_upgrade_surfaces_review_and_upgrades_in_place() {
     );
 
     // Explicit approval upgrades in-place preserving installation_id and pruning old object.
-    let (installed_v2, superseded) = upgrade
+    let installed_v2 = upgrade
         .review
         .approve_with_cleanup(
             &mut i2,
             BTreeSet::from([Capability::UiOverlay, Capability::Notifications]),
             true,
+            |_| panic!("unexpected purge"),
         )
         .unwrap();
     assert_eq!(installed_v2.installation_id, installed_v1.installation_id);
-    assert!(superseded.is_empty());
     assert!(!v1_obj.exists());
 
     let scan3 = b2.scan(i2, &fixture.setup, &CancelToken::new()).unwrap();

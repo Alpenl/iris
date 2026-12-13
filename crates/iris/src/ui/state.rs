@@ -370,7 +370,7 @@ pub(super) struct OverlayState {
     pub(super) shortcut_conflict: Option<ShortcutConflictInfo>,
     pub(super) pending_confirm: Option<(String, Instant)>,
     pub(super) file_association_status: Option<FileAssociationStatus>,
-    pub(super) backup_include_bookmarks: bool,
+    pub(super) backup_selection: iris_core::backup::BackupSelection,
 }
 
 impl Default for OverlayState {
@@ -407,7 +407,7 @@ impl Default for OverlayState {
             shortcut_conflict: None,
             pending_confirm: None,
             file_association_status: None,
-            backup_include_bookmarks: false,
+            backup_selection: Default::default(),
         }
     }
 }

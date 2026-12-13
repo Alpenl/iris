@@ -553,7 +553,7 @@ fn plugin_modal_async_submit_retains_inputs_until_close_or_cancel() {
     );
 
     // Validation error (Toast or re-sent same-id OpenModal): user's inputs stay intact!
-    modal_state.clear_submitting_for("demo.src");
+    modal_state.fail_submission_for("demo.src", None);
     assert!(!buf.sync_plugin_modal(Some(("demo.src", &modal))));
     assert_eq!(
         buf.form_fields["modal:demo.src:demo-auth:url"].text(),
@@ -644,8 +644,9 @@ fn plugin_modal_feedback_clears_inline_error_on_non_text_edit() {
             )
             .is_some()
     );
-    modal_state.set_error("验证失败");
-    modal_state.clear_feedback();
+    assert!(modal_state.fail_submission_for("demo.src", Some("验证失败")));
+    assert!(modal_state.error().is_some());
+    modal_state.on_edit();
     assert!(!modal_state.is_submitting("demo.src", "demo-auth"));
     assert!(modal_state.error().is_none());
 }
@@ -816,9 +817,9 @@ fn stacked_consent_sheets_and_modal_error_clear_do_not_clobber_active_state() {
             )
             .is_some()
     );
-    assert!(!modal_state.clear_submitting_for("other.plugin"));
+    assert!(!modal_state.fail_submission_for("other.plugin", None));
     assert!(modal_state.is_submitting("demo.src", "demo-auth"));
-    assert!(modal_state.clear_submitting_for("demo.src"));
+    assert!(modal_state.fail_submission_for("demo.src", None));
     assert!(!modal_state.is_submitting("demo.src", "demo-auth"));
 }
 
@@ -1234,10 +1235,23 @@ fn dock_visibility_and_more_menu_overflow_cover_all_controls_without_gaps_or_dup
     use iris_core::library::Kind;
     use iris_core::settings::{DockStyle, UiSize};
 
-    use super::controls::{DockOverflowControl, DockVisibility, visible_toolbar_count_for_width};
+    use super::controls::{DockOverflowControl, DockSlotOccupancy, DockVisibility};
     use super::plugin_ui::MAX_VISIBLE_STATUS_BADGES;
 
     assert_eq!(MAX_VISIBLE_STATUS_BADGES, 2);
+    let visible_toolbar_count_for_width = |toolbar_buttons, width| {
+        DockVisibility::for_width_with_slots(
+            width,
+            Kind::Video,
+            DockStyle::Standard,
+            DockSlotOccupancy {
+                toolbar_buttons,
+                ..DockSlotOccupancy::WORST_CASE
+            },
+        )
+        .toolbar_inline
+        .unwrap_or_default()
+    };
     assert_eq!(visible_toolbar_count_for_width(0, 1760.), 0);
     assert_eq!(visible_toolbar_count_for_width(3, 1440.), 3);
     for (width, expected) in [(960., 2), (1120., 4), (1440., 8), (1760., 12)] {
@@ -1265,6 +1279,7 @@ fn dock_visibility_and_more_menu_overflow_cover_all_controls_without_gaps_or_dup
         DockOverflowControl::Favorite,
         DockOverflowControl::MediaInfo,
         DockOverflowControl::PluginToolbar,
+        DockOverflowControl::PluginStatus,
     ];
     let expected_audio = [
         DockOverflowControl::AudioTrack,
@@ -1275,6 +1290,7 @@ fn dock_visibility_and_more_menu_overflow_cover_all_controls_without_gaps_or_dup
         DockOverflowControl::Favorite,
         DockOverflowControl::MediaInfo,
         DockOverflowControl::PluginToolbar,
+        DockOverflowControl::PluginStatus,
     ];
     let expected_photo = [
         DockOverflowControl::PhotoZoom,
@@ -1286,6 +1302,7 @@ fn dock_visibility_and_more_menu_overflow_cover_all_controls_without_gaps_or_dup
         DockOverflowControl::Favorite,
         DockOverflowControl::MediaInfo,
         DockOverflowControl::PluginToolbar,
+        DockOverflowControl::PluginStatus,
     ];
 
     for width in [480.0_f32, 600.0, 960.0, 1440.0] {
@@ -1512,7 +1529,7 @@ fn dock_visibility_scaling_floating_status_and_filmstrip_window_bounds() {
         let floating =
             DockVisibility::for_scaled_width(FLOATING_DOCK_MAX_W, 1.0, kind, DockStyle::Floating);
         assert!(
-            floating.show_plugin_status,
+            floating.status_inline.is_some(),
             "Floating dock at FLOATING_DOCK_MAX_W should show UiStatus for {kind:?}"
         );
         assert!(
@@ -1724,7 +1741,7 @@ fn dock_slot_reclamation_popover_clamping_and_sidebar_nav_firewall_hold_under_sc
     );
     let narrow_with_two_tb =
         DockVisibility::for_width_with_slots(536.0, Kind::Video, DockStyle::Standard, two_tb_slots);
-    assert!(!narrow_with_two_tb.show_plugin_toolbar);
+    assert!(narrow_with_two_tb.toolbar_inline.is_none());
 
     let vis_reclaimed = DockVisibility::for_scaled_width_with_slots(
         744.0,
@@ -1737,10 +1754,10 @@ fn dock_slot_reclamation_popover_clamping_and_sidebar_nav_firewall_hold_under_sc
     assert!(vis_reclaimed.show_speed);
     assert!(vis_reclaimed.show_audio_track);
     assert!(vis_reclaimed.show_subtitles);
-    assert!(!vis_reclaimed.show_plugin_toolbar);
+    assert!(vis_reclaimed.toolbar_inline.is_none());
     let visible = vis_reclaimed.visible_secondary_controls(Kind::Video);
     let overflow = vis_reclaimed.overflow_controls(Kind::Video);
-    assert_eq!(visible.len() + overflow.len(), 9);
+    assert_eq!(visible.len() + overflow.len(), 10);
     for ctrl in &visible {
         assert!(!overflow.contains(ctrl));
     }

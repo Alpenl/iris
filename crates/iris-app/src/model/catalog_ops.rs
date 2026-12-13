@@ -23,11 +23,21 @@ use crate::playback::{NowPlayingSnapshot, SessionPort, SlideshowState};
 use crate::plugins::PluginBatchOutcome;
 use crate::workbench::WorkbenchDomainChanges;
 
+/// A surface rejection changes the renderer of an existing photograph.
+/// Only a user selection can change history, stream ownership or the album.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalOpenIntent {
+    Select,
+    PhotoFallback,
+}
+
 /// Outcome of committing an asynchronous local, multi-queue, or direct remote media open.
 #[derive(Debug)]
 pub enum MediaOpenCommit {
     /// Stale `generation` fenced out by a newer load or cancellation; ignore silently.
     StaleGeneration,
+    /// The current native photo now uses mpv with the same identity and view.
+    PhotoRecovered,
     /// Media opened and catalog/plugin state synchronized (`queued_count` set for multi-queue opens).
     Opened {
         queued_count: Option<usize>,
@@ -823,10 +833,21 @@ impl AppModel<Session> {
         &mut self,
         generation: u64,
         prepared: Result<Prepared>,
+        intent: LocalOpenIntent,
         now: Instant,
     ) -> MediaOpenCommit {
         if !self.playback.accept_prepared_load(generation) {
             return MediaOpenCommit::StaleGeneration;
+        }
+        if intent == LocalOpenIntent::PhotoFallback {
+            let session = self.playback.session_mut();
+            if !session.is_native_photo() {
+                return MediaOpenCommit::StaleGeneration;
+            }
+            return match prepared.and_then(|item| session.switch_photo_backend(item)) {
+                Ok(()) => MediaOpenCommit::PhotoRecovered,
+                Err(error) => self.failed_local_open(error, false, now),
+            };
         }
         let result = prepared.and_then(|prepared| {
             let resume = self

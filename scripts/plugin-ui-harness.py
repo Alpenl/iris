@@ -151,6 +151,7 @@ REQUIRED_PLUGIN_KEYS: tuple[str, ...] = (
     "toolbar_total",
     "toolbar_visible",
     "status_total",
+    "status_visible",
     "overlay_nodes",
     "timed_cues",
 )
@@ -917,6 +918,12 @@ def validate_ui_snapshot(
             and _is_non_negative_int(plugins.get("toolbar_total"))
         ):
             errors.extend(_validate_toolbar(snapshot, bounds_tolerance))
+        if _is_non_negative_int(plugins.get("status_visible")):
+            visible = plugins["status_visible"]
+            if _is_non_negative_int(plugins.get("status_total")) and visible > plugins["status_total"]:
+                errors.append(f"plugins.status_visible={visible} exceeds status_total")
+            if visible and snapshot["dock_visible"] is not True:
+                errors.append("plugins.status_visible must be zero with a hidden dock")
         if (
             min_status_total is not None
             and _is_non_negative_int(plugins.get("status_total"))
@@ -1339,17 +1346,8 @@ def verify_visual_recovery(
 # ---------------------------------------------------------------------------
 
 
-def normalized_media_path(path: str | os.PathLike[str]) -> str:
-    """Normalize a media file path for cross-platform comparison with mpv ``path``."""
-    text = os.path.normcase(os.path.normpath(os.fspath(path)))
-    if sys.platform == "darwin" and os.path.isabs(text):
-        return os.path.realpath(text)
-    if os.name == "nt":
-        if text.startswith("\\\\?\\unc\\"):
-            text = "\\\\" + text[8:]
-        elif text.startswith("\\\\?\\"):
-            text = text[4:]
-    return text
+_frames = runpy.run_path(str(SCRIPT_DIR / "photo_frames.py"))
+normalized_media_path = _frames["normalized_media_path"]
 
 
 def read_plugin_manifest(artifact: Path) -> dict[str, Any]:
@@ -1695,20 +1693,7 @@ class IrisHarnessSession:
 
     def media_is_ready(self, media_path: Path) -> bool:
         """Match the committed image or video, never a previous decoder's cached path."""
-        self.send("interaction")
-        prefix = "[iris/control] interaction "
-        state = json.loads(self.wait_for(prefix)[1][len(prefix):])
-        if not state["media_ready"]:
-            return False
-        if state["photo_native"]:
-            if state["photo_upgrading"] or state["privacy"]:
-                return False
-            self.send(f"photo-path-matches {media_path.resolve()}")
-            prefix = "[iris/control] photo-path-matches "
-            return self.wait_for(prefix)[1] == prefix + "true"
-        current = self.get_prop("path")
-        return (current is not None and normalized_media_path(current) == normalized_media_path(media_path)
-                and self.get_prop("video-params/w") is not None)
+        return _frames["media_matches"](self, media_path, _frames["interaction"](self))
 
     def open_and_wait(self, media_path: Path, timeout: float | None = None) -> float:
         deadline = time.perf_counter() + (self.timeout if timeout is None else timeout)

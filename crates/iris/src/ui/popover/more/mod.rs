@@ -30,7 +30,9 @@ use super::super::kit::list_row::{select_row, with_kb_focus_ring};
 use super::super::kit::modal::menu_row;
 use super::super::kit::{badge_pill, ellipsis_text, hbetween, hstack, icon, vstack};
 use super::super::views::model_listener;
-use super::{PopoverAction, PopoverModel, RenderScrollNode, ScrollNode, popover_header};
+use super::{
+    PluginStatusRow, PopoverAction, PopoverModel, RenderScrollNode, ScrollNode, popover_header,
+};
 use crate::assets::Icon;
 use crate::theme::ThemeTokens;
 use sections::{
@@ -49,6 +51,7 @@ pub(super) struct MoreActionRow {
 pub(super) enum MoreStatic {
     OverflowHeader,
     OverflowDivider,
+    ReadOnlyStatus(PluginStatusRow),
     VideoAspectAndDeinterlace,
     Transparency,
     SlideshowHeader,
@@ -63,6 +66,7 @@ pub(super) enum MoreAction {
         volume: f64,
     },
     Action(MoreActionRow),
+    Status(PluginStatusRow),
     Chapter {
         index: usize,
         time: f64,
@@ -122,6 +126,7 @@ pub(super) fn compute_more_layout(m: &WindowShell, window: &Window) -> MoreLayou
     let has_overflow_rows = overflow.iter().any(|ctrl| match ctrl {
         DockOverflowControl::StreamVariant => has_stream_variant,
         DockOverflowControl::PluginToolbar => has_plugin_toolbar,
+        DockOverflowControl::PluginStatus => !m.visible_status_badges().is_empty(),
         DockOverflowControl::PhotoFilmstrip => m.photo_filmstrip_available(),
         _ => true,
     });
@@ -622,6 +627,9 @@ pub(super) fn render_more_popover(
                 .text_color(t.text_dim)
                 .child(loc.pick("折叠控制项", "Overflow Controls"))
                 .into_any_element(),
+            RenderScrollNode::Static(MoreStatic::ReadOnlyStatus(row)) => {
+                row.render(model, None, t, cx)
+            }
             RenderScrollNode::Static(MoreStatic::OverflowDivider) => div()
                 .w_full()
                 .h(px(1.))
@@ -765,6 +773,9 @@ pub(super) fn render_more_popover(
             RenderScrollNode::Action(item) => {
                 let action = item.action;
                 match item.row {
+                    MoreAction::Status(row) => {
+                        row.render(model, Some((action, item.kb_focused)), t, cx)
+                    }
                     MoreAction::OverflowVolume { muted, volume } => render_overflow_volume_row(
                         model,
                         muted,
