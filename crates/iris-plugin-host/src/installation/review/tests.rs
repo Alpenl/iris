@@ -131,8 +131,8 @@ fn review_rejects_missing_and_incompatible_api_version_while_preserving_prior_ma
         )
         .unwrap();
     let prior = installer
-        .read_prior_manifest(&installed)
-        .expect("read_prior_manifest must still succeed without api_version");
+        .read_manifest(&installed)
+        .expect("read_manifest must still succeed without api_version");
     assert_eq!(prior.api_version, None);
 
     std::fs::remove_dir_all(root).unwrap();

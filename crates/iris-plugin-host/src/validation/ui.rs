@@ -1,6 +1,8 @@
 use super::{finite, identifier, single_line, text};
 use iris_api::v2::ErrorCode;
-use iris_api::{ButtonSpec, Color, OverlayNode, SidebarSection, UiThemeSpec, Widget};
+use iris_api::{
+    ButtonSpec, Color, FieldCondition, OverlayNode, SidebarSection, UiThemeSpec, Widget,
+};
 use std::collections::BTreeSet;
 
 const MAX_THEME_ICONS: usize = 128;
@@ -455,9 +457,6 @@ pub(crate) fn theme(value: &UiThemeSpec) -> Result<(), ErrorCode> {
         finite(metric.into(), 0., 512.)?;
     }
     if let Some(shell) = &value.shell {
-        if let Some(width) = shell.sidebar_width {
-            finite(width.into(), 0., 1024.)?;
-        }
         if let Some(max_w) = shell.floating_dock_max_width {
             finite(max_w.into(), 0., 4096.)?;
         }
@@ -475,9 +474,28 @@ pub(crate) fn theme(value: &UiThemeSpec) -> Result<(), ErrorCode> {
     Ok(())
 }
 
-fn validate_opt_color(color: Option<&Color>) -> Result<(), ErrorCode> {
-    if let Some(Color::Hex(hex)) = color {
-        text(hex, 4096)?;
+pub(super) fn validate_opt_color(color: Option<&Color>) -> Result<(), ErrorCode> {
+    if let Some(Color::Hex(hex)) = color
+        && !iris_api::is_valid_hex_color(hex)
+    {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    Ok(())
+}
+
+fn validate_field_condition(cond: Option<&FieldCondition>) -> Result<(), ErrorCode> {
+    let Some(cond) = cond else {
+        return Ok(());
+    };
+    identifier(&cond.field)?;
+    if cond.equals_any.is_empty() {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    if cond.equals_any.len() > 32 {
+        return Err(ErrorCode::QuotaExceeded);
+    }
+    for value in &cond.equals_any {
+        text(value, 1024)?;
     }
     Ok(())
 }
@@ -533,12 +551,14 @@ fn validate_widgets_recursive<'a>(
                 color,
                 size,
                 bold: _,
+                visible_when,
             } => {
                 text(label_text, 4096)?;
                 validate_opt_color(color.as_ref())?;
                 if let Some(size) = size {
                     finite(f64::from(*size), 8., 64.)?;
                 }
+                validate_field_condition(visible_when.as_ref())?;
             }
             Widget::Stat {
                 label,
@@ -626,6 +646,7 @@ fn validate_widgets_recursive<'a>(
                 placeholder,
                 secret: _,
                 action_id,
+                visible_when,
             } => {
                 identifier(id)?;
                 if !ids.insert(id.as_str()) {
@@ -639,12 +660,14 @@ fn validate_widgets_recursive<'a>(
                 if let Some(action_id) = action_id {
                     identifier(action_id)?;
                 }
+                validate_field_condition(visible_when.as_ref())?;
             }
             Widget::Toggle {
                 id,
                 label,
                 checked: _,
                 action_id,
+                visible_when,
             } => {
                 identifier(id)?;
                 if !ids.insert(id.as_str()) {
@@ -654,6 +677,7 @@ fn validate_widgets_recursive<'a>(
                 if let Some(action_id) = action_id {
                     identifier(action_id)?;
                 }
+                validate_field_condition(visible_when.as_ref())?;
             }
             Widget::Select {
                 id,
@@ -661,6 +685,7 @@ fn validate_widgets_recursive<'a>(
                 selected,
                 options,
                 action_id,
+                visible_when,
             } => {
                 identifier(id)?;
                 if !ids.insert(id.as_str()) {
@@ -685,6 +710,7 @@ fn validate_widgets_recursive<'a>(
                 if !keys.contains(selected.as_str()) {
                     return Err(ErrorCode::InvalidArgument);
                 }
+                validate_field_condition(visible_when.as_ref())?;
             }
             Widget::ListItem {
                 id,
@@ -759,11 +785,17 @@ fn validate_widgets_recursive<'a>(
                 children,
                 gap,
                 wrap: _,
+                visible_when,
             }
-            | Widget::Column { children, gap } => {
+            | Widget::Column {
+                children,
+                gap,
+                visible_when,
+            } => {
                 if let Some(gap) = gap {
                     finite(f64::from(*gap), 0., 64.)?;
                 }
+                validate_field_condition(visible_when.as_ref())?;
                 validate_widgets_recursive(children, depth + 1, ids, count)?;
             }
             Widget::Card {
@@ -772,12 +804,14 @@ fn validate_widgets_recursive<'a>(
                 bg,
                 border,
                 accent: _,
+                visible_when,
             } => {
                 if let Some(title) = title {
                     text(title, 256)?;
                 }
                 validate_opt_color(bg.as_ref())?;
                 validate_opt_color(border.as_ref())?;
+                validate_field_condition(visible_when.as_ref())?;
                 validate_widgets_recursive(children, depth + 1, ids, count)?;
             }
             Widget::Badge {
@@ -1232,6 +1266,7 @@ mod tests {
             children: vec![child],
             gap: Some(4.0),
             wrap: false,
+            visible_when: None,
         };
         // 4 nested containers -> depth 4 leaf -> OK.
         let depth_four = wrap_row(wrap_row(wrap_row(wrap_row(leaf.clone()))));

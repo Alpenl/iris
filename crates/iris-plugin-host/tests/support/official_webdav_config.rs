@@ -13,7 +13,7 @@ fn poll(session: &mut WindowSession) -> PollReport {
     }
     for notice in &report.notices {
         assert!(
-            !matches!(notice, Notice::Error { .. }),
+            !matches!(notice, Notice::Error { .. } | Notice::SourceError { .. }),
             "unexpected host error"
         );
     }
@@ -72,13 +72,14 @@ fn official_webdav_long_named_connection_can_be_saved_and_edited() {
         ("endpoint".into(), "https://nas.example/dav/".into()),
         ("auth".into(), "basic".into()),
         ("username".into(), "test".into()),
-        ("secret".into(), "password".into()),
+        ("password".into(), "password".into()),
     ]);
     let sent = session.send_to(
         "iris.webdav",
         HostEvent::ModalSubmit {
             id,
             values: values.clone(),
+            action: None,
         },
     );
     assert!(sent.notices.is_empty());
@@ -115,12 +116,13 @@ fn official_webdav_long_named_connection_can_be_saved_and_edited() {
         modal_id.is_some()
     });
     values.insert("name".into(), "Renamed connection".into());
-    values.insert("secret".into(), String::new());
+    values.insert("password".into(), String::new());
     let sent = session.send_to(
         "iris.webdav",
         HostEvent::ModalSubmit {
             id: modal_id.unwrap(),
             values,
+            action: None,
         },
     );
     assert!(sent.notices.is_empty());

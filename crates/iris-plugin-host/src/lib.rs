@@ -46,7 +46,7 @@ pub use github::{
 };
 pub use hub::{
     Binding, Commands, Notice, OriginSummary, PluginInfo, PluginStatus, ResolvedTimelineMeta,
-    ReviewSummary, SourceSnapshot,
+    ReviewSummary, SourceError, SourceSnapshot,
 };
 pub use installation::{ArchivedIdentity, Installed};
 pub use network::consent::SavedOrigin;

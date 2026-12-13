@@ -200,7 +200,7 @@ fn make_hub_in(
     include_bundled: bool,
 ) -> Result<Hub, ErrorCode> {
     let (installer, bootstrap) = if include_bundled {
-        let bootstrap = super::official::Bootstrap::embedded(root.clone())?;
+        let bootstrap = super::official::Bootstrap::embedded()?;
         let installer =
             Installer::with_bundled(packages, resources.ledger.clone(), bootstrap.pins());
         (installer, Some(bootstrap))

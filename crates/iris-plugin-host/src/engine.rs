@@ -435,9 +435,7 @@ mod tests {
         use std::time::Instant;
 
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let pins = crate::official::Bootstrap::embedded(std::path::PathBuf::new())
-            .unwrap()
-            .pins();
+        let pins = crate::official::Bootstrap::embedded().unwrap().pins();
         let cases: Vec<(&str, Vec<u8>, bool)> = vec![
             (
                 "iris.guides",

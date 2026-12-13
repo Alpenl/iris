@@ -149,12 +149,9 @@ impl RegistryEntry {
     }
 
     /// Evaluates compatibility between this entry's declared `api_version` (if any) and the host's
-    /// plugin interface version. Returns `Compatible` when `api_version` is omitted.
+    /// plugin interface version.
     pub fn api_compatibility(&self) -> iris_api::ApiCompatibility {
-        match self.api_version.as_deref() {
-            None => iris_api::ApiCompatibility::Compatible,
-            Some(ver) => iris_api::check_api_compatibility(Some(ver), iris_api::PLUGIN_API_VERSION),
-        }
+        iris_api::check_api_compatibility(self.api_version.as_deref(), iris_api::PLUGIN_API_VERSION)
     }
 
     /// Extracts the normalized GitHub repository owner from `github_spec`.
@@ -532,12 +529,10 @@ mod tests {
                 .count(),
             4
         );
-        assert!(reg.entries.iter().all(|e| e.api_version.is_none()));
-        assert!(
-            reg.entries
-                .iter()
-                .all(|e| e.api_compatibility().is_compatible())
-        );
+        assert!(reg.entries.iter().all(|e| {
+            e.api_compatibility()
+                == iris_api::check_api_compatibility(e.api_version.as_deref(), PLUGIN_API_VERSION)
+        }));
         assert!(
             reg.entries
                 .iter()
@@ -557,20 +552,27 @@ mod tests {
 
     #[test]
     fn parse_registry_keeps_any_github_owner_and_checks_api_version() {
-        let mixed = br#"{
-            "schema_version": 1,
-            "entries": [
-                {"id":"third.party","name":"Third","summary":"Third-party repo","kind":"tool","github_spec":"Alpenl/iris-plugin-third"},
-                {"id":"community.ok","name":"OK","summary":"Org plugin","kind":"tool","github_spec":"IRIS-PLUGINS/iris-plugin-ok","api_version":"0.0.1","min_iris_version":"2.10.0"},
-                {"id":"community.future","name":"Future","summary":"New API","kind":"tool","github_spec":"iris-plugins/iris-plugin-future","api_version":"9.0.0","min_iris_version":"2.0.0"}
-            ]
-        }"#;
+        let mixed = format!(
+            r#"{{
+                "schema_version": 1,
+                "entries": [
+                    {{"id":"third.party","name":"Third","summary":"Third-party repo","kind":"tool","github_spec":"Alpenl/iris-plugin-third"}},
+                    {{"id":"community.ok","name":"OK","summary":"Org plugin","kind":"tool","github_spec":"IRIS-PLUGINS/iris-plugin-ok","api_version":"{PLUGIN_API_VERSION}","min_iris_version":"2.10.0"}},
+                    {{"id":"community.old","name":"Old","summary":"Old API","kind":"tool","github_spec":"iris-plugins/iris-plugin-old","api_version":"0.0.1","min_iris_version":"2.0.0"}},
+                    {{"id":"community.future","name":"Future","summary":"New API","kind":"tool","github_spec":"iris-plugins/iris-plugin-future","api_version":"9.0.0","min_iris_version":"2.0.0"}}
+                ]
+            }}"#
+        );
         // Listing is curated by reviewing `registry.json` itself; a directory install goes
         // through the same digest check and permission review as a manual `owner/repo` one.
-        let reg = parse_registry_json(mixed).expect("entries from any owner are listed");
-        assert_eq!(reg.entries.len(), 3);
+        let reg = parse_registry_json(mixed.as_bytes()).expect("entries from any owner are listed");
+        assert_eq!(reg.entries.len(), 4);
         assert_eq!(reg.entries[0].id, "third.party");
         assert_eq!(reg.entries[0].github_owner().as_deref(), Some("Alpenl"));
+        assert_eq!(
+            reg.entries[0].api_compatibility(),
+            ApiCompatibility::MissingApiVersion
+        );
         // Either gate can reject a directory entry even when the other is satisfied.
         assert_eq!(reg.entries[1].id, "community.ok");
         assert!(!reg.entries[1].is_compatible_with_host("2.9.0"));
@@ -579,10 +581,18 @@ mod tests {
             reg.entries[1].api_compatibility(),
             ApiCompatibility::Compatible
         );
-        assert_eq!(reg.entries[2].id, "community.future");
-        assert!(reg.entries[2].is_compatible_with_host("2.9.0"));
+        assert_eq!(reg.entries[2].id, "community.old");
         assert_eq!(
             reg.entries[2].api_compatibility(),
+            ApiCompatibility::PluginTooOld {
+                plugin: ApiVersion::parse("0.0.1").unwrap(),
+                host: ApiVersion::parse(PLUGIN_API_VERSION).unwrap(),
+            }
+        );
+        assert_eq!(reg.entries[3].id, "community.future");
+        assert!(reg.entries[3].is_compatible_with_host("2.9.0"));
+        assert_eq!(
+            reg.entries[3].api_compatibility(),
             ApiCompatibility::HostTooOld {
                 plugin: ApiVersion::parse("9.0.0").unwrap(),
                 host: ApiVersion::parse(PLUGIN_API_VERSION).unwrap(),

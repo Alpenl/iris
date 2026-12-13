@@ -128,8 +128,14 @@ fn serve(mut stream: TcpStream, seen: &Mutex<Vec<String>>) {
 
 fn check_errors(notices: &[Notice]) {
     for notice in notices {
-        if let Notice::Error { code, message, .. } = notice {
-            panic!("official WebDAV: {code:?} {message:?}");
+        match notice {
+            Notice::Error { code, message, .. } => {
+                panic!("official WebDAV: {code:?} {message:?}");
+            }
+            Notice::SourceError { error, .. } => {
+                panic!("official WebDAV source error: {error:?}");
+            }
+            _ => {}
         }
     }
 }
@@ -223,8 +229,9 @@ fn official_webdav_wasm_requires_host_consent_and_preserves_sources_across_reope
                     ("endpoint".into(), format!("{}/dav/", server.origin)),
                     ("auth".into(), "basic".into()),
                     ("username".into(), "user".into()),
-                    ("secret".into(), "password".into()),
+                    ("password".into(), "password".into()),
                 ]),
+                action: None,
             },
         )
         .notices,

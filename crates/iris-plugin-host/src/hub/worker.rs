@@ -1,6 +1,6 @@
 use super::{
     Binding, Catalog, Commands, Config, Inbox, Notice, PluginInfo, PluginStatus, Shared,
-    SourceSnapshot,
+    SourceError, SourceSnapshot,
     jobs::{Completed, Work},
 };
 use crate::{
@@ -504,6 +504,18 @@ impl Worker {
             if should_wake {
                 let _ = window.inbox.wake.unbounded_send(());
             }
+        }
+    }
+
+    pub(crate) fn source_error(&self, window: Id, plugin: String, request: Id, error: SourceError) {
+        if let Some(window) = self.active_window(window)
+            && let Err(err) = window.inbox.push(Notice::SourceError {
+                plugin,
+                request,
+                error,
+            })
+        {
+            log::warn!("failed to deliver plugin source error notice: {err:?}");
         }
     }
 

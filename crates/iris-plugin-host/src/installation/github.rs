@@ -125,7 +125,7 @@ impl Installer {
         let mut updated_github = prior_gh.as_ref().clone();
         updated_github.release_tag = github.release_tag;
         updated_github.archive_sha256 = github.archive_sha256;
-        let prior_manifest = self.read_prior_manifest(&prior);
+        let prior_manifest = self.read_manifest(&prior);
         if let Some(pm) = &prior_manifest
             && !is_strictly_newer_version(&package.manifest.version, &pm.version)
         {

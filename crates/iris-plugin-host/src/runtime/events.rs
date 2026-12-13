@@ -99,7 +99,17 @@ pub(super) fn filter(
             }
             None
         }
-        HostEvent::ModalSubmit { .. } | HostEvent::ModalCancel { .. } => Some(Capability::UiModal),
+        HostEvent::ModalSubmit { id, action, .. } => {
+            crate::validation::identifier(id)?;
+            if let Some(action_id) = action {
+                crate::validation::identifier(action_id)?;
+            }
+            Some(Capability::UiModal)
+        }
+        HostEvent::ModalCancel { id } => {
+            crate::validation::identifier(id)?;
+            Some(Capability::UiModal)
+        }
         HostEvent::SourceBrowse { source_id, .. }
         | HostEvent::SourceResolve { source_id, .. }
         | HostEvent::SourceEntryAction { source_id, .. } => {
@@ -145,7 +155,6 @@ pub(super) fn global_command(command: &HostCommand) -> bool {
         HostCommand::SetSources { .. }
             | HostCommand::SetSidebar { .. }
             | HostCommand::SetToolbar { .. }
-            | HostCommand::SetStatus { .. }
             | HostCommand::SetStatuses { .. }
             | HostCommand::SetOverlay { .. }
             | HostCommand::SetTheme { .. }

@@ -42,7 +42,7 @@ impl StreamStore {
             iris_core::bounded_json::encode(
                 &serde_json::json!({
                     "event":"init", "protocol":2, "abi":2, "api_version":iris_api::PLUGIN_API_VERSION, "host_version":env!("CARGO_PKG_VERSION"),
-                    "role":"stream", "generation":generation, "capabilities":transports, "features":["stream_read","stream_context_changed"],
+                    "role":"stream", "generation":generation, "capabilities":transports,
                     "snapshot":null
                 }),
                 iris_api::v2::MESSAGE_LIMIT,

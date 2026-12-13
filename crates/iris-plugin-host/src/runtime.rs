@@ -24,10 +24,7 @@ use iris_api::v2::{
     ErrorCode, Generation, HostEvent, Id, LogLevel, Manifest, Role, source::SourceDescriptor,
 };
 use iris_base::rt::CancelToken;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 pub(super) use window::WindowState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,27 +109,7 @@ impl Control {
         setup: Setup,
         cancel: &CancelToken,
     ) -> Result<Self, ErrorCode> {
-        let package = match installer.load(&installed) {
-            Ok(package) => package,
-            Err(ErrorCode::InvalidArgument) => {
-                if let Some(prior) = installer.read_prior_manifest(&installed) {
-                    let compat = prior.check_api_compatibility(iris_api::PLUGIN_API_VERSION);
-                    if let Some(msg) =
-                        crate::format_api_incompatibility(&compat, crate::github::error_locale())
-                    {
-                        setup.resources.diagnostics.record_error(
-                            &installed.plugin_id,
-                            super::diagnostics::DiagnosticSource::HostError,
-                            ErrorCode::Unsupported,
-                            &msg,
-                        );
-                        return Err(ErrorCode::Unsupported);
-                    }
-                }
-                return Err(ErrorCode::InvalidArgument);
-            }
-            Err(err) => return Err(err),
-        };
+        let package = installer.load(&installed)?;
         if cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
         }
@@ -154,7 +131,6 @@ impl Control {
             .wasm()
             .map(|bytes| setup.resources.engine.compile(bytes, cancel))
             .transpose()?;
-        let skipped_keys = package.skipped_keys;
         let manifest = Arc::new(package.manifest);
         let lease = setup.resources.ledger.reserve(
             &installed.installation_id,
@@ -226,24 +202,6 @@ impl Control {
                 role: Role::Control,
                 generation: Generation::default(),
                 capabilities: installed.grants.clone(),
-                features: BTreeSet::from([
-                    "window_scope".into(),
-                    "async_storage".into(),
-                    "ui_shell_v1".into(),
-                    "ui_widgets_v2".into(),
-                    "ui_overlay_v2".into(),
-                    "playback_v2".into(),
-                    "queue_control".into(),
-                    "workspace_events".into(),
-                    "source_v2".into(),
-                    "inline_subtitle_blob".into(),
-                    "clipboard".into(),
-                    "state_list".into(),
-                    "subdomain_cookies".into(),
-                    "settings_command".into(),
-                    "preset_v1".into(),
-                    "playback_modes_v1".into(),
-                ]),
                 snapshot: None,
             };
             actor.send(
@@ -266,15 +224,6 @@ impl Control {
             &installed.plugin_id,
             &format!("插件已加载 v{}", manifest.version),
         );
-        if !skipped_keys.is_empty() {
-            setup.resources.diagnostics.record_warning(
-                &installed.plugin_id,
-                &format!(
-                    "清单中存在未识别的主题或预设扩展字段，已忽略: {}",
-                    skipped_keys.join(", ")
-                ),
-            );
-        }
         Ok(Self {
             control_id: Id(next_id()?),
             installed,
