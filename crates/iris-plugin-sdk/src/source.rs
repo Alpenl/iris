@@ -2,7 +2,7 @@
 //! stream resolution builders for `MediaSource` / `UrlResolver` plugins.
 
 use iris_api::{
-    RemoteResource, SourceEntryKind, StreamVariant,
+    RemoteResource, SourceEntryKind, SourceErrorKind, StreamVariant,
     v2::{
         ErrorCode, HostCommand, Id, WireU64,
         enhance::{Chapter, HeatRange, SkipRange},
@@ -15,6 +15,21 @@ use iris_api::{
         },
     },
 };
+
+/// Constructs a structured [`HostCommand::SourceError`] with recovery metadata.
+pub fn source_error(
+    request_id: Id,
+    message: impl Into<String>,
+    kind: SourceErrorKind,
+    focus_field: Option<String>,
+) -> HostCommand {
+    HostCommand::SourceError {
+        request_id,
+        message: message.into(),
+        kind,
+        focus_field,
+    }
+}
 
 /// Default serialized-JSON entry budget per [`SourcePage`], leaving generous
 /// envelope headroom below the 64 KiB `MESSAGE_LIMIT`.
@@ -473,9 +488,9 @@ impl StreamBuilder {
 
 #[cfg(test)]
 mod tests {
-    use super::{PageBuilder, SourceEntryBuilder, StreamBuilder};
+    use super::{PageBuilder, SourceEntryBuilder, StreamBuilder, source_error};
     use iris_api::{
-        SourceEntryKind,
+        SourceEntryKind, SourceErrorKind,
         v2::{ErrorCode, HostCommand, Id, stream::StreamContext},
     };
 
@@ -585,6 +600,22 @@ mod tests {
                 }),
                 ..
             } if fallback_urls.len() == 1
+        ));
+
+        let err_cmd = source_error(
+            Id(12),
+            "Invalid password",
+            SourceErrorKind::Auth,
+            Some("password".into()),
+        );
+        assert!(matches!(
+            err_cmd,
+            HostCommand::SourceError {
+                request_id: Id(12),
+                kind: SourceErrorKind::Auth,
+                focus_field: Some(ref field),
+                ..
+            } if field == "password"
         ));
     }
 }

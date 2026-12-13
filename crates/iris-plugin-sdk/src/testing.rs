@@ -120,11 +120,10 @@ pub fn init_event(role: Role) -> HostEvent<Value> {
         protocol: iris_api::PROTOCOL_VERSION,
         abi: iris_api::v2::ABI_VERSION,
         api_version: iris_api::PLUGIN_API_VERSION.into(),
-        host_version: "0.0.1".into(),
+        host_version: "0.0.2".into(),
         role,
         generation: Generation::default(),
         capabilities: BTreeSet::new(),
-        features: BTreeSet::new(),
         snapshot: None,
     }
 }

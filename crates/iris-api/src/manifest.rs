@@ -45,5 +45,19 @@ pub struct CommandSpec {
 #[serde(deny_unknown_fields)]
 pub struct SourceProviderSpec {
     pub label: String,
+    /// Optional concise display name for compact surfaces (e.g. `"WebDAV"`), at most 64 bytes.
+    #[serde(default)]
+    pub short_name: Option<String>,
     pub add_command_id: String,
+}
+
+impl SourceProviderSpec {
+    /// Returns the concise display name for compact surfaces, falling back to the trimmed [`Self::label`].
+    pub fn display_short_name(&self) -> &str {
+        self.short_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.label.trim())
+    }
 }

@@ -176,6 +176,20 @@ impl Manifest {
         {
             return Err("invalid settings command");
         }
+        if let Some(provider) = &self.source_provider
+            && (provider.label.trim().is_empty()
+                || provider.label.len() > 256
+                || provider.label.chars().any(char::is_control)
+                || provider.short_name.as_ref().is_some_and(|short| {
+                    short.trim().is_empty()
+                        || short.len() > 64
+                        || short.chars().any(char::is_control)
+                })
+                || !crate::is_valid_id(&provider.add_command_id)
+                || !commands.contains(&provider.add_command_id))
+        {
+            return Err("invalid source provider");
+        }
         if let Some(preset) = &self.preset {
             preset.validate()?;
         }
@@ -221,7 +235,7 @@ mod tests {
     }
 
     #[test]
-    fn declarative_manifest_requires_theme_and_rejects_removed_chrome_field() {
+    fn declarative_manifest_requires_theme_and_rejects_removed_fields() {
         let valid: Manifest = serde_json::from_str(
             r#"{
                 "id": "community.theme",
@@ -231,11 +245,27 @@ mod tests {
                 "abi": 2,
                 "entry": null,
                 "permissions": ["ui_theme"],
-                "theme": { "name": "Theme", "preferred_chrome_style": "floating" }
+                "theme": { "name": "Theme", "mode": "dark" }
             }"#,
         )
         .unwrap();
         assert!(valid.validate().is_ok());
+
+        assert!(
+            serde_json::from_str::<Manifest>(
+                r#"{
+                    "id": "community.theme",
+                    "name": "Theme",
+                    "version": "0.1.0",
+                    "protocol": 2,
+                    "abi": 2,
+                    "entry": null,
+                    "permissions": ["ui_theme"],
+                    "theme": { "name": "Theme", "preferred_chrome_style": "floating" }
+                }"#
+            )
+            .is_err()
+        );
 
         let missing: Manifest = serde_json::from_str(
             r#"{
@@ -264,6 +294,42 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn manifest_validates_source_provider_short_name() {
+        let mut m = sample_manifest();
+        m.commands.push(crate::CommandSpec {
+            id: "add_server".into(),
+            title: "Add Server".into(),
+            subtitle: None,
+            shortcut_hint: None,
+            context_menu: false,
+        });
+        m.source_provider = Some(crate::SourceProviderSpec {
+            label: "WebDAV 远程存储".into(),
+            short_name: Some("WebDAV".into()),
+            add_command_id: "add_server".into(),
+        });
+        assert!(m.validate().is_ok());
+        assert_eq!(
+            m.source_provider.as_ref().unwrap().display_short_name(),
+            "WebDAV"
+        );
+
+        m.source_provider.as_mut().unwrap().short_name = None;
+        assert!(m.validate().is_ok());
+        assert_eq!(
+            m.source_provider.as_ref().unwrap().display_short_name(),
+            "WebDAV 远程存储"
+        );
+
+        m.source_provider.as_mut().unwrap().short_name = Some("   ".into());
+        assert!(m.validate().is_err());
+        m.source_provider.as_mut().unwrap().short_name = Some("a".repeat(65));
+        assert!(m.validate().is_err());
+        m.source_provider.as_mut().unwrap().short_name = Some("bad\nname".into());
+        assert!(m.validate().is_err());
     }
 
     #[test]
@@ -302,9 +368,19 @@ mod tests {
             crate::ApiCompatibility::MissingApiVersion
         );
 
-        m.api_version = Some("0.0.1".into());
+        m.api_version = Some("0.0.2".into());
         assert!(m.validate().is_ok());
-        assert!(m.check_api_compatibility("0.0.1").is_compatible());
+        assert!(m.check_api_compatibility("0.0.2").is_compatible());
+        assert!(matches!(
+            m.check_api_compatibility("0.0.1"),
+            crate::ApiCompatibility::HostTooOld { .. }
+        ));
+
+        m.api_version = Some("0.0.1".into());
+        assert!(matches!(
+            m.check_api_compatibility("0.0.2"),
+            crate::ApiCompatibility::PluginTooOld { .. }
+        ));
 
         m.api_version = Some("invalid".into());
         assert!(m.validate().is_err());

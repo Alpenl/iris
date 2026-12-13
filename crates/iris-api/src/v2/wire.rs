@@ -4,6 +4,7 @@ use super::{
     source::{PlaybackSnapshot, PlaylistEntry, ResolvedMedia, SourceDescriptor, SourcePage},
     stream::{ManifestFormat, StreamContext},
 };
+pub use crate::source::SourceErrorKind;
 pub use crate::workbench::{
     AspectMode, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, QueueOrder, SidebarTab,
 };
@@ -35,13 +36,11 @@ pub enum HostEvent<T> {
     Init {
         protocol: u32,
         abi: u32,
-        #[serde(default)]
         api_version: String,
         host_version: String,
         role: Role,
         generation: Generation,
         capabilities: BTreeSet<Capability>,
-        features: BTreeSet<String>,
         snapshot: Option<PlaybackSnapshot>,
     },
     MediaOpened {
@@ -70,6 +69,10 @@ pub enum HostEvent<T> {
     ModalSubmit {
         id: String,
         values: BTreeMap<String, String>,
+        /// Optional [`crate::ModalAction::id`] when triggered via `PluginModal.secondary_actions`;
+        /// `None` for the primary submit action.
+        #[serde(default)]
+        action: Option<String>,
     },
     ModalCancel {
         id: String,
@@ -363,9 +366,6 @@ pub enum HostCommand {
         #[serde(default)]
         mode: Option<SidebarTab>,
     },
-    SetStatus {
-        badge: Option<Box<StatusBadge>>,
-    },
     SetStatuses {
         #[serde(default)]
         badges: Vec<StatusBadge>,
@@ -416,6 +416,10 @@ pub enum HostCommand {
     SourceError {
         request_id: Id,
         message: String,
+        #[serde(default)]
+        kind: SourceErrorKind,
+        #[serde(default)]
+        focus_field: Option<String>,
     },
     UpdateStreamContext {
         session: Id,
@@ -581,9 +585,7 @@ impl HostCommand {
             Self::SetSidebar { .. } | Self::FocusSidebar { .. } => {
                 grants.contains(&Capability::UiSidebar)
             }
-            Self::SetStatus { .. } | Self::SetStatuses { .. } => {
-                grants.contains(&Capability::UiStatus)
-            }
+            Self::SetStatuses { .. } => grants.contains(&Capability::UiStatus),
             Self::SetOverlay { .. }
             | Self::SetTimedOverlay { .. }
             | Self::AppendTimedCues { .. }
@@ -702,7 +704,6 @@ impl HostCommand {
             | Self::ShowOsd { .. }
             | Self::SetSidebar { .. }
             | Self::FocusSidebar { .. }
-            | Self::SetStatus { .. }
             | Self::SetStatuses { .. }
             | Self::SetOverlay { .. }
             | Self::SetToolbar { .. }
@@ -749,10 +750,41 @@ mod tests {
         let err_cmd = HostCommand::SourceError {
             request_id: Id(2),
             message: "failed".into(),
+            kind: super::SourceErrorKind::Auth,
+            focus_field: Some("password".into()),
         };
         assert!(err_cmd.authorized(&BTreeSet::from([Capability::MediaSource])));
         assert!(err_cmd.authorized(&BTreeSet::from([Capability::UrlResolver])));
         assert!(!err_cmd.authorized(&BTreeSet::from([Capability::UiModal])));
+        let err_roundtrip: HostCommand =
+            serde_json::from_str(&serde_json::to_string(&err_cmd).unwrap()).unwrap();
+        assert!(matches!(
+            err_roundtrip,
+            HostCommand::SourceError {
+                request_id: Id(2),
+                kind: super::SourceErrorKind::Auth,
+                focus_field: Some(ref f),
+                ..
+            } if f == "password"
+        ));
+        let err_default: HostCommand = serde_json::from_str(
+            r#"{"command":"source_error","request_id":"3","message":"timeout"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            err_default,
+            HostCommand::SourceError {
+                request_id: Id(3),
+                kind: super::SourceErrorKind::Network,
+                focus_field: None,
+                ..
+            }
+        ));
+        // Removed legacy SetStatus command is strictly rejected.
+        assert!(
+            serde_json::from_str::<HostCommand>(r#"{"command":"set_status","badge":null}"#)
+                .is_err()
+        );
 
         let manifest_cmd = HostCommand::UpdateManifest {
             session: Id(1),
@@ -865,7 +897,7 @@ mod tests {
         assert!(
             HostCommand::FocusSidebar {
                 open: Some(true),
-                mode: Some(super::SidebarTab::Plugins),
+                mode: Some(super::SidebarTab::Browse),
             }
             .authorized(&BTreeSet::from([Capability::UiSidebar]))
         );
@@ -920,17 +952,39 @@ mod tests {
             fullscreen: false,
             always_on_top: true,
             sidebar_open: true,
-            sidebar_mode: SidebarTab::Plugins,
+            sidebar_mode: SidebarTab::Playlist,
         };
         let ws_decoded: HostEvent<serde_json::Value> =
             serde_json::from_str(&serde_json::to_string(&ws).unwrap()).unwrap();
         assert!(matches!(
             ws_decoded,
             HostEvent::WorkspaceChanged {
-                sidebar_mode: SidebarTab::Plugins,
+                sidebar_mode: SidebarTab::Playlist,
                 always_on_top: true,
                 ..
             }
+        ));
+
+        let submit = HostEvent::<serde_json::Value>::ModalSubmit {
+            id: "webdav.add".into(),
+            values: std::collections::BTreeMap::from([("auth".into(), "basic".into())]),
+            action: Some("test".into()),
+        };
+        let submit_decoded: HostEvent<serde_json::Value> =
+            serde_json::from_str(&serde_json::to_string(&submit).unwrap()).unwrap();
+        assert!(matches!(
+            submit_decoded,
+            HostEvent::ModalSubmit {
+                ref id,
+                action: Some(ref act),
+                ..
+            } if id == "webdav.add" && act == "test"
+        ));
+        let primary_submit: HostEvent<serde_json::Value> =
+            serde_json::from_str(r#"{"event":"modal_submit","id":"m","values":{}}"#).unwrap();
+        assert!(matches!(
+            primary_submit,
+            HostEvent::ModalSubmit { action: None, .. }
         ));
 
         let qc = HostEvent::<serde_json::Value>::QueueChanged {
