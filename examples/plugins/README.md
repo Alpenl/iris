@@ -8,7 +8,7 @@
 >
 > The plugins below stay in this repository as host regression fixtures: CI builds them, `crates/iris-plugin-host/tests/plugin_v2_examples.rs`
 > drives the two Wasm examples end to end, and the theme tests parse the five theme manifests. They are not listed in the community directory.
-> `examples/registry.json` is the community directory that Iris `<= v0.0.26` still fetches from this path; keep it at `schema_version: 1`.
+> `examples/registry.json` is the repository reference sample for the community directory (`schema_version: 1`); every entry must declare `"api_version": "0.0.2"` matching `PLUGIN_API_VERSION`.
 
 All examples target Iris Plugin Protocol v2 / ABI v2 (`api_version: "0.0.2"`) and build into `.irisplugin` archives via `scripts/build-example-plugins.py`.
 

@@ -179,9 +179,9 @@ ABI 明确 wasm32 内存模型、UTF-8 JSON 控制编码、`u64 (ptr, len)` 布�
 
 遵循 `AGENTS.md` §0「零补丁堆叠与零历史兼容铁律」与 [DECISIONS.md](DECISIONS.md) §4.17 / §4.19，`iris-api` 与 `iris-plugin-sdk` 直接升版至 `0.0.2`（`PLUGIN_API_VERSION = "0.0.2"`）以切断旧协议，不保留内部垫片：
 
-1. **严格单一协议解码与接口版本校验**：删除 `decode_exact_with_open_keys`、`Init.features`、`HostEvent::Unknown`、`HostCommand::SetStatus`（统一使用 `HostCommand::SetStatuses { badges }`）与旧 `export_plugin!` 宏（统一使用 `iris_plugin_sdk::entry!`）；`Manifest.api_version` 改为必填，所有校验、安装、加载与目录解析阶段统一执行严格 `decode_exact` 与 `check_api_compatibility`。
+1. **严格单一协议解码与接口版本校验**：删除 `decode_exact_with_open_keys`、`Init.features`、`HostCommand::SetStatus`（统一使用 `HostCommand::SetStatuses { badges }`）与旧 `export_plugin!` 宏（统一使用 `iris_plugin_sdk::export_typed_plugin!`）；`Manifest.api_version` 改为必填，所有校验、安装、加载与目录解析阶段统一执行严格 `decode_exact` 与 `check_api_compatibility`（保留 `HostEvent::Unknown` 作为 Guest 侧前向事件安全兜底）。
 2. **正交壳层与主题/预设清理**：彻底删除旧 `ChromeStyle`（含 `DualRow`、`Minimal` 枚举值）、`UiThemeSpec.{density, preferred_chrome_style}`、`theme_suggested_layout` 与 `Manifest.presets`；窗口外框（`WindowFrame::{Standard, Frameless}`）与控制栏样式（`DockStyle::{Standard, Floating}`）在设置、预设与 `EffectiveShellConfig` 中完全正交。
-3. **声明式表单与数据源错误契约增强**：`iris-api 0.0.2` 新增 `FieldSpec.visible_when`、`ModalSpec.secondary_actions`、`ModalSpec.status`、结构化 `SourceError`（含 `SourceErrorKind` 与引导操作 `action`）以及 `SourceDescriptor.short_name`，并将官方 `iris.webdav` 的连接表单全部收口至通用插件声明协议，清除宿主硬编码分支与旧 `v1` 资料/凭据迁移代码。
+3. **声明式表单与数据源错误契约增强**：`iris-api 0.0.2` 新增 7 类 `Widget` 的 `visible_when: Option<FieldCondition>`、`PluginModal.{secondary_actions, status}` 与 `HostEvent::ModalSubmit.action`、结构化 `HostCommand::SourceError { request_id, message, kind: SourceErrorKind, focus_field }` 以及 `Manifest.source_provider`（`SourceProviderSpec.short_name`），并将官方 `iris.webdav` 的连接表单全部收口至通用插件声明协议，清除宿主硬编码分支与旧 `v1` 资料/凭据迁移代码。
 4. **取消 `registry.json` 旧客户端特例**：`examples/registry.json` 与外部发现目录的每条记录均必须显式声明与 `PLUGIN_API_VERSION` 一致的 `"api_version": "0.0.2"`，不再对 `<= v0.0.26` 留特例，亦不限制单组织白名单。
 
 ## 五、存量内置插件：二拆一升与原子切换

@@ -50,7 +50,7 @@
 }
 ```
 
-> 注：6 个 `example.*` 示例仅作为本地 SDK 参考示例保留在 [`examples/plugins/`](../examples/plugins/README.md)，不进入社区发现目录。
+> 注：7 个 `example.*` 示例仅作为本地 SDK 参考示例保留在 [`examples/plugins/`](../examples/plugins/README.md)，不进入社区发现目录。
 
 ---
 
@@ -96,14 +96,14 @@ iris-plugin-sdk = "0.0.2"
 | 变更点 | 旧契约（`0.0.1`） | 现行契约（`0.0.2`） |
 |---|---|---|
 | 接口版本 | `"api_version": "0.0.1"`（可选读取旧清单） | `"api_version": "0.0.2"`（必填，全链路严格校验） |
-| 入口导出宏 | `export_plugin!` 与 `entry!` 并存 | 仅保留 `iris_plugin_sdk::entry!` |
+| 入口导出宏 | `export_plugin!` 与 `export_typed_plugin!` 并存 | 仅保留 `iris_plugin_sdk::export_typed_plugin!` |
 | 状态徽章命令 | `HostCommand::SetStatus` + `HostCommand::SetStatuses` | 仅保留 `HostCommand::SetStatuses { badges }` |
-| 初始化特性位与未知事件 | `Init.features` / `Init::has_feature`、`HostEvent::Unknown` | 均已移除；版本通过 `Init.api_version` 判断 |
+| 初始化特性位 | `Init.features` / `Init::has_feature` | 已移除；版本通过 `Init.api_version` 判断（保留 `HostEvent::Unknown` 前向安全兜底） |
 | JSON 开放键解码 | `decode_exact_with_open_keys`（放行 `theme`/`preset` 未知键） | 已移除；全链路严格 `decode_exact` |
 | 主题视觉与壳层字段 | `UiThemeSpec.{density, preferred_chrome_style}`、`ChromeStyle`（含 `DualRow`/`Minimal`） | 已移除；纯视觉留 `UiThemeSpec`，声明壳层用 `UiThemeSpec.shell` |
 | 预设壳层布局字段 | `preset.layout.chrome_style`（`"auto"`/`"standard"`/`"floating"`/`"dual_row"`/`"minimal"`） | 正交双字段 `preset.layout.window_frame`（`"standard"` \| `"frameless"`）与 `preset.layout.dock_style`（`"standard"` \| `"floating"`） |
 | 单插件单预设 | `Manifest.preset` / `HostCommand::SetPreset` / `HostCommand::ActivatePreset { active }` / `HostEvent::{PresetActivated, PresetDeactivated}` | 延续奇异化契约，规范 ID 固定为 `plugin:<plugin_id>` |
-| 表单与数据源扩展（`0.0.2` 新增） | 无条件显隐/副操作/结构化源错误 | 新增 `FieldSpec.visible_when`、`ModalSpec.{secondary_actions, status}`、`SourceError`（含 `SourceErrorKind` 与引导操作 `action`）、`SourceDescriptor.short_name` |
+| 表单与数据源扩展（`0.0.2` 新增） | 无条件显隐/副操作/纯文本源错误 | 新增 7 类 `Widget` 的 `visible_when: Option<FieldCondition>`、`PluginModal.{secondary_actions, status}` 与 `HostEvent::ModalSubmit.action`、结构化 `HostCommand::SourceError { request_id, message, kind: SourceErrorKind, focus_field }` 以及 `Manifest.source_provider`（`SourceProviderSpec.short_name`） |
 
 #### 预设布局写法示例（`0.0.2` 正交壳层）
 
@@ -119,11 +119,11 @@ iris-plugin-sdk = "0.0.2"
       "theme": "self",
       "window_frame": "frameless",
       "dock_style": "floating",
-      "fit_window_to_video": "on",
+      "fit_window_to_video": true,
       "directory_side": "right",
       "directory_width": 320.0,
       "directory_open": true,
-      "sidebar_mode": "plugins",
+      "sidebar_mode": "browse",
       "exclusive_sidebar": true,
       "osd_anchor": "top_center"
     },
