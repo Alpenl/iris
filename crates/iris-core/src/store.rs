@@ -154,7 +154,7 @@ pub struct Store {
     in_flight_abort: Option<CancelToken>,
     recent_pushes: Vec<(MediaUri, Option<String>)>,
     recent_removals: HashSet<MediaUri>,
-    recent_title_updates: BTreeMap<String, (String, bool)>,
+    recent_title_updates: BTreeMap<String, String>,
     clear_all_progress: bool,
     refresh_records: bool,
     refresh_recent: bool,
@@ -183,7 +183,7 @@ impl Store {
             Ok(_lock) => store.sync(dir),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 // Each canonical file is atomically replaced. Read the last complete
-                // snapshots now, and defer any migration or writes until we own the lock.
+                // snapshots now, and defer writes until we own the lock.
                 let mut ignored_extras = ExtraColumns::new();
                 match Self::read_records(
                     &dir.join("records.tsv"),
@@ -402,7 +402,6 @@ impl Store {
             || !self.recent_title_updates.is_empty()
             || self.edits.is_empty()
             || self.edits.values().any(|e| e.favorite.is_some())
-            || self.dir_has_legacy()?
         {
             return None;
         }
@@ -420,11 +419,6 @@ impl Store {
             edits: self.edits.clone(),
             cancel,
         })
-    }
-
-    fn dir_has_legacy(&self) -> Option<bool> {
-        let dir = self.target_dir()?;
-        Some(dir.join("uri_records.tsv").exists())
     }
 
     pub fn finish_progress_flush(&mut self, applied: Option<BTreeMap<String, (f64, f64)>>) {
@@ -485,19 +479,8 @@ impl Store {
             return Ok(());
         }
         let path = dir.join("records.tsv");
-        let legacy_path = dir.join("uri_records.tsv");
         let mut records = Records::new();
         let mut extras = ExtraColumns::new();
-        let legacy_outcome = match Self::read_records(&legacy_path, &mut records, &mut extras) {
-            Ok(outcome) => outcome,
-            Err(e) => {
-                if self.refresh_records {
-                    self.records_write_blocked = true;
-                    self.refresh_records = false;
-                }
-                return Err(e);
-            }
-        };
         let current_outcome = match Self::read_records(&path, &mut records, &mut extras) {
             Ok(outcome) => outcome,
             Err(e) => {
@@ -508,7 +491,7 @@ impl Store {
                 return Err(e);
             }
         };
-        if legacy_outcome.corrupt || current_outcome.corrupt {
+        if current_outcome.corrupt {
             log::warn!(
                 "parsing records from {} failed; keeping file intact and blocking writes",
                 path.display()
@@ -522,15 +505,7 @@ impl Store {
             return Ok(());
         }
         self.records_write_blocked = false;
-        let legacy = legacy_outcome.existed;
-        if legacy {
-            // Commit the merged base and retire the old file before accepting deletes.
-            // Repeating this pair after interruption is idempotent.
-            prune_records(&mut records, &self.edits);
-            Self::write_records(&path, &records, &extras)?;
-            fs_util::retry_sharing_violation(|| std::fs::remove_file(&legacy_path))?;
-        }
-        let mut changed = current_outcome.needs_rewrite && !legacy;
+        let mut changed = current_outcome.needs_rewrite;
         if self.clear_all_progress {
             changed |= clear_record_progress(&mut records) > 0;
         }

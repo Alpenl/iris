@@ -14,5 +14,5 @@ pub(in crate::ui) const fn mpv_error(locale: UiLocale, code: i32) -> &'static st
 }
 
 pub(in crate::ui) fn player_action_error(locale: UiLocale, err: &anyhow::Error) -> &'static str {
-    iris_app::player_action_error_label_for(locale, err)
+    iris_app::player_action_error_label(locale, err)
 }

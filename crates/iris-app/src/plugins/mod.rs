@@ -39,30 +39,31 @@ use iris_plugin_host::{
     WindowSession,
 };
 
+pub use crate::i18n::error_code_label;
 pub use commands::PluginPlaylistStep;
 pub use consent::REVIEW_EXPIRY;
 pub use directory::{
     AuditCapabilityGroup, CapabilityAuditEntry, CapabilityAuditGroup, PluginDirectoryState,
     PluginThemeOption, PluginThemeStatus, capability_audit_groups, filtered_registry_entries,
-    plugin_theme_options, plugin_theme_status_for, theme_suggested_layout,
+    plugin_theme_options, plugin_theme_status_for,
 };
 pub use enhance::{PendingHostAnnotation, can_seek_skip_range};
 pub use github::{PLUGIN_AUTO_CHECK_INTERVAL, PluginGithubCardState, PluginGithubMirror};
+pub use iris_api::SourceErrorKind;
 pub use iris_plugin_host::{
     DEFAULT_PLUGIN_REGISTRY_URL, DiagnosticSource, MAX_DIAGNOSTIC_LOGS_PER_PLUGIN,
     MAX_DIAGNOSTIC_PLUGINS, PluginDiagnosticsSnapshot, PluginLogEntry, PluginRegistry, QuotaItem,
-    RegistryEntry, RegistryKind,
+    RegistryEntry, RegistryKind, SourceError,
 };
 pub use modal::{PluginModalState, ViewTimerSlot, run_view_timer};
 pub use ports::{
-    DEFAULT_PLUGIN_MEDIA_TITLE, OpenUrlOutcome, PlayerProgress, PluginBatchOutcome, PluginContext,
-    PluginDomainChanges, PluginSideEffect, SessionPort, error_code_label, error_code_label_for,
+    OpenUrlOutcome, PlayerProgress, PluginBatchOutcome, PluginContext, PluginDomainChanges,
+    PluginSideEffect, SessionPort,
 };
 pub use sources::{
     ActiveSource, ActiveStreamMeta, PendingBrowseRequest, PendingResolveRequest, PluginSourceView,
-    SOURCE_TIMEOUT, SourceErrorKind, SourceHealth, StreamReply, find_plugin_playlist_index,
-    remote_search_query, resolve_playlist_current, should_record_progress,
-    should_suppress_playback_error_toast,
+    SOURCE_TIMEOUT, SourceHealth, StreamReply, find_plugin_playlist_index, remote_search_query,
+    resolve_playlist_current, should_record_progress, should_suppress_playback_error_toast,
 };
 pub use thumbnails::{
     MAX_REMOTE_THUMB_CONCURRENT, QUOTA_RETRY_COOLDOWN, StartedThumbnailFetch, ThumbKey,
@@ -121,7 +122,6 @@ pub(super) struct QueueEventDigest {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ActiveThemeSummary {
     pub mode: Option<iris_api::ThemeMode>,
-    pub preferred_chrome_style: Option<iris_api::ChromeStyle>,
     pub shell: Option<iris_api::UiShellSpec>,
 }
 
@@ -318,8 +318,8 @@ impl PluginController {
         self.window.is_synced(plugin_id)
     }
 
-    /// Returns `true` when `plugin_id` is enabled in the catalog and still loading or
-    /// awaiting this window's initial `attach_window` replay.
+    /// Keep the preset while an enabled plugin is transitioning. A pending
+    /// uninstall may fail and the same installation will be attached again.
     pub fn is_plugin_attaching_or_loading(&self, plugin_id: &str) -> bool {
         self.list().iter().any(|p| {
             p.id == plugin_id
@@ -328,8 +328,8 @@ impl PluginController {
                     p.status,
                     iris_plugin_host::PluginStatus::Dormant
                         | iris_plugin_host::PluginStatus::Loading
+                        | iris_plugin_host::PluginStatus::Stopping
                 ) || (p.status == iris_plugin_host::PluginStatus::Ready
-                    && p.binding.as_ref().is_some_and(|b| b.is_live())
                     && !self.window.is_synced(plugin_id)))
         })
     }
@@ -351,7 +351,16 @@ impl PluginController {
     }
 
     pub(super) fn refresh_theme_summary(&mut self) {
-        self.cached_theme_summary = self.selected_theme_plugin.as_deref().and_then(|pid| {
+        let active = self
+            .selected_theme_plugin
+            .as_ref()
+            .and_then(|_| self.window.active_theme());
+        self.refresh_theme_summary_with(active.as_ref());
+    }
+
+    fn refresh_theme_summary_with(&mut self, active: Option<&UiThemeSpec>) {
+        self.cached_theme_summary = active.and_then(|t| {
+            let pid = self.selected_theme_plugin.as_deref()?;
             let binding = self
                 .window
                 .list()
@@ -360,13 +369,11 @@ impl PluginController {
                 .and_then(|p| p.binding.as_ref())
                 .filter(|b| b.is_live())?
                 .clone();
-            let t = self.window.active_theme()?;
             Some((
                 binding,
                 ActiveThemeSummary {
                     mode: t.mode,
-                    preferred_chrome_style: t.preferred_chrome_style,
-                    shell: t.shell,
+                    shell: t.shell.clone(),
                 },
             ))
         });
@@ -485,25 +492,7 @@ impl PluginController {
         self.window.select_theme(desired.clone())?;
         self.selected_theme_plugin = desired;
         let active = self.window.active_theme();
-        self.cached_theme_summary = active.as_ref().and_then(|t| {
-            let pid = self.selected_theme_plugin.as_deref()?;
-            let binding = self
-                .window
-                .list()
-                .iter()
-                .find(|p| p.id == pid)
-                .and_then(|p| p.binding.as_ref())
-                .filter(|b| b.is_live())?
-                .clone();
-            Some((
-                binding,
-                ActiveThemeSummary {
-                    mode: t.mode,
-                    preferred_chrome_style: t.preferred_chrome_style,
-                    shell: t.shell.clone(),
-                },
-            ))
-        });
+        self.refresh_theme_summary_with(active.as_ref());
         Ok(active)
     }
 
@@ -1139,8 +1128,8 @@ fn aspect_wire_name(aspect: AspectMode) -> &'static str {
 
 fn sidebar_wire_name(mode: SidebarMode) -> &'static str {
     match mode {
-        SidebarMode::Browse => "files",
-        SidebarMode::Playlist => "queue",
+        SidebarMode::Browse => "browse",
+        SidebarMode::Playlist => "playlist",
     }
 }
 

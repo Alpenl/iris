@@ -1,5 +1,4 @@
-//! Parsing, validation, sanitization, and forward-compatible unknown-key preservation
-//! helpers for `settings.conf`.
+//! Parsing, validation, and sanitization helpers for `settings.conf`.
 
 use std::path::Path;
 
@@ -11,19 +10,6 @@ use super::types::{ConfEnum, MAX_SUB_FONT_LEN, UiSize};
 pub(super) const WINDOW_WIDTH: std::ops::RangeInclusive<f32> = 480. ..=7680.;
 pub(super) const WINDOW_HEIGHT: std::ops::RangeInclusive<f32> = 300. ..=4320.;
 pub(super) const WINDOW_POS: std::ops::RangeInclusive<f32> = -16384. ..=16384.;
-
-const RETIRED_KEYS: &[&str] = &[
-    "proxy_mode",
-    "proxy_url",
-    "fake_ip_doh_fallback",
-    "doh_resolvers",
-    "hidden_dock_buttons",
-    "floating_dock",
-    "hide_titlebar",
-    "show_titlebar_meta",
-    "compact_controls",
-    "layout_template",
-];
 
 pub(super) fn validate_conf_text(text: &str) -> Result<(), String> {
     for (idx, raw) in text.lines().enumerate() {
@@ -77,7 +63,7 @@ pub(super) fn preserved_unknown_entries(text: &str) -> Result<Vec<(&str, &str)>,
             ui_size = Some(value);
             continue;
         }
-        if FIELDS.iter().any(|field| field.key == key) || RETIRED_KEYS.contains(&key) {
+        if FIELDS.iter().any(|field| field.key == key) {
             continue;
         }
         if !is_valid_unknown_key(key) {
@@ -173,8 +159,8 @@ pub fn sanitize_sub_font(raw: &str) -> String {
 
 pub(super) fn parse_bool(v: &str) -> Option<bool> {
     match v {
-        "true" | "1" | "yes" | "on" => Some(true),
-        "false" | "0" | "no" | "off" => Some(false),
+        "true" => Some(true),
+        "false" => Some(false),
         _ => None,
     }
 }

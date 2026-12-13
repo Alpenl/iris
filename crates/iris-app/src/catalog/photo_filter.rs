@@ -1,6 +1,8 @@
 //! Per-window photo filters operate on the accepted in-memory mark snapshot.
 //! The original queue, media, and text search remain untouched.
 
+use std::path::Path;
+
 use iris_core::catalog::MediaFilter;
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
@@ -29,6 +31,7 @@ pub enum PhotoColorFilter {
 pub struct PhotoFilter {
     pub rating: PhotoRatingFilter,
     pub color: PhotoColorFilter,
+    pub hide_rejected: bool,
 }
 
 impl PhotoFilter {
@@ -47,6 +50,9 @@ impl PhotoFilter {
             return false;
         }
         let mark = store.annotations(uri);
+        if self.hide_rejected && mark.is_some_and(|m| m.rejected) {
+            return false;
+        }
         let rating = mark.map_or(0, |m| m.rating);
         let color = mark.and_then(|m| m.color);
         let rating_matches = match self.rating {
@@ -100,14 +106,18 @@ impl CatalogController {
         })
     }
 
-    pub(crate) fn matching_queue_photos(&self) -> usize {
+    pub(crate) fn local_queue_photos(&self) -> impl Iterator<Item = &Path> {
         self.queue
             .items()
             .iter()
             .filter(|item| {
                 item.kind == Kind::Photo && self.photo_filter.matches(&item.uri, &self.store)
             })
-            .count()
+            .filter_map(|item| item.uri.as_local_path())
+    }
+
+    pub(crate) fn matching_queue_photos(&self) -> usize {
+        self.local_queue_photos().count()
     }
 
     /// An edited or newly excluded current photo still anchors both directions

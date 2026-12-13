@@ -5,7 +5,7 @@ use crate::package::{Package, Provenance};
 use iris_api::v2::{Capability, NetworkDeclaration, source::PlaybackSnapshot};
 use iris_core::vault::CredentialVault;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{Cursor, Write},
     path::PathBuf,
     time::{Duration, Instant},
@@ -316,7 +316,7 @@ fn opt_in_events_require_manifest_subscription_and_source_entry_action_checks_so
                 fullscreen: false,
                 always_on_top: false,
                 sidebar_open: true,
-                sidebar_mode: iris_api::v2::SidebarTab::Files,
+                sidebar_mode: iris_api::v2::SidebarTab::Browse,
             },
         ),
         (
@@ -559,7 +559,7 @@ fn control_load_rejects_incompatible_api_version_with_diagnostic() {
             )
             .unwrap();
 
-        assert!(installer.read_prior_manifest(&installed).is_some());
+        assert!(installer.read_manifest(&installed).is_some());
         let err = match Control::load(
             &installer,
             installed.clone(),
@@ -659,12 +659,10 @@ fn control_load_rejects_incompatible_api_version_with_diagnostic() {
     )
     .unwrap();
 
-    let prior = installer
-        .read_prior_manifest(&installed)
-        .expect("read_prior_manifest must still recover metadata for legacy presets archive");
-    assert_eq!(prior.name, "Legacy Preset Plugin");
-    assert_eq!(prior.version, "0.1.0");
-    assert_eq!(prior.api_version, None);
+    assert!(
+        installer.read_manifest(&installed).is_none(),
+        "retired presets archive must be strictly rejected by read_manifest"
+    );
 
     let err = match Control::load(
         &installer,
@@ -672,19 +670,10 @@ fn control_load_rejects_incompatible_api_version_with_diagnostic() {
         setup.clone(),
         &CancelToken::new(),
     ) {
-        Ok(_) => panic!("Control::load must reject legacy presets archive"),
+        Ok(_) => panic!("Control::load must reject retired presets archive"),
         Err(err) => err,
     };
-    assert_eq!(err, ErrorCode::Unsupported);
-    let snap = resources.diagnostics.snapshot(
-        &installed.plugin_id,
-        Some(&installed.installation_id),
-        &resources.ledger,
-    );
-    let last_err = snap
-        .last_error
-        .expect("Control::load should record localized API incompatibility diagnostic");
-    assert!(last_err.message.contains(iris_api::PLUGIN_API_VERSION));
+    assert_eq!(err, ErrorCode::InvalidArgument);
     let _ = std::fs::remove_dir_all(&root);
 }
 

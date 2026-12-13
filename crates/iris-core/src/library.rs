@@ -21,6 +21,9 @@ pub enum SortBy {
     Name,
     Modified,
     Size,
+    /// Local folders only. The app resolves EXIF in the background, using
+    /// natural name order here for ties and undated files in both directions.
+    DateTaken,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -55,8 +58,11 @@ pub const VIDEO_EXT: &[&str] = &[
     "mp4", "m4v", "mkv", "mov", "webm", "avi", "ts", "m2ts", "flv", "wmv", "mpg", "mpeg",
 ];
 pub const PHOTO_EXT: &[&str] = &[
-    "jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "avif", "tif", "tiff", "bmp",
+    "jpg", "jpeg", "png", "apng", "webp", "gif", "heic", "heif", "avif", "tif", "tiff", "bmp",
 ];
+/// Only the local photo pipeline can verify and present these formats.
+/// Do not advertise them to a streaming plugin backed by mpv.
+pub(crate) const LOCAL_PREVIEW_EXT: &[&str] = &["dng", "cr2", "nef", "arw", "jxl"];
 pub const AUDIO_EXT: &[&str] = &[
     "mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "alac", "aiff", "wma",
 ];
@@ -68,6 +74,7 @@ pub fn media_extensions() -> impl Iterator<Item = &'static str> {
     VIDEO_EXT
         .iter()
         .chain(PHOTO_EXT.iter())
+        .chain(LOCAL_PREVIEW_EXT.iter())
         .chain(AUDIO_EXT.iter())
         .copied()
 }
@@ -82,13 +89,26 @@ pub fn kind_of(path: &Path) -> Option<Kind> {
     let ext = path.extension()?.to_str()?;
     if VIDEO_EXT.iter().any(|k| ext.eq_ignore_ascii_case(k)) {
         Some(Kind::Video)
-    } else if PHOTO_EXT.iter().any(|k| ext.eq_ignore_ascii_case(k)) {
+    } else if PHOTO_EXT
+        .iter()
+        .chain(LOCAL_PREVIEW_EXT)
+        .any(|k| ext.eq_ignore_ascii_case(k))
+    {
         Some(Kind::Photo)
     } else if AUDIO_EXT.iter().any(|k| ext.eq_ignore_ascii_case(k)) {
         Some(Kind::Audio)
     } else {
         None
     }
+}
+
+/// Stream classification uses only the URL path. A playlist title, query
+/// string or fragment can contain unrelated file names.
+pub fn stream_kind(url: &url::Url) -> Kind {
+    url.path_segments()
+        .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
+        .and_then(|segment| kind_of(Path::new(segment)))
+        .unwrap_or(Kind::Video)
 }
 
 fn meta_size_and_mtime(meta: Option<std::fs::Metadata>) -> (u64, u64) {
@@ -517,6 +537,7 @@ pub fn sort_entries(entries: &mut [Entry], by: SortBy, order: SortOrder) {
     entries.sort_by(|a, b| {
         let ord = match by {
             SortBy::Name => natural_cmp(&a.name, &b.name),
+            SortBy::DateTaken => return natural_cmp(&a.name, &b.name),
             SortBy::Modified => a
                 .modified_secs
                 .cmp(&b.modified_secs)
@@ -693,7 +714,7 @@ mod tests {
         let exts: Vec<&str> = media_extensions().collect();
         assert_eq!(
             exts.len(),
-            VIDEO_EXT.len() + PHOTO_EXT.len() + AUDIO_EXT.len()
+            VIDEO_EXT.len() + PHOTO_EXT.len() + super::LOCAL_PREVIEW_EXT.len() + AUDIO_EXT.len()
         );
         let mut seen = std::collections::HashSet::new();
         for ext in exts {

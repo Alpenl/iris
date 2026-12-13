@@ -42,22 +42,18 @@ class Detail(unittest.TestCase):
         frames = DETAIL["frames"]
         source = list(DETAIL["SOURCE"])
         colors = frames.quadrants(self.image, RECT, 128)
-        data = {}
-        for name in ("mpv", "native"):
-            native = name == "native"
-            common = dict(native=native, ready=True, upgrading=False, path_match=True, surface=[1024, 768],
-                          source=source)
-            fit = dict(common, output=[1024, 768] if native else source, stage="fit" if native else "fallback",
-                       label="25%", view=[0, 0, 0], colors=[list(colors[k]) for k in frames.CORNERS])
-            actual = dict(common, output=source, stage="full" if native else "fallback", label="100%",
-                          view=[2, 0, 0], **DETAIL["detail"](self.image, RECT, 128))
-            data[name] = dict(ack_ms=2, ready_upper_ms=9, visible_upper_ms=23, fit=fit, actual=actual)
-        return data
+        common = dict(native=True, ready=True, upgrading=False, path_match=True, surface=[1024, 768],
+                      source=source)
+        fit = dict(common, output=[1024, 768], stage="fit", label="25%", view=[0, 0, 0],
+                   colors=[list(colors[k]) for k in frames.CORNERS])
+        actual = dict(common, output=source, stage="full", label="100%", view=[2, 0, 0],
+                      **DETAIL["detail"](self.image, RECT, 128))
+        return dict(ack_ms=2, ready_upper_ms=9, visible_upper_ms=23, fit=fit, actual=actual)
 
     def test_centered_full_detail_and_one_pixel_rounding(self):
         data = self.observations()
         DETAIL["verify_observations"](data)
-        frame = data["native"]["actual"]
+        frame = data["actual"]
         self.assertEqual(frame["horizontal"][1:9], [0, 255] * 4)
         self.assertEqual(frame["vertical"][1:9], [255, 0] * 4)
         for dx, dy in ((1, -1), (-1, 1), (2, 0), (0, -2)):
@@ -67,17 +63,17 @@ class Detail(unittest.TestCase):
     def test_enlarged_preview_keeps_colors_size_and_scale_but_fails_detail(self):
         low = DETAIL["detail"](self.preview, RECT, 128)
         data = self.observations()
-        self.assertEqual(low["colors"], data["native"]["actual"]["colors"])
-        for name in data:
-            for axis in ("horizontal", "vertical"):
-                changed = copy.deepcopy(data)
-                changed[name]["actual"][axis] = low[axis]
-                with self.assertRaisesRegex(ValueError, "unresolved detail"):
-                    DETAIL["verify_observations"](changed)
+        self.assertEqual(low["colors"], data["actual"]["colors"])
+        for axis in ("horizontal", "vertical"):
+            changed = copy.deepcopy(data)
+            changed["actual"][axis] = low[axis]
+            with self.assertRaisesRegex(ValueError, "unresolved detail"):
+                DETAIL["verify_observations"](changed)
 
     def test_receipt_rejects_missing_upgrades_wrong_path_bad_geometry_and_reordered_time(self):
         data = self.observations()
         for step, field, value in (("fit", "output", list(DETAIL["SOURCE"])), ("actual", "stage", "fit"),
+                                   ("actual", "native", False),
                                    ("actual", "output", [1024, 768]), ("actual", "path_match", False),
                                    ("actual", "upgrading", True), ("actual", "surface", [1024, 600]),
                                    ("actual", "view", [2, 0.1, 0]), ("actual", "view", [1, 0, 0]),
@@ -85,13 +81,9 @@ class Detail(unittest.TestCase):
                                    (None, "ready_upper_ms", 24), (None, "visible_upper_ms", float("nan"))):
             with self.subTest(step=step, field=field, value=value):
                 row = copy.deepcopy(data)
-                target = row["native"]
-                (target[step] if step else target)[field] = value
+                (row[step] if step else row)[field] = value
                 with self.assertRaises(ValueError):
                     DETAIL["verify_observations"](row)
-        del data["mpv"]
-        with self.assertRaises(ValueError):
-            DETAIL["verify_observations"](data)
 
     def test_metadata_ready_does_not_finish_until_sharp_pixels_arrive(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -100,23 +92,18 @@ class Detail(unittest.TestCase):
         low = UI["ui"]["encode_rgb_png"](256, 224, self.preview.rgb)
         images = [self.png, low]
         s.snap.side_effect = lambda shot: shot.write_bytes(images.pop())
-
-        def get_prop(name):
-            self.assertFalse(images, "synchronous mpv query during observation")
-            return {"path": str(path), "video-params/w": "4096", "video-params/h": "3072",
-                    "video-out-params/dw": "4096", "video-out-params/dh": "3072", "osd-width": "256",
-                    "osd-height": "224", "video-zoom": "4", "video-pan-x": "0", "video-pan-y": "0"}[name]
-
-        s.get_prop.side_effect = get_prop
-        state = dict(media_ready=True, photo_upgrading=False, photo_zoom_label="100%", photo_native=False,
-                     photo_stage="fallback", photo_view=[4, 0, 0], photo_source_size=None, photo_output_size=None)
+        s.wait_for.return_value = (0, "[iris/control] photo-path-matches true")
+        state = dict(media_ready=True, photo_upgrading=False, photo_zoom_label="100%", photo_native=True,
+                     photo_stage="full", photo_view=[4, 0, 0], photo_source_size=list(DETAIL["SOURCE"]),
+                     photo_output_size=list(DETAIL["SOURCE"]))
         geometry = "video_rect=Some([0,0,128,112]) dock=None win=(128,112)"
         result = {}
-        with patch.dict(UI, interaction=lambda s: state, reply=lambda s, cmd: geometry):
-            frame = DETAIL["observe"](s, path, False, result, time.perf_counter())
+        with patch.dict(UI, interaction=lambda s: state, reply=lambda s, cmd: "true" if cmd.startswith("photo-path-matches ") else geometry):
+            frame = DETAIL["observe"](s, path, result, time.perf_counter())
         self.assertIs(frame["path_match"], True)
         self.assertEqual(s.snap.call_count, 2)
         self.assertLess(result["ready_upper_ms"], result["visible_upper_ms"])
+        s.get_prop.assert_not_called()
 
     def test_native_waits_for_full_decode_and_does_not_query_mpv(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -130,7 +117,7 @@ class Detail(unittest.TestCase):
         full = dict(common, photo_stage="full", photo_output_size=list(DETAIL["SOURCE"]), photo_upgrading=False)
         geometry = "video_rect=Some([0,0,128,112]) dock=None win=(128,112)"
         with patch.dict(UI, interaction=Mock(side_effect=[preview, full]), reply=lambda s, cmd: geometry):
-            frame = DETAIL["observe"](s, path, True, {}, time.perf_counter())
+            frame = DETAIL["observe"](s, path, {}, time.perf_counter())
         self.assertEqual(frame["stage"], "full")
         self.assertIs(frame["path_match"], True)
         s.snap.assert_called_once()

@@ -1,6 +1,6 @@
 use super::{
     Binding, Catalog, Commands, Config, Inbox, Notice, PluginInfo, PluginStatus, Shared,
-    SourceSnapshot,
+    SourceError, SourceSnapshot,
     jobs::{Completed, Work},
 };
 use crate::{
@@ -78,6 +78,12 @@ pub(super) struct PendingUpgrade {
     pub github_repo: Option<(String, String)>,
     pub cancel: CancelToken,
 }
+pub(super) struct PendingUninstall {
+    pub window: Id,
+    pub keep_data: bool,
+    // Transferred to the disk job only after every writer has stopped.
+    pub record: Option<Installed>,
+}
 pub(super) struct Worker {
     pub shared: Arc<Shared>,
     pub config: Config,
@@ -93,7 +99,7 @@ pub(super) struct Worker {
     pub origins: BTreeMap<Id, super::origin::PendingOrigin>,
     pub origin_slots: BTreeSet<Id>,
     pub retiring: Vec<Control>,
-    pub uninstalling: BTreeSet<String>,
+    pub uninstalling: BTreeMap<String, PendingUninstall>,
     pub scanning: bool,
     pub rescan: bool,
     pub revision: u64,
@@ -122,7 +128,7 @@ impl Worker {
             origins: BTreeMap::new(),
             origin_slots: BTreeSet::new(),
             retiring: Vec::new(),
-            uninstalling: BTreeSet::new(),
+            uninstalling: BTreeMap::new(),
             scanning: false,
             rescan: true,
             revision: 0,
@@ -166,6 +172,7 @@ impl Worker {
             self.expire_reviews();
             self.expire_origins();
             self.poll_plugins();
+            self.pump_uninstalls();
             if !self.shutdown && !self.windows.is_empty() {
                 self.pump();
             }
@@ -340,7 +347,7 @@ impl Worker {
                     self.fail_control(&id, error);
                 }
             }
-            let uninstalling = self.uninstalling.contains(&id);
+            let uninstalling = self.uninstalling.contains_key(&id);
             let plugin = self.plugins.get_mut(&id).unwrap();
             let status = if uninstalling {
                 PluginStatus::Stopping
@@ -379,7 +386,7 @@ impl Worker {
     }
 
     fn pump(&mut self) {
-        if self.rescan && !self.scanning {
+        if self.rescan && !self.scanning && self.uninstalling.is_empty() {
             let installer = self.config.installer.clone();
             let bootstrap = self.config.bootstrap.clone();
             let setup = self.config.runtime.clone();
@@ -411,7 +418,7 @@ impl Worker {
         let ids: Vec<_> = self.plugins.keys().cloned().collect();
         for id in ids {
             let plugin = &self.plugins[&id];
-            if !plugin.enabled {
+            if !plugin.enabled || self.uninstalling.contains_key(&id) {
                 continue;
             }
             if plugin.control.is_none()
@@ -504,6 +511,18 @@ impl Worker {
             if should_wake {
                 let _ = window.inbox.wake.unbounded_send(());
             }
+        }
+    }
+
+    pub(crate) fn source_error(&self, window: Id, plugin: String, request: Id, error: SourceError) {
+        if let Some(window) = self.active_window(window)
+            && let Err(err) = window.inbox.push(Notice::SourceError {
+                plugin,
+                request,
+                error,
+            })
+        {
+            log::warn!("failed to deliver plugin source error notice: {err:?}");
         }
     }
 

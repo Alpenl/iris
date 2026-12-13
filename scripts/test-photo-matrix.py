@@ -234,9 +234,7 @@ def exercise(s, root, source, display, shots):
         if error == "metadata-error":
             continue
         before = opened(s, path)
-        s.send(f"open {root / name}")
-        at(s, path, after=before["photo_generation"], native=True)
-        ensure(reply(s, f"photo-path-matches {root / name}") == "false", "bad input marked ready")
+        PIPELINE["rejected"](s, root / name, before)
         retained = observe(s, anchor, anchor["layout"], None, anchor["display_size"], display)
         recovery = inputs["valid/exif/o2.jpg"]
         opened(s, root / recovery["path"])
@@ -273,7 +271,7 @@ def main():
             if item["sha256"] is not None:
                 fixtures[f"image-{i}"] = run.watch(root / item["path"])
                 ensure(fixtures[f"image-{i}"] == item["sha256"], "matrix changed before display")
-        with UI["IrisHarnessSession"](binary, timeout=30, native_photos=True) as session:
+        with UI["IrisHarnessSession"](binary, timeout=30) as session:
             data = exercise(session, root, source, display, args.screenshots)
         summary = verify_observations(data, "macos" if sys.platform == "darwin" else "windows")
         matrix.inventory(root, list(matrix.cases(data["portable"], data["case_pair"])))

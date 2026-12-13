@@ -60,6 +60,32 @@ pub struct ArchivedIdentity {
     pub digest: [u8; 32],
 }
 
+/// Pin both records as a unit from permission review through commit.
+#[derive(PartialEq, Eq)]
+struct InstallationState {
+    current: Option<Installed>,
+    archived: Option<ArchivedIdentity>,
+}
+impl InstallationState {
+    fn active(current: Installed) -> Self {
+        Self {
+            current: Some(current),
+            archived: None,
+        }
+    }
+
+    fn identity(&self) -> Option<(&str, [u8; 32])> {
+        self.current
+            .as_ref()
+            .map(|p| (p.installation_id.as_str(), p.digest))
+            .or_else(|| {
+                self.archived
+                    .as_ref()
+                    .map(|a| (a.installation_id.as_str(), a.digest))
+            })
+    }
+}
+
 /// A host approval pins the exact reviewed contents and optional prior identity.
 /// Reinstallation without an explicit previous identity always gets a fresh ID.
 pub(crate) struct Approval {
@@ -113,37 +139,25 @@ impl Installer {
             Provenance::Bundled(&self.bundled),
             None,
             None,
-            None,
+            |_| Err(ErrorCode::StaleHandle),
         )
-        .map(|(installed, _)| installed)
     }
 
     pub(crate) fn bundled_pins(&self) -> &BTreeMap<String, [u8; 32]> {
         &self.bundled
     }
 
-    pub(crate) fn install_reviewed_with_github(
-        &self,
-        bytes: &[u8],
-        approval: Approval,
-        bundled: bool,
-        github: Option<GithubSourceRecord>,
-        expected: Option<&Option<Installed>>,
-        expected_archived: Option<&Option<ArchivedIdentity>>,
-    ) -> Result<(Installed, Vec<String>), ErrorCode> {
-        let provenance = if bundled {
-            Provenance::Bundled(&self.bundled)
-        } else {
-            Provenance::User
-        };
-        self.install_from(
-            bytes,
-            approval,
-            provenance,
-            github,
-            expected,
-            expected_archived,
-        )
+    fn installation_state(&self, id: &str) -> Result<InstallationState, ErrorCode> {
+        let current = self.record(id)?;
+        let archived = self.archived(id)?;
+        // Both records may exist after an interrupted retention request.
+        // Only the same identity can be treated as a retry of that request.
+        if let (Some(active), Some(marker)) = (&current, &archived)
+            && (active.installation_id != marker.installation_id || active.digest != marker.digest)
+        {
+            return Err(ErrorCode::StaleHandle);
+        }
+        Ok(InstallationState { current, archived })
     }
 
     pub(crate) fn is_bundled(&self, id: &str) -> bool {
@@ -178,9 +192,11 @@ impl Installer {
     /// so a future reinstall can explicitly opt in to restore preserved state/secrets.
     pub(crate) fn uninstall(
         &self,
-        id: &str,
+        expected: &Installed,
         keep_identity: bool,
-    ) -> Result<Option<Installed>, ErrorCode> {
+        remove_data: impl FnOnce(&str) -> Result<(), ErrorCode>,
+    ) -> Result<(), ErrorCode> {
+        let id = &expected.plugin_id;
         if !iris_api::is_valid_id(id) {
             return Err(ErrorCode::InvalidArgument);
         }
@@ -198,34 +214,40 @@ impl Installer {
                 ErrorCode::IoError
             }
         })?;
-        let record_path = self.root.join("installed").join(format!("{id}.json"));
-        let prior = self.record(id).ok().flatten();
-        match std::fs::remove_file(&record_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(ErrorCode::IoError),
+        // Keep the verified record as the retry handle until every requested
+        // operation has succeeded. Never delete a replacement installation.
+        let state = self.installation_state(id)?;
+        let current = state.current.ok_or(ErrorCode::StaleHandle)?;
+        if &current != expected {
+            return Err(ErrorCode::StaleHandle);
         }
-        let archived_dir = self.root.join("archived");
-        let archived_path = archived_dir.join(format!("{id}.json"));
+        let archived = state.archived;
+        let marker = ArchivedIdentity {
+            plugin_id: current.plugin_id,
+            installation_id: current.installation_id,
+            digest: current.digest,
+        };
+        let archived_path = self.root.join("archived").join(format!("{id}.json"));
         if keep_identity {
-            if let Some(installed) = &prior {
-                let marker = ArchivedIdentity {
-                    plugin_id: installed.plugin_id.clone(),
-                    installation_id: installed.installation_id.clone(),
-                    digest: installed.digest,
-                };
+            if archived.is_none() {
                 let json = serde_json::to_vec(&marker).map_err(|_| ErrorCode::Internal)?;
-                std::fs::create_dir_all(&archived_dir).map_err(|_| ErrorCode::IoError)?;
                 iris_core::fs_util::atomic_write_private(&archived_path, &json)
                     .map_err(|_| ErrorCode::IoError)?;
             }
         } else {
-            let _ = std::fs::remove_file(&archived_path);
+            remove_data(&marker.installation_id)?;
+            if archived.is_some() {
+                std::fs::remove_file(&archived_path).map_err(|_| ErrorCode::IoError)?;
+            }
         }
-        if let Some(installed) = &prior {
-            let _ = std::fs::remove_file(self.root.join("objects").join(&installed.object));
+        // A previous interrupted removal may already have removed the object.
+        if let Err(error) = std::fs::remove_file(self.root.join("objects").join(current.object))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(ErrorCode::IoError);
         }
-        Ok(prior)
+        std::fs::remove_file(self.root.join("installed").join(format!("{id}.json")))
+            .map_err(|_| ErrorCode::IoError)
     }
     fn install_from(
         &self,
@@ -233,9 +255,9 @@ impl Installer {
         approval: Approval,
         provenance: Provenance<'_>,
         github: Option<GithubSourceRecord>,
-        expected: Option<&Option<Installed>>,
-        expected_archived: Option<&Option<ArchivedIdentity>>,
-    ) -> Result<(Installed, Vec<String>), ErrorCode> {
+        expected: Option<InstallationState>,
+        remove_data: impl FnOnce(&str) -> Result<(), ErrorCode>,
+    ) -> Result<Installed, ErrorCode> {
         if github.as_ref().is_some_and(|gh| !gh.validate()) {
             return Err(ErrorCode::InvalidArgument);
         }
@@ -265,43 +287,18 @@ impl Installer {
                 ErrorCode::IoError
             }
         })?;
-        let prior = self.record(&package.manifest.id)?;
-        let archived = self.archived(&package.manifest.id).ok().flatten();
-        if expected.is_some_and(|expected| *expected != prior)
-            || expected_archived.is_some_and(|expected| *expected != archived)
-        {
+        let state = self.installation_state(&package.manifest.id)?;
+        if expected.is_some_and(|prior| prior != state) {
             return Err(ErrorCode::StaleHandle);
         }
-        let (installation_id, superseded) = match (&approval.previous, &prior, &archived) {
-            (Some((identity, digest)), Some(prior), arch)
-                if &prior.installation_id == identity && &prior.digest == digest =>
+        let (installation_id, obsolete) = match (approval.previous, state.identity()) {
+            (Some((identity, digest)), Some((id, prior_digest)))
+                if identity == id && digest == prior_digest =>
             {
-                let superseded = arch
-                    .as_ref()
-                    .map(|a| a.installation_id.clone())
-                    .filter(|a| a != identity)
-                    .into_iter()
-                    .collect();
-                (identity.clone(), superseded)
+                (identity, None)
             }
-            (Some((identity, digest)), None, Some(arch))
-                if &arch.installation_id == identity && &arch.digest == digest =>
-            {
-                (identity.clone(), Vec::new())
-            }
-            (Some(_), _, _) => return Err(ErrorCode::StaleHandle),
-            (None, prior_opt, arch_opt) => {
-                let mut superseded = Vec::new();
-                if let Some(p) = prior_opt {
-                    superseded.push(p.installation_id.clone());
-                }
-                if let Some(a) = arch_opt
-                    && !superseded.contains(&a.installation_id)
-                {
-                    superseded.push(a.installation_id.clone());
-                }
-                (random_identity()?, superseded)
-            }
+            (Some(_), _) => return Err(ErrorCode::StaleHandle),
+            (None, prior) => (random_identity()?, prior.map(|(id, _)| id)),
         };
         let object = format!("{}-{}.irisplugin", installation_id, hex(&package.digest));
         let objects = self.root.join("objects");
@@ -310,7 +307,8 @@ impl Installer {
         std::fs::create_dir_all(&records).map_err(|_| ErrorCode::IoError)?;
         let destination = objects.join(&object);
         // Immutable object name; collisions are verified rather than overwritten.
-        if destination.exists() {
+        let existing_object = destination.try_exists().map_err(|_| ErrorCode::IoError)?;
+        if existing_object {
             let existing = Package::read_zip(&destination, provenance)?;
             if existing.digest != package.digest {
                 return Err(ErrorCode::Denied);
@@ -349,23 +347,57 @@ impl Installer {
         if json.len() > MESSAGE_LIMIT {
             return Err(ErrorCode::QuotaExceeded);
         }
-        // The old record still points to its valid immutable object if this fails.
-        iris_core::fs_util::atomic_write_private(
-            &records.join(format!("{}.json", record.plugin_id)),
-            &json,
-        )
-        .map_err(|_| ErrorCode::IoError)?;
-        if let Some(prior) = &prior
+        let record_path = records.join(format!("{}.json", record.plugin_id));
+        let archive_path = self
+            .root
+            .join("archived")
+            .join(format!("{}.json", record.plugin_id));
+        let commit = || {
+            // An interrupted retention may have left a second copy. The active
+            // record still protects the identity if the subsequent write fails.
+            if state.current.is_some() && state.archived.is_some() {
+                std::fs::remove_file(&archive_path).map_err(|_| ErrorCode::IoError)?;
+            }
+            // Keep the old identity available for retry if a requested purge
+            // fails. Do this only after staging and syncing the new record.
+            let mut cleanup = obsolete.map(|id| (id, remove_data));
+            let mut cleanup_error = None;
+            iris_core::fs_util::atomic_write_private_checked(&record_path, &json, || {
+                if let Some((id, purge)) = cleanup.take()
+                    && let Err(error) = purge(id)
+                {
+                    cleanup_error = Some(error);
+                    return Err(std::io::Error::other("plugin data removal failed"));
+                }
+                Ok(())
+            })
+            .map_err(|_| cleanup_error.unwrap_or(ErrorCode::IoError))?;
+            if state.current.is_none()
+                && state.archived.is_some()
+                && std::fs::remove_file(&archive_path).is_err()
+            {
+                // This was a reinstall. The old archive remains authoritative.
+                std::fs::remove_file(&record_path).map_err(|_| ErrorCode::IoError)?;
+                return Err(ErrorCode::IoError);
+            }
+            Ok(())
+        };
+        if let Err(error) = commit() {
+            if !existing_object
+                && self
+                    .record(&record.plugin_id)
+                    .is_ok_and(|r| r.as_ref() != Some(&record))
+            {
+                let _ = std::fs::remove_file(destination);
+            }
+            return Err(error);
+        }
+        if let Some(prior) = &state.current
             && prior.object != record.object
         {
             let _ = std::fs::remove_file(objects.join(&prior.object));
         }
-        let _ = std::fs::remove_file(
-            self.root
-                .join("archived")
-                .join(format!("{}.json", record.plugin_id)),
-        );
-        Ok((record, superseded))
+        Ok(record)
     }
 
     pub(crate) fn record(&self, id: &str) -> Result<Option<Installed>, ErrorCode> {
@@ -510,7 +542,7 @@ impl Installer {
                     {
                         return Some(manifest.clone());
                     }
-                    self.read_prior_manifest(r).map(std::sync::Arc::new)
+                    self.read_manifest(r).map(std::sync::Arc::new)
                 });
                 InstallationEntry {
                     plugin_id,
@@ -521,7 +553,7 @@ impl Installer {
             .collect())
     }
 
-    pub(crate) fn read_prior_manifest(&self, record: &Installed) -> Option<Manifest> {
+    pub(crate) fn read_manifest(&self, record: &Installed) -> Option<Manifest> {
         let path = self.root.join("objects").join(&record.object);
         let file =
             iris_core::fs_util::retry_sharing_violation(|| std::fs::File::open(&path)).ok()?;
@@ -533,14 +565,16 @@ impl Installer {
         } else {
             Provenance::User
         };
-        Package::read_prior_manifest_from_zip(&bytes, record.digest, &record.plugin_id, provenance)
+        let package = Package::from_zip(&bytes, provenance).ok()?;
+        (package.digest == record.digest && package.manifest.id == record.plugin_id)
+            .then_some(package.manifest)
     }
 
     pub(crate) fn read_prior_permissions(
         &self,
         record: &Installed,
     ) -> Option<BTreeSet<Capability>> {
-        self.read_prior_manifest(record)
+        self.read_manifest(record)
             .map(|m| m.permissions.into_iter().collect())
     }
 

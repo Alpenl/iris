@@ -12,7 +12,9 @@ use iris_core::settings::Settings;
 use iris_core::store::FolderSkip;
 
 use super::super::WindowShell;
-use super::super::kit::form::{chip_button, segmented, setting_row, stepper_box, toggle};
+use super::super::kit::form::{
+    StepAvailability, chip_button, segmented, setting_row, stepper_box, toggle,
+};
 use super::super::kit::{hstack, section_label, tab_strip_item, vstack};
 use super::super::state::PlaybackView;
 use super::super::strings::settings::{self as s_str, media as s_media};
@@ -35,17 +37,18 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.overlays.playback_view = view;
-        self.text_inputs.active_form_key = None;
-        self.focus.focus(window);
+        self.blur_modal_form_focus(window, cx);
         self.overlays.reset_settings_scroll();
         self.notify_ui(cx);
     }
 }
 
-fn wb_listener<E: 'static>(
+// These commands toggle the latest setting, even when a second click arrives
+// before the previous change has been painted.
+fn wb_listener(
     model: &Entity<WindowShell>,
     mutate: impl Fn(&mut WindowShell) -> WorkbenchDomainChanges + 'static,
-) -> impl Fn(&E, &mut Window, &mut App) + 'static {
+) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
     model_listener(model, move |this, _, _, cx| {
         let wb = mutate(this);
         this.apply_workbench_changes(wb, None, cx);
@@ -121,6 +124,7 @@ fn folder_skip_controls(
             } else {
                 ("folder-outro", rule.outro_seconds)
             };
+            let steps = StepAvailability::between(seconds, 0, u16::MAX);
             let step = |delta: i16| {
                 let value = seconds.saturating_add_signed(delta);
                 edit(if intro {
@@ -138,18 +142,27 @@ fn folder_skip_controls(
             let display = s_media::folder_skip_value(loc, seconds);
             let (label, hint) = s_media::folder_skip_copy(loc, intro);
             let control = hstack(6.)
-                .child(chip_button((id, 2usize), "−10s", false, t).on_click(step(-10)))
+                .child(
+                    chip_button((id, 2usize), "−10s", false, t)
+                        .disabled(!steps.decrease)
+                        .on_click(step(-10)),
+                )
                 .child(stepper_box(
                     (id, 0usize),
                     (id, 1usize),
                     display,
+                    steps,
                     t.window_bg,
                     t,
                     cx,
                     step(-1),
                     step(1),
                 ))
-                .child(chip_button((id, 3usize), "+10s", false, t).on_click(step(10)));
+                .child(
+                    chip_button((id, 3usize), "+10s", false, t)
+                        .disabled(!steps.increase)
+                        .on_click(step(10)),
+                );
             setting_row(label, hint, control, t)
         }))
 }
@@ -218,6 +231,7 @@ fn render_video_page(
                 "set-resume",
                 s.resume_playback,
                 t,
+                None,
                 wb_listener(model, |this| {
                     this.app.workbench_mut().toggle_resume_playback()
                 }),
@@ -231,6 +245,7 @@ fn render_video_page(
                 "set-speed",
                 s.remember_speed,
                 t,
+                None,
                 wb_listener(model, |this| {
                     this.app.workbench_mut().toggle_remember_speed()
                 }),
@@ -280,6 +295,7 @@ fn render_video_page(
                 "set-shot-subs",
                 s.screenshot_subs,
                 t,
+                None,
                 wb_listener(model, |this| {
                     this.app.workbench_mut().toggle_screenshot_subs()
                 }),
@@ -358,6 +374,7 @@ fn render_gestures_page(
                 "set-click-pause",
                 s.single_click_pause,
                 t,
+                None,
                 wb_listener(model, |this| {
                     this.app.workbench_mut().toggle_single_click_pause()
                 }),
@@ -514,6 +531,7 @@ fn render_photo_page(
                 "set-filmstrip",
                 s.photo_filmstrip,
                 t,
+                None,
                 model_listener(model, |this, _, _, cx| {
                     this.toggle_filmstrip_preference(cx);
                 }),

@@ -1,20 +1,30 @@
 //! Handler for the local `IRIS_CONTROL` debug / devtools pipe commands,
 //! delegating headless diagnostic snapshots & debug commands to [`iris_app::AppModel`].
 
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use gpui::{Bounds, Context, Pixels, Window, px, size};
-use iris_api::{DockMode, TitlebarMode};
-use iris_app::EffectiveShellConfig;
+use iris_app::{
+    DebugBoundsJson, DebugColorsJson, DebugPluginsJson, DebugRect, DebugShellJson, DebugSizesJson,
+    DebugToolbarButtonJson, DebugUiJson, DebugWindowSize, EffectiveShellConfig, debug_json_rect,
+    debug_json_string,
+};
 use iris_core::catalog::SidebarMode;
-use iris_core::settings::{DockStyle, WindowFrame, legacy_chrome_style};
+use iris_core::settings::{DockStyle, WindowFrame};
 
 use super::WindowShell;
-use super::chrome::ToolbarButtonProbe;
-use super::controls::visible_toolbar_count_for_width;
+use super::chrome::{PluginButtonProbe, TitlebarState};
 use crate::platform;
 use crate::theme::{BUILTIN_THEMES, ThemeTokens, rgba_to_hex};
+
+/// Per-window dispatch counts. Preview requests may be served from cache.
+#[derive(Default)]
+pub(super) struct TimelineActivity {
+    pub(super) exact: u64,
+    pub(super) fast: u64,
+    pub(super) drag_moves: u64,
+    pub(super) previews: u64,
+}
 
 /// A bounded render workload started explicitly via IRIS_CONTROL. Intervals
 /// measure GPUI's window renders, not monitor presentation or video decoding.
@@ -71,14 +81,25 @@ impl RenderProbe {
 pub(super) fn parse_mouse_command(line: &str) -> Option<(platform::SyntheticMouse, f32, f32)> {
     use platform::SyntheticMouse;
     let (cmd, arg) = line.split_once(' ')?;
+    let mut it = arg.split_whitespace();
     let action = match cmd {
         "move" => SyntheticMouse::Move,
+        "wheel" => {
+            let ticks = it.next_back()?.parse::<i16>().ok()?;
+            // WM_MOUSEWHEEL represents the delta in a signed 16-bit word.
+            if !matches!(ticks, -200..=-1 | 1..=200) {
+                return None;
+            }
+            SyntheticMouse::Wheel(ticks)
+        }
         "click" => SyntheticMouse::Click,
         "double-click" => SyntheticMouse::DoubleClick,
         "right-click" => SyntheticMouse::RightClick,
+        "drag-start" => SyntheticMouse::DragStart,
+        "drag-move" => SyntheticMouse::DragMove,
+        "drag-end" => SyntheticMouse::DragEnd,
         _ => return None,
     };
-    let mut it = arg.split_whitespace();
     let x = it.next()?.parse::<f32>().ok()?;
     let y = it.next()?.parse::<f32>().ok()?;
     (x.is_finite() && y.is_finite() && it.next().is_none()).then_some((action, x, y))
@@ -96,7 +117,6 @@ fn parse_dock_style(raw: &str) -> Option<DockStyle> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "standard" => Some(DockStyle::Standard),
         "floating" => Some(DockStyle::Floating),
-        "dual_row" | "dual-row" => Some(DockStyle::DualRow),
         _ => None,
     }
 }
@@ -112,38 +132,14 @@ fn dock_style_str(style: DockStyle) -> &'static str {
     match style {
         DockStyle::Standard => "standard",
         DockStyle::Floating => "floating",
-        DockStyle::DualRow => "dual_row",
     }
 }
 
-fn titlebar_mode_str(mode: TitlebarMode) -> &'static str {
+fn titlebar_mode_str(mode: TitlebarState) -> &'static str {
     match mode {
-        TitlebarMode::Docked => "docked",
-        TitlebarMode::OverlayHover => "overlay_hover",
-        TitlebarMode::Hidden => "hidden",
-    }
-}
-
-fn dock_mode_str(mode: DockMode) -> &'static str {
-    match mode {
-        DockMode::Docked => "docked",
-        DockMode::FloatingAutoHide => "floating_auto_hide",
-        DockMode::BottomHover => "bottom_hover",
-        DockMode::Hidden => "hidden",
-    }
-}
-
-fn json_opt_f32(val: Option<f32>) -> String {
-    match val {
-        Some(v) if v.is_finite() => format!("{v:.2}"),
-        _ => "null".to_owned(),
-    }
-}
-
-fn sidebar_mode_str(mode: SidebarMode) -> &'static str {
-    match mode {
-        SidebarMode::Playlist => "playlist",
-        SidebarMode::Browse => "browse",
+        TitlebarState::Docked => "docked",
+        TitlebarState::OverlayHover => "overlay_hover",
+        TitlebarState::Hidden => "hidden",
     }
 }
 
@@ -162,67 +158,42 @@ fn normalize_debug_theme_arg(arg: &str) -> Option<String> {
     Some(format!("plugin:{clean}"))
 }
 
-fn json_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 2);
-    out.push('"');
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+fn to_debug_rect(rect: Option<Bounds<Pixels>>) -> Option<DebugRect> {
+    let b = rect?;
+    DebugRect::new(
+        f32::from(b.origin.x),
+        f32::from(b.origin.y),
+        f32::from(b.size.width),
+        f32::from(b.size.height),
+    )
 }
 
-fn json_bounds(rect: Option<Bounds<Pixels>>) -> String {
-    let Some(b) = rect else {
-        return "null".to_owned();
-    };
-    let [x, y, w, h] = [b.origin.x, b.origin.y, b.size.width, b.size.height].map(f32::from);
-    if ![x, y, w, h].into_iter().all(f32::is_finite) {
-        return "null".to_owned();
-    }
-    // Keep the exact f32 width: rounding can move a dock across a toolbar breakpoint.
-    format!(r#"{{"x":{x:.2},"y":{y:.2},"w":{w},"h":{h:.2}}}"#)
+pub(super) fn json_bounds(rect: Option<Bounds<Pixels>>) -> String {
+    debug_json_rect(to_debug_rect(rect))
 }
 
-fn json_toolbar_buttons(buttons: &[ToolbarButtonProbe]) -> String {
+fn to_plugin_buttons<'a>(buttons: &'a [PluginButtonProbe]) -> Vec<DebugToolbarButtonJson<'a>> {
     buttons
         .iter()
-        .map(|button| {
-            format!(
-                r#"{{"plugin_id":{},"id":{},"action_id":{},"bounds":{}}}"#,
-                json_escape(&button.plugin_id),
-                json_escape(&button.id),
-                json_escape(&button.action_id),
-                json_bounds(Some(button.bounds)),
-            )
+        .map(|button| DebugToolbarButtonJson {
+            plugin_id: &button.plugin_id,
+            id: &button.id,
+            action_id: &button.action_id,
+            bounds: to_debug_rect(Some(button.bounds)),
         })
-        .collect::<Vec<_>>()
-        .join(",")
+        .collect()
 }
 
 struct UiJsonInput<'a> {
     theme_id: &'a str,
     ui_size: iris_core::settings::UiSize,
     active_plugin_theme_loaded: bool,
-    window_frame: WindowFrame,
-    dock_style: DockStyle,
     shell: EffectiveShellConfig,
-    titlebar_hidden: bool,
+    titlebar_mode: TitlebarState,
     titlebar_visible: bool,
-    sidebar_entries_visible: bool,
+    viewport_drag_window: bool,
     effective_sidebar_width: f32,
     directory_open: bool,
-    sidebar_tabs: &'a [SidebarMode],
     dock_visible: bool,
     chrome_visible: bool,
     consent_open: bool,
@@ -232,6 +203,8 @@ struct UiJsonInput<'a> {
     window_h: f32,
     tokens: ThemeTokens,
     bounds_settings: Option<Bounds<Pixels>>,
+    bounds_frame_toggle: Option<Bounds<Pixels>>,
+    bounds_presets: Option<Bounds<Pixels>>,
     bounds_sidebar_toggle: Option<Bounds<Pixels>>,
     bounds_dock: Option<Bounds<Pixels>>,
     bounds_more_menu: Option<Bounds<Pixels>>,
@@ -241,9 +214,11 @@ struct UiJsonInput<'a> {
     toolbar_total: usize,
     toolbar_visible: usize,
     toolbar_inline: bool,
-    toolbar_buttons: &'a [ToolbarButtonProbe],
-    toolbar_overflow_buttons: &'a [ToolbarButtonProbe],
+    toolbar_buttons: &'a [PluginButtonProbe],
+    toolbar_overflow_buttons: &'a [PluginButtonProbe],
     status_total: usize,
+    status_visible: usize,
+    status_buttons: &'a [PluginButtonProbe],
     overlay_nodes: usize,
     timed_cues: usize,
 }
@@ -253,114 +228,88 @@ fn format_ui_json(input: &UiJsonInput<'_>) -> String {
         .theme_id
         .strip_prefix("plugin:")
         .unwrap_or(input.theme_id);
-    let tabs_json = input
-        .sidebar_tabs
-        .iter()
-        .map(|tab| json_escape(sidebar_mode_str(*tab)))
-        .collect::<Vec<_>>()
-        .join(",");
-    let installed_plugins_json = input
-        .installed_plugins
-        .iter()
-        .map(String::as_str)
-        .map(json_escape)
-        .collect::<Vec<_>>()
-        .join(",");
     let t = input.tokens;
     let s = input.shell;
-    let frameless = s.frame == WindowFrame::Frameless;
-    let mut json = format!(
-        concat!(
-            r#"{{"theme_id":{},"active_plugin_theme_loaded":{},"window_frame":{},"dock_style":{},"#,
-            r#""directory_open":{},"sidebar_tabs":[{}],"dock_visible":{},"chrome_visible":{},"#,
-            r#""consent_open":{},"installed_plugins":[{}],"renders":{},"window":{{"w":{:.2},"h":{:.2}}},"#,
-            r#""shell":{{"frameless":{},"titlebar_mode":{},"titlebar_hidden":{},"titlebar_visible":{},"#,
-            r#""dock_mode":{},"hide_dividers":{},"sidebar_entries_visible":{},"viewport_drag_window":{},"#,
-            r#""fit_window_to_video":{},"effective_sidebar_width":{:.2},"floating_dock_max_width":{},"dock_margin":{}}},"#,
-            r#""colors":{{"window_bg":{},"dock_bg":{},"text":{},"text_muted":{},"text_dim":{},"text_faint":{},"#,
-            r#""accent":{},"accent_text":{},"danger":{},"line":{},"line_strong":{}}},"#,
-            r#""bounds":{{"settings":{},"sidebar_toggle":{},"dock":{},"more_menu":{},"plugin_overflow":{},"info":{},"app_menu":{}}},"#,
-            r#""plugins":{{"toolbar_total":{},"toolbar_visible":{},"toolbar_inline":{},"#,
-            r#""toolbar_buttons":[{}],"toolbar_overflow_buttons":[{}],"status_total":{},"overlay_nodes":{},"timed_cues":{}}},"#,
-            r#""ui_size":{},"layout_scale":{},"sizes":{{"#,
-        ),
-        json_escape(public_theme_id),
-        input.active_plugin_theme_loaded,
-        json_escape(window_frame_str(input.window_frame)),
-        json_escape(dock_style_str(input.dock_style)),
-        input.directory_open,
-        tabs_json,
-        input.dock_visible,
-        input.chrome_visible,
-        input.consent_open,
-        installed_plugins_json,
-        input.renders,
-        input.window_w,
-        input.window_h,
-        frameless,
-        json_escape(titlebar_mode_str(s.titlebar)),
-        input.titlebar_hidden,
-        input.titlebar_visible,
-        json_escape(dock_mode_str(s.dock)),
-        s.hide_dividers,
-        input.sidebar_entries_visible,
-        s.viewport_drag_window,
-        s.fit_window_to_video,
-        input.effective_sidebar_width,
-        json_opt_f32(s.floating_dock_max_width),
-        json_opt_f32(s.dock_margin),
-        json_escape(&rgba_to_hex(t.window_bg)),
-        json_escape(&rgba_to_hex(t.dock_bg)),
-        json_escape(&rgba_to_hex(t.text)),
-        json_escape(&rgba_to_hex(t.text_muted)),
-        json_escape(&rgba_to_hex(t.text_dim)),
-        json_escape(&rgba_to_hex(t.text_faint)),
-        json_escape(&rgba_to_hex(t.accent)),
-        json_escape(&rgba_to_hex(t.accent_text)),
-        json_escape(&rgba_to_hex(t.danger)),
-        json_escape(&rgba_to_hex(t.line)),
-        json_escape(&rgba_to_hex(t.line_strong)),
-        json_bounds(input.bounds_settings),
-        json_bounds(input.bounds_sidebar_toggle),
-        json_bounds(input.bounds_dock),
-        json_bounds(input.bounds_more_menu),
-        json_bounds(input.bounds_plugin_overflow),
-        json_bounds(input.bounds_info),
-        json_bounds(input.bounds_app_menu),
-        input.toolbar_total,
-        input.toolbar_visible,
-        input.toolbar_inline,
-        json_toolbar_buttons(input.toolbar_buttons),
-        json_toolbar_buttons(input.toolbar_overflow_buttons),
-        input.status_total,
-        input.overlay_nodes,
-        input.timed_cues,
-        json_escape(input.ui_size.as_str()),
-        input.ui_size.layout_scale(),
-    );
-    let sizes = [
-        ("text_xs", t.text_xs),
-        ("text_sm", t.text_sm),
-        ("text_md", t.text_md),
-        ("text_lg", t.text_lg),
-        ("icon_sm", t.icon_sm),
-        ("icon_md", t.icon_md),
-        ("icon_lg", t.icon_lg),
-        ("control_h_sm", t.control_h_sm),
-        ("control_h_md", t.control_h_md),
-        ("row_h", t.row_h),
-        ("dock_h", t.dock_h),
-        ("titlebar_h", t.titlebar_h),
-    ];
-    json.push_str(
-        &sizes
-            .into_iter()
-            .map(|(name, value)| format!("\"{name}\":{}", f32::from(value)))
-            .collect::<Vec<_>>()
-            .join(","),
-    );
-    json.push_str("}}");
-    json
+    DebugUiJson {
+        theme_id: public_theme_id,
+        active_plugin_theme_loaded: input.active_plugin_theme_loaded,
+        window_frame: window_frame_str(s.frame),
+        dock_style: dock_style_str(s.dock_style),
+        directory_open: input.directory_open,
+        dock_visible: input.dock_visible,
+        chrome_visible: input.chrome_visible,
+        consent_open: input.consent_open,
+        installed_plugins: input.installed_plugins,
+        renders: input.renders,
+        window: DebugWindowSize {
+            w: input.window_w,
+            h: input.window_h,
+        },
+        shell: DebugShellJson {
+            frameless: s.frame == WindowFrame::Frameless,
+            titlebar_mode: titlebar_mode_str(input.titlebar_mode),
+            titlebar_visible: input.titlebar_visible,
+            hide_dividers: s.hide_dividers,
+            viewport_drag_window: input.viewport_drag_window,
+            fit_window_to_video: s.fit_window_to_video,
+            effective_sidebar_width: input.effective_sidebar_width,
+            floating_dock_max_width: s.floating_dock_max_width.filter(|v| v.is_finite()),
+            dock_margin: s.dock_margin.filter(|v| v.is_finite()),
+        },
+        colors: DebugColorsJson {
+            window_bg: rgba_to_hex(t.window_bg),
+            dock_bg: rgba_to_hex(t.dock_bg),
+            text: rgba_to_hex(t.text),
+            text_muted: rgba_to_hex(t.text_muted),
+            text_dim: rgba_to_hex(t.text_dim),
+            text_faint: rgba_to_hex(t.text_faint),
+            accent: rgba_to_hex(t.accent),
+            accent_text: rgba_to_hex(t.accent_text),
+            danger: rgba_to_hex(t.danger),
+            line: rgba_to_hex(t.line),
+            line_strong: rgba_to_hex(t.line_strong),
+        },
+        bounds: DebugBoundsJson {
+            settings: to_debug_rect(input.bounds_settings),
+            frame_toggle: to_debug_rect(input.bounds_frame_toggle),
+            presets: to_debug_rect(input.bounds_presets),
+            sidebar_toggle: to_debug_rect(input.bounds_sidebar_toggle),
+            dock: to_debug_rect(input.bounds_dock),
+            more_menu: to_debug_rect(input.bounds_more_menu),
+            plugin_overflow: to_debug_rect(input.bounds_plugin_overflow),
+            info: to_debug_rect(input.bounds_info),
+            app_menu: to_debug_rect(input.bounds_app_menu),
+        },
+        plugins: DebugPluginsJson {
+            toolbar_total: input.toolbar_total,
+            toolbar_visible: input.toolbar_visible,
+            toolbar_inline: input.toolbar_inline,
+            toolbar_buttons: to_plugin_buttons(input.toolbar_buttons),
+            toolbar_overflow_buttons: to_plugin_buttons(input.toolbar_overflow_buttons),
+            status_total: input.status_total,
+            status_visible: input.status_visible,
+            status_buttons: to_plugin_buttons(input.status_buttons),
+            overlay_nodes: input.overlay_nodes,
+            timed_cues: input.timed_cues,
+        },
+        ui_size: input.ui_size.as_str(),
+        layout_scale: input.ui_size.layout_scale(),
+        sizes: DebugSizesJson {
+            text_xs: f32::from(t.text_xs),
+            text_sm: f32::from(t.text_sm),
+            text_md: f32::from(t.text_md),
+            text_lg: f32::from(t.text_lg),
+            icon_sm: f32::from(t.icon_sm),
+            icon_md: f32::from(t.icon_md),
+            icon_lg: f32::from(t.icon_lg),
+            control_h_sm: f32::from(t.control_h_sm),
+            control_h_md: f32::from(t.control_h_md),
+            row_h: f32::from(t.row_h),
+            dock_h: f32::from(t.dock_h),
+            titlebar_h: f32::from(t.titlebar_h),
+        },
+    }
+    .to_json_string()
 }
 
 impl WindowShell {
@@ -376,6 +325,10 @@ impl WindowShell {
             parts.next().unwrap_or("").trim(),
         );
         match cmd {
+            "preview" => {
+                let state = self.preview_command(arg, window, cx);
+                eprintln!("[iris/control] preview {state}");
+            }
             // GPUI's public keystroke dispatch covers key-down only. Exercise
             // our release handler directly, without synthesizing OS input.
             "key-up" => match gpui::Keystroke::parse(arg) {
@@ -400,10 +353,12 @@ impl WindowShell {
                     platform::window_visibility(window)
                 );
             }
-            "snap" => match platform::snapshot_window(window, Path::new(arg)) {
-                Ok(()) => eprintln!("[iris/control] snap {arg} ok"),
-                Err(e) => eprintln!("[iris/control] snap failed: {e:#}"),
-            },
+            "snap" => {
+                platform::snapshot_window(window, Path::new(arg), |path, result| match result {
+                    Ok(()) => eprintln!("[iris/control] snap {} ok", path.display()),
+                    Err(e) => eprintln!("[iris/control] snap failed: {e:#}"),
+                })
+            }
             "resize" => {
                 let mut it = arg.split_whitespace().filter_map(|s| s.parse::<f32>().ok());
                 if let (Some(w), Some(h)) = (it.next(), it.next()) {
@@ -447,7 +402,7 @@ impl WindowShell {
                 let snap = self.app.debug_state_snapshot();
                 let vp_size = window.viewport_size();
                 eprintln!(
-                    "[iris/control] state pos={:.2} dur={:.2} paused={} vol={} muted={} speed={:.2} loop={} on_eof={} aspect={:?} sub_delay={:.1} video={:?} hwdec={} dir={} dir_w={:.0} side={:?} popup={} settings={} info={} popover={:?} chrome={} fullscreen={} video_rect={:?} dock={:?} filter={:?} favorite={} renders={} win=({:.1},{:.1}) visibility={}",
+                    "[iris/control] state pos={:.2} dur={:.2} paused={} vol={} muted={} speed={:.2} loop={} on_eof={} aspect={:?} sub_delay={:.1} video={:?} hwdec={} dir={} dir_w={:.0} side={:?} popup={} settings={} info={} popover={:?} chrome={} fullscreen={} video_rect={:?} dock={:?} filter={:?} favorite={} renders={} win=({:.1},{:.1}) capture={} visibility={}",
                     snap.time_pos,
                     snap.duration,
                     snap.paused,
@@ -467,7 +422,7 @@ impl WindowShell {
                     self.overlays.settings_open,
                     self.overlays.info_open,
                     self.overlays.popover,
-                    self.chrome.chrome_visible,
+                    self.chrome.dock_revealed,
                     window.is_fullscreen(),
                     self.active().rect.get().map(|r| r.0),
                     self.chrome.probes.dock_bounds.get().map(|b| (
@@ -481,18 +436,21 @@ impl WindowShell {
                     self.chrome.render.render_count(),
                     f32::from(vp_size.width),
                     f32::from(vp_size.height),
+                    platform::snapshot_backend(),
                     platform::window_visibility(window),
                 );
+            }
+            "gallery" => {
+                eprintln!("[iris/control] gallery {}", self.gallery_debug());
             }
             "ui" => {
                 let snap = self.app.debug_ui_snapshot();
                 let shell = self.effective_shell_config();
                 eprintln!(
-                    "[iris/control] ui frame={:?} dock_style={:?} tb_mode={:?} dock_mode={:?} hide_div={} dir_open={} seek_step={:.1} top={} filmstrip={} thumbs={} sb_mode={:?} rows={} queue={} search_open={} search_q={:?} palette={} palette_q={:?} scheme={:?} theme={} tb_hover={} ctx_menu={} modal={} consent={} sources={} osd={:?} toast={:?}",
+                    "[iris/control] ui frame={:?} dock_style={:?} tb_mode={:?} hide_div={} dir_open={} seek_step={:.1} top={} filmstrip={} thumbs={} sb_mode={:?} rows={} queue={} search_open={} search_q={:?} palette={} palette_q={:?} scheme={:?} theme={} tb_hover={} ctx_menu={} modal={} consent={} sources={} osd={:?} toast={:?}",
                     snap.window_frame,
                     snap.dock_style,
-                    shell.titlebar,
-                    shell.dock,
+                    self.shell_presentation().titlebar,
                     shell.hide_dividers,
                     snap.directory_open,
                     snap.seek_step,
@@ -516,6 +474,40 @@ impl WindowShell {
                     self.chrome.feedback.osd(),
                     self.chrome.feedback.toast(),
                 );
+            }
+            #[cfg(feature = "devtools")]
+            "photo-transfer" => {
+                use crate::platform::photo_transfer::Target;
+                if !matches!(Target::resolve(), Some(Target::Isolated { .. })) {
+                    eprintln!("[iris/control] photo-transfer null");
+                    return;
+                }
+                eprintln!(
+                    r#"[iris/control] photo-transfer {{"debug":{},"active":{},"focus":"{}","rendered_menu":{},"copy":{},"export":{}}}"#,
+                    cfg!(debug_assertions),
+                    window.is_window_active(),
+                    self.focused_transfer_action(window, cx),
+                    self.chrome.render.context_menu_scene.get(),
+                    self.can_copy_photo(),
+                    self.can_export_photos()
+                );
+            }
+            "photo-background" => {
+                use iris_core::photo::PhotoBackground;
+                let mode = match arg {
+                    "dark" => PhotoBackground::Dark,
+                    "light" => PhotoBackground::Light,
+                    "checker" => PhotoBackground::Checker,
+                    _ => {
+                        eprintln!("[iris/control] photo-background invalid");
+                        return;
+                    }
+                };
+                if self.set_photo_background(mode, cx) {
+                    eprintln!("[iris/control] photo-background ok");
+                } else {
+                    eprintln!("[iris/control] photo-background unavailable");
+                }
             }
             "photo-path-matches" => {
                 let path = Path::new(arg);
@@ -545,9 +537,26 @@ impl WindowShell {
             "interaction" => {
                 // Do not dump media paths, clipboard data or user-entered text.
                 let (epoch, buckets, thumbnails) = self.video_preview.debug_cache_state();
+                let image = self.active().image;
+                let width_index = self
+                    .photo_width_menu_index()
+                    .map_or_else(|| "null".into(), |n| n.to_string());
+                let scroll_y = if image.fits_width()
+                    && self.photo_ready()
+                    && !self.settings().privacy_mode
+                    && self.playback_view().may_share_current_identity()
+                {
+                    let (viewport, media) = self.image_geometry();
+                    let height = image.displayed(viewport, media)[1];
+                    let extent = (height - viewport[1]).max(0.);
+                    let offset = (extent * 0.5 - image.pan[1] * height).clamp(0., extent);
+                    format!("[{offset:.3},{extent:.3}]")
+                } else {
+                    "null".into()
+                };
                 let zoom_label =
                     if self.playback_view().kind() == Some(iris_core::library::Kind::Photo) {
-                        json_escape(&self.photo_zoom_label(f64::from(window.scale_factor())))
+                        debug_json_string(&self.photo_zoom_label(f64::from(window.scale_factor())))
                     } else {
                         "null".to_owned()
                     };
@@ -558,6 +567,10 @@ impl WindowShell {
                     .get()
                     .map(|(id, sec)| format!("{{\"bucket\":{sec},\"id\":{}}}", id.0));
                 let wb = self.app.workbench();
+                let sort = self
+                    .catalog()
+                    .active_sort()
+                    .map_or_else(String::new, |(by, order)| format!("{by:?}-{order:?}"));
                 let culling = if self.app.can_cull_photos() && !self.media_load_pending() {
                     let controls = self
                         .chrome
@@ -596,28 +609,49 @@ impl WindowShell {
                 eprintln!(
                     concat!(
                         "[iris/control] interaction {{\"window_id\":{},\"viewport_focus\":{},",
+                        "\"search_focus\":{},\"overlay_focus\":{},\"form_focus\":{},",
+                        "\"add_source\":{},\"focused_form\":{},",
+                        "\"dialog_open\":{},\"context_menu_scene\":{},",
                         "\"palette_open\":{},\"palette_focus\":{},\"query_chars\":{},",
                         "\"pause_dispatches\":{},\"privacy\":{},\"save_pending\":{},",
+                        "\"timeline_activity\":{{\"held\":{},\"drag_moves\":{},",
+                        "\"exact\":{},\"fast\":{},\"previews\":{}}},",
                         "\"write_blocked\":{},\"preview_epoch\":{},\"hover_buckets\":{:?},",
                         "\"video_thumbnails\":{},\"photo_thumbnails\":{},\"media_ready\":{},{}, ",
-                        "\"photo_zoom\":{},\"photo_zoom_label\":{},\"filmstrip\":{},\"slideshow\":{},",
+                        "\"photo_zoom\":{},\"photo_zoom_label\":{},\"filmstrip\":{},\"slideshow\":{},\"photo_shuffled\":{},",
+                        "\"photo_width_index\":{},\"photo_fit_width\":{},\"photo_scroll_y\":{},",
+                        "\"photo_sort_button\":{},\"photo_sort\":\"{}\",\"photo_sorting\":{},",
                         "\"directory_covers\":[{}],\"photo_culling\":{},\"retry_settings\":{},",
                         "\"painted_preview\":{},\"timeline\":{}}}"
                     ),
                     self.window_id,
                     self.focus.is_focused(window),
+                    self.text_inputs.search_focus.is_focused(window),
+                    self.text_inputs.overlay_focus.is_focused(window),
+                    self.text_inputs.form_focus.is_focused(window),
+                    json_bounds(self.chrome.probes.add_source.get()),
+                    json_bounds(self.text_inputs.focused_form_bounds(window)),
+                    self.overlays.dialog.is_some(),
+                    self.chrome.render.context_menu_scene.get(),
                     self.overlays.palette_open,
                     self.text_inputs.palette_focus.is_focused(window),
                     self.text_inputs.palette_input.text().chars().count(),
                     self.pause_dispatches,
                     self.settings().privacy_mode,
                     wb.settings_save_pending(),
+                    self.chrome.scrub.seeking,
+                    self.timeline_activity.drag_moves,
+                    self.timeline_activity.exact,
+                    self.timeline_activity.fast,
+                    self.timeline_activity.previews,
                     wb.is_settings_write_blocked(),
                     epoch,
                     buckets,
                     thumbnails,
                     self.catalog_ui.thumbs.len(),
-                    if self.playback_view().kind() == Some(iris_core::library::Kind::Photo) {
+                    if self.photo_open_failed() {
+                        false
+                    } else if self.playback_view().kind() == Some(iris_core::library::Kind::Photo) {
                         self.photo_ready()
                     } else {
                         !self.media_load_pending()
@@ -629,6 +663,13 @@ impl WindowShell {
                     zoom_label,
                     json_bounds(self.chrome.probes.filmstrip_bounds.get()),
                     self.catalog_ui.slideshow.is_active(),
+                    self.catalog_ui.slideshow.shuffled(),
+                    width_index,
+                    image.fits_width(),
+                    scroll_y,
+                    json_bounds(self.chrome.probes.photo_sort.get()),
+                    sort,
+                    self.catalog_ui.capture_sort.is_some(),
                     covers,
                     culling,
                     json_bounds(self.chrome.probes.retry_settings.get()),
@@ -647,51 +688,24 @@ impl WindowShell {
                 let status_total = self.visible_status_badges().len();
                 let overlay_nodes = self.plugins().overlay_nodes().count();
                 let timed_cues = self.plugins().overlay_frame().map_or(0, |f| f.cues.len());
-                let dock_visible =
-                    self.dock_is_visible() && (!self.floating_dock_active() || self.chrome_shown());
-                let toolbar_inline = dock_visible
-                    && self
-                        .current_dock_visibility(window)
-                        .is_some_and(|v| v.show_plugin_toolbar);
-                let titlebar_visible = pres.docked_titlebar || self.show_overlay_titlebar();
-                let titlebar_hidden = !titlebar_visible;
-                let has_bottom_entries =
-                    self.has_sidebar_bottom_entries(f32::from(vp_size.width), tokens);
-                let sidebar_entries_visible = self.sidebar_is_visible()
-                    && shell.shows_sidebar_entries()
-                    && (!has_bottom_entries
-                        || self.sidebar_bottom_entries_pinned()
-                        || self.chrome.sidebar_bottom_hover
-                        || self.sidebar_bottom_held_by_popover());
-                let bounds_app_menu = if self.overlays.is_app_menu_from_sidebar() {
-                    probes
-                        .anchor_sidebar_app_menu
-                        .get()
-                        .or_else(|| probes.anchor_titlebar_app_menu.get())
-                } else {
-                    probes
-                        .anchor_titlebar_app_menu
-                        .get()
-                        .or_else(|| probes.anchor_sidebar_app_menu.get())
-                };
+                let dock_visible = self.dock_is_visible();
+                let layout = self
+                    .current_dock_visibility(window)
+                    .filter(|_| dock_visible);
+                let toolbar_inline = layout.and_then(|v| v.toolbar_inline);
                 let json = format_ui_json(&UiJsonInput {
                     theme_id: snap.theme_id,
                     ui_size: self.settings().ui_size,
                     active_plugin_theme_loaded: snap.active_plugin_theme_loaded,
-                    window_frame: snap.window_frame,
-                    dock_style: snap.dock_style,
                     shell,
-                    titlebar_hidden,
-                    titlebar_visible,
-                    sidebar_entries_visible,
-                    effective_sidebar_width: self.effective_sidebar_width_for(
-                        f32::from(vp_size.width),
-                        self.is_fullscreen(),
-                    ),
+                    titlebar_mode: pres.titlebar,
+                    titlebar_visible: self.titlebar_visible(),
+                    viewport_drag_window: pres.viewport_drag_window,
+                    effective_sidebar_width: self
+                        .effective_sidebar_content_width(f32::from(vp_size.width)),
                     directory_open: snap.directory_open,
-                    sidebar_tabs: &snap.sidebar_tabs,
                     dock_visible,
-                    chrome_visible: self.chrome_shown(),
+                    chrome_visible: self.chrome.dock_revealed,
                     consent_open: snap.consent_open,
                     installed_plugins: &snap.installed_plugins,
                     renders: self.chrome.render.render_count(),
@@ -704,20 +718,17 @@ impl WindowShell {
                     bounds_more_menu: probes.anchor_more.get(),
                     bounds_plugin_overflow: probes.anchor_plugin_overflow.get(),
                     bounds_info: probes.info_bounds.get(),
-                    bounds_app_menu,
+                    bounds_app_menu: probes.anchor_titlebar_app_menu.get(),
+                    bounds_frame_toggle: probes.anchor_frame_toggle.get(),
+                    bounds_presets: probes.anchor_presets.get(),
                     toolbar_total,
-                    toolbar_inline,
-                    toolbar_visible: if toolbar_inline {
-                        visible_toolbar_count_for_width(
-                            toolbar_total,
-                            self.plugin_slot_norm_width(Some(window)),
-                        )
-                    } else {
-                        0
-                    },
+                    toolbar_inline: toolbar_inline.is_some(),
+                    toolbar_visible: toolbar_inline.unwrap_or_default(),
+                    status_visible: layout.and_then(|v| v.status_inline).unwrap_or_default(),
                     toolbar_buttons: &probes.toolbar_buttons.borrow(),
                     toolbar_overflow_buttons: &probes.toolbar_overflow_buttons.borrow(),
                     status_total,
+                    status_buttons: &probes.status_buttons.borrow(),
                     overlay_nodes,
                     timed_cues,
                 });
@@ -757,15 +768,6 @@ impl WindowShell {
                 }
                 None => {
                     eprintln!("[iris/control] set_dock_style {arg} failed: invalid dock style");
-                }
-            },
-            "set_chrome_style" => match legacy_chrome_style(arg) {
-                Some((frame, dock)) => {
-                    self.set_window_layout_pref(frame, dock, Some(window), cx);
-                    eprintln!("[iris/control] set_chrome_style {arg} ok");
-                }
-                None => {
-                    eprintln!("[iris/control] set_chrome_style {arg} failed: invalid style");
                 }
             },
             "get" => match self.app.debug_mpv_property(arg) {
@@ -852,16 +854,36 @@ mod tests {
             ("click", SyntheticMouse::Click),
             ("double-click", SyntheticMouse::DoubleClick),
             ("right-click", SyntheticMouse::RightClick),
+            ("drag-start", SyntheticMouse::DragStart),
+            ("drag-move", SyntheticMouse::DragMove),
+            ("drag-end", SyntheticMouse::DragEnd),
         ] {
             let input = format!("{name} 1.25 -2");
             assert_eq!(parse_mouse_command(&input), Some((action, 1.25, -2.)));
         }
+        for n in [-200, -1, 1, 200] {
+            let input = format!("wheel 150.5 280 {n}");
+            assert_eq!(
+                parse_mouse_command(&input),
+                Some((SyntheticMouse::Wheel(n), 150.5, 280.))
+            );
+        }
         for invalid in [
+            "wheel 12 20",
+            "wheel nan 20 1",
+            "wheel 12 20 1.5",
+            "wheel 12 20 -201",
+            "wheel 12 20 201",
+            "wheel 12 20 0",
+            "wheel 12 20 1 extra",
             "click NaN 1",
             "move 2 inf",
             "double-click 5",
             "click x 1 2",
             "right-click 1 2 3",
+            "drag-start -inf 1",
+            "drag-move 1",
+            "drag-end 0 0 extra",
             "bogus 0 1",
         ] {
             assert!(parse_mouse_command(invalid).is_none());
@@ -870,9 +892,9 @@ mod tests {
 
     use gpui::{Bounds, point, px, size};
     use iris_app::EffectiveShellConfig;
-    use iris_core::catalog::SidebarMode;
     use iris_core::settings::{DockStyle, WindowFrame};
 
+    use super::super::chrome::TitlebarState;
     use super::{
         UiJsonInput, format_ui_json, normalize_debug_theme_arg, parse_dock_style,
         parse_window_frame,
@@ -918,14 +940,14 @@ mod tests {
         assert_eq!(parse_window_frame("bogus"), None);
         assert_eq!(parse_dock_style("standard"), Some(DockStyle::Standard));
         assert_eq!(parse_dock_style("floating"), Some(DockStyle::Floating));
-        assert_eq!(parse_dock_style("dual_row"), Some(DockStyle::DualRow));
-        assert_eq!(parse_dock_style("dual-row"), Some(DockStyle::DualRow));
+        assert_eq!(parse_dock_style("dual_row"), None);
+        assert_eq!(parse_dock_style("dual-row"), None);
         assert_eq!(parse_dock_style("bogus"), None);
     }
 
     #[test]
     fn toolbar_probes_keep_exact_width_and_expire_before_the_next_frame() {
-        use super::super::chrome::{LayoutProbes, ToolbarButtonProbe};
+        use super::super::chrome::{LayoutProbes, PluginButtonProbe};
 
         let probes = LayoutProbes::default();
         let bounds = Bounds::new(point(px(20.), px(32.)), size(px(1119.9999), px(28.)));
@@ -933,21 +955,64 @@ mod tests {
         let invalid = Bounds::new(point(px(0.), px(0.)), size(px(f32::NAN), px(1.)));
         assert_eq!(super::json_bounds(Some(invalid)), "null");
         probes.anchor_plugin_overflow.set(Some(bounds));
-        for group in [&probes.toolbar_buttons, &probes.toolbar_overflow_buttons] {
-            group.borrow_mut().push(ToolbarButtonProbe {
+        for group in [
+            &probes.toolbar_buttons,
+            &probes.toolbar_overflow_buttons,
+            &probes.status_buttons,
+        ] {
+            group.borrow_mut().push(PluginButtonProbe {
                 plugin_id: "example.test".into(),
                 id: "button\"1".into(),
                 action_id: "action\n1".into(),
                 bounds,
             });
-            let item = super::json_toolbar_buttons(&group.borrow());
-            assert!(item.contains(r#""id":"button\"1","action_id":"action\n1""#));
-            assert!(!item.contains('\n'));
+            let json = format_ui_json(&UiJsonInput {
+                theme_id: "graphite",
+                ui_size: iris_core::settings::UiSize::Standard,
+                active_plugin_theme_loaded: false,
+                shell: EffectiveShellConfig::preset(WindowFrame::Standard, DockStyle::Standard),
+                titlebar_mode: TitlebarState::Docked,
+                titlebar_visible: true,
+                viewport_drag_window: false,
+                effective_sidebar_width: 280.0,
+                directory_open: false,
+                dock_visible: true,
+                chrome_visible: true,
+                consent_open: false,
+                installed_plugins: &[],
+                renders: 1,
+                window_w: 1280.0,
+                window_h: 800.0,
+                tokens: ThemeTokens::default(),
+                bounds_settings: None,
+                bounds_frame_toggle: None,
+                bounds_presets: None,
+                bounds_sidebar_toggle: None,
+                bounds_dock: None,
+                bounds_more_menu: None,
+                bounds_plugin_overflow: None,
+                bounds_info: None,
+                bounds_app_menu: None,
+                toolbar_total: 1,
+                toolbar_visible: 1,
+                toolbar_inline: true,
+                toolbar_buttons: &group.borrow(),
+                toolbar_overflow_buttons: &[],
+                status_total: 0,
+                status_visible: 0,
+                status_buttons: &[],
+                overlay_nodes: 0,
+                timed_cues: 0,
+            });
+            assert!(json.contains(r#""id":"button\"1","action_id":"action\n1""#));
+            assert!(json.contains("\"w\":1119.9999"));
+            assert!(!json.contains('\n'));
         }
         probes.reset_frame_anchors();
         assert!(probes.anchor_plugin_overflow.get().is_none());
         assert!(probes.toolbar_buttons.borrow().is_empty());
         assert!(probes.toolbar_overflow_buttons.borrow().is_empty());
+        assert!(probes.status_buttons.borrow().is_empty());
     }
 
     #[test]
@@ -956,15 +1021,17 @@ mod tests {
             theme_id: "plugin:example.cinema-ui",
             ui_size: iris_core::settings::UiSize::Standard,
             active_plugin_theme_loaded: true,
-            window_frame: WindowFrame::Standard,
-            dock_style: DockStyle::Floating,
             shell: EffectiveShellConfig::preset(WindowFrame::Standard, DockStyle::Floating),
-            titlebar_hidden: false,
+            titlebar_mode: TitlebarState::Docked,
             titlebar_visible: true,
-            sidebar_entries_visible: false,
+            viewport_drag_window: false,
+            bounds_frame_toggle: Some(Bounds::new(
+                point(px(1368.), px(4.)),
+                size(px(28.), px(28.)),
+            )),
+            bounds_presets: None,
             effective_sidebar_width: 280.0,
             directory_open: false,
-            sidebar_tabs: &[SidebarMode::Playlist, SidebarMode::Browse],
             dock_visible: false,
             chrome_visible: true,
             consent_open: true,
@@ -992,18 +1059,22 @@ mod tests {
             toolbar_buttons: &[],
             toolbar_overflow_buttons: &[],
             status_total: 2,
+            status_visible: 0,
+            status_buttons: &[],
             overlay_nodes: 3,
             timed_cues: 1,
         });
         assert!(!json.contains('\n'));
+        assert!(!json.contains("\"sidebar_tabs\""));
+        assert!(!json.contains("\"titlebar_hidden\""));
+        assert!(!json.contains("\"dock_mode\""));
         assert!(json.contains("\"ui_size\":\"standard\""));
-        assert!(json.contains("\"text_md\":13"));
-        assert!(json.contains("\"icon_sm\":14"));
+        assert!(json.contains("\"text_md\":13.0"));
+        assert!(json.contains("\"icon_sm\":14.0"));
         assert!(json.contains("\"theme_id\":\"example.cinema-ui\""));
         assert!(json.contains("\"active_plugin_theme_loaded\":true"));
         assert!(json.contains("\"window_frame\":\"standard\""));
         assert!(json.contains("\"dock_style\":\"floating\""));
-        assert!(json.contains("\"sidebar_tabs\":[\"playlist\",\"browse\"]"));
         assert!(json.contains("\"consent_open\":true"));
         assert!(json.contains("\"installed_plugins\":[\"example.cinema-ui\",\"iris.guides\"]"));
         assert!(json.contains("\"dock\":null"));
@@ -1014,21 +1085,21 @@ mod tests {
         assert!(json.contains("\"layout_scale\":1.08333"));
         assert!(json.contains("\"frameless\":false"));
         assert!(json.contains("\"titlebar_mode\":\"docked\""));
-        assert!(json.contains("\"dock_mode\":\"floating_auto_hide\""));
+        assert!(json.contains("\"titlebar_visible\":true"));
+        assert!(json.contains("\"viewport_drag_window\":false"));
 
         let min_json = format_ui_json(&UiJsonInput {
             theme_id: "graphite",
             ui_size: iris_core::settings::UiSize::Standard,
             active_plugin_theme_loaded: false,
-            window_frame: WindowFrame::Frameless,
-            dock_style: DockStyle::Standard,
             shell: EffectiveShellConfig::preset(WindowFrame::Frameless, DockStyle::Standard),
-            titlebar_hidden: true,
+            titlebar_mode: TitlebarState::OverlayHover,
             titlebar_visible: false,
-            sidebar_entries_visible: true,
+            viewport_drag_window: true,
+            bounds_frame_toggle: None,
+            bounds_presets: None,
             effective_sidebar_width: 240.0,
-            directory_open: true,
-            sidebar_tabs: &[SidebarMode::Playlist, SidebarMode::Browse],
+            directory_open: false,
             dock_visible: false,
             chrome_visible: false,
             consent_open: false,
@@ -1037,39 +1108,41 @@ mod tests {
             window_w: 1280.0,
             window_h: 800.0,
             tokens: ThemeTokens::default(),
-            bounds_settings: Some(Bounds::new(
-                point(px(206.), px(764.)),
-                size(px(28.), px(28.)),
-            )),
+            bounds_settings: None,
             bounds_sidebar_toggle: None,
             bounds_dock: None,
             bounds_more_menu: None,
             bounds_plugin_overflow: None,
             bounds_info: None,
-            bounds_app_menu: Some(Bounds::new(point(px(6.), px(764.)), size(px(28.), px(28.)))),
+            bounds_app_menu: None,
             toolbar_total: 0,
             toolbar_visible: 0,
             toolbar_inline: false,
             toolbar_buttons: &[],
             toolbar_overflow_buttons: &[],
             status_total: 0,
+            status_visible: 0,
+            status_buttons: &[],
             overlay_nodes: 0,
             timed_cues: 0,
         });
         assert!(!min_json.contains('\n'));
+        assert!(!min_json.contains("\"sidebar_tabs\""));
+        assert!(!min_json.contains("\"titlebar_hidden\""));
+        assert!(!min_json.contains("\"dock_mode\""));
         assert!(min_json.contains("\"active_plugin_theme_loaded\":false"));
         assert!(min_json.contains("\"consent_open\":false"));
         assert!(min_json.contains("\"installed_plugins\":[]"));
         assert!(min_json.contains("\"window_frame\":\"frameless\""));
         assert!(min_json.contains("\"dock_style\":\"standard\""));
         assert!(min_json.contains("\"frameless\":true"));
-        assert!(min_json.contains("\"titlebar_mode\":\"hidden\""));
-        assert!(min_json.contains("\"titlebar_hidden\":true"));
-        assert!(min_json.contains("\"dock_mode\":\"bottom_hover\""));
+        assert!(min_json.contains("\"titlebar_mode\":\"overlay_hover\""));
+        assert!(min_json.contains("\"titlebar_visible\":false"));
+        assert!(min_json.contains("\"viewport_drag_window\":true"));
         assert!(min_json.contains("\"hide_dividers\":true"));
         assert!(min_json.contains("\"fit_window_to_video\":false"));
-        assert!(min_json.contains("\"sidebar_entries_visible\":true"));
-        assert!(min_json.contains("\"effective_sidebar_width\":240.00"));
-        assert!(min_json.contains("\"app_menu\":{\"x\":6.00,\"y\":764.00"));
+        assert!(min_json.contains("\"frame_toggle\":null"));
+        assert!(min_json.contains("\"effective_sidebar_width\":240.0"));
+        assert!(min_json.contains("\"app_menu\":null"));
     }
 }

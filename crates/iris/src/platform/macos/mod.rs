@@ -1,7 +1,10 @@
 //! macOS native window, sleep prevention, trackpad pinch, media key,
-//! and debug synthetic mouse helpers.
+//! and debug synthetic input helpers.
 
 mod imageio;
+pub(super) mod photo_transfer;
+#[cfg(any(debug_assertions, feature = "devtools"))]
+mod snapshot;
 
 use std::ffi::{c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -20,9 +23,9 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use super::{MediaKey, NativeLightSlot, NowPlaying, PinchEvent};
 
 pub(super) use imageio::decode_thumbnail_imageio;
+pub(crate) use imageio::{PhotoPixels, decode_photo, photo_from_bgra};
 #[cfg(any(debug_assertions, feature = "devtools"))]
-pub(crate) use imageio::snapshot_window;
-pub(crate) use imageio::{PhotoPixels, decode_photo};
+pub(crate) use snapshot::{snapshot_backend, snapshot_window};
 
 pub(super) fn show_profile_error(message: &str) {
     // SAFETY: AppKit runs on the main thread. The alert owns its strings
@@ -1228,22 +1231,64 @@ pub(crate) fn titlebar_double_click(window: &gpui::Window) {
     window.titlebar_double_click();
 }
 
-/// Debug tooling: feeds GPUI's view a synthetic mouse move and optional clicks
-/// at `(x, y)` in GPUI's top-left window points.
 #[cfg(any(debug_assertions, feature = "devtools"))]
-pub(crate) fn synth_mouse(
+pub(crate) fn synth_key_up(
     window: &gpui::Window,
-    action: super::SyntheticMouse,
-    x: f64,
-    y: f64,
-) -> Option<Box<dyn FnOnce()>> {
+    button: gpui::KeyboardButton,
+) -> Option<Box<dyn FnOnce() -> bool>> {
+    use cocoa::appkit::NSEventType::NSKeyUp;
+
+    // SAFETY: The control callback runs on the main thread. Retain the exact
+    // GPUI view and check that it didn't detach during key-down dispatch.
     let view = unsafe { objc::rc::StrongPtr::retain(ns_view(window)?) };
     let win = unsafe { objc::rc::StrongPtr::retain(ns_window(window)?) };
     Some(Box::new(move || unsafe {
         let (view, win) = (*view, *win);
         let current: id = msg_send![view, window];
         if current != win {
-            return;
+            return false;
+        }
+        let (chars, code) = match button {
+            gpui::KeyboardButton::Enter => (c"\r", 36u16),
+            gpui::KeyboardButton::Space => (c" ", 49u16),
+        };
+        let text: id = msg_send![class!(NSString), stringWithUTF8String: chars.as_ptr()];
+        if text == nil {
+            return false;
+        }
+        let number: isize = msg_send![win, windowNumber];
+        let event: id = msg_send![class!(NSEvent), keyEventWithType: NSKeyUp
+            location: NSPoint::new(0., 0.) modifierFlags: 0u64 timestamp: 0.0f64
+            windowNumber: number context: nil characters: text charactersIgnoringModifiers: text
+            isARepeat: NO keyCode: code];
+        if event == nil {
+            return false;
+        }
+        let _: () = msg_send![view, keyUp: event];
+        true
+    }))
+}
+
+/// Feed GPUI's view pointer events in top-left window points.
+#[cfg(any(debug_assertions, feature = "devtools"))]
+pub(crate) fn synth_mouse(
+    window: &gpui::Window,
+    action: super::SyntheticMouse,
+    x: f64,
+    y: f64,
+) -> Option<Box<dyn FnOnce() -> bool>> {
+    unsafe extern "C" {
+        fn CGEventCreateCopy(event: *mut c_void) -> *mut c_void;
+        fn CGEventSetType(event: *mut c_void, ty: u32);
+        fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
+    }
+    let view = unsafe { objc::rc::StrongPtr::retain(ns_view(window)?) };
+    let win = unsafe { objc::rc::StrongPtr::retain(ns_window(window)?) };
+    Some(Box::new(move || unsafe {
+        let (view, win) = (*view, *win);
+        let current: id = msg_send![view, window];
+        if current != win {
+            return false;
         }
         let content: id = msg_send![win, contentView];
         let frame: NSRect = msg_send![content, frame];
@@ -1254,10 +1299,44 @@ pub(crate) fn synth_mouse(
                 timestamp: 0.0f64 windowNumber: number context: nil eventNumber: 0isize
                 clickCount: clicks pressure: 1.0f32]
         };
-        let _: () = msg_send![view, mouseMoved: make(5, 0)];
         use super::SyntheticMouse;
+        // An unpressed mouseMoved during a drag would end GPUI's scrub.
+        if !matches!(action, SyntheticMouse::DragMove | SyntheticMouse::DragEnd) {
+            let _: () = msg_send![view, mouseMoved: make(5, 0)];
+        }
         match action {
             SyntheticMouse::Move => {}
+            SyntheticMouse::Wheel(ticks) => {
+                // Keep AppKit's window number and window-local location. Send
+                // the copy only to this view, never to the system event stream.
+                let mouse = make(5, 0);
+                let original: *mut c_void = msg_send![mouse, CGEvent];
+                if original.is_null() {
+                    return false;
+                }
+                let cg = CGEventCreateCopy(original);
+                if cg.is_null() {
+                    return false;
+                }
+                // kCGEventScrollWheel, kCGScrollWheelEventDeltaAxis1 (lines).
+                CGEventSetType(cg, 22);
+                CGEventSetIntegerValueField(cg, 11, i64::from(ticks) * 3);
+                let event: id = msg_send![class!(NSEvent), eventWithCGEvent: cg];
+                CFRelease(cg);
+                if event == nil {
+                    return false;
+                }
+                let _: () = msg_send![view, scrollWheel: event];
+            }
+            SyntheticMouse::DragStart => {
+                let _: () = msg_send![view, mouseDown: make(1, 1)];
+            }
+            SyntheticMouse::DragMove => {
+                let _: () = msg_send![view, mouseDragged: make(6, 1)];
+            }
+            SyntheticMouse::DragEnd => {
+                let _: () = msg_send![view, mouseUp: make(2, 1)];
+            }
             SyntheticMouse::Click | SyntheticMouse::DoubleClick => {
                 let count = if action == SyntheticMouse::DoubleClick {
                     2
@@ -1272,9 +1351,6 @@ pub(crate) fn synth_mouse(
             SyntheticMouse::RightClick => {
                 // AppKit's synthetic event initializer reports buttonNumber 0
                 // even for rightMouseDown. GPUI reads the field, not the type.
-                unsafe extern "C" {
-                    fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
-                }
                 let right = |ty| -> id {
                     let event = make(ty, 1);
                     let cg: *mut c_void = msg_send![event, CGEvent];
@@ -1286,12 +1362,14 @@ pub(crate) fn synth_mouse(
                     msg_send![class!(NSEvent), eventWithCGEvent: cg]
                 };
                 let (down, up) = (right(3), right(4));
-                if down != nil && up != nil {
-                    let _: () = msg_send![view, rightMouseDown: down];
-                    let _: () = msg_send![view, rightMouseUp: up];
+                if down == nil || up == nil {
+                    return false;
                 }
+                let _: () = msg_send![view, rightMouseDown: down];
+                let _: () = msg_send![view, rightMouseUp: up];
             }
         }
+        true
     }))
 }
 

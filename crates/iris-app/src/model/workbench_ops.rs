@@ -7,8 +7,8 @@
 use std::fmt;
 use std::time::Instant;
 
+use iris_api::UiThemeSpec;
 use iris_api::v2::ErrorCode;
-use iris_api::{DockMode, TitlebarMode, UiThemeSpec};
 use iris_core::backup::{BackupError, BackupSelection};
 use iris_core::catalog::SidebarMode;
 use iris_core::player::Command;
@@ -19,9 +19,7 @@ use iris_core::settings::{
 
 use super::AppModel;
 use crate::playback::{PlaybackActionOutcome, SessionPort};
-use crate::plugins::{
-    PluginBatchOutcome, PluginThemeOption, PluginThemeStatus, theme_suggested_layout,
-};
+use crate::plugins::{PluginBatchOutcome, PluginThemeOption, PluginThemeStatus};
 use crate::workbench::{BackupImportOutcome, WorkbenchDomainChanges};
 
 /// Structured error returned when selecting a UI theme is rejected by plugin permissions or validation.
@@ -46,10 +44,8 @@ impl std::error::Error for ThemeSelectError {}
 pub struct EffectiveShellConfig {
     pub frame: WindowFrame,
     pub dock_style: DockStyle,
-    pub titlebar: TitlebarMode,
-    pub dock: DockMode,
+    pub directory_open: bool,
     pub hide_dividers: bool,
-    pub viewport_drag_window: bool,
     pub fit_window_to_video: bool,
     /// Floating dock max width: `Some(0.0)` = full-width, `Some(420.0..=1600.0)` = custom cap, `None` = default.
     pub floating_dock_max_width: Option<f32>,
@@ -64,17 +60,8 @@ impl EffectiveShellConfig {
         Self {
             frame,
             dock_style,
-            titlebar: if frameless {
-                TitlebarMode::Hidden
-            } else {
-                TitlebarMode::Docked
-            },
-            dock: match dock_style {
-                DockStyle::Floating => DockMode::FloatingAutoHide,
-                DockStyle::Standard | DockStyle::DualRow => DockMode::BottomHover,
-            },
+            directory_open: false,
             hide_dividers: frameless,
-            viewport_drag_window: frameless,
             fit_window_to_video: false,
             floating_dock_max_width: None,
             dock_margin: None,
@@ -82,9 +69,6 @@ impl EffectiveShellConfig {
     }
 
     /// Resolves the shell from user settings plus the active theme's appearance hints.
-    /// Theme structure fields (`preferred_chrome_style`, `shell.titlebar` / `dock` /
-    /// `sidebar_entries` / `viewport_drag_window` / `fit_window_to_video` / `sidebar_width`) are
-    /// ignored here; see [`crate::theme_suggested_layout`].
     pub fn resolve(settings: &Settings, theme: Option<&UiThemeSpec>) -> Self {
         Self::resolve_from_hints(settings, theme.and_then(|t| t.shell.as_ref()))
     }
@@ -94,6 +78,7 @@ impl EffectiveShellConfig {
         shell: Option<&iris_api::UiShellSpec>,
     ) -> Self {
         let mut cfg = Self::preset(settings.window_frame, settings.dock_style);
+        cfg.directory_open = settings.directory_open;
         cfg.fit_window_to_video = settings.fit_window_to_video == FitWindowToVideoPreference::On;
         if let Some(shell) = shell {
             if let Some(hide_dividers) = shell.hide_dividers {
@@ -116,24 +101,6 @@ impl EffectiveShellConfig {
         }
         cfg
     }
-
-    /// Sidebar view entries move into the sidebar when the titlebar that normally holds them is hidden.
-    pub const fn shows_sidebar_entries(&self) -> bool {
-        matches!(self.titlebar, TitlebarMode::Hidden)
-    }
-
-    /// Returns `true` when the playback dock should keep its 2-row (`DualRow`) layout while visible.
-    pub const fn dock_is_dual_row(&self) -> bool {
-        matches!(self.dock_style, DockStyle::DualRow)
-    }
-
-    /// Returns `true` when the bottom playback/status dock reveals on hover as a zero-height overlay.
-    pub const fn dock_is_hover_overlay(&self) -> bool {
-        matches!(
-            self.dock,
-            DockMode::BottomHover | DockMode::FloatingAutoHide
-        )
-    }
 }
 
 /// Combined outcome of the `ResetAppearance` emergency shortcut (`⌘⌥⇧R` / `Ctrl+Alt+Shift+R`).
@@ -155,13 +122,6 @@ impl<S> AppModel<S> {
     pub fn active_plugin_theme_name(&self) -> Option<String> {
         self.plugins
             .active_theme_display_name(&self.workbench.settings.theme_id)
-    }
-
-    /// Window layout the active plugin theme recommends, if it declares one. Shown as a
-    /// suggestion only; themes never change the window structure.
-    pub fn theme_suggested_layout(&self) -> Option<(WindowFrame, DockStyle)> {
-        let summary = self.plugins.active_theme_summary()?;
-        theme_suggested_layout(summary.preferred_chrome_style, summary.shell.as_ref())
     }
 
     /// Single authoritative resolution of the active window shell configuration.
@@ -304,6 +264,9 @@ impl<S> AppModel<S> {
         app_version: &str,
         selection: BackupSelection,
     ) -> Result<String, BackupError> {
+        if selection.bookmarks && self.catalog.locations().is_write_blocked() {
+            return Err(BackupError::WriteBlocked(vec!["locations.json"]));
+        }
         self.workbench
             .export_profile_bundle_json(app_version, selection, self.catalog.bookmarks())
     }
@@ -401,6 +364,9 @@ impl<S: SessionPort> AppModel<S> {
             self.photo_edits = Default::default();
             self.set_photo_filter(Default::default());
             self.cancel_in_flight_media_loads();
+            if self.catalog.invalidate_capture_sort() {
+                self.rebuild_directory_rows();
+            }
             // A private video's folder stays private until another public open.
             self.playback.forget_folder_skip();
             if !self.is_queue_active_for_current() {
@@ -649,17 +615,9 @@ impl<S: SessionPort> AppModel<S> {
                 plugin_outcome.merge(sw.plugin_outcome);
                 outcome.workbench.merge(sw.workbench);
             } else if !self.workbench.is_presets_write_blocked() {
-                if wanted == "minimal" {
-                    self.workbench
-                        .preset_rt
-                        .reset_active_preset_to_default(&mut self.workbench.settings);
-                    let frame_change = self.workbench.set_window_frame(WindowFrame::Frameless);
-                    outcome.workbench.merge(frame_change);
-                } else {
-                    self.workbench
-                        .preset_rt
-                        .reset_active_preset_to_default(&mut self.workbench.settings);
-                }
+                self.workbench
+                    .preset_rt
+                    .reset_active_preset_to_default(&mut self.workbench.settings);
             }
         } else if outcome.presets_changed {
             let cur_active = self.workbench.settings.active_preset.clone();

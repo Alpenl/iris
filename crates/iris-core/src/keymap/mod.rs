@@ -549,12 +549,55 @@ fn scope_mask_for_action(entry: &ActionEntry) -> u8 {
     entry.scope_mask()
 }
 
-#[derive(Serialize, Deserialize, Default)]
+fn preset_target(id: &str) -> Option<&str> {
+    id.strip_prefix("preset:").filter(|id| !id.is_empty())
+}
+
+fn plugin_target(id: &str) -> Option<(&str, &str)> {
+    let (plugin, command) = id.strip_prefix("plugin:")?.split_once(':')?;
+    (!plugin.is_empty() && !command.is_empty()).then_some((plugin, command))
+}
+
+// Unknown overrides survive a round trip, but only bindings that the UI
+// can register may displace a default or participate in reassignment.
+fn override_scope(id: &str) -> Option<u8> {
+    if let Some(action) = find_action(id) {
+        return Some(action.scope_mask());
+    }
+    (preset_target(id).is_some() || plugin_target(id).is_some())
+        .then(|| scope_mask_for_context("Workspace"))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PersistedKeymap {
-    #[serde(default)]
     scheme: KeymapScheme,
-    #[serde(default)]
     overrides: BTreeMap<String, String>,
+}
+
+impl PersistedKeymap {
+    /// Disk and clipboard input share one normalization policy. An empty
+    /// binding disables a built-in default but has no meaning for plugins.
+    fn into_bindings(self) -> (KeymapScheme, BTreeMap<String, String>) {
+        let mut bindings = BTreeMap::new();
+        for (id, spec) in self.overrides {
+            let id = id.trim();
+            if id.is_empty() || id.chars().any(char::is_control) {
+                continue;
+            }
+            let spec = spec.trim();
+            if spec.is_empty() {
+                if find_action(id).is_some() {
+                    bindings.insert(id.to_owned(), String::new());
+                }
+            } else if let Some(spec) = canonical_binding(spec)
+                && reserved_shortcut(&spec).is_none()
+            {
+                bindings.insert(id.to_owned(), spec);
+            }
+        }
+        (self.scheme, bindings)
+    }
 }
 
 /// Manages active shortcut scheme and user key overrides for core actions,
@@ -587,23 +630,7 @@ impl Keymap {
         match fs_util::retry_sharing_violation(|| std::fs::read_to_string(path)) {
             Ok(raw) => match serde_json::from_str::<PersistedKeymap>(&raw) {
                 Ok(parsed) => {
-                    km.scheme = parsed.scheme;
-                    for (k, v) in parsed.overrides {
-                        let k = k.trim();
-                        if k.is_empty() || k.chars().any(char::is_control) {
-                            continue;
-                        }
-                        let v = v.trim();
-                        if v.is_empty() {
-                            if find_action(k).is_some() {
-                                km.overrides.insert(k.to_string(), String::new());
-                            }
-                        } else if let Some(spec) = canonical_binding(v)
-                            && reserved_shortcut(&spec).is_none()
-                        {
-                            km.overrides.insert(k.to_string(), spec);
-                        }
-                    }
+                    (km.scheme, km.overrides) = parsed.into_bindings();
                 }
                 Err(e) => {
                     log::warn!(
@@ -653,14 +680,9 @@ impl Keymap {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if self.write_blocked {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "keymap.json is write-blocked",
-            ));
-        }
+        let json = self.export_json()?;
         let _guard = crate::profile_restore::guard_save(path)?;
-        fs_util::atomic_write(path, self.export_json()?)
+        fs_util::atomic_write(path, json)
     }
 
     pub fn set_scheme(&mut self, scheme: KeymapScheme) {
@@ -675,40 +697,30 @@ impl Keymap {
     }
 
     pub fn effective_key(&self, action_id: &str) -> String {
-        if let Some(custom) = self.overrides.get(action_id) {
-            return custom.clone();
+        match find_action(action_id) {
+            Some(entry) => self.action_key(entry, cfg!(target_os = "macos")).to_owned(),
+            None => self.overrides.get(action_id).cloned().unwrap_or_default(),
         }
-        find_action(action_id)
-            .filter(|entry| !self.photo_default_shadowed(entry, cfg!(target_os = "macos")))
-            .map(|entry| entry.key_for_scheme(self.scheme).to_owned())
-            .unwrap_or_default()
     }
 
-    // A culling default yields to existing custom bindings, including the one
-    // being re-recorded. Check overrides only, never recurse into other defaults.
-    fn photo_default_shadowed(&self, entry: &ActionEntry, is_macos: bool) -> bool {
-        if self.overrides.is_empty()
-            || !(PHOTO_RATING_ACTIONS.contains(&entry.id)
-                || matches!(
-                    entry.id,
-                    "photo_undo"
-                        | "photo_redo"
-                        | "photo_compare"
-                        | "photo_keep_view"
-                        | "photo_peek"
-                ))
-            || self.is_overridden(entry.id)
-        {
-            return false;
+    // A scheme supplies defaults only where there is no explicit binding.
+    // Resolve on read so resetting a binding (or changing schemes again)
+    // restores its defaults without ever mutating the user's overrides.
+    fn action_key(&self, entry: &ActionEntry, is_macos: bool) -> &str {
+        if let Some(custom) = self.overrides.get(entry.id) {
+            return custom;
         }
-        let Some(chord) = canonicalize_for_host(entry.key_for_scheme(self.scheme), is_macos) else {
-            return false;
-        };
-        self.overrides.iter().any(|(id, key)| {
-            !key.is_empty()
-                && canonicalize_for_host(key, is_macos).as_ref() == Some(&chord)
-                && find_action(id).is_none_or(|other| other.scope_mask() & entry.scope_mask() != 0)
-        })
+        let default = entry.key_for_scheme(self.scheme);
+        if !self.overrides.is_empty()
+            && let Some(chord) = canonicalize_for_host(default, is_macos)
+            && self.overrides.iter().any(|(id, spec)| {
+                canonicalize_for_host(spec, is_macos).as_ref() == Some(&chord)
+                    && override_scope(id).is_some_and(|scope| scope & entry.scope_mask() != 0)
+            })
+        {
+            return "";
+        }
+        default
     }
 
     pub fn set_binding(&mut self, target_id: &str, keystroke: String) {
@@ -742,7 +754,7 @@ impl Keymap {
     /// bindings in overlapping scopes. Returns `false` if `keystroke` is invalid or reserved.
     pub fn force_set_binding(&mut self, target_id: &str, context: &str, keystroke: String) -> bool {
         let target = target_id.trim();
-        if target.is_empty() {
+        if override_scope(target).is_none() {
             return false;
         }
         let Some(spec) = canonical_binding(&keystroke) else {
@@ -784,6 +796,12 @@ impl Keymap {
     /// Validate the original with the on-disk parser. Import quotas apply
     /// only to the incoming shortcut bundle.
     pub fn to_persisted_json(&self, original: Option<&str>) -> std::io::Result<String> {
+        if self.write_blocked {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "keymap.json is write-blocked",
+            ));
+        }
         if let Some(text) = original {
             serde_json::from_str::<PersistedKeymap>(text)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -807,24 +825,7 @@ impl Keymap {
         }
         let parsed: PersistedKeymap = crate::bounded_json::decode(raw.as_bytes(), MAX_JSON_BYTES)
             .map_err(|e| KeymapImportError::InvalidJson(e.to_string()))?;
-        let mut next = BTreeMap::new();
-        for (k, v) in parsed.overrides {
-            let k = k.trim();
-            if k.is_empty() || k.chars().any(char::is_control) {
-                continue;
-            }
-            let v = v.trim();
-            if v.is_empty() {
-                if find_action(k).is_some() {
-                    next.insert(k.to_string(), String::new());
-                }
-            } else if let Some(spec) = canonical_binding(v)
-                && reserved_shortcut(&spec).is_none()
-            {
-                next.insert(k.to_string(), spec);
-            }
-        }
-        Ok((parsed.scheme, next))
+        Ok(parsed.into_bindings())
     }
 
     /// Applies pre-validated scheme and overrides, persisting to `keymap.json` BEFORE mutating
@@ -878,8 +879,8 @@ impl Keymap {
         self.overrides
             .iter()
             .filter_map(|(k, v)| {
-                let id = k.strip_prefix("preset:")?;
-                (!id.is_empty() && !v.is_empty()).then_some((id, v.as_str()))
+                let id = preset_target(k)?;
+                (!v.is_empty()).then_some((id, v.as_str()))
             })
             .collect()
     }
@@ -888,13 +889,8 @@ impl Keymap {
         self.overrides
             .iter()
             .filter_map(|(k, v)| {
-                let rest = k.strip_prefix("plugin:")?;
-                let (plugin_id, cmd_id) = rest.split_once(':')?;
-                (!plugin_id.is_empty() && !cmd_id.is_empty() && !v.is_empty()).then_some((
-                    plugin_id,
-                    cmd_id,
-                    v.as_str(),
-                ))
+                let (plugin_id, cmd_id) = plugin_target(k)?;
+                (!v.is_empty()).then_some((plugin_id, cmd_id, v.as_str()))
             })
             .collect()
     }
@@ -933,14 +929,8 @@ impl Keymap {
             if entry.id == ignore_id || (scope_mask_for_action(entry) & target_mask) == 0 {
                 continue;
             }
-            let key = self
-                .overrides
-                .get(entry.id)
-                .map_or_else(|| entry.key_for_scheme(self.scheme), String::as_str);
-            if !key.is_empty()
-                && canonicalize_for_host(key, is_macos).as_ref() == Some(&needle)
-                && !self.photo_default_shadowed(entry, is_macos)
-            {
+            let key = self.action_key(entry, is_macos);
+            if !key.is_empty() && canonicalize_for_host(key, is_macos).as_ref() == Some(&needle) {
                 return Some(ConflictTarget::Action(entry.id));
             }
         }
@@ -950,13 +940,12 @@ impl Keymap {
                 continue;
             }
             if canonicalize_for_host(spec, is_macos).as_ref() == Some(&needle) {
-                if let Some(preset_id) = id.strip_prefix("preset:") {
+                if let Some(preset_id) = preset_target(id) {
                     return Some(ConflictTarget::Preset(preset_id.to_string()));
                 }
-                if let Some(plugin_ref) = id.strip_prefix("plugin:") {
-                    return Some(ConflictTarget::Plugin(plugin_ref.to_string()));
+                if let Some((plugin, command)) = plugin_target(id) {
+                    return Some(ConflictTarget::Plugin(format!("{plugin}:{command}")));
                 }
-                return Some(ConflictTarget::Other(id.clone()));
             }
         }
         None
@@ -975,32 +964,15 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
-    fn photo_rating_defaults_respect_existing_custom_bindings_and_actual_size() {
+    fn photo_rating_defaults_and_mpv_scheme_bindings() {
         let mut km = Keymap::default();
         assert_eq!(km.effective_key("rate_photo_1"), "1");
+        assert_eq!(km.effective_key("clear_photo_rating"), "x");
         let image = "Viewport && media == image";
-        for (owner, key, rating) in [
-            ("photo_next", "1", "rate_photo_1"),
-            ("preset:test", "2", "rate_photo_2"),
-            ("plugin:demo:pick", "3", "rate_photo_3"),
-            ("photo_prev", "secondary-z", "photo_undo"),
-            ("photo_next", "secondary-shift-z", "photo_redo"),
-            ("photo_prev", "c", "photo_compare"),
-            ("photo_prev", "k", "photo_keep_view"),
-            ("photo_prev", "z", "photo_peek"),
-        ] {
-            km.overrides.insert(owner.into(), key.into());
-            assert!(km.effective_key(rating).is_empty());
-            assert!(km.find_conflict(image, key, owner).is_none());
-            assert!(km.force_set_binding(owner, image, key.into()));
-            assert!(!km.is_overridden(rating));
-            km.unbind(owner);
-            assert_eq!(km.effective_key(rating), key);
-            assert_eq!(
-                km.find_conflict(image, key, owner),
-                Some(ConflictTarget::Action(rating))
-            );
-        }
+        assert_eq!(
+            km.find_conflict(image, "1", "photo_next"),
+            Some(ConflictTarget::Action("rate_photo_1"))
+        );
         km.set_binding("toggle_pause", "1".into()); // Disjoint audio/video scope.
         assert_eq!(km.effective_key("rate_photo_1"), "1");
         km.unbind("rate_photo_1");
@@ -1009,23 +981,47 @@ mod tests {
         assert_eq!(km.effective_key("rate_photo_1"), "1");
         km.overrides.insert("rate_photo_4".into(), "u".into());
         assert_eq!(km.effective_key("rate_photo_4"), "u");
-        assert_eq!(km.effective_key("clear_photo_rating"), "x");
         km.overrides.clear();
         km.scheme = KeymapScheme::MpvClassic;
         assert_eq!(km.effective_key("toggle_image_size"), "1");
         assert_eq!(km.effective_key("rate_photo_1"), "secondary-1");
-        for (is_macos, key) in [(true, "cmd-1"), (false, "ctrl-1")] {
-            km.overrides.insert("photo_next".into(), key.into());
-            assert!(
-                km.find_conflict_for_os(image, key, "photo_next", is_macos)
-                    .is_none()
-            );
+    }
+
+    #[test]
+    fn unknown_overrides_survive_reassignment_without_masking_defaults() {
+        let dir = TestDir::new("keymap-unknown");
+        let file = dir.join("keymap.json");
+        let mut km = Keymap::load_from(&file);
+        let image = "Viewport && media == image";
+        km.import_json(r#"{
+            "scheme":"iris_default",
+            "overrides":{"retired_action":"2","preset:":"2","plugin:broken":"2","plugin::cmd":"2","plugin:demo:":"2"}
+        }"#).unwrap();
+        let original = km.overrides.clone();
+        assert_eq!(original.len(), 5);
+        assert!(km.preset_bindings().is_empty() && km.plugin_bindings().is_empty());
+        assert_eq!(km.effective_key("rate_photo_2"), "2");
+        assert_eq!(km.find_conflict(image, "2", "rate_photo_2"), None);
+        assert!(!km.force_set_binding("retired_action", image, "2".into()));
+        assert!(km.force_set_binding("rate_photo_2", image, "2".into()));
+        km.reset_binding("rate_photo_2");
+        assert_eq!(Keymap::load_from(&file).overrides, original);
+
+        for (target, conflict) in [
+            ("preset:photo", ConflictTarget::Preset("photo".into())),
+            ("plugin:demo:cmd", ConflictTarget::Plugin("demo:cmd".into())),
+        ] {
+            km.set_binding(target, "2".into());
+            assert_eq!(km.effective_key("rate_photo_2"), "");
+            assert_eq!(km.find_conflict(image, "2", "rate_photo_2"), Some(conflict));
+            km.reset_binding(target);
+            assert_eq!(km.effective_key("rate_photo_2"), "2");
         }
     }
 
     #[test]
     fn builtin_schemes_have_zero_conflicts_and_lock_text_input_firewall() {
-        assert_eq!(ACTIONS.len(), 83);
+        assert_eq!(ACTIONS.len(), 86);
         for &scheme in KeymapScheme::ALL {
             let km = Keymap {
                 scheme,
@@ -1338,6 +1334,10 @@ mod tests {
 
         let mut km = Keymap::load_from(&file);
         assert!(km.is_write_blocked());
+        assert_eq!(
+            km.export_json().unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
         assert_eq!(km.scheme, KeymapScheme::IrisDefault);
         km.set_scheme(KeymapScheme::MpvClassic);
         km.set_binding("toggle_favorite", "shift-f".into());

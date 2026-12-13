@@ -24,13 +24,13 @@ pub use types::{
     DEFAULT_DIRECTORY_WIDTH, DEFAULT_FULLSCREEN_HIDE_MS, DEFAULT_MAX_VOLUME,
     DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SCALE,
     DEFAULT_SUB_SHADOW_OFFSET, DEFAULT_WINDOW_SIZE, DeinterlaceMode, DockStyle,
-    FitWindowToVideoPreference, Hwdec, MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SPEED,
-    MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN, MAX_SUB_POS, MAX_SUB_SCALE,
-    MAX_SUB_SHADOW_OFFSET, MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS, MIN_SPEED,
-    MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET,
-    MouseAction, OnEof, OsdAnchor, PhotoDefault, ScreenshotFormat, Side, SideButtonsMode,
-    SidebarRowDensity, SubLang, UiSize, VideoEqProfile, VideoWheel, WheelAction, WindowFrame,
-    legacy_chrome_style, sub_back_color_hex,
+    FitWindowToVideoPreference, Hwdec, MAX_AUDIO_DELAY, MAX_DIRECTORY_WIDTH,
+    MAX_FULLSCREEN_HIDE_MS, MAX_SPEED, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_DELAY,
+    MAX_SUB_FONT_LEN, MAX_SUB_POS, MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ,
+    MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS, MIN_SPEED, MIN_SUB_BACK_OPACITY,
+    MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET, MouseAction, OnEof,
+    OsdAnchor, PhotoDefault, ScreenshotFormat, Side, SideButtonsMode, SidebarRowDensity, SubLang,
+    UiSize, VideoEqProfile, VideoWheel, WheelAction, WindowFrame, sub_back_color_hex,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -122,13 +122,13 @@ pub struct Settings {
     /// Release-build developer mode: shows local plugin dev-folder sideload and hot
     /// reload. Off by default; each sideload still goes through permission review.
     pub plugin_developer_mode: bool,
-    /// Active workspace preset ID (`"default"`, built-in, custom slug, or `"plugin:<pid>:<id>"`).
+    /// Active workspace preset ID (`"default"`, built-in, custom slug, or `"plugin:<pid>"`).
     pub active_preset: String,
     /// Active UI visual theme ID (built-in or plugin-provided).
     pub theme_id: String,
     /// Window frame: standard titlebar or frameless. Plugin themes never change it.
     pub window_frame: WindowFrame,
-    /// Bottom playback dock form (`standard`, `floating`, `dual_row`).
+    /// Bottom playback dock form (`standard`, `floating`).
     pub dock_style: DockStyle,
     /// Fit windowed playback frame to the active video's display size and aspect ratio.
     pub fit_window_to_video: FitWindowToVideoPreference,
@@ -330,11 +330,6 @@ impl Settings {
     pub fn parse_conf_text(text: &str) -> Result<Self, String> {
         validate_conf_text(text)?;
         let mut s = Self::default();
-        let mut saw_window_frame = false;
-        let mut saw_ui_size = false;
-        let mut legacy_scale = None;
-        let mut saw_dock_style = false;
-        let mut legacy_chrome: Option<(WindowFrame, DockStyle)> = None;
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -345,59 +340,14 @@ impl Settings {
             };
             let key = k.trim();
             let val = v.trim();
-            // Explicit `window_frame` / `dock_style` always take precedence over retired `chrome_style`
-            // regardless of line ordering in `settings.conf`.
-            match key {
-                "ui_size" => {
-                    saw_ui_size = true;
-                    s.ui_size = UiSize::from_conf(val).unwrap_or_default();
-                }
-                "ui_font_scale" => {
-                    legacy_scale = val.parse::<f32>().ok();
-                }
-                "chrome_style" => {
-                    if let Some(pair) = legacy_chrome_style(val) {
-                        legacy_chrome = Some(pair);
-                    }
-                }
-                "window_frame" => {
-                    if let Some(frame) = WindowFrame::from_conf(val) {
-                        s.window_frame = frame;
-                        saw_window_frame = true;
-                    }
-                }
-                "dock_style" => {
-                    if let Some(dock) = DockStyle::from_conf(val) {
-                        s.dock_style = dock;
-                        saw_dock_style = true;
-                    }
-                }
-                _ => {
-                    // Unknown keys, including legacy network keys (`proxy_mode`, `proxy_url`,
-                    // `fake_ip_doh_fallback`, `doh_resolvers`) of older files, are ignored.
-                    if let Some(field) = FIELDS.iter().find(|f| f.key == key) {
-                        (field.load)(&mut s, val);
-                    }
-                }
+            if let Some(field) = FIELDS.iter().find(|f| f.key == key) {
+                (field.load)(&mut s, val);
             }
-        }
-        if let Some((frame, dock)) = legacy_chrome {
-            if !saw_window_frame {
-                s.window_frame = frame;
-            }
-            if !saw_dock_style {
-                s.dock_style = dock;
-            }
-        }
-        if !saw_ui_size {
-            s.ui_size = legacy_scale
-                .map(UiSize::from_legacy_scale)
-                .unwrap_or_default();
         }
         Ok(s)
     }
 
-    /// Serializes all known fields to canonical `settings.conf` text (without disk-only unknown keys).
+    /// Serializes all fields to canonical `settings.conf` text.
     pub fn to_conf_text(&self) -> String {
         let mut text = String::new();
         for field in FIELDS {
@@ -675,12 +625,6 @@ const FIELDS: &[Field] = &[
     field!(plugin_developer_mode: bool),
     field!(active_preset: text or "default"),
     field!(theme_id: text or DEFAULT_THEME_ID),
-    // Retired single key: handled in `parse_conf_text`, kept in `FIELDS` so `save_to` strips it.
-    Field {
-        key: "chrome_style",
-        load: |_, _| {},
-        save: |_| None,
-    },
     field!(window_frame: enum),
     field!(dock_style: enum),
     field!(fit_window_to_video: enum),
@@ -689,11 +633,6 @@ const FIELDS: &[Field] = &[
     field!(volume_boost: bool),
     field!(audio_pitch_correction: bool),
     field!(ui_size: enum),
-    Field {
-        key: "ui_font_scale",
-        load: |_, _| {},
-        save: |_| None,
-    },
     field!(ui_font: opt_text max 128),
     field!(mono_font: opt_text max 128),
     field!(auto_update: enum),
@@ -738,53 +677,23 @@ mod tests {
     use crate::library::{SortBy, SortOrder};
 
     #[test]
-    fn ui_size_migration_and_roundtrip() {
-        for (old, expected) in [
-            ("0.97", UiSize::Small),
-            ("0.98", UiSize::Standard),
-            ("1.175", UiSize::Standard),
-            ("1.18", UiSize::Large),
-            ("1.325", UiSize::Large),
-            ("1.33", UiSize::XLarge),
-            ("NaN", UiSize::Standard),
-            ("inf", UiSize::Standard),
-        ] {
-            assert_eq!(
-                Settings::parse_conf_text(&format!("ui_font_scale = {old}\n"))
-                    .unwrap()
-                    .ui_size,
-                expected
-            );
-        }
-        for new in ["large", "invalid"] {
-            for text in [
-                format!("ui_size = {new}\nui_font_scale = 0.9\n"),
-                format!("ui_font_scale = 0.9\nui_size = {new}\n"),
-            ] {
-                assert_eq!(
-                    Settings::parse_conf_text(&text).unwrap().ui_size,
-                    if new == "large" {
-                        UiSize::Large
-                    } else {
-                        UiSize::Standard
-                    }
-                );
-            }
-        }
+    fn ui_size_roundtrip() {
         let dir = crate::test_util::TestDir::new("ui-size");
         let path = dir.join("settings.conf");
         for size in UiSize::ALL {
-            std::fs::write(&path, "ui_font_scale = 1.25\nfuture_key = keep\n").unwrap();
             let s = Settings {
                 ui_size: size,
                 ..Settings::default()
             };
             s.save_to(&path).unwrap();
             assert_eq!(Settings::load_from(&path).ui_size, size);
-            let saved = std::fs::read_to_string(&path).unwrap();
-            assert!(!saved.contains("ui_font_scale"));
-            assert!(saved.contains("future_key = keep"));
         }
+        assert_eq!(
+            Settings::parse_conf_text("ui_size = invalid\n")
+                .unwrap()
+                .ui_size,
+            UiSize::Standard
+        );
     }
 
     #[test]
@@ -866,12 +775,10 @@ mod tests {
             &file,
             "directory_width = 9999\nfullscreen_hide_ms = 50\nsub_scale = NaN\nsub_pos = 250\n\
              sub_border_size = 20\nsub_shadow_offset = 99\nsub_back_opacity = 250\n\
-             sub_font = PingFang\u{202E}SC\x07\nsub_ass_override = yes\n\
-             deinterlace = off\naudio_channels = mono\naudio_eq_preset = late-night\n\
-             screenshot_format = jpeg\nvolume = 180\ntheme_id =   \naudio_device = \n\
-             locale = zh-hans\n\
-             ui_font_scale = 9.5\nproxy_mode = custom\nproxy_url = socks5://127.0.0.1:7890\n\
-             fake_ip_doh_fallback = true\ndoh_resolvers = 1.1.1.1,8.8.8.8\n",
+             sub_font = PingFang\u{202E}SC\x07\nsub_ass_override = scale\n\
+             deinterlace = no\naudio_channels = mono\naudio_eq_preset = late_night\n\
+             screenshot_format = jpg\nvolume = 180\ntheme_id =   \naudio_device = \n\
+             locale = zh-hans\nui_size = xlarge\nunknown_key = ignored\n",
         )
         .unwrap();
         let clamped = Settings::load_from(&file);
@@ -901,12 +808,11 @@ mod tests {
         assert_eq!(clamped.locale, AppLocale::ZhHans);
         clamped.save_to(&file).unwrap();
         let saved_text = std::fs::read_to_string(&file).unwrap();
-        assert!(!saved_text.contains("proxy_mode"));
-        assert!(!saved_text.contains("doh_resolvers"));
+        assert!(saved_text.contains("unknown_key = ignored\n"));
 
         std::fs::write(
             &file,
-            "ui_font_scale = NaN\nsub_pos = -5\nsub_border_size = -1\nsub_shadow_offset = NaN\nsub_back_opacity = -10\n",
+            "ui_size = invalid\nsub_pos = -5\nsub_border_size = -1\nsub_shadow_offset = NaN\nsub_back_opacity = -10\n",
         )
         .unwrap();
         let neg = Settings::load_from(&file);
@@ -1010,12 +916,7 @@ mod tests {
             .filter(|line| !line.starts_with(' '))
             .filter_map(|line| line.split_once(':').map(|(name, _)| name))
             .collect();
-        // Retired read-only keys have no struct fields of their own.
-        let keys: Vec<&str> = FIELDS
-            .iter()
-            .map(|f| f.key)
-            .filter(|k| !matches!(*k, "chrome_style" | "ui_font_scale"))
-            .collect();
+        let keys: Vec<&str> = FIELDS.iter().map(|f| f.key).collect();
         assert_eq!(
             keys, struct_fields,
             "settings.conf keys must follow struct order"
@@ -1023,7 +924,7 @@ mod tests {
     }
 
     #[test]
-    fn conf_enum_names_cover_every_variant_and_alias() {
+    fn conf_enum_names_cover_every_variant() {
         fn written<T: ConfEnum + std::fmt::Debug>(variants: &[T]) {
             for v in variants {
                 assert!(!v.conf_name().is_empty(), "{v:?} has no conf name");
@@ -1035,19 +936,7 @@ mod tests {
         assert_eq!(SidebarRowDensity::default(), SidebarRowDensity::Comfortable);
         assert_eq!(SidebarRowDensity::Comfortable.conf_name(), "comfortable");
         assert_eq!(SidebarRowDensity::Compact.conf_name(), "compact");
-        assert_eq!(
-            SidebarRowDensity::from_conf("standard"),
-            Some(SidebarRowDensity::Compact)
-        );
-        assert_eq!(
-            SidebarRowDensity::from_conf("expanded"),
-            Some(SidebarRowDensity::Comfortable)
-        );
-        assert_eq!(
-            SidebarRowDensity::from_conf("large"),
-            Some(SidebarRowDensity::Comfortable)
-        );
-        assert_eq!(SidebarRowDensity::from_conf("future_density"), None);
+        assert_eq!(SidebarRowDensity::from_conf("standard"), None);
         assert_eq!(SidebarRowDensity::Compact.row_height_multiplier(), 1.0);
         assert_eq!(SidebarRowDensity::Comfortable.row_height_multiplier(), 2.0);
         assert!(!SidebarRowDensity::Compact.is_comfortable());
@@ -1067,9 +956,8 @@ mod tests {
             OnEof::Loop,
             OnEof::Shuffle,
         ]);
-        // Unknown future `on_eof` values leave the default intact without blocking writes.
-        let future_eof = Settings::parse_conf_text("on_eof = future_loop_mode\n").unwrap();
-        assert_eq!(future_eof.on_eof, OnEof::Pause);
+        let unknown_eof = Settings::parse_conf_text("on_eof = unknown_mode\n").unwrap();
+        assert_eq!(unknown_eof.on_eof, OnEof::Pause);
         written(&[Hwdec::AutoSafe, Hwdec::Off]);
         written(&[SubLang::ZhHans, SubLang::ZhHant, SubLang::En, SubLang::Auto]);
         written(&[VideoWheel::Volume, VideoWheel::None]);
@@ -1088,7 +976,12 @@ mod tests {
             ScreenshotFormat::Jpg,
             ScreenshotFormat::Webp,
         ]);
-        written(&[SortBy::Name, SortBy::Modified, SortBy::Size]);
+        written(&[
+            SortBy::Name,
+            SortBy::Modified,
+            SortBy::Size,
+            SortBy::DateTaken,
+        ]);
         written(&[SortOrder::Asc, SortOrder::Desc]);
         written(&[
             AutoUpdateMode::AutoDownload,
@@ -1120,26 +1013,20 @@ mod tests {
         ]);
         written(&[AppLocale::System, AppLocale::ZhHans, AppLocale::En]);
         written(&[WindowFrame::Standard, WindowFrame::Frameless]);
-        written(&[DockStyle::Standard, DockStyle::Floating, DockStyle::DualRow]);
+        written(&[DockStyle::Standard, DockStyle::Floating]);
         written(&[
             FitWindowToVideoPreference::On,
             FitWindowToVideoPreference::Off,
         ]);
-        assert_eq!(
-            FitWindowToVideoPreference::from_conf("auto"),
-            Some(FitWindowToVideoPreference::Off)
-        );
-        assert_eq!(DockStyle::from_conf("dual-row"), Some(DockStyle::DualRow));
-        assert_eq!(DockStyle::DualRow.conf_name(), "dual_row");
+        assert_eq!(FitWindowToVideoPreference::from_conf("auto"), None);
+        assert_eq!(DockStyle::from_conf("dual_row"), None);
         assert_eq!(WindowFrame::Frameless.conf_name(), "frameless");
-        assert_eq!(WindowFrame::from_conf("future_frame"), None);
+        assert_eq!(WindowFrame::from_conf("unknown_frame"), None);
         assert_eq!(AppLocale::System.conf_name(), "system");
         assert_eq!(AppLocale::ZhHans.conf_name(), "zh-hans");
         assert_eq!(AppLocale::En.conf_name(), "en");
-        assert_eq!(AppLocale::from_conf("auto"), Some(AppLocale::System));
-        assert_eq!(AppLocale::from_conf("zh"), Some(AppLocale::ZhHans));
-        assert_eq!(AppLocale::from_conf("en-US"), Some(AppLocale::En));
-        // Written spellings stay stable for existing files and mpv.
+        assert_eq!(AppLocale::from_conf("auto"), None);
+        // Written spellings stay aligned with mpv values.
         assert_eq!(Hwdec::Off.conf_name(), Hwdec::Off.mpv_value());
         assert_eq!(Hwdec::AutoSafe.conf_name(), Hwdec::AutoSafe.mpv_value());
         assert_eq!(
@@ -1155,63 +1042,12 @@ mod tests {
             AudioChannelsMode::AutoSafe.mpv_value()
         );
         assert_eq!(AutoUpdateMode::NotifyOnly.conf_name(), "notify");
-        assert_eq!(Hwdec::from_conf("off"), Some(Hwdec::Off));
-        assert_eq!(
-            AutoUpdateMode::from_conf("disabled"),
-            Some(AutoUpdateMode::Off)
-        );
-        assert_eq!(
-            ScreenshotFormat::from_conf("jpeg"),
-            Some(ScreenshotFormat::Jpg)
-        );
+        assert_eq!(Hwdec::from_conf("off"), None);
+        assert_eq!(AutoUpdateMode::from_conf("disabled"), None);
+        assert_eq!(ScreenshotFormat::from_conf("jpeg"), None);
         assert_eq!(ScreenshotFormat::Png.extension(), "png");
         assert_eq!(ScreenshotFormat::Jpg.extension(), "jpg");
         assert_eq!(ScreenshotFormat::Webp.extension(), "webp");
-    }
-
-    #[test]
-    fn save_to_preserves_unknown_future_keys_while_dropping_retired_keys() {
-        let dir = crate::test_util::TestDir::new("settings-forward-compat");
-        let file = dir.join("settings.conf");
-        std::fs::write(
-            &file,
-            "volume = 42\nfuture_hdr_mode = pq\nproxy_mode = manual\ndoh_resolvers = https://dns.test\n\
-             active_preset = cinema\nfloating_dock = true\nhide_titlebar = true\n\
-             show_titlebar_meta = false\ncompact_controls = true\nlayout_template = iina_floating\n\
-             future_hdr_mode = hlg\nfuture_flag = true\n",
-        )
-        .unwrap();
-
-        let checked = Settings::load_from_checked(&file);
-        assert!(!checked.write_blocked);
-        assert!(checked.error.is_none());
-        let mut loaded = checked.settings;
-        assert_eq!(loaded.volume, Some(42.0));
-        assert_eq!(loaded.active_preset, "cinema");
-        assert_eq!(loaded.window_frame, WindowFrame::Standard);
-        loaded.volume = Some(60.0);
-        loaded.save_to(&file).unwrap();
-
-        let saved = std::fs::read_to_string(&file).unwrap();
-        assert!(saved.contains("volume = 60\n"));
-        assert!(saved.contains("active_preset = cinema\n"));
-        assert!(saved.contains("future_hdr_mode = hlg\n"));
-        assert!(!saved.contains("future_hdr_mode = pq\n"));
-        assert!(saved.contains("future_flag = true\n"));
-        for retired in [
-            "proxy_mode",
-            "doh_resolvers",
-            "floating_dock",
-            "hide_titlebar",
-            "show_titlebar_meta",
-            "compact_controls",
-            "layout_template",
-        ] {
-            assert!(
-                !saved.contains(retired),
-                "retired key `{retired}` must be stripped on save"
-            );
-        }
     }
 
     #[test]
@@ -1231,7 +1067,7 @@ mod tests {
         let expected = raw
             .replace("before", &value)
             .replace("empty =\n", "empty = \n");
-        raw.push_str(&format!("proxy_mode = manual\n{key} = {value}\n"));
+        raw.push_str(&format!("{key} = {value}\n"));
         std::fs::write(&file, raw).unwrap();
         assert!(!Settings::load_from_checked(&file).write_blocked);
         settings.save_to(&file).unwrap();
@@ -1262,8 +1098,7 @@ mod tests {
             "bad key = secret_value\n".into(),
             "secret_key = secret_value\0tail\n".into(),
             "secret_key = a\tb\n".into(),
-            "ui_size = large\nui_size = huge\nui_font_scale = 0.9\n".into(),
-            "ui_font_scale = 1.25\nui_size = huge\n".into(),
+            "ui_size = huge\n".into(),
         ] {
             let original =
                 format!("# keep verbatim\r\nprivacy_mode = true\r\nvolume = 42\n{extra}");
@@ -1295,36 +1130,6 @@ mod tests {
     }
 
     #[test]
-    fn writable_settings_and_backups_still_migrate_legacy_values() {
-        let dir = crate::test_util::TestDir::new("settings-migrate");
-        let file = dir.join("settings.conf");
-        for (raw, expected) in [
-            ("ui_font_scale = 0.9\n", UiSize::Small),
-            (
-                "ui_size = huge\nui_size = large\nui_font_scale = 0.9\n",
-                UiSize::Large,
-            ),
-            ("ui_font_scale = 0.9\nui_size = xlarge\n", UiSize::XLarge),
-        ] {
-            let text = format!("chrome_style = floating\n{raw}");
-            std::fs::write(&file, &text).unwrap();
-            let loaded = Settings::load_from_checked(&file);
-            assert!(!loaded.write_blocked);
-            assert_eq!(loaded.settings.dock_style, DockStyle::Floating);
-            assert_eq!(loaded.settings.ui_size, expected);
-            assert_eq!(
-                Settings::parse_backup_conf_text(&text).unwrap(),
-                loaded.settings
-            );
-            loaded.settings.save_to(&file).unwrap();
-            assert_eq!(
-                std::fs::read_to_string(&file).unwrap(),
-                loaded.settings.to_conf_text()
-            );
-        }
-    }
-
-    #[test]
     fn corrupt_settings_file_blocks_writes_instead_of_overwriting() {
         let dir = crate::test_util::TestDir::new("settings-corrupt");
         let file = dir.join("settings.conf");
@@ -1338,8 +1143,20 @@ mod tests {
 
         let mut modified = loaded.settings;
         modified.volume = Some(80.0);
-        assert!(modified.save_to(&file).is_err());
+        let err = modified.save_to(&file).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), corrupt);
+
+        for broken in [
+            b"missing separator\n".as_slice(),
+            b"= empty key\n",
+            b"k = \xff\n",
+        ] {
+            std::fs::write(&file, broken).unwrap();
+            let err = modified.save_to(&file).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(std::fs::read(&file).unwrap(), broken);
+        }
     }
 
     #[test]
@@ -1463,71 +1280,14 @@ mod tests {
     }
 
     #[test]
-    fn retired_chrome_style_migrates_once_and_unknown_future_values_parse_cleanly() {
-        let dir = crate::test_util::TestDir::new("settings-chrome-style-minimal");
-        for (legacy, frame, dock) in [
-            ("minimal", WindowFrame::Frameless, DockStyle::Standard),
-            ("floating", WindowFrame::Frameless, DockStyle::Floating),
-            ("dual_row", WindowFrame::Standard, DockStyle::DualRow),
-            ("auto", WindowFrame::Standard, DockStyle::Standard),
-        ] {
-            let file = dir.join(format!("settings-{legacy}.conf"));
-            std::fs::write(&file, format!("chrome_style = {legacy}\n")).unwrap();
-            let checked = Settings::load_from_checked(&file);
-            assert!(!checked.write_blocked);
-            assert!(checked.error.is_none());
-            assert_eq!(checked.settings.window_frame, frame, "{legacy}");
-            assert_eq!(checked.settings.dock_style, dock, "{legacy}");
-            checked.settings.save_to(&file).unwrap();
-            let text = std::fs::read_to_string(&file).unwrap();
-            assert!(
-                !text.contains("chrome_style"),
-                "{legacy}: retired key written back"
-            );
-            assert_eq!(Settings::load_from(&file).window_frame, frame);
-        }
-
-        let future_file = dir.join("settings-future.conf");
-        std::fs::write(
-            &future_file,
-            "chrome_style = glass_future_v9\nwindow_frame = glass_v9\nsidebar_row_density = ultra_tall_v9\n",
-        )
-        .unwrap();
-        let future_checked = Settings::load_from_checked(&future_file);
-        assert!(!future_checked.write_blocked);
-        assert!(future_checked.error.is_none());
-        assert_eq!(future_checked.settings.window_frame, WindowFrame::Standard);
-        assert_eq!(
-            future_checked.settings.sidebar_row_density,
-            SidebarRowDensity::Comfortable
-        );
-        assert!(future_checked.settings.directory_width_auto);
-
-        // Explicit new keys always win even when a retired `chrome_style` appears after them.
-        let ordered = Settings::parse_conf_text(
-            "window_frame = standard\ndock_style = dual_row\nchrome_style = minimal\n",
-        )
-        .unwrap();
-        assert_eq!(ordered.window_frame, WindowFrame::Standard);
-        assert_eq!(ordered.dock_style, DockStyle::DualRow);
-
-        let partial =
-            Settings::parse_conf_text("window_frame = standard\nchrome_style = floating\n")
-                .unwrap();
-        assert_eq!(partial.window_frame, WindowFrame::Standard);
-        assert_eq!(partial.dock_style, DockStyle::Floating);
-    }
-
-    #[test]
-    fn privacy_mode_roundtrip_defaults_invalid_values_and_unknown_key_preservation() {
+    fn privacy_mode_roundtrip_defaults_and_invalid_values() {
         let dir = crate::test_util::TestDir::new("settings-privacy-mode");
         let file = dir.join("settings.conf");
 
         // Default is `false`.
         assert!(!Settings::default().privacy_mode);
 
-        // Save with `privacy_mode = true` while preserving unknown future keys.
-        std::fs::write(&file, "future_privacy_flag = keep_me\n").unwrap();
+        // Save with `privacy_mode = true`.
         let enabled = Settings {
             privacy_mode: true,
             ..Settings::default()
@@ -1535,7 +1295,6 @@ mod tests {
         enabled.save_to(&file).unwrap();
         let saved_text = std::fs::read_to_string(&file).unwrap();
         assert!(saved_text.contains("privacy_mode = true\n"));
-        assert!(saved_text.contains("future_privacy_flag = keep_me\n"));
         let checked = Settings::load_from_checked(&file);
         assert!(!checked.write_blocked);
         assert!(checked.settings.privacy_mode);

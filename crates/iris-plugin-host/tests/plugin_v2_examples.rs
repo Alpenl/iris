@@ -1,8 +1,7 @@
 //! Executable authoring examples are exercised as untrusted user packages
 //! strictly through the public [`PluginHost`] and [`WindowSession`] facade.
 use iris_api::{
-    ChromeStyle, DockMode, MediaKind, OverlayNode, SidebarEntryPlacement, ThemeMode, TitlebarMode,
-    Widget,
+    MediaKind, OverlayNode, ThemeMode, Widget,
     v2::{
         Capability, HostEvent, Id, Manifest, SidebarTab,
         source::{PlaybackSnapshot, TrackSummary},
@@ -186,32 +185,27 @@ fn assert_theme_overrides(name: &str, host: &PluginHost, manager: &WindowSession
     match name {
         "cinema-ui" => {
             assert_eq!(theme.mode, Some(ThemeMode::Dark));
-            assert_eq!(theme.preferred_chrome_style, Some(ChromeStyle::Floating));
             assert_eq!(theme.danger.as_deref(), Some("#F87171"));
             assert_eq!(theme.dock_bg.as_deref(), Some("#1E1813EB"));
         }
         "daylight-studio" => {
             assert_eq!(theme.mode, Some(ThemeMode::Light));
-            assert_eq!(theme.preferred_chrome_style, Some(ChromeStyle::Standard));
             assert_eq!(theme.danger.as_deref(), Some("#DC2626"));
             assert!(theme.icons.len() >= 10);
         }
         "nordic-glass" => {
             assert_eq!(theme.mode, Some(ThemeMode::Dark));
-            assert_eq!(theme.preferred_chrome_style, Some(ChromeStyle::Floating));
             assert_eq!(theme.danger.as_deref(), Some("#F87171"));
             assert_eq!(theme.dock_bg.as_deref(), Some("#131C28E6"));
             assert!(theme.icons.len() >= 10);
         }
         "pot-studio" => {
             assert_eq!(theme.mode, Some(ThemeMode::Dark));
-            assert_eq!(theme.preferred_chrome_style, Some(ChromeStyle::DualRow));
             assert_eq!(theme.danger.as_deref(), Some("#F87171"));
             assert!(theme.icons.len() >= 10);
         }
         "slate-minimal" => {
             assert_eq!(theme.mode, Some(ThemeMode::Dark));
-            assert_eq!(theme.preferred_chrome_style, Some(ChromeStyle::Minimal));
             assert_eq!(theme.danger.as_deref(), Some("#F87171"));
             assert_eq!(theme.line.as_deref(), Some("#00000000"));
             assert_eq!(theme.line_strong.as_deref(), Some("#00000000"));
@@ -222,12 +216,7 @@ fn assert_theme_overrides(name: &str, host: &PluginHost, manager: &WindowSession
                 .shell
                 .as_ref()
                 .expect("slate-minimal must declare UiShellSpec");
-            assert_eq!(shell.titlebar, Some(TitlebarMode::Hidden));
-            assert_eq!(shell.dock, Some(DockMode::BottomHover));
             assert_eq!(shell.hide_dividers, Some(true));
-            assert_eq!(shell.sidebar_entries, Some(SidebarEntryPlacement::Bottom));
-            assert_eq!(shell.viewport_drag_window, Some(true));
-            assert_eq!(shell.fit_window_to_video, Some(true));
             assert_eq!(shell.dock_margin, Some(0.0));
             let focus = manager.preset_for("example.slate-minimal").expect(
                 "slate-minimal declarative preset should be exposed in WindowSession::preset_for",
@@ -451,7 +440,7 @@ fn user_packages_provide_theme_timer_and_real_random_access_pcm() {
                 fullscreen: false,
                 always_on_top: true,
                 sidebar_open: true,
-                sidebar_mode: SidebarTab::Plugins,
+                sidebar_mode: SidebarTab::Browse,
             });
             wait(|| {
                 manager.poll();

@@ -30,7 +30,7 @@ def libtest(*names, code=0):
 
 class Commands(unittest.TestCase):
     def test_windows_capture_instructions_only_accompany_real_desktop_sampling(self):
-        for kind in ("photo-pipeline", "photo-detail", "photo-matrix", "photo-mode"):
+        for kind in ("photo-pipeline", "photo-detail", "photo-matrix", "photo-mode", "photo-gallery", "photo-animation", "photo-previews", "photo-reading"):
             self.assertIn("--allow-desktop-capture", evidence.command_for(kind, "windows", "release"))
             self.assertNotIn("--allow-desktop-capture", evidence.command_for(kind, "macos"))
         self.assertNotIn("--allow-desktop-capture", evidence.command_for("photo-culling", "windows"))
@@ -218,14 +218,29 @@ class Commands(unittest.TestCase):
                 self.assertEqual(Path(command[command.index("--bin") + 1]).name, "iris.exe")
             self.assertIn(str(Path("test corpus").resolve()), run.call_args.args[0])
             run.reset_mock()
+            self.assertEqual(dev.main([*common, "--collection"]), 0)
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(len(commands), 8)
+            for name, cmd in zip(("animation", "gallery", "transfer", "previews", "reading"), commands[3:], strict=True):
+                self.assertIn(f"scripts/test-photo-{name}.py", cmd)
+                self.assertEqual("--allow-desktop-capture" in cmd, name != "transfer")
+                self.assertEqual("--allow-desktop" in cmd, name == "transfer")
+            run.reset_mock()
             run.side_effect = [Mock(returncode=code) for code in (1, 0, 0)]
             self.assertEqual(dev.main(common), 1)
             self.assertEqual(run.call_count, 3)
 
+    def test_bench_video_forwards_capture_and_offline_verification(self):
+        for mode in ("capture", "verify"):
+            with self.subTest(mode=mode), patch.object(dev.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                self.assertEqual(dev.main(["bench", "video", mode, "example"]), 0)
+                run.assert_called_once_with([sys.executable, "-B", "scripts/bench_video.py", mode, "example"], cwd=dev.ROOT)
+
     def test_bench_and_compare_photo_use_the_same_harness(self):
         for args, expected in [
             (["bench", "photo"], ["bench"]),
-            (["bench", "photo", "--native", "--bin", "a path"], ["bench", "--native", "--bin", "a path"]),
+            (["bench", "photo", "--smoke", "--bin", "a path"], ["bench", "--smoke", "--bin", "a path"]),
             (["compare", "a", "b", "--photo", "--json"], ["compare", "a", "b", "--json"]),
         ]:
             with self.subTest(args=args), patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 4)) as run:
@@ -412,7 +427,25 @@ class Reports(unittest.TestCase):
                 read(window, db, seed, "private-target", 4, "blue")
             self.assertNotIn("private-", str(failure.exception))
 
-    def test_photo_report_compares_toolbar_to_mpv_and_does_not_grant_plugin_credit(self):
+    def test_culling_rejection_requires_a_boolean_and_preserves_all_previous_fields(self):
+        read = report.CULLING["read_saved_mark"]
+        mark = report.CULLING["marks"]
+        window, db = Mock(), Mock()
+        state = dict(media_ready=True, photo_culling=dict(busy=False))
+        window.wait_for.side_effect = lambda prefix: (0, prefix + json.dumps(state))
+        unflagged = mark(2, "green")
+        rejected = dict(unflagged, rejected=True)
+        for expected, saved in [(False, unflagged), (True, rejected)]:
+            db.read_text.return_value = json.dumps({"a": saved})
+            self.assertEqual(read(window, db, {}, "a", 2, "green", rejected=expected), (saved, None))
+        for broken in [unflagged, dict(rejected, rejected=1), dict(rejected, rejected="private-data"),
+                       dict(rejected, markers={}), dict(rejected, rating=0), dict(rejected, color=None)]:
+            db.read_text.return_value = json.dumps({"a": broken})
+            with self.assertRaises(AssertionError) as failure:
+                read(window, db, {}, "a", 2, "green", rejected=True)
+            self.assertNotIn("private-data", str(failure.exception))
+
+    def test_photo_report_checks_physical_scaling_and_does_not_grant_plugin_credit(self):
         path = self.target / "v2-contracts/photo-mode.json"
         red, green, blue, yellow = [237, 38, 40], [40, 223, 76], [34, 59, 237], [237, 214, 40]
         first = [red, green, blue, yellow]
@@ -423,7 +456,7 @@ class Reports(unittest.TestCase):
                         manual_to_next_ms=5170, ready_to_next_ms=5020,
                         frames=[first, second, first, last],
                         info_size=[328, 336], private_info_size=[328, 268],
-                        ratings=[dict(rating=n, color="green", markers={
+                        ratings=[dict(rating=n, color="green", rejected=False, markers={
                             "seed": dict(id="seed", position_ms="0", label="keep", color="orange"),
                         }) for n in (4, 0)],
                         thumbnails=13, anchor_error_px=0.25, anchor_error_unit="source_px",
@@ -437,7 +470,7 @@ class Reports(unittest.TestCase):
         ]:
             observed[name] = dict(surface=surface, zoom=zoom, label=label)
         # At 2x backing scale this click is (440, -304) source pixels from
-        # center at fit. At 1:1 mpv pan restores X exactly and misses Y by 0.25.
+        # center at fit. At 1:1 pan restores X exactly and misses Y by 0.25.
         click = observed["double_click"]
         pan_x, pan_y = -330 / 3600, 228.25 / 2400
         click.update(viewport=[450, 300], click=[280, 112], pan=[pan_x, pan_y])
@@ -531,7 +564,8 @@ class Reports(unittest.TestCase):
         data = report.collect(self.target)
         self.assertEqual(set(data["records"]),
                          {"jit-smoke", "ignored-tests", "adaptive-receipt", "transport-receipt",
-                          "ab-receipt", "folder-skips", "photo-mode", "photo-culling", "photo-pipeline", "photo-matrix", "photo-detail"})
+                          "ab-receipt", "folder-skips", "photo-mode", "photo-culling", "photo-pipeline", "photo-matrix", "photo-detail",
+                          "photo-gallery", "photo-transfer", "photo-animation", "photo-previews", "photo-reading"})
         self.assertEqual(set(data["matrix"]), {f"A{i:02d}" for i in range(1, 16)} | {f"L-{i:02d}" for i in range(1, 10)})
         self.assertEqual({row["status"] for row in data["matrix"].values()}, {"not_run"})
         self.assertIn("1.25", data["matrix"]["L-04"]["title"])
@@ -809,10 +843,13 @@ class CullingAndBundle(unittest.TestCase):
 
     def publish(self):
         observed = {
-            "counts": [4, 2, 1, 2, 1, 4, 3, 2, 1, 0, 1, 0, 4, 2, 1],
+            "counts": [4, 2, 1, 2, 1, 4, 3, 2, 1, 0, 1, 0, 4, 2, 1, 4, 4, 3, 4, 3, 4, 3, 4, 4, 3],
             "ratings": [4, 0, 4, 2, 2, 2],
             "labels": ["blue", "green", "blue", "green"],
             "opened": ["a.png", "b.png", "a.png"],
+            "rejections": [True, False, True, False, True],
+            "reopened": {"matches": 3, "next": "b.png", "previous": "d.png"},
+            "originals_unchanged": True,
             "private_controls": None, "windows": 2,
         }
         report.CULLING["verify_observations"](observed)
@@ -860,9 +897,10 @@ class CullingAndBundle(unittest.TestCase):
         observed = dict(frames=frames, sequence=[0, 1, 2, 1, 0, 2, 1, 1], burst=[51, 49], windows=2,
                         full=[[3600, 2400], [3600, 2400]], resident=69120000,
                         peek=["100%", "100%"], held=["100%", "100%"], released=True, restored=[0, 0, 0],
-                        private_reuse=False, private_history=False, mpv=[False, True, False])
+                        private_reuse=False, private_history=False)
         if evidence.host()[0] == "macos":
-            observed["occlusion"] = dict(native=[10, 11, frames["back_to_mpv"]], mpv=[8, 11, frames["first"]])
+            occluded = [[list(swatches[k]) for k in card] for card in pipeline["OCCLUDED_LAYOUT"]]
+            observed["occlusion"] = [10, 11, occluded]
         path = self.path.with_name("photo-pipeline.json")
         fixtures = {}
         with evidence.record_run(self.root, {"photo-pipeline": path}, "release") as run:
@@ -879,7 +917,7 @@ class CullingAndBundle(unittest.TestCase):
         meta = json.loads(sidecar.read_bytes())
         raw = json.loads(path.read_bytes())
         for change in ({"private_history": True}, {"released": False}, {"burst": [49, 51]},
-                       {"private_path": "secret"}, {"windows": 2.0}, {"mpv": [0, 1, 0]}, {"occlusion": {}},
+                       {"private_path": "secret"}, {"windows": 2.0}, {"occlusion": {}},
                        {"frames": dict(frames, pair=frames["pair"][::-1])}):
             changed = dict(raw, observations=dict(observed, **change))
             evidence.write_json(sidecar, dict(meta, result_sha256=evidence.write_json(path, changed)))
@@ -890,6 +928,9 @@ class CullingAndBundle(unittest.TestCase):
         original = self.path.read_bytes()
         meta = json.loads(self.sidecar.read_bytes())
         for changes in ({"windows": 2.0}, {"ratings": [4, False, 4, 2, 2, 2]},
+                        {"rejections": [1, False, True, False, True]}, {"originals_unchanged": 1},
+                        {"rejections": [True, False, True, True, True]}, {"originals_unchanged": False},
+                        {"reopened": {"matches": 3, "next": "b.png", "previous": "a.png"}},
                         {"private_controls": {}}, {"opened": ["b.png", "a.png", "b.png"]}):
             raw = json.loads(original)
             raw["observations"].update(changes)

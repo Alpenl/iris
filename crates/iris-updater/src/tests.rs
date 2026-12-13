@@ -80,11 +80,12 @@ const MOCK_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 "#;
 
 #[cfg(target_os = "macos")]
-fn build_mock_mac_zip(dir: &TestDir) -> Vec<u8> {
+fn sign_mock_mac_bundle(app_dir: &std::path::Path) {
     use std::process::Command;
 
-    let src_root = dir.join("mock-mac-bundle");
-    let app_dir = src_root.join("Iris.app");
+    let src_root = app_dir.parent().unwrap();
+    std::fs::create_dir_all(app_dir.join("Contents/Resources")).unwrap();
+    std::fs::write(app_dir.join("Contents/Resources/version"), "new").unwrap();
     let macos_dir = app_dir.join("Contents/MacOS");
     std::fs::create_dir_all(&macos_dir).unwrap();
     std::fs::write(app_dir.join("Contents/Info.plist"), MOCK_INFO_PLIST).unwrap();
@@ -103,11 +104,19 @@ fn build_mock_mac_zip(dir: &TestDir) -> Vec<u8> {
 
     let sign_ok = Command::new("/usr/bin/codesign")
         .args(["--force", "--sign", "-"])
-        .arg(&app_dir)
+        .arg(app_dir)
         .status()
         .unwrap();
     assert!(sign_ok.success(), "failed to ad-hoc codesign mock Iris.app");
+}
 
+#[cfg(target_os = "macos")]
+fn build_mock_mac_zip(dir: &TestDir) -> Vec<u8> {
+    use std::process::Command;
+
+    let src_root = dir.join("mock-mac-bundle");
+    let app_dir = src_root.join("Iris.app");
+    sign_mock_mac_bundle(&app_dir);
     let zip_out = src_root.join("Iris-mock.zip");
     let ditto_ok = Command::new("/usr/bin/ditto")
         .args(["-c", "-k", "--sequesterRsrc", "--keepParent"])
@@ -174,7 +183,7 @@ fn semver_parses_stable_tags_and_rejects_prerelease_or_malformed_strings() {
 }
 
 #[test]
-fn trusted_url_policy_and_target_asset_selection_prefer_signed_packages() {
+fn trusted_url_policy_and_canonical_target_asset_selection() {
     assert!(
         parse_trusted_update_url(
             "https://github.com/Alpenl/iris/releases/latest/download/latest.json",
@@ -195,86 +204,12 @@ fn trusted_url_policy_and_target_asset_selection_prefer_signed_packages() {
     );
     assert!(parse_trusted_update_url("http://user@127.0.0.1:18080/latest.json", true).is_err());
 
-    let sha_a = "a".repeat(64);
-    let sha_b = "b".repeat(64);
-    let sha_c = "c".repeat(64);
-    let assets = vec![
-        LatestManifestAsset {
-            name: "Iris-0.0.5-macos-arm64-local.zip".into(),
-            url: "https://github.com/Alpenl/iris/releases/download/v0.0.5/Iris-0.0.5-macos-arm64-local.zip".into(),
-            sha256: sha_a.clone(),
-            size: Some(100),
-        },
-        LatestManifestAsset {
-            name: "Iris-0.0.5-macos-arm64-release.zip".into(),
-            url: "https://github.com/Alpenl/iris/releases/download/v0.0.5/Iris-0.0.5-macos-arm64-release.zip".into(),
-            sha256: sha_b.clone(),
-            size: Some(120),
-        },
-        LatestManifestAsset {
-            name: "Iris-0.0.5-windows-x86_64-local-setup.exe".into(),
-            url: "https://github.com/Alpenl/iris/releases/download/v0.0.5/Iris-0.0.5-windows-x86_64-local-setup.exe".into(),
-            sha256: sha_c.clone(),
-            size: Some(200),
-        },
-        LatestManifestAsset {
-            name: "Iris-0.0.5-windows-x86_64-local.zip".into(),
-            url: "https://github.com/Alpenl/iris/releases/download/v0.0.5/Iris-0.0.5-windows-x86_64-local.zip".into(),
-            sha256: sha_a.clone(),
-            size: Some(180),
-        },
-    ];
-
-    let mac_sel = select_asset_for_target(
-        "0.0.5",
-        PlatformTarget::MacosArm64,
-        &InstallTargetKind::MacAppBundle {
-            app_bundle: PathBuf::from("/Applications/Iris.app"),
-        },
-        &assets,
-    )
-    .unwrap();
-    assert!(mac_sel.signed);
-    assert_eq!(mac_sel.kind, TargetAssetKind::MacAppZip);
-    assert_eq!(mac_sel.sha256, sha_b);
-
-    let win_inno = select_asset_for_target(
-        "0.0.5",
-        PlatformTarget::WindowsX86_64,
-        &InstallTargetKind::WindowsInnoInstaller {
-            app_dir: PathBuf::from(r"C:\Users\u\AppData\Local\Programs\Iris"),
-            exe_path: PathBuf::from(r"C:\Users\u\AppData\Local\Programs\Iris\iris.exe"),
-        },
-        &assets,
-    )
-    .unwrap();
-    assert_eq!(win_inno.kind, TargetAssetKind::WindowsSetupExe);
-    assert_eq!(win_inno.sha256, sha_c);
-
-    let win_portable = select_asset_for_target(
-        "0.0.5",
-        PlatformTarget::WindowsX86_64,
-        &InstallTargetKind::WindowsPortableDir {
-            app_dir: PathBuf::from(r"D:\Tools\Iris"),
-            exe_path: PathBuf::from(r"D:\Tools\Iris\iris.exe"),
-        },
-        &assets,
-    )
-    .unwrap();
-    assert_eq!(win_portable.kind, TargetAssetKind::WindowsPortableZip);
-    assert_eq!(win_portable.sha256, sha_a);
-}
-
-#[test]
-fn target_asset_selection_prefers_clean_names_and_does_not_fallback_portable_to_setup() {
     let sha_clean_arm = "1".repeat(64);
     let sha_clean_x64 = "2".repeat(64);
     let sha_clean_setup = "3".repeat(64);
-    let sha_legacy_rel = "4".repeat(64);
-    let sha_legacy_loc = "5".repeat(64);
     let sha_clean_portable = "6".repeat(64);
 
-    let clean_and_legacy_assets = vec![
+    let assets = vec![
         LatestManifestAsset {
             name: "Iris-0.0.7-macos-arm64.dmg".into(),
             url: "https://github.com/Alpenl/iris/releases/download/v0.0.7/Iris-0.0.7-macos-arm64.dmg".into(),
@@ -286,18 +221,6 @@ fn target_asset_selection_prefers_clean_names_and_does_not_fallback_portable_to_
             url: "https://github.com/Alpenl/iris/releases/download/v0.0.7/Iris-0.0.7-macos-arm64.zip".into(),
             sha256: sha_clean_arm.clone(),
             size: Some(300),
-        },
-        LatestManifestAsset {
-            name: "Iris-0.0.7-macos-arm64-release.zip".into(),
-            url: "https://github.com/Alpenl/iris/releases/download/v0.0.7/Iris-0.0.7-macos-arm64-release.zip".into(),
-            sha256: sha_legacy_rel.clone(),
-            size: Some(305),
-        },
-        LatestManifestAsset {
-            name: "Iris-0.0.7-macos-arm64-local.zip".into(),
-            url: "https://github.com/Alpenl/iris/releases/download/v0.0.7/Iris-0.0.7-macos-arm64-local.zip".into(),
-            sha256: sha_legacy_loc.clone(),
-            size: Some(306),
         },
         LatestManifestAsset {
             name: "Iris-0.0.7-macos-x86_64.dmg".into(),
@@ -317,22 +240,16 @@ fn target_asset_selection_prefers_clean_names_and_does_not_fallback_portable_to_
             sha256: sha_clean_setup.clone(),
             size: Some(250),
         },
-        LatestManifestAsset {
-            name: "Iris-0.0.7-windows-x86_64-release-setup.exe".into(),
-            url: "https://github.com/Alpenl/iris/releases/download/v0.0.7/Iris-0.0.7-windows-x86_64-release-setup.exe".into(),
-            sha256: sha_legacy_rel.clone(),
-            size: Some(255),
-        },
     ];
 
-    // Clean macOS ARM64 & Intel zip names win over legacy `-release`/`-local` names and ignore `.dmg`.
+    // Canonical macOS ARM64 & Intel zip names match and ignore `.dmg`.
     let mac_arm = select_asset_for_target(
         "0.0.7",
         PlatformTarget::MacosArm64,
         &InstallTargetKind::MacAppBundle {
             app_bundle: PathBuf::from("/Applications/Iris.app"),
         },
-        &clean_and_legacy_assets,
+        &assets,
     )
     .unwrap();
     assert_eq!(mac_arm.name, "Iris-0.0.7-macos-arm64.zip");
@@ -345,14 +262,13 @@ fn target_asset_selection_prefers_clean_names_and_does_not_fallback_portable_to_
         &InstallTargetKind::MacAppBundle {
             app_bundle: PathBuf::from("/Applications/Iris.app"),
         },
-        &clean_and_legacy_assets,
+        &assets,
     )
     .unwrap();
     assert_eq!(mac_x64.name, "Iris-0.0.7-macos-x86_64.zip");
     assert_eq!(mac_x64.kind, TargetAssetKind::MacAppZip);
     assert_eq!(mac_x64.sha256, sha_clean_x64);
 
-    // Clean Windows setup installer wins over legacy `-release-setup.exe`.
     let win_inno = select_asset_for_target(
         "0.0.7",
         PlatformTarget::WindowsX86_64,
@@ -360,7 +276,7 @@ fn target_asset_selection_prefers_clean_names_and_does_not_fallback_portable_to_
             app_dir: PathBuf::from(r"C:\Users\u\AppData\Local\Programs\Iris"),
             exe_path: PathBuf::from(r"C:\Users\u\AppData\Local\Programs\Iris\iris.exe"),
         },
-        &clean_and_legacy_assets,
+        &assets,
     )
     .unwrap();
     assert_eq!(win_inno.name, "Iris-0.0.7-windows-x86_64-setup.exe");
@@ -376,12 +292,12 @@ fn target_asset_selection_prefers_clean_names_and_does_not_fallback_portable_to_
             app_dir: PathBuf::from(r"D:\Tools\Iris"),
             exe_path: PathBuf::from(r"D:\Tools\Iris\iris.exe"),
         },
-        &clean_and_legacy_assets,
+        &assets,
     );
     assert!(win_portable_missing.is_none());
 
-    // When a clean Windows portable `.zip` IS listed, portable installs prefer it.
-    let mut with_portable = clean_and_legacy_assets;
+    // When a canonical Windows portable `.zip` IS listed, portable installs select it.
+    let mut with_portable = assets;
     with_portable.push(LatestManifestAsset {
         name: "Iris-0.0.7-windows-x86_64.zip".into(),
         url:
@@ -403,6 +319,25 @@ fn target_asset_selection_prefers_clean_names_and_does_not_fallback_portable_to_
     assert_eq!(win_portable_clean.name, "Iris-0.0.7-windows-x86_64.zip");
     assert_eq!(win_portable_clean.kind, TargetAssetKind::WindowsPortableZip);
     assert_eq!(win_portable_clean.sha256, sha_clean_portable);
+
+    // Non-canonical suffixed filenames are not matched.
+    let non_canonical = vec![LatestManifestAsset {
+        name: "Iris-0.0.7-macos-arm64-release.zip".into(),
+        url: "https://github.com/Alpenl/iris/releases/download/v0.0.7/Iris-0.0.7-macos-arm64-release.zip".into(),
+        sha256: "4".repeat(64),
+        size: Some(305),
+    }];
+    assert!(
+        select_asset_for_target(
+            "0.0.7",
+            PlatformTarget::MacosArm64,
+            &InstallTargetKind::MacAppBundle {
+                app_bundle: PathBuf::from("/Applications/Iris.app"),
+            },
+            &non_canonical,
+        )
+        .is_none()
+    );
 }
 
 #[test]
@@ -709,9 +644,24 @@ fn loopback_end_to_end_requires_signed_manifest_for_auto_install() {
     assert!(message.contains("SHA-256"), "unexpected error: {message}");
     assert!(retry_info.is_some());
 
-    // The POSIX atomic bundle swap helper replaces `target_app` cleanly on Unix.
-    #[cfg(unix)]
+    // Only macOS has the native signing tools used by the replacement helper.
+    #[cfg(target_os = "macos")]
     {
+        let version = staged.payload_path.join("Contents/Resources/version");
+        staged.verify_for_handoff().unwrap();
+        std::fs::write(&version, "corrupt").unwrap();
+        assert_eq!(
+            staged.verify_for_handoff().unwrap_err().0,
+            super::UpdaterErrorKind::CodeSignatureInvalid
+        );
+        let UpdaterState::ReadyToRestart {
+            staged: recovered, ..
+        } = run(config("latest.json", "ok"))
+        else {
+            panic!("corrupt cached app should be downloaded again");
+        };
+        assert_eq!(recovered.payload_path, staged.payload_path);
+        assert_eq!(std::fs::read_to_string(&version).unwrap(), "new");
         let output = super::apply::macos_swap_command(
             999_999_999,
             &target_app,
@@ -1480,7 +1430,6 @@ fn delta_selection_enforces_version_platform_inno_compat_and_size_savings() {
         sha256: "a".repeat(64),
         size: Some(30_000_000),
         kind: TargetAssetKind::MacAppZip,
-        signed: true,
     };
     let full_win = ReleaseAssetSpec {
         name: "Iris-0.0.18-windows-x86_64-setup.exe".into(),
@@ -1488,7 +1437,6 @@ fn delta_selection_enforces_version_platform_inno_compat_and_size_savings() {
         sha256: "b".repeat(64),
         size: Some(25_000_000),
         kind: TargetAssetKind::WindowsSetupExe,
-        signed: true,
     };
     let deltas = vec![
         LatestManifestDelta {
@@ -2047,7 +1995,99 @@ fn swap_scripts_include_platform_icon_cache_refresh_hooks() {
     assert!(win.contains("-show"));
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_delta_cache_revalidates_the_signed_resources() {
+    use super::{DeltaTargetKind, ReleaseDeltaSpec, ReleaseUpdateInfo};
+    use iris_base::rt::CancelToken;
+
+    let dir = TestDir::new("delta-signature");
+    let stage = dir.join("v0.0.5");
+    let payload = stage.join("extracted/Iris.app");
+    sign_mock_mac_bundle(&payload);
+    let info = ReleaseUpdateInfo {
+        version: "0.0.5".into(),
+        tag: "v0.0.5".into(),
+        html_url: String::new(),
+        notes: String::new(),
+        published_at: None,
+        asset: None,
+        delta: None,
+    };
+    let delta = ReleaseDeltaSpec {
+        from_version: "0.0.4".into(),
+        platform: "macos-arm64".into(),
+        target_kind: DeltaTargetKind::MacAppZip,
+        inno_compatible: false,
+        name: "macos.delta.zip".into(),
+        url: "http://127.0.0.1:1/unreachable.delta.zip".into(),
+        sha256: "b".repeat(64),
+        size: 256,
+        full_size: Some(2048),
+        target_tree_sha256: "a".repeat(64),
+    };
+    let marker = serde_json::json!({
+        "version": info.version, "kind": TargetAssetKind::MacAppZip, "used_delta": true,
+        "sha256": delta.target_tree_sha256, "payload_rel": "extracted/Iris.app"
+    });
+    std::fs::write(
+        stage.join("ready.json"),
+        serde_json::to_vec(&marker).unwrap(),
+    )
+    .unwrap();
+    let load = || {
+        super::apply::download_and_stage_delta_update(
+            &dir,
+            &InstallTargetKind::MacAppBundle {
+                app_bundle: dir.join("Installed.app"),
+            },
+            "0.0.4",
+            &info,
+            &delta,
+            true,
+            &CancelToken::new(),
+            &mut |_, _| {},
+        )
+    };
+    let staged = load().expect("valid cache hit");
+    assert_eq!(staged.payload_path, payload);
+    staged.verify_for_handoff().unwrap();
+    std::fs::write(payload.join("Contents/Resources/version"), "damaged").unwrap();
+    assert_eq!(
+        staged.verify_for_handoff().unwrap_err().0,
+        super::UpdaterErrorKind::CodeSignatureInvalid
+    );
+    assert!(
+        load().is_err(),
+        "invalid cached bundle must require a fresh download"
+    );
+    assert!(!stage.join("ready.json").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_swap_rejects_resource_damage_after_staging() {
+    let dir = TestDir::new("swap-codesign");
+    let target = dir.join("Iris.app");
+    let stage = dir.join("updates/v2");
+    let payload = stage.join("extracted/Iris.app");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("version"), "old").unwrap();
+    sign_mock_mac_bundle(&payload);
+    std::fs::write(payload.join("Contents/Resources/version"), "corrupt").unwrap();
+    let output = super::apply::macos_swap_command(999_999_999, &target, &payload, &stage, false, 3)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("signature invalid"));
+    assert_eq!(
+        std::fs::read_to_string(target.join("version")).unwrap(),
+        "old"
+    );
+    assert!(payload.exists());
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn macos_swap_helper_bumps_replaced_bundle_mtime() {
     use std::process::Command;
@@ -2057,15 +2097,8 @@ fn macos_swap_helper_bumps_replaced_bundle_mtime() {
     let stage = dir.join("updates/v2");
     let payload = stage.join("extracted/Iris.app");
     std::fs::create_dir_all(&target).unwrap();
-    std::fs::create_dir_all(payload.join("Contents/MacOS")).unwrap();
     std::fs::write(target.join("ver"), "old").unwrap();
-    std::fs::write(payload.join("ver"), "new").unwrap();
-    let payload_bin = payload.join("Contents/MacOS/iris");
-    std::fs::write(&payload_bin, "#!/bin/sh\nexit 0\n").unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&payload_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    sign_mock_mac_bundle(&payload);
 
     // Backdate staged bundle mtime (simulating ditto -x -k preserving older CI zip mtime).
     if std::path::Path::new("/usr/bin/touch").is_file() {
@@ -2087,7 +2120,10 @@ fn macos_swap_helper_bumps_replaced_bundle_mtime() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(std::fs::read_to_string(target.join("ver")).unwrap(), "new");
+    assert_eq!(
+        std::fs::read_to_string(target.join("Contents/Resources/version")).unwrap(),
+        "new"
+    );
     if std::path::Path::new("/usr/bin/touch").is_file() {
         let replaced_mtime = std::fs::metadata(&target).unwrap().modified().unwrap();
         assert!(
@@ -2107,8 +2143,9 @@ fn macos_swap_preserves_recoverable_bundles_on_replacement_relaunch_and_rollback
         std::fs::write(path, body).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
     };
-    // Only the child sees the test tools. Production keeps the absolute path to open.
+    // These file-move fault fixtures use shell stubs. Real signed bundles are exercised separately.
     let script = super::apply::MACOS_SWAP_SCRIPT
+        .replace("/usr/bin/codesign --verify --deep --strict", "true")
         .replace("/usr/bin/open -n ", "open -n ")
         .replace("if [ -x \"$LSREGISTER\" ]; then", "if false; then");
     assert!(!script.contains("/usr/bin/open"));
@@ -2222,6 +2259,9 @@ fn macos_and_windows_swap_scripts_enforce_safety_invariants() {
     let exec_check_pos = mac
         .find("[ -x \"$STAGE_LOCAL/Contents/MacOS/iris\" ]")
         .expect("macOS swap script must assert executable binary before swapping TARGET_APP");
+    let signature_check_pos = mac
+        .find("/usr/bin/codesign --verify --deep --strict")
+        .expect("verify the final bundle before moving the original");
     let backup_move_pos = mac
         .find("mv \"$TARGET_APP\" \"$BACKUP_APP\"")
         .expect("macOS swap script must move TARGET_APP to BACKUP_APP");
@@ -2236,7 +2276,9 @@ fn macos_and_windows_swap_scripts_enforce_safety_invariants() {
         "rm -rf \"$STAGE_LOCAL\" must precede cp -Rp fallback"
     );
     assert!(
-        cp_pos < exec_check_pos && exec_check_pos < backup_move_pos,
+        cp_pos < exec_check_pos
+            && exec_check_pos < signature_check_pos
+            && signature_check_pos < backup_move_pos,
         "executable check must run after staging and before moving TARGET_APP to BACKUP_APP"
     );
     let swap_move_pos = mac

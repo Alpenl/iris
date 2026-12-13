@@ -6,12 +6,15 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 use iris_app::UiLocale;
-use iris_app::playback::{audio_channels_label_for, audio_eq_preset_label_for};
+use iris_app::playback::{audio_channels_label, audio_eq_preset_label};
 use iris_core::player::TrackKind;
-use iris_core::settings::{AudioChannelsMode, AudioEqPreset, DEFAULT_SUB_POS, DEFAULT_SUB_SCALE};
+use iris_core::settings::{
+    AudioChannelsMode, AudioEqPreset, DEFAULT_SUB_POS, DEFAULT_SUB_SCALE, MAX_AUDIO_DELAY,
+    MAX_SUB_DELAY, MAX_SUB_POS, MAX_SUB_SCALE, MIN_SUB_POS, MIN_SUB_SCALE,
+};
 
 use super::super::WindowShell;
-use super::super::kit::form::{chip_button, segmented, stepper_for};
+use super::super::kit::form::{StepAvailability, chip_button, segmented, stepper_for};
 use super::super::kit::list_row::{select_row, with_kb_focus_ring};
 use super::super::kit::tip;
 use super::super::views::model_listener;
@@ -19,6 +22,28 @@ use super::{
     FixedAction, PopoverAction, PopoverModel, RenderScrollNode, ScrollNode, popover_header,
 };
 use crate::theme::ThemeTokens;
+
+fn track_adjustment_row(label: &'static str, t: ThemeTokens) -> gpui::Div {
+    div()
+        .py(px(6.))
+        .flex_none()
+        .px(px(10.))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(6.))
+        .border_b_1()
+        .border_color(t.line)
+        .child(
+            div()
+                .flex_none()
+                .whitespace_nowrap()
+                .text_size(t.text_sm)
+                .text_color(t.text_dim)
+                .child(label),
+        )
+}
 
 pub(super) enum SubStatic {
     Empty,
@@ -50,15 +75,15 @@ pub(super) enum AudioAction {
 fn audio_channels_options(loc: UiLocale) -> [(&'static str, AudioChannelsMode); 3] {
     [
         (
-            audio_channels_label_for(loc, AudioChannelsMode::AutoSafe),
+            audio_channels_label(loc, AudioChannelsMode::AutoSafe),
             AudioChannelsMode::AutoSafe,
         ),
         (
-            audio_channels_label_for(loc, AudioChannelsMode::Stereo),
+            audio_channels_label(loc, AudioChannelsMode::Stereo),
             AudioChannelsMode::Stereo,
         ),
         (
-            audio_channels_label_for(loc, AudioChannelsMode::Mono),
+            audio_channels_label(loc, AudioChannelsMode::Mono),
             AudioChannelsMode::Mono,
         ),
     ]
@@ -176,7 +201,7 @@ pub(super) fn render_sub_popover(
     let loc = m.ui_locale();
     let state = m.playback_view().state();
     let delay = state.sub_delay;
-    let sub_pos = state.sub_pos;
+    let sub_pos = m.settings().sub_pos;
     let sub_scale = m.settings().sub_scale;
     let focused_ix = m.overlays.popover_index;
     let scroll_handle = m.overlays.menu_scroll.clone();
@@ -355,139 +380,85 @@ pub(super) fn render_sub_popover(
         ))
         .children(toggle_row)
         .child(
-            div()
-                .py(px(6.))
-                .flex_none()
-                .px(px(10.))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(6.))
-                .border_b_1()
-                .border_color(t.line)
-                .child(
-                    div()
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .text_size(t.text_sm)
-                        .text_color(t.text_dim)
-                        .child(loc.pick("时间偏移", "Delay")),
-                )
-                .child(stepper_for(
-                    "sub-delay",
-                    format!("{delay:+.1}s"),
-                    delay.abs() > 0.001,
-                    loc,
-                    t,
-                    cx,
-                    model_listener(model, |this, _, _, cx| {
-                        let out = this.app.playback_mut().adjust_sub_delay(-0.1);
-                        this.apply_playback_action(out, cx);
-                        this.notify_ui(cx);
-                    }),
-                    model_listener(model, |this, _, _, cx| {
-                        let out = this.app.playback_mut().adjust_sub_delay(0.1);
-                        this.apply_playback_action(out, cx);
-                        this.notify_ui(cx);
-                    }),
-                    model_listener(model, |this, _, _, cx| {
-                        let out = this.app.playback_mut().reset_sub_delay();
-                        this.apply_playback_action(out, cx);
-                        this.notify_ui(cx);
-                    }),
-                )),
+            track_adjustment_row(loc.pick("时间偏移", "Delay"), t).child(stepper_for(
+                "sub-delay",
+                format!("{delay:+.1}s"),
+                StepAvailability::between(delay, -MAX_SUB_DELAY, MAX_SUB_DELAY),
+                delay.abs() > 0.001,
+                loc,
+                t,
+                cx,
+                model_listener(model, |this, _, _, cx| {
+                    let out = this.app.playback_mut().adjust_sub_delay(-0.1);
+                    this.apply_playback_action(out, cx);
+                    this.notify_ui(cx);
+                }),
+                model_listener(model, |this, _, _, cx| {
+                    let out = this.app.playback_mut().adjust_sub_delay(0.1);
+                    this.apply_playback_action(out, cx);
+                    this.notify_ui(cx);
+                }),
+                model_listener(model, |this, _, _, cx| {
+                    let out = this.app.playback_mut().reset_sub_delay();
+                    this.apply_playback_action(out, cx);
+                    this.notify_ui(cx);
+                }),
+            )),
         )
         .child(
-            div()
-                .py(px(6.))
-                .flex_none()
-                .px(px(10.))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(6.))
-                .border_b_1()
-                .border_color(t.line)
-                .child(
-                    div()
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .text_size(t.text_sm)
-                        .text_color(t.text_dim)
-                        .child(loc.pick("垂直位置", "Position")),
-                )
-                .child(stepper_for(
-                    "sub-pos",
-                    format!("{sub_pos}%"),
-                    sub_pos != DEFAULT_SUB_POS,
-                    loc,
-                    t,
-                    cx,
-                    model_listener(model, |this, _, _, cx| {
-                        let (out, wb) = this.app.step_sub_pos(-5);
-                        this.apply_playback_action(out, cx);
-                        this.apply_workbench_changes(wb, None, cx);
-                        this.notify_ui(cx);
-                    }),
-                    model_listener(model, |this, _, _, cx| {
-                        let (out, wb) = this.app.step_sub_pos(5);
-                        this.apply_playback_action(out, cx);
-                        this.apply_workbench_changes(wb, None, cx);
-                        this.notify_ui(cx);
-                    }),
-                    model_listener(model, |this, _, _, cx| {
-                        let (out, wb) = this.app.reset_sub_pos();
-                        this.apply_playback_action(out, cx);
-                        this.apply_workbench_changes(wb, None, cx);
-                        this.notify_ui(cx);
-                    }),
-                )),
+            track_adjustment_row(loc.pick("垂直位置", "Position"), t).child(stepper_for(
+                "sub-pos",
+                format!("{sub_pos}%"),
+                StepAvailability::between(sub_pos, MIN_SUB_POS, MAX_SUB_POS),
+                sub_pos != DEFAULT_SUB_POS,
+                loc,
+                t,
+                cx,
+                model_listener(model, |this, _, _, cx| {
+                    let (out, wb) = this.app.step_sub_pos(-5);
+                    this.apply_playback_action(out, cx);
+                    this.apply_workbench_changes(wb, None, cx);
+                    this.notify_ui(cx);
+                }),
+                model_listener(model, |this, _, _, cx| {
+                    let (out, wb) = this.app.step_sub_pos(5);
+                    this.apply_playback_action(out, cx);
+                    this.apply_workbench_changes(wb, None, cx);
+                    this.notify_ui(cx);
+                }),
+                model_listener(model, |this, _, _, cx| {
+                    let (out, wb) = this.app.reset_sub_pos();
+                    this.apply_playback_action(out, cx);
+                    this.apply_workbench_changes(wb, None, cx);
+                    this.notify_ui(cx);
+                }),
+            )),
         )
         .child(
-            div()
-                .py(px(6.))
-                .flex_none()
-                .px(px(10.))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(6.))
-                .border_b_1()
-                .border_color(t.line)
-                .child(
-                    div()
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .text_size(t.text_sm)
-                        .text_color(t.text_dim)
-                        .child(loc.pick("字幕缩放", "Scale")),
-                )
-                .child(stepper_for(
-                    "sub-scale",
-                    format!("{sub_scale:.2}×"),
-                    (sub_scale - DEFAULT_SUB_SCALE).abs() > 0.01,
-                    loc,
-                    t,
-                    cx,
-                    model_listener(model, |this, _, _, cx| {
-                        let wb = this.app.step_sub_scale(-0.1);
-                        this.apply_workbench_changes(wb, None, cx);
-                        this.notify_ui(cx);
-                    }),
-                    model_listener(model, |this, _, _, cx| {
-                        let wb = this.app.step_sub_scale(0.1);
-                        this.apply_workbench_changes(wb, None, cx);
-                        this.notify_ui(cx);
-                    }),
-                    model_listener(model, |this, _, _, cx| {
-                        let wb = this.app.reset_sub_scale();
-                        this.apply_workbench_changes(wb, None, cx);
-                        this.notify_ui(cx);
-                    }),
-                )),
+            track_adjustment_row(loc.pick("字幕缩放", "Scale"), t).child(stepper_for(
+                "sub-scale",
+                format!("{sub_scale:.2}×"),
+                StepAvailability::between(sub_scale, MIN_SUB_SCALE, MAX_SUB_SCALE),
+                (sub_scale - DEFAULT_SUB_SCALE).abs() > 0.01,
+                loc,
+                t,
+                cx,
+                model_listener(model, |this, _, _, cx| {
+                    let wb = this.app.step_sub_scale(-0.1);
+                    this.apply_workbench_changes(wb, None, cx);
+                    this.notify_ui(cx);
+                }),
+                model_listener(model, |this, _, _, cx| {
+                    let wb = this.app.step_sub_scale(0.1);
+                    this.apply_workbench_changes(wb, None, cx);
+                    this.notify_ui(cx);
+                }),
+                model_listener(model, |this, _, _, cx| {
+                    let wb = this.app.reset_sub_scale();
+                    this.apply_workbench_changes(wb, None, cx);
+                    this.notify_ui(cx);
+                }),
+            )),
         )
         .child(
             div()
@@ -579,7 +550,7 @@ pub(super) fn render_audio_popover(
                             let active = audio_eq == preset;
                             chip_button(
                                 ("audio-eq", i),
-                                audio_eq_preset_label_for(loc, preset),
+                                audio_eq_preset_label(loc, preset),
                                 active,
                                 t,
                             )
@@ -680,48 +651,30 @@ pub(super) fn render_audio_popover(
             cx,
         ))
         .child(
-            div()
-                .py(px(6.))
-                .flex_none()
-                .px(px(10.))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(6.))
-                .border_b_1()
-                .border_color(t.line)
-                .child(
-                    div()
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .text_size(t.text_sm)
-                        .text_color(t.text_dim)
-                        .child(loc.pick("音画同步", "A/V Sync")),
-                )
-                .child(stepper_for(
-                    "audio-delay",
-                    format!("{audio_delay:+.2}s"),
-                    audio_delay.abs() > 0.001,
-                    loc,
-                    t,
-                    cx,
-                    model_listener(model, |this, _, _, cx| {
-                        let out = this.app.playback_mut().adjust_audio_delay(-0.05);
-                        this.apply_playback_action(out, cx);
-                        this.notify_ui(cx);
-                    }),
-                    model_listener(model, |this, _, _, cx| {
-                        let out = this.app.playback_mut().adjust_audio_delay(0.05);
-                        this.apply_playback_action(out, cx);
-                        this.notify_ui(cx);
-                    }),
-                    model_listener(model, |this, _, _, cx| {
-                        let out = this.app.playback_mut().reset_audio_delay();
-                        this.apply_playback_action(out, cx);
-                        this.notify_ui(cx);
-                    }),
-                )),
+            track_adjustment_row(loc.pick("音画同步", "A/V Sync"), t).child(stepper_for(
+                "audio-delay",
+                format!("{audio_delay:+.2}s"),
+                StepAvailability::between(audio_delay, -MAX_AUDIO_DELAY, MAX_AUDIO_DELAY),
+                audio_delay.abs() > 0.001,
+                loc,
+                t,
+                cx,
+                model_listener(model, |this, _, _, cx| {
+                    let out = this.app.playback_mut().adjust_audio_delay(-0.05);
+                    this.apply_playback_action(out, cx);
+                    this.notify_ui(cx);
+                }),
+                model_listener(model, |this, _, _, cx| {
+                    let out = this.app.playback_mut().adjust_audio_delay(0.05);
+                    this.apply_playback_action(out, cx);
+                    this.notify_ui(cx);
+                }),
+                model_listener(model, |this, _, _, cx| {
+                    let out = this.app.playback_mut().reset_audio_delay();
+                    this.apply_playback_action(out, cx);
+                    this.notify_ui(cx);
+                }),
+            )),
         )
         .child(
             div()

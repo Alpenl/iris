@@ -262,18 +262,8 @@ impl ThemePalette {
 }
 
 /// Resolves a stored theme ID to its [`BUILTIN_THEMES`] ID; `None` for plugin or unknown themes.
-///
-/// The published plugin preset API names Glacier `nord` and Studio `warm`. Duplicating such a
-/// preset also writes those names to disk, so they are resolved on read.
 pub(crate) fn builtin_theme_id(id: &str) -> Option<&'static str> {
     let key = id.trim();
-    let key = if key.eq_ignore_ascii_case("nord") {
-        "glacier"
-    } else if key.eq_ignore_ascii_case("warm") {
-        "studio"
-    } else {
-        key
-    };
     BUILTIN_THEMES
         .iter()
         .map(|t| t.id)
@@ -744,14 +734,8 @@ mod tests {
             .collect();
         assert_eq!(previews, host);
         assert_eq!(previews.len(), iris_api::BUILTIN_THEME_IDS.len());
-        assert_eq!(
-            ThemeTokens::resolve("nord", None),
-            ThemeTokens::resolve("glacier", None)
-        );
-        assert_eq!(
-            ThemeTokens::resolve("warm", None),
-            ThemeTokens::resolve("studio", None)
-        );
+        assert_eq!(super::builtin_theme_id("nord"), None);
+        assert_eq!(super::builtin_theme_id("warm"), None);
     }
 
     #[test]
@@ -846,20 +830,8 @@ mod tests {
                 assert_eq!(t.radius_md, px(0.0));
                 assert_eq!(t.radius_sm, px(0.0));
                 assert_eq!(t.accent_text, rgb(0x0B0D10));
-                assert_eq!(
-                    spec.preferred_chrome_style,
-                    Some(iris_api::ChromeStyle::Minimal)
-                );
                 let shell = spec.shell.expect("slate-minimal UiShellSpec");
-                assert_eq!(shell.titlebar, Some(iris_api::TitlebarMode::Hidden));
-                assert_eq!(shell.dock, Some(iris_api::DockMode::BottomHover));
                 assert_eq!(shell.hide_dividers, Some(true));
-                assert_eq!(
-                    shell.sidebar_entries,
-                    Some(iris_api::SidebarEntryPlacement::Bottom)
-                );
-                assert_eq!(shell.viewport_drag_window, Some(true));
-                assert_eq!(shell.fit_window_to_video, Some(true));
                 assert_eq!(shell.dock_margin, Some(0.0));
             }
         }
@@ -1015,33 +987,21 @@ mod tests {
                 );
                 assert_eq!(t.ui_scale, size.layout_scale());
                 for value in [-100., 10000., f32::NAN, f32::INFINITY] {
-                    let mut results = Vec::new();
-                    for density in [
-                        iris_api::ControlDensity::Compact,
-                        iris_api::ControlDensity::Standard,
-                        iris_api::ControlDensity::Comfortable,
-                    ] {
-                        let spec = UiThemeSpec {
-                            titlebar_height: Some(value),
-                            dock_height: Some(value),
-                            row_height: Some(value),
-                            density: Some(density),
-                            ..Default::default()
-                        };
-                        let t =
-                            ThemeTokens::resolve_for_platform("graphite", Some(&spec), size, macos);
-                        assert!(f32::from(t.row_h) >= f32::from(t.text_md) * 1.8);
-                        assert!(f32::from(t.titlebar_h) >= f32::from(t.text_md) * 1.8 + 6.);
-                        assert!(f32::from(t.dock_h) >= f32::from(t.text_md) * 1.8 + 8.);
-                        assert!(t.dock_h >= t.control_h_md + px(4.));
-                        assert!(f32::from(t.control_h_sm) >= f32::from(t.text_sm) * 1.8);
-                        assert!(f32::from(t.control_h_md) >= f32::from(t.text_md) * 1.8);
-                        assert!(t.control_h_sm >= t.icon_sm + px(8.));
-                        assert!(t.control_h_md >= t.icon_md + px(8.));
-                        results.push(t);
-                    }
-                    assert_eq!(results[0], results[1]);
-                    assert_eq!(results[1], results[2]);
+                    let spec = UiThemeSpec {
+                        titlebar_height: Some(value),
+                        dock_height: Some(value),
+                        row_height: Some(value),
+                        ..Default::default()
+                    };
+                    let t = ThemeTokens::resolve_for_platform("graphite", Some(&spec), size, macos);
+                    assert!(f32::from(t.row_h) >= f32::from(t.text_md) * 1.8);
+                    assert!(f32::from(t.titlebar_h) >= f32::from(t.text_md) * 1.8 + 6.);
+                    assert!(f32::from(t.dock_h) >= f32::from(t.text_md) * 1.8 + 8.);
+                    assert!(t.dock_h >= t.control_h_md + px(4.));
+                    assert!(f32::from(t.control_h_sm) >= f32::from(t.text_sm) * 1.8);
+                    assert!(f32::from(t.control_h_md) >= f32::from(t.text_md) * 1.8);
+                    assert!(t.control_h_sm >= t.icon_sm + px(8.));
+                    assert!(t.control_h_md >= t.icon_md + px(8.));
                 }
             }
         }

@@ -9,7 +9,7 @@ fn malformed_archive() -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     zip.start_file("plugin.json", zip::write::SimpleFileOptions::default())
         .unwrap();
-    zip.write_all(br#"{"id":"test.example","name":"test","version":"2.0.0","api_version":"0.0.1","protocol":2,"abi":2,"entry":"plugin.wasm"}"#)
+    zip.write_all(br#"{"id":"test.example","name":"test","version":"2.0.0","api_version":"0.0.2","protocol":2,"abi":2,"entry":"plugin.wasm"}"#)
         .unwrap();
     zip.start_file("plugin.wasm", zip::write::SimpleFileOptions::default())
         .unwrap();
@@ -122,7 +122,7 @@ fn update_check_rejects_zip_accepted_by_decoder_but_not_preflight() {
         let target = GithubCheckTarget {
             plugin_id: "test.example".into(),
             plugin_name: "test".into(),
-            current_version: "1.0.0".into(),
+            current_version: Some("1.0.0".into()),
             source: GithubSourceRecord {
                 owner: "test".into(),
                 repo: "example".into(),
@@ -153,7 +153,7 @@ fn api_incompatibility_skips_background_update_and_errors_on_manual_and_install(
     let make_target = || GithubCheckTarget {
         plugin_id: "test.example".into(),
         plugin_name: "test".into(),
-        current_version: "1.0.0".into(),
+        current_version: Some("1.0.0".into()),
         source: GithubSourceRecord {
             owner: "test".into(),
             repo: "example".into(),
@@ -190,19 +190,19 @@ fn api_incompatibility_skips_background_update_and_errors_on_manual_and_install(
         assert!(err.contains("9.0.0") && err.contains(iris_api::PLUGIN_API_VERSION));
     });
 
-    // 4. Legacy pre-0.0.1 archive with retired `"presets"` array reports clear incompatibility
-    //    rather than a generic malformed-package error, and skips cleanly on background checks.
-    let mut legacy_zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    // 4. Archive missing `api_version` reports clear incompatibility via `check_api_compatibility`
+    //    and skips cleanly on background checks.
+    let mut missing_api_zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let opts = zip::write::SimpleFileOptions::default();
-    legacy_zip.start_file("plugin.json", opts).unwrap();
-    legacy_zip
-        .write_all(br#"{"id":"test.example","name":"test","version":"2.0.0","protocol":2,"abi":2,"entry":"plugin.wasm","presets":[{"id":"old","name":"Old"}]}"#)
+    missing_api_zip.start_file("plugin.json", opts).unwrap();
+    missing_api_zip
+        .write_all(br#"{"id":"test.example","name":"test","version":"2.0.0","protocol":2,"abi":2,"entry":"plugin.wasm"}"#)
         .unwrap();
-    legacy_zip.start_file("plugin.wasm", opts).unwrap();
-    legacy_zip.write_all(b"wasm").unwrap();
-    let legacy_bytes = legacy_zip.finish().unwrap().into_inner();
+    missing_api_zip.start_file("plugin.wasm", opts).unwrap();
+    missing_api_zip.write_all(b"wasm").unwrap();
+    let missing_api_bytes = missing_api_zip.finish().unwrap().into_inner();
 
-    with_release_bytes(legacy_bytes.clone(), |config| {
+    with_release_bytes(missing_api_bytes.clone(), |config| {
         let spec = GithubPluginSpec {
             owner: "test".into(),
             repo: "example".into(),
@@ -211,21 +211,21 @@ fn api_incompatibility_skips_background_update_and_errors_on_manual_and_install(
         };
         let err = execute_install_fetch(&spec, config, &CancelToken::new()).unwrap_err();
         assert!(
-            err.contains("presets") && err.contains(iris_api::PLUGIN_API_VERSION),
-            "unexpected legacy install error: {err}"
+            err.contains("api_version") && err.contains(iris_api::PLUGIN_API_VERSION),
+            "unexpected missing api_version install error: {err}"
         );
     });
-    with_release_bytes(legacy_bytes.clone(), |config| {
+    with_release_bytes(missing_api_bytes.clone(), |config| {
         let res = execute_single_update_check(&make_target(), false, config, &CancelToken::new())
-            .expect("background check should skip legacy presets archive cleanly");
+            .expect("background check should skip missing api_version archive cleanly");
         assert!(res.is_none());
     });
-    with_release_bytes(legacy_bytes, |config| {
+    with_release_bytes(missing_api_bytes, |config| {
         let err = execute_single_update_check(&make_target(), true, config, &CancelToken::new())
             .unwrap_err();
         assert!(
-            err.contains("presets") && err.contains(iris_api::PLUGIN_API_VERSION),
-            "unexpected legacy manual update error: {err}"
+            err.contains("api_version") && err.contains(iris_api::PLUGIN_API_VERSION),
+            "unexpected missing api_version manual update error: {err}"
         );
     });
 }
@@ -353,7 +353,7 @@ fn manual_update_check_upgrades_queued_background_check_and_merges_targets() {
     let make_target = |id: &str, ver: &str| GithubCheckTarget {
         plugin_id: id.into(),
         plugin_name: id.into(),
-        current_version: ver.into(),
+        current_version: Some(ver.into()),
         source: GithubSourceRecord {
             owner: "owner".into(),
             repo: "repo".into(),
@@ -388,7 +388,7 @@ fn manual_update_check_upgrades_queued_background_check_and_merges_targets() {
         assert!(check.0, "queued check must be upgraded to manual: true");
         assert_eq!(check.1.len(), 2);
         assert_eq!(check.1[0].plugin_id, "p.one");
-        assert_eq!(check.1[0].current_version, "1.0.1");
+        assert_eq!(check.1[0].current_version.as_deref(), Some("1.0.1"));
         assert_eq!(check.1[1].plugin_id, "p.two");
     }
 

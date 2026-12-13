@@ -43,7 +43,9 @@ impl Default for PluginUpdaterConfig {
 pub struct GithubCheckTarget {
     pub plugin_id: String,
     pub plugin_name: String,
-    pub current_version: String,
+    /// The installation record validates provenance independently of the package.
+    /// An unreadable package has no trusted version and requires installer review.
+    pub current_version: Option<String>,
     pub source: GithubSourceRecord,
 }
 
@@ -63,16 +65,15 @@ pub enum PluginUpdaterEvent {
     },
     PluginUpdateFetched {
         plugin_id: String,
-        plugin_name: String,
         new_version: String,
         download_url: String,
         bytes: Vec<u8>,
         source: GithubSourceRecord,
         manual: bool,
     },
-    ReviewFetched {
+    ReviewFetchFailed {
         plugin_id: String,
-        result: Result<(Vec<u8>, GithubSourceRecord), String>,
+        error: String,
     },
     PluginCheckFailed {
         plugin_id: String,
@@ -99,6 +100,7 @@ enum PendingJob {
     },
     ReviewFetch {
         plugin_id: String,
+        version: String,
         download_url: String,
         source: GithubSourceRecord,
     },
@@ -263,6 +265,7 @@ impl PluginUpdaterHandle {
     pub fn start_review_fetch(
         &self,
         plugin_id: String,
+        version: String,
         download_url: String,
         source: GithubSourceRecord,
     ) -> Result<(), String> {
@@ -279,6 +282,7 @@ impl PluginUpdaterHandle {
             }
             q.jobs.push_back(PendingJob::ReviewFetch {
                 plugin_id,
+                version,
                 download_url,
                 source,
             });
@@ -448,7 +452,6 @@ fn run_worker_loop(
                                 &waker,
                                 PluginUpdaterEvent::PluginUpdateFetched {
                                     plugin_id: target.plugin_id,
-                                    plugin_name: target.plugin_name,
                                     new_version: fetched.version,
                                     download_url: fetched.download_url,
                                     bytes: fetched.bytes,
@@ -499,16 +502,26 @@ fn run_worker_loop(
             }
             PendingJob::ReviewFetch {
                 plugin_id,
+                version,
                 download_url,
                 source,
             } => {
                 let result = execute_review_fetch(&download_url, source, &config, &cancel);
                 if !shutdown.load(Ordering::Acquire) && !cancel.is_cancelled() {
-                    push_event(
-                        &queue,
-                        &waker,
-                        PluginUpdaterEvent::ReviewFetched { plugin_id, result },
-                    );
+                    // All verified upgrades enter the same playback-idle gate,
+                    // including a user-requested download of a pending review.
+                    let event = match result {
+                        Ok((bytes, source)) => PluginUpdaterEvent::PluginUpdateFetched {
+                            plugin_id,
+                            new_version: version,
+                            download_url,
+                            bytes,
+                            source,
+                            manual: true,
+                        },
+                        Err(error) => PluginUpdaterEvent::ReviewFetchFailed { plugin_id, error },
+                    };
+                    push_event(&queue, &waker, event);
                 }
             }
             PendingJob::FetchRegistry => {
@@ -567,18 +580,9 @@ fn execute_install_fetch(
         config.allow_loopback_http,
         cancel,
     )?;
-    let manifest = match Package::from_zip(&bytes, Provenance::User) {
-        Ok(pkg) => pkg.manifest,
-        Err(ErrorCode::InvalidArgument) => {
-            if let Some(msg) =
-                Package::diagnose_legacy_incompatibility(&bytes, crate::github::error_locale())
-            {
-                return Err(msg);
-            }
-            return Err(package_error(ErrorCode::InvalidArgument));
-        }
-        Err(err) => return Err(package_error(err)),
-    };
+    let manifest = Package::from_zip(&bytes, Provenance::User)
+        .map_err(package_error)?
+        .manifest;
     let compat = manifest.check_api_compatibility(iris_api::PLUGIN_API_VERSION);
     if !compat.is_compatible()
         && let Some(msg) = crate::format_api_incompatibility(&compat, crate::github::error_locale())
@@ -641,8 +645,8 @@ fn execute_single_update_check(
         return Ok(None);
     }
     // Fast path 2: inferred version from filename/manifest/tag is `<= current_version` -> zero download.
-    if let Some(inferred) = &resolved.inferred_version
-        && !is_strictly_newer_version(inferred, &target.current_version)
+    if let (Some(inferred), Some(current)) = (&resolved.inferred_version, &target.current_version)
+        && !is_strictly_newer_version(inferred, current)
     {
         return Ok(None);
     }
@@ -653,32 +657,18 @@ fn execute_single_update_check(
         config.allow_loopback_http,
         cancel,
     )?;
-    let manifest = match Package::from_zip(&bytes, Provenance::User) {
-        Ok(pkg) => pkg.manifest,
-        Err(ErrorCode::InvalidArgument) => {
-            if let Some(msg) =
-                Package::diagnose_legacy_incompatibility(&bytes, crate::github::error_locale())
-            {
-                if !manual {
-                    log::info!(
-                        "Skipping background GitHub update for {}: legacy incompatible plugin manifest",
-                        target.plugin_id
-                    );
-                    return Ok(None);
-                }
-                return Err(msg);
-            }
-            return Err(package_error(ErrorCode::InvalidArgument));
-        }
-        Err(err) => return Err(package_error(err)),
-    };
+    let manifest = Package::from_zip(&bytes, Provenance::User)
+        .map_err(package_error)?
+        .manifest;
     if manifest.id != target.plugin_id {
         return Err(format!(
             "远端插件包 ID（{}）与已安装插件（{}）不一致，已拦截更新",
             manifest.id, target.plugin_id
         ));
     }
-    if !is_strictly_newer_version(&manifest.version, &target.current_version) {
+    if let Some(current) = &target.current_version
+        && !is_strictly_newer_version(&manifest.version, current)
+    {
         return Ok(None);
     }
     let compat = manifest.check_api_compatibility(iris_api::PLUGIN_API_VERSION);

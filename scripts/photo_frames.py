@@ -22,16 +22,39 @@ def normalized_media_path(path):
     return path
 
 
+def media_matches(iris, path, state, width=None):
+    """Check committed identity and dimensions on the renderer that owns this frame."""
+    if not isinstance(state.get("media_ready"), bool) or not isinstance(state.get("photo_native"), bool):
+        raise RuntimeError("Expected devtools media_ready and photo_native state")
+    if not state["media_ready"]:
+        return False
+    if state["photo_native"]:
+        if state["photo_upgrading"] or state["privacy"]:
+            return False
+        if width is not None and (not state["photo_source_size"] or state["photo_source_size"][0] != width):
+            return False
+        iris.send(f"photo-path-matches {Path(path).resolve()}")
+        prefix = "[iris/control] photo-path-matches "
+        return iris.wait_for(prefix)[1] == prefix + "true"
+    current = iris.get_prop("path")
+    if not current or normalized_media_path(current) != normalized_media_path(path):
+        return False
+    observed = iris.get_prop("video-params/w")
+    return observed is not None and (width is None or observed == str(width))
+
+
+def interaction(iris):
+    iris.send("interaction")
+    prefix = "[iris/control] interaction "
+    return json.loads(iris.wait_for(prefix)[1][len(prefix):])
+
+
 def wait_for_photo(iris, path, start, timeout, width=None):
-    """mpv can report the new path while video-params still describe the previous file."""
-    target = normalized_media_path(path)
     deadline = start + timeout
     while time.perf_counter() < deadline:
-        current, _ = iris.get("path")
-        if current is not None and normalized_media_path(current) == target:
-            observed, t = iris.get("video-params/w")
-            if observed is not None and (width is None or observed == str(width)) and start <= t <= deadline:
-                return t - start
+        if media_matches(iris, path, interaction(iris), width):
+            now = time.perf_counter()
+            return now - start if start <= now <= deadline else None
         time.sleep(0.002)
     return None
 
@@ -115,17 +138,16 @@ def ui_flip_step(iris, path, width, *, keys=("right",), timeout=30):
         state, _, latency = probe("state")
         replies.append(latency)
         if f" video=({width}, " in state:
-            interaction, received, latency = probe("interaction")
+            raw_frame, received, latency = probe("interaction")
             replies.append(latency)
-            ready = json.loads(interaction).get("media_ready")
+            frame = json.loads(raw_frame)
+            ready = frame.get("media_ready")
             if not isinstance(ready, bool):
                 raise RuntimeError("ui-flip requires a devtools build with media_ready")
-            if ready:
+            if ready and not (frame["photo_native"] and frame["photo_upgrading"]):
                 # Verify the destination independently, after the last timed reply.
-                current, _ = iris.get("path")
-                actual, _ = iris.get("video-params/w")
-                if not current or normalized_media_path(current) != normalized_media_path(path) or actual != str(width):
-                    raise RuntimeError(f"Expected {path} ({width}), got {current} ({actual})")
+                if not media_matches(iris, path, frame, width):
+                    raise RuntimeError(f"Expected current photo {path} ({width})")
                 result = dict(file=path.name, probes=len(replies), worst_reply_ms=round(max(replies) * 1000, 1),
                               ack_ms=max(delays, default=None),
                               ready_ms=round((received - (sent[-1] if sent else start)) * 1000, 1))
@@ -159,11 +181,30 @@ def video_rect(state_line):
 
 def window_width(state_line):
     m = re.search(r"win=\((-?\d+(?:\.\d+)?),", state_line)
-    if m:
-        return float(m.group(1))
-    # Fallback to docked full-width bar bounds when present.
-    m = re.search(r"dir=false .*? dock=Some\(\(0(?:\.0+)?,\s*-?\d+(?:\.\d+)?,\s*(\d+(?:\.\d+)?)", state_line)
     return float(m.group(1)) if m else None
+
+
+def capture_srgb(path, ui):
+    """Compare source colours in sRGB, even on a wide-gamut display."""
+    if sys.platform != "darwin":
+        return ui["load_image_rgb"](path)  # The Windows capture is an untagged DIB.
+    try:
+        from PIL import Image, ImageCms
+    except ImportError:
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory(dir=path.parent) as work:
+            output = Path(work) / "srgb.png"
+            subprocess.run(["/usr/bin/sips", "-m", "/System/Library/ColorSync/Profiles/sRGB Profile.icc",
+                            path, "--out", output], capture_output=True, check=True)
+            return ui["load_image_rgb"](output)
+    import io
+    with Image.open(path) as capture:
+        image = capture.convert("RGB")
+        if profile := capture.info.get("icc_profile"):
+            source = ImageCms.getOpenProfile(io.BytesIO(profile))
+            image = ImageCms.profileToProfile(image, source, ImageCms.createProfile("sRGB"), outputMode="RGB")
+        return ui["ImageBuffer"](width=image.width, height=image.height, rgb=image.tobytes())
 
 
 def pixel(image, x, y):

@@ -21,6 +21,17 @@ python3 -B scripts/dev.py test photo
 
 CI 在工作区构建后运行 `test photo --workspace`，直接使用同一组 Rust 测试程序。`test photo --desktop` 单独运行实窗测试，要求已经构建同一提交的 devtools 程序。可加 `--dry-run` 查看命令。各项彼此独立，失败后继续跑其余项，最后统一返回非零。见[实窗验收及图册生成](TESTING.md#照片实测脚本)。
 
+## 打开控件预览
+
+在可见桌面上使用调试版或启用 `devtools` 的开发构建。Windows 将程序路径换成 `target/debug/iris.exe`。
+
+```sh
+cargo build --locked -p iris --features devtools
+python3 -B scripts/preview-controls.py --bin target/debug/iris
+```
+
+[预览脚本](../scripts/preview-controls.py)启动临时实例并等待退出。用 Esc 逐层退出或在终端按 Ctrl-C。四页操作见[控件开发规范](UI-CONTROLS.md#隔离预览)，自动检查见[控件交互回归](TESTING.md#控件交互回归)。
+
 ## 构建空间与增量缓存
 
 ```sh

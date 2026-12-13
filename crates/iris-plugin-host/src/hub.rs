@@ -121,6 +121,14 @@ pub struct ResolvedTimelineMeta {
     pub skip: Vec<SkipRange>,
 }
 
+/// Structured plugin-reported source failure propagated from `HostCommand::SourceError`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceError {
+    pub message: String,
+    pub kind: iris_api::SourceErrorKind,
+    pub focus_field: Option<String>,
+}
+
 pub enum Notice {
     Commands(Commands),
     Page {
@@ -137,6 +145,11 @@ pub enum Notice {
         playlist: Vec<PlaylistEntry>,
         timeline: Option<Box<ResolvedTimelineMeta>>,
     },
+    SourceError {
+        plugin: String,
+        request: Id,
+        error: SourceError,
+    },
     Error {
         plugin: Option<String>,
         request: Option<Id>,
@@ -148,6 +161,11 @@ pub enum Notice {
     OriginClosed(Id),
     Installed(Installed),
     Uninstalled(String),
+    UninstallFailed {
+        plugin: String,
+        keep_data: bool,
+        code: ErrorCode,
+    },
     GithubUpdated {
         installed: Installed,
         version: String,
@@ -183,9 +201,11 @@ impl Notice {
             | Self::OriginClosed(_)
             | Self::Installed(_)
             | Self::Uninstalled(_)
+            | Self::UninstallFailed { .. }
             | Self::GithubUpdated { .. }
             | Self::GithubEscalated { .. }
             | Self::GithubPolicyUpdated(_)
+            | Self::SourceError { .. }
             | Self::Error { .. } => true,
             Self::Commands(_)
             | Self::Page { .. }
@@ -320,6 +340,7 @@ enum Command {
     Uninstall {
         window: Id,
         plugin: String,
+        installation_id: String,
         keep_data: bool,
     },
     Reload {

@@ -6,8 +6,7 @@ use std::path::PathBuf;
 
 use gpui::{
     AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Stateful, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px,
+    ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::logging;
@@ -16,7 +15,7 @@ use iris_core::settings::path as settings_path;
 use super::super::WindowShell;
 use super::super::kit::form::{segmented, setting_row};
 use super::super::kit::{
-    ButtonSize, ButtonVariant, bordered_button, button, ellipsis_text, hbetween, hstack,
+    Button, ButtonSize, ButtonVariant, bordered_button, ellipsis_text, hbetween, hstack,
     section_label, tab_strip_item, vstack,
 };
 use super::super::state::GeneralView;
@@ -37,8 +36,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.overlays.general_view = view;
-        self.text_inputs.active_form_key = None;
-        self.focus.focus(window);
+        self.blur_modal_form_focus(window, cx);
         self.overlays.reset_settings_scroll();
         if view == GeneralView::Basic {
             self.overlays.file_association_status =
@@ -230,13 +228,13 @@ fn confirm_button(
     confirming: bool,
     loc: UiLocale,
     t: ThemeTokens,
-) -> Stateful<Div> {
+) -> Button {
     let (text, variant) = if confirming {
         (s_str::confirm_again(loc), ButtonVariant::Danger)
     } else {
         (label, ButtonVariant::Secondary)
     };
-    button(id, text, variant, ButtonSize::Md, t)
+    Button::text(id, text, variant, ButtonSize::Md, t)
 }
 
 fn data_section(
@@ -413,12 +411,7 @@ pub(super) fn settings_general(
             .into_any_element(),
         GeneralView::DataBackup => vstack(14.)
             .w_full()
-            .child(render_backup_section(
-                model,
-                m.overlays.backup_include_bookmarks,
-                loc,
-                t,
-            ))
+            .child(render_backup_section(model, loc, t))
             .child(data_section(
                 model,
                 m.is_confirming("prune-missing"),

@@ -273,6 +273,10 @@ impl<S: SessionPort> AppModel<S> {
                 before: saved.and_then(|v| v.color),
                 after: *color,
             },
+            Some(AnnotationEdit::Rejected { rejected }) => PhotoMarkChange::Rejected {
+                before: saved.is_some_and(|v| v.rejected),
+                after: *rejected,
+            },
             _ => return,
         };
         // A delayed save must not open a different photo after a queue reorder
@@ -331,11 +335,15 @@ impl<S: SessionPort> AppModel<S> {
             .take()
             .filter(|edit| edit.entry.conflicted || !edit.cancel.is_cancelled());
         let replay = pending.as_ref().and_then(|p| p.replay);
+        let rejection = pending.as_ref().and_then(|p| match p.entry.change {
+            PhotoMarkChange::Rejected { after, .. } => Some(after),
+            _ => None,
+        });
         let mut shared = pending.as_ref().and_then(|_| result.as_ref().ok().cloned());
         let conflict = matches!(result, Err(ErrorCode::StaleHandle));
         let (mut refresh, mut outcome) = self.catalog.finish_host_annotation(
             &mut self.plugins,
-            saving && replay.is_none(),
+            saving && replay.is_none() && rejection.is_none(),
             result,
         );
         // Move the cursor before reconciling the installed snapshot. Otherwise
@@ -365,18 +373,27 @@ impl<S: SessionPort> AppModel<S> {
         self.reconcile_plugin_outcome(&mut outcome);
         let mut advance = None;
         if let Some(pending) = pending.filter(|_| shared.is_some()) {
-            if let Some(action) = replay
-                && self.can_access_photo_annotations()
-            {
+            if self.can_access_photo_annotations() {
                 let loc = self.plugins.locale();
-                let message = match action {
-                    PhotoHistoryAction::Undo => loc.pick("已撤销标记", "Undid mark"),
-                    PhotoHistoryAction::Redo => loc.pick("已重做标记", "Redid mark"),
+                let message = match (replay, rejection) {
+                    (Some(PhotoHistoryAction::Undo), _) => {
+                        Some(loc.pick("已撤销标记", "Undid mark"))
+                    }
+                    (Some(PhotoHistoryAction::Redo), _) => {
+                        Some(loc.pick("已重做标记", "Redid mark"))
+                    }
+                    (None, Some(true)) => {
+                        Some(loc.pick("已标记淘汰，原图保留", "Rejected. Original kept"))
+                    }
+                    (None, Some(false)) => Some(loc.pick("已取消淘汰", "Rejection removed")),
+                    (None, None) => None,
                 };
-                outcome.push_toast(
-                    format!("{message} · {}", pending.entry.uri.display_name()),
-                    false,
-                );
+                if let Some(message) = message {
+                    outcome.push_toast(
+                        format!("{message} · {}", pending.entry.uri.display_name()),
+                        false,
+                    );
+                }
             }
             if let Some(from) = pending.advance_from
                 && self.photo_auto_advance()

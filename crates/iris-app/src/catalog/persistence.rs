@@ -13,8 +13,8 @@ use iris_core::store::{AnnotationEdit, AnnotationSnapshot, ProgressFlush, QueueS
 
 use super::CatalogController;
 use crate::plugins::{
-    DEFAULT_PLUGIN_MEDIA_TITLE, PendingHostAnnotation, PlayerProgress, PluginBatchOutcome,
-    PluginController, SessionPort, should_record_progress,
+    PendingHostAnnotation, PlayerProgress, PluginBatchOutcome, PluginController, SessionPort,
+    should_record_progress,
 };
 
 /// Interval between periodic background progress flushes during active playback.
@@ -125,7 +125,7 @@ impl CatalogController {
 
     /// Evaluates whether `SAVE_EVERY` has elapsed since `last_save`; if so, records `progress`
     /// and initiates a [`StoreFlushIntent`] (or falls back to synchronous `Store::save()` when
-    /// non-progress edits such as favorites/recent/legacy migration require full sync).
+    /// non-progress edits such as favorites or recent entries require full sync).
     pub fn maybe_periodic_flush(
         &mut self,
         progress: Option<PlayerProgress>,
@@ -146,7 +146,7 @@ impl CatalogController {
     ///
     /// - If a flush is already in flight while `Store` is dirty, marks `mutated_during_flush` so
     ///   [`Self::complete_store_flush`] automatically chains a follow-up flush.
-    /// - If `Store` has non-progress edits (favorites, recent list, clear-all, or legacy file migration),
+    /// - If `Store` has non-progress edits (favorites, recent list or clear-all),
     ///   performs synchronous `Store::save()` (retaining dirty bits if disk I/O fails).
     pub fn begin_store_flush(&mut self) -> Option<StoreFlushIntent> {
         if !self.store.is_dirty() {
@@ -323,12 +323,9 @@ impl CatalogController {
             if may_share_identity {
                 let title = match &uri {
                     MediaUri::Local(_) => None,
-                    MediaUri::Plugin { .. } | MediaUri::HttpUrl(_) => current_title
-                        .map(str::trim)
-                        .filter(|t| !t.is_empty() && *t != DEFAULT_PLUGIN_MEDIA_TITLE)
-                        .map(str::to_owned),
+                    MediaUri::Plugin { .. } | MediaUri::HttpUrl(_) => current_title,
                 };
-                self.store.push_recent_with_title(&uri, title.as_deref());
+                self.store.push_recent_with_title(&uri, title);
                 self.reconcile_plugin_store_edits();
             }
         } else if let Some(dir) = self.local_dir.folder().map(Path::to_path_buf)

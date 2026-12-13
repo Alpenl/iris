@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io::{Cursor, Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
@@ -9,7 +10,7 @@ use iris_plugin_host::{PluginStatus, PluginUpdaterConfig};
 use ring::digest::{SHA256, digest};
 use zip::write::SimpleFileOptions;
 
-use super::{AppRig, PluginSideEffect, wait_until};
+use super::{AppRig, PluginContext, PluginSideEffect, wait_until};
 use crate::plugins::{PLUGIN_AUTO_CHECK_INTERVAL, PluginGithubCardState};
 
 fn hex_sha256(bytes: &[u8]) -> String {
@@ -25,7 +26,7 @@ fn declarative_plugin_zip(id: &str, version: &str, permissions_json: &str) -> Ve
     {
         let mut writer = zip::ZipWriter::new(&mut buf);
         let manifest = format!(
-            r##"{{"id":"{id}","name":"GitHub Demo","version":"{version}","protocol":2,"abi":2,"api_version":"0.0.1","entry":null,"permissions":{permissions_json},"theme":{{"name":"GitHub Demo","accent":"#4ea1ff"}}}}"##
+            r##"{{"id":"{id}","name":"GitHub Demo","version":"{version}","protocol":2,"abi":2,"api_version":"0.0.2","entry":null,"permissions":{permissions_json},"theme":{{"name":"GitHub Demo","accent":"#4ea1ff"}}}}"##
         );
         writer
             .start_file("plugin.json", SimpleFileOptions::default())
@@ -46,12 +47,23 @@ struct MockReleaseState {
     override_sha: Option<String>,
 }
 
-#[test]
-fn github_npm_install_silent_auto_update_playback_deferral_and_escalation_gate() {
+struct DemoRelease {
+    state: Arc<Mutex<MockReleaseState>>,
+    config: PluginUpdaterConfig,
+    addr: std::net::SocketAddr,
+    server: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for DemoRelease {
+    fn drop(&mut self) {
+        let _ = std::net::TcpStream::connect(self.addr)
+            .and_then(|mut s| s.write_all(b"GET /__stop HTTP/1.1\r\n\r\n"));
+        self.server.take().unwrap().join().unwrap();
+    }
+}
+
+fn installed_github_demo_with_available_update() -> (AppRig, DemoRelease) {
     let zip_v1 = declarative_plugin_zip("demo.github", "0.0.1", r#"["ui_theme"]"#);
-    let zip_v2 = declarative_plugin_zip("demo.github", "0.0.2", r#"["ui_theme"]"#);
-    let zip_v3_escalated =
-        declarative_plugin_zip("demo.github", "0.0.3", r#"["ui_theme","secrets"]"#);
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -135,13 +147,13 @@ fn github_npm_install_silent_auto_update_playback_deferral_and_escalation_gate()
     });
 
     let mut rig = AppRig::new("github-e2e", Vec::new());
-    rig.ctrl
-        .enable_github_updater_with_config(PluginUpdaterConfig {
-            github_web_base: base.clone(),
-            github_api_base: base.clone(),
-            allow_loopback_http: true,
-            ..PluginUpdaterConfig::default()
-        });
+    let config = PluginUpdaterConfig {
+        github_web_base: base.clone(),
+        github_api_base: base,
+        allow_loopback_http: true,
+        ..PluginUpdaterConfig::default()
+    };
+    rig.ctrl.enable_github_updater_with_config(config.clone());
 
     // 1. npm-style shorthand install (`Alpenl/iris-plugin-demo`) -> Permission Review -> Ready v0.0.1.
     let start_out = rig
@@ -184,6 +196,29 @@ fn github_npm_install_silent_auto_update_playback_deferral_and_escalation_gate()
             .any(|p| p.id == "demo.github" && p.status == PluginStatus::Ready)
     });
 
+    {
+        let mut st = state.lock().unwrap();
+        st.tag = "v0.0.2".into();
+        st.versioned_asset_name = "demo.github-v0.0.2.irisplugin".into();
+        st.zip_bytes = declarative_plugin_zip("demo.github", "0.0.2", r#"["ui_theme"]"#);
+    }
+    (
+        rig,
+        DemoRelease {
+            state,
+            config,
+            addr,
+            server: Some(server),
+        },
+    )
+}
+
+#[test]
+fn github_npm_install_silent_auto_update_playback_deferral_and_escalation_gate() {
+    let (mut rig, release) = installed_github_demo_with_available_update();
+    let state = &release.state;
+    let zip_v3_escalated =
+        declarative_plugin_zip("demo.github", "0.0.3", r#"["ui_theme","secrets"]"#);
     let orig_install_id = rig
         .ctrl
         .list()
@@ -196,13 +231,7 @@ fn github_npm_install_silent_auto_update_playback_deferral_and_escalation_gate()
         .installation_id
         .clone();
 
-    // 2. Publish v0.0.2 (unchanged capabilities) while `demo.github` is actively playing!
-    {
-        let mut st = state.lock().unwrap();
-        st.tag = "v0.0.2".into();
-        st.versioned_asset_name = "demo.github-v0.0.2.irisplugin".into();
-        st.zip_bytes = zip_v2;
-    }
+    // 2. v0.0.2 has unchanged capabilities. Keep v0.0.1 live while playing.
     rig.player.state.loaded = true;
     rig.player.state.ended = false;
     rig.player.uri = Some(MediaUri::Plugin {
@@ -301,8 +330,23 @@ fn github_npm_install_silent_auto_update_playback_deferral_and_escalation_gate()
         "0.0.2"
     );
 
-    // User clicks "审核新权限 v0.0.3" -> opens review with `keep_identity` pre-checked -> approves!
+    // Starting playback after escalation must also protect the review re-fetch.
+    rig.player.state.loaded = true;
+    rig.player.state.ended = false;
+    rig.player.uri = Some(MediaUri::Plugin {
+        plugin_id: "demo.github".into(),
+        source_id: "feed".into(),
+        entry_id: "vid-2".into(),
+    });
     let _ = rig.ctrl.open_plugin_github_review("demo.github");
+    wait_until("review download also waits for idle", || {
+        let _ = rig.poll(Instant::now());
+        matches!(rig.ctrl.github_card_state("demo.github"),
+            Some(PluginGithubCardState::PendingPlaybackIdle { version }) if version == "0.0.3")
+    });
+    assert!(!rig.ctrl.has_host_consent());
+    rig.player.state.loaded = false;
+    rig.player.uri = None;
     wait_until("escalated review sheet opens", || {
         let _ = rig.poll(Instant::now());
         rig.ctrl.review_summary().is_some()
@@ -352,10 +396,155 @@ fn github_npm_install_silent_auto_update_playback_deferral_and_escalation_gate()
         saw_sha_err
     });
     assert!(!rig.ctrl.has_host_consent());
+}
 
-    let _ = std::net::TcpStream::connect(addr)
-        .and_then(|mut s| s.write_all(b"GET /__stop HTTP/1.1\r\n\r\n"));
-    let _ = server.join();
+#[test]
+fn manual_update_waits_for_every_window_and_remains_manual_after_idle() {
+    let (mut rig, _release) = installed_github_demo_with_available_update();
+    let id = "demo.github";
+    rig.ctrl.set_plugin_github_policy(id, false, false);
+    wait_until("automatic updates disabled", || {
+        rig.poll(Instant::now());
+        rig.ctrl.list()[0]
+            .installed
+            .as_ref()
+            .unwrap()
+            .github
+            .as_ref()
+            .is_some_and(|gh| !gh.auto_update)
+    });
+    let before = rig.ctrl.list()[0].installed.clone();
+    let playing = BTreeSet::from([id.to_owned()]);
+    assert_eq!(
+        rig.ctrl
+            .check_github_updates(true, Some(id), Instant::now()),
+        (true, 1)
+    );
+    wait_until("manual update deferred by sibling playback", || {
+        rig.ctrl.drain_shared_github_updater_events(
+            PluginContext {
+                player: &mut rig.player,
+                store: &mut rig.store,
+                settings: &rig.settings,
+                active_source: &mut rig.active_source,
+            },
+            &playing,
+        );
+        matches!(
+            rig.ctrl.github_card_state(id),
+            Some(PluginGithubCardState::PendingPlaybackIdle { .. })
+        )
+    });
+    assert!(
+        !rig.ctrl
+            .flush_shared_idle_github_updates(&rig.player, &playing)
+            .status_changed
+    );
+
+    // Playback transfers from the other window to this one.
+    rig.player.state.loaded = true;
+    rig.player.state.ended = false;
+    rig.player.uri = Some(MediaUri::Plugin {
+        plugin_id: id.into(),
+        source_id: "feed".into(),
+        entry_id: "video".into(),
+    });
+    rig.poll(Instant::now());
+    assert_eq!(rig.ctrl.list()[0].installed, before);
+    assert!(rig.ctrl.github_card_state(id).is_some());
+    rig.player.state.ended = true;
+    wait_until(
+        "explicit check applied with automatic updates still off",
+        || {
+            rig.poll(Instant::now());
+            let plugin = &rig.ctrl.list()[0];
+            plugin.status == PluginStatus::Ready
+                && plugin
+                    .manifest
+                    .as_ref()
+                    .is_some_and(|m| m.version == "0.0.2")
+                && plugin
+                    .installed
+                    .as_ref()
+                    .unwrap()
+                    .github
+                    .as_ref()
+                    .is_some_and(|gh| !gh.auto_update)
+        },
+    );
+}
+
+#[test]
+fn unparseable_installation_can_fetch_a_verified_update_but_only_recover_by_review() {
+    let (mut rig, release) = installed_github_demo_with_available_update();
+    let prior = rig.ctrl.list()[0].installed.clone().unwrap();
+    rig.ctrl.shutdown();
+    let object = serde_json::to_value(&prior).unwrap()["object"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::fs::write(
+        rig.dir.0.join("plugins-v2/objects").join(object),
+        b"invalid",
+    )
+    .unwrap();
+    let host = iris_plugin_host::PluginHost::open_in(
+        &rig.dir.0,
+        iris_core::vault::CredentialVault::in_memory(),
+        &[],
+        false,
+    )
+    .unwrap();
+    (rig.ctrl, rig.wake_rx) = crate::plugins::PluginController::open_window(
+        host,
+        &[],
+        "graphite",
+        Vec::new(),
+        Instant::now(),
+    );
+    rig.ctrl
+        .enable_github_updater_with_config(release.config.clone());
+    wait_until("broken package quarantined", || {
+        rig.poll(Instant::now());
+        rig.ctrl.list().first().is_some_and(|p| {
+            matches!(p.status, PluginStatus::Failed(_))
+                && p.manifest.is_none()
+                && p.binding.is_none()
+        })
+    });
+    let now = Instant::now() + PLUGIN_AUTO_CHECK_INTERVAL;
+    assert_eq!(rig.ctrl.check_github_updates(false, None, now), (true, 1));
+    wait_until("unknown installed version requires review", || {
+        rig.poll(now);
+        matches!(
+            rig.ctrl.github_card_state(&prior.plugin_id),
+            Some(PluginGithubCardState::PendingPermissionReview { .. })
+        )
+    });
+    assert!(!rig.ctrl.has_host_consent());
+    assert_eq!(rig.ctrl.list()[0].installed.as_ref(), Some(&prior));
+    assert_eq!(
+        rig.ctrl
+            .check_github_updates(true, Some(&prior.plugin_id), now),
+        (true, 1)
+    );
+    wait_until("manual recovery prompts for consent", || {
+        rig.poll(now);
+        rig.ctrl.review_summary().is_some()
+    });
+    let review = rig.ctrl.review_summary().unwrap();
+    assert_eq!(review.previous.as_ref(), Some(&prior));
+    assert_eq!(review.manifest.version, "0.0.2");
+    assert!(rig.ctrl.list()[0].binding.is_none());
+    rig.ctrl.approve_host_consent();
+    wait_until("reviewed candidate restored the same installation", || {
+        rig.poll(now);
+        let plugin = &rig.ctrl.list()[0];
+        plugin.status == PluginStatus::Ready
+            && plugin.installed.as_ref().is_some_and(|i| {
+                i.installation_id == prior.installation_id && i.digest != prior.digest
+            })
+    });
 }
 
 #[test]

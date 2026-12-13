@@ -3,8 +3,8 @@
 
 use iris_api::{
     AspectMode, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, PresetAssOverride,
-    PresetChromeStyle, PresetFitWindow, PresetLayoutSpec, PresetOnEof, PresetOsdAnchor,
-    PresetPhotoDefault, PresetPlaybackSpec, PresetSide, PresetSpec, PresetThemeSpec, SidebarTab,
+    PresetDockStyle, PresetLayoutSpec, PresetOnEof, PresetOsdAnchor, PresetPhotoDefault,
+    PresetPlaybackSpec, PresetSide, PresetSpec, PresetThemeSpec, PresetWindowFrame, SidebarTab,
     v2::HostCommand,
 };
 
@@ -97,13 +97,18 @@ impl PresetLayoutBuilder {
         self
     }
 
-    pub fn chrome_style(mut self, style: PresetChromeStyle) -> Self {
-        self.spec.chrome_style = Some(style);
+    pub fn window_frame(mut self, frame: PresetWindowFrame) -> Self {
+        self.spec.window_frame = Some(frame);
         self
     }
 
-    pub fn fit_window_to_video(mut self, fit: PresetFitWindow) -> Self {
-        self.spec.fit_window_to_video = Some(fit);
+    pub fn dock_style(mut self, style: PresetDockStyle) -> Self {
+        self.spec.dock_style = Some(style);
+        self
+    }
+
+    pub fn fit_window_to_video(mut self, enabled: bool) -> Self {
+        self.spec.fit_window_to_video = Some(enabled);
         self
     }
 
@@ -278,7 +283,8 @@ mod tests {
         deactivate_preset, set_preset,
     };
     use iris_api::{
-        PresetChromeStyle, PresetOnEof, PresetSide, PresetThemeSpec, SidebarTab, v2::HostCommand,
+        PresetDockStyle, PresetOnEof, PresetSide, PresetThemeSpec, PresetWindowFrame, SidebarTab,
+        v2::HostCommand,
     };
 
     #[test]
@@ -290,10 +296,12 @@ mod tests {
             .layout(
                 PresetLayoutBuilder::new()
                     .self_theme()
-                    .chrome_style(PresetChromeStyle::Standard)
+                    .window_frame(PresetWindowFrame::Frameless)
+                    .dock_style(PresetDockStyle::Floating)
+                    .fit_window_to_video(false)
                     .directory_open(true)
                     .directory_side(PresetSide::Right)
-                    .sidebar_mode(SidebarTab::Plugins),
+                    .sidebar_mode(SidebarTab::Browse),
             )
             .playback(
                 PresetPlaybackBuilder::new()
@@ -304,10 +312,12 @@ mod tests {
 
         assert_eq!(spec.name, "B站模式");
         assert_eq!(spec.open_source_id.as_deref(), Some("bili"));
-        assert_eq!(
-            spec.layout.as_ref().unwrap().theme,
-            Some(PresetThemeSpec::SelfTheme)
-        );
+        let layout = spec.layout.as_ref().unwrap();
+        assert_eq!(layout.theme, Some(PresetThemeSpec::SelfTheme));
+        assert_eq!(layout.window_frame, Some(PresetWindowFrame::Frameless));
+        assert_eq!(layout.dock_style, Some(PresetDockStyle::Floating));
+        assert_eq!(layout.fit_window_to_video, Some(false));
+        assert_eq!(layout.sidebar_mode, Some(SidebarTab::Browse));
         assert!(matches!(
             set_preset(Some(spec)),
             HostCommand::SetPreset { preset: Some(_) }

@@ -9,6 +9,7 @@
 use std::path::Path;
 
 use iris_core::library::Kind;
+use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 use iris_core::player::{Chapter, PlaybackState, Session, Track, TrackKind};
 
@@ -17,9 +18,18 @@ use super::SessionPort;
 /// Borrowed, non-blocking read access to the current playback session.
 pub struct PlaybackView<'a, S = Session> {
     session: &'a S,
+    locale: UiLocale,
 }
 
 impl PlaybackView<'_> {
+    pub fn photo_background(&self) -> iris_core::photo::PhotoBackground {
+        self.session.photo_background()
+    }
+
+    pub fn photo_version(&self) -> Option<&iris_core::photo::FileVersion> {
+        self.session.photo_version()
+    }
+
     pub fn native_photo_rotation(&self) -> Option<u16> {
         self.session.native_photo_rotation()
     }
@@ -34,8 +44,8 @@ impl<S> Clone for PlaybackView<'_, S> {
 impl<S> Copy for PlaybackView<'_, S> {}
 
 impl<'a, S: SessionPort> PlaybackView<'a, S> {
-    pub(crate) const fn new(session: &'a S) -> Self {
-        Self { session }
+    pub(crate) const fn new(session: &'a S, locale: UiLocale) -> Self {
+        Self { session, locale }
     }
 
     pub fn state(&self) -> &'a PlaybackState {
@@ -73,8 +83,19 @@ impl<'a, S: SessionPort> PlaybackView<'a, S> {
         self.session.current_media_uri()
     }
 
-    pub fn current_title(&self) -> Option<&'a str> {
+    /// Preserve the absence of metadata when retrying a media request.
+    pub fn source_title(&self) -> Option<&'a str> {
         self.session.current_title()
+    }
+
+    /// Localize missing plugin titles only for presentation. A supplied title
+    /// remains genuine metadata even if it matches a translated placeholder.
+    pub fn current_title(&self) -> Option<&'a str> {
+        self.source_title().or_else(|| {
+            self.session
+                .has_scoped_stream()
+                .then(|| crate::i18n::default_plugin_media_title(self.locale))
+        })
     }
 
     pub fn may_share_current_identity(&self) -> bool {

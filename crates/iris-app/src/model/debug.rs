@@ -11,6 +11,8 @@ use iris_core::player::{AspectMode, Session};
 use iris_core::settings::{DockStyle, OnEof, Side, WindowFrame};
 #[cfg(any(debug_assertions, feature = "devtools"))]
 use iris_plugin_host::PluginInfo;
+#[cfg(any(debug_assertions, feature = "devtools"))]
+use serde::Serialize;
 
 #[cfg(any(debug_assertions, feature = "devtools"))]
 use super::AppModel;
@@ -61,7 +63,6 @@ pub struct DebugUiSnapshot<'a> {
     pub photo_filmstrip: bool,
     pub directory_open: bool,
     pub sidebar_mode: SidebarMode,
-    pub sidebar_tabs: Vec<SidebarMode>,
     pub rows_len: usize,
     pub queue_len: usize,
     pub keymap_scheme: KeymapScheme,
@@ -73,6 +74,159 @@ pub struct DebugUiSnapshot<'a> {
     pub active_plugin_theme_loaded: bool,
     pub installed_plugins: Vec<String>,
     pub sources_len: usize,
+}
+
+/// Finite rectangle serialized in `IRIS_CONTROL` JSON diagnostics.
+#[cfg(any(debug_assertions, feature = "devtools"))]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct DebugRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+impl DebugRect {
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Option<Self> {
+        [x, y, w, h]
+            .into_iter()
+            .all(f32::is_finite)
+            .then_some(Self { x, y, w, h })
+    }
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct DebugWindowSize {
+    pub w: f32,
+    pub h: f32,
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct DebugShellJson {
+    pub frameless: bool,
+    pub titlebar_mode: &'static str,
+    pub titlebar_visible: bool,
+    pub hide_dividers: bool,
+    pub viewport_drag_window: bool,
+    pub fit_window_to_video: bool,
+    pub effective_sidebar_width: f32,
+    pub floating_dock_max_width: Option<f32>,
+    pub dock_margin: Option<f32>,
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DebugColorsJson {
+    pub window_bg: String,
+    pub dock_bg: String,
+    pub text: String,
+    pub text_muted: String,
+    pub text_dim: String,
+    pub text_faint: String,
+    pub accent: String,
+    pub accent_text: String,
+    pub danger: String,
+    pub line: String,
+    pub line_strong: String,
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct DebugBoundsJson {
+    pub settings: Option<DebugRect>,
+    pub frame_toggle: Option<DebugRect>,
+    pub presets: Option<DebugRect>,
+    pub sidebar_toggle: Option<DebugRect>,
+    pub dock: Option<DebugRect>,
+    pub more_menu: Option<DebugRect>,
+    pub plugin_overflow: Option<DebugRect>,
+    pub info: Option<DebugRect>,
+    pub app_menu: Option<DebugRect>,
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DebugToolbarButtonJson<'a> {
+    pub plugin_id: &'a str,
+    pub id: &'a str,
+    pub action_id: &'a str,
+    pub bounds: Option<DebugRect>,
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DebugPluginsJson<'a> {
+    pub toolbar_total: usize,
+    pub toolbar_visible: usize,
+    pub toolbar_inline: bool,
+    pub toolbar_buttons: Vec<DebugToolbarButtonJson<'a>>,
+    pub toolbar_overflow_buttons: Vec<DebugToolbarButtonJson<'a>>,
+    pub status_total: usize,
+    pub status_visible: usize,
+    pub status_buttons: Vec<DebugToolbarButtonJson<'a>>,
+    pub overlay_nodes: usize,
+    pub timed_cues: usize,
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct DebugSizesJson {
+    pub text_xs: f32,
+    pub text_sm: f32,
+    pub text_md: f32,
+    pub text_lg: f32,
+    pub icon_sm: f32,
+    pub icon_md: f32,
+    pub icon_lg: f32,
+    pub control_h_sm: f32,
+    pub control_h_md: f32,
+    pub row_h: f32,
+    pub dock_h: f32,
+    pub titlebar_h: f32,
+}
+
+/// Typed `IRIS_CONTROL` `ui_json` payload serialized directly via `serde_json`.
+#[cfg(any(debug_assertions, feature = "devtools"))]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DebugUiJson<'a> {
+    pub theme_id: &'a str,
+    pub active_plugin_theme_loaded: bool,
+    pub window_frame: &'static str,
+    pub dock_style: &'static str,
+    pub directory_open: bool,
+    pub dock_visible: bool,
+    pub chrome_visible: bool,
+    pub consent_open: bool,
+    pub installed_plugins: &'a [String],
+    pub renders: u64,
+    pub window: DebugWindowSize,
+    pub shell: DebugShellJson,
+    pub colors: DebugColorsJson,
+    pub bounds: DebugBoundsJson,
+    pub plugins: DebugPluginsJson<'a>,
+    pub ui_size: &'static str,
+    pub layout_scale: f32,
+    pub sizes: DebugSizesJson,
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+impl DebugUiJson<'_> {
+    pub fn to_json_string(&self) -> String {
+        serde_json::to_string(self).expect("DebugUiJson serialization is infallible")
+    }
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+pub fn debug_json_string(value: &str) -> String {
+    serde_json::to_string(value).expect("string JSON serialization is infallible")
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+pub fn debug_json_rect(rect: Option<DebugRect>) -> String {
+    serde_json::to_string(&rect).expect("DebugRect JSON serialization is infallible")
 }
 
 #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -134,7 +288,6 @@ impl<S: SessionPort> AppModel<S> {
             photo_filmstrip: s.photo_filmstrip,
             directory_open: s.directory_open,
             sidebar_mode: self.catalog.sidebar_mode(),
-            sidebar_tabs: vec![SidebarMode::Playlist, SidebarMode::Browse],
             rows_len: self.catalog.rows().len(),
             queue_len: self.catalog.queue().len(),
             keymap_scheme: self.workbench.keymap.scheme,
@@ -299,7 +452,7 @@ mod tests {
   "version": "0.0.15",
   "protocol": 2,
   "abi": 2,
-  "api_version": "0.0.1",
+  "api_version": "0.0.2",
   "entry": null,
   "permissions": ["ui_theme"],
   "theme": {
@@ -416,5 +569,179 @@ mod tests {
         assert!(!builtin.active_plugin_theme_loaded);
 
         app.plugins.shutdown();
+    }
+
+    #[test]
+    fn debug_ui_json_serializes_exact_locked_contract_fields() {
+        use std::collections::BTreeSet;
+
+        use super::{
+            DebugBoundsJson, DebugColorsJson, DebugPluginsJson, DebugRect, DebugShellJson,
+            DebugSizesJson, DebugToolbarButtonJson, DebugUiJson, DebugWindowSize,
+        };
+
+        let installed = vec!["example.cinema-ui".to_owned()];
+        let payload = DebugUiJson {
+            theme_id: "example.cinema-ui",
+            active_plugin_theme_loaded: true,
+            window_frame: "frameless",
+            dock_style: "floating",
+            directory_open: false,
+            dock_visible: true,
+            chrome_visible: true,
+            consent_open: false,
+            installed_plugins: &installed,
+            renders: 4,
+            window: DebugWindowSize {
+                w: 1440.0,
+                h: 900.0,
+            },
+            shell: DebugShellJson {
+                frameless: true,
+                titlebar_mode: "overlay_hover",
+                titlebar_visible: false,
+                hide_dividers: true,
+                viewport_drag_window: true,
+                fit_window_to_video: false,
+                effective_sidebar_width: 280.0,
+                floating_dock_max_width: Some(760.0),
+                dock_margin: Some(12.0),
+            },
+            colors: DebugColorsJson {
+                window_bg: "#111215".into(),
+                dock_bg: "#181A1F".into(),
+                text: "#ECEFF4".into(),
+                text_muted: "#C0C8D4".into(),
+                text_dim: "#96A1B2".into(),
+                text_faint: "#7A8598".into(),
+                accent: "#60A5FA".into(),
+                accent_text: "#0B0D10".into(),
+                danger: "#F87171".into(),
+                line: "#2A2F3A".into(),
+                line_strong: "#3A4150".into(),
+            },
+            bounds: DebugBoundsJson {
+                settings: DebugRect::new(1400.0, 4.0, 28.0, 28.0),
+                frame_toggle: None,
+                presets: None,
+                sidebar_toggle: None,
+                dock: None,
+                more_menu: None,
+                plugin_overflow: None,
+                info: None,
+                app_menu: None,
+            },
+            plugins: DebugPluginsJson {
+                toolbar_total: 1,
+                toolbar_visible: 1,
+                toolbar_inline: true,
+                toolbar_buttons: vec![DebugToolbarButtonJson {
+                    plugin_id: "demo.p",
+                    id: "b\"1",
+                    action_id: "act\n1",
+                    bounds: DebugRect::new(20.0, 32.0, 1119.9999, 28.0),
+                }],
+                toolbar_overflow_buttons: Vec::new(),
+                status_total: 0,
+                status_visible: 0,
+                status_buttons: Vec::new(),
+                overlay_nodes: 0,
+                timed_cues: 0,
+            },
+            ui_size: "standard",
+            layout_scale: 1.0,
+            sizes: DebugSizesJson {
+                text_xs: 11.0,
+                text_sm: 12.0,
+                text_md: 13.0,
+                text_lg: 15.0,
+                icon_sm: 14.0,
+                icon_md: 16.0,
+                icon_lg: 18.0,
+                control_h_sm: 26.0,
+                control_h_md: 30.0,
+                row_h: 28.0,
+                dock_h: 44.0,
+                titlebar_h: 36.0,
+            },
+        };
+        let encoded = payload.to_json_string();
+        assert!(!encoded.contains('\n'));
+        let value: serde_json::Value = serde_json::from_str(&encoded).expect("valid JSON");
+        let root_keys: BTreeSet<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            root_keys,
+            BTreeSet::from([
+                "theme_id",
+                "active_plugin_theme_loaded",
+                "window_frame",
+                "dock_style",
+                "directory_open",
+                "dock_visible",
+                "chrome_visible",
+                "consent_open",
+                "installed_plugins",
+                "renders",
+                "window",
+                "shell",
+                "colors",
+                "bounds",
+                "plugins",
+                "ui_size",
+                "layout_scale",
+                "sizes",
+            ])
+        );
+        let shell_keys: BTreeSet<&str> = value["shell"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            shell_keys,
+            BTreeSet::from([
+                "frameless",
+                "titlebar_mode",
+                "titlebar_visible",
+                "hide_dividers",
+                "viewport_drag_window",
+                "fit_window_to_video",
+                "effective_sidebar_width",
+                "floating_dock_max_width",
+                "dock_margin",
+            ])
+        );
+        let bounds_keys: BTreeSet<&str> = value["bounds"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            bounds_keys,
+            BTreeSet::from([
+                "settings",
+                "frame_toggle",
+                "presets",
+                "sidebar_toggle",
+                "dock",
+                "more_menu",
+                "plugin_overflow",
+                "info",
+                "app_menu",
+            ])
+        );
+        assert_eq!(value["plugins"]["toolbar_buttons"][0]["id"], "b\"1");
+        assert_eq!(
+            value["plugins"]["toolbar_buttons"][0]["action_id"],
+            "act\n1"
+        );
+        assert!(DebugRect::new(0.0, 0.0, f32::NAN, 1.0).is_none());
     }
 }

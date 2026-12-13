@@ -174,9 +174,16 @@ fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_sibl
     });
 
     // Late arrival or error for superseded Browse #1 (`req1`) must NOT clobber Folder Two!
-    let (matched_old_err, _) =
-        rig.ctrl
-            .handle_source_error(&mut rig.active_source, "demo.race", req1, "late err".into());
+    let (matched_old_err, _) = rig.ctrl.handle_source_error(
+        &mut rig.active_source,
+        "demo.race",
+        req1,
+        crate::SourceError {
+            message: "late err".into(),
+            kind: crate::SourceErrorKind::Network,
+            focus_field: None,
+        },
+    );
     assert!(!matched_old_err);
     let _ = rig.ctrl.invoke_command(
         PluginContext {

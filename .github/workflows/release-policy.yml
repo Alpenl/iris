@@ -54,3 +54,14 @@ jobs:
             cargo install --force cargo-deny --version 0.22.0 --locked
           fi
           cargo deny --locked check advisories licenses bans sources
+      - name: Collect the same Rust license files required by release packaging
+        run: |
+          python -B - <<'PY'
+          import os, tempfile
+          from pathlib import Path
+          from scripts.release.package import rust_notices
+
+          with tempfile.TemporaryDirectory() as tmp:
+              output = Path(tmp)
+              rust_notices(output, os.environ.copy(), output / "checkpoint.json", {})
+          PY

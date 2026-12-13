@@ -1,18 +1,15 @@
 //! Declarative plugin workspace preset contracts (`PresetSpec`, `PresetLayoutSpec`,
-//! `PresetPlaybackSpec`). Normal dependency remains `serde`-only; never uses
-//! `skip_serializing_if` so host `decode_exact_with_open_keys` roundtrips stay exact.
+//! `PresetPlaybackSpec`). Normal dependency remains `serde`-only.
 
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-use crate::workbench::{
-    AspectMode, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, SidebarTab,
-    deserialize_opt_enum_or_none,
-};
+use crate::workbench::{AspectMode, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, SidebarTab};
 
 /// Known host built-in visual theme IDs that plugin presets may safely reference.
-pub const BUILTIN_THEME_IDS: &[&str] = &["graphite", "oled", "nord", "warm", "daylight", "paper"];
+pub const BUILTIN_THEME_IDS: &[&str] =
+    &["graphite", "oled", "studio", "glacier", "daylight", "paper"];
 
 /// Theme target for a plugin-defined workspace preset.
 ///
@@ -60,24 +57,20 @@ impl<'de> Deserialize<'de> for PresetThemeSpec {
     }
 }
 
-/// Host chrome layout preference targeted by a plugin preset.
+/// Window frame style targeted by a plugin preset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PresetChromeStyle {
-    Auto,
+pub enum PresetWindowFrame {
     Standard,
-    Floating,
-    DualRow,
-    Minimal,
+    Frameless,
 }
 
-/// Window fit-to-video preference targeted by a plugin preset.
+/// Control dock style targeted by a plugin preset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PresetFitWindow {
-    Auto,
-    On,
-    Off,
+pub enum PresetDockStyle {
+    Standard,
+    Floating,
 }
 
 /// Sidebar dock edge targeted by a plugin preset.
@@ -128,39 +121,32 @@ pub enum PresetPhotoDefault {
 }
 
 /// Sparse workspace appearance and window-chrome patch declared by a plugin preset.
-/// Unknown future fields are tolerated under host open-key decoding.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PresetLayoutSpec {
     pub theme: Option<PresetThemeSpec>,
-    #[serde(deserialize_with = "deserialize_opt_enum_or_none")]
-    pub chrome_style: Option<PresetChromeStyle>,
-    #[serde(deserialize_with = "deserialize_opt_enum_or_none")]
-    pub fit_window_to_video: Option<PresetFitWindow>,
-    #[serde(deserialize_with = "deserialize_opt_enum_or_none")]
+    pub window_frame: Option<PresetWindowFrame>,
+    pub dock_style: Option<PresetDockStyle>,
+    pub fit_window_to_video: Option<bool>,
     pub directory_side: Option<PresetSide>,
     pub directory_width: Option<f32>,
     pub directory_open: Option<bool>,
-    #[serde(deserialize_with = "deserialize_opt_enum_or_none")]
     pub sidebar_mode: Option<SidebarTab>,
     pub always_on_top: Option<bool>,
     pub photo_filmstrip: Option<bool>,
-    #[serde(deserialize_with = "deserialize_opt_enum_or_none")]
     pub osd_anchor: Option<PresetOsdAnchor>,
     pub window_size: Option<[f32; 2]>,
     /// While this preset is active, the sidebar shows only this plugin's panel: no
-    /// Files/Sources/Queue tabs and no other plugin's panel, toolbar buttons or status badges.
+    /// Browse/Playlist tabs and no other plugin's panel, toolbar buttons or status badges.
     /// Requires `Capability::UiSidebar`; ignored while the plugin has no live sidebar panel.
     pub exclusive_sidebar: Option<bool>,
 }
 
 /// Sparse playback, subtitle, and audio policy patch declared by a plugin preset.
-/// Unknown future fields are tolerated under host open-key decoding.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PresetPlaybackSpec {
     pub speed: Option<f64>,
-    #[serde(deserialize_with = "deserialize_opt_enum_or_none")]
     pub on_eof: Option<PresetOnEof>,
     pub seek_step: Option<f64>,
     pub sub_scale: Option<f64>,
@@ -168,25 +154,20 @@ pub struct PresetPlaybackSpec {
     pub sub_border_size: Option<f64>,
     pub sub_shadow_offset: Option<f64>,
     pub sub_back_opacity: Option<u8>,
-    #[serde(deserialize_with = "deserialize_opt_enum_or_none")]
     pub sub_ass_override: Option<PresetAssOverride>,
-    #[serde(deserialize_with = "deserialize_opt_enum_or_none")]
     pub deinterlace: Option<DeinterlaceMode>,
-    #[serde(deserialize_with = "deserialize_opt_enum_or_none")]
     pub audio_channels: Option<AudioChannelsMode>,
-    #[serde(deserialize_with = "deserialize_opt_enum_or_none")]
     pub audio_eq_preset: Option<AudioEqPreset>,
     pub volume_boost: Option<bool>,
     pub audio_pitch_correction: Option<bool>,
-    #[serde(deserialize_with = "deserialize_opt_enum_or_none")]
     pub aspect: Option<AspectMode>,
-    #[serde(deserialize_with = "deserialize_opt_enum_or_none")]
     pub photo_default: Option<PresetPhotoDefault>,
     pub single_click_pause: Option<bool>,
 }
 
 /// Named workspace preset contributed by a plugin via `Manifest.preset` or `HostCommand::SetPreset`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PresetSpec {
     pub name: String,
     #[serde(default)]
@@ -225,33 +206,37 @@ impl PresetSpec {
 #[cfg(test)]
 mod tests {
     use super::{
-        PresetChromeStyle, PresetFitWindow, PresetLayoutSpec, PresetOnEof, PresetPlaybackSpec,
-        PresetSide, PresetSpec, PresetThemeSpec,
+        BUILTIN_THEME_IDS, PresetDockStyle, PresetLayoutSpec, PresetOnEof, PresetPlaybackSpec,
+        PresetSide, PresetSpec, PresetThemeSpec, PresetWindowFrame,
     };
     use crate::workbench::{AspectMode, AudioEqPreset, SidebarTab};
 
     #[test]
-    fn preset_spec_roundtrips_and_degrades_future_enums() {
+    fn preset_spec_roundtrips_strictly_and_rejects_removed_fields() {
+        assert_eq!(
+            BUILTIN_THEME_IDS,
+            &["graphite", "oled", "studio", "glacier", "daylight", "paper"]
+        );
+
         let raw = r#"{
             "name": "B站模式",
             "description": "弹幕工具栏与右侧分区",
             "icon": "layers",
             "layout": {
                 "theme": "self",
-                "chrome_style": "floating",
-                "fit_window_to_video": "off",
+                "window_frame": "frameless",
+                "dock_style": "floating",
+                "fit_window_to_video": false,
                 "directory_side": "right",
                 "directory_open": true,
-                "sidebar_mode": "plugins",
-                "future_layout_opt": true
+                "sidebar_mode": "browse"
             },
             "playback": {
                 "speed": 1.25,
                 "on_eof": "next",
                 "seek_step": 5.0,
                 "audio_eq_preset": "voice",
-                "aspect": "ratio16x9",
-                "future_playback_opt": 99
+                "aspect": "ratio16x9"
             },
             "open_source_id": "bili_main"
         }"#;
@@ -261,10 +246,11 @@ mod tests {
         assert_eq!(spec.open_source_id.as_deref(), Some("bili_main"));
         let layout = spec.layout.as_ref().unwrap();
         assert_eq!(layout.theme, Some(PresetThemeSpec::SelfTheme));
-        assert_eq!(layout.chrome_style, Some(PresetChromeStyle::Floating));
-        assert_eq!(layout.fit_window_to_video, Some(PresetFitWindow::Off));
+        assert_eq!(layout.window_frame, Some(PresetWindowFrame::Frameless));
+        assert_eq!(layout.dock_style, Some(PresetDockStyle::Floating));
+        assert_eq!(layout.fit_window_to_video, Some(false));
         assert_eq!(layout.directory_side, Some(PresetSide::Right));
-        assert_eq!(layout.sidebar_mode, Some(SidebarTab::Plugins));
+        assert_eq!(layout.sidebar_mode, Some(SidebarTab::Browse));
         let playback = spec.playback.as_ref().unwrap();
         assert_eq!(playback.speed, Some(1.25));
         assert_eq!(playback.on_eof, Some(PresetOnEof::Next));
@@ -276,17 +262,6 @@ mod tests {
         let decoded: PresetSpec = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, spec);
 
-        // Unknown future enum strings degrade safely to None.
-        let future_layout: PresetLayoutSpec = serde_json::from_str(
-            r#"{"chrome_style":"glass_v9","fit_window_to_video":"stretch","directory_side":"top","sidebar_mode":"future_tab","osd_anchor":"center"}"#,
-        )
-        .unwrap();
-        assert_eq!(future_layout.chrome_style, None);
-        assert_eq!(future_layout.fit_window_to_video, None);
-        assert_eq!(future_layout.directory_side, None);
-        assert_eq!(future_layout.sidebar_mode, None);
-        assert_eq!(future_layout.osd_anchor, None);
-
         let repeat_pb: PresetPlaybackSpec =
             serde_json::from_str(r#"{"on_eof":"repeat_all"}"#).unwrap();
         assert_eq!(repeat_pb.on_eof, Some(PresetOnEof::RepeatAll));
@@ -294,17 +269,30 @@ mod tests {
             serde_json::from_str(r#"{"on_eof":"shuffle"}"#).unwrap();
         assert_eq!(shuffle_pb.on_eof, Some(PresetOnEof::Shuffle));
 
-        let future_pb: PresetPlaybackSpec = serde_json::from_str(
-            r#"{"on_eof":"future_mode","sub_ass_override":"custom","deinterlace":"bob","audio_channels":"surround","audio_eq_preset":"rock","aspect":"ultrawide","photo_default":"fill"}"#,
-        )
-        .unwrap();
-        assert_eq!(future_pb.on_eof, None);
-        assert_eq!(future_pb.sub_ass_override, None);
-        assert_eq!(future_pb.deinterlace, None);
-        assert_eq!(future_pb.audio_channels, None);
-        assert_eq!(future_pb.audio_eq_preset, None);
-        assert_eq!(future_pb.aspect, None);
-        assert_eq!(future_pb.photo_default, None);
+        // Removed legacy fields, unknown keys, and unknown enum variants are strictly rejected.
+        for bad_layout in [
+            r#"{"chrome_style":"floating"}"#,
+            r#"{"dock_style":"dual_row"}"#,
+            r#"{"window_frame":"minimal"}"#,
+            r#"{"fit_window_to_video":"off"}"#,
+            r#"{"sidebar_mode":"plugins"}"#,
+            r#"{"future_layout_opt":true}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<PresetLayoutSpec>(bad_layout).is_err(),
+                "expected rejection for {bad_layout}"
+            );
+        }
+        for bad_pb in [
+            r#"{"on_eof":"future_mode"}"#,
+            r#"{"future_playback_opt":99}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<PresetPlaybackSpec>(bad_pb).is_err(),
+                "expected rejection for {bad_pb}"
+            );
+        }
+        assert!(serde_json::from_str::<PresetSpec>(r#"{"name":"X","unknown_key":1}"#).is_err());
 
         // Cross-plugin theme references with colons are strictly rejected.
         assert!(serde_json::from_str::<PresetThemeSpec>(r#""plugin:other""#).is_err());

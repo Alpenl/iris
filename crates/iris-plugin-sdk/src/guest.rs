@@ -234,39 +234,6 @@ fn encode_reply<C: Serialize>(response: &Reply<C>) -> u64 {
 /// # Safety
 /// The caller supplies a live input allocation borrowed for this call only.
 #[doc(hidden)]
-pub unsafe fn dispatch<C: Serialize>(
-    ptr: u32,
-    len: u32,
-    handler: fn(serde_json::Value) -> Reply<C>,
-) -> u64 {
-    if len as usize > MESSAGE_LIMIT {
-        return encode_reply::<()>(&error_reply(
-            ErrorCode::QuotaExceeded,
-            "event exceeded message limit",
-        ));
-    }
-    if ptr == 0 || len == 0 {
-        return encode_reply::<()>(&error_reply(ErrorCode::InvalidArgument, "invalid event"));
-    }
-    // SAFETY: ptr is non-null and host allocated input and retains ownership until return.
-    let input = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
-    let response = match crate::json::decode(input, MESSAGE_LIMIT) {
-        Ok(event) => handler(event),
-        Err(error) => error_reply(
-            error,
-            if error == ErrorCode::QuotaExceeded {
-                "event exceeded message limit"
-            } else {
-                "invalid event"
-            },
-        ),
-    };
-    encode_reply(&response)
-}
-
-/// # Safety
-/// The caller supplies a live input allocation borrowed for this call only.
-#[doc(hidden)]
 pub unsafe fn dispatch_typed<E: DeserializeOwned, C: Serialize>(
     ptr: u32,
     len: u32,

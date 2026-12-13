@@ -134,12 +134,12 @@ pub(super) fn render_media_error_card(
     let loc = m.ui_locale();
     let session = m.playback_view();
     let retry_uri = session.current_media_uri();
-    let retry_title = session.current_title().map(str::to_string);
+    let retry_title = session.source_title().map(str::to_string);
     let name = session
         .current()
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned())
-        .or_else(|| retry_title.clone())
+        .or_else(|| session.current_title().map(str::to_string))
         .or_else(|| retry_uri.as_ref().map(MediaUri::display_name))
         .unwrap_or_else(|| loc.pick("当前媒体", "Current Media").into());
 
@@ -291,6 +291,24 @@ pub(super) fn render_empty_state(
     let confirm_recent = m.is_confirming("clear-recent");
     let mono_font = ThemeFonts::of(cx).mono;
 
+    let shortcut_link = |id: &'static str, glyph: Icon, label: &'static str| {
+        div()
+            .id(id)
+            .px(px(8.))
+            .py(px(3.))
+            .rounded(t.radius_sm)
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .cursor_pointer()
+            .text_size(t.text_sm)
+            .text_color(t.text_faint)
+            .hover(|s| s.bg(t.hover).text_color(t.text))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(icon(glyph, IconSize::Sm, t.text_faint, t))
+            .child(label)
+    };
+
     let cta_btn = |id: &'static str,
                    glyph: Icon,
                    accent_icon: bool,
@@ -423,29 +441,15 @@ pub(super) fn render_empty_state(
                                 .gap_x(px(14.))
                                 .gap_y(px(4.))
                                 .child(
-                                    div()
-                                        .id("browse-sources-link")
-                                        .px(px(8.))
-                                        .py(px(3.))
-                                        .rounded(t.radius_sm)
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.))
-                                        .cursor_pointer()
-                                        .text_size(t.text_sm)
-                                        .text_color(t.text_faint)
-                                        .hover(|s| s.bg(t.hover).text_color(t.text))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .child(icon(Icon::Bookmark, IconSize::Sm, t.text_faint, t))
-                                        .child(loc.pick(
+                                    shortcut_link(
+                                        "browse-sources-link",
+                                        Icon::Bookmark,
+                                        loc.pick(
                                             "管理 WebDAV / 云盘 / 插件数据源 →",
                                             "Manage WebDAV / Cloud / Plugin Sources →",
-                                        ))
+                                        ),
+                                    )
                                         .on_click(model_listener(model, |this, _, _, cx| {
-                                            this.catalog_ui.hovered_queue_row = None;
-                                            this.catalog_ui.hovered_recent_row = None;
                                             this.catalog_ui.browse_page = BrowsePage::Home;
                                             this.catalog_ui.browse_page_gen =
                                                 this.catalog().dir_generation();
@@ -453,26 +457,11 @@ pub(super) fn render_empty_state(
                                         })),
                                 )
                                 .child(
-                                    div()
-                                        .id("empty-open-palette")
-                                        .px(px(8.))
-                                        .py(px(3.))
-                                        .rounded(t.radius_sm)
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.))
-                                        .cursor_pointer()
-                                        .text_size(t.text_sm)
-                                        .text_color(t.text_faint)
-                                        .hover(|s| s.bg(t.hover).text_color(t.text))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .child(icon(Icon::Command, IconSize::Sm, t.text_faint, t))
-                                        .child(button_title(
-                                            loc,
-                                            "open_palette",
-                                        ))
+                                    shortcut_link(
+                                        "empty-open-palette",
+                                        Icon::Command,
+                                        button_title(loc, "open_palette"),
+                                    )
                                         .when_some(palette_key, |d, k| {
                                             d.child(
                                                 div()
@@ -636,7 +625,7 @@ pub(super) fn render_empty_state(
                                                 ),
                                             };
                                             div()
-                                                .id(("recent-item", i))
+                                                .id(super::kit::list_row::media_row_id("recent-item", &uri))
                                                 .h(px((f32::from(t.row_h) + 4.).max(32.)))
                                                 .px(px(12.))
                                                 .flex()
@@ -658,15 +647,11 @@ pub(super) fn render_empty_state(
                                                 })
                                                 .when(setup.is_some(), |row| row
                                                     .tooltip(super::kit::tip(loc.pick("管理插件", "Manage plugins"), None))
-                                                    .child(super::kit::list_row::row_action_icon(("recent-remove", i), Icon::Close, false, true, t)
+                                                    .child(super::kit::list_row::row_action_icon("recent-remove", Icon::Close, false, true, t)
                                                         .tooltip(super::kit::tip(loc.pick("从最近播放移除", "Remove from Recent"), None))
                                                         .on_click(model_listener(model, move |this, _, _, cx| {
                                                             cx.stop_propagation();
-                                                            if this.app.remove_recent(&uri_remove) {
-                                                                let wid = this.window_id;
-                                                                cx.defer(move |cx| super::window_manager::WindowManager::broadcast_store_sync(wid, cx));
-                                                                this.notify_ui(cx);
-                                                            }
+                                                            this.remove_recent_row(i, &uri_remove, cx);
                                                         }))))
                                                 .on_click(model_listener(
                                                     model,
@@ -710,6 +695,85 @@ impl WindowShell {
     }
 }
 
+/// A preparation error does not replace the last good image. Keep its
+/// identity distinct from the selected file until a successful navigation.
+pub(super) fn photo_failure(
+    model: &Entity<WindowShell>,
+    t: ThemeTokens,
+    cx: &App,
+) -> Option<impl IntoElement> {
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let path = m.failed_photo_path()?;
+    let filename = path.file_name()?.to_string_lossy();
+    let position = m
+        .app
+        .selected_photo_index()
+        .map(|i| format!(" · {} / {}", i + 1, m.catalog().photo_paths().len()))
+        .unwrap_or_default();
+    let message = if m.playback().failed_photo().is_some()
+        && m.playback_view().kind() == Some(Kind::Photo)
+        && !m.playback_view().is_failed()
+    {
+        loc.pick(
+            "无法读取，仍显示上一张",
+            "Cannot read photo. Showing previous image",
+        )
+    } else {
+        loc.pick("无法读取照片", "Cannot read photo")
+    };
+    let retry = path.to_owned();
+    Some(
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(m
+                .shell_presentation()
+                .inspector_top(m.is_fullscreen(), &t)))
+            .px(px(12.))
+            .flex()
+            .justify_center()
+            .child(
+                hstack(8.)
+                    .id("photo-open-error")
+                    .max_w_full()
+                    .min_w_0()
+                    .bg(t.card_bg)
+                    .rounded(t.radius_md)
+                    .border_1()
+                    .border_color(t.line)
+                    .px(px(12.))
+                    .py(px(8.))
+                    .text_color(t.text)
+                    .text_size(t.text_sm)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(ellipsis_text(format!("{message}{position}")))
+                            .child(ellipsis_text(filename.into_owned()).text_color(t.text_dim)),
+                    )
+                    .child(
+                        bordered_button("retry-photo", loc.pick("重试", "Retry"), false, t)
+                            .on_click(model_listener(model, move |this, _, _, cx| {
+                                this.open_path(&retry, cx)
+                            })),
+                    )
+                    .when(m.can_step_photo(1), |bar| {
+                        bar.child(
+                            bordered_button("skip-photo", loc.pick("下一张", "Next"), true, t)
+                                .on_click(model_listener(model, |this, _, _, cx| {
+                                    this.step_photo(1, cx);
+                                })),
+                        )
+                    }),
+            ),
+    )
+}
+
 pub(super) fn photo_filmstrip_window_len(avail_w: f32) -> usize {
     if !avail_w.is_finite() {
         return 0;
@@ -746,6 +810,9 @@ fn filmstrip_position(
         if mark.rating > 0 {
             hint.push_str(&format!(" · {}★", mark.rating));
         }
+        if mark.rejected {
+            hint.push_str(loc.pick(" · 已淘汰", " · Rejected"));
+        }
         if mark.color.is_some() {
             hint.push_str(" · ");
             hint.push_str(color_label_opt_name(loc, mark.color));
@@ -754,7 +821,7 @@ fn filmstrip_position(
     hint
 }
 
-fn filmstrip_mark(mark: &Annotations) -> gpui::Div {
+pub(super) fn filmstrip_mark(mark: &Annotations) -> gpui::Div {
     // Keep a single small, high-contrast corner over arbitrary image colours.
     hstack(2.)
         .absolute()
@@ -764,6 +831,9 @@ fn filmstrip_mark(mark: &Annotations) -> gpui::Div {
         .px(px(3.))
         .rounded(px(3.))
         .bg(gpui::rgba(0x0C0D11D9))
+        .when(mark.rejected, |badge| {
+            badge.child(icon_px(Icon::Close, px(10.), gpui::rgb(0xFF8578)))
+        })
         .when_some(mark.color, |badge, color| {
             badge.child(div().size(px(7.)).rounded_full().bg(label_swatch(color)))
         })
@@ -791,11 +861,7 @@ pub(super) fn render_photo_filmstrip(
     let cur_ix = m.app.selected_photo_index()?;
     let vp_w = f32::from(window.viewport_size().width);
     let pres = m.shell_presentation();
-    let sidebar_w = if m.docked_sidebar_open() {
-        m.effective_sidebar_width_for(vp_w, false)
-    } else {
-        0.
-    };
+    let sidebar_w = m.docked_sidebar_width(vp_w);
     let window_len = photo_filmstrip_window_len((vp_w - sidebar_w).max(0.));
     if window_len == 0 {
         return None;
@@ -804,7 +870,7 @@ pub(super) fn render_photo_filmstrip(
         .saturating_sub(window_len / 2)
         .min(photos.len().saturating_sub(window_len));
     let slice = &photos[start..(start + window_len).min(photos.len())];
-    let bottom = if pres.dock_floating && m.chrome.chrome_visible {
+    let bottom = if m.dock_is_visible() {
         let extra = if pres.floating_dock.margin_bottom > 0. {
             pres.floating_dock.margin_bottom + 8.
         } else {
@@ -886,7 +952,7 @@ pub(super) fn render_photo_filmstrip(
                         let thumb = m.catalog_ui.thumbs.get(path);
                         let mark = marks
                             .and_then(|store| store.annotations(&MediaUri::from(path.as_path())))
-                            .filter(|a| a.rating != 0 || a.color.is_some());
+                            .filter(|a| a.rejected || a.rating != 0 || a.color.is_some());
                         let position = filmstrip_position(
                             start + offset + 1,
                             photos.len(),
@@ -920,7 +986,7 @@ pub(super) fn render_photo_filmstrip(
                                     .playback()
                                     .pending_path()
                                     .or_else(|| this.playback_view().current());
-                                if selected != Some(p_open.as_path()) {
+                                if this.photo_open_failed() || selected != Some(p_open.as_path()) {
                                     this.open_path(&p_open, cx);
                                 }
                             }))
@@ -958,6 +1024,10 @@ mod filmstrip_tests {
         assert_eq!(hint(&mark, UiLocale::En), "3 / 15 · 4★ · Green");
         mark.rating = 0;
         assert_eq!(hint(&mark, UiLocale::ZhHans), "3 / 15 · 绿");
+        mark.color = None;
+        mark.rejected = true;
+        assert_eq!(hint(&mark, UiLocale::ZhHans), "3 / 15 · 已淘汰");
+        assert_eq!(hint(&mark, UiLocale::En), "3 / 15 · Rejected");
     }
 
     #[test]

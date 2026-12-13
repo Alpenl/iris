@@ -81,7 +81,6 @@ pub struct ReleaseAssetSpec {
     pub sha256: String,
     pub size: Option<u64>,
     pub kind: TargetAssetKind,
-    pub signed: bool,
 }
 
 /// Discovered upstream stable release newer than `current_version`.

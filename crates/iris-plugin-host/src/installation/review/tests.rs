@@ -44,8 +44,8 @@ fn review_compiles_without_executing_and_approval_uses_the_reviewed_bytes() {
     let review = Review::read(&path, &installer, &resources, &CancelToken::new()).unwrap();
     let digest = review.digest();
     std::fs::write(&path, package(&wasm, "Replaced after review")).unwrap();
-    let (installed, _) = review
-        .approve_with_cleanup(&mut installer, BTreeSet::new(), false)
+    let installed = review
+        .approve_with_cleanup(&mut installer, BTreeSet::new(), false, |_| Ok(()))
         .unwrap();
     assert_eq!(installed.digest, digest);
     assert_eq!(
@@ -55,16 +55,16 @@ fn review_compiles_without_executing_and_approval_uses_the_reviewed_bytes() {
     let review = Review::read(&path, &installer, &resources, &CancelToken::new()).unwrap();
     let other = Review::read(&path, &installer, &resources, &CancelToken::new()).unwrap();
     other
-        .approve_with_cleanup(&mut installer, BTreeSet::new(), false)
+        .approve_with_cleanup(&mut installer, BTreeSet::new(), false, |_| Ok(()))
         .unwrap();
     assert_eq!(
-        review.approve_with_cleanup(&mut installer, BTreeSet::new(), true),
+        review.approve_with_cleanup(&mut installer, BTreeSet::new(), true, |_| Ok(())),
         Err(ErrorCode::StaleHandle)
     );
     let mut expired = Review::read(&path, &installer, &resources, &CancelToken::new()).unwrap();
     expired.expires = Deadline::at(std::time::Instant::now() - Duration::from_secs(1));
     assert_eq!(
-        expired.approve_with_cleanup(&mut installer, BTreeSet::new(), false),
+        expired.approve_with_cleanup(&mut installer, BTreeSet::new(), false, |_| Ok(())),
         Err(ErrorCode::StaleHandle)
     );
     let mut refreshed = Review::read(&path, &installer, &resources, &CancelToken::new()).unwrap();
@@ -72,7 +72,7 @@ fn review_compiles_without_executing_and_approval_uses_the_reviewed_bytes() {
     refreshed.refresh_expiry();
     assert!(
         refreshed
-            .approve_with_cleanup(&mut installer, BTreeSet::new(), false)
+            .approve_with_cleanup(&mut installer, BTreeSet::new(), false, |_| Ok(()))
             .is_ok()
     );
     assert_eq!(resources.ledger.used(None, Resource::HostBytes), 0);
@@ -131,8 +131,8 @@ fn review_rejects_missing_and_incompatible_api_version_while_preserving_prior_ma
         )
         .unwrap();
     let prior = installer
-        .read_prior_manifest(&installed)
-        .expect("read_prior_manifest must still succeed without api_version");
+        .read_manifest(&installed)
+        .expect("read_manifest must still succeed without api_version");
     assert_eq!(prior.api_version, None);
 
     std::fs::remove_dir_all(root).unwrap();

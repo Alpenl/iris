@@ -582,21 +582,7 @@ fn run(
         } else {
             instance.on_event(&bytes)
         } {
-            Ok(reply) => {
-                let skipped = instance.take_skipped_keys();
-                if !skipped.is_empty()
-                    && let Some((plugin_id, store)) = diag
-                {
-                    store.record_warning(
-                        plugin_id,
-                        &format!(
-                            "返回指令中存在未识别的主题扩展字段，已忽略: {}",
-                            skipped.join(", ")
-                        ),
-                    );
-                }
-                reply
-            }
+            Ok(reply) => reply,
             Err(code) => {
                 if code != ErrorCode::Cancelled {
                     let phase = if initialization {

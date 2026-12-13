@@ -1,7 +1,7 @@
 //! Bilingual (`zh-Hans` / `en`) copy for portable configuration backup & restore
 //! in Settings -> General.
 
-use iris_core::backup::{BackupError, BackupSummary};
+use iris_core::backup::{BackupError, BackupSelection, BackupSummary};
 use iris_core::locale::UiLocale;
 
 pub(in crate::ui) const fn backup_section_title(loc: UiLocale) -> &'static str {
@@ -10,13 +10,36 @@ pub(in crate::ui) const fn backup_section_title(loc: UiLocale) -> &'static str {
 
 pub(in crate::ui) const fn backup_section_hint(loc: UiLocale) -> &'static str {
     loc.pick(
-        "便携导出或导入设置、自定义预设、快捷键与常驻书签（严格排除凭据库、插件密钥与观看历史）",
-        "Export or restore settings, custom presets, shortcuts, and pinned bookmarks (strictly excludes credentials, plugin secrets, and watch history)",
+        "选择要导出或还原的项目。备份不含凭据、插件密钥和观看历史。",
+        "Choose what to export or restore. Backups exclude credentials, plugin secrets and watch history.",
     )
 }
 
-pub(in crate::ui) const fn include_bookmarks_label(loc: UiLocale) -> &'static str {
-    loc.pick("包含常驻书签", "Include Bookmarks")
+pub(in crate::ui) const fn settings_label(loc: UiLocale) -> &'static str {
+    loc.pick("设置", "Settings")
+}
+
+pub(in crate::ui) const fn keymap_label(loc: UiLocale) -> &'static str {
+    loc.pick("快捷键", "Shortcuts")
+}
+
+pub(in crate::ui) const fn bookmarks_label(loc: UiLocale) -> &'static str {
+    loc.pick("常驻书签", "Pinned bookmarks")
+}
+
+pub(in crate::ui) const fn presets_label(loc: UiLocale) -> &'static str {
+    loc.pick("自定义预设", "Custom presets")
+}
+
+pub(in crate::ui) const fn keep_one_section(loc: UiLocale) -> &'static str {
+    loc.pick("请至少选择一项", "Select at least one section")
+}
+
+pub(in crate::ui) const fn presets_protected(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "预设未能完整读取，已保护原文件。取消勾选“自定义预设”可处理其他项目。",
+        "Iris couldn't load all presets and has protected the original file. Uncheck Custom presets to use the remaining sections.",
+    )
 }
 
 pub(in crate::ui) const fn export_file_btn(loc: UiLocale) -> &'static str {
@@ -35,49 +58,21 @@ pub(in crate::ui) const fn import_clipboard_btn(loc: UiLocale) -> &'static str {
     loc.pick("从剪贴板还原", "Restore Clipboard")
 }
 
-pub(in crate::ui) const fn confirm_restore_warning(
-    loc: UiLocale,
-    include_bookmarks: bool,
-) -> &'static str {
-    if include_bookmarks {
-        loc.pick(
-            "再次点击将覆盖当前的设置、自定义预设、快捷键与常驻书签",
-            "Click again to overwrite your current settings, custom presets, shortcuts, and bookmarks",
-        )
-    } else {
-        loc.pick(
-            "再次点击将覆盖当前的设置、自定义预设与快捷键（保留现有书签）",
-            "Click again to overwrite your current settings, custom presets, and shortcuts (existing bookmarks kept)",
-        )
+pub(in crate::ui) fn confirm_restore_warning(loc: UiLocale, selection: BackupSelection) -> String {
+    let names = [
+        (selection.settings, settings_label(loc)),
+        (selection.keymap, keymap_label(loc)),
+        (selection.presets, presets_label(loc)),
+        (selection.bookmarks, bookmarks_label(loc)),
+    ]
+    .into_iter()
+    .filter_map(|(active, name)| active.then_some(name))
+    .collect::<Vec<_>>()
+    .join(loc.pick("、", ", "));
+    match loc {
+        UiLocale::ZhHans => format!("再次点击将用备份中包含的项目覆盖当前的{names}。"),
+        UiLocale::En => format!("Click again to overwrite {names} where present in the backup."),
     }
-}
-
-pub(in crate::ui) const fn legacy_restore_title(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "仅还原 Iris 0.0.11 备份中的兼容项？",
-        "Restore compatible items from Iris 0.0.11?",
-    )
-}
-
-pub(in crate::ui) const fn legacy_restore_detail(loc: UiLocale, bookmarks: bool) -> &'static str {
-    if bookmarks {
-        loc.pick(
-            "旧版预设和工具栏布局已停用，将跳过这两项并保留现有自定义预设。备份中的设置、快捷键和书签会覆盖对应的当前配置。",
-            "Legacy presets and toolbar layouts are no longer supported. Iris will skip them and keep your custom presets. Settings, shortcuts, and bookmarks in the backup will replace their current values.",
-        )
-    } else {
-        loc.pick(
-            "旧版预设和工具栏布局已停用，将跳过这两项并保留现有自定义预设和书签。备份中的设置和快捷键会覆盖对应的当前配置。",
-            "Legacy presets and toolbar layouts are no longer supported. Iris will skip them and keep your custom presets and bookmarks. Settings and shortcuts in the backup will replace their current values.",
-        )
-    }
-}
-
-pub(in crate::ui) const fn legacy_restore_button(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "跳过旧预设与布局并还原",
-        "Skip Legacy Presets and Layouts and Restore",
-    )
 }
 
 pub(in crate::ui) const fn import_dialog_prompt(loc: UiLocale) -> &'static str {
@@ -89,13 +84,6 @@ pub(in crate::ui) const fn import_dialog_prompt(loc: UiLocale) -> &'static str {
 
 pub(in crate::ui) const fn exported_file_toast(loc: UiLocale) -> &'static str {
     loc.pick("已导出配置备份文件", "Configuration backup exported")
-}
-
-pub(in crate::ui) const fn copied_bundle_toast(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "已复制配置备份 JSON 到剪贴板",
-        "Backup JSON copied to clipboard",
-    )
 }
 
 pub(in crate::ui) const fn read_backup_file_failed(loc: UiLocale) -> &'static str {
@@ -164,7 +152,7 @@ pub(in crate::ui) fn backup_error_message(loc: UiLocale, err: &BackupError) -> S
             .pick("备份中的快捷键配置无效", "Invalid keymap section in backup")
             .to_owned(),
         BackupError::InvalidPresets(_) => loc
-            .pick("备份中的预设内容无效", "Invalid presets section in backup")
+            .pick("备份中的预设无效。取消勾选“自定义预设”可还原其他项目。", "Invalid presets in backup. Uncheck Custom presets to restore the remaining sections.")
             .to_owned(),
         BackupError::InvalidBookmarks(_) => loc
             .pick(
@@ -177,11 +165,11 @@ pub(in crate::ui) fn backup_error_message(loc: UiLocale, err: &BackupError) -> S
             match loc {
                 UiLocale::ZhHans => {
                     format!(
-                        "已中止还原。{names} 受写保护或在还原过程中发生了变化。请检查原件后重启 Iris。"
+                        "操作已中止。{names} 受保护或已更改。请保留原文件，取消勾选对应项目后重试。"
                     )
                 }
                 UiLocale::En => format!(
-                    "Restore stopped. Check {names} for write protection or changes made during the restore, then restart Iris."
+                    "{names} changed or is protected. Keep the original files and try again with those sections unchecked."
                 ),
             }
         }

@@ -108,12 +108,6 @@ pub fn max_sidebar_width(viewport_w: f32, floating: bool) -> f32 {
     }
 }
 
-/// Returns `true` when a window this wide shows the sidebar as an overlay drawer rather than
-/// docked beside the video (non-finite or `<= 0` widths stay docked).
-pub fn sidebar_floats_at(viewport_w: f32) -> bool {
-    viewport_w.is_finite() && viewport_w > 0.0 && viewport_w < MIN_DOCKED_SIDEBAR_WINDOW_W
-}
-
 /// Resolves the responsive sidebar presentation mode for `(viewport_w, viewport_h, fullscreen)`:
 /// - Narrow (`vp_w < 560`) or portrait (`vp_h > vp_w * 1.25`): [`SidebarLayoutMode::BottomDrawer`]
 /// - Fullscreen or medium-narrow (`560 <= vp_w < 824`): [`SidebarLayoutMode::SideDrawer`]
@@ -330,9 +324,9 @@ impl WorkbenchController {
         WorkbenchDomainChanges::layout()
     }
 
-    /// Resets all appearance fields (`theme_id`, `chrome_style`, `osd_anchor`, `always_on_top`,
-    /// `ui_size`, `ui_font`, `mono_font`) back to Graphite defaults, resets `active_preset`
-    /// to `"default"`, and persists `settings.conf`.
+    /// Resets all appearance fields (`theme_id`, `window_frame`, `dock_style`,
+    /// `fit_window_to_video`, `osd_anchor`, `always_on_top`, `ui_size`, `ui_font`, `mono_font`)
+    /// back to Graphite defaults, resets `active_preset` to `"default"`, and persists `settings.conf`.
     pub fn reset_appearance(&mut self) -> WorkbenchDomainChanges {
         self.finish_appearance_reset(None)
     }
@@ -477,19 +471,6 @@ impl WorkbenchController {
     pub fn commit_directory_width(&mut self) -> WorkbenchDomainChanges {
         self.save_settings();
         WorkbenchDomainChanges::layout()
-    }
-
-    pub fn toggle_docked_directory(&mut self) -> (bool, WorkbenchDomainChanges) {
-        self.settings.directory_open = !self.settings.directory_open;
-        self.save_settings();
-        (
-            self.settings.directory_open,
-            WorkbenchDomainChanges::layout(),
-        )
-    }
-
-    pub fn ensure_docked_directory_open(&mut self) -> Option<WorkbenchDomainChanges> {
-        self.set_docked_directory_open(true)
     }
 
     pub fn set_docked_directory_open(&mut self, open: bool) -> Option<WorkbenchDomainChanges> {

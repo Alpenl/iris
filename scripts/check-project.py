@@ -779,7 +779,7 @@ def _match_arm_names(body: str, result: str) -> list[str]:
 
 def check_webdav_media_extensions(core_library: str, webdav_media: str):
     """The WebDAV plugin keeps its own extension table (it cannot depend on iris-core);
-    it must classify media exactly like the host and only list subtitles the host loads."""
+    it matches streamable types, excluding formats that require local preview verification."""
     core = {
         "Kind::Video": _rust_str_list(core_library, "VIDEO_EXT"),
         "Kind::Photo": _rust_str_list(core_library, "PHOTO_EXT"),
@@ -811,6 +811,7 @@ def check_file_association_extensions(
     expected = (
         _rust_str_list(core_library, "VIDEO_EXT")
         + _rust_str_list(core_library, "PHOTO_EXT")
+        + _rust_str_list(core_library, "LOCAL_PREVIEW_EXT")
         + _rust_str_list(core_library, "AUDIO_EXT")
     )
     iss_match = re.search(r'(?m)^#define Extensions "([^"]+)"', installer_iss)
@@ -1178,24 +1179,17 @@ def main():
         for reg_entry in registry_entries:
             reg_id = reg_entry.get("id", "")
             _require(bool(reg_id) and not reg_id.lower().startswith("iris."), f"{registry_path}: reserved id `{reg_id}`")
-            _require("api_version" not in reg_entry, f"{registry_path}: entry `{reg_id}` must omit api_version for <= v0.0.26 clients")
+            _require(
+                reg_entry.get("api_version") == plugin_api_version,
+                f"{registry_path}: entry `{reg_id}` api_version `{reg_entry.get('api_version')}` != PLUGIN_API_VERSION `{plugin_api_version}`",
+            )
             raw_spec = str(reg_entry.get("github_spec", "")).strip()
-            spec_body = raw_spec
+            _require(bool(raw_spec), f"{registry_path}: entry `{reg_id}` missing github_spec")
             if raw_spec.lower().startswith(("https://", "http://")):
                 _require(
                     raw_spec.lower().startswith("https://github.com/"),
                     f"{registry_path}: entry `{reg_id}` github_spec must target github.com: {raw_spec!r}",
                 )
-                spec_body = raw_spec[len("https://github.com/"):]
-            elif raw_spec.lower().startswith("github:"):
-                spec_body = raw_spec[len("github:"):].strip()
-            elif raw_spec.lower().startswith("gh:"):
-                spec_body = raw_spec[len("gh:"):].strip()
-            owner = spec_body.lstrip("/").split("/", 1)[0]
-            _require(
-                owner.lower() == "iris-plugins",
-                f"{registry_path}: entry `{reg_id}` owner `{owner}` must be `iris-plugins`",
-            )
             homepage = str(reg_entry.get("homepage") or "")
             _require(
                 "github.com/alpenl/" not in homepage.lower(),

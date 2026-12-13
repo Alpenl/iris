@@ -9,7 +9,6 @@ use gpui::{
     ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Window, div,
     px,
 };
-use iris_api::DockMode;
 use iris_core::bookmarks::PinnedBookmark;
 use iris_core::catalog::QueueItem;
 use iris_core::library::{self, Kind};
@@ -25,9 +24,10 @@ use super::actions::{
 };
 use super::controls::playback_mode_icon;
 use super::kit::list_row::with_kb_focus_ring;
-use super::kit::modal::{menu_divider, menu_row};
+use super::kit::modal::{menu_divider, menu_panel, menu_row};
 use super::kit::{ellipsis_text, hstack};
 use super::nav::ListCursor;
+use super::photo_transfer::CopyPhoto;
 use super::state::{BuiltinDialog, PopoverKind};
 use super::strings::settings::media::on_eof_label;
 use super::views::model_listener;
@@ -70,6 +70,9 @@ enum ContextAction {
     ClearAbLoop,
     CycleAspect,
     Photo(&'static str),
+    CopyPhoto(CopyPhoto, u64),
+    ExportPhotos,
+    CancelPhotoExport,
     RotateCw,
     TakeScreenshot,
     ToggleInfo,
@@ -251,40 +254,27 @@ pub(super) fn render_context_menu(
         .inset_0()
         .on_mouse_down(
             MouseButton::Left,
-            model_listener(model, |this, _, _, cx| {
+            model_listener(model, |this, _, window, cx| {
                 this.dismiss_context_menu(cx);
+                this.reconcile_input_focus(window, cx);
                 cx.stop_propagation();
                 this.notify_ui(cx);
             }),
         )
         .on_mouse_down(
             MouseButton::Right,
-            model_listener(model, |this, _, _, cx| {
+            model_listener(model, |this, _, window, cx| {
                 this.dismiss_context_menu(cx);
+                this.reconcile_input_focus(window, cx);
                 cx.stop_propagation();
                 this.notify_ui(cx);
             }),
         )
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .child(
-            div()
-                .id("context-menu")
-                .absolute()
+            menu_panel("context-menu", menu_w, max_h, &m.overlays.menu_scroll, t)
                 .left(px(x))
                 .top(px(y))
-                .w(px(menu_w))
-                .max_h(px(max_h))
-                .overflow_y_scroll()
-                .track_scroll(&m.overlays.menu_scroll)
-                .p(px(4.))
-                .flex()
-                .flex_col()
-                .rounded(t.radius_md)
-                .bg(t.panel)
-                .border_1()
-                .border_color(t.line_strong)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .children(items),
         )
         .child(super::kit::list_row::scroll_indicator(
@@ -357,19 +347,15 @@ fn build_context_entries(
                 ));
             }
         }
-        // Escape guardrails: Preset escape (when a non-default preset or non-standard shell is
-        // active), Settings & ResetAppearance are ALWAYS pinned at the bottom of viewport menu;
-        // on Windows when titlebar is hidden, also expose window controls & Quit as escape entries.
+        // Keep the settings and recovery actions accessible even with a custom theme.
+        // Frameless Windows also offers system actions while the header is out of view.
         let loc = m.ui_locale();
-        let pres = m.shell_presentation();
-        let non_standard_shell = pres.windowed_titlebar_hidden
-            || pres.overlay_titlebar_enabled
-            || m.effective_shell_config().dock == DockMode::Hidden;
+        let frameless = m.settings().window_frame == WindowFrame::Frameless;
         entries.push(ContextEntry::Divider);
         entries.extend(viewport_preset_escape_entries(
             loc,
             &m.settings().active_preset,
-            non_standard_shell,
+            frameless,
         ));
         entries.push(ContextEntry::item(
             "cm-vp-settings",
@@ -384,10 +370,10 @@ fn build_context_entries(
             Some(Icon::Sliders),
             super::strings::chrome::reset_appearance_label(loc),
             m.key_hint("reset_appearance"),
-            non_standard_shell,
+            frameless,
             ContextAction::ResetAppearance,
         ));
-        if !platform::IS_MACOS && pres.windowed_titlebar_hidden {
+        if !platform::IS_MACOS && frameless && !m.is_fullscreen() {
             entries.push(ContextEntry::Divider);
             entries.push(ContextEntry::item(
                 "cm-vp-minimize",
@@ -430,7 +416,7 @@ fn build_context_entries(
 fn viewport_preset_escape_entries(
     loc: UiLocale,
     active_preset: &str,
-    non_standard_shell: bool,
+    frameless: bool,
 ) -> Vec<ContextEntry> {
     let mut out = Vec::new();
     let non_default = active_preset != "default";
@@ -444,7 +430,7 @@ fn viewport_preset_escape_entries(
             ContextAction::ReturnDefaultPreset,
         ));
     }
-    if non_default || non_standard_shell {
+    if non_default || frameless {
         out.push(ContextEntry::item(
             "cm-vp-switch-preset",
             Some(Icon::Layers),
@@ -590,7 +576,70 @@ fn viewport_context_entries(
         out.push(ContextEntry::Divider);
     }
 
+    if m.can_copy_photo() {
+        for (id, icon, label, action) in [
+            (
+                "cm-vp-copy-image",
+                Icon::Photo,
+                loc.pick("复制图片", "Copy Image"),
+                CopyPhoto::Image,
+            ),
+            (
+                "cm-vp-copy-file",
+                Icon::Layers,
+                loc.pick("复制文件", "Copy File"),
+                CopyPhoto::File,
+            ),
+        ] {
+            if matches!(action, CopyPhoto::Image) && !m.can_copy_photo_pixels() {
+                continue;
+            }
+            out.push(ContextEntry::item(
+                id,
+                Some(icon),
+                label,
+                None,
+                false,
+                ContextAction::CopyPhoto(action, m.playback().load_generation()),
+            ));
+        }
+    }
+    if m.photo_transfer.exporting() {
+        out.push(ContextEntry::item(
+            "cm-vp-cancel-export",
+            Some(Icon::Close),
+            loc.pick("取消复制照片", "Cancel Photo Export"),
+            None,
+            false,
+            ContextAction::CancelPhotoExport,
+        ));
+    } else if (kind == Some(Kind::Photo) || m.gallery_open()) && m.can_export_photos() {
+        out.push(ContextEntry::item(
+            "cm-vp-export-photos",
+            Some(Icon::Folder),
+            loc.pick("复制筛选结果到文件夹…", "Copy Filtered Photos to Folder…"),
+            None,
+            false,
+            ContextAction::ExportPhotos,
+        ));
+    }
+
     if kind == Some(Kind::Photo) && !session.is_failed() {
+        if m.photo_animated() {
+            let paused = m.photo_animation_paused();
+            out.push(ContextEntry::item(
+                "cm-vp-animation",
+                Some(if paused { Icon::Play } else { Icon::Pause }),
+                if paused {
+                    loc.pick("播放动图", "Play Animation")
+                } else {
+                    loc.pick("暂停动图", "Pause Animation")
+                },
+                m.key_hint("toggle_pause"),
+                false,
+                ContextAction::TogglePause,
+            ));
+        }
         let playing = m.catalog_ui.slideshow.is_active();
         out.extend(photo_context_entries(
             loc,
@@ -627,7 +676,12 @@ fn viewport_context_entries(
             ContextAction::RotateCw,
         ));
     }
-    if matches!(kind, Some(Kind::Video | Kind::Photo)) && session.native_photo_rotation().is_none()
+    if kind == Some(Kind::Video)
+        || (kind == Some(Kind::Photo)
+            && !m.photo_animated()
+            && !m.photos.comparing()
+            && !m.photo_open_failed()
+            && (session.native_photo_rotation().is_none() || m.can_copy_photo_pixels()))
     {
         out.push(ContextEntry::item(
             "cm-vp-shot",
@@ -718,11 +772,7 @@ fn viewport_context_entries(
     out.push(ContextEntry::item(
         "cm-vp-frameless",
         Some(Icon::Frameless),
-        if frameless {
-            loc.pick("恢复标准窗口", "Standard Window")
-        } else {
-            loc.pick("无边框窗口", "Frameless Window")
-        },
+        super::strings::chrome::frame_toggle_label(loc, frameless),
         m.key_hint("toggle_window_frame"),
         frameless,
         ContextAction::ToggleWindowFrame,
@@ -1072,6 +1122,36 @@ fn media_context_entries(
 }
 
 impl WindowShell {
+    /// Read the action that Enter would trigger. Only fixed labels are
+    /// observable; the probe never returns the selected path or menu text.
+    #[cfg(feature = "devtools")]
+    pub(super) fn focused_transfer_action(&self, window: &Window, cx: &App) -> &'static str {
+        let Some(menu) = &self.overlays.context_menu else {
+            return "closed";
+        };
+        let Some(index) = self.overlays.context_menu_index else {
+            return "none";
+        };
+        let entries = build_context_entries(
+            self,
+            &menu.target,
+            cx.can_select_mixed_files_and_dirs(),
+            platform::is_window_maximized(window),
+            window.scale_factor() as f64,
+        );
+        let Some(ContextEntry::Item { action, .. }) = entries.get(index) else {
+            return "none";
+        };
+        match action {
+            ContextAction::CopyPhoto(CopyPhoto::Image, _) => "image",
+            ContextAction::CopyPhoto(CopyPhoto::File, _) => "file",
+            ContextAction::ExportPhotos => "export",
+            ContextAction::CancelPhotoExport => "cancel",
+            ContextAction::TakeScreenshot => "screenshot",
+            _ => "other",
+        }
+    }
+
     fn dismiss_context_menu(&mut self, cx: &mut Context<Self>) {
         self.overlays.context_menu = None;
         self.overlays.context_menu_index = None;
@@ -1176,6 +1256,20 @@ impl WindowShell {
                     self.dispatch_action_id(id, w, cx);
                 }
             }
+            ContextAction::CopyPhoto(kind, generation) => {
+                self.notify_ui(cx);
+                if generation == self.playback().load_generation() {
+                    self.copy_photo(kind, w, cx);
+                }
+            }
+            ContextAction::ExportPhotos => {
+                self.notify_ui(cx);
+                self.export_filtered_photos(cx);
+            }
+            ContextAction::CancelPhotoExport => {
+                self.photo_transfer.cancel_export();
+                self.notify_ui(cx);
+            }
             ContextAction::RotateCw => {
                 self.notify_ui(cx);
                 self.rotate_cw(&RotateCw, w, cx);
@@ -1278,8 +1372,6 @@ impl WindowShell {
                 self.open_command_palette(&OpenCommandPalette, w, cx);
             }
             ContextAction::ToggleDirectory => {
-                self.catalog_ui.hovered_queue_row = None;
-                self.catalog_ui.hovered_recent_row = None;
                 self.toggle_directory_with_kb(false, w, cx);
             }
             ContextAction::ToggleSidebarRowDensity => {
@@ -1428,7 +1520,6 @@ impl WindowShell {
                 let loc = self.ui_locale();
                 if in_queue {
                     self.app.remove_queue_uri(&uri);
-                    self.catalog_ui.hovered_queue_row = None;
                     self.show_queue_update(loc.pick("已从播放队列移除", "Removed from queue"), cx);
                 } else {
                     self.app.push_queue_item(QueueItem::new(uri, title, kind));
@@ -1467,6 +1558,7 @@ impl WindowShell {
                 self.show_toast(loc.pick("已复制到剪贴板", "Copied to clipboard"), cx);
             }
         }
+        self.reconcile_input_focus(w, cx);
     }
 }
 
@@ -1537,13 +1629,13 @@ mod tests {
     }
 
     #[test]
-    fn viewport_preset_escape_entries_cover_non_default_presets_and_non_standard_shells() {
+    fn viewport_preset_escape_entries_cover_non_default_presets_and_frameless() {
         assert!(viewport_preset_escape_entries(UiLocale::ZhHans, "default", false).is_empty());
 
-        let minimal_default = viewport_preset_escape_entries(UiLocale::En, "default", true);
-        assert_eq!(minimal_default.len(), 1);
+        let frameless_default = viewport_preset_escape_entries(UiLocale::En, "default", true);
+        assert_eq!(frameless_default.len(), 1);
         assert!(matches!(
-            &minimal_default[0],
+            &frameless_default[0],
             ContextEntry::Item {
                 id,
                 label,

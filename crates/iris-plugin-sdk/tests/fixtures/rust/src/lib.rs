@@ -1,5 +1,5 @@
 use iris_plugin_sdk::{
-    api::v2::{ErrorCode, GuestError, HostCommand, Id, Reply, task::Task},
+    api::v2::{ErrorCode, HostCommand, Id, task::Task},
     guest,
     serde_json::{self, Value},
 };
@@ -31,18 +31,6 @@ fn reply(request: Id, offset: u64, len: usize, key: u8) -> Result<(), ErrorCode>
     Ok(())
 }
 
-fn event(value: Value) -> Reply<HostCommand> {
-    let result = handle(value);
-    match result {
-        Ok(ok) => Reply::Ok { ok },
-        Err(code) => Reply::Error {
-            error: GuestError {
-                code: code as i32,
-                message: "invalid input".into(),
-            },
-        },
-    }
-}
 fn handle(value: Value) -> Result<Vec<HostCommand>, ErrorCode> {
     if value["event"] == "window" {
         return handle(value["body"].clone());
@@ -169,4 +157,4 @@ fn handle(value: Value) -> Result<Vec<HostCommand>, ErrorCode> {
     }
     Ok(out)
 }
-iris_plugin_sdk::export_plugin!(event);
+iris_plugin_sdk::export_typed_plugin!(handle);

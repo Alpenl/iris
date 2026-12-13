@@ -6,15 +6,12 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    ParentElement, Rgba, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled,
     Window, div, prelude::FluentBuilder, px,
 };
 
 use super::super::WindowShell;
-use super::{
-    ButtonSize, ButtonVariant, bordered_button, button, button_disabled, ellipsis_text, icon,
-    icon_button, panel_header, tip,
-};
+use super::{Button, ButtonSize, ButtonVariant, ellipsis_text, icon, panel_header, tip_in};
 use crate::assets::Icon;
 use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
 
@@ -23,8 +20,9 @@ pub(in crate::ui) type ModalCallback<V> = Rc<dyn Fn(&mut V, &mut Window, &mut Co
 pub(in crate::ui) struct ModalFooterSpec<V> {
     pub(in crate::ui) cancel_label: SharedString,
     pub(in crate::ui) submit_label: SharedString,
-    pub(in crate::ui) submit_disabled: bool,
+    pub(in crate::ui) submit_busy: bool,
     pub(in crate::ui) submit_danger: bool,
+    pub(in crate::ui) secondary_buttons: Vec<AnyElement>,
     pub(in crate::ui) on_submit: ModalCallback<V>,
 }
 
@@ -33,6 +31,7 @@ pub(in crate::ui) struct ModalShellSpec<V> {
     pub(in crate::ui) title: SharedString,
     pub(in crate::ui) header_hint: Option<SharedString>,
     pub(in crate::ui) error: Option<SharedString>,
+    pub(in crate::ui) status: Option<(SharedString, Option<Rgba>)>,
     pub(in crate::ui) width: f32,
     pub(in crate::ui) fixed_height: Option<f32>,
     pub(in crate::ui) max_height: f32,
@@ -65,6 +64,7 @@ impl<V> ModalShellSpec<V> {
             title: title.into(),
             header_hint: None,
             error: None,
+            status: None,
             width,
             fixed_height: None,
             max_height,
@@ -79,8 +79,9 @@ impl<V> ModalShellSpec<V> {
             footer: Some(ModalFooterSpec {
                 cancel_label: cancel_label.into(),
                 submit_label: submit_label.into(),
-                submit_disabled: false,
+                submit_busy: false,
                 submit_danger: false,
+                secondary_buttons: Vec::new(),
                 on_submit,
             }),
         }
@@ -91,9 +92,24 @@ impl<V> ModalShellSpec<V> {
         self
     }
 
-    pub(in crate::ui) fn with_submit_disabled(mut self, disabled: bool) -> Self {
+    pub(in crate::ui) fn with_status(
+        mut self,
+        status: Option<(SharedString, Option<Rgba>)>,
+    ) -> Self {
+        self.status = status;
+        self
+    }
+
+    pub(in crate::ui) fn with_secondary_buttons(mut self, buttons: Vec<AnyElement>) -> Self {
         if let Some(footer) = &mut self.footer {
-            footer.submit_disabled = disabled;
+            footer.secondary_buttons = buttons;
+        }
+        self
+    }
+
+    pub(in crate::ui) fn with_submit_busy(mut self, busy: bool) -> Self {
+        if let Some(footer) = &mut self.footer {
+            footer.submit_busy = busy;
         }
         self
     }
@@ -140,15 +156,15 @@ pub(in crate::ui) fn modal_shell(
     );
 
     let weak_x = weak.clone();
-    let close_btn = icon_button((spec.id_prefix, 2usize), Icon::Close, false, t)
-        .tooltip(|w, cx| {
-            let label = ActiveLocale::of(cx).pick("关闭", "Close");
-            tip(label, Some("Esc".into()))(w, cx)
-        })
+    let close_btn = Button::icon((spec.id_prefix, 2usize), Icon::Close, t)
+        .tooltip(tip_in(
+            t,
+            ActiveLocale::of(cx).pick("关闭", "Close"),
+            Some("Esc".into()),
+        ))
         .on_click(move |_, w, cx| {
             let _ = weak_x.update(cx, |this, cx| cancel_x(this, w, cx));
-        })
-        .into_any_element();
+        });
     let header = panel_header(spec.title, spec.header_hint, Some(close_btn), t, cx);
 
     let error_banner = spec.error.filter(|msg| !msg.trim().is_empty()).map(|msg| {
@@ -174,6 +190,26 @@ pub(in crate::ui) fn modal_shell(
             )
     });
 
+    let status_banner = if error_banner.is_none() {
+        spec.status
+            .filter(|(msg, _)| !msg.trim().is_empty())
+            .map(|(msg, color)| {
+                div()
+                    .w_full()
+                    .flex_none()
+                    .px(px(14.))
+                    .py(px(6.))
+                    .bg(t.window_bg)
+                    .border_t_1()
+                    .border_color(t.line)
+                    .text_size(t.text_xs)
+                    .text_color(color.unwrap_or(t.text_dim))
+                    .child(msg)
+            })
+    } else {
+        None
+    };
+
     let footer = spec.footer.map(|f| {
         let submit_btn = f.on_submit;
         let weak_sub = weak.clone();
@@ -183,26 +219,17 @@ pub(in crate::ui) fn modal_shell(
         } else {
             ButtonVariant::Primary
         };
-        let submit_el = if f.submit_disabled {
-            button_disabled(
-                (spec.id_prefix, 5usize),
-                f.submit_label,
-                submit_variant,
-                ButtonSize::Md,
-                t,
-            )
-        } else {
-            button(
-                (spec.id_prefix, 5usize),
-                f.submit_label,
-                submit_variant,
-                ButtonSize::Md,
-                t,
-            )
-            .on_click(move |_, w, cx| {
-                let _ = weak_sub.update(cx, |this, cx| submit_btn(this, w, cx));
-            })
-        };
+        let submit_el = Button::text(
+            (spec.id_prefix, 5usize),
+            f.submit_label.clone(),
+            submit_variant,
+            ButtonSize::Md,
+            t,
+        )
+        .busy_with_tip(f.submit_busy, f.submit_label)
+        .on_click(move |_, w, cx| {
+            let _ = weak_sub.update(cx, |this, cx| submit_btn(this, w, cx));
+        });
         div()
             .w_full()
             .min_h(px(44.))
@@ -210,18 +237,25 @@ pub(in crate::ui) fn modal_shell(
             .flex_none()
             .px(px(14.))
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_end()
             .gap(px(8.))
             .bg(t.window_bg)
             .border_t_1()
             .border_color(t.line)
+            .children(f.secondary_buttons)
             .child(
-                bordered_button((spec.id_prefix, 4usize), f.cancel_label, false, t).on_click(
-                    move |_, w, cx| {
-                        let _ = weak_can.update(cx, |this, cx| cancel_btn(this, w, cx));
-                    },
-                ),
+                Button::text(
+                    (spec.id_prefix, 4usize),
+                    f.cancel_label,
+                    ButtonVariant::Secondary,
+                    ButtonSize::Md,
+                    t,
+                )
+                .on_click(move |_, w, cx| {
+                    let _ = weak_can.update(cx, |this, cx| cancel_btn(this, w, cx));
+                }),
             )
             .child(submit_el)
     });
@@ -332,9 +366,38 @@ pub(in crate::ui) fn modal_shell(
                 .child(header)
                 .child(body_wrap)
                 .children(error_banner)
+                .children(status_banner)
                 .children(footer),
         )
         .into_any_element()
+}
+
+/// Both the app and context menus consume clicks inside the scrollable panel.
+/// Only their outer scrims dismiss a menu.
+pub(in crate::ui) fn menu_panel(
+    id: &'static str,
+    width: f32,
+    max_height: f32,
+    scroll: &ScrollHandle,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .occlude()
+        .absolute()
+        .w(px(width))
+        .max_h(px(max_height))
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        .p(px(4.))
+        .flex()
+        .flex_col()
+        .rounded(t.radius_md)
+        .bg(t.panel)
+        .border_1()
+        .border_color(t.line_strong)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
 }
 
 pub(in crate::ui) fn menu_row(

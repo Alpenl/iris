@@ -6,8 +6,8 @@ use std::rc::Rc;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Div, ElementId, Entity, FontWeight,
     InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Rgba, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, Window, canvas, div, fill, point,
-    prelude::FluentBuilder, px, relative, rgb, size,
+    Stateful, Styled, Window, canvas, div, fill, point, prelude::FluentBuilder, px, relative, rgb,
+    size,
 };
 use iris_api::{RemoteResource, Widget};
 use iris_core::locale::UiLocale;
@@ -15,7 +15,7 @@ use iris_core::locale::UiLocale;
 use super::super::WindowShell;
 use super::super::kit::form::chip_button;
 use super::super::kit::text_field::FormEnterCallback;
-use super::super::kit::{ellipsis_text, hbetween, hstack, surface_card, tip, vstack};
+use super::super::kit::{Button, ellipsis_text, hbetween, hstack, surface_card, tip_in, vstack};
 use super::super::views::model_listener;
 use super::overlay::resolve_overlay_color;
 use super::plugin_icon_svg;
@@ -154,8 +154,18 @@ fn dispatch_widget_value(
     let (pid, id, action_id, modal_key) = target;
     let explicit_act = action_id.filter(|a| !a.is_empty());
     if let Some(mk) = modal_key {
-        this.app.clear_plugin_modal_error();
+        if !this.plugins().active_modal().is_some_and(|(owner, modal)| {
+            owner == pid && mk == format!("modal:{pid}:{}:{id}", modal.id)
+        }) || this
+            .text_inputs
+            .form_fields
+            .get(mk)
+            .is_none_or(|field| field.text() == next_val)
+        {
+            return;
+        }
         this.set_form_value(mk, next_val.clone());
+        this.plugin_modal_draft_changed();
         this.reconcile_input_focus(w, cx);
         if let Some(act) = explicit_act {
             this.invoke_plugin_widget_action(pid, act, Some(next_val), w, cx);
@@ -182,7 +192,8 @@ fn icon_pill_button(
     height: Pixels,
     rest_bg: Rgba,
     t: ThemeTokens,
-) -> Stateful<Div> {
+    loc: UiLocale,
+) -> Button {
     let PillButtonStyle {
         icon_path,
         accent: hi,
@@ -193,31 +204,43 @@ fn icon_pill_button(
     let border_col = color.unwrap_or(if hi { t.accent } else { t.line_strong });
     let text_col = color.unwrap_or(if hi { t.text } else { t.text_muted });
     let icon_col = color.unwrap_or(if hi { t.accent } else { t.text_dim });
-    hstack(6.)
-        .id(id)
-        .h(height)
-        .max_w_full()
-        .min_w(px(0.))
-        .px(px(9.))
-        .rounded(t.radius_md)
-        .border_1()
-        .border_color(border_col)
-        .bg(if hi { t.selected } else { rest_bg })
-        .text_size(t.text_sm)
-        .text_color(text_col)
-        .when(disabled, |d| d.opacity(0.45).cursor_default())
-        .when(!disabled, |d| {
-            d.cursor_pointer()
-                .hover(|s| s.bg(t.hover).text_color(t.text))
+    let tooltip = tooltip.filter(|s| !s.trim().is_empty()).or_else(|| {
+        disabled.then(|| {
+            loc.pick("插件已停用此操作", "This action is disabled by the plugin")
+                .to_owned()
         })
-        .when_some(tooltip.filter(|s| !s.is_empty()), |d, tip_str| {
-            d.tooltip(tip(tip_str, None))
-        })
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .when_some(icon_path, |d, path| {
-            d.child(plugin_icon_svg(path, t.icon_sm, icon_col))
-        })
-        .child(ellipsis_text(label))
+    });
+    Button::surface(
+        id,
+        Some(
+            gpui::StyleRefinement::default()
+                .bg(t.hover)
+                .text_color(t.text),
+        ),
+        None,
+        t,
+    )
+    .selected(hi)
+    .disabled(disabled)
+    .flex()
+    .items_center()
+    .gap(px(6.))
+    .h(height)
+    .max_w_full()
+    .min_w(px(0.))
+    .px(px(9.))
+    .rounded(t.radius_md)
+    .border_1()
+    .border_color(border_col)
+    .bg(rest_bg)
+    .text_size(t.text_sm)
+    .text_color(text_col)
+    .when_some(tooltip, |d, tip_str| d.tooltip(tip_in(t, tip_str, None)))
+    .stop_mouse_down(MouseButton::Left)
+    .when_some(icon_path, |d, path| {
+        d.child(plugin_icon_svg(path, t.icon_sm, icon_col))
+    })
+    .child(ellipsis_text(label))
 }
 
 /// ISO/IEC 18004 requires at least 4 modules of pure-white quiet zone on every side.
@@ -518,6 +541,7 @@ pub(super) fn render_widget_node(
             color,
             size,
             bold,
+            ..
         } => {
             let col = color
                 .as_ref()
@@ -658,13 +682,11 @@ pub(super) fn render_widget_node(
                 t.control_h_md,
                 ctx.rest_bg,
                 t,
+                loc,
             )
-            .when(!disabled, |d| {
-                d.on_click(model_listener(model, move |this, _, w, cx| {
-                    this.invoke_plugin_action(&pid_owned, &action_id, w, cx);
-                }))
-            })
-            .into_any_element()
+            .on_click(model_listener(model, move |this, _, w, cx| {
+                this.invoke_plugin_action(&pid_owned, &action_id, w, cx);
+            }))
         }
 
         Widget::ButtonGroup { buttons } => div()
@@ -693,12 +715,11 @@ pub(super) fn render_widget_node(
                     t.control_h_sm,
                     ctx.rest_bg,
                     t,
+                    loc,
                 )
-                .when(!disabled, |d| {
-                    d.on_click(model_listener(model, move |this, _, w, cx| {
-                        this.invoke_plugin_action(&pid_b, &act, w, cx);
-                    }))
-                })
+                .on_click(model_listener(model, move |this, _, w, cx| {
+                    this.invoke_plugin_action(&pid_b, &act, w, cx);
+                }))
             }))
             .into_any_element(),
 
@@ -709,6 +730,7 @@ pub(super) fn render_widget_node(
             placeholder,
             secret,
             action_id,
+            ..
         } => {
             let spec = controls::InputSpec {
                 id,
@@ -734,6 +756,7 @@ pub(super) fn render_widget_node(
             label,
             checked,
             action_id,
+            ..
         } => ctx.toggle(id, label, checked, action_id),
 
         Widget::Select {
@@ -742,6 +765,7 @@ pub(super) fn render_widget_node(
             selected,
             options,
             action_id,
+            ..
         } => ctx.select(id, label, selected, options, action_id),
 
         Widget::ListItem {
@@ -822,9 +846,10 @@ pub(super) fn render_widget_node(
             children,
             gap,
             wrap,
+            ..
         } => layout::render_row(&ctx, surface, depth, children, gap, wrap, missing_thumbs),
 
-        Widget::Column { children, gap } => {
+        Widget::Column { children, gap, .. } => {
             layout::render_column(&ctx, surface, depth, children, gap, missing_thumbs)
         }
 
@@ -834,6 +859,7 @@ pub(super) fn render_widget_node(
             bg,
             border,
             accent,
+            ..
         } => layout::render_card(
             &ctx,
             surface,

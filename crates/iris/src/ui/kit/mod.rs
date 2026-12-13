@@ -1,6 +1,8 @@
 //! Shared GPUI component kit: icons, buttons, badges, cards, headers, tab strips,
 //! separators, tooltips, text inputs, form controls, virtualized list rows, and modal shells.
 
+mod button;
+pub(super) mod copy;
 mod ellipsis;
 pub(super) mod form;
 pub(super) mod list_row;
@@ -8,34 +10,19 @@ pub(super) mod modal;
 pub(super) mod text_buffer;
 pub(super) mod text_field;
 
+pub(in crate::ui) use button::{
+    Button, ButtonSize, ButtonVariant, bordered_button, icon_on_ghost, text_button,
+};
 pub(in crate::ui) use ellipsis::{ellipsis_text, ellipsis_text_lines};
 
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, Context, Div, ElementId, FontWeight,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Render, Rgba, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, Svg, Window, div, prelude::FluentBuilder, px,
-    svg,
+    InteractiveElement, IntoElement, ParentElement, Render, Rgba, SharedString, Stateful, Styled,
+    Svg, Window, div, prelude::FluentBuilder, px, svg,
 };
 
 use crate::assets::Icon;
 use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
-
-/// Group name registered by every ghost button so its icon brightens on hover.
-const GHOST: &str = "ghost";
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::ui) enum ButtonVariant {
-    Primary,
-    Secondary,
-    Danger,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::ui) enum ButtonSize {
-    Xs,
-    Sm,
-    Md,
-}
 
 #[derive(Clone, Copy)]
 pub(in crate::ui) enum IconSize {
@@ -62,266 +49,6 @@ pub(super) fn icon_px(glyph: Icon, size: gpui::Pixels, color: Rgba) -> Svg {
         .size(size)
         .flex_none()
         .text_color(color)
-}
-
-/// Borderless square/pill button at rest; filled on hover or when `on` is active.
-pub(super) fn ghost(id: impl Into<ElementId>, on: bool, t: ThemeTokens) -> Stateful<Div> {
-    div()
-        .id(id)
-        .group(GHOST)
-        .h(t.control_h_md)
-        .min_w(t.control_h_md)
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(t.radius_sm)
-        .cursor_pointer()
-        .when(on, |d| d.bg(t.selected).text_color(t.text))
-        .when(!on, |d| {
-            d.text_color(t.text_dim)
-                .hover(|s| s.bg(t.hover).text_color(t.text))
-        })
-        .active(|s| s.bg(t.selected))
-}
-
-/// Icon inside a [`ghost`] button that brightens to `t.text` on hover.
-pub(super) fn icon_on_ghost(glyph: Icon, color: Rgba, t: ThemeTokens) -> Svg {
-    icon(glyph, IconSize::Md, color, t).group_hover(GHOST, move |s| s.text_color(t.text))
-}
-
-/// Square ghost button holding a single 16px icon.
-pub(super) fn icon_button(
-    id: impl Into<ElementId>,
-    glyph: Icon,
-    on: bool,
-    t: ThemeTokens,
-) -> Stateful<Div> {
-    ghost(id, on, t).child(icon_on_ghost(
-        glyph,
-        if on { t.text } else { t.text_dim },
-        t,
-    ))
-}
-
-/// Compact `control_h_sm` square ghost button holding a 14px icon for dense secondary toolbars.
-pub(in crate::ui) fn compact_icon_button(
-    id: impl Into<ElementId>,
-    glyph: Icon,
-    on: bool,
-    accent_when_on: bool,
-    t: ThemeTokens,
-) -> Stateful<Div> {
-    let fg = if on && accent_when_on {
-        t.accent
-    } else if on {
-        t.text
-    } else {
-        t.text_dim
-    };
-    div()
-        .id(id)
-        .group(GHOST)
-        .h(t.control_h_sm)
-        .min_w(t.control_h_sm)
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(t.radius_sm)
-        .cursor_pointer()
-        .when(on, |d| d.bg(t.selected).text_color(fg))
-        .when(!on, |d| {
-            d.text_color(t.text_dim)
-                .hover(|s| s.bg(t.hover).text_color(t.text))
-        })
-        .active(|s| s.bg(t.selected))
-        .child(
-            icon(glyph, IconSize::Sm, fg, t).group_hover(GHOST, move |s| {
-                s.text_color(if on && accent_when_on {
-                    t.accent
-                } else {
-                    t.text
-                })
-            }),
-        )
-}
-
-/// Non-interactive muted `control_h_sm` icon button for dense toolbars when a modal blocks actions.
-pub(in crate::ui) fn compact_icon_button_disabled(
-    id: impl Into<ElementId>,
-    glyph: Icon,
-    on: bool,
-    accent_when_on: bool,
-    t: ThemeTokens,
-) -> Stateful<Div> {
-    let fg = if on && accent_when_on {
-        t.accent
-    } else {
-        t.text_dim
-    };
-    div()
-        .id(id)
-        .h(t.control_h_sm)
-        .min_w(t.control_h_sm)
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(t.radius_sm)
-        .opacity(0.45)
-        .cursor_default()
-        .when(on, |d| d.bg(t.selected))
-        .child(icon(glyph, IconSize::Sm, fg, t))
-}
-
-/// Non-interactive muted icon button for boundary/disabled toolbar states.
-pub(super) fn icon_button_disabled(
-    id: impl Into<ElementId>,
-    glyph: Icon,
-    on: bool,
-    t: ThemeTokens,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .h(t.control_h_md)
-        .min_w(t.control_h_md)
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(t.radius_sm)
-        .opacity(0.45)
-        .cursor_default()
-        .when(on, |d| d.bg(t.selected))
-        .child(icon(glyph, IconSize::Md, t.text_dim, t))
-}
-
-/// Ghost button labelled in monospace (`1:1`, `1.00×`).
-pub(super) fn text_button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    t: ThemeTokens,
-    cx: &App,
-) -> Stateful<Div> {
-    ghost(id, false, t)
-        .px(px(6.))
-        .font_family(ThemeFonts::of(cx).mono)
-        .text_size(t.text_sm)
-        .whitespace_nowrap()
-        .child(label.into())
-}
-
-/// Shared geometry, surface styling, and click isolation for [`button`] and [`button_disabled`].
-/// Intentionally omits cursor and `.hover()` / `.active()` styles.
-fn button_base(
-    id: impl Into<ElementId>,
-    variant: ButtonVariant,
-    size: ButtonSize,
-    t: ThemeTokens,
-) -> Stateful<Div> {
-    let (h, pad_x, text_sz) = match size {
-        ButtonSize::Xs => (
-            px((f32::from(t.control_h_sm) - 2.).max(20.)),
-            px(7.),
-            t.text_xs,
-        ),
-        ButtonSize::Sm => (t.control_h_sm, px(SPACE_SM), t.text_sm),
-        ButtonSize::Md => (t.control_h_md, px(SPACE_MD), t.text_md),
-    };
-    let radius = match size {
-        ButtonSize::Xs | ButtonSize::Sm => t.radius_sm,
-        ButtonSize::Md => t.radius_md,
-    };
-    let base = div()
-        .id(id)
-        .h(h)
-        .px(pad_x)
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(6.))
-        .rounded(radius)
-        .text_size(text_sz)
-        .whitespace_nowrap()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-    match variant {
-        ButtonVariant::Primary => base
-            .border_1()
-            .bg(t.accent)
-            .border_color(t.accent)
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(t.accent_text),
-        ButtonVariant::Secondary => base
-            .border_1()
-            .bg(t.panel)
-            .border_color(t.line_strong)
-            .text_color(t.text_muted),
-        ButtonVariant::Danger => base
-            .border_1()
-            .bg(t.window_bg)
-            .border_color(t.danger)
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(t.danger),
-    }
-}
-
-/// Unified action button with 3 semantic variants and 3 scale-aware sizes.
-pub(in crate::ui) fn button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    variant: ButtonVariant,
-    size: ButtonSize,
-    t: ThemeTokens,
-) -> Stateful<Div> {
-    let base = button_base(id, variant, size, t).cursor_pointer();
-    let styled = match variant {
-        ButtonVariant::Primary => base.hover(|s| s.opacity(0.9)),
-        ButtonVariant::Secondary => base
-            .hover(|s| s.bg(t.hover).text_color(t.text))
-            .active(|s| s.bg(t.selected)),
-        ButtonVariant::Danger => base.hover(|s| s.bg(t.danger).text_color(t.window_bg)),
-    };
-    styled.child(label.into())
-}
-
-/// Non-interactive muted action button for disabled/busy states.
-///
-/// Omits `.hover()` and `.active()` completely (matching [`icon_button_disabled`]) so
-/// disabled buttons show no hover/active feedback and cannot trigger GPUI's debug assert
-/// on duplicate hover handlers.
-pub(in crate::ui) fn button_disabled(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    variant: ButtonVariant,
-    size: ButtonSize,
-    t: ThemeTokens,
-) -> Stateful<Div> {
-    button_base(id, variant, size, t)
-        .opacity(0.45)
-        .cursor_default()
-        .child(label.into())
-}
-
-/// Framed medium action button (`primary = true` fills with `t.accent`).
-pub(super) fn bordered_button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    primary: bool,
-    t: ThemeTokens,
-) -> Stateful<Div> {
-    button(
-        id,
-        label,
-        if primary {
-            ButtonVariant::Primary
-        } else {
-            ButtonVariant::Secondary
-        },
-        ButtonSize::Md,
-        t,
-    )
 }
 
 /// Signature Direction C panel/modal header with 6px accent marker, truncated title,
@@ -476,13 +203,14 @@ pub(super) fn hbetween(gap: f32) -> Div {
 }
 
 struct Tip {
+    theme: Option<ThemeTokens>,
     label: SharedString,
     key: Option<SharedString>,
 }
 
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = ThemeTokens::of(cx);
+        let t = self.theme.unwrap_or_else(|| ThemeTokens::of(cx));
         let fonts = ThemeFonts::of(cx);
         div().pt(px(SPACE_SM)).px(px(SPACE_SM)).pb(px(28.)).child(
             div()
@@ -517,50 +245,30 @@ pub(super) fn tip(
     label: impl Into<SharedString>,
     key_hint: Option<SharedString>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    let label = label.into();
+    build_tip(|| None, label.into(), key_hint)
+}
+
+/// A surface with its own theme must keep its hints in the same palette and scale.
+pub(super) fn tip_in(
+    t: ThemeTokens,
+    label: impl Into<SharedString>,
+    key_hint: Option<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    build_tip(move || Some(t), label.into(), key_hint)
+}
+
+// A zero-capture provider keeps the full theme out of global tooltip closures.
+fn build_tip(
+    theme: impl Fn() -> Option<ThemeTokens> + 'static,
+    label: SharedString,
+    key_hint: Option<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |_, cx| {
         cx.new(|_| Tip {
+            theme: theme(),
             label: label.clone(),
             key: key_hint.clone(),
         })
         .into()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use gpui::{CursorStyle, InteractiveElement, Styled};
-
-    use super::{ButtonSize, ButtonVariant, button, button_disabled};
-    use crate::theme::ThemeTokens;
-
-    #[test]
-    fn button_disabled_omits_hover_style_and_uses_muted_default_cursor() {
-        let t =
-            ThemeTokens::resolve_scaled("graphite", None, iris_core::settings::UiSize::Standard);
-        for variant in [
-            ButtonVariant::Primary,
-            ButtonVariant::Secondary,
-            ButtonVariant::Danger,
-        ] {
-            for size in [ButtonSize::Xs, ButtonSize::Sm, ButtonSize::Md] {
-                let mut disabled = button_disabled("btn-disabled", "Label", variant, size, t);
-                assert!(matches!(
-                    disabled.style().opacity,
-                    Some(o) if (o - 0.45).abs() < f32::EPSILON
-                ));
-                assert_eq!(disabled.style().mouse_cursor, Some(CursorStyle::Arrow));
-                // GPUI's `.hover(...)` runs `debug_assert!(hover_style.is_none())`; calling it
-                // once here only succeeds when `button_disabled` registered no hover style.
-                let _ = disabled.hover(|s| s.opacity(0.45));
-
-                let mut enabled = button("btn-enabled", "Label", variant, size, t);
-                assert!(enabled.style().opacity.is_none());
-                assert_eq!(
-                    enabled.style().mouse_cursor,
-                    Some(CursorStyle::PointingHand)
-                );
-            }
-        }
     }
 }

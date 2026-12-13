@@ -494,7 +494,7 @@ fn jpeg_fill_bytes_do_not_count_as_markers() {
 // values before the Exif IFD so their offsets don't depend on its entry count.
 const EXIF_VALUE: u32 = 70;
 
-fn exif_sample(values: &[u8], entries: &[Vec<u8>]) -> Photo {
+fn exif_sample_bytes(values: &[u8], entries: &[Vec<u8>]) -> Vec<u8> {
     let mut data = b"II*\0\x08\0\0\0\x03\0".to_vec();
     data.extend(entry(0x0112, 3, 1, 6));
     data.extend(entry(0x0132, 2, 20, 50));
@@ -506,7 +506,40 @@ fn exif_sample(values: &[u8], entries: &[Vec<u8>]) -> Photo {
     data.extend((entries.len() as u16).to_le_bytes());
     data.extend(entries.concat());
     data.extend([0; 4]);
-    probe_bytes(&data, None)
+    data
+}
+
+fn exif_sample(values: &[u8], entries: &[Vec<u8>]) -> Photo {
+    probe_bytes(&exif_sample_bytes(values, entries), None)
+}
+
+#[test]
+fn bounded_local_sort_keys_use_original_time_offset_and_fraction() {
+    let dir = crate::test_util::TestDir::new("capture-sort");
+    let path = dir.join("photo.tif");
+    let cancel = HttpCancel::new();
+    let key = |stamp: &[u8], fraction: &[u8; 4]| {
+        let mut values = stamp.to_vec();
+        values.resize(80_000, 0); // The Exif IFD requires a second, noncontiguous read.
+        let bytes = exif_sample_bytes(
+            &values,
+            &[
+                entry(0x9003, 2, 20, EXIF_VALUE),
+                entry(0x9011, 2, 7, EXIF_VALUE + 20),
+                entry(0x9291, 2, 4, u32::from_le_bytes(*fraction)),
+            ],
+        );
+        std::fs::write(&path, bytes).unwrap();
+        let (time, version) = super::probe_capture_time(&path, &cancel).unwrap();
+        assert_eq!(Some(version), crate::photo::FileVersion::read(&path));
+        time
+    };
+    let leap = key(b"2024:02:29 23:00:00\0+00:00\0", b"300\0");
+    assert_eq!(leap, key(b"2024:03:01 04:30:00\0+05:30\0", b"3\0\0\0"));
+    assert!(leap > key(b"2024:02:29 19:00:00\0-04:00\0", b"299\0"));
+    assert!(leap < key(b"2024:03:01 00:00:00\0+00:00\0", b"000\0"));
+    cancel.cancel();
+    assert!(super::probe_capture_time(&path, &cancel).is_none());
 }
 
 #[test]

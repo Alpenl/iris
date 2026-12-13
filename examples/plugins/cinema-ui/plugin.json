@@ -2,11 +2,11 @@
   "id": "example.cinema-ui",
   "name": "影院琥珀主题",
   "version": "0.1.0",
-  "api_version": "0.0.1",
+  "api_version": "0.0.2",
   "protocol": 2,
   "abi": 2,
   "entry": null,
-  "description": "纯声明式暗琥珀视觉主题与悬浮沉浸风格建议示例，不执行 Guest 代码。",
+  "description": "纯声明式暗琥珀视觉主题与半透明底栏配色示例，不执行 Guest 代码。",
   "permissions": [
     "ui_theme"
   ],
@@ -21,8 +21,6 @@
     "dock_bg": "#1E1813EB",
     "timeline_fill": "#E7AB55",
     "timeline_ab": "#F4EEE5",
-    "corner_radius": 10.0,
-    "density": "compact",
-    "preferred_chrome_style": "floating"
+    "corner_radius": 10.0
   }
 }

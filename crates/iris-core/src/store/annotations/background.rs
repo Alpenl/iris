@@ -194,7 +194,30 @@ mod tests {
             marker: marker.clone(),
         })
         .unwrap();
-        apply(AnnotationEdit::Photo(color)).unwrap();
+        let legacy = apply(AnnotationEdit::Photo(color)).unwrap();
+        let path = dir.path().join("annotations.json");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let rejection = PhotoMarkChange::Rejected {
+            before: false,
+            after: true,
+        };
+        let rejected = apply(AnnotationEdit::Photo(rejection)).unwrap();
+        assert!(
+            AnnotationStore::load(dir.path())
+                .get(&uri[0])
+                .unwrap()
+                .rejected
+        );
+        assert_eq!(
+            rejected.page(&uri, 0, 0).unwrap(),
+            legacy.page(&uri, 0, 0).unwrap()
+        );
+        assert!(matches!(
+            apply(AnnotationEdit::Photo(rejection)),
+            Err(AnnotationError::Conflict)
+        ));
+        apply(AnnotationEdit::Photo(rejection.reversed())).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         let restored = apply(AnnotationEdit::Photo(rating.reversed())).unwrap();
         let page = restored.page(&uri, 0, 0).unwrap();
         assert_eq!((page.rating, page.color), (0, Some(ColorLabel::Green)));
@@ -205,7 +228,6 @@ mod tests {
         })
         .unwrap();
         apply(AnnotationEdit::Rating { rating: 4 }).unwrap();
-        let path = dir.path().join("annotations.json");
         let previous = std::fs::read(&path).unwrap();
         for stale in [rating, color.reversed()] {
             assert!(matches!(

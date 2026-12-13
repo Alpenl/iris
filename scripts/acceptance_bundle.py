@@ -414,8 +414,10 @@ def _attachment(data, runs):
                     state = row["checks"][-1]["state"]
                     _require(type(state.get("photo_native", False)) is bool, "Invalid native photo state")
         # Timing alone cannot distinguish full detail from a reduced fit-sized frame.
-        item.update(native=data["native"], smoke=data["smoke"], outputs=observer.quality(data),
-                    window_policy=observer.window_policy(data),
+        if data.get("directory_size") is not None:
+            item["directory_size"] = data["directory_size"]
+        item.update(smoke=data["smoke"], outputs=observer.quality(data),
+                    window_policy=data["window_policy"], capture=data["capture"],
                     failed_samples=[_photo_failure(s, observer.WINDOW_STATES) for s in data["samples"] if "error" in s])
     return item
 
@@ -440,7 +442,7 @@ def _comparisons(runs):
                     "different window visibility policy",
                     "different photo workload", "different window or screenshot dimensions",
                     "different host or Python", "different build profile", "different binary architecture",
-                    "different harness", "different keyboard input mode", "different fixture",
+                    "different harness", "different fixture",
                     "different playback output", "different embedded plugins",
                 } else "not comparable"
             metrics[_identifier(key)] = item
@@ -456,7 +458,14 @@ def _verify_comparisons(report):
         if item["kind"] in ("photo", "performance"):
             _require(DIGEST.fullmatch(item["receipt_sha256"]))
             if item["kind"] == "photo":
-                _require(item["window_policy"] in ("focus-only", "focus-and-pin")
+                if item.get("capture") is not None:
+                    _require(item["capture"] in ("own-window", "own-window-sck", "desktop-rectangle"),
+                             "Unknown snapshot backend")
+                if "directory_size" in item:
+                    size = item["directory_size"]
+                    _require(type(size) is int and size in (20, 8192) and item["smoke"] is False,
+                             "Invalid photo directory workload")
+                _require(item["window_policy"] == "focus-and-pin"
                          and len(item["failed_samples"]) == item["failures"])
             grouped[item["kind"]].append(item)
     pairs = [(kind, runs) for kind, runs in grouped.items() if len(runs) > 1]
@@ -468,6 +477,10 @@ def _verify_comparisons(report):
             old, new = before["metrics"].get(key, {}), after["metrics"].get(key, {})
             _require(pair["before"] == old and pair["after"] == new, "Mismatched metric")
             if "delta" in pair:
+                if kind == "photo":
+                    _require(before.get("capture") == after.get("capture"), "Mismatched snapshot backend")
+                    _require(before.get("directory_size") == after.get("directory_size")
+                             and before["smoke"] == after["smoke"], "Mismatched photo workload")
                 stats = ("p50", "p90", "p95", "maximum") if kind == "photo" else ("p50", "p95")
                 _require("reason" not in pair and min(old["n"], new["n"]) >= 2
                          and not (old.get("status") or new.get("status"))
@@ -550,8 +563,12 @@ table{width:100%;border-collapse:collapse;font-size:90%}th,td{text-align:left;pa
                 parts.append(f'测量脚本提交 <code>{h(item["harness_commit"])}</code> · {state}<br>')
             parts.append(f'{h(item["runs"])} 轮 · 失败 {h(item["failures"])} 项</p>')
             if kind == "photo":
-                parts.append(f'<p>请求原生显示 {h(item["native"])} · 冒烟测试 {h(item["smoke"])}'
+                parts.append(f'<p>冒烟测试 {h(item["smoke"])}'
                              f' · 窗口策略 {h(item["window_policy"])}</p>')
+                if item.get("capture") is not None:
+                    parts.append(f'<p>截图方式 {h(item["capture"])}</p>')
+                if "directory_size" in item:
+                    parts.append(f'<p>目录翻页测试 · {h(item["directory_size"])} 项</p>')
                 for failure in item["failed_samples"]:
                     match = {True: "匹配", False: "不匹配", None: "未确认"}[failure["path_match"]]
                     parts.append(f'<p>{h(failure["format"])} · {h(failure["phase"])} · '

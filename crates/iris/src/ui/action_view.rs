@@ -206,20 +206,17 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.overlays.close_app_menu();
-        let had_hint = self.chrome.shown_minimal_sidebar_hint;
         self.toggle_window_frame(Some(window), cx);
         let frameless = self.settings().window_frame == WindowFrame::Frameless;
-        if had_hint || !frameless {
-            let loc = self.ui_locale();
-            self.show_toast(
-                if frameless {
-                    loc.pick("无边框窗口", "Frameless Window")
-                } else {
-                    loc.pick("标准窗口", "Standard Window")
-                },
-                cx,
-            );
-        }
+        let loc = self.ui_locale();
+        self.show_toast(
+            if frameless {
+                loc.pick("无边框窗口", "Frameless Window")
+            } else {
+                loc.pick("标准窗口", "Standard Window")
+            },
+            cx,
+        );
     }
 
     pub(super) fn toggle_privacy_mode(
@@ -254,12 +251,13 @@ impl WindowShell {
     ) {
         let session = self.playback_view();
         let loc = self.ui_locale();
-        if session.native_photo_rotation().is_some() {
+        if self.gallery_open()
+            || self.photos.comparing()
+            || self.photo_open_failed()
+            || self.photo_animated()
+        {
             self.show_toast(
-                loc.pick(
-                    "请先退出原生看图或并排比较，再截图",
-                    "Leave native photo view or comparison before taking a screenshot",
-                ),
+                loc.pick("请先打开一张静态照片", "Open a still photo first"),
                 cx,
             );
             return;
@@ -298,6 +296,12 @@ impl WindowShell {
             );
         }
         let stem = if stem.is_empty() { "iris" } else { &stem };
+        let ext = self.settings().screenshot_format.extension();
+        let filename = format!("Iris-{stem}-{}.{ext}", format_screenshot_stamp());
+        if session.native_photo_rotation().is_some() {
+            self.save_native_screenshot(PathBuf::from(filename), cx);
+            return;
+        }
         let custom_dir = self.settings().screenshot_dir.trim();
         let dir = if !custom_dir.is_empty() {
             let candidate = PathBuf::from(custom_dir);
@@ -312,8 +316,7 @@ impl WindowShell {
         } else {
             platform::default_screenshot_dir()
         };
-        let ext = self.settings().screenshot_format.extension();
-        let out = dir.join(format!("Iris-{stem}-{}.{ext}", format_screenshot_stamp()));
+        let out = dir.join(filename);
         let with_subs = self.settings().screenshot_subs;
         if let Some(e) = self
             .app
@@ -357,52 +360,41 @@ impl WindowShell {
             return;
         }
         self.overlays.close_menus();
-        if self.sidebar_floats() {
-            if self.overlays.dir_popup.is_open() {
-                self.cancel_inline_plugin_form(Some(window), cx);
-                self.overlays.dir_popup = DirectoryPopup::Hidden;
-                self.catalog_ui.sidebar_kb_active = false;
-                self.catalog_ui.source_tab_dropdown_open = false;
-            } else {
-                self.app.apply_default_sidebar_mode_on_open();
-                self.overlays.dir_popup = DirectoryPopup::Manual;
-                if activate_kb {
-                    self.activate_sidebar_kb_nav();
-                } else {
-                    self.catalog_ui.sidebar_kb_active = false;
-                }
-            }
-            self.sync_view_timer(cx);
-            self.reconcile_input_focus(window, cx);
-            self.wake_cursor(cx);
-            self.broadcast_workspace_changed_now(Some(window), cx);
-            self.notify_ui(cx);
-            return;
-        }
-        if self.settings().directory_open {
-            self.cancel_inline_plugin_form(Some(window), cx);
-        }
-        let (dir_open, wb) = self.app.workbench_mut().toggle_docked_directory();
-        if dir_open {
+        let opening = !self.sidebar_is_visible();
+        if opening {
             self.app.apply_default_sidebar_mode_on_open();
         } else {
+            self.cancel_inline_plugin_form(Some(window), cx);
             self.catalog_ui.source_tab_dropdown_open = false;
+        }
+
+        let changes = if self.sidebar_floats() {
+            self.overlays.dir_popup = if opening {
+                DirectoryPopup::Manual
+            } else {
+                DirectoryPopup::Hidden
+            };
+            None
+        } else {
+            self.app.workbench_mut().set_docked_directory_open(opening)
+        };
+        if opening {
+            self.scroll_directory_to_current();
+        }
+        if opening && activate_kb {
+            self.activate_sidebar_kb_nav();
+        } else {
+            self.catalog_ui.sidebar_kb_active = false;
         }
         self.sync_view_timer(cx);
         self.reconcile_input_focus(window, cx);
-        if dir_open {
-            self.scroll_directory_to_current();
-            if activate_kb {
-                self.activate_sidebar_kb_nav();
-            } else {
-                self.catalog_ui.sidebar_kb_active = false;
-            }
+        if let Some(changes) = changes {
+            self.apply_workbench_changes(changes, Some(window), cx);
         } else {
-            self.catalog_ui.sidebar_kb_active = false;
-            let loc = self.ui_locale();
-            self.show_toast(loc.pick("侧栏已收起", "Sidebar Hidden"), cx);
+            self.wake_cursor(cx);
+            self.broadcast_workspace_changed_now(Some(window), cx);
+            self.notify_ui(cx);
         }
-        self.apply_workbench_changes(wb, Some(window), cx);
     }
 
     pub(super) fn toggle_search(
@@ -418,7 +410,7 @@ impl WindowShell {
         if self.sidebar_floats() {
             self.overlays.dir_popup = DirectoryPopup::Manual;
             self.wake_cursor(cx);
-        } else if let Some(wb) = self.app.workbench_mut().ensure_docked_directory_open() {
+        } else if let Some(wb) = self.app.workbench_mut().set_docked_directory_open(true) {
             self.apply_workbench_changes(wb, Some(window), cx);
         }
         self.app.set_sidebar_mode(SidebarMode::Browse);
@@ -491,7 +483,6 @@ impl WindowShell {
             return;
         }
         self.toggle_settings_panel(Some(window), cx);
-        self.focus.focus(window);
         self.reconcile_input_focus(window, cx);
         self.wake_cursor(cx);
         self.notify_ui(cx);
@@ -510,13 +501,15 @@ impl WindowShell {
             return;
         }
         if self.overlays.toggle_palette() {
+            self.begin_overlay_focus(window);
             self.cancel_inline_plugin_form(Some(window), cx);
             self.text_inputs.palette_input.clear();
             self.overlays.palette_index = 0;
             self.text_inputs.palette_focus.focus(window);
         } else {
-            self.focus.focus(window);
+            self.text_inputs.palette_input.clear();
         }
+        self.reconcile_input_focus(window, cx);
         self.wake_cursor(cx);
         self.notify_ui(cx);
     }
@@ -577,13 +570,13 @@ impl WindowShell {
             modal_layer,
             window.is_fullscreen(),
         );
+        // Plugin cancellation reconciles after the host actually removes the modal.
+        if step != EscapeStep::CancelPluginModal {
+            self.reconcile_input_focus(window, cx);
+        }
         match step {
-            EscapeStep::CancelRecording => {
-                self.focus.focus(window);
-                self.wake_cursor(cx);
-                self.notify_ui(cx);
-            }
-            EscapeStep::CloseContextMenu
+            EscapeStep::CancelRecording
+            | EscapeStep::CloseContextMenu
             | EscapeStep::CloseAppMenu
             | EscapeStep::CloseInfo
             | EscapeStep::LeavePluginDetail => {
@@ -595,7 +588,6 @@ impl WindowShell {
             }
             EscapeStep::ClosePopover => {
                 self.sync_view_timer(cx);
-                self.focus.focus(window);
                 self.touch_dock_if_visible(cx);
                 self.notify_ui(cx);
             }
@@ -604,7 +596,6 @@ impl WindowShell {
             | EscapeStep::CloseSettings
             | EscapeStep::BlurSidebarForm => {
                 self.sync_view_timer(cx);
-                self.focus.focus(window);
                 self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
@@ -612,24 +603,19 @@ impl WindowShell {
                 self.catalog_ui.sidebar_kb_active = false;
                 self.catalog_ui.source_tab_dropdown_open = false;
                 self.sync_view_timer(cx);
-                self.focus.focus(window);
                 self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
-            EscapeStep::ClearSearchText => {
+            EscapeStep::ClearSearchText | EscapeStep::CloseSearch => {
                 self.clear_directory_search(cx);
-                self.wake_cursor(cx);
-                self.notify_ui(cx);
-            }
-            EscapeStep::CloseSearch => {
-                self.clear_directory_search(cx);
-                self.focus.focus(window);
                 self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
             EscapeStep::ExitFullscreen | EscapeStep::Noop if self.photos.comparing() => {
                 self.toggle_photo_compare(cx);
             }
+            EscapeStep::ExitFullscreen | EscapeStep::Noop
+                if !self.sidebar_kb_nav_active() && self.dismiss_gallery_layer(cx) => {}
             EscapeStep::ExitFullscreen => {
                 self.catalog_ui.sidebar_kb_active = false;
                 self.chrome.geometry.prepare_manual_fullscreen_toggle(true);

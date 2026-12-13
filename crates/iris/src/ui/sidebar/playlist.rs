@@ -8,21 +8,24 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px, relative, uniform_list,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
+    px, relative, uniform_list,
 };
 use iris_app::UiLocale;
 use iris_app::sidebar_pages::{
     NUMBER_GRID_COLUMNS, NUMBER_GRID_SEGMENT, PlaylistPage, PlaylistRow, PlaylistTarget,
     episode_number, plugin_action_buttons,
 };
-use iris_core::catalog::QueueItem;
+use iris_core::catalog::{PlayQueue, QueueItem};
+use iris_core::media_uri::MediaUri;
 use iris_core::settings::OnEof;
 use iris_core::store::QueueStoreError;
 
 use super::super::context_menu::{ContextMenu, ContextTarget};
-use super::super::kit::list_row::{interactive_scrollbar, row_action_icon};
-use super::super::kit::{compact_icon_button, ellipsis_text, icon, tip};
+use super::super::kit::list_row::{
+    interactive_scrollbar, media_row_id, row_action_icon, with_hover_actions,
+};
+use super::super::kit::{Button, ellipsis_text, icon, tip};
 use super::super::state::ScrollbarTarget;
 use super::super::views::model_listener;
 use super::super::{IrisWindow, WindowShell};
@@ -446,7 +449,6 @@ pub(super) fn render_playlist_page(
     model: &Entity<WindowShell>,
     scrollbar_right_inset: f32,
     compact_header: bool,
-    _window: &Window,
     cx: &mut Context<IrisWindow>,
 ) -> impl IntoElement + use<> {
     let m = model.read(cx);
@@ -559,7 +561,6 @@ pub(super) fn render_playlist_page(
         t,
         move |grab_offset, _, cx| {
             let _ = weak_scroll.update(cx, |this, cx| {
-                this.catalog_ui.hovered_queue_row = None;
                 this.begin_scrollbar_drag(ScrollbarTarget::Queue, grab_offset, cx);
             });
         },
@@ -596,14 +597,6 @@ pub(super) fn render_playlist_page(
                 .w_full()
                 .flex_1()
                 .min_h(px(0.))
-                .on_scroll_wheel(model_listener(
-                    model,
-                    |this, _: &ScrollWheelEvent, _, cx| {
-                        if this.catalog_ui.hovered_queue_row.take().is_some() {
-                            this.notify_ui(cx);
-                        }
-                    },
-                ))
                 .child(list)
                 .children(scrollbar),
         )
@@ -662,6 +655,10 @@ fn base_row(id: impl Into<gpui::ElementId>, row_h: f32) -> gpui::Stateful<Div> {
         .flex()
         .items_center()
         .gap(px(8.))
+}
+
+fn queue_row_matches(queue: &PlayQueue, index: usize, expected: &MediaUri) -> bool {
+    queue.get(index).is_some_and(|item| &item.uri == expected)
 }
 
 fn render_row(
@@ -732,12 +729,13 @@ fn render_row(
             )
             .into_any_element(),
         Row::Queue(qix, item) => {
-            let hovered = m.catalog_ui.hovered_queue_row == Some(qix);
             let kb_focused = kb_focus == Some(PlaylistFocusTarget::Queue(qix));
-            let uri = item.uri.clone();
-            let title = item.title.clone();
+            let uri = Rc::new(item.uri);
+            let menu_uri = uri.clone();
+            let remove_uri = uri.clone();
+            let title = SharedString::from(item.title);
             let kind = item.kind;
-            base_row(("pl-q", ix), row_h)
+            let row = base_row(media_row_id("pl-q", &uri), row_h)
                 .mx(px(4.))
                 .rounded(t.radius_sm)
                 .when(kb_focused, |d| {
@@ -752,60 +750,53 @@ fn render_row(
                         .text_size(t.text_xs)
                         .text_color(t.text_faint)
                         .child((qix + 1).to_string()),
-                )
-                .child(
-                    ellipsis_text(item.title)
-                        .flex_1()
-                        .text_size(t.text_sm)
-                        .text_color(t.text_muted),
-                )
-                .when(hovered, |d| {
-                    d.child(
-                        row_action_icon(("pl-q-rm", ix), Icon::Close, false, true, t)
-                            .tooltip(tip(loc.pick("移出队列", "Remove from Queue"), None))
-                            .on_click(model_listener(model, move |this, _, w, cx| {
-                                this.app.remove_queue_at(qix);
-                                this.catalog_ui.hovered_queue_row = None;
-                                this.broadcast_queue_changed_now(Some(w), cx);
-                                cx.stop_propagation();
-                                this.notify_ui(cx);
-                            })),
-                    )
-                })
-                .on_hover(model_listener(model, move |this, h: &bool, _, cx| {
-                    let next = if *h {
-                        Some(qix)
-                    } else if this.catalog_ui.hovered_queue_row == Some(qix) {
-                        None
-                    } else {
-                        return;
-                    };
-                    if this.catalog_ui.hovered_queue_row != next {
-                        this.catalog_ui.hovered_queue_row = next;
+                );
+            let remove = row_action_icon("pl-q-rm", Icon::Close, false, true, t)
+                .tooltip(tip(loc.pick("移出队列", "Remove from Queue"), None))
+                .on_click(model_listener(model, move |this, _, w, cx| {
+                    cx.stop_propagation();
+                    if queue_row_matches(this.catalog().queue(), qix, &remove_uri)
+                        && this.app.remove_queue_uri(&remove_uri)
+                    {
+                        this.broadcast_queue_changed_now(Some(w), cx);
                         this.notify_ui(cx);
                     }
-                }))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    model_listener(model, move |this, ev: &MouseDownEvent, w, cx| {
-                        this.overlays.open_context_menu(ContextMenu {
-                            pos: ev.position,
-                            target: ContextTarget::Media {
-                                uri: uri.clone(),
-                                title: title.clone(),
-                                kind: Some(kind),
-                                folder_id: None,
-                            },
-                        });
-                        this.reconcile_input_focus(w, cx);
-                        cx.stop_propagation();
-                        this.notify_ui(cx);
-                    }),
-                )
-                .on_click(model_listener(model, move |this, _, _, cx| {
+                }));
+            with_hover_actions(
+                row,
+                8.,
+                || {
+                    ellipsis_text(title.clone())
+                        .flex_1()
+                        .text_size(t.text_sm)
+                        .text_color(t.text_muted)
+                },
+                None,
+                remove,
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                model_listener(model, move |this, ev: &MouseDownEvent, w, cx| {
+                    this.overlays.open_context_menu(ContextMenu {
+                        pos: ev.position,
+                        target: ContextTarget::Media {
+                            uri: menu_uri.as_ref().clone(),
+                            title: title.to_string(),
+                            kind: Some(kind),
+                            folder_id: None,
+                        },
+                    });
+                    this.reconcile_input_focus(w, cx);
+                    cx.stop_propagation();
+                    this.notify_ui(cx);
+                }),
+            )
+            .on_click(model_listener(model, move |this, _, _, cx| {
+                if queue_row_matches(this.catalog().queue(), qix, &uri) {
                     this.play_queue_row(qix, cx);
-                }))
-                .into_any_element()
+                }
+            }))
+            .into_any_element()
         }
         Row::Source(six, r) => {
             let played = r.watched;
@@ -959,7 +950,7 @@ fn queue_tools(
         .items_center()
         .gap(px(2.))
         .child(
-            compact_icon_button(("pl-q-add", ix), Icon::Plus, false, false, t)
+            Button::compact_icon(("pl-q-add", ix), Icon::Plus, t)
                 .tooltip(tip(
                     loc.pick("追加文件到播放队列", "Add Files to Queue"),
                     None,
@@ -969,7 +960,7 @@ fn queue_tools(
                 })),
         )
         .child(
-            compact_icon_button(("pl-q-import", ix), Icon::FolderOpen, false, false, t)
+            Button::compact_icon(("pl-q-import", ix), Icon::FolderOpen, t)
                 .tooltip(tip(
                     loc.pick("导入 .m3u / .m3u8 播放列表", "Import .m3u / .m3u8 Playlist"),
                     None,
@@ -980,7 +971,7 @@ fn queue_tools(
         )
         .when(has_items, |d| {
             d.child(
-                compact_icon_button(("pl-q-export", ix), Icon::Link, false, false, t)
+                Button::compact_icon(("pl-q-export", ix), Icon::Link, t)
                     .tooltip(tip(
                         loc.pick("将队列导出为 .m3u8 文件", "Export Queue as .m3u8"),
                         None,
@@ -990,7 +981,8 @@ fn queue_tools(
                     })),
             )
             .child(
-                compact_icon_button(("pl-q-clear", ix), Icon::Close, confirm_clear, false, t)
+                Button::compact_icon(("pl-q-clear", ix), Icon::Close, t)
+                    .selected(confirm_clear)
                     .tooltip(tip(
                         if confirm_clear {
                             loc.pick("再次点击确认清空", "Click again to confirm")
@@ -1003,7 +995,6 @@ fn queue_tools(
                         if this.confirm_destructive("clear-queue", cx) {
                             let loc = this.ui_locale();
                             this.app.clear_queue();
-                            this.catalog_ui.hovered_queue_row = None;
                             if matches!(
                                 this.catalog_ui.playlist_focus,
                                 Some(PlaylistFocusTarget::Queue(_))
@@ -1025,8 +1016,28 @@ fn queue_tools(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iris_core::catalog::QueueItem;
-    use iris_core::media_uri::MediaUri;
+
+    #[test]
+    fn queue_row_rejects_a_replacement_at_the_same_index() {
+        let first = MediaUri::Local("a.mp4".into());
+        let second = MediaUri::Local("b.mp4".into());
+        let mut queue = PlayQueue::new();
+        for uri in [&first, &second] {
+            assert!(queue.push(QueueItem::new(
+                uri.clone(),
+                "same title",
+                iris_core::library::Kind::Video,
+            )));
+        }
+        assert!(queue_row_matches(&queue, 0, &first));
+        assert!(queue.move_item(0, 1));
+        assert!(!queue_row_matches(&queue, 0, &first));
+        assert!(queue_row_matches(&queue, 0, &second));
+        assert!(queue.remove(&second));
+        assert!(!queue_row_matches(&queue, 0, &second));
+        assert!(!queue_row_matches(&queue, 1, &first));
+        assert!(queue_row_matches(&queue, 0, &first));
+    }
 
     fn row(title: &str) -> PlaylistRow {
         PlaylistRow {

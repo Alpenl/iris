@@ -18,30 +18,26 @@ use crate::workbench::{StartupWorkbench, WorkbenchController};
 const ORIGINALS: [(&str, Option<&str>); 4] = [
     (
         "settings.conf",
-        Some(
-            "# comment\r\nprivacy_mode = true\r\nfuture_flag = keep\r\nchrome_style = minimal\r\n",
-        ),
+        Some("# comment\r\nprivacy_mode = true\r\nwindow_frame = frameless\r\n"),
     ),
     ("keymap.json", None),
     (
         "locations.json",
-        Some(
-            r#"{ "bookmarks": [{"id":"old","name":"Old","uri":"webdav://nas/old"}], "future": 42 }"#,
-        ),
+        Some(r#"{ "bookmarks": [{"id":"old","name":"Old","uri":"file:///old"}] }"#),
     ),
     (
         "presets.json",
-        Some(r#"[{"id":"old-desk","name":"Old","layout":{"hide_titlebar":true}}]"#),
+        Some(r#"[{"id":"old-desk","name":"Old","layout":{"window_frame":"frameless"}}]"#),
     ),
 ];
 
 const BUNDLE: &[u8] = br#"{
-    "schema_version":1, "app_version":"0.0.30",
+    "schema_version":1, "app_version":"0.0.39",
     "sections":{
-        "settings_conf":"theme_id = nord\nprivacy_mode = false\n",
+        "settings_conf":"theme_id = glacier\nprivacy_mode = false\n",
         "keymap_json":"{\"scheme\":\"iina\",\"overrides\":{}}",
         "bookmarks":[{"id":"new","name":"New","uri":"file:///new"}],
-        "presets":[{"id":"new-desk","name":"New","layout":{"chrome_style":"floating"}}]
+        "presets":[{"id":"new-desk","name":"New","layout":{"window_frame":"frameless","dock_style":"floating"}}]
     }
 }"#;
 
@@ -179,7 +175,7 @@ fn restore_worker() {
     if step == "restart-new" {
         assert!(wb.write_blocked_configs().is_empty());
         assert!(!wb.settings().privacy_mode);
-        assert_eq!(wb.settings().theme_id, "nord");
+        assert_eq!(wb.settings().theme_id, "glacier");
         assert_eq!(wb.keymap().scheme, KeymapScheme::Iina);
         assert_eq!(locations.bookmarks[0].id, "new");
         assert_eq!(
@@ -268,7 +264,7 @@ fn interrupted_preparation_undo_and_commit_each_have_one_restart_outcome() {
             child(&dir, "restart-new", 0);
             assert_eq!(snapshot(&dir), after);
             let conf = fs::read_to_string(dir.join("settings.conf")).unwrap();
-            assert!(conf.contains("future_flag = keep"));
+            assert!(conf.contains("theme_id = glacier"));
         } else {
             let marker = fs::read(journal(&dir)).unwrap();
             assert!(!String::from_utf8_lossy(&marker).contains("local-only"));
@@ -576,7 +572,7 @@ fn startup_rejects_a_partial_profile_before_loading_any_policy() {
     let pending = snapshot(&dir);
     child(&dir, "restart-blocked", 0);
     let (wb, locations) = profile(&dir);
-    assert_ne!(wb.settings().theme_id, "nord");
+    assert_ne!(wb.settings().theme_id, "glacier");
     assert_eq!(
         wb.settings().auto_update,
         iris_core::settings::AutoUpdateMode::Off

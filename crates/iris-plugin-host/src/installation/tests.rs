@@ -7,26 +7,7 @@ impl Installer {
         bytes: &[u8],
         approval: Approval,
     ) -> Result<Installed, ErrorCode> {
-        self.install_from(bytes, approval, Provenance::User, None, None, None)
-            .map(|(installed, _)| installed)
-    }
-
-    pub(crate) fn install_reviewed(
-        &self,
-        bytes: &[u8],
-        approval: Approval,
-        bundled: bool,
-        expected: Option<&Option<Installed>>,
-        expected_archived: Option<&Option<ArchivedIdentity>>,
-    ) -> Result<(Installed, Vec<String>), ErrorCode> {
-        self.install_reviewed_with_github(
-            bytes,
-            approval,
-            bundled,
-            None,
-            expected,
-            expected_archived,
-        )
+        self.install_from(bytes, approval, Provenance::User, None, None, |_| Ok(()))
     }
 }
 
@@ -194,7 +175,7 @@ fn failed_update_retains_old_record_and_reinstall_has_new_identity() {
 }
 
 #[test]
-fn uninstall_removes_user_and_damaged_records_while_protecting_bundled_plugins() {
+fn uninstall_retains_retryable_identity_and_protects_corrupt_or_bundled_records() {
     let root =
         std::env::temp_dir().join(format!("iris-v2-uninstall-{}", random_identity().unwrap()));
     let bundled_bytes = archive_id("iris.fixture", "");
@@ -223,63 +204,92 @@ fn uninstall_removes_user_and_damaged_records_while_protecting_bundled_plugins()
     assert!(object_path.exists());
 
     // Bundled plugins cannot be uninstalled.
-    assert_eq!(
-        installer.uninstall("iris.fixture", false),
-        Err(ErrorCode::Denied)
-    );
-    assert_eq!(
-        installer.uninstall("iris.fixture", true),
-        Err(ErrorCode::Denied)
-    );
+    let builtin = installer.record("iris.fixture").unwrap().unwrap();
+    for keep in [true, false] {
+        assert_eq!(
+            installer.uninstall(&builtin, keep, |_| panic!("bundled cleanup")),
+            Err(ErrorCode::Denied)
+        );
+    }
     assert!(installer.record("iris.fixture").unwrap().is_some());
 
-    // Lock contention returns Backpressure without deleting.
     let lock = iris_core::fs_util::lock_file_with_timeout(
         &root.join("install.lock"),
         std::time::Duration::from_millis(10),
     )
     .unwrap();
     assert_eq!(
-        installer.uninstall("community.removable", false),
+        installer.uninstall(&user, false, |_| panic!("locked cleanup")),
         Err(ErrorCode::Backpressure)
     );
     drop(lock);
 
-    // Uninstalling with keep_identity=true archives identity while removing active record/object.
+    // Block creation of the archive directory. The installation still has to load after restart.
+    std::fs::write(root.join("archived"), b"blocked").unwrap();
     assert_eq!(
-        installer.uninstall("community.removable", true).unwrap(),
-        Some(user.clone())
+        installer.uninstall(&user, true, |_| panic!("retained cleanup")),
+        Err(ErrorCode::IoError)
     );
+    let reopened = Installer::new(root.clone(), Ledger::default());
+    assert_eq!(
+        reopened.record("community.removable").unwrap().as_ref(),
+        Some(&user)
+    );
+    assert!(reopened.load(&user).is_ok());
+    std::fs::remove_file(root.join("archived")).unwrap();
+
+    installer
+        .uninstall(&user, true, |_| panic!("retained cleanup"))
+        .unwrap();
     assert!(installer.record("community.removable").unwrap().is_none());
     assert!(!object_path.exists());
     let archived = installer.archived("community.removable").unwrap().unwrap();
     assert_eq!(archived.installation_id, user.installation_id);
     assert_eq!(archived.digest, user.digest);
-
-    // Explicit approval matching the archived identity restores it and clears the marker.
     let mut restore = approval(&user_bytes);
     restore.previous = Some((archived.installation_id.clone(), archived.digest));
     let restored = installer.install(&user_bytes, restore).unwrap();
     assert_eq!(restored.installation_id, user.installation_id);
     assert!(installer.archived("community.removable").unwrap().is_none());
 
-    // Uninstalling with keep_identity=false leaves no archived identity behind.
     assert_eq!(
-        installer.uninstall("community.removable", false).unwrap(),
-        Some(restored)
+        installer.uninstall(&restored, false, |_| Err(ErrorCode::IoError)),
+        Err(ErrorCode::IoError)
     );
+    assert_eq!(
+        installer.record("community.removable").unwrap().as_ref(),
+        Some(&restored)
+    );
+    assert!(object_path.exists());
+    installer.uninstall(&restored, false, |_| Ok(())).unwrap();
     assert!(installer.archived("community.removable").unwrap().is_none());
 
-    // Damaged user records can still be removed cleanly.
-    std::fs::write(root.join("installed/broken.user.json"), b"not-json").unwrap();
-    assert_eq!(installer.uninstall("broken.user", false).unwrap(), None);
-    assert!(!root.join("installed/broken.user.json").exists());
+    // Stale requests and damaged records must not authorize destructive cleanup.
+    let fresh = installer
+        .install(&user_bytes, approval(&user_bytes))
+        .unwrap();
+    assert_eq!(
+        installer.uninstall(&restored, false, |_| panic!("stale cleanup")),
+        Err(ErrorCode::StaleHandle)
+    );
+    assert_eq!(
+        installer.record("community.removable").unwrap().as_ref(),
+        Some(&fresh)
+    );
+    let path = root.join("installed/community.removable.json");
+    std::fs::write(&path, b"not-json").unwrap();
+    assert!(
+        installer
+            .uninstall(&fresh, false, |_| panic!("corrupt cleanup"))
+            .is_err()
+    );
+    assert_eq!(std::fs::read(path).unwrap(), b"not-json");
 
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
-fn overwrite_and_upgrade_report_all_superseded_ids_and_prune_old_object() {
+fn overwrite_purges_only_the_superseded_identity_and_upgrade_prunes_the_old_object() {
     let root =
         std::env::temp_dir().join(format!("iris-v2-supersede-{}", random_identity().unwrap()));
     let mut installer = Installer::new(root.clone(), Ledger::default());
@@ -289,13 +299,24 @@ fn overwrite_and_upgrade_report_all_superseded_ids_and_prune_old_object() {
     assert!(v1_obj.exists());
 
     // Overwrite active plugin with keep_identity=false (no archived):
-    // must report v1.installation_id as superseded AND delete obsolete v1 object.
+    // must purge the original state and delete the obsolete object.
     let v2_bytes = archive(r#", "description":"v2""#);
-    let (v2, superseded) = installer
-        .install_reviewed(&v2_bytes, approval(&v2_bytes), false, None, None)
+    let mut purged = None;
+    let v2 = installer
+        .install_from(
+            &v2_bytes,
+            approval(&v2_bytes),
+            Provenance::User,
+            None,
+            None,
+            |id| {
+                purged = Some(id.to_owned());
+                Ok(())
+            },
+        )
         .unwrap();
     assert_ne!(v2.installation_id, v1.installation_id);
-    assert_eq!(superseded, vec![v1.installation_id.clone()]);
+    assert_eq!(purged, Some(v1.installation_id));
     assert!(!v1_obj.exists(), "superseded object must be removed");
     let v2_obj = root.join("objects").join(&v2.object);
     assert!(v2_obj.exists());
@@ -305,11 +326,17 @@ fn overwrite_and_upgrade_report_all_superseded_ids_and_prune_old_object() {
     let v3_bytes = archive(r#", "description":"v3""#);
     let mut keep_approval = approval(&v3_bytes);
     keep_approval.previous = Some((v2.installation_id.clone(), v2.digest));
-    let (v3, superseded) = installer
-        .install_reviewed(&v3_bytes, keep_approval, false, None, None)
+    let v3 = installer
+        .install_from(
+            &v3_bytes,
+            keep_approval,
+            Provenance::User,
+            None,
+            None,
+            |_| panic!("upgrade must not purge"),
+        )
         .unwrap();
     assert_eq!(v3.installation_id, v2.installation_id);
-    assert!(superseded.is_empty());
     assert!(
         !v2_obj.exists(),
         "previous object must be pruned on upgrade"

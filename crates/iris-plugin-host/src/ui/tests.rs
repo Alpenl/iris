@@ -930,7 +930,7 @@ fn install_approved(installer: &mut Installer, zip_bytes: &[u8]) {
 
 #[test]
 fn non_selected_set_theme_is_not_dirty_and_selected_clear_does_not_fallback_to_manifest() {
-    use iris_api::{ChromeStyle, UiThemeSpec, v2::HostCommand, v2::Reply};
+    use iris_api::{UiThemeSpec, v2::HostCommand, v2::Reply};
 
     let dir = TestDir::new("theme-slot-isolation");
     let resources = Resources::new().unwrap();
@@ -940,21 +940,18 @@ fn non_selected_set_theme_is_not_dirty_and_selected_clear_does_not_fallback_to_m
         name: Some("Alpha Manifest".into()),
         accent: Some("#FF6600".into()),
         danger: Some("#F87171".into()),
-        preferred_chrome_style: Some(ChromeStyle::Standard),
         ..Default::default()
     };
     let theme_b0 = UiThemeSpec {
         name: Some("Beta Manifest".into()),
         accent: Some("#22AAFF".into()),
         danger: Some("#F87171".into()),
-        preferred_chrome_style: Some(ChromeStyle::Floating),
         ..Default::default()
     };
     let theme_b1 = UiThemeSpec {
         name: Some("Beta Runtime".into()),
         accent: Some("#33DD88".into()),
         danger: Some("#EF4444".into()),
-        preferred_chrome_style: Some(ChromeStyle::DualRow),
         ..Default::default()
     };
 
@@ -1101,7 +1098,7 @@ fn non_selected_set_theme_is_not_dirty_and_selected_clear_does_not_fallback_to_m
 #[test]
 fn multi_plugin_ui_slots_aggregate_themes_toolbars_status_and_overlays_deterministically() {
     use iris_api::{
-        ChromeStyle, Color, OverlayNode, StatusBadge, ToolbarButton, UiThemeSpec,
+        Color, OverlayNode, StatusBadge, ToolbarButton, UiThemeSpec,
         v2::{HostCommand, Reply},
     };
 
@@ -1112,13 +1109,11 @@ fn multi_plugin_ui_slots_aggregate_themes_toolbars_status_and_overlays_determini
     let theme_1 = UiThemeSpec {
         name: Some("Theme One".into()),
         danger: Some("#F87171".into()),
-        preferred_chrome_style: Some(ChromeStyle::Floating),
         ..Default::default()
     };
     let theme_2 = UiThemeSpec {
         name: Some("Theme Two".into()),
         danger: Some("#DC2626".into()),
-        preferred_chrome_style: Some(ChromeStyle::DualRow),
         ..Default::default()
     };
     // 2 declarative theme-only plugins (0 WasmBytes, leaving 7 Wasm control actors <= 1024 MiB cap)
@@ -1173,15 +1168,15 @@ fn multi_plugin_ui_slots_aggregate_themes_toolbars_status_and_overlays_determini
     // 2 status badge plugins
     for idx in 1..=2 {
         let reply = serde_json::to_string(&Reply::Ok {
-            ok: vec![HostCommand::SetStatus {
-                badge: Some(Box::new(StatusBadge {
+            ok: vec![HostCommand::SetStatuses {
+                badges: vec![StatusBadge {
                     id: "st".into(),
                     text: format!("Badge {idx}"),
                     tooltip: None,
                     accent: idx == 1,
                     action_id: None,
                     color: None,
-                })),
+                }],
             }],
         })
         .unwrap();
@@ -1712,8 +1707,8 @@ fn opaque_overlay_plugin_ids_detects_polyline_tiled_stacked_and_timed_vector_cov
 #[test]
 fn plugin_presets_support_declarative_manifest_runtime_override_and_user_initiated_activate_gate() {
     use iris_api::{
-        PresetChromeStyle, PresetLayoutSpec, PresetOnEof, PresetPlaybackSpec, PresetSpec,
-        PresetThemeSpec,
+        PresetDockStyle, PresetLayoutSpec, PresetOnEof, PresetPlaybackSpec, PresetSpec,
+        PresetThemeSpec, PresetWindowFrame,
         v2::{HostCommand, Reply},
     };
     use std::io::Write;
@@ -1727,7 +1722,9 @@ fn plugin_presets_support_declarative_manifest_runtime_override_and_user_initiat
         description: Some("Declarative preset without wasm".into()),
         icon: Some("layers".into()),
         layout: Some(PresetLayoutSpec {
-            chrome_style: Some(PresetChromeStyle::Minimal),
+            window_frame: Some(PresetWindowFrame::Frameless),
+            dock_style: Some(PresetDockStyle::Floating),
+            fit_window_to_video: Some(false),
             ..Default::default()
         }),
         playback: None,
@@ -1764,7 +1761,7 @@ fn plugin_presets_support_declarative_manifest_runtime_override_and_user_initiat
         icon: None,
         layout: Some(PresetLayoutSpec {
             theme: Some(PresetThemeSpec::SelfTheme),
-            chrome_style: Some(PresetChromeStyle::Floating),
+            dock_style: Some(PresetDockStyle::Floating),
             ..Default::default()
         }),
         playback: Some(PresetPlaybackSpec {
@@ -2030,6 +2027,322 @@ fn grant_annotations_reports_exact_uri_count_in_selection_granted_event() {
         }
         saw_toast
     });
+
+    ws.shutdown();
+    drop((ws, hub));
+    wait(|| resources.ledger.used(None, Resource::HostBytes) == 0);
+}
+
+#[test]
+fn api_0_0_2_modal_actions_conditional_widgets_provider_short_name_and_structured_source_error() {
+    use crate::hub::{Notice, SourceError};
+    use crate::requests::BrowseTarget;
+    use iris_api::{
+        Color, CommandSpec, FieldCondition, ModalAction, ModalStatus, PluginModal, SourceErrorKind,
+        SourceProviderSpec, Widget,
+        v2::{HostCommand, Reply, source::SourceDescriptor},
+    };
+    use std::collections::BTreeMap;
+    use std::io::Write;
+
+    let dir = TestDir::new("api-0-0-2-e2e");
+    let resources = Resources::new().unwrap();
+    let mut installer = Installer::new(dir.0.join("packages"), resources.ledger.clone());
+
+    let modal_initial = PluginModal {
+        id: "conn.add".into(),
+        title: "Add Server".into(),
+        subtitle: None,
+        widgets: vec![Widget::Input {
+            id: "secret".into(),
+            label: Some("Password".into()),
+            value: String::new(),
+            placeholder: String::new(),
+            secret: true,
+            action_id: None,
+            visible_when: Some(FieldCondition::equals_any("auth", ["basic", "bearer"])),
+        }],
+        submit_label: Some("Save".into()),
+        cancel_label: Some("Cancel".into()),
+        secondary_actions: vec![ModalAction {
+            id: "test_conn".into(),
+            label: "Test".into(),
+        }],
+        status: None,
+        timer: None,
+        width: None,
+        max_height: None,
+        hide_footer: false,
+    };
+    let mut modal_probed = modal_initial.clone();
+    modal_probed.status = Some(ModalStatus {
+        text: "Probe OK".into(),
+        color: Some(Color::Accent),
+    });
+
+    let open_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::OpenModal {
+            modal: Box::new(modal_initial.clone()),
+        }],
+    })
+    .unwrap();
+    let probe_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::OpenModal {
+            modal: Box::new(modal_probed.clone()),
+        }],
+    })
+    .unwrap();
+    let src_err_prefix = r#"{"ok":[{"command":"source_error","request_id":""#;
+    let src_err_suffix = r#"","message":"Bad creds","kind":"auth","focus_field":"secret"}]}"#;
+    let empty_ok = r#"{"ok":[]}"#;
+
+    let esc = |s: &str| {
+        s.as_bytes()
+            .iter()
+            .map(|b| format!("\\{b:02x}"))
+            .collect::<String>()
+    };
+    let needle_cmd = i64::from_le_bytes(*b"add_srv\"");
+    let needle_act = i64::from_le_bytes(*b"test_con");
+    let needle_req = i64::from_le_bytes(*b"request_");
+
+    let wat = format!(
+        r#"(module
+            (memory (export "memory") 4 8)
+            (data (i32.const 1024) "{open_esc}")
+            (data (i32.const 4096) "{probe_esc}")
+            (data (i32.const 8192) "{empty_esc}")
+            (data (i32.const 10240) "{pref_esc}")
+            (data (i32.const 12288) "{suff_esc}")
+            (func (export "iris_abi_version") (result i32) i32.const 2)
+            (func (export "iris_alloc") (param i32) (result i32) i32.const 32768)
+            (func (export "iris_dealloc") (param i32 i32))
+            (func $find8 (param $ptr i32) (param $len i32) (param $needle i64) (result i32)
+                (local $i i32)
+                (block $end (loop $scan
+                    local.get $i i32.const 8 i32.add local.get $len i32.gt_u br_if $end
+                    local.get $ptr local.get $i i32.add i64.load align=1 local.get $needle i64.eq
+                    if local.get $i return end
+                    local.get $i i32.const 1 i32.add local.set $i br $scan))
+                i32.const -1)
+            (func (export "iris_on_event") (param $ptr i32) (param $len i32) (result i64)
+                (local $pos i32)
+                (local $out i32)
+                (local $j i32)
+                (local $b i32)
+                local.get $ptr local.get $len i64.const {needle_cmd} call $find8
+                i32.const 0 i32.ge_s
+                if
+                    i64.const {open_packed} return
+                end
+                local.get $ptr local.get $len i64.const {needle_act} call $find8
+                i32.const 0 i32.ge_s
+                if
+                    i64.const {probe_packed} return
+                end
+                local.get $ptr local.get $len i64.const {needle_req} call $find8
+                local.tee $pos
+                i32.const 0 i32.ge_s
+                if
+                    i32.const 0 local.set $j
+                    (block $p_done (loop $p_loop
+                        local.get $j i32.const {pref_len} i32.ge_u br_if $p_done
+                        i32.const 16384 local.get $j i32.add
+                        i32.const 10240 local.get $j i32.add i32.load8_u
+                        i32.store8
+                        local.get $j i32.const 1 i32.add local.set $j br $p_loop))
+                    i32.const 16384 i32.const {pref_len} i32.add local.set $out
+                    local.get $pos i32.const 13 i32.add local.set $j
+                    (block $d_done (loop $d_loop
+                        local.get $j local.get $len i32.ge_u br_if $d_done
+                        local.get $ptr local.get $j i32.add i32.load8_u local.tee $b
+                        i32.const 34 i32.eq br_if $d_done
+                        local.get $out local.get $b i32.store8
+                        local.get $out i32.const 1 i32.add local.set $out
+                        local.get $j i32.const 1 i32.add local.set $j br $d_loop))
+                    i32.const 0 local.set $j
+                    (block $s_done (loop $s_loop
+                        local.get $j i32.const {suff_len} i32.ge_u br_if $s_done
+                        local.get $out local.get $j i32.add
+                        i32.const 12288 local.get $j i32.add i32.load8_u
+                        i32.store8
+                        local.get $j i32.const 1 i32.add local.set $j br $s_loop))
+                    local.get $out i32.const {suff_len} i32.add i32.const 16384 i32.sub
+                    i64.extend_i32_u
+                    i64.const 16384 i64.const 32 i64.shl
+                    i64.or return
+                end
+                i64.const {empty_packed})
+        )"#,
+        open_esc = esc(&open_reply),
+        probe_esc = esc(&probe_reply),
+        empty_esc = esc(empty_ok),
+        pref_esc = esc(src_err_prefix),
+        suff_esc = esc(src_err_suffix),
+        pref_len = src_err_prefix.len(),
+        suff_len = src_err_suffix.len(),
+        open_packed = (1024_u64 << 32) | open_reply.len() as u64,
+        probe_packed = (4096_u64 << 32) | probe_reply.len() as u64,
+        empty_packed = (8192_u64 << 32) | empty_ok.len() as u64,
+    );
+
+    let wasm = wat::parse_str(&wat).unwrap();
+    let manifest = serde_json::json!({
+        "id": "test.api002",
+        "name": "WebDAV Remote Storage",
+        "version": "1.0.0",
+        "api_version": iris_api::PLUGIN_API_VERSION,
+        "protocol": 2,
+        "abi": 2,
+        "entry": "plugin.wasm",
+        "permissions": ["media_source", "ui_modal"],
+        "commands": [CommandSpec {
+            id: "add_srv".into(),
+            title: "Add Server".into(),
+            subtitle: None,
+            shortcut_hint: None,
+            context_menu: false,
+        }],
+        "sources": [SourceDescriptor {
+            id: "nas".into(),
+            name: "NAS".into(),
+            ..Default::default()
+        }],
+        "source_provider": SourceProviderSpec {
+            label: "WebDAV Remote Storage".into(),
+            short_name: Some("WebDAV".into()),
+            add_command_id: "add_srv".into(),
+        },
+    });
+    let mut zip_bytes = Vec::new();
+    {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("plugin.json", opts).unwrap();
+        zip.write_all(manifest.to_string().as_bytes()).unwrap();
+        zip.start_file("plugin.wasm", opts).unwrap();
+        zip.write_all(&wasm).unwrap();
+        zip.finish().unwrap();
+    }
+    install_approved(&mut installer, &zip_bytes);
+
+    let hub = Hub::new(Config {
+        installer,
+        bootstrap: None,
+        disabled: BTreeSet::new(),
+        runtime: Setup {
+            resources: resources.clone(),
+            state_directory: dir.0.join("state"),
+            temporary_directory: dir.0.join("temp"),
+            vault: CredentialVault::in_memory(),
+            wake: Arc::new(|| {}),
+        },
+    })
+    .unwrap();
+    let (client, _wake_rx) = hub.open_window(Generation::default(), None).unwrap();
+    let mut ws = WindowSession::new(client, None);
+    wait(|| {
+        ws.poll();
+        ws.is_synced("test.api002") && ws.is_ready("test.api002")
+    });
+
+    // 1. SourceProviderSpec preserves short_name and display_short_name().
+    let providers = ws.source_providers();
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0].0, "test.api002");
+    assert_eq!(providers[0].1.short_name.as_deref(), Some("WebDAV"));
+    assert_eq!(providers[0].1.display_short_name(), "WebDAV");
+
+    // 2. OpenModal preserves visible_when, secondary_actions, and status.
+    assert!(
+        ws.send_user_event(
+            "test.api002",
+            HostEvent::Command {
+                id: "add_srv".into(),
+                snapshot: None,
+            },
+        )
+        .notices
+        .is_empty()
+    );
+    wait(|| {
+        ws.poll();
+        ws.active_modal().is_some()
+    });
+    let (pid, active) = ws.active_modal().unwrap();
+    assert_eq!(pid, "test.api002");
+    assert_eq!(active, &modal_initial);
+
+    // Invalid action identifier rejected synchronously by submit_modal.
+    let bad_submit = ws.submit_modal(
+        "test.api002",
+        "conn.add",
+        BTreeMap::new(),
+        Some("bad action!".into()),
+    );
+    assert!(matches!(
+        bad_submit.notices.as_slice(),
+        [Notice::Error {
+            code: ErrorCode::InvalidArgument,
+            ..
+        }]
+    ));
+
+    // 3. submit_modal delivers action: Some("test_conn") and guest updates modal.status.
+    assert!(
+        ws.submit_modal(
+            "test.api002",
+            "conn.add",
+            BTreeMap::from([("auth".into(), "basic".into())]),
+            Some("test_conn".into()),
+        )
+        .notices
+        .is_empty()
+    );
+    wait(|| {
+        ws.poll();
+        ws.active_modal()
+            .and_then(|(_, m)| m.status.as_ref())
+            .is_some_and(|s| s.text == "Probe OK" && s.color == Some(Color::Accent))
+    });
+
+    // 4. HostCommand::SourceError surfaces structured Notice::SourceError with kind + focus_field.
+    let (_view, req_id) = ws
+        .browse(
+            "test.api002",
+            BrowseTarget {
+                source: "nas".into(),
+                folder: None,
+                query: None,
+                filters: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    let mut got_error = None;
+    wait(|| {
+        for notice in ws.poll().notices {
+            if let Notice::SourceError {
+                plugin,
+                request,
+                error,
+            } = notice
+            {
+                assert_eq!(plugin, "test.api002");
+                assert_eq!(request, req_id);
+                got_error = Some(error);
+            }
+        }
+        got_error.is_some()
+    });
+    assert_eq!(
+        got_error,
+        Some(SourceError {
+            message: "Bad creds".into(),
+            kind: SourceErrorKind::Auth,
+            focus_field: Some("secret".into()),
+        })
+    );
 
     ws.shutdown();
     drop((ws, hub));

@@ -14,7 +14,14 @@ on:
       mode:
         type: string
         required: true
+      mac_continuity_sha256:
+        type: string
+        default: ''
     secrets:
+      IRIS_MAC_CONTINUITY_P12_BASE64:
+        required: false
+      IRIS_MAC_CONTINUITY_PASSWORD:
+        required: false
       IRIS_WINDOWS_PFX_BASE64:
         required: false
       IRIS_WINDOWS_PFX_PASSWORD:
@@ -180,10 +187,13 @@ jobs:
           echo IRIS_NOTARY_PROFILE=iris-release >> "$GITHUB_ENV"
           echo "IRIS_NOTARY_KEYCHAIN=$RUNNER_TEMP/iris-signing.keychain-db" >> "$GITHUB_ENV"
       - name: Sign and package completed application build (macOS)
-        if: runner.os != 'Windows'
+        if: runner.os == 'macOS'
         shell: bash
         env:
           IRIS_MAC_SIGN_IDENTITY: ${{ secrets.IRIS_MAC_SIGN_IDENTITY }}
+          IRIS_MAC_CONTINUITY_P12_BASE64: ${{ inputs.mode == 'local' && secrets.IRIS_MAC_CONTINUITY_P12_BASE64 || '' }}
+          IRIS_MAC_CONTINUITY_PASSWORD: ${{ inputs.mode == 'local' && secrets.IRIS_MAC_CONTINUITY_PASSWORD || '' }}
+          IRIS_MAC_CONTINUITY_SHA256: ${{ inputs.mac_continuity_sha256 }}
         run: |
           set -euo pipefail
           python -B scripts/release/package.py --sdk "$RUNNER_TEMP/media-sdk" --output "$RUNNER_TEMP/iris-dist" --version "$IRIS_PACKAGE_VERSION" --mode "$IRIS_PACKAGE_MODE" --resume --package-only
@@ -212,6 +222,7 @@ jobs:
         shell: bash
         env:
           IRIS_TARGET: ${{ inputs.target }}
+          IRIS_MAC_CONTINUITY_SHA256: ${{ inputs.mac_continuity_sha256 }}
         run: |
           python -B scripts/release/verify_payload.py --dist "$RUNNER_TEMP/iris-dist" \
             --version "$IRIS_PACKAGE_VERSION" --target "$IRIS_TARGET"

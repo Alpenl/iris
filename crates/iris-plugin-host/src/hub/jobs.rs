@@ -50,7 +50,6 @@ pub(super) enum Work {
         result: Result<(Installed, Option<Arc<Manifest>>), ErrorCode>,
     },
     Uninstalled {
-        window: Id,
         plugin: String,
         result: Result<(), ErrorCode>,
     },
@@ -188,7 +187,7 @@ impl Worker {
                 let access = control.window_access(window).ok();
                 let installation_id = control.installed().installation_id.clone();
                 let replay = state.global_updates.clone();
-                // Enqueue replayed global UI updates (`SetTheme`, `SetPresets`, etc.) BEFORE
+                // Enqueue replayed global UI updates (`SetTheme`, `SetPreset`, etc.) BEFORE
                 // publishing `ready`, so any `WindowSession::poll()` observing `ready` is
                 // guaranteed to drain all replayed commands in the same poll cycle.
                 for commands in replay {
@@ -210,6 +209,48 @@ impl Worker {
                 | ErrorCode::QuotaExceeded,
             ) => {}
             Err(error) => self.fail_plugin(plugin, error),
+        }
+    }
+    pub(super) fn pump_uninstalls(&mut self) {
+        // A scan started before an uninstall must not later resurrect its
+        // snapshot. Outstanding load and retiring control jobs can still write.
+        if self.scanning || self.uninstalling.is_empty() {
+            return;
+        }
+        let mut ready = Vec::new();
+        for (id, pending) in &mut self.uninstalling {
+            if self
+                .plugins
+                .get(id)
+                .is_some_and(|p| p.loading.is_some() || p.control.is_some())
+                || self.retiring.iter().any(|c| c.installed().plugin_id == *id)
+            {
+                continue;
+            }
+            if let Some(record) = pending.record.take() {
+                ready.push((record, pending.keep_data));
+            }
+        }
+        for (record, keep_data) in ready {
+            let installer = self.config.installer.clone();
+            let setup = self.config.runtime.clone();
+            let plugin = record.plugin_id.clone();
+            if let Err(error) = self.submit(false, "uninstall", move || {
+                let result = guarded(|| {
+                    installer.uninstall(&record, keep_data, |id| {
+                        remove_installation_data(&setup, id)
+                    })
+                });
+                Work::Uninstalled {
+                    plugin: record.plugin_id,
+                    result,
+                }
+            }) {
+                self.completed(Work::Uninstalled {
+                    plugin,
+                    result: Err(error),
+                });
+            }
         }
     }
     pub(crate) fn completed(&mut self, work: Work) {
@@ -326,6 +367,7 @@ impl Worker {
                         }
                         self.config.disabled.remove(&record.plugin_id);
                         self.dirty = true;
+                        self.publish();
                         if let Some(window) = self.active_window(window)
                             && let Err(err) = window.inbox.push(Notice::Installed(record))
                         {
@@ -335,36 +377,35 @@ impl Worker {
                     Err(error) => self.error(window, None, Some(id), error, None),
                 }
             }
-            Work::Uninstalled {
-                window,
-                plugin,
-                result,
-            } => {
-                self.uninstalling.remove(&plugin);
-                match result {
+            Work::Uninstalled { plugin, result } => {
+                let Some(pending) = self.uninstalling.remove(&plugin) else {
+                    return;
+                };
+                let notice = match result {
                     Ok(()) => {
-                        if let Some(mut state) = self.plugins.remove(&plugin) {
-                            state.stop();
-                            if let Some(control) = state.control.take()
-                                && !control.is_quiescent()
-                            {
-                                self.retiring.push(control);
-                            }
-                        }
+                        self.plugins.remove(&plugin);
                         self.config.disabled.remove(&plugin);
                         self.config.runtime.resources.diagnostics.remove(&plugin);
                         self.set_dev_source(&plugin, None);
                         self.dirty = true;
-                        if let Some(win) = self.active_window(window)
-                            && let Err(err) = win.inbox.push(Notice::Uninstalled(plugin))
-                        {
-                            log::warn!("failed to deliver Uninstalled notice: {err:?}");
+                        self.publish();
+                        Notice::Uninstalled(plugin)
+                    }
+                    Err(code) => {
+                        self.rescan = true;
+                        Notice::UninstallFailed {
+                            plugin,
+                            keep_data: pending.keep_data,
+                            code,
                         }
                     }
-                    Err(error) => {
-                        self.rescan = true;
-                        self.error(window, Some(plugin), None, error, None);
-                    }
+                };
+                if let Some(win) = self
+                    .active_window(pending.window)
+                    .or_else(|| self.windows.values().next())
+                    && let Err(err) = win.inbox.push(notice)
+                {
+                    log::warn!("failed to deliver uninstall result: {err:?}");
                 }
             }
             Work::GithubUpgraded {
@@ -403,7 +444,7 @@ impl Worker {
         let removed_ids: Vec<_> = self
             .plugins
             .keys()
-            .filter(|id| !seen.contains(*id) && !self.uninstalling.contains(*id))
+            .filter(|id| !seen.contains(*id) && !self.uninstalling.contains_key(*id))
             .cloned()
             .collect();
         for id in removed_ids {
@@ -418,7 +459,7 @@ impl Worker {
             }
         }
         for entry in entries {
-            if self.uninstalling.contains(&entry.plugin_id) {
+            if self.uninstalling.contains_key(&entry.plugin_id) {
                 continue;
             }
             let enabled = !self.config.disabled.contains(&entry.plugin_id);
@@ -628,28 +669,39 @@ impl Worker {
         Ok(())
     }
 }
-pub(super) fn remove_installation_data(setup: &Setup, installation_id: &str) {
-    let scope = format!("plugin-v2.{installation_id}");
-    for key in setup.vault.list_scope(&scope).into_keys() {
-        let _ = setup.vault.set_secret(&scope, &key, None);
+pub(super) fn remove_installation_data(
+    setup: &Setup,
+    installation_id: &str,
+) -> Result<(), ErrorCode> {
+    fn removed(result: std::io::Result<()>) -> Result<(), ErrorCode> {
+        match result {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(ErrorCode::IoError),
+        }
     }
-    let _ = std::fs::remove_file(
-        setup
-            .state_directory
-            .join(format!("{installation_id}.json")),
-    );
-    let _ = std::fs::remove_file(
-        setup
-            .state_directory
-            .join(format!("{installation_id}.lock")),
-    );
     let origins = setup.state_directory.join("origins");
-    let _ = std::fs::remove_file(origins.join(format!("{installation_id}.json")));
-    let _ = std::fs::remove_file(origins.join(format!("{installation_id}.lock")));
-    let temp = setup.temporary_directory.join(installation_id);
-    if temp.is_dir() {
-        let _ = std::fs::remove_dir_all(temp);
+    for dir in [&setup.state_directory, &origins] {
+        let path = dir.join(format!("{installation_id}.json"));
+        let lock_path = path.with_extension("lock");
+        let guard = iris_core::fs_util::lock_file(&lock_path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                ErrorCode::Backpressure
+            } else {
+                ErrorCode::IoError
+            }
+        })?;
+        removed(std::fs::remove_file(path))?;
+        drop(guard);
+        removed(std::fs::remove_file(lock_path))?;
     }
+    removed(std::fs::remove_dir_all(
+        setup.temporary_directory.join(installation_id),
+    ))?;
+    setup
+        .vault
+        .delete_scope(&format!("plugin-v2.{installation_id}"))
+        .map_err(|_| ErrorCode::IoError)
 }
 pub(super) fn guarded<T>(f: impl FnOnce() -> Result<T, ErrorCode>) -> Result<T, ErrorCode> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(Err(ErrorCode::Internal))

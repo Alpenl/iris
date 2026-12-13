@@ -22,13 +22,23 @@ fn done(id: Id, result: Value) -> HostEvent<Value> {
         result,
     }
 }
+const FIXTURE_CRED_KEY: &str = "cred.0102030405060708090a0b0c0d0e0f10";
+
 fn fixture(endpoint: &str) -> (WebDav, Mock) {
     let mut plugin = WebDav::default();
     let mut host = MockHost::with_random_fill(42);
     plugin.event(init_event(Role::Control), &mut host).unwrap();
     let (id, task) = host.pop();
     assert!(matches!(task, Task::StateRead { key } if key == "servers"));
-    let servers = json!([{"id":"nas", "name":"NAS", "endpoint":endpoint,"auth":{"kind":"basic","username":"test"},"allow_insecure_auth":true}]).to_string();
+    let servers = json!([{
+        "id": "nas",
+        "name": "NAS",
+        "endpoint": endpoint,
+        "auth": {"kind": "basic", "username": "test"},
+        "credential_key": FIXTURE_CRED_KEY,
+        "allow_insecure_auth": true
+    }])
+    .to_string();
     let commands = plugin
         .event(
             done(id, json!({"ok":{"store_value":servers,"revision":"1"}})),
@@ -45,6 +55,86 @@ fn fixture(endpoint: &str) -> (WebDav, Mock) {
             .unwrap();
     }
     (plugin, host)
+}
+fn complete_probe(
+    plugin: &mut WebDav,
+    host: &mut Mock,
+    window: u64,
+    origin: &str,
+    url: &str,
+    read_stored_secret: bool,
+) -> Vec<HostCommand> {
+    let (origin_op, task) = host.pop();
+    assert!(matches!(task, Task::OriginLookup { .. }));
+    plugin
+        .event(
+            scoped(
+                window,
+                done(
+                    origin_op,
+                    json!({"ok":{"origin":origin,"origin_grant":"991","insecure_auth":true}}),
+                ),
+            ),
+            host,
+        )
+        .unwrap();
+    if read_stored_secret {
+        let (sec_op, task) = host.pop();
+        assert!(matches!(
+            task,
+            Task::SecretRead {
+                bucket: CredentialBucket::Plugin,
+                ..
+            }
+        ));
+        plugin
+            .event(
+                scoped(
+                    window,
+                    done(
+                        sec_op,
+                        json!({"ok":{"store_value":"password","revision":null}}),
+                    ),
+                ),
+                host,
+            )
+            .unwrap();
+    }
+    let (http_op, task) = host.pop();
+    assert!(matches!(task, Task::HttpStart { method, .. } if method == "PROPFIND"));
+    plugin
+        .event(
+            scoped(
+                window,
+                done(
+                    http_op,
+                    json!({"ok":{"state":"response","stream_handle":"980","status":207,"url":url,"headers":[],"written":null}}),
+                ),
+            ),
+            host,
+        )
+        .unwrap();
+    let (read_op, task) = host.pop();
+    assert!(matches!(
+        task,
+        Task::HttpRead {
+            handle: Id(980),
+            ..
+        }
+    ));
+    host.blobs.insert(
+        Id(981),
+        b"<d:multistatus xmlns:d='DAV:'></d:multistatus>".to_vec(),
+    );
+    plugin
+        .event(
+            scoped(
+                window,
+                done(read_op, json!({"ok":{"eof":true,"text":null,"blob":"981"}})),
+            ),
+            host,
+        )
+        .unwrap()
 }
 fn browse(request: u64) -> HostEvent<Value> {
     HostEvent::SourceBrowse {
@@ -73,7 +163,7 @@ fn authorize(plugin: &mut WebDav, host: &mut Mock, window: u64, origin: &str) ->
         .unwrap();
     let (id, task) = host.pop();
     assert!(
-        matches!(task, Task::SecretRead { bucket: CredentialBucket::Plugin, key } if key == "secret.nas")
+        matches!(task, Task::SecretRead { bucket: CredentialBucket::Plugin, key } if key == FIXTURE_CRED_KEY)
     );
     plugin
         .event(
@@ -277,7 +367,7 @@ fn credentials_are_versioned_before_config_commit_and_uncertain_writes_reload() 
         ("endpoint".into(), "https://nas.example/dav/".into()),
         ("auth".into(), "basic".into()),
         ("username".into(), "test".into()),
-        ("secret".into(), "new-password".into()),
+        ("password".into(), "new-password".into()),
     ]);
     for window in [1, 2] {
         plugin
@@ -300,11 +390,21 @@ fn credentials_are_versioned_before_config_commit_and_uncertain_writes_reload() 
                 HostEvent::ModalSubmit {
                     id: "webdav.edit".into(),
                     values: fields.clone(),
+                    action: None,
                 },
             ),
             &mut host,
         )
         .unwrap();
+    let cmds = complete_probe(
+        &mut plugin,
+        &mut host,
+        1,
+        "https://nas.example",
+        "https://nas.example/dav/",
+        false,
+    );
+    assert!(cmds.is_empty());
     let (id, task) = host.pop();
     assert!(
         matches!(task, Task::SecretWrite { key, value:Some(v), .. } if key.starts_with("cred.") && v == "new-password")
@@ -317,6 +417,7 @@ fn credentials_are_versioned_before_config_commit_and_uncertain_writes_reload() 
                 HostEvent::ModalSubmit {
                     id: "webdav.edit".into(),
                     values: fields,
+                    action: None,
                 },
             ),
             &mut host,
@@ -462,13 +563,12 @@ fn xml_and_modal_reject_scope_escape_and_dtd() {
 #[test]
 fn probe_test_and_save_verify_connection_before_saving() {
     let (mut plugin, mut host) = fixture("https://nas.example/dav/");
-    let mut values = BTreeMap::from([
+    let values = BTreeMap::from([
         ("name".into(), "Home NAS".into()),
         ("endpoint".into(), "https://home.example/dav/".into()),
         ("auth".into(), "basic".into()),
         ("username".into(), "yuki".into()),
-        ("secret".into(), "pw".into()),
-        ("_probe".into(), "test".into()),
+        ("password".into(), "pw".into()),
     ]);
     let cmds = plugin
         .event(
@@ -477,6 +577,7 @@ fn probe_test_and_save_verify_connection_before_saving() {
                 HostEvent::ModalSubmit {
                     id: modal::ADD_MODAL_ID.into(),
                     values: values.clone(),
+                    action: Some(modal::TEST_ACTION_ID.into()),
                 },
             ),
             &mut host,
@@ -550,19 +651,29 @@ fn probe_test_and_save_verify_connection_before_saving() {
         .unwrap();
     assert!(host.closed.contains(&Id(880)));
     let [HostCommand::OpenModal { modal }] = tested.as_slice() else {
-        panic!("expected refreshed modal with probe badge, got {tested:?}");
+        panic!("expected refreshed modal with probe status, got {tested:?}");
     };
     assert_eq!(modal.id, modal::ADD_MODAL_ID);
-    assert!(modal.widgets.iter().any(|w| matches!(
-        w,
-        iris_plugin_sdk::api::Widget::Badge { text, .. } if text.contains("已连通 · 2 项")
-    )));
+    assert!(
+        modal
+            .status
+            .as_ref()
+            .is_some_and(|s| s.text.contains("已连通 · 2 项")),
+        "expected declarative modal.status, got {:?}",
+        modal.status
+    );
+    assert!(
+        !modal
+            .widgets
+            .iter()
+            .any(|w| matches!(w, iris_plugin_sdk::api::Widget::Badge { .. })),
+        "probe status must not hijack Widget::Badge"
+    );
     // Test-only probe must NOT persist the server yet.
     assert_eq!(plugin.servers.len(), 1);
 
-    // Submitting with `_probe = "save"` and identical values reuses the verified probe receipt
+    // Primary submit (`action: None`) with identical values reuses the verified probe receipt
     // and commits directly without an extra HTTP roundtrip.
-    values.insert("_probe".into(), "save".into());
     let save_cmds = plugin
         .event(
             scoped(
@@ -570,6 +681,7 @@ fn probe_test_and_save_verify_connection_before_saving() {
                 HostEvent::ModalSubmit {
                     id: modal::ADD_MODAL_ID.into(),
                     values,
+                    action: None,
                 },
             ),
             &mut host,
@@ -617,8 +729,7 @@ fn probe_auth_failure_reports_actionable_error_without_saving() {
         ("endpoint".into(), "https://bad.example/dav/".into()),
         ("auth".into(), "basic".into()),
         ("username".into(), "yuki".into()),
-        ("secret".into(), "wrong".into()),
-        ("_probe".into(), "save".into()),
+        ("password".into(), "wrong".into()),
     ]);
     plugin
         .event(
@@ -627,6 +738,7 @@ fn probe_auth_failure_reports_actionable_error_without_saving() {
                 HostEvent::ModalSubmit {
                     id: modal::ADD_MODAL_ID.into(),
                     values,
+                    action: None,
                 },
             ),
             &mut host,
@@ -668,7 +780,7 @@ fn probe_auth_failure_reports_actionable_error_without_saving() {
 
 #[test]
 fn probe_rejects_commit_and_test_refresh_if_edited_server_was_removed_mid_probe() {
-    for mode in ["save", "test"] {
+    for action in [None, Some(modal::TEST_ACTION_ID)] {
         let (mut plugin, mut host) = fixture("https://nas.example/dav/");
         // Window 1 opens Edit for "nas" and starts a probe reusing stored credentials.
         let edit_cmds = plugin
@@ -693,8 +805,7 @@ fn probe_rejects_commit_and_test_refresh_if_edited_server_was_removed_mid_probe(
             ("endpoint".into(), "https://nas.example/dav/".into()),
             ("auth".into(), "basic".into()),
             ("username".into(), "test".into()),
-            ("secret".into(), String::new()),
-            ("_probe".into(), mode.into()),
+            ("password".into(), String::new()),
         ]);
         plugin
             .event(
@@ -703,6 +814,7 @@ fn probe_rejects_commit_and_test_refresh_if_edited_server_was_removed_mid_probe(
                     HostEvent::ModalSubmit {
                         id: modal::EDIT_MODAL_ID.into(),
                         values,
+                        action: action.map(str::to_owned),
                     },
                 ),
                 &mut host,
@@ -786,14 +898,14 @@ fn probe_rejects_commit_and_test_refresh_if_edited_server_was_removed_mid_probe(
             .unwrap();
         assert!(
             plugin.servers.is_empty(),
-            "mode={mode}: removed server must never be resurrected"
+            "action={action:?}: removed server must never be resurrected"
         );
         assert!(
             matches!(
                 cmds.as_slice(),
                 [HostCommand::ShowToast { message }] if message.contains("已经被移除")
             ),
-            "mode={mode}: expected stale-removed error toast, got {cmds:?}"
+            "action={action:?}: expected stale-removed error toast, got {cmds:?}"
         );
     }
 }
@@ -806,8 +918,7 @@ fn probe_save_after_blocks_commit_and_reloads_when_lost_scope_invalidates_loaded
     let values = BTreeMap::from([
         ("name".into(), "Office NAS".into()),
         ("endpoint".into(), "https://office.example/dav/".into()),
-        ("auth".into(), "none".into()),
-        ("_probe".into(), "save".into()),
+        ("auth".into(), "anonymous".into()),
     ]);
     plugin
         .event(
@@ -816,6 +927,7 @@ fn probe_save_after_blocks_commit_and_reloads_when_lost_scope_invalidates_loaded
                 HostEvent::ModalSubmit {
                     id: modal::ADD_MODAL_ID.into(),
                     values,
+                    action: None,
                 },
             ),
             &mut host,
@@ -904,8 +1016,7 @@ fn stale_probe_seq_completion_preserves_active_probe() {
     let values = BTreeMap::from([
         ("name".into(), "Active".into()),
         ("endpoint".into(), "https://active.example/dav/".into()),
-        ("auth".into(), "none".into()),
-        ("_probe".into(), "test".into()),
+        ("auth".into(), "anonymous".into()),
     ]);
     plugin
         .event(
@@ -914,6 +1025,7 @@ fn stale_probe_seq_completion_preserves_active_probe() {
                 HostEvent::ModalSubmit {
                     id: modal::ADD_MODAL_ID.into(),
                     values,
+                    action: Some(modal::TEST_ACTION_ID.into()),
                 },
             ),
             &mut host,
@@ -962,5 +1074,426 @@ fn stale_probe_seq_completion_preserves_active_probe() {
     assert!(
         !host.closed.contains(&active_op),
         "active probe operation must not be cancelled by stale seq completion"
+    );
+}
+
+#[test]
+fn manifest_and_declarative_modal_expose_0_0_2_contracts() {
+    use iris_plugin_sdk::api::{FieldCondition, ModalAction, Widget, v2::Manifest};
+
+    let manifest: Manifest = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+    manifest.validate().unwrap();
+    assert_eq!(
+        manifest.api_version.as_deref(),
+        Some(iris_plugin_sdk::api::PLUGIN_API_VERSION)
+    );
+    assert_eq!(
+        manifest
+            .source_provider
+            .as_ref()
+            .map(|p| p.display_short_name()),
+        Some("WebDAV")
+    );
+
+    let add = modal::build_modal(None, false);
+    assert_eq!(add.id, modal::ADD_MODAL_ID);
+    assert_eq!(
+        add.secondary_actions,
+        vec![ModalAction {
+            id: "test".into(),
+            label: "测试连接".into(),
+        }]
+    );
+    assert!(add.status.is_none());
+
+    let auth_options: Vec<String> = add
+        .widgets
+        .iter()
+        .find_map(|w| match w {
+            Widget::Select { id, options, .. } if id == "auth" => {
+                Some(options.iter().map(|o| o.value.clone()).collect())
+            }
+            _ => None,
+        })
+        .expect("auth select");
+    assert_eq!(auth_options, vec!["basic", "token", "anonymous"]);
+
+    let find_input = |target: &str| {
+        add.widgets
+            .iter()
+            .find_map(|w| match w {
+                Widget::Input {
+                    id,
+                    secret,
+                    visible_when,
+                    ..
+                } if id == target => Some((*secret, visible_when.clone())),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing input `{target}`"))
+    };
+    assert_eq!(
+        find_input("username"),
+        (false, Some(FieldCondition::equals("auth", "basic")))
+    );
+    assert_eq!(
+        find_input("password"),
+        (true, Some(FieldCondition::equals("auth", "basic")))
+    );
+    assert_eq!(
+        find_input("token"),
+        (true, Some(FieldCondition::equals("auth", "token")))
+    );
+    assert!(add.widgets.iter().any(|w| matches!(
+        w,
+        Widget::Label {
+            muted: true,
+            visible_when: Some(cond),
+            ..
+        } if *cond == FieldCondition::equals_any("auth", ["basic", "token"])
+    )));
+
+    let probed = modal::build_modal_with_probe(None, false, Some(7));
+    assert!(
+        probed
+            .status
+            .as_ref()
+            .is_some_and(|s| s.text == "已连通 · 7 项" && s.color.is_some())
+    );
+    assert!(
+        !probed
+            .widgets
+            .iter()
+            .any(|w| matches!(w, Widget::Badge { .. }))
+    );
+
+    // Legacy auth values and `secret` field are strictly rejected.
+    for (auth, key) in [("bearer", "secret"), ("none", "secret")] {
+        let legacy = BTreeMap::from([
+            ("name".into(), "Legacy".into()),
+            ("endpoint".into(), "https://legacy.example/dav/".into()),
+            ("auth".into(), auth.into()),
+            (key.into(), "tok".into()),
+        ]);
+        assert!(modal::validate_modal_submit(&[], modal::ADD_MODAL_ID, None, &legacy).is_err());
+    }
+}
+
+#[test]
+fn structured_source_errors_emit_kinds_and_exact_focus_fields() {
+    let mut plugin = WebDav::default();
+    let mut host = MockHost::with_random_fill(42);
+    plugin.event(init_event(Role::Control), &mut host).unwrap();
+    let (id, _) = host.pop();
+    let servers = json!([
+        {
+            "id": "basic-nas",
+            "name": "Basic NAS",
+            "endpoint": "https://basic.example/dav/",
+            "auth": {"kind": "basic", "username": "alice"},
+            "credential_key": "cred.11111111111111111111111111111111"
+        },
+        {
+            "id": "token-nas",
+            "name": "Token NAS",
+            "endpoint": "https://token.example/dav/",
+            "auth": {"kind": "bearer"},
+            "credential_key": "cred.22222222222222222222222222222222"
+        },
+        {
+            "id": "anon-nas",
+            "name": "Anon NAS",
+            "endpoint": "https://anon.example/dav/",
+            "auth": {"kind": "none"}
+        }
+    ])
+    .to_string();
+    plugin
+        .event(
+            done(id, json!({"ok":{"store_value":servers,"revision":"1"}})),
+            &mut host,
+        )
+        .unwrap();
+    plugin
+        .event(
+            scoped(1, HostEvent::WindowOpened { snapshot: None }),
+            &mut host,
+        )
+        .unwrap();
+
+    let run_http = |plugin: &mut WebDav,
+                    host: &mut Mock,
+                    req: u64,
+                    source_id: &str,
+                    origin: &str,
+                    url: &str,
+                    has_secret: bool,
+                    status: u16,
+                    headers: serde_json::Value| {
+        plugin
+            .event(
+                scoped(
+                    1,
+                    HostEvent::SourceBrowse {
+                        request_id: Id(req),
+                        source_id: source_id.into(),
+                        folder_id: None,
+                        page: None,
+                        query: None,
+                        filters: BTreeMap::new(),
+                    },
+                ),
+                host,
+            )
+            .unwrap();
+        let (origin_op, _) = host.pop();
+        plugin
+            .event(
+                scoped(
+                    1,
+                    done(
+                        origin_op,
+                        json!({"ok":{"origin":origin,"origin_grant":"991","insecure_auth":false}}),
+                    ),
+                ),
+                host,
+            )
+            .unwrap();
+        if has_secret {
+            let (sec_op, task) = host.pop();
+            assert!(matches!(task, Task::SecretRead { .. }));
+            plugin
+                .event(
+                    scoped(
+                        1,
+                        done(sec_op, json!({"ok":{"store_value":"pw","revision":null}})),
+                    ),
+                    host,
+                )
+                .unwrap();
+        }
+        let (http_op, task) = host.pop();
+        assert!(matches!(task, Task::HttpStart { .. }));
+        plugin
+            .event(
+                scoped(
+                    1,
+                    done(
+                        http_op,
+                        json!({"ok":{"state":"response","stream_handle":"900","status":status,"url":url,"headers":headers,"written":null}}),
+                    ),
+                ),
+                host,
+            )
+            .unwrap()
+    };
+
+    // Basic auth 401 -> SourceErrorKind::Auth + focus_field = Some("password").
+    let cmds = run_http(
+        &mut plugin,
+        &mut host,
+        10,
+        "basic-nas",
+        "https://basic.example",
+        "https://basic.example/dav/",
+        true,
+        401,
+        json!([["WWW-Authenticate", "Basic realm=\"dav\""]]),
+    );
+    assert!(matches!(
+        cmds.as_slice(),
+        [HostCommand::SourceError {
+            request_id: Id(10),
+            kind: SourceErrorKind::Auth,
+            focus_field: Some(field),
+            ..
+        }] if field == "password"
+    ));
+
+    // Bearer token auth 401 -> SourceErrorKind::Auth + focus_field = Some("token").
+    let cmds = run_http(
+        &mut plugin,
+        &mut host,
+        11,
+        "token-nas",
+        "https://token.example",
+        "https://token.example/dav/",
+        true,
+        401,
+        json!([]),
+    );
+    assert!(matches!(
+        cmds.as_slice(),
+        [HostCommand::SourceError {
+            request_id: Id(11),
+            kind: SourceErrorKind::Auth,
+            focus_field: Some(field),
+            ..
+        }] if field == "token"
+    ));
+
+    // Anonymous 401 skips SecretRead and emits Auth with focus_field = None.
+    let cmds = run_http(
+        &mut plugin,
+        &mut host,
+        12,
+        "anon-nas",
+        "https://anon.example",
+        "https://anon.example/dav/",
+        false,
+        401,
+        json!([]),
+    );
+    assert!(matches!(
+        cmds.as_slice(),
+        [HostCommand::SourceError {
+            request_id: Id(12),
+            kind: SourceErrorKind::Auth,
+            focus_field: None,
+            ..
+        }]
+    ));
+
+    // Digest-only 401 -> Config + focus_field = None.
+    let cmds = run_http(
+        &mut plugin,
+        &mut host,
+        13,
+        "basic-nas",
+        "https://basic.example",
+        "https://basic.example/dav/",
+        true,
+        401,
+        json!([["WWW-Authenticate", "Digest realm=\"dav\""]]),
+    );
+    assert!(matches!(
+        cmds.as_slice(),
+        [HostCommand::SourceError {
+            request_id: Id(13),
+            kind: SourceErrorKind::Config,
+            focus_field: None,
+            ..
+        }]
+    ));
+
+    // HTTP 302 redirect -> Config + focus_field = Some("endpoint").
+    let cmds = run_http(
+        &mut plugin,
+        &mut host,
+        14,
+        "anon-nas",
+        "https://anon.example",
+        "https://anon.example/dav/",
+        false,
+        302,
+        json!([]),
+    );
+    assert!(matches!(
+        cmds.as_slice(),
+        [HostCommand::SourceError {
+            request_id: Id(14),
+            kind: SourceErrorKind::Config,
+            focus_field: Some(field),
+            ..
+        }] if field == "endpoint"
+    ));
+
+    // HTTP 404 -> NotFound + focus_field = Some("base_path").
+    let cmds = run_http(
+        &mut plugin,
+        &mut host,
+        15,
+        "anon-nas",
+        "https://anon.example",
+        "https://anon.example/dav/",
+        false,
+        404,
+        json!([]),
+    );
+    assert!(matches!(
+        cmds.as_slice(),
+        [HostCommand::SourceError {
+            request_id: Id(15),
+            kind: SourceErrorKind::NotFound,
+            focus_field: Some(field),
+            ..
+        }] if field == "base_path"
+    ));
+
+    // HTTP 503 -> Network + focus_field = None.
+    let cmds = run_http(
+        &mut plugin,
+        &mut host,
+        16,
+        "anon-nas",
+        "https://anon.example",
+        "https://anon.example/dav/",
+        false,
+        503,
+        json!([]),
+    );
+    assert!(matches!(
+        cmds.as_slice(),
+        [HostCommand::SourceError {
+            request_id: Id(16),
+            kind: SourceErrorKind::Network,
+            focus_field: None,
+            ..
+        }]
+    ));
+
+    // Missing source -> NotFound + focus_field = None.
+    let cmds = plugin
+        .event(
+            scoped(
+                1,
+                HostEvent::SourceBrowse {
+                    request_id: Id(17),
+                    source_id: "removed-nas".into(),
+                    folder_id: None,
+                    page: None,
+                    query: None,
+                    filters: BTreeMap::new(),
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(matches!(
+        cmds.as_slice(),
+        [HostCommand::SourceError {
+            request_id: Id(17),
+            kind: SourceErrorKind::NotFound,
+            focus_field: None,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn decode_servers_requires_cred_hex_keys_and_rejects_legacy_secret_keys() {
+    let missing_key = r#"[{"id":"nas","name":"NAS","endpoint":"https://nas.example/dav/","auth":{"kind":"basic","username":"u"}}]"#;
+    assert_eq!(
+        config::decode_servers(Some(missing_key)),
+        Err(ErrorCode::InvalidArgument)
+    );
+
+    let legacy_key = r#"[{"id":"nas","name":"NAS","endpoint":"https://nas.example/dav/","auth":{"kind":"basic","username":"u"},"credential_key":"secret.nas"}]"#;
+    assert_eq!(
+        config::decode_servers(Some(legacy_key)),
+        Err(ErrorCode::InvalidArgument)
+    );
+
+    let anon_with_key = r#"[{"id":"nas","name":"NAS","endpoint":"https://nas.example/dav/","auth":{"kind":"none"},"credential_key":"cred.01020304"}]"#;
+    assert_eq!(
+        config::decode_servers(Some(anon_with_key)),
+        Err(ErrorCode::InvalidArgument)
+    );
+
+    let valid = r#"[{"id":"nas","name":"NAS","endpoint":"https://nas.example/dav/","auth":{"kind":"basic","username":"u"},"credential_key":"cred.0102030405060708090a0b0c0d0e0f10"}]"#;
+    let decoded = config::decode_servers(Some(valid)).unwrap();
+    assert_eq!(
+        config::secret_key(&decoded[0]),
+        Some("cred.0102030405060708090a0b0c0d0e0f10")
     );
 }

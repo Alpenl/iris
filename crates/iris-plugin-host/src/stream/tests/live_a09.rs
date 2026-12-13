@@ -777,7 +777,6 @@ fn a09_guest_virtual_hls_rolling_context_evolution_rollback_rejection_control_fa
                 "role": "control",
                 "generation": Generation::default(),
                 "capabilities": [],
-                "features": [],
                 "snapshot": null
             }))
             .unwrap(),

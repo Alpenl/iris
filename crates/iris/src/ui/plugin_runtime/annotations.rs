@@ -5,7 +5,7 @@ use super::super::{
 use crate::{
     assets::Icon,
     theme::ThemeTokens,
-    ui::kit::{compact_icon_button, ellipsis_text, form::chip_button, ghost, hstack, tip, vstack},
+    ui::kit::{Button, ellipsis_text, form::chip_button, hstack, tip, vstack},
 };
 use gpui::{
     App, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, MouseButton,
@@ -120,6 +120,41 @@ impl WindowShell {
         }
     }
 
+    pub(in crate::ui) fn toggle_photo_rejection(
+        &mut self,
+        displayed: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.gallery_open() || self.photo_open_failed() || !self.app.can_cull_photos() {
+            self.show_toast(
+                self.ui_locale().pick(
+                    "当前照片无法保存标记",
+                    "Annotations are unavailable for this photo",
+                ),
+                cx,
+            );
+            return;
+        }
+        let Some(uri) = self.annotation_uri() else {
+            return;
+        };
+        let rejected = self
+            .catalog()
+            .store()
+            .annotations(&uri)
+            .is_some_and(|v| v.rejected);
+        // A sibling may have fulfilled the intent of a button before its click
+        // was delivered. Never turn an old "Reject" click into "Unreject".
+        if displayed.is_none_or(|shown| shown == rejected) {
+            self.native_annotation(
+                Some(StoreAnnotationEdit::Rejected {
+                    rejected: !rejected,
+                }),
+                cx,
+            );
+        }
+    }
+
     pub(in crate::ui) fn next_quick_marker_id(&self, position_ms: u64) -> String {
         let existing = self
             .annotation_uri()
@@ -146,6 +181,9 @@ impl WindowShell {
         edit: Option<StoreAnnotationEdit>,
         cx: &mut Context<Self>,
     ) {
+        if edit.is_some() && (self.gallery_open() || self.photo_open_failed()) {
+            return;
+        }
         let job = self.app.begin_host_annotation(edit);
         self.run_host_annotation(job, cx);
     }
@@ -155,6 +193,9 @@ impl WindowShell {
         action: PhotoHistoryAction,
         cx: &mut Context<Self>,
     ) {
+        if self.gallery_open() || self.photo_open_failed() {
+            return;
+        }
         let job = self.app.begin_photo_history(action);
         self.run_host_annotation(job, cx);
     }
@@ -266,12 +307,12 @@ impl WindowShell {
 
 /// Report only visible pieces of real controls. A clipped or offscreen control
 /// cannot be clicked by the window harness.
-fn photo_button(
+pub(in crate::ui) fn photo_button<B: ParentElement + Styled>(
     m: &WindowShell,
     kind: &'static str,
     index: usize,
-    button: gpui::Stateful<gpui::Div>,
-) -> gpui::Stateful<gpui::Div> {
+    button: B,
+) -> B {
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let button = {
         let probes = m.chrome.probes.photo_buttons.clone();
@@ -295,7 +336,11 @@ fn photo_button(
     button
 }
 
-fn photo_filters(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> gpui::Div {
+pub(in crate::ui) fn photo_filters(
+    model: &Entity<WindowShell>,
+    t: ThemeTokens,
+    cx: &App,
+) -> gpui::Div {
     use PhotoColorFilter as Color;
     use PhotoRatingFilter as Rating;
     let m = model.read(cx);
@@ -336,7 +381,8 @@ fn photo_filters(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> gpui:
         let selected = current.color == color;
         let id = ("photo-color-filter", id);
         let choice = if let Some(label) = label {
-            ghost(id, selected, t)
+            Button::ghost(id, t)
+                .selected(selected)
                 .min_w(t.control_h_sm)
                 .h(t.control_h_sm)
                 .when(selected, |d| d.border_1().border_color(t.text))
@@ -387,7 +433,24 @@ fn photo_filters(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> gpui:
                     1,
                     loc.pick("未评分", "Unrated").to_owned(),
                     Rating::Unrated,
-                )),
+                ))
+                .child(
+                    photo_button(
+                        m,
+                        "hide-rejected",
+                        0,
+                        chip_button(
+                            "photo-hide-rejected",
+                            loc.pick("隐藏已淘汰", "Hide rejected"),
+                            current.hide_rejected,
+                            t,
+                        ),
+                    )
+                    .on_click(on_filter(PhotoFilter {
+                        hide_rejected: !current.hide_rejected,
+                        ..current
+                    })),
+                ),
         )
         .child(row().children((1u8..=5).map(|stars| {
             rating_choice(
@@ -461,7 +524,10 @@ pub(in crate::ui) fn render_personal_annotations(
                 Icon::Star
             };
             let action = iris_core::keymap::PHOTO_RATING_ACTIONS[usize::from(rating)];
-            compact_icon_button(id, glyph, filled, true, t).tooltip(m.act_tip(label, action))
+            Button::compact_icon(id, glyph, t)
+                .selected(filled)
+                .accent_when_selected(true)
+                .tooltip(m.act_tip(label, action))
         } else {
             chip_button(id, label, current_rating == rating, t)
         };
@@ -483,14 +549,15 @@ pub(in crate::ui) fn render_personal_annotations(
         let button = if !photo {
             chip_button(id, name, selected, t)
         } else if let Some(color) = color {
-            ghost(id, selected, t)
+            Button::ghost(id, t)
+                .selected(selected)
                 .min_w(t.control_h_sm)
                 .h(t.control_h_sm)
                 .when(selected, |d| d.border_1().border_color(t.text))
                 .child(div().size(t.icon_sm).rounded_full().bg(label_swatch(color)))
                 .tooltip(tip(name, None))
         } else {
-            compact_icon_button(id, Icon::Close, false, false, t)
+            Button::compact_icon(id, Icon::Close, t)
                 .tooltip(tip(loc.pick("清除色标", "Clear color label"), None))
         };
         button
@@ -545,21 +612,51 @@ pub(in crate::ui) fn render_personal_annotations(
                     .map(|(action, id, label)| {
                         let enabled = m.app.can_replay_photo_edit(action);
                         photo_button(m, id, 0, chip_button(id, label, false, t))
-                            .tooltip(m.act_tip(label, id))
-                            .when(!enabled, |d| d.opacity(0.45).cursor_default())
-                            .when(enabled, |d| {
-                                d.on_click(model_listener(model, move |this, _, _, cx| {
-                                    if this.playback().load_generation() == generation {
-                                        this.replay_photo_edit(action, cx);
-                                    }
-                                }))
-                            })
+                            .disabled_with_tip(
+                                !enabled,
+                                match action {
+                                    PhotoHistoryAction::Undo => loc.pick(
+                                        "当前无法撤销照片更改",
+                                        "No photo edit available to undo",
+                                    ),
+                                    PhotoHistoryAction::Redo => loc.pick(
+                                        "当前无法重做照片更改",
+                                        "No photo edit available to redo",
+                                    ),
+                                },
+                                m.act_tip(label, id),
+                            )
+                            .on_click(model_listener(model, move |this, _, _, cx| {
+                                if this.playback().load_generation() == generation
+                                    && this.app.can_replay_photo_edit(action)
+                                {
+                                    this.replay_photo_edit(action, cx);
+                                }
+                            }))
                     });
+                    let rejected = value.rejected;
+                    let label = if rejected {
+                        loc.pick("取消淘汰", "Unreject")
+                    } else {
+                        loc.pick("淘汰", "Reject")
+                    };
+                    let reject = photo_button(
+                        m,
+                        "photo_reject",
+                        0,
+                        chip_button("photo_reject", label, rejected, t),
+                    )
+                    .tooltip(m.act_tip(label, "photo_reject"))
+                    .on_click(model_listener(model, move |this, _, _, cx| {
+                        if this.playback().load_generation() == generation {
+                            this.toggle_photo_rejection(Some(rejected), cx);
+                        }
+                    }));
                     let auto = m.app.photo_auto_advance();
                     panel
                         .child(row(
-                            loc.pick("标记历史", "Mark history"),
-                            hstack(4.).children(history),
+                            loc.pick("标记", "Marks"),
+                            controls().child(reject).children(history),
                         ))
                         .child(row(
                             loc.pick("评分后自动下一张", "Advance after rating"),
@@ -571,9 +668,12 @@ pub(in crate::ui) fn render_personal_annotations(
                                     "photo-auto-advance",
                                     auto,
                                     t,
-                                    model_listener(model, move |this, _, _, cx| {
-                                        if this.playback().load_generation() == generation {
-                                            this.app.set_photo_auto_advance(!auto);
+                                    None,
+                                    model_listener(model, move |this, &next, _, cx| {
+                                        if this.playback().load_generation() == generation
+                                            && this.app.can_cull_photos()
+                                        {
+                                            this.app.set_photo_auto_advance(next);
                                             this.notify_ui(cx);
                                         }
                                     }),

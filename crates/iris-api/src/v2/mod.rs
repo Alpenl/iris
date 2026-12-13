@@ -10,7 +10,7 @@ pub mod task_result;
 pub mod wire;
 pub use wire::{
     AspectMode, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, HostCommand, HostEvent,
-    LogLevel, QueueOrder, SidebarTab,
+    LogLevel, QueueOrder, SidebarTab, SourceErrorKind,
 };
 
 pub use crate::integer::{Id, WireU64};

@@ -23,17 +23,22 @@ mod action_view;
 mod actions;
 mod chrome;
 mod context_menu;
+#[cfg(any(debug_assertions, feature = "devtools"))]
+mod control_preview;
 mod controls;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 mod debug_cmd;
 mod dialogs;
 mod events;
+mod focus;
 mod info;
 mod kit;
 mod native_photo;
 mod nav;
 mod palette;
 mod photo_controls;
+mod photo_gallery;
+mod photo_transfer;
 mod plugin_ctrl;
 mod plugin_runtime;
 mod plugin_ui;
@@ -55,6 +60,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chrome::TitlebarState;
 use futures::StreamExt;
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Context, CursorStyle, Entity, ExternalPaths,
@@ -62,7 +68,6 @@ use gpui::{
     RenderImage, Styled, Subscription, Task, WeakEntity, Window, canvas, div,
     prelude::FluentBuilder, px,
 };
-use iris_api::TitlebarMode;
 use iris_app::{
     AppModel, CatalogController, InitialWindowMode, MediaKeyInput, MediaKeyOutcome, OpenOrigin,
     PlaybackController, PlaybackView, PluginController, StartupWorkbench,
@@ -97,12 +102,17 @@ pub(in crate::ui) struct WindowShell {
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pause_dispatches: u64,
     #[cfg(any(debug_assertions, feature = "devtools"))]
+    timeline_activity: debug_cmd::TimelineActivity,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
     render_probe: Option<std::rc::Rc<std::cell::RefCell<debug_cmd::RenderProbe>>>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    control_preview: Option<Box<control_preview::Preview>>,
     pub(in crate::ui) app: AppModel,
     window_handle: AnyWindowHandle,
     focus: FocusHandle,
     viewport: Viewport,
     photos: native_photo::NativePhotos,
+    photo_transfer: photo_transfer::PhotoTransfer,
     catalog_ui: CatalogUiState,
     overlays: OverlayState,
     text_inputs: TextInputHub,
@@ -219,10 +229,8 @@ impl WindowShell {
         platform::sync_window_icon(window);
         platform::sync_window_appearance(window, initial_tokens.is_dark());
         if platform::IS_MACOS {
-            let show_tl = opening_fullscreen
-                || initial_shell.titlebar != TitlebarMode::Hidden
-                || app.settings().directory_open;
-            platform::sync_traffic_lights(window, show_tl, f32::from(initial_tokens.titlebar_h));
+            // The first frame is the empty window with a full titlebar.
+            platform::sync_traffic_lights(window, true, f32::from(initial_tokens.titlebar_h));
         }
         if app.settings().always_on_top && !(platform::IS_MACOS && opening_fullscreen) {
             platform::set_always_on_top(window, true);
@@ -271,6 +279,7 @@ impl WindowShell {
                         this.chrome.titlebar_hover = false;
                     }
                     this.end_photo_peek(None, cx);
+                    this.photo_transfer.cancel_current();
                     this.app.playback_mut().reset_speed_shortcut_ramp();
                 }
                 this.sync_window_and_viewport(window, cx);
@@ -377,12 +386,17 @@ impl WindowShell {
             #[cfg(any(debug_assertions, feature = "devtools"))]
             pause_dispatches: 0,
             #[cfg(any(debug_assertions, feature = "devtools"))]
+            timeline_activity: debug_cmd::TimelineActivity::default(),
+            #[cfg(any(debug_assertions, feature = "devtools"))]
             render_probe: None,
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            control_preview: None,
             app,
             window_handle,
             focus,
             viewport: Viewport::new(video),
             photos: native_photo::NativePhotos::default(),
+            photo_transfer: photo_transfer::PhotoTransfer::default(),
             catalog_ui: CatalogUiState::default(),
             overlays: OverlayState::default(),
             text_inputs,
@@ -408,7 +422,27 @@ impl WindowShell {
         }
     }
 
+    fn open_dropped_paths(
+        &mut self,
+        paths: &ExternalPaths,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_active_modal() {
+            return;
+        }
+        let wid = self.window_id;
+        let dropped = paths.paths().to_vec();
+        cx.defer(move |cx| {
+            WindowManager::route_open_paths_from_window(wid, OpenOrigin::DropOnWindow, dropped, cx);
+        });
+    }
+
     pub(super) fn handle_platform_media_key(&mut self, key: MediaKey, cx: &mut Context<Self>) {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        if self.control_preview.is_some() {
+            return;
+        }
         let input = match key {
             MediaKey::Play => MediaKeyInput::Play,
             MediaKey::Pause => MediaKeyInput::Pause,
@@ -442,9 +476,6 @@ impl WindowShell {
         }
         self.sync_plugin_modal_focus(window);
         self.sync_theme_tokens(cx);
-        let init_shell = self.effective_shell_config();
-        self.chrome.last_titlebar_hidden = init_shell.titlebar == TitlebarMode::Hidden;
-        self.chrome.startup_synced = true;
         self.reconcile_plugin_presets(Some(window), cx);
         self.app.rebuild_directory_rows();
         self.sync_favorite_scan_handle();
@@ -648,7 +679,7 @@ impl WindowShell {
         self.sync_native_photo(cx);
         let t = ThemeTokens::of(cx);
         let pres = self.shell_presentation();
-        let inset = if pres.dock_floating && self.chrome.chrome_visible {
+        let inset = if self.dock_is_visible() {
             let extra = if pres.floating_dock.margin_bottom > 0. {
                 pres.floating_dock.margin_bottom + 6.
             } else {
@@ -660,7 +691,7 @@ impl WindowShell {
         };
         let rect_h = self.active().rect.get().map(|r| r.0[3]).unwrap_or(0.);
         let height = if self.is_fullscreen() {
-            self.chrome.geometry.last_viewport_height().max(rect_h)
+            f64::from(self.chrome.last_viewport_h).max(rect_h)
         } else {
             rect_h
         };
@@ -669,7 +700,7 @@ impl WindowShell {
 
     #[inline]
     pub(in crate::ui) fn modal_scrim_top(&self, t: ThemeTokens) -> Pixels {
-        if self.shell_presentation().docked_titlebar {
+        if self.shell_presentation().titlebar == TitlebarState::Docked {
             t.titlebar_h
         } else {
             px(0.)
@@ -692,17 +723,6 @@ impl WindowShell {
             && !self.has_active_modal()
             && self.overlays.popover.is_none()
             && self.overlays.context_menu.is_none()
-            && (!self.windowed_titlebar_hidden()
-                || (self.docked_sidebar_open()
-                    && self.effective_shell_config().shows_sidebar_entries()))
-    }
-
-    pub(in crate::ui) fn show_overlay_titlebar(&self) -> bool {
-        self.overlay_titlebar_enabled()
-            && !self.has_active_modal()
-            && (self.chrome.titlebar_hover
-                || self.app_menu_visible()
-                || self.overlays.popover == Some(state::PopoverKind::Presets))
     }
 
     /// Returns `Some(new_title)` only when the desired window title differs from `current`,
@@ -741,8 +761,10 @@ impl WindowShell {
         }
         let cleared = self.text_inputs.active_form_key.take().is_some();
         let was_form_focused = self.text_inputs.form_focus.is_focused(window);
+        if was_form_focused {
+            self.focus_surface(window);
+        }
         if cleared || was_form_focused {
-            self.focus.focus(window);
             self.notify_ui(cx);
         }
     }
@@ -767,7 +789,7 @@ impl WindowShell {
         // 1. Main-queue async turn (`dispatch_async_f` via ForegroundExecutor): runs strictly
         //    after AppKit's synchronous `windowDidResize:` calls GPUI's `move_traffic_light()`.
         //    Follow up once after a short delay so `windowDidExitFullScreen:` cannot leave
-        //    traffic lights visible in hidden-titlebar (`Minimal`) windowed mode.
+        //    traffic lights visible in frameless overlay-titlebar windowed mode.
         self.chrome._traffic_lights_resync = Some(cx.spawn_in(window, async move |this, cx| {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.sync_macos_traffic_lights(window, cx);
@@ -789,37 +811,43 @@ impl WindowShell {
         });
     }
 
+    /// GPUI can paint a new size before delivering its bounds notification.
+    /// Both paths must cross the drawer breakpoint on the same frame.
+    fn changed_viewport(&self, window: &Window) -> Option<(f32, f32)> {
+        let size = window.viewport_size();
+        let w = f32::from(size.width);
+        let h = f32::from(size.height);
+        (w.is_finite()
+            && h.is_finite()
+            && w > 0.
+            && h > 0.
+            && (w != self.chrome.last_viewport_w || h != self.chrome.last_viewport_h))
+            .then_some((w, h))
+    }
+
+    fn apply_viewport_size(&mut self, (w, h): (f32, f32)) {
+        self.chrome.last_viewport_w = w;
+        self.chrome.last_viewport_h = h;
+        if !self.sidebar_floats() && self.overlays.dir_popup.is_open() {
+            self.overlays.dir_popup = chrome::DirectoryPopup::Hidden;
+            self.catalog_ui.sidebar_kb_active = false;
+            self.catalog_ui.source_tab_dropdown_open = false;
+        }
+    }
+
     pub(in crate::ui) fn sync_window_and_viewport(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let vp_size = window.viewport_size();
-        let vp_w = f32::from(vp_size.width);
-        let vp_h = f32::from(vp_size.height);
-        let mut vp_changed = false;
-        if vp_w.is_finite() && vp_w > 0. {
-            self.chrome.last_viewport_w = vp_w;
-            vp_changed = true;
-        }
-        if vp_h.is_finite() && vp_h > 0. {
-            self.chrome.last_viewport_h = vp_h;
-            vp_changed = true;
+        if let Some(size) = self.changed_viewport(window) {
+            self.apply_viewport_size(size);
         }
         self.sync_fullscreen(window, cx);
         self.reconcile_app_menu();
         if self.plugins().modal().focus_pending() {
             self.sync_plugin_modal_focus(window);
         }
-        if vp_changed && !self.sidebar_floats() && self.overlays.dir_popup.is_open() {
-            // Widened past the dock threshold (and non-portrait): docked sidebar takes over.
-            self.overlays.dir_popup = chrome::DirectoryPopup::Hidden;
-            self.catalog_ui.sidebar_kb_active = false;
-            self.catalog_ui.source_tab_dropdown_open = false;
-        }
-        self.chrome
-            .geometry
-            .set_viewport_height(f32::from(vp_size.height) as f64);
         let user_resized = self.snapshot_window_state(window, cx);
         let scale = window.scale_factor() as f64;
         self.chrome.geometry.set_scale(scale);
@@ -918,6 +946,10 @@ impl WindowShell {
             return;
         };
         let immediate = svc.request_hover(path, bucket);
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        {
+            self.timeline_activity.previews += 1;
+        }
         self.install_preview_wake_task(wake_rx, cx);
         if let Some(frame) = immediate
             && let Some(img) = state::preview_frame_to_render_image(frame)
@@ -981,7 +1013,8 @@ impl WindowShell {
             platform::clear_os_recent_documents();
         }
         self.catalog_ui.store_flush.take();
-        self.photos.clear_history();
+        self.photos.clear_viewer();
+        self.photo_transfer.clear();
         self.video_preview.shutdown();
         self.plugin_ui.inline_svgs.clear_all();
         let window_state_to_save =
@@ -1113,72 +1146,7 @@ pub(in crate::ui) fn build_root_key_context(
     root_ctx
 }
 
-/// Returns whether `haystack` contains `lower_needle` (already lowercased), using a
-/// zero-allocation ASCII case-insensitive scan for ASCII needles and a fast exact
-/// substring check for CJK / non-ASCII needles before falling back to Unicode lowercasing.
-#[inline]
-pub(super) fn contains_lowercased_needle(haystack: &str, lower_needle: &str) -> bool {
-    if lower_needle.is_empty() {
-        return true;
-    }
-    if lower_needle.is_ascii() {
-        let nb = lower_needle.as_bytes();
-        let hb = haystack.as_bytes();
-        if hb.len() < nb.len() {
-            return false;
-        }
-        let first = nb[0];
-        let rest = &nb[1..];
-        let last_start = hb.len() - nb.len();
-        if first.is_ascii_lowercase() {
-            let mut i = 0;
-            while i <= last_start {
-                if (hb[i] | 0x20) == first
-                    && (rest.is_empty() || hb[i + 1..i + nb.len()].eq_ignore_ascii_case(rest))
-                {
-                    return true;
-                }
-                i += 1;
-            }
-        } else {
-            let mut pos = 0;
-            while pos <= last_start {
-                let Some(rel) = hb[pos..=last_start].iter().position(|&b| b == first) else {
-                    break;
-                };
-                let i = pos + rel;
-                if rest.is_empty() || hb[i + 1..i + nb.len()].eq_ignore_ascii_case(rest) {
-                    return true;
-                }
-                pos = i + 1;
-            }
-        }
-        // Only two non-ASCII Unicode scalars (`'İ'` U+0130 -> "i\u{0307}", `'K'` U+212A -> "k")
-        // produce ASCII bytes under `str::to_lowercase`.
-        return !haystack.is_ascii()
-            && haystack.contains(['\u{0130}', '\u{212A}'])
-            && haystack.to_lowercase().contains(lower_needle);
-    }
-    if haystack.is_ascii() {
-        return false;
-    }
-    if haystack.contains(lower_needle) {
-        return true;
-    }
-    // Pure CJK / symbol needles contain no lowercase characters (and no U+0307 combining dot
-    // produced by `'İ'.to_lowercase()`), so case-folding `haystack` cannot create a match.
-    if !lower_needle
-        .chars()
-        .any(|c| c.is_lowercase() || c == '\u{0307}')
-    {
-        return false;
-    }
-    // Check both uppercase and titlecase (`Lt`, e.g. `'ǅ'`, `'ᾈ'`) via `to_lowercase()`.
-    haystack.chars().any(|c| {
-        let mut lc = c.to_lowercase();
-        lc.next() != Some(c) || lc.next().is_some()
-    }) && haystack.to_lowercase().contains(lower_needle)
-}
+pub(super) use iris_app::contains_lowercased_needle;
 
 /// Returns whether every whitespace-separated lowercased token in `tokens` matches at least
 /// one string in `fields` (equivalent to searching space-joined fields, with zero per-item
@@ -1226,40 +1194,14 @@ impl Render for IrisWindow {
                 }
             });
         }
-        let live_vp = window.viewport_size();
-        let live_vw = f32::from(live_vp.width);
-        let live_vh = f32::from(live_vp.height);
-        let (update_vw, update_vh, clear_sb_bottom) = {
-            let m = self.model.read(cx);
-            (
-                live_vw.is_finite()
-                    && live_vw > 0.
-                    && (m.chrome.last_viewport_w - live_vw).abs() > 0.5,
-                live_vh.is_finite()
-                    && live_vh > 0.
-                    && (m.chrome.last_viewport_h - live_vh).abs() > 0.5,
-                m.chrome.sidebar_bottom_hover && !m.sidebar_is_visible(),
-            )
-        };
-        if update_vw || update_vh || clear_sb_bottom {
-            self.model.update(cx, |m, _| {
-                if update_vw {
-                    m.chrome.last_viewport_w = live_vw;
-                }
-                if update_vh {
-                    m.chrome.last_viewport_h = live_vh;
-                }
-                if (update_vw || update_vh) && !m.sidebar_floats() && m.overlays.dir_popup.is_open()
-                {
-                    // Widened past the dock threshold (and non-portrait): docked sidebar takes over.
-                    m.overlays.dir_popup = chrome::DirectoryPopup::Hidden;
-                    m.catalog_ui.sidebar_kb_active = false;
-                    m.catalog_ui.source_tab_dropdown_open = false;
-                }
-                if clear_sb_bottom {
-                    m.chrome.sidebar_bottom_hover = false;
-                }
-            });
+        // The preview owns its dispatch tree. Never mount workspace actions,
+        // input handlers or media overlays behind the examples.
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        if let Some(preview) = &shell.control_preview {
+            return preview.render(&self.model, window, cx);
+        }
+        if let Some(size) = self.model.read(cx).changed_viewport(window) {
+            self.model.update(cx, |m, _| m.apply_viewport_size(size));
         }
 
         if !platform::IS_MACOS
@@ -1276,7 +1218,8 @@ impl Render for IrisWindow {
             let show_tl = platform::IS_MACOS && m.should_show_macos_traffic_lights();
             let reconcile = m.chrome.pending_focus_reconcile
                 || (!m.has_host_consent() && m.plugins().modal().focus_pending())
-                || (m.has_host_consent() && m.text_inputs.is_any_focused(window));
+                || (m.has_host_consent() && m.text_inputs.is_any_focused(window))
+                || m.overlays.focus.active() != m.has_blocking_overlay();
             (
                 m.window_title_if_changed(&self.last_window_title),
                 show_tl,
@@ -1285,14 +1228,12 @@ impl Render for IrisWindow {
             )
         };
         if needs_focus_reconcile {
-            let weak = self.model.downgrade();
-            window.on_next_frame(move |window, cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    this.chrome.pending_focus_reconcile = false;
-                    this.sync_plugin_modal_focus(window);
-                    this.reconcile_input_focus(window, cx);
-                    this.notify_ui(cx);
-                });
+            // Some background outcomes carry no Window. Resolve their current
+            // ownership before constructing this frame's key contexts.
+            self.model.update(cx, |this, cx| {
+                this.chrome.pending_focus_reconcile = false;
+                this.sync_plugin_modal_focus(window);
+                this.reconcile_input_focus(window, cx);
             });
         }
         if let Some(desired_title) = updated_title {
@@ -1363,7 +1304,6 @@ impl Render for IrisWindow {
 
         let fullscreen = m.is_fullscreen();
         let pres = m.shell_presentation();
-        let dock_bottom_docked = !fullscreen && pres.dock_visible && !pres.dock_floating;
         let recorder_focused = m.text_inputs.recorder_focus.is_focused(window);
         let recording = m.overlays.is_recording(recorder_focused);
         let probes_reset = m.chrome.probes.clone();
@@ -1391,6 +1331,14 @@ impl Render for IrisWindow {
             .id("root")
             .relative()
             .key_context(root_ctx)
+            // A zero-size focus node keeps menu keys on the root dispatch path
+            // without making the whole window a mouse focus target.
+            .child(
+                div()
+                    .absolute()
+                    .size(px(0.))
+                    .track_focus(&m.text_inputs.overlay_focus),
+            )
             .on_key_down(model_listener(
                 &self.model,
                 WindowShell::handle_root_key_down,
@@ -1426,28 +1374,18 @@ impl Render for IrisWindow {
         let dir_side = m.settings().directory_side;
         let popover = m.overlays.popover;
         let context_menu = m.overlays.context_menu.clone();
+        // The next pointer dispatch hit-tests the last rendered scene, which
+        // can briefly differ from the model after keyboard activation.
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        m.chrome
+            .render
+            .context_menu_scene
+            .set(context_menu.is_some());
         let settings_open = m.overlays.settings_open;
         let palette_open = m.overlays.palette_open;
 
         actions::bind_window_actions(root, &self.model)
-            .on_drop(model_listener(
-                &self.model,
-                |this, paths: &ExternalPaths, _window, cx| {
-                    if this.has_active_modal() {
-                        return;
-                    }
-                    let wid = this.window_id;
-                    let dropped = paths.paths().to_vec();
-                    cx.defer(move |cx| {
-                        WindowManager::route_open_paths_from_window(
-                            wid,
-                            OpenOrigin::DropOnWindow,
-                            dropped,
-                            cx,
-                        );
-                    });
-                },
-            ))
+            .on_drop(model_listener(&self.model, WindowShell::open_dropped_paths))
             .when(resizing, |d| d.cursor(CursorStyle::ResizeLeftRight))
             .when(hide_cursor, |d| d.cursor(CursorStyle::None))
             // Reset frame layout probes at the start of prepaint so hidden controls report `None`.
@@ -1459,7 +1397,7 @@ impl Render for IrisWindow {
                 .absolute()
                 .size(px(0.)),
             )
-            .when(pres.docked_titlebar, |d| {
+            .when(pres.titlebar == TitlebarState::Docked, |d| {
                 d.child(titlebar::render_titlebar(
                     &self.model,
                     false,
@@ -1480,9 +1418,6 @@ impl Render for IrisWindow {
                     .flex()
                     .flex_col()
                     .child(viewport::render_viewport(&self.model, window, cx))
-                    .when(dock_bottom_docked, |d| {
-                        d.child(controls::render_dock(&self.model, false, window, cx))
-                    })
                     .into_any_element();
                 let row = div().flex_1().min_h(px(0.)).flex();
                 if dir_side == Side::Left {
@@ -1491,19 +1426,11 @@ impl Render for IrisWindow {
                     row.child(player).children(sidebar)
                 }
             })
-            // Layer 1.5: frameless overlay titlebar or Minimal-mode corner window controls
+            // The same titlebar overlays media without resizing its surface.
             // (always below anchored overlays & modals)
             .when(show_overlay_tb, |d| {
                 d.child(div().absolute().top_0().left_0().right_0().occlude().child(
                     titlebar::render_titlebar(&self.model, true, pin_opacity, window, cx),
-                ))
-            })
-            .when(self.model.read(cx).show_minimal_window_controls(), |d| {
-                d.child(titlebar::render_minimal_window_controls(
-                    &self.model,
-                    pin_opacity,
-                    window,
-                    cx,
                 ))
             })
             // Layer 2: anchored overlays (Popover, ContextMenu & Windows App Menu) on #root
@@ -1558,24 +1485,7 @@ impl Render for IrisWindow {
                         .bg(tint)
                         .opacity(0.)
                         .drag_over::<ExternalPaths>(|style, _, _, _| style.opacity(1.))
-                        .on_drop(model_listener(
-                            &self.model,
-                            |this, paths: &ExternalPaths, _window, cx| {
-                                if this.has_active_modal() {
-                                    return;
-                                }
-                                let wid = this.window_id;
-                                let dropped = paths.paths().to_vec();
-                                cx.defer(move |cx| {
-                                    WindowManager::route_open_paths_from_window(
-                                        wid,
-                                        OpenOrigin::DropOnWindow,
-                                        dropped,
-                                        cx,
-                                    );
-                                });
-                            },
-                        ))
+                        .on_drop(model_listener(&self.model, WindowShell::open_dropped_paths))
                         .child(
                             div()
                                 .px(px(14.))

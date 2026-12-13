@@ -108,14 +108,6 @@ impl WindowShell {
             || self.app_menu_visible()
     }
 
-    pub(super) fn sidebar_is_visible(&self) -> bool {
-        if self.sidebar_floats() {
-            self.overlays.dir_popup.is_open()
-        } else {
-            self.settings().directory_open
-        }
-    }
-
     fn spawn_plugin_source_timeout(
         &self,
         plugin_id: String,
@@ -136,8 +128,11 @@ impl WindowShell {
     /// Drains background plugin messages (`cx.spawn_in` wakeup), auto-focusing
     /// newly opened modals and repainting only when visible UI state changed.
     pub(super) fn poll_plugins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (outcome, _) = self.app.poll_plugins(Instant::now());
+        let (outcome, wb) = self.app.poll_plugins(Instant::now());
         self.apply_plugin_outcome(outcome, Some(window), cx);
+        if wb.changed {
+            self.apply_workbench_changes(wb, Some(window), cx);
+        }
         self.try_dispatch_pending_launch_action(Some(window), cx);
     }
 
@@ -156,7 +151,7 @@ impl WindowShell {
             outcome.dirty_slots,
             outcome.status_changed,
             &d,
-            self.chrome_shown(),
+            self.dock_is_visible(),
             sidebar_plugins_visible,
         );
 
@@ -187,7 +182,7 @@ impl WindowShell {
             }
             dirty = true;
         }
-        if self.has_host_consent() || self.plugins().active_modal().is_some() {
+        if self.has_host_consent() || self.has_floating_plugin_modal() {
             self.overlays.close_app_menu();
         }
         let clear_slider_drag = should_clear_slider_drag(
@@ -456,6 +451,21 @@ impl WindowShell {
                 PluginSideEffect::ResetThumbnails => {
                     self.plugin_ui.thumbnails.reset();
                 }
+                PluginSideEffect::PluginUninstalled(pid) => {
+                    self.clear_plugin_sidebar_runtime(&pid);
+                    if self.overlays.plugin_detail.as_deref() == Some(pid.as_str()) {
+                        self.overlays.plugin_detail = None;
+                        self.overlays.reset_settings_scroll();
+                    }
+                    let wid = self.window_id;
+                    cx.defer(move |cx| {
+                        WindowManager::broadcast_plugin_lifecycle(
+                            wid,
+                            PluginLifecycleBroadcast::Uninstalled(pid),
+                            cx,
+                        );
+                    });
+                }
                 PluginSideEffect::ActivatePluginPreset { plugin_id, active } => {
                     let win_size = self.current_window_size_for_preset(window.as_deref());
                     if let Some(switch_out) = self
@@ -515,7 +525,12 @@ impl WindowShell {
 
         let needs_modal_sync = self.plugins().modal().focus_pending() || d.consent_changed;
         // A deferred modal dismissal may be consumed by a later, unrelated poll.
-        let needs_focus_reconcile = needs_modal_sync || d.modal_changed || d.close_overlays;
+        let needs_focus_reconcile = self.chrome.pending_focus_reconcile
+            || needs_modal_sync
+            || d.modal_changed
+            || d.close_overlays
+            || (outcome.dirty_slots.sidebar && sidebar_plugins_visible)
+            || d.stream_meta_cleared;
         if let Some(window) = window {
             self.chrome.pending_focus_reconcile = false;
             if needs_modal_sync {
@@ -530,7 +545,6 @@ impl WindowShell {
         }
         if (d.modal_changed || d.consent_changed || d.close_overlays)
             && !self.has_blocking_overlay()
-            && self.auto_hide_chrome_active()
         {
             self.wake_cursor(cx);
         }
@@ -570,22 +584,43 @@ impl WindowShell {
         }
     }
 
+    pub(in crate::ui) fn plugin_modal_draft_changed(&mut self) {
+        self.app.plugin_modal_edited();
+        let Some((pid, modal)) = self.app.plugins().active_modal() else {
+            return;
+        };
+        if self.text_inputs.reconcile_modal_input(pid, modal, false) {
+            self.text_inputs.reset_text_interaction();
+            self.text_inputs.reveal_modal_input(pid, modal);
+        }
+    }
+
     pub(super) fn sync_plugin_modal_focus(&mut self, window: &mut Window) {
         if self.has_host_consent() {
             self.overlays.close_app_menu();
-            self.text_inputs.active_form_key = None;
-            if !self.focus.is_focused(window) {
-                self.focus.focus(window);
+            if !self.text_inputs.overlay_focus.is_focused(window) {
+                self.begin_overlay_focus(window);
             }
             return;
         }
         if !self.app.take_plugin_modal_focus_pending() {
             return;
         }
-        if let Some((pid, modal)) = self.app.plugins().active_modal() {
-            let pid = pid.to_owned();
-            let modal_id = modal.id.clone();
-            if self.is_inline_form_expecting(&pid) {
+        let refreshing = self
+            .app
+            .plugins()
+            .active_modal()
+            .is_some_and(|(pid, modal)| self.text_inputs.is_current_modal(pid, modal));
+        let focus_field = match self.app.plugins().active_modal() {
+            Some(_) if refreshing => {
+                // Refreshing an existing inline form must not close a newer menu
+                // or promote the sidebar's first field over the current input.
+                if !self.text_inputs.form_focus.is_focused(window) {
+                    self.text_inputs.active_form_key = None;
+                }
+                None
+            }
+            Some((pid, _)) if self.is_inline_form_expecting(pid) => {
                 self.overlays.close_menus();
                 self.overlays.close_settings();
                 self.overlays.palette_open = false;
@@ -595,101 +630,67 @@ impl WindowShell {
                 self.app.set_sidebar_mode(SidebarMode::Browse);
                 self.catalog_ui.browse_page = BrowsePage::InlineForm;
                 self.catalog_ui.browse_page_gen = self.catalog().dir_generation();
-                let focus_field = self
-                    .catalog_ui
+                self.catalog_ui
                     .inline_form
                     .as_mut()
-                    .and_then(|f| f.focus_field.take());
-                let modal_ref = self.app.plugins().active_modal();
-                let mut focus_input = self.text_inputs.sync_plugin_modal(modal_ref);
-                if let Some(field_id) = focus_field {
-                    let visible = self.app.plugins().active_modal().is_some_and(|(p, md)| {
-                        let auth_val = super::plugin_ui::webdav_modal_auth_value(
-                            p,
-                            md,
-                            &self.text_inputs.form_fields,
-                        );
-                        super::plugin_ui::is_webdav_field_visible(p, &md.id, &field_id, &auth_val)
-                    });
-                    let target_key = format!("modal:{pid}:{modal_id}:{field_id}");
-                    if visible && self.text_inputs.form_fields.contains_key(&target_key) {
-                        self.text_inputs.active_form_key = Some(target_key);
-                        focus_input = true;
-                    }
-                }
-                let current_modal_input = self
-                    .text_inputs
-                    .active_form_key
-                    .as_deref()
-                    .is_some_and(|key| key.starts_with("modal:"))
-                    && self.text_inputs.form_focus.is_focused(window);
-                if focus_input {
-                    self.text_inputs.form_focus.focus(window);
-                } else if !current_modal_input {
-                    self.focus.focus(window);
-                }
-                return;
+                    .and_then(|f| f.focus_field.take())
             }
-            self.overlays.close_all();
-        }
+            Some(_) => {
+                self.begin_overlay_focus(window);
+                self.overlays.close_all();
+                None
+            }
+            None => None,
+        };
         let modal = self.app.plugins().active_modal();
-        let focus_input = self.text_inputs.sync_plugin_modal(modal);
-        // Plugin readiness invalidates every slot, including an empty modal.
-        // Clear stale modal fields above, but leave other inputs focused.
-        // reconcile_input_focus restores the viewport for a dismissed form.
-        if modal.is_none() {
+        let mut focus_input = self.text_inputs.sync_plugin_modal(modal);
+        // Plugin discovery can refresh an empty modal slot while another field is active.
+        // Drop stale fields above and let reconcile_input_focus handle dismissal.
+        let Some((pid, modal)) = modal else {
             return;
+        };
+        if let Some(field_id) = focus_field {
+            let key = format!("modal:{pid}:{}:{field_id}", modal.id);
+            if self
+                .text_inputs
+                .modal_has_visible_input_key(pid, modal, &key)
+                && self.text_inputs.form_fields.contains_key(&key)
+            {
+                self.text_inputs.active_form_key = Some(key);
+                focus_input = true;
+            }
         }
-        let current_modal_input = self
-            .text_inputs
-            .active_form_key
-            .as_deref()
-            .is_some_and(|key| key.starts_with("modal:"))
-            && self.text_inputs.form_focus.is_focused(window);
-        if focus_input {
+        let owns_focus = self.text_inputs.form_focus.is_focused(window)
+            || (self.has_floating_plugin_modal()
+                && self.text_inputs.overlay_focus.is_focused(window));
+        if focus_input
+            && (!refreshing || owns_focus)
+            && self
+                .text_inputs
+                .active_form_key
+                .as_deref()
+                .is_some_and(|key| self.is_form_key_visible(key))
+        {
             self.text_inputs.form_focus.focus(window);
-        } else if !current_modal_input {
-            self.focus.focus(window);
+            self.text_inputs.reveal_modal_input(pid, modal);
         }
     }
 
-    /// Sends `ModalSubmit` with optional synthetic fields (e.g. `_probe = "test" | "save"`),
+    /// Sends `ModalSubmit` with an optional secondary action ID (`None` for the primary submit),
     /// keeping the modal open and preserving user-entered `modal:*` fields until the plugin replies.
-    pub(super) fn submit_active_plugin_modal_with_extra(
+    pub(super) fn submit_active_plugin_modal(
         &mut self,
-        extra: &[(&str, &str)],
+        action: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let text_inputs = &self.text_inputs;
         let out = self.app.submit_active_plugin_modal(
-            |pid, modal| {
-                let mut values = text_inputs.collect_modal_values(pid, modal);
-                for &(k, v) in extra {
-                    values.insert(k.to_owned(), v.to_owned());
-                }
-                values
-            },
+            action,
+            |pid, modal| text_inputs.collect_modal_values(pid, modal),
             Instant::now(),
         );
         self.apply_plugin_outcome(out, Some(window), cx);
-    }
-
-    /// Sends `ModalSubmit` while keeping the modal open and preserving user-entered
-    /// `modal:*` fields until the plugin validates and replies `CloseModal`.
-    pub(super) fn submit_active_plugin_modal(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let is_webdav_form = self.plugins().active_modal().is_some_and(|(pid, modal)| {
-            pid == "iris.webdav" && matches!(modal.id.as_str(), "webdav.add" | "webdav.edit")
-        });
-        if is_webdav_form {
-            self.submit_active_plugin_modal_with_extra(&[("_probe", "save")], window, cx);
-        } else {
-            self.submit_active_plugin_modal_with_extra(&[], window, cx);
-        }
     }
 
     /// Opens a plugin's add-location command as an inline 浏览 sidebar form.
@@ -902,28 +903,8 @@ impl WindowShell {
     }
 
     pub(super) fn uninstall_plugin(&mut self, id: &str, keep_data: bool, cx: &mut Context<Self>) {
-        let (rejected, out, wb) = self.app.uninstall_plugin(id, keep_data, Instant::now());
-        if rejected {
-            self.apply_plugin_outcome(out, None, cx);
-            return;
-        }
-        self.clear_plugin_sidebar_runtime(id);
-        if self.overlays.plugin_detail.as_deref() == Some(id) {
-            self.overlays.plugin_detail = None;
-        }
+        let out = self.app.uninstall_plugin(id, keep_data, Instant::now());
         self.apply_plugin_outcome(out, None, cx);
-        self.apply_workbench_changes(wb, None, cx);
-        self.reconcile_plugin_presets(None, cx);
-        let wid = self.window_id;
-        let pid = id.to_owned();
-        cx.defer(move |cx| {
-            WindowManager::broadcast_plugin_lifecycle(
-                wid,
-                PluginLifecycleBroadcast::Uninstalled(pid),
-                cx,
-            );
-        });
-        self.notify_ui(cx);
     }
 
     pub(super) fn reload_plugins(&mut self, cx: &mut Context<Self>) {
@@ -964,15 +945,14 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.poll_plugins(window, cx);
         match event {
             PluginLifecycleBroadcast::Disabled(pid) => {
                 self.clear_plugin_sidebar_runtime(pid);
             }
             PluginLifecycleBroadcast::Uninstalled(pid) => {
-                self.clear_plugin_sidebar_runtime(pid);
-                if self.overlays.plugin_detail.as_deref() == Some(pid.as_str()) {
-                    self.overlays.plugin_detail = None;
-                    self.overlays.reset_settings_scroll();
+                if !self.app.plugins().list().iter().any(|p| p.id == *pid) {
+                    self.clear_plugin_sidebar_runtime(pid);
                 }
             }
             PluginLifecycleBroadcast::Reloaded(enabled_ids) => {
@@ -988,7 +968,6 @@ impl WindowShell {
                 self.plugin_ui.active_slider_drag = None;
             }
         }
-        self.poll_plugins(window, cx);
         let detail_missing = self
             .overlays
             .plugin_detail

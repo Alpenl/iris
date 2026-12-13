@@ -18,7 +18,7 @@ tests:
 
 Writes OUTDIR/results.json (one JSON line appended per run), snapshots
 OUTDIR/<test>-<file>.png and Iris's stderr in OUTDIR/iris-stderr.log.
-flip measures mpv video-params availability. ui-flip polls only the UI cache
+flip checks committed renderer identity and size. ui-flip polls only the UI cache
 until it reports the target ready. Neither measures screen presentation.
 """
 import argparse, json, os, queue, re, runpy, subprocess, sys, tempfile, threading, time
@@ -26,7 +26,7 @@ from pathlib import Path
 
 from photo_frames import (
     huge_matches, huge_samples, icc_fixtures, icc_hashes, icc_matches, icc_samples,
-    layout_matches, measure_flip, measure_ui_flip, quadrants, transform_fixtures, transform_steps,
+    interaction, layout_matches, measure_flip, measure_ui_flip, quadrants, transform_fixtures, transform_steps,
     video_rect, wait_for_photo, window_width,
 )
 
@@ -75,7 +75,6 @@ class Iris:
                        IRIS_TEST_VAULT=os.path.join(self.private.name, "vault.json"))
             for stale_var in (
                 "IRIS_LOG",
-                "IRIS_PLUGINS",
                 "IRIS_KEYMAP",
                 "IRIS_PRESETS",
                 "IRIS_EVENTS_LOG",
@@ -120,11 +119,11 @@ class Iris:
             if line.startswith(prefix):
                 return t, line
 
-    def get(self, prop):
+    def get_prop(self, prop):
         self.send(f"get {prop}")
-        t, line = self.wait_for(f"[iris/control] get {prop} ")
+        _, line = self.wait_for(f"[iris/control] get {prop} ")
         m = re.match(rf"\[iris/control\] get {re.escape(prop)} = (.*)$", line)
-        return (m.group(1) if m else None), t
+        return m.group(1) if m else None
 
     def state(self):
         self.send("state")
@@ -136,7 +135,7 @@ class Iris:
         return line.endswith("ok")
 
     def open_and_wait(self, path, timeout=30, width=None):
-        """Opens a file; returns seconds until mpv reports video params for it."""
+        """Opens a file; returns seconds until the renderer confirms identity and dimensions."""
         self.mpv_msgs.clear()
         t0 = time.perf_counter()
         self.send(f"open {path}")
@@ -175,7 +174,10 @@ class Iris:
 
 
 def props(iris, names):
-    return {n: iris.get(n)[0] for n in names}
+    frame = interaction(iris)
+    if frame["photo_native"]:
+        return dict(renderer="native", source_size=frame["photo_source_size"], output_size=frame["photo_output_size"])
+    return dict(renderer="mpv", **{n: iris.get_prop(n) for n in names})
 
 
 def orientation_matches(colors, angle):
@@ -193,16 +195,25 @@ def color_bars_changed(colors, previous):
             and colors[0][2] < 140 and colors[90][0] < 140)
 
 
-def pattern_snapshot(iris, path, matches, *, sample=quadrants, rotation=0, size=None):
+def pattern_snapshot(iris, path, matches, *, sample=quadrants, rotation=0, size=None, native_size=None):
     """Wait for output metadata and pixels inside the picture, excluding all window chrome."""
     deadline = time.monotonic() + 30
     colors = {}
     while True:
         state = iris.state()
         rect, width = video_rect(state), window_width(state)
-        if (rect and len(rect) == 4 and min(rect[2:]) > 0 and width and width > 0
-                and (size is None or f"video={size} " in state)
-                and iris.get("video-out-params/rotate")[0] == str(rotation)):
+        frame = interaction(iris)
+        if frame["photo_native"]:
+            # Native decoders have applied EXIF already. Assert oriented source geometry
+            # and the actual corner pixels, including after manual mirrors and turns.
+            expected = native_size or size
+            output_ok = (not frame["photo_upgrading"] and frame["photo_source_size"]
+                         and (expected is None or tuple(frame["photo_source_size"]) == expected))
+        else:
+            output_ok = ((size is None or f"video={size} " in state)
+                         and iris.get_prop("video-out-params/rotate") == str(rotation))
+        if (frame["media_ready"] and output_ok and rect and len(rect) == 4
+                and min(rect[2:]) > 0 and width and width > 0):
             if not iris.snap(path):
                 raise RuntimeError(f"Cannot capture {path}")
             image = load_image(Path(path))
@@ -252,7 +263,8 @@ try:
                 raise RuntimeError(f"Could not load EXIF fixture {f}")
             snap = os.path.join(OUT, f"exif-{name}.png")
             rect, _, colors = pattern_snapshot(
-                iris, snap, lambda colors: orientation_matches(colors, angle), rotation=angle)
+                iris, snap, lambda colors: orientation_matches(colors, angle), rotation=angle,
+                native_size=(2000, 3000) if angle % 180 else (3000, 2000))
             r[name] = dict(load=load, rect=rect, snap=snap, quadrants=colors,
                            **props(iris, ["video-params/rotate", "video-params/w", "video-params/h",
                                           "video-out-params/rotate", "video-out-params/dw", "video-out-params/dh"]),
@@ -264,7 +276,7 @@ try:
         iris.send("focus-window 0")
         iris.wait_for("[iris/control] focus-window 0 ok")
         for path, orientation in transform_fixtures(Path(iris.private.name)):
-            if iris.open_and_wait(path, width=1152) is None:
+            if iris.open_and_wait(path) is None:
                 raise RuntimeError(f"Could not load orientation fixture {path}")
             for stroke, layout, rotation in transform_steps(orientation):
                 if stroke:
@@ -274,9 +286,10 @@ try:
                 case = f"{path.name}-{stroke or 'open'}"
                 snap = os.path.join(OUT, f"transforms-{case}.png")
                 rect, width, samples = pattern_snapshot(
-                    iris, snap, lambda colors: layout_matches(colors, layout), rotation=rotation)
+                    iris, snap, lambda colors: layout_matches(colors, layout), rotation=rotation,
+                    native_size=(768, 1152) if orientation >= 5 else (1152, 768))
                 r[case] = dict(rect=rect, window_width=width, snap=snap, quadrants=samples,
-                               layout=layout, rotation=rotation, vf=iris.get("vf")[0])
+                               layout=layout, rotation=rotation, **props(iris, ["vf"]))
         results["transforms"] = r
 
     if "heic" in TESTS:

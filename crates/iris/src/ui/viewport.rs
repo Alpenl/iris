@@ -320,9 +320,18 @@ impl WindowShell {
         !self.active().image.zoomed()
     }
 
+    pub(super) fn photo_view_at_width(&self) -> Option<ImageView> {
+        if self.gallery_open() || self.photo_open_failed() || !self.photo_ready() {
+            return None;
+        }
+        let (viewport, media) = self.image_geometry();
+        ImageView::fit_photo_width(viewport, media)
+    }
+
     pub(super) fn photo_at_actual_size(&self, scale_factor: f64) -> bool {
         let (viewport, media) = self.image_geometry();
         !self.photo_fits_window()
+            && !self.active().image.fits_width()
             && self
                 .active()
                 .image
@@ -337,7 +346,7 @@ impl WindowShell {
     }
 
     pub(super) fn photo_pinch_allowed(&self, point: Point<Pixels>, cx: &App) -> bool {
-        let top = if self.show_minimal_top_bar() || self.show_overlay_titlebar() {
+        let top = if self.show_overlay_titlebar() {
             f64::from(f32::from(ThemeTokens::of(cx).titlebar_h))
         } else {
             0.
@@ -522,6 +531,17 @@ impl WindowShell {
             },
             self.input_context(),
         ) {
+            // Only the plain photo wheel scrolls in width mode. Modified
+            // wheel bindings, pinch gestures and ordinary fit keep zooming.
+            Some(PointerCommand::Zoom(_))
+                if !ctrl && !shift && self.active().image.fits_width() =>
+            {
+                let (viewport, media) = self.image_geometry();
+                let previous = self.active().image;
+                self.active_mut().image.pan_by([0., raw_y], viewport, media);
+                self.apply_image_change(previous, cx);
+                cx.stop_propagation();
+            }
             Some(PointerCommand::Zoom(delta)) => {
                 let scale = if ev.delta.precise() { 0.45 } else { 1.0 };
                 self.zoom_at(delta * scale, Some(ev.position), cx);
@@ -831,7 +851,7 @@ fn floating_dock_bar(geom: FloatingDockGeometry, dock_h: f32, dock: impl IntoEle
 }
 
 /// Floating directory drawer (fullscreen, or a narrow window) on the configured side.
-fn fullscreen_dir_popup(
+fn side_dir_drawer(
     model: &Entity<WindowShell>,
     dir_side: Side,
     dock_h: f32,
@@ -840,7 +860,15 @@ fn fullscreen_dir_popup(
 ) -> Div {
     let popup = div()
         .absolute()
-        .top_0()
+        .top(
+            if model.read(cx).shell_presentation().titlebar
+                == super::chrome::TitlebarState::OverlayHover
+            {
+                ThemeTokens::of(cx).titlebar_h
+            } else {
+                px(0.)
+            },
+        )
         .bottom(px(dock_h))
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -855,15 +883,12 @@ fn fullscreen_dir_popup(
     }
 }
 
-/// Available viewport height inside the `"video"` flex container (excluding docked titlebar
-/// and docked bottom playback dock) so the bottom drawer never clips its top handle/tabs or
+/// Available viewport height below the titlebar so the drawer never clips its top handle or
 /// loses clickable scrim clearance at minimum window height (`480x300`).
 pub(in crate::ui) fn available_viewport_height_for_bottom_drawer(
     window_h: f32,
     docked_titlebar: bool,
     titlebar_h: f32,
-    docked_bottom_dock: bool,
-    dock_h: f32,
 ) -> f32 {
     if !window_h.is_finite() || window_h <= 0.0 {
         return 0.0;
@@ -871,9 +896,6 @@ pub(in crate::ui) fn available_viewport_height_for_bottom_drawer(
     let mut avail = window_h;
     if docked_titlebar && titlebar_h.is_finite() && titlebar_h > 0.0 {
         avail -= titlebar_h;
-    }
-    if docked_bottom_dock && dock_h.is_finite() && dock_h > 0.0 {
-        avail -= dock_h;
     }
     avail.max(0.0)
 }
@@ -915,10 +937,9 @@ pub(in crate::ui) fn render_viewport(
     let session = m.playback_view();
     let kind = session.kind();
     let fullscreen = m.is_fullscreen();
-    let chrome_visible = m.chrome.chrome_visible;
+    let dock_kind = m.visible_dock_kind();
     let cursor_shown = m.cursor_shown();
     let pres = m.shell_presentation();
-    let floating_dock = pres.dock_floating;
     let floating_geom = pres.floating_dock;
     let dock_h = m.effective_dock_height(t);
     let has_media = session.current().is_some() || session.current_uri().is_some();
@@ -927,6 +948,18 @@ pub(in crate::ui) fn render_viewport(
         && !media_failed
         && session.state().loaded
         && matches!(kind, Some(Kind::Video | Kind::Photo));
+    let handing_off = has_visual_surface
+        && kind == Some(Kind::Photo)
+        && session.native_photo_rotation().is_none()
+        && vp
+            .video
+            .borrow()
+            .as_ref()
+            .is_some_and(|video| video.awaiting_photo_present());
+    if handing_off {
+        window.request_animation_frame();
+    }
+    let has_visual_surface = has_visual_surface && !handing_off;
     #[cfg(any(debug_assertions, feature = "devtools"))]
     m.chrome
         .render
@@ -938,31 +971,63 @@ pub(in crate::ui) fn render_viewport(
         vp.video.borrow_mut().as_mut().is_some_and(|video| {
             video.set_loading_cover((!has_visual_surface).then_some(t.window_bg))
         });
+    // A same-size mpv still can finish under the previous CA transaction.
+    // After GPUI exposes this load, let the render worker present the retained
+    // frame once more. A later selection must not wake video or native photos.
+    if native_cover
+        && has_visual_surface
+        && kind == Some(Kind::Photo)
+        && session.native_photo_rotation().is_none()
+        && m.photo_ready()
+        && m.chrome.render.claim_still_redraw()
+    {
+        let generation = m.playback().load_generation();
+        let weak = model.downgrade();
+        window.on_next_frame(move |_, cx| {
+            let Some(model) = weak.upgrade() else { return };
+            let m = model.read(cx);
+            if generation == m.playback().load_generation()
+                && m.photo_ready()
+                && m.playback_view().native_photo_rotation().is_none()
+                && let Some(video) = m.active().video.borrow().as_ref()
+            {
+                video.request_redraw();
+            }
+        });
+    }
     let is_visual_zoomed =
         !media_failed && matches!(kind, Some(Kind::Photo | Kind::Video)) && m.image_can_pan();
     let panning = vp.drag_origin.is_some();
     let show_empty =
         !has_media && m.playback().pending_path().is_none() && !m.playback().loading_visible();
+    let failed_photo = m.photo_open_failed() && !m.media_load_pending();
+    let gallery = m.gallery_open();
     let show_filmstrip = m.photo_filmstrip_visible();
     let dir_side = m.settings().directory_side;
     let info_open = m.overlays.info_open;
     let dir_popup_open = m.overlays.dir_popup.is_open();
     let sidebar_layout = m.sidebar_layout_mode();
     let sidebar_floats = sidebar_layout.is_floating();
-    let bottom_drawer_open = sidebar_layout.is_bottom_drawer() && dir_popup_open;
+    let bottom_drawer_open = m.bottom_drawer_open();
     let focus = m.focus.clone();
 
-    let kc = build_viewport_key_context_with_sidebar_modes(
+    let mut kc = build_viewport_key_context_with_sidebar_modes(
         m.has_blocking_overlay(),
-        dir_popup_open,
+        dir_popup_open || gallery,
         m.sidebar_kb_nav_active(),
         m.sidebar_grid_nav_active(),
         m.text_inputs.is_any_focused(window),
-        kind,
+        if failed_photo {
+            Some(Kind::Photo)
+        } else {
+            kind
+        },
         vp.image.zoomed(),
     );
+    if gallery {
+        kc.add("PhotoGallery");
+    }
 
-    let show_top_bar = m.show_minimal_top_bar();
     let fs_chip_data = m
         .fullscreen_name_chip_visible()
         .then(|| {
@@ -974,7 +1039,7 @@ pub(in crate::ui) fn render_viewport(
             Some((name, m.playback().media_info()))
         })
         .flatten();
-    let mut card_bottom_clearance = if floating_dock && chrome_visible {
+    let mut card_bottom_clearance = if dock_kind.is_some() {
         dock_h + floating_geom.margin_bottom + 8.
     } else {
         0.
@@ -1040,24 +1105,23 @@ pub(in crate::ui) fn render_viewport(
         .when(show_empty, |d| {
             d.child(super::viewport_cards::render_empty_state(model, t, cx))
         })
-        .when(m.photo_preview_only(), |d| {
-            let loc = m.ui_locale();
+        .when_some(m.photo_preview_label(), |d, label| {
             d.child(
                 div()
                     .absolute()
                     .left(px(12.))
-                    .top(px(if show_top_bar { 48. } else { 12. }))
+                    .top(px(pres.inspector_top(m.is_fullscreen(), &t)))
                     .px(px(8.))
                     .py(px(4.))
                     .rounded(t.radius_md)
                     .bg(t.overlay)
                     .text_color(t.text)
                     .text_size(t.text_sm)
-                    .child(loc.pick("预览分辨率", "Preview resolution")),
+                    .child(label),
             )
         })
         .when_some(m.photos.labels(), |d, names| {
-            let top = if show_top_bar { 48. } else { 12. };
+            let top = pres.inspector_top(m.is_fullscreen(), &t);
             d.child(
                 div()
                     .absolute()
@@ -1109,13 +1173,16 @@ pub(in crate::ui) fn render_viewport(
         .children(super::plugin_runtime::overlay::render_timed_overlay(
             model, window, cx,
         ))
-        .when(show_top_bar, |d| {
-            d.child(super::titlebar::render_minimal_top_bar(model, window, cx))
+        .when(failed_photo && !gallery, |d| {
+            d.children(super::viewport_cards::photo_failure(model, t, cx))
+        })
+        .when(gallery, |d| {
+            d.child(super::photo_gallery::render(model, window, t, cx))
         })
         .when_some(fs_chip_data, |d, (name, info)| {
             d.child(fullscreen_name_chip(name, info, dir_side, t, cx))
         })
-        .when(info_open && has_media, |d| {
+        .when(info_open && has_media && !gallery && !failed_photo, |d| {
             d.child(super::info::render_info_overlay(
                 model, fullscreen, window, cx,
             ))
@@ -1126,91 +1193,55 @@ pub(in crate::ui) fn render_viewport(
             ))
         })
         .when(
+            sidebar_floats && dir_popup_open && (!fullscreen || bottom_drawer_open),
+            |d| {
+                // Both drawers own clicks and scrolling above the video. A fullscreen
+                // edge drawer remains non-modal so moving away can dismiss it.
+                let dismiss = |this: &mut WindowShell,
+                               _: &MouseDownEvent,
+                               _: &mut Window,
+                               cx: &mut Context<WindowShell>| {
+                    this.dismiss_floating_sidebar_if_open(cx);
+                    cx.stop_propagation();
+                };
+                d.child(
+                    div()
+                        .id("sidebar-drawer-scrim")
+                        .absolute()
+                        .inset_0()
+                        .bg(t.scrim)
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Left, model_listener(model, dismiss))
+                        .on_mouse_down(MouseButton::Right, model_listener(model, dismiss)),
+                )
+            },
+        )
+        .when(
             sidebar_floats && dir_popup_open && !bottom_drawer_open,
             |d| {
-                let popup_bottom = if floating_dock && chrome_visible {
+                let bottom = if dock_kind.is_some() {
                     dock_h + floating_geom.margin_bottom
                 } else {
                     0.
                 };
-                // In a window the drawer covers the video: dim it so the sidebar reads as on top.
-                // Clicking the backdrop scrim dismisses the drawer without disturbing playback.
-                let d = d.when(!fullscreen, |d| {
-                    d.child(
-                        div()
-                            .id("sidebar-drawer-scrim")
-                            .absolute()
-                            .inset_0()
-                            .bg(t.scrim)
-                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                model_listener(model, |this, _, _, cx| {
-                                    this.dismiss_floating_sidebar_if_open(cx);
-                                    cx.stop_propagation();
-                                }),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                model_listener(model, |this, _, _, cx| {
-                                    this.dismiss_floating_sidebar_if_open(cx);
-                                    cx.stop_propagation();
-                                }),
-                            ),
-                    )
-                });
-                d.child(fullscreen_dir_popup(
-                    model,
-                    dir_side,
-                    popup_bottom,
-                    window,
-                    cx,
-                ))
+                d.child(side_dir_drawer(model, dir_side, bottom, window, cx))
             },
         )
-        .when(
-            floating_dock && chrome_visible && !bottom_drawer_open,
-            |d| {
-                d.child(floating_dock_bar(
-                    floating_geom,
-                    dock_h,
-                    super::controls::render_dock(model, true, window, cx),
-                ))
-            },
-        )
+        .when_some(dock_kind, |d, kind| {
+            d.child(floating_dock_bar(
+                floating_geom,
+                dock_h,
+                super::controls::render_dock(model, kind, window, cx),
+            ))
+        })
         .when(bottom_drawer_open, |d| {
-            let docked_bottom_dock = pres.dock_visible && !pres.dock_floating;
             let avail_h = available_viewport_height_for_bottom_drawer(
                 f32::from(window.viewport_size().height),
-                pres.docked_titlebar,
+                pres.titlebar == super::chrome::TitlebarState::Docked,
                 f32::from(t.titlebar_h),
-                docked_bottom_dock,
-                dock_h,
             );
             let drawer_h = iris_app::compute_bottom_drawer_height(avail_h);
-            d.child(
-                div()
-                    .id("sidebar-bottom-drawer-scrim")
-                    .absolute()
-                    .inset_0()
-                    .bg(t.scrim)
-                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        model_listener(model, |this, _, _, cx| {
-                            this.dismiss_floating_sidebar_if_open(cx);
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        model_listener(model, |this, _, _, cx| {
-                            this.dismiss_floating_sidebar_if_open(cx);
-                            cx.stop_propagation();
-                        }),
-                    ),
-            )
-            .child(bottom_dir_drawer(model, drawer_h, t, window, cx))
+            d.child(bottom_dir_drawer(model, drawer_h, t, window, cx))
         })
 }
 
@@ -1372,11 +1403,10 @@ mod tests {
 
     #[test]
     fn bottom_drawer_height_subtracts_docked_chrome_and_keeps_scrim_at_min_window_size() {
-        // At MIN_WINDOW_SIZE (480x300) with docked titlebar (36px) + docked dock (52px),
-        // the video container is 212px tall; drawer must fit inside and leave 64px top scrim.
-        let avail =
-            super::available_viewport_height_for_bottom_drawer(300.0, true, 36.0, true, 52.0);
-        assert_eq!(avail, 212.0);
+        // At MIN_WINDOW_SIZE (480x300) with docked titlebar (36px),
+        // the video container is 264px tall; drawer must fit inside and leave 64px top scrim.
+        let avail = super::available_viewport_height_for_bottom_drawer(300.0, true, 36.0);
+        assert_eq!(avail, 264.0);
         let drawer_h = iris_app::compute_bottom_drawer_height(avail);
         assert!(drawer_h < avail, "drawer must not clip inside container");
         assert!(
@@ -1385,8 +1415,7 @@ mod tests {
         );
 
         // Fullscreen / floating chrome uses full window height.
-        let avail_fs =
-            super::available_viewport_height_for_bottom_drawer(800.0, false, 36.0, false, 52.0);
+        let avail_fs = super::available_viewport_height_for_bottom_drawer(800.0, false, 36.0);
         assert_eq!(avail_fs, 800.0);
         assert_eq!(iris_app::compute_bottom_drawer_height(avail_fs), 496.0);
     }

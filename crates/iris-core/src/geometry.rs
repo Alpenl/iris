@@ -7,13 +7,22 @@ const MAX_ABS_ZOOM: f64 = 20.;
 const ZOOM_EPSILON: f64 = 1e-9;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum PhotoScale {
+    #[default]
+    Window,
+    /// Stops relative to 1:1. A resize may temporarily make this equal to fit.
+    Magnification(f64),
+    /// Progress through the vertically scrollable area, from top to bottom.
+    /// Preserve it even when a resize temporarily fits the entire photo.
+    Width(f64),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ImageView {
     /// mpv zoom is relative to the current fit, in stops.
     pub zoom: f64,
     pub pan: [f64; 2],
-    /// Explicit photo magnification, in stops relative to 1:1. A resize can
-    /// make this coincide with fit without changing the user's choice.
-    photo_magnification: Option<f64>,
+    photo_scale: PhotoScale,
 }
 
 impl ImageView {
@@ -22,7 +31,7 @@ impl ImageView {
     }
 
     pub fn zoomed(&self) -> bool {
-        self.photo_magnification.is_some()
+        self.photo_scale != PhotoScale::Window
             || (self.zoom.is_finite() && self.zoom.abs() > 0.0001)
             || (self.pan[0].is_finite() && self.pan[1].is_finite() && self.pan != [0., 0.])
     }
@@ -69,6 +78,39 @@ impl ImageView {
         zoom_limits(actual_zoom(viewport, media, backing_scale).unwrap_or_default())
     }
 
+    pub fn fits_width(&self) -> bool {
+        matches!(self.photo_scale, PhotoScale::Width(_))
+    }
+
+    /// Width is a logical viewport constraint, independent of display scale.
+    /// Start at the first row, or center vertically if the image already fits.
+    pub fn fit_photo_width(viewport: [f64; 2], media: [f64; 2]) -> Option<Self> {
+        Self::width_view(viewport, media, 0., 0.)
+    }
+
+    fn width_view(viewport: [f64; 2], media: [f64; 2], mut progress: f64, dy: f64) -> Option<Self> {
+        let fitted = fit(viewport, media);
+        // Tall strips can legitimately exceed the normal +6 stop zoom limit.
+        // Still respect the absolute transform range shared with mpv.
+        let zoom = (viewport[0] / media[0] / fitted).log2();
+        if fitted <= 0. || !(0.0..=MAX_ABS_ZOOM).contains(&zoom) {
+            return None;
+        }
+        let height = media[1] * (fitted * zoom.exp2());
+        if !height.is_finite() || height <= 0. {
+            return None;
+        }
+        let span = (height - viewport[1]).max(0.);
+        if span > 0. {
+            progress = (progress - dy / span).clamp(0., 1.);
+        }
+        Some(Self {
+            zoom,
+            pan: [0., (0.5 - progress) * span / height],
+            photo_scale: PhotoScale::Width(progress),
+        })
+    }
+
     /// Exact magnification selected in the photo menu, preserving the image
     /// point at the viewport center. Never offer a scale that would be clipped.
     pub fn with_photo_scale(
@@ -87,7 +129,7 @@ impl ImageView {
         }
         self.sanitize();
         self.zoom = zoom;
-        self.photo_magnification = Some(magnification);
+        self.photo_scale = PhotoScale::Magnification(magnification);
         self.clamp(viewport, media);
         Some(self)
     }
@@ -100,7 +142,7 @@ impl ImageView {
         self.sanitize();
         let zoom = (self.zoom + delta).clamp(MIN_ZOOM, MAX_ZOOM);
         self.zoom_to(zoom, pointer, viewport, media);
-        self.photo_magnification = None;
+        self.photo_scale = PhotoScale::Window;
     }
 
     pub fn zoom_photo_at(
@@ -120,6 +162,9 @@ impl ImageView {
         self.sanitize();
         self.reframe_photo(viewport, media, actual);
         let [min, max] = zoom_limits(actual);
+        if self.zoom >= max && delta >= 0. {
+            return;
+        }
         let zoom = (self.zoom + delta).clamp(min, max);
         if zoom == self.zoom {
             return;
@@ -129,7 +174,7 @@ impl ImageView {
             return;
         }
         self.zoom_to(zoom, pointer, viewport, media);
-        self.photo_magnification = Some(zoom - actual);
+        self.photo_scale = PhotoScale::Magnification(zoom - actual);
     }
 
     fn zoom_to(&mut self, zoom: f64, pointer: [f64; 2], viewport: [f64; 2], media: [f64; 2]) {
@@ -153,11 +198,26 @@ impl ImageView {
             return;
         }
         self.sanitize();
+        if let PhotoScale::Width(progress) = self.photo_scale {
+            if let Some(view) = Self::width_view(viewport, media, progress, delta[1]) {
+                *self = view;
+            }
+            return;
+        }
         let displayed = self.displayed(viewport, media);
         for axis in 0..2 {
             self.pan[axis] += delta[axis] / displayed[axis].max(1.);
         }
         self.clamp(viewport, media);
+    }
+
+    pub fn flip_pan(&mut self, axis: usize) {
+        self.pan[axis] *= -1.;
+        if axis == 1
+            && let PhotoScale::Width(progress) = &mut self.photo_scale
+        {
+            *progress = 1. - *progress;
+        }
     }
 
     pub fn toggle_actual_size(&mut self, viewport: [f64; 2], media: [f64; 2], backing_scale: f64) {
@@ -181,8 +241,10 @@ impl ImageView {
         }
         self.sanitize();
         self.reframe_photo(viewport, media, actual);
-        if self.photo_magnification == Some(0.)
-            || (self.zoomed() && self.is_actual_size(viewport, media, backing_scale))
+        if self.photo_scale == PhotoScale::Magnification(0.)
+            || (self.zoomed()
+                && !self.fits_width()
+                && self.is_actual_size(viewport, media, backing_scale))
         {
             self.reset();
             return;
@@ -194,7 +256,7 @@ impl ImageView {
             self.zoom = zoom;
             self.pan = [0., 0.];
         }
-        self.photo_magnification = Some(0.);
+        self.photo_scale = PhotoScale::Magnification(0.);
     }
 
     /// A pan fraction already identifies the same center in source space.
@@ -206,8 +268,15 @@ impl ImageView {
     }
 
     fn reframe_photo(&mut self, viewport: [f64; 2], media: [f64; 2], actual: f64) {
-        let Some(magnification) = self.photo_magnification else {
-            return;
+        let magnification = match self.photo_scale {
+            PhotoScale::Window => return,
+            PhotoScale::Width(progress) => {
+                if let Some(view) = Self::width_view(viewport, media, progress, 0.) {
+                    *self = view;
+                }
+                return;
+            }
+            PhotoScale::Magnification(magnification) => magnification,
         };
         let [min, max] = zoom_limits(actual);
         let zoom = (magnification + actual).clamp(min, max);
@@ -600,6 +669,106 @@ impl PhotoViewportTransform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn photo_width_starts_at_the_first_row_and_reaches_both_edges_without_horizontal_drift() {
+        let (vp, media) = ([400., 320.], [800., 6400.]);
+        let visible = |view| {
+            PhotoViewportTransform::new(view, OrientationTransform::IDENTITY)
+                .visible_source_crop(vp, media)
+        };
+        let mut view = ImageView::fit_photo_width(vp, media).unwrap();
+        assert!(view.zoomed() && view.fits_width());
+        for (dy, top) in [
+            (0., 0.),
+            (-80., 160.),
+            (-1e6, 5760.),
+            (-5., 5760.),
+            (1e6, 0.),
+        ] {
+            view.pan_by([100., dy], vp, media);
+            let crop = visible(view);
+            assert!(crop.x.abs() < 1e-8 && (crop.w - media[0]).abs() < 1e-8);
+            assert!((crop.y - top).abs() < 1e-8 && (crop.h - 640.).abs() < 1e-8);
+        }
+        view.flip_pan(1);
+        view.sync_photo_viewport(vp, media, 2.);
+        assert!((visible(view).y - 5760.).abs() < 1e-8);
+        view.flip_pan(0);
+        assert!((visible(view).y - 5760.).abs() < 1e-8);
+    }
+
+    #[test]
+    fn photo_width_tracks_reading_progress_through_narrow_resizes_and_dpi_changes() {
+        let media = [2000., 8000.];
+        let mut view = ImageView::fit_photo_width([500., 400.], media).unwrap();
+        view.pan_by([0., -400.], [500., 400.], media); // One quarter through.
+        for (vp, dpi, y) in [
+            ([320., 320.], 1.5, -240.),
+            ([100., 1200.], 2., 400.), // Fits without scrolling, center vertically.
+            ([700., 300.], 1., -625.),
+            ([500., 400.], 2., -400.),
+        ] {
+            view.sync_photo_viewport(vp, media, dpi);
+            let rect = PhotoViewportTransform::new(view, OrientationTransform::IDENTITY)
+                .source_to_viewport_rect(vp, media);
+            assert!((rect.y - y).abs() < 1e-8 && (rect.w - vp[0]).abs() < 1e-8);
+            assert!((view.pixel_scale(vp, media, dpi) - vp[0] / media[0] * dpi).abs() < 1e-8);
+            let settled = view;
+            view.sync_photo_viewport(vp, media, dpi);
+            view.sync_photo_viewport([0., 0.], media, dpi);
+            assert_eq!(view, settled);
+        }
+    }
+
+    #[test]
+    fn photo_width_honors_rotated_axes_and_yields_to_explicit_zoom_and_reset() {
+        let (vp, source) = ([500., 400.], [4000., 500.]);
+        let landscape = ImageView::fit_photo_width(vp, source).unwrap();
+        assert!(landscape.fits_width() && landscape.zoomed());
+        assert_eq!(landscape.zoom, 0.);
+        let portrait = [source[1], source[0]];
+        let mut view = ImageView::fit_photo_width(vp, portrait).unwrap();
+        let rotated =
+            PhotoViewportTransform::new(view, OrientationTransform::from_exif_orientation(6))
+                .source_to_viewport_rect(vp, source);
+        assert!(rotated.y.abs() < 1e-8 && (rotated.w - vp[0]).abs() < 1e-8);
+        assert!(view.is_actual_size(vp, portrait, 1.));
+        view.toggle_actual_size(vp, portrait, 1.);
+        assert!(view.zoomed() && !view.fits_width());
+        assert_eq!(view.pan, [0., 0.]);
+        view.toggle_actual_size(vp, portrait, 1.);
+        assert_eq!(view, ImageView::default());
+        let mut view = ImageView::fit_photo_width(vp, portrait).unwrap();
+        assert!(
+            !view
+                .with_photo_scale(0.5, vp, portrait, 1.)
+                .unwrap()
+                .fits_width()
+        );
+        view.zoom_photo_at(0.25, [20., 50.], vp, portrait, 1.);
+        assert!(view.zoomed() && !view.fits_width());
+        view.reset();
+        assert_eq!(view, ImageView::default());
+    }
+
+    #[test]
+    fn photo_width_exceeds_ordinary_zoom_for_long_strips_but_never_emits_invalid_geometry() {
+        let (vp, media) = ([800., 600.], [32., 16384.]);
+        let mut view = ImageView::fit_photo_width(vp, media).unwrap();
+        let top = view;
+        assert!(view.zoom > MAX_ZOOM);
+        view.zoom_photo_at(0.25, [400., 300.], vp, media, 2.);
+        assert_eq!(view, top);
+        view.pan_by([0., -f64::MAX], vp, media);
+        let rect = PhotoViewportTransform::new(view, OrientationTransform::IDENTITY)
+            .source_to_viewport_rect(vp, media);
+        assert!((rect.w - vp[0]).abs() < 1e-8 && (rect.y + rect.h - vp[1]).abs() < 1e-8);
+        for bad in [[0., 1.], [1., f64::NAN], [f64::INFINITY, 1.], [-1., 1.]] {
+            assert!(ImageView::fit_photo_width(vp, bad).is_none());
+            assert!(ImageView::fit_photo_width(bad, media).is_none());
+        }
+    }
 
     #[test]
     fn explicit_photo_scale_locks_even_at_fit_and_preserves_the_center_when_possible() {

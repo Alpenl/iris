@@ -28,8 +28,8 @@ CARDS = {"a.png": "RGBY", "b.png": "GBYR", "c.png": "BYRG", "replacement.png": "
 VISIBLE = {
     "first": ["RGBY"], "pair": ["RGBY", "GBYR"], "turned": ["RGBY", "BYRG"],
     "burst": ["BYRG"], "replacement": ["YRGB"], "disconnected": ["YRGB"],
-    "rotated": ["YGBR"], "from_mpv": ["YGBR", "GBYR"], "back_to_mpv": ["GBYR"],
 }
+OCCLUDED_LAYOUT = ["GBYR"]
 
 
 def at(s, path, *, after=-1, native=None):
@@ -56,14 +56,26 @@ def at(s, path, *, after=-1, native=None):
         raise AssertionError(f"{exc} ({observed})") from exc
 
 
+def rejected(s, path, previous):
+    """An unreadable selection keeps the last picture but must not claim that it is ready."""
+    s.send(f"open {path}")
+    state = wait(lambda: interaction(s),
+                 lambda r: r["photo_generation"] > previous["photo_generation"] and r["photo_open_failed"]
+                 and not r["media_ready"] and not r["photo_upgrading"], "rejected photo")
+    check(state["photo_ready_index"] is None and state["photo_native"] is previous["photo_native"]
+          and state["photo_source_size"] == previous["photo_source_size"], "replaced the previous surface")
+    check(reply(s, f"photo-path-matches {path}") == "false", "bad input marked ready")
+    return state
+
+
 def opened(s, path, *, native=True):
     previous = interaction(s)["photo_generation"]
     s.send(f"open {path}")
     return at(s, path, native=native, after=previous)
 
 
-def visible(s, name, output):
-    layouts = VISIBLE[name]
+def visible(s, name, output, *, layouts=None):
+    expected_layouts = VISIBLE[name] if layouts is None else layouts
     snapshot = s.private_dir / "photo-pipeline.png"
 
     def read():
@@ -75,21 +87,21 @@ def visible(s, name, output):
         check(s.snap(snapshot), "could not capture the test window")
         image = UI["ui"]["load_image_rgb"](snapshot)
         x, y, w, h = rect
-        w /= len(layouts)
-        return [frames.quadrants(image, (x + i * w, y, w, h), width) for i in range(len(layouts))]
+        w /= len(expected_layouts)
+        return [frames.quadrants(image, (x + i * w, y, w, h), width) for i in range(len(expected_layouts))]
 
     samples = wait(read, lambda planes: planes and all(frames.layout_matches(p, layout)
-                   for p, layout in zip(planes, layouts, strict=True)), f"visible corners in {name}", timeout=8)
+                   for p, layout in zip(planes, expected_layouts, strict=True)), f"visible corners in {name}", timeout=8)
     if output:
         shutil.copyfile(snapshot, output / f"{name}.png")
     return [[list(plane[k]) for k in frames.CORNERS] for plane in samples]
 
 
-def verify_pixels(planes, name):
-    layouts = VISIBLE[name]
-    if not isinstance(planes, list) or len(planes) != len(layouts):
+def verify_pixels(planes, name, *, layouts=None):
+    expected_layouts = VISIBLE[name] if layouts is None else layouts
+    if not isinstance(planes, list) or len(planes) != len(expected_layouts):
         raise ValueError("wrong number of comparison planes")
-    for plane, layout in zip(planes, layouts, strict=True):
+    for plane, layout in zip(planes, expected_layouts, strict=True):
         if (not isinstance(plane, list) or len(plane) != 4
                 or any(not isinstance(c, list) or len(c) != 3 or
                        any(type(v) is not int or not 0 <= v <= 255 for v in c) for c in plane)
@@ -105,20 +117,19 @@ def verify_observations(data, platform=None):
     # Reject unexpected fields and distinguish JSON booleans from integers.
     expected = dict(sequence=[0, 1, 2, 1, 0, 2, 1, 1], burst=[51, 49], windows=2,
                     full=[list(PHOTO["ORIGINAL"])] * 2, peek=["100%", "100%"], restored=[0, 0, 0],
-                    held=["100%", "100%"], released=True, private_reuse=False, private_history=False,
-                    mpv=[False, True, False])
+                    held=["100%", "100%"], released=True, private_reuse=False, private_history=False)
     fixed = {k: v for k, v in data.items() if k not in {"resident", "frames", "occlusion"}}
     if json.dumps(fixed, sort_keys=True) != json.dumps(expected, sort_keys=True):
         raise ValueError("incorrect photo switching, private history, or zoom observations")
     mac = sys.platform == "darwin" if platform is None else platform == "macos"
     if mac:
-        if set(data["occlusion"]) != {"native", "mpv"}:
+        occlusion = data.get("occlusion")
+        if not isinstance(occlusion, list) or len(occlusion) != 3:
             raise ValueError("missing hidden-window checks")
-        for backend, image in (("native", "back_to_mpv"), ("mpv", "first")):
-            before, after, planes = data["occlusion"][backend]
-            if not (type(before) is type(after) is int and 0 < before < after):
-                raise ValueError("no repaint after restoring the hidden window")
-            verify_pixels(planes, image)
+        before, after, planes = occlusion
+        if not (type(before) is type(after) is int and 0 < before < after):
+            raise ValueError("no repaint after restoring the hidden window")
+        verify_pixels(planes, "occlusion", layouts=OCCLUDED_LAYOUT)
     elif "occlusion" in data:
         raise ValueError("unexpected macOS observations")
     # The reference and active plane must both be counted; WIC uses BGRA and
@@ -127,18 +138,18 @@ def verify_observations(data, platform=None):
         raise ValueError("invalid decoded byte count")
 
 
-def restore_after_turn(s, target, *, native, name):
+def restore_after_turn(s, target):
     """A hidden macOS window can be decoded but still painted with the loading background."""
     status = lambda: reply(s, "window-visibility")
     wait(status, lambda value: value == "visible", "visible before hiding")
     key(s, "cmd-h")
     wait(status, lambda value: value == "occluded", "window hidden")
     before = s.query_ui_json()["renders"]
-    opened(s, target, native=native)
+    opened(s, target, native=True)
     check(status() == "occluded", "turn did not finish while hidden")
     reply(s, "focus-window 0")
     wait(status, lambda value: value == "visible", "window restored")
-    planes = visible(s, name, None)
+    planes = visible(s, "occlusion", None, layouts=OCCLUDED_LAYOUT)
     return [before, s.query_ui_json()["renders"], planes]
 
 
@@ -156,14 +167,13 @@ def exercise(binary, album, replacement, output):
 
     profile = tempfile.TemporaryDirectory(prefix="iris-native-profile-")
     with profile as directory:
-        with UI["IrisHarnessSession"](binary, timeout=30, native_photos=True, profile=profile) as s:
+        with UI["IrisHarnessSession"](binary, timeout=30, profile=profile) as s:
             reply(s, "focus-window 0")
             s.resize(960, 680)
             opened(s, a)
             first = mark(a, "first")["window_id"]
             if sys.platform == "darwin":
-                sample = restore_after_turn(s, b, native=True, name="back_to_mpv")
-                observed["occlusion"] = {"native": sample}
+                observed["occlusion"] = restore_after_turn(s, b)
                 opened(s, a)
                 visible(s, "first", None)
             key(s, "c")
@@ -208,9 +218,11 @@ def exercise(binary, album, replacement, output):
             key(s, "left")
             last = mark(b, "replacement")
             c.unlink()
-            s.send(f"open {c}")
-            at(s, b, after=last["photo_generation"], native=True)
-            mark(b, "disconnected")
+            failed = rejected(s, c, last)
+            check(failed["photo_target_index"] == 2, "removed photo lost its album position")
+            rendered["disconnected"] = visible(s, "disconnected", output)
+            opened(s, b)
+            mark(b)
 
             reply(s, f"new-window {a}")
             wait(lambda: interaction(s), lambda t: t["window_id"] != first, "independent window")
@@ -248,25 +260,6 @@ def exercise(binary, album, replacement, output):
     return observed
 
 
-def from_mpv(binary, a, b, data, output):
-    with UI["IrisHarnessSession"](binary, timeout=30) as s:
-        reply(s, "focus-window 0")
-        s.resize(960, 680)
-        initial = opened(s, a, native=False)
-        key(s, "h")
-        key(s, "r")
-        data["frames"]["rotated"] = visible(s, "rotated", output)
-        key(s, "c")
-        pair = at(s, b, native=True)
-        data["frames"]["from_mpv"] = visible(s, "from_mpv", output)
-        key(s, "escape")
-        single = at(s, b, after=pair["photo_generation"], native=False)
-        data["frames"]["back_to_mpv"] = visible(s, "back_to_mpv", output)
-        data["mpv"] = [t["photo_native"] for t in (initial, pair, single)]
-        if sys.platform == "darwin":
-            data["occlusion"]["mpv"] = restore_after_turn(s, a, native=False, name="first")
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, required=True)
@@ -293,10 +286,9 @@ def main():
             if name != "replacement.png":
                 shutil.copyfile(root / name, album / name)
         data = exercise(binary, album, root / "replacement.png", args.screenshots)
-        from_mpv(binary, root / "a.png", root / "b.png", data, args.screenshots)
         verify_observations(data)
         run.passed("photo-pipeline", dict(executable_sha256=exe, fixtures=fixtures, observations=data), exe, fixtures)
-    print("Native photo pipeline: verified 100 queued keys, A/B frame samples, 1:1, privacy, file identity and mpv.")
+    print("Native photo pipeline: verified 100 queued keys, A/B frame samples, 1:1, privacy, and file identity.")
 
 
 if __name__ == "__main__":

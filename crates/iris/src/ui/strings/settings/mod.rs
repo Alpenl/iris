@@ -151,9 +151,9 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
         sub_view: Some(SettingsSubView::Appearance(AppearanceView::ThemeFonts)),
-        title_zh: "窗口（标准 / 无边框）与控制栏（贴底 / 悬浮胶囊 / 双行）",
-        title_en: "Window (Standard / Frameless) & Controls (Bottom Bar / Floating / Dual Row)",
-        keywords: "窗口 边框 无边框 无框 极简 无标题栏 标题栏 控制栏 贴底 悬浮 胶囊 双行 window frame frameless borderless minimal titlebar dock controls floating capsule dual row",
+        title_zh: "窗口（标准 / 无边框）与控制栏（贴底 / 悬浮胶囊）",
+        title_en: "Window (Standard / Frameless) & Controls (Bottom Bar / Floating)",
+        keywords: "窗口 边框 无边框 无框 标题栏 控制栏 贴底 悬浮 胶囊 window frame frameless borderless titlebar dock controls floating capsule",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
@@ -198,7 +198,7 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         sub_view: Some(SettingsSubView::Appearance(AppearanceView::Presets)),
         title_zh: "工作区预设与插件模式（保存 / 切换 / 管理）",
         title_en: "Workspace Presets & Plugin Modes (Save / Switch / Manage)",
-        keywords: "预设 工作区 模式 场景 保存 切换 沉浸 极简 精听 小窗 插件 preset workspace mode save switch cinema minimal study compact plugin",
+        keywords: "预设 工作区 模式 场景 保存 切换 沉浸 精听 小窗 插件 preset workspace mode save switch cinema study compact plugin",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Playback,
@@ -451,8 +451,8 @@ pub(in crate::ui) const fn window_layout_section_title(loc: UiLocale) -> &'stati
 
 pub(in crate::ui) const fn window_layout_section_hint(loc: UiLocale) -> &'static str {
     loc.pick(
-        "无边框隐藏标题栏，拖动画面即可移动窗口；插件主题只改配色，不会切换这里",
-        "Frameless hides the titlebar and lets you drag the picture to move the window; plugin themes only change colors, never these",
+        "无边框播放时，将指针移到顶部可显示工具栏，拖动画面可移动窗口。展开停靠侧栏后，工具栏保持显示。",
+        "In frameless playback, move to the top to show the toolbar or drag the picture to move the window. The toolbar stays visible with a docked sidebar.",
     )
 }
 
@@ -471,44 +471,11 @@ pub(in crate::ui) const fn window_frame_options(loc: UiLocale) -> [(&'static str
     ]
 }
 
-pub(in crate::ui) const fn dock_style_options(loc: UiLocale) -> [(&'static str, DockStyle); 3] {
+pub(in crate::ui) const fn dock_style_options(loc: UiLocale) -> [(&'static str, DockStyle); 2] {
     [
         (loc.pick("贴底", "Bottom Bar"), DockStyle::Standard),
         (loc.pick("悬浮胶囊", "Floating"), DockStyle::Floating),
-        (loc.pick("双行", "Dual Row"), DockStyle::DualRow),
     ]
-}
-
-/// Short `frame · dock` label, e.g. `无边框 · 悬浮胶囊`.
-pub(in crate::ui) fn window_layout_label(
-    loc: UiLocale,
-    frame: WindowFrame,
-    dock: DockStyle,
-) -> String {
-    let frame_lbl = window_frame_options(loc)
-        .iter()
-        .find(|(_, x)| *x == frame)
-        .map_or("", |(l, _)| *l);
-    let dock_lbl = dock_style_options(loc)
-        .iter()
-        .find(|(_, x)| *x == dock)
-        .map_or("", |(l, _)| *l);
-    format!("{frame_lbl} · {dock_lbl}")
-}
-
-pub(in crate::ui) fn theme_layout_suggestion_hint(
-    loc: UiLocale,
-    theme_name: &str,
-    layout: &str,
-) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("「{theme_name}」推荐：{layout}"),
-        UiLocale::En => format!("\"{theme_name}\" recommends: {layout}"),
-    }
-}
-
-pub(in crate::ui) const fn apply_suggestion_btn(loc: UiLocale) -> &'static str {
-    loc.pick("应用", "Apply")
 }
 
 pub(in crate::ui) fn ui_size_detail(loc: UiLocale, text: f32, icon: f32) -> String {
@@ -870,7 +837,7 @@ pub(in crate::ui) fn cleared_progress_toast(loc: UiLocale, count: usize) -> Stri
 mod tests {
     use iris_app::DiagnosticSource;
     use iris_core::locale::{AppLocale, UiLocale};
-    use iris_core::settings::{AutoUpdateMode, DockStyle, WindowFrame};
+    use iris_core::settings::AutoUpdateMode;
 
     use super::{
         AppearanceView, GeneralView, LANGUAGE_ROW_TITLE, SETTINGS_SEARCH_INDEX, SettingsSubView,
@@ -881,7 +848,7 @@ mod tests {
         pruned_missing_toast, search_target_badge, side_options, sidebar_row_density_hint,
         sidebar_row_density_options, sidebar_row_density_title, sidebar_width_auto_label,
         sidebar_width_hint, sub_view_label, tab_label, update_idle_desc, window_frame_options,
-        window_layout_label, window_startup_copy, window_startup_options, workspace,
+        window_startup_copy, window_startup_options, workspace,
     };
     use crate::ui::settings::SETTINGS_TABS;
     use crate::ui::state::SettingsTab;
@@ -1029,19 +996,6 @@ mod tests {
             assert!(!update_idle_desc(UiLocale::ZhHans, mode).is_empty());
             assert!(!en.is_empty() && !has_cjk(en));
         }
-        assert_eq!(
-            window_layout_label(
-                UiLocale::ZhHans,
-                WindowFrame::Frameless,
-                DockStyle::Floating
-            ),
-            "无边框 · 悬浮胶囊"
-        );
-        assert!(!has_cjk(&window_layout_label(
-            UiLocale::En,
-            WindowFrame::Frameless,
-            DockStyle::DualRow
-        )));
         for lbl in auto_update_options(UiLocale::En)
             .into_iter()
             .map(|(l, _)| l)
@@ -1159,35 +1113,6 @@ mod tests {
         ] {
             let en = workspace::diagnostic_source_label(UiLocale::En, src);
             assert!(!en.is_empty() && !has_cjk(en));
-        }
-        for raw in [
-            "Wasm 内存",
-            "宿主内存",
-            "临时磁盘",
-            "叠层内存",
-            "控制实例",
-            "流实例",
-            "异步任务",
-            "活跃句柄",
-            "HTTP 连接",
-            "控制 HTTP",
-            "WebSocket",
-            "TCP 连接",
-            "流读取",
-            "文件校验",
-            "DNS 解析",
-            "认证回调",
-            "播放会话",
-            "流清单条目",
-            "中继线程",
-            "弹幕/叠层条数",
-            "外挂轨道",
-        ] {
-            let en = workspace::quota_item_label(UiLocale::En, raw);
-            assert!(
-                !en.is_empty() && !has_cjk(en),
-                "untranslated quota: {raw} -> {en}"
-            );
         }
     }
 }

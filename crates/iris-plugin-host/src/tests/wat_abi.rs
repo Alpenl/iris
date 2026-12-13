@@ -282,6 +282,8 @@ fn wat_pixel_grid_and_view_timer_validation_boundaries() {
         subtitle: None,
         submit_label: None,
         cancel_label: None,
+        secondary_actions: Vec::new(),
+        status: None,
         timer: Some(ViewTimer {
             action_id: "poll_qr".into(),
             interval_ms: 2_000,
@@ -344,6 +346,8 @@ fn wat_pixel_grid_and_view_timer_validation_boundaries() {
             subtitle: None,
             submit_label: None,
             cancel_label: None,
+            secondary_actions: Vec::new(),
+            status: None,
             timer: Some(ViewTimer {
                 action_id: "poll".into(),
                 interval_ms: 249,
@@ -359,6 +363,8 @@ fn wat_pixel_grid_and_view_timer_validation_boundaries() {
             subtitle: None,
             submit_label: None,
             cancel_label: None,
+            secondary_actions: Vec::new(),
+            status: None,
             timer: Some(ViewTimer {
                 action_id: "poll".into(),
                 interval_ms: 300_001,
@@ -374,6 +380,8 @@ fn wat_pixel_grid_and_view_timer_validation_boundaries() {
             subtitle: None,
             submit_label: None,
             cancel_label: None,
+            secondary_actions: Vec::new(),
+            status: None,
             timer: None,
             widgets: vec![Widget::PixelGrid {
                 label: String::new(),
@@ -391,6 +399,8 @@ fn wat_pixel_grid_and_view_timer_validation_boundaries() {
             subtitle: None,
             submit_label: None,
             cancel_label: None,
+            secondary_actions: Vec::new(),
+            status: None,
             timer: None,
             widgets: vec![Widget::PixelGrid {
                 label: String::new(),
@@ -408,6 +418,8 @@ fn wat_pixel_grid_and_view_timer_validation_boundaries() {
             subtitle: None,
             submit_label: None,
             cancel_label: None,
+            secondary_actions: Vec::new(),
+            status: None,
             timer: None,
             widgets: vec![Widget::PixelGrid {
                 label: String::new(),

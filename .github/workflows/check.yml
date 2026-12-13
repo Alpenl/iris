@@ -210,7 +210,6 @@ jobs:
           key: iris-wasm-fixtures-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.wasm_deps_hash }}
           restore-keys: |
             iris-wasm-fixtures-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
-            iris-wasm-fixtures-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Build platform-independent Wasm example and contract fixtures once
         if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && steps.bundle-cache.outputs.cache-hit != 'true'
         shell: bash
@@ -400,6 +399,7 @@ jobs:
           IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}/verified-official-plugins
           IRIS_V2_PREBUILT_FIXTURES: ${{ runner.temp }}/v2-wasm-fixtures
           IRIS_V2_REUSE_WORKSPACE_TESTS: '1'
+          IRIS_PHOTO_DESKTOP: ${{ github.event_name == 'workflow_dispatch' && inputs.photo_desktop && '1' || '0' }}
           IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD: ${{ (matrix.runner == 'macos-15-intel' || needs.changes.outputs.official_plugins_changed != 'true') && '1' || '0' }}
       - name: Report acceptance coverage for this build
         if: ${{ !cancelled() && (steps.plugin_runtime.outcome == 'success' || steps.plugin_runtime.outcome == 'failure') }}
@@ -585,7 +585,28 @@ jobs:
           IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}\verified-official-plugins
           IRIS_V2_PREBUILT_FIXTURES: ${{ runner.temp }}\v2-wasm-fixtures
           IRIS_V2_REUSE_WORKSPACE_TESTS: '1'
+          IRIS_PHOTO_DESKTOP: ${{ github.event_name == 'workflow_dispatch' && inputs.photo_desktop && '1' || '0' }}
           IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD: ${{ needs.changes.outputs.official_plugins_changed != 'true' && '1' || '0' }}
+      - name: Check Windows DLL imports with the release packager
+        if: steps.plugin_runtime.outcome == 'success'
+        shell: bash
+        run: |
+          python -B - <<'PYTHON'
+          import json, os, tempfile
+          from pathlib import Path
+          from scripts.release.package import imports_pe, windows_dependencies
+
+          sdk = Path(os.environ["RUNNER_TEMP"]) / "media-sdk"
+          manifest = json.loads((sdk / "compliance/build-manifest.json").read_bytes())
+          exe = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug/iris.exe"
+          with tempfile.TemporaryDirectory() as stage:
+              try:
+                  graph = windows_dependencies(exe, sdk / "prefix", manifest, Path(stage), debug_executable=True)
+              except RuntimeError:
+                  print("Debug executable imports:", sorted(set(imports_pe(exe))))
+                  raise
+              print(f"Checked {len(graph)} Windows binaries, including the dynamically linked debug host.")
+          PYTHON
       - name: Report acceptance coverage for this build
         if: ${{ !cancelled() && (steps.plugin_runtime.outcome == 'success' || steps.plugin_runtime.outcome == 'failure') }}
         env:

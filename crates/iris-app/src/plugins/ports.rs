@@ -6,28 +6,14 @@
 
 use std::time::Duration;
 
-use iris_api::v2::{ErrorCode, Id};
+use iris_api::v2::Id;
 use iris_core::catalog::{QueueItem, QueueOrder, SidebarMode};
-use iris_core::locale::UiLocale;
 use iris_core::settings::Settings;
 use iris_core::store::Store;
 use iris_plugin_host::DirtySlots;
 
 use super::sources::ActiveSource;
 pub use crate::playback::{PlayerProgress, SessionPort};
-
-/// Canonical fallback title when a plugin resolves a stream without providing a title.
-pub const DEFAULT_PLUGIN_MEDIA_TITLE: &str = "插件媒体";
-
-/// Localized user-facing description for a protocol-2 [`ErrorCode`].
-pub const fn error_code_label(code: ErrorCode) -> &'static str {
-    crate::i18n::error_code_label(UiLocale::ZhHans, code)
-}
-
-/// Locale-parameterized user-facing description for a protocol-2 [`ErrorCode`].
-pub const fn error_code_label_for(locale: UiLocale, code: ErrorCode) -> &'static str {
-    crate::i18n::error_code_label(locale, code)
-}
 
 /// Disjoint sibling domain state borrowed while executing [`super::PluginController`] operations.
 pub struct PluginContext<'a, P: SessionPort> {
@@ -100,6 +86,7 @@ pub enum PluginSideEffect {
     CopyToClipboard {
         text: String,
     },
+    PluginUninstalled(String),
     ActivatePluginPreset {
         plugin_id: String,
         active: bool,

@@ -14,16 +14,14 @@ mod slideshow;
 mod state;
 mod view;
 
-pub use actions::{
-    audio_channels_label, audio_channels_label_for, audio_eq_preset_label,
-    audio_eq_preset_label_for, deinterlace_label, deinterlace_label_for, video_eq_profile_label,
-    video_eq_profile_label_for,
+pub use crate::i18n::{
+    aspect_label, audio_channels_label, audio_eq_preset_label, deinterlace_label,
+    player_action_error_label, track_label, video_eq_profile_label,
 };
 pub use ports::{
     EofOutcome, EqChannel, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot,
     PlaybackActionOutcome, PlaybackDomainChanges, PlaybackEventReport, PlayerProgress, SessionPort,
-    SubtitleFlushOutcome, aspect_label, aspect_label_for, player_action_error_label,
-    player_action_error_label_for, track_label, track_label_for,
+    SubtitleFlushOutcome,
 };
 pub use shutdown::{VideoAttachSlot, WindowShutdownCoordinator};
 pub use slideshow::{SlideshowContext, SlideshowInterval, SlideshowState, SlideshowTick};

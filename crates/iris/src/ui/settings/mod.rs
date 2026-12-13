@@ -80,13 +80,46 @@ pub(super) fn sub_view_strip_container(t: ThemeTokens) -> gpui::Div {
         .bg(t.window_bg)
 }
 
-pub(in crate::ui) fn matching_settings_entries(
-    query: &str,
-) -> Vec<(SettingsTab, &'static str, String)> {
-    matching_settings_entries_for(UiLocale::ZhHans, query)
+fn settings_entry_matches(entry: &SettingsSearchEntry, tokens: &[String]) -> bool {
+    let sub_zh = entry
+        .sub_view
+        .map_or("", |sv| s_str::sub_view_label(UiLocale::ZhHans, sv));
+    let sub_en = entry
+        .sub_view
+        .map_or("", |sv| s_str::sub_view_label(UiLocale::En, sv));
+    let fields = [
+        entry.title_zh,
+        entry.title_en,
+        entry.keywords,
+        s_str::tab_label(UiLocale::ZhHans, entry.tab),
+        s_str::tab_label(UiLocale::En, entry.tab),
+        sub_zh,
+        sub_en,
+    ];
+    super::fields_match_query_tokens(tokens, &fields)
 }
 
-pub(in crate::ui) fn matching_settings_entries_for(
+fn parse_search_tokens(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn matching_settings_entries_count(query: &str) -> usize {
+    let tokens = parse_search_tokens(query);
+    if tokens.is_empty() {
+        return 0;
+    }
+    s_str::SETTINGS_SEARCH_INDEX
+        .iter()
+        .filter(|entry| settings_entry_matches(entry, &tokens))
+        .count()
+}
+
+#[cfg(test)]
+pub(in crate::ui) fn matching_settings_entries(
     loc: UiLocale,
     query: &str,
 ) -> Vec<(SettingsTab, &'static str, String)> {
@@ -100,34 +133,13 @@ fn matching_settings_entries_with_target(
     loc: UiLocale,
     query: &str,
 ) -> Vec<(&'static SettingsSearchEntry, String)> {
-    let tokens: Vec<String> = query
-        .split_whitespace()
-        .map(str::to_lowercase)
-        .filter(|s| !s.is_empty())
-        .collect();
+    let tokens = parse_search_tokens(query);
     if tokens.is_empty() {
         return Vec::new();
     }
     s_str::SETTINGS_SEARCH_INDEX
         .iter()
-        .filter(|entry| {
-            let sub_zh = entry
-                .sub_view
-                .map_or("", |sv| s_str::sub_view_label(UiLocale::ZhHans, sv));
-            let sub_en = entry
-                .sub_view
-                .map_or("", |sv| s_str::sub_view_label(UiLocale::En, sv));
-            let fields = [
-                entry.title_zh,
-                entry.title_en,
-                entry.keywords,
-                s_str::tab_label(UiLocale::ZhHans, entry.tab),
-                s_str::tab_label(UiLocale::En, entry.tab),
-                sub_zh,
-                sub_en,
-            ];
-            super::fields_match_query_tokens(&tokens, &fields)
-        })
+        .filter(|entry| settings_entry_matches(entry, &tokens))
         .map(|entry| {
             (
                 entry,
@@ -191,8 +203,18 @@ fn render_save_warning(
                 s_str::retry_settings_save(loc),
                 false,
                 safe,
-            )
-            .on_click(model_listener(model, |this, _, _, cx| {
+            );
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            let button = {
+                let slot = m.chrome.probes.retry_settings.clone();
+                button.relative().child(
+                    gpui::canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {})
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                )
+            };
+            d.child(button.on_click(model_listener(model, |this, _, _, cx| {
                 if !this.app.workbench().settings_save_pending() {
                     return;
                 }
@@ -209,18 +231,7 @@ fn render_save_warning(
                     this.show_error_toast(s_str::settings_not_saved(loc), cx);
                 }
                 this.notify_ui(cx);
-            }));
-            #[cfg(any(debug_assertions, feature = "devtools"))]
-            let button = {
-                let slot = m.chrome.probes.retry_settings.clone();
-                button.relative().child(
-                    gpui::canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {})
-                        .absolute()
-                        .inset_0()
-                        .size_full(),
-                )
-            };
-            d.child(button)
+            })))
         })
         .when_some(cfg_dir, |d, dir| {
             d.child(
@@ -354,12 +365,15 @@ impl WindowShell {
     pub(in crate::ui) fn open_settings_tab(
         &mut self,
         tab: Option<SettingsTab>,
-        window: Option<&mut Window>,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.cancel_inline_plugin_form(window, cx);
+        self.cancel_inline_plugin_form(window.as_deref_mut(), cx);
         self.clear_settings_transient_fields();
         self.overlays.open_settings(tab);
+        if let Some(window) = window {
+            self.reconcile_input_focus(window, cx);
+        }
     }
 
     pub(in crate::ui) fn toggle_settings_panel(
@@ -396,7 +410,7 @@ impl WindowShell {
         self.overlays.settings_search_index = None;
         self.overlays.settings_tab_kb_focused = kb_focused;
         self.overlays.reset_settings_scroll();
-        self.focus.focus(window);
+        self.reconcile_input_focus(window, cx);
         if tab == SettingsTab::General {
             self.overlays.file_association_status =
                 Some(crate::platform::file_association_status());
@@ -431,7 +445,7 @@ impl WindowShell {
         self.overlays.settings_tab_kb_focused = kb_focused;
         self.overlays.reset_settings_scroll();
         if let Some(w) = window {
-            self.focus.focus(w);
+            self.reconcile_input_focus(w, cx);
         }
         if tab == SettingsTab::General {
             self.overlays.file_association_status =
@@ -449,7 +463,7 @@ impl WindowShell {
             .form_value(settings_keys::GLOBAL_SEARCH)
             .trim()
             .to_string();
-        let len = matching_settings_entries(&query).len();
+        let len = matching_settings_entries_count(&query);
         let Some(next) = ListCursor::move_by(self.overlays.settings_search_index, delta, len)
         else {
             return false;
@@ -517,7 +531,7 @@ impl WindowShell {
                     .form_value(settings_keys::GLOBAL_SEARCH)
                     .trim()
                     .to_string();
-                let len = matching_settings_entries(&query).len();
+                let len = matching_settings_entries_count(&query);
                 let Some(next) = ListCursor::edge(key == "end", len) else {
                     return false;
                 };
@@ -598,9 +612,7 @@ pub(in crate::ui) fn render_settings(
                     secret: false,
                     on_enter: Some(Rc::new(|this, w, cx| {
                         if !this.activate_settings_search_hit(w, cx) {
-                            this.text_inputs.active_form_key = None;
-                            this.focus.focus(w);
-                            this.notify_ui(cx);
+                            this.blur_modal_form_focus(w, cx);
                         }
                     })),
                 },
@@ -741,7 +753,7 @@ pub(in crate::ui) fn render_settings(
 
     let cancel_cb: ModalCallback<WindowShell> = Rc::new(|this, w, cx| {
         this.close_settings_panel();
-        this.focus.focus(w);
+        this.reconcile_input_focus(w, cx);
         this.wake_cursor(cx);
         this.notify_ui(cx);
     });
@@ -753,6 +765,7 @@ pub(in crate::ui) fn render_settings(
             title: s_str::modal_title(loc).into(),
             header_hint,
             error: None,
+            status: None,
             width: modal_w,
             fixed_height: Some(modal_h),
             max_height: modal_h,

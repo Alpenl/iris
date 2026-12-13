@@ -11,11 +11,11 @@
 | 1.1 | 定位：高性能本地照片 / 视频 / 音频播放器内核 + 高自由度控制面、界面形态与虚拟数据源插件扩展。本体默认保持克制与视觉一致，解码与色彩渲染由内核独占；本地内核只留通用网络流传输与安全凭据底座，所有具体远程存储协议（含官方标配 WebDAV）一律由插件实现。 | 方向已定 |
 | 1.2 | 插件系统演进：MVP 阶段先把播放器本体做扎实；v1 曾验证 JSON-lines stdio 原型，现已由 [PLUGIN_V2_DECISIONS.md](PLUGIN_V2_DECISIONS.md) 取代并统一升级为 **`protocol: 2 / ABI: 2`（Wasmtime 沙箱 + 官方 Wasm 包 `iris.guides` / `iris.webdav` + 宿主单向隔离边界）**，同时 `A-B 循环` 回归播放内核原生能力。 | 已被 `PLUGIN_V2_DECISIONS.md` 取代（现为 `protocol: 2`） |
 | 1.3 | 插件只在控制面、虚拟数据源与参数化工作台工作，**不经手实时像素数据**；像素管线由内核独占。 | 已落实 |
-| 1.4 | 遵循**两层界面与插件哲学（#141 / #142）**：**本体默认界面**保持克制、高完成度与稳定交互（内置 6 套配色经 WCAG AA 单元测试守卫，空态隐藏纯媒体底栏，首启默认收起侧栏，7 标签设置中心与窄窗 `MoreMenu` 动态溢出）；**插件能力层**在不动摇底层安全前提下最大化视觉、壳层与控制自由度，取消家长式审美钳制（移除插件色板对比度/色相篡改与大面积叠层透明度封顶，仅保留 `window_bg |= 0xFF` 守护原生视频底层合成）。真正的硬边界严格收口在两处：① **宿主计算机 / OS / 用户数据 / 其他应用安全红线**（Wasmtime `pulley64` 零 JIT 沙箱、10 导入零 WASI、`Ledger` 防 DoS 账本、正交 `OriginGrant`/私网/TLS 校验、隔离 `CredentialVault`、只读媒体与私有 `TempRoot`、类型化 `MpvOp` 零注入、`HostConsent` 固定内置 `"graphite"`、`CopyToClipboard` 强制用户交互门禁）；② **加固的全局 `⌘⌥⇧R` / `Ctrl+Alt+Shift+R`（`ResetAppearance`）逃生网**（禁用 `UiTheme` 插件、关闭弹窗、清空全部静态与时间轴叠层，并自动禁用持有大面积不透明视口遮罩 `w * h > 0.65 && fill && opacity > 0.75` 的非主题插件以防 `Tick`/`ViewTimer` 重绘死循环，同时视口右键常驻恢复入口）。自 `v0.0.31` 起外观由 `Theme`（`UiThemeSpec` + 可选 `UiShellSpec` 外观提示）与用户正交布局设置 `WindowFrame`（`Standard` / `Frameless`）× `DockStyle`（`Standard` / `Floating` / `DualRow`）× `FitWindowToVideoPreference` 分离驱动（取代旧单轴 `ChromeStyle`）：`iris-app::EffectiveShellConfig::resolve` 仅按用户设置决定窗口结构，并应用 `UiShellSpec` 的 3 项外观提示（`hide_dividers`、`floating_dock_max_width`、`dock_margin`）；`preferred_chrome_style` 与 `shell.{titlebar, dock, sidebar_entries, viewport_drag_window, fit_window_to_video, sidebar_width}` 不直接更改窗口结构，仅经 `theme_suggested_layout` 以一键建议呈现；前向兼容由 `decode_exact_with_open_keys`（放行 `theme` / `preset` 下未来视觉键并记录诊断警告，保持顶层安全声明严格校验）、`HostEvent::Unknown`、`Init.features` 特性探测与 opt-in `Manifest.subscribe_events` 共同保障。 | 已落实（#141 / #142；双平台实机验收待走查） |
+| 1.4 | 遵循**两层界面与插件哲学（#141 / #142）**：**本体默认界面**保持克制、高完成度与稳定交互（内置 6 套配色经 WCAG AA 单元测试守卫，空态隐藏纯媒体底栏，首启默认收起侧栏，7 标签设置中心与窄窗 `MoreMenu` 动态溢出）；**插件能力层**在不动摇底层安全前提下最大化视觉、壳层与控制自由度，取消家长式审美钳制（移除插件色板对比度/色相篡改与大面积叠层透明度封顶，仅保留 `window_bg |= 0xFF` 守护原生视频底层合成）。真正的硬边界严格收口在两处：① **宿主计算机 / OS / 用户数据 / 其他应用安全红线**（Wasmtime `pulley64` 零 JIT 沙箱、10 导入零 WASI、`Ledger` 防 DoS 账本、正交 `OriginGrant`/私网/TLS 校验、隔离 `CredentialVault`、只读媒体与私有 `TempRoot`、类型化 `MpvOp` 零注入、`HostConsent` 固定内置 `"graphite"`、`CopyToClipboard` 强制用户交互门禁）；② **加固的全局 `⌘⌥⇧R` / `Ctrl+Alt+Shift+R`（`ResetAppearance`）逃生网**（禁用 `UiTheme` 插件、关闭弹窗、清空全部静态与时间轴叠层，并自动禁用持有大面积不透明视口遮罩 `w * h > 0.65 && fill && opacity > 0.75` 的非主题插件以防 `Tick`/`ViewTimer` 重绘死循环，同时视口右键常驻恢复入口）。外观由 `Theme`（`UiThemeSpec` + 仅含 3 项外观覆盖 `hide_dividers`/`floating_dock_max_width`/`dock_margin` 的 `UiShellSpec`）与用户正交布局设置 `WindowFrame`（`Standard` / `Frameless`）× `DockStyle`（`Standard` / `Floating`）× `FitWindowToVideoPreference` 分离驱动：`iris-app::EffectiveShellConfig::resolve` 仅按用户设置决定窗口结构，并叠加 `UiShellSpec` 外观覆盖；全仓遵循零历史兼容铁律与严格 `bounded_json::decode_exact` / `deny_unknown_fields` 契约，增量事件继续通过 opt-in `Manifest.subscribe_events` 显式订阅，通用声明式表单条件显隐（`visible_when`）、模态框次级动作与状态行（`secondary_actions`/`status`）及结构化源错误（`Notice::SourceError`）于 `API 0.0.2` 彻底取代宿主内针对特定插件的硬编码。 | 已落实 |
 | 1.5 | 不做多轨合成的非线性剪辑；mpv 是单管线前向播放，做不了。 | 方向已定 |
 | 1.6 | UI 发语义化命令 → 会话改状态 → 语义事件 → UI 重绘；UI 不直接使用 mpv 属性（渲染层仅持窄能力 `RenderHandle`）；坐标换算显式建模；机制和策略分开。 | 已收口到 `Session` / `RenderHandle` / `geometry.rs` / `input.rs` / `plugin_v2/` |
 | 1.7 | 当前不做：Lua/JS 脚本引擎、SQLite 媒体库、Linux 移植。外部扩展已演进为受控 Wasmtime 沙箱（详见 [PLUGIN_V2_DECISIONS.md](PLUGIN_V2_DECISIONS.md)），取消旧版无沙箱 Python/stdio 子进程模型。 | 已更新（见 `PLUGIN_V2_DECISIONS.md`） |
-| 1.8 | 本体默认界面保持方向 C 的配色与克制风格（细节参照 Zed 和 Sooty：默认直角、小 / 标准 / 大 / 特大四档界面大小（标准档标题栏 macOS 36px / Windows 32px）、60fps 跟手拖拽时间轴、可调宽单顶栏虚拟滚动侧栏），圆角、栏高、色彩与字体分别经 `ThemeTokens`（内置 6 套配色由单测守卫 WCAG AA；插件主题保留原色、半透明与 `#00000000` 无分割线自由度，仅保持 `window_bg` 不透明）和 `ThemeFonts` 统一封装进 `ui/kit/` 原语；外观由 `Theme` 与正交布局设置 `WindowFrame`（`Standard` / `Frameless`）× `DockStyle`（`Standard` / `Floating` / `DualRow`）驱动，`UiShellSpec` 仅直接应用外观提示（`hide_dividers` / `floating_dock_max_width` / `dock_margin`），而 `preferred_chrome_style` 与结构字段（`titlebar` / `dock` / `sidebar_entries` / `viewport_drag_window` / `fit_window_to_video` / `sidebar_width`）仅作 `theme_suggested_layout` 一键建议（旧 `chrome_style` 配置一次性迁移至 `window_frame` + `dock_style`）；带标题栏模式（`WindowFrame::Standard` / `TitlebarMode::Docked`）下 Windows 右上角 `[Pin, Min, Max, Close]` 始终作为 `flex_none` 尾部四控簇连续排列（`Side::Right` 时 `SidebarToggle` 置于分隔线左侧 `right_tools` 内）；无边框模式（`WindowFrame::Frameless` / `TitlebarMode::Hidden`）隐藏标题栏并保持无边框：窗口模式下默认隐藏角部窗口控件，仅在指针移入顶部热区（无阻断浮层时）或停靠侧栏展开（无论 `Side::Left` 或 `Side::Right`）时于双端对称显隐 4 枚窗口控件——macOS 左上角为 3 枚原生红绿灯 + 第 4 枚原生样式蓝色 `Pin` 灯（位置与尺寸运行时取自原生按钮；左停靠侧栏顶部预留无边框 `titlebar_h` 避让头条），Windows 右上角为统一齐高 40px 四连窗口控制条（原生样式 `Pin` 置顶格 + `WindowControlArea::{Min, Max, Close}`，保留 Win11 Snap Layouts 与未最大化 4px `HTTOP` 缩放边；右停靠侧栏顶部预留无边框 `titlebar_h` 避让头条），双端共用指针离窗轮询与同侧顶角 OSD 避让（全屏不受影响）；有媒体时顶部热区悬停另展开与底部悬浮底栏同宽的顶部信息条（面包屑 + 媒体信息，可拖窗）；同时开放视口与空态拖拽、底缘热区悬浮底栏（含 `SidebarToggle`）及侧栏兜底入口条（`Presets`、`Frameless`、`Pin`、`Settings`、`UpdatePill` 与 Windows `☰` 动态锚定应用菜单）。照片的缩放比例按原始像素算，1:1 即 100%。 | 已实现（#141 / #142 与 4 控簇修复待 macOS / Windows 实体机走查；历史 2026-11-23 Windows 11 双屏核验见 `TESTING.md`） |
+| 1.8 | 默认直角，支持小、标准、大、特大四档界面大小。标准档标题栏在 macOS 为 36pt、Windows 为 32px。`ThemeTokens` 和 `ThemeFonts` 统一控件外观。内置配色守卫 WCAG AA，插件保留原色、透明线与半透明表面，窗口背景保持不透明。`WindowFrame`（标准、无边框）与 `DockStyle`（标准、悬浮）独立选择。主题仅指定分隔线、悬浮控制栏最大宽度及边距三项外观提示，不改变窗口结构。窗口模式共用完整顶栏，边框开关固定在工作区与设置之间，侧栏按钮随侧栏方向排列。首页和停靠侧栏始终显示顶栏，单独观看媒体时无边框顶栏悬浮，移到上沿即可唤出。全屏沿用独立控制。切入无边框和收起停靠侧栏时，普通视频窗口按画面比例贴合一次，保持预设指定尺寸和用户的持续贴合偏好。照片的缩放比例按原始像素算，1:1 即 100%。 | 已实现，Windows 实机复核待完成。历史记录见 `TESTING.md`。 |
 
 ## 2. 技术栈与依赖
 
@@ -44,7 +44,7 @@
 | 3.1 | **每个窗口独立播放**。`WindowShell` 的 `AppModel` 通过 `PlaybackController`（`PlaybackOrchestrator<Session>`）持有会话。`Viewport` 负责原生画面层、矩形、图片变换和手势。进程级 `WindowManager` 负责窗口路由、共享插件宿主和单实例服务。 | `v0.0.26` 已支持多窗口。单窗多视口同屏对比尚未实现。 |
 | 3.2 | **上下文驱动的输入**：键盘按 `Workspace` / `Viewport` / `SearchInput` / `CommandPalette` 与 `media` 匹配；指针与捏合手势经同样的状态策略解析。 | 已完成（`input.rs` + `platform/`） |
 | 3.3 | **许可走路线 B**：主程序 `MIT OR Apache-2.0`，保留商业 / 闭源扩展可能；媒体动态库独立遵守 LGPL。 | 已落实，见第 5 节 |
-| 3.4 | **媒体只读 + 路径做主键**：内核对媒体文件和目录永远只读，个人数据（设置、收藏、进度、最近打开、插件）全放应用数据目录，照片缩略图仅驻留内存。内容指纹重新匹配尚未做。 | 只读已遵守；收藏、进度与最近打开已实现（`store.rs`） |
+| 3.4 | **媒体只读 + 路径做主键**：浏览和标记只读源文件。用户明确导出时只能在选定目录新建副本，禁止覆盖或删除已有文件。个人数据（设置、收藏、进度、最近打开、插件）全放应用数据目录，照片缩略图仅驻留内存。内容指纹重新匹配尚未做。 | 只读已遵守；收藏、进度与最近打开已实现（`store.rs`） |
 | 3.5 | **色彩准确是内核的硬指标**：视频层与照片内嵌 ICC 色彩管理归内核独占，插件与缩略图条不干扰主视口色彩管线。 | 进行中（SDR 完成，HDR 待后续版本） |
 
 ### 3.2 输入上下文细则
@@ -76,13 +76,14 @@
 | 4.9 | 宿主 UI 壳层与插件外观收口（A1 + B2）及两层自由度演进（#141 / #142）：A1 + B2 退役 `PresetManager`/`PresetRuntime`、`layout.json`、`ShellLayoutSpec`、`ChromeLayoutSpec` 与 `layout_editor`，保留 `RETIRED_KEYS` 零报错前向兼容；随后 #141 / #142 在不放松任何 OS/主机/数据安全红线的前提下确立“本体克制 + 插件能力最大化”两层原则：引入 `ChromeStyle::Minimal` 与声明式 `UiThemeSpec.shell: Option<UiShellSpec>`（由 `iris-app::EffectiveShellConfig` 统一仲裁）、剥离插件审美钳制（仅保留 `window_bg |= 0xFF`）、加固 `ResetAppearance` 逃生网（清空全部静/动态叠层并禁用大面积不透明遮罩循环插件）、开放响应宽度槽位（`UiStatus` 2..=6 + `SetStatuses`、`UiToolbar` 按归一化宽度取 2/4/8/12）、增量布局/媒体控件与矢量叠层（`Row`/`Column`/`Card`/`Badge`/`Image`、`Polyline`/`Circle`、可调尺寸弹窗与可折叠分区）、补全播放/队列/源条目/内联 Blob 字幕/剪贴板/状态列举/公网子域 Cookie 与 `settings_command_id` 能力，并以 `decode_exact_with_open_keys`、`HostEvent::Unknown`、`Init.features` 与 opt-in `subscribe_events` 保障 `protocol: 2 / ABI: 2` 双向兼容。 | 已实现（待 macOS / Windows 实机验收） |
 | 4.10 | 工作区预设与插件模式（后于 4.14 收口为单插件单预设 `preset_v1`）：在现代 `Theme × ChromeStyle` 模型上以稀疏覆盖（`1B+` 基线隔离，不复活已退役的 `layout.json` / `layout_editor` 及 4 个旧布尔键）恢复右上角标题栏预设下拉菜单、5 套内置场景预设（默认/沉浸观影/极简无框/精听学习/小窗置顶）、自定义预设保存（窗口尺寸为默认关闭的独立勾选项）与「设置 → 外观 → 工作区预设」管理页，同步纳入 `backup.rs` 便携备份与快捷键录制（`cycle_preset` + `preset:*`）；向插件协议 2 开放受用户交互门禁的工作区预设能力（含 `layout.exclusive_sidebar`），结构上禁止插件跨插件启停或引用其他插件主题，`theme: "self"` 与 `open_source_id` 分别受 `UiTheme`/`MediaSource` 能力约束。 | 已实现（自动化测试通过，待 macOS / Windows 实机验收） |
 | 4.11 | 多窗口媒体播放（`v0.0.26`）：引入进程级 `WindowManager` GPUI 全局协调器与无头路由模块 `iris-app::window_routing`，当当前窗口正在观看视频、播放音频或加载媒体时，外部系统打开（macOS `on_open_urls`/Windows 单实例 IPC）、`文件 → 打开`/`打开 URL`/最近记录与视口拖放媒体自动在层叠新窗口中打开而不覆盖当前窗口（纯外挂字幕与 `.irisplugin` 安装包仍作用于原窗口；窗内翻页/目录/队列/书签留在当前窗口并新增右键「在新窗口中打开」与 `Cmd/Ctrl+N` 新建窗口）；各窗口独立播放声音与进度、共享进程级 `Arc<PluginHost>`（恢复 `MAX_PLUGIN_WINDOWS = 4` 并发会话，第 5+ 窗口优雅降级原生播放）、`Arc<PluginUpdaterHandle>`、`UpdaterController`、macOS `MediaKeyBridge`（活跃/播放窗口仲裁）与 `ControlPipe`，Windows 防休眠改用进程引用计数，`InlineSvgCache` 迁回每窗 `PluginUiState`，跨窗同步设置/书签/收藏并在多窗退出时由 MRU 焦点窗口独占落盘 `settings.conf`。 | 已实现（待 macOS / Windows CI 与实机验收） |
-| 4.12 | **Discover 目录限定 `iris-plugins` 组织**：新增 `PLUGIN_REGISTRY_ORG = "iris-plugins"`，默认发现目录地址迁至 `https://raw.githubusercontent.com/iris-plugins/.github/main/registry.json`（支持可选 `api_version` 字段）；`parse_registry_json_for` 对非 `iris-plugins` 条目记录告警并跳过；手动 GitHub（`owner/repo`）与本地 `.irisplugin` 安装仍无组织限制。仓库内 `examples/registry.json` 保留无 `api_version` 的 `schema_version: 1` 格式以兼容已发布 `<= v0.0.26` 客户端，条目收口至 `iris-plugins/*`（`community.bilibili`、`hongguo.drama`、`community.youtube`、`community.baidupan`、`community.slate`），移除 6 个 `example.*` 发现项（保留在 `examples/plugins/`）。 | 已被 4.16 取代 |
-| 4.13 | **插件接口版本控制（`0.0.1`）与三层版本解耦**：`iris-api` 新增 `PLUGIN_API_VERSION = "0.0.1"`、`ApiVersion`/`ApiCompatibility` 与 `check_api_compatibility`（Cargo SemVer `^P` 语义），`Manifest.api_version` 与 `HostEvent::Init.api_version` 在安装/审核/加载/自动更新强制校验（`Manifest::validate()` 保留语法级检查以支持 `read_prior_manifest()` 展示与原地升级）。全仓实行三层独立版本：7 个宿主 crate 跟随 `[workspace.package].version`（`0.0.26`），`iris-api`/`iris-plugin-sdk`（含测试夹具）固定 `0.0.1`，官方插件（`iris.guides`/`iris.webdav`）与示例插件独立 `0.1.0`（声明 `"api_version": "0.0.1"`），且 `build-official-plugins.py`（`root_cargo_closure`）排除 `[workspace.package].version` 确保宿主升版不触发 `Resources/Plugins/` 无谓重编。详见 [PLUGIN_API_0_0_1_MIGRATION.md](PLUGIN_API_0_0_1_MIGRATION.md)。 | 已落实 |
-| 4.14 | **单插件单预设（奇异化契约）**：随 API `0.0.1` 将 `Manifest.presets: Vec<PresetSpec>`、`MAX_PLUGIN_PRESETS` 与 `PresetSpec.id` 收敛为单数 `Manifest.preset: Option<PresetSpec>`、`HostCommand::SetPreset { preset }`、`HostCommand::ActivatePreset { active }` 及单元事件 `HostEvent::{PresetActivated, PresetDeactivated}`；`Init.features` 同步为 `"preset_v1"`、开放键白名单同步为 `&["theme", "preset"]`，规范 ID 简化为 `plugin:<plugin_id>`（与主题 `plugin:<plugin_id>` 完全对称），消除标题栏下拉膨胀与本地 ID 混淆问题。 | 已落实 |
-| 4.15 | **Windows 标题栏右上角四控一体布局**：在 `crates/iris/src/ui/titlebar.rs` 的所有带标题栏模式（Standard / DualRow / Floating / OverlayHover，含 `480px` 窄窗）中，将 `[Pin, Min, Max, Close]` 固定置于分隔线右侧的 `flex_none` 尾部四控条（`win_controls`，四格同为 40px 宽、共用悬停与失焦变灰，置顶只把图钉换成实心），`Side::Right` 时的 `SidebarToggle` 放入分隔线左侧 `right_tools`，杜绝被插队或挤压；`Minimal` 隐藏标题栏使用同一条（160px）。 | 已落实（待 Windows 实体机走查） |
-| 4.16 | **社区目录不再限定 `iris-plugins` 组织（取代 4.12 的组织收口）**：删除 `PLUGIN_REGISTRY_ORG` 与 owner 校验，`registry.json` 可收录任意 GitHub owner 的仓库。原因：收录必须把仓库转进组织，外部作者不愿交出所有权，组织里的插件全部落到一位维护者身上；而 owner 校验并不提供安全边界——目录「安装…」与手动 `owner/repo` 安装走同一条 SHA-256 校验和权限审核路径。收口点改为 `iris-plugins/.github` 的 `registry.json` PR 审核（该仓库 CI 按宿主规则校验条目）。卡片照常显示 `github_spec`，作者署名不作身份依据。已发布客户端遇到非组织条目会告警并跳过，不影响其余条目，不做兼容桥接。 | 已落实 |
-| 4.17 | **`iris-api` / `iris-plugin-sdk` 发布到 crates.io**：外部作者此前只能用 git 依赖拉整个 iris 仓库，宿主每发一版还要跟着改 tag。两个 crate 改为 `publish = true`，补齐元数据与 README，`iris-plugin-sdk` 对 `iris-api` 加 `version = "0.0.1"`；`.github/workflows/plugin-sdk-publish.yml`只上传 crates.io 上缺失的版本，凭据走 crates.io Trusted Publishing（信任本仓库、该工作流文件与 `crates-io` 环境，经 GitHub OIDC 换取短期 token），仓库不保存长期 token。版本仍跟随插件接口版本（4.13），发布后改动进入发布包的内容须先给对应 crate 升版本。crate 名与已发布版本不可撤回。 | 已落实（0.0.1 已于 2026-12-11 手动首发） |
+| 4.12 | **Discover 目录限定 `iris-plugins` 组织**（历史决策，已被 4.16 与 4.19 取代）：曾限定仅 `iris-plugins/*` 并省略 `examples/registry.json` 的 `api_version`。现行目录不限 owner，且要求所有条目声明与 `PLUGIN_API_VERSION` 一致的 `api_version`。 | 已被 4.16 / 4.19 取代 |
+| 4.13 | **插件接口版本控制与三层版本解耦**：`iris-api` 提供 `PLUGIN_API_VERSION`（`0.0.1` 首发，现已随 4.19 升至 `"0.0.2"`）、`ApiVersion`/`ApiCompatibility` 与 `check_api_compatibility`（Cargo SemVer `^P` 语义，`0.0.x` 要求精确相等），`Manifest.api_version` 与 `HostEvent::Init.api_version` 在安装/审核/加载/自动更新强制校验。全仓实行三层独立版本：7 个宿主 crate 跟随 `[workspace.package].version`，`iris-api`/`iris-plugin-sdk`（含测试夹具）跟随 `PLUGIN_API_VERSION`，官方插件（`iris.guides`/`iris.webdav`）与示例插件独立版本，且 `build-official-plugins.py`（`root_cargo_closure`）排除 `[workspace.package].version` 确保宿主升版不触发 `Resources/Plugins/` 无谓重编。详见 [PLUGIN_API_0_0_1_MIGRATION.md](PLUGIN_API_0_0_1_MIGRATION.md)。 | 已落实（现行 `0.0.2`） |
+| 4.14 | **单插件单预设（奇异化契约）**：将 `Manifest.presets: Vec<PresetSpec>`、`MAX_PLUGIN_PRESETS` 与 `PresetSpec.id` 收敛为单数 `Manifest.preset: Option<PresetSpec>`、`HostCommand::SetPreset { preset }`、`HostCommand::ActivatePreset { active }` 及单元事件 `HostEvent::{PresetActivated, PresetDeactivated}`；规范 ID 简化为 `plugin:<plugin_id>`（与主题 `plugin:<plugin_id>` 完全对称），消除标题栏下拉膨胀与本地 ID 混淆问题。 | 已落实 |
+| 4.15 | **Windows 标题栏右上角四控一体布局**：在 `crates/iris/src/ui/titlebar.rs` 的所有带标题栏模式（Docked / OverlayHover，含 `480px` 窄窗）中，将 `[Pin, Min, Max, Close]` 固定置于分隔线右侧的 `flex_none` 尾部四控条（`win_controls`，四格同为 40px 宽、共用悬停与失焦变灰，置顶只把图钉换成实心），`Side::Right` 时的 `SidebarToggle` 放入分隔线左侧 `right_tools`，杜绝被插队或挤压；无边框悬停顶栏使用同一条（160px）。 | 已落实（待 Windows 实体机走查） |
+| 4.16 | **社区目录不再限定 `iris-plugins` 组织（取代 4.12 的组织收口）**：删除 `PLUGIN_REGISTRY_ORG` 与 owner 校验，`registry.json` 可收录任意 GitHub owner 的仓库。原因：收录必须把仓库转进组织，外部作者不愿交出所有权，组织里的插件全部落到一位维护者身上；而 owner 校验并不提供安全边界——目录「安装…」与手动 `owner/repo` 安装走同一条 SHA-256 校验和权限审核路径。收口点改为 `iris-plugins/.github` 的 `registry.json` PR 审核（该仓库 CI 按宿主规则校验条目）。卡片照常显示 `github_spec`，作者署名不作身份依据。 | 已落实 |
+| 4.17 | **`iris-api` / `iris-plugin-sdk` 发布到 crates.io**：外部作者此前只能用 git 依赖拉整个 iris 仓库，宿主每发一版还要跟着改 tag。两个 crate 改为 `publish = true`，补齐元数据与 README，`iris-plugin-sdk` 对 `iris-api` 声明精确同版本依赖；`.github/workflows/plugin-sdk-publish.yml` 只上传 crates.io 上缺失的版本，凭据走 crates.io Trusted Publishing（信任本仓库、该工作流文件与 `crates-io` 环境，经 GitHub OIDC 换取短期 token），仓库不保存长期 token。版本跟随插件接口版本（4.13），清理或变更公开协议时直接递增 patch 位升版切断，不做兼容垫片。crate 名与已发布版本不可撤回。 | 已落实（0.0.1 已发布；源码已升至 0.0.2） |
 | 4.18 | **正式版开发者模式**：本地开发目录侧载与热重载原先只在 debug / `devtools` 构建里编译，外部插件作者要么自己编译宿主，要么每次改完都重新打包安装。现在 `iris-plugin-host` 不再有 `devtools` 特性，侧载代码进正式版；入口由持久化设置 `plugin_developer_mode`（默认关）控制，开关在「设置 → 插件 → 发现」，说明写明只载入自己写或信任的代码。安全边界不变：每次侧载仍走标准权限审核，热重载在权限或 `network` 扩张时重新审核，开发源路径只存内存、重启即失效；`IRIS_CONTROL` 仍只在 debug / `devtools` 构建监听。这个开关与「安装本地 .irisplugin」同一信任级别，只是省去打包。 | 已落实 |
+| 4.19 | **零补丁堆叠与零历史兼容统一收口（`API 0.0.2`）**：确立 `AGENTS.md §0` 零历史兼容铁律，将 `iris-api` / `iris-plugin-sdk` 升版至 `0.0.2` 切断全部历史兼容垫片（删除 `RETIRED_KEYS`、`legacy/`、`decode_exact_with_open_keys`、`Init.features`、`SetStatus`、`preferred_chrome_style`、`density`、`DualRow`、`theme_suggested_layout`、旧 `webdav://` / `plugin://` / TSV / Windows Vault v1 / `official/migration.rs` 迁移、离线基准 `<= v0.0.35` 兼容与 `IRIS_NATIVE_PHOTOS` 实验开关），同时新增通用声明式表单条件显隐（`visible_when`）、模态框次级提交动作与状态行（`secondary_actions`/`status`）、结构化 `SourceError` 与 `SourceProviderSpec.short_name`，彻底拔除宿主内跨 6 文件的 `iris.webdav` 硬编码；受支持的本地静态照片正式默认启用原生照片管线（不支持格式/尺寸/ICC 自动回退 mpv）；数据安全 Fail-Closed（读盘/解析失败阻断覆盖写回）与在线更新契约（`verify_upgrade.py`）保持不可逾越底线。 | 已落实 |
 
 ## 5. 许可：路线 B
 
@@ -109,9 +110,23 @@
 | 6.3 | 照片内嵌 ICC 逐张覆盖；超出目标色域裁剪。 | 已完成；Windows P3／Adobe RGB 的 PNG／WebP／TIFF 六组截图误差 ≤ 2 色阶 |
 | 6.4 | macOS 换屏由 Core Animation 处理；Windows 读取当前显示器 ICC，跨显示器时更新 mpv 配置。 | 已实现并完成 Windows 双屏跨显示器切换实测；广色域/HDR 多屏组合待后续扩展验证 |
 | 6.5 | HDR / EDR。 | 计划（后续版本） |
-| 6.6 | 主视口保留 mpv 默认路径。本地静态图可在缩放菜单中试用原生显示。macOS 以 ImageIO 解码，交给 `CALayer` 显示。Windows 使用 WIC 和 DirectComposition，仅在输出配置受支持时启用。 | 实验功能。打开并排比较会临时请求原生帧。 |
-| 6.7 | 改变默认路径前，两个平台都要用同一批素材核对方向、颜色、透明度、换屏、缩放、快速切换和资源占用。分别记录预览首次可见与原始像素出现的时间。 | 继续保留手动选择。无头编译、属性就绪、缩小的预览都不能证明原图已显示。 |
-| 6.8 | 没有 HDR10/HLG 兼容层的杜比视界（如 Profile 5）颜色错误（[讨论 #236](https://github.com/Alpenl/iris/discussions/236)）：固定版本的 mpv 在 render API 下只有旧 `gpu` 渲染器，会丢弃杜比视界映射。等 mpv 首个包含 [mpv#18845](https://github.com/mpv-player/mpv/pull/18845) 的正式版发布后再升级，届时 render API 默认改用 `gpu-next`；不提前固定开发版提交，也不按片源切换渲染器。升级后仍输出 SDR，与 6.5 无关。 | 等待上游正式版（上游变更记录标为 0.43.0） |
+| 6.6 | 本地静态照片默认使用原生显示管线：macOS 以 ImageIO 解码交给 `CALayer` 显示，Windows 使用 WIC 和 DirectComposition。超出原生解码尺寸预算或显示器 ICC 不受支持时自动回退至 mpv，不再保留手动切换开关。 | 已转正为默认（4.19） |
+| 6.7 | 两个平台持续用同一批素材核对方向、颜色、透明度、换屏、缩放、快速切换和资源占用，分别记录预览首次可见与原始像素出现的时间。 | 持续由照片桌面测试与实机验收守卫（无头编译、属性就绪、缩小的预览都不能证明原图已显示） |
+
+### 6.8 看图和挑片的边界（[#259](https://github.com/Alpenl/iris/issues/259)）
+
+- 图库使用主画面，目录和搜索继续留在侧栏。图库、胶片条和复制操作都沿用本地目录或队列的当前筛选结果。打开大图后，Esc 返回选中位置。图库和胶片条复用缩略图预算。
+- 评分、色标和淘汰都是个人标记。淘汰可撤销，隐藏已淘汰只影响列表。遵守 3.4 的媒体只读原则，批量操作仅向用户选定的目录复制原文件，遇到重名保留双方。隐私模式下不提供这些外发操作。
+- 普通竖拍不自动放大。用户主动选「适应宽度」时从长图顶部开始阅读。透明区域的底色是查看偏好，复制图片时保留原有透明度。
+- 本地 GIF、APNG 和动态 WebP 使用照片播放时钟，默认循环，空格暂停或继续。复用锁定的解码依赖，不修改媒体 SDK 或全局视频循环设置。
+- RAW 和 JPEG XL 的范围限于本地预览。只有验证过的内嵌图才能作为降级预览，界面标明其局限。保留每个文件独立的标记和复制结果，不按文件名推断 RAW、JPEG 或实况照片的关联。
+- 继续执行 6.7 的逐平台验收。托管 Windows 桌面和单显示器上的 macOS 测试覆盖不了实际换屏。受支持的静态照片默认使用原生管线，仅不支持的格式/尺寸/ICC 自动回退 mpv。
+
+### 6.9 杜比视界错色（[讨论 #236](https://github.com/Alpenl/iris/discussions/236)）
+
+没有 HDR10/HLG 兼容层的杜比视界（如 Profile 5）颜色错误：固定版本的 mpv 在 render API 下只有旧 `gpu` 渲染器，会丢弃杜比视界映射。等 mpv 首个包含 [mpv#18845](https://github.com/mpv-player/mpv/pull/18845) 的正式版发布后再升级，届时 render API 默认改用 `gpu-next`；不提前固定开发版提交，也不按片源切换渲染器。升级后仍输出 SDR，与 6.5 无关。
+
+状态：等待上游正式版（上游变更记录标为 0.43.0）。
 
 ## 7. 照片走 mpv 的修补
 
@@ -127,7 +142,7 @@
 
 | # | 讨论稿的说法 | 复核结论 |
 |---|---|---|
-| 8.1 | D3D11 渲染要设 `MPV_RENDER_PARAM_BACKEND = "gpu-next"`，且 libplacebo ≥ 7.387 | `render.h` 没有 BACKEND 参数，是编的。真正要注意的是不恢复设备状态、不能用 SINGLETHREADED。mpv 0.43 起会新增另一个参数 `MPV_RENDER_PARAM_RENDERER`（23）用来选渲染器，见 6.8。|
+| 8.1 | D3D11 渲染要设 `MPV_RENDER_PARAM_BACKEND = "gpu-next"`，且 libplacebo ≥ 7.387 | `render.h` 没有 BACKEND 参数，是编的。真正要注意的是不恢复设备状态、不能用 SINGLETHREADED。mpv 0.43 起会新增另一个参数 `MPV_RENDER_PARAM_RENDERER`（23）用来选渲染器，见 6.9。|
 | 8.2 | 用 GPUI 的 `window.start_window_move()` 拖窗口 | 0.2.2 在 macOS / Windows 上是空函数。|
 | 8.3 | GPUI 视口层自带双指捏合缩放 | GPUI 0.2.2 没有 magnify 事件；已在 `platform/macos.rs` 通过原生 `NSMagnificationGestureRecognizer` 自行桥接。|
 | 8.4 | 立刻从 cocoa / objc 迁到 objc2 | GPUI 0.2.2 自己用旧库，迁移后类型不互通；不是当前的事。|
@@ -137,7 +152,7 @@
 | 8.8 | `MediaId` 用“文件大小 + 头尾各 64 KB 哈希”做主键，“不到 0.1 ms” | 只在 SSD 且已缓存时成立；改 EXIF 或旋转照片 ID 就变。改为路径主键（3.4）。|
 | 8.9 | 内核里定义 `MediaBackend` trait | 抽象层级不对：以后图片不走 mpv 时，要换的是底层画面层，不是内核里的后端接口。不写假想接口。|
 | 8.10 | 一个窗口对应一个会话 | 应挂在视口上（3.1）。|
-| 8.11 | 打包用 `codesign --deep -s -` | 只是本机自签名，过不了 Gatekeeper，Apple 也不推荐 `--deep`。分发要 Developer ID 签名、开 hardened runtime、逐个签 dylib、公证。|
+| 8.11 | 打包用 `codesign --deep -s -` | 这种临时签名无法稳定沿用钥匙串授权。先逐个签 dylib，再签应用。固定自签证书只用于维持身份，Apple 认可的分发仍需 Developer ID、hardened runtime 和公证。|
 | 8.12 | “Windows 方案有 90% 以上把握” | 是估出来的数字。缩放不同步只能上机验证（ARCHITECTURE.md 第 4 节）。|
 | 8.13 | 放弃 Intel Mac、最低 Win10 1903、商业模式走 Open-Core | 未拍板，列入待决。|
 | 8.14 | 长期照片主视图用系统解码后当 GPUI 纹理上屏 | GPUI 图片元素是 8 位 sRGB、无色彩管理。主视图应改用原生图层（6.6）；GPUI 图片元素仅可用于低成本缩略图底条预览。|
@@ -153,10 +168,10 @@
 ## 10. 待决问题
 
 - **版权安排**：许可证已定为 `MIT OR Apache-2.0`；是否需要 CLA 或版权归属安排仍待决（5.9）。
-- **双平台新功能实机走查**：Windows 11 双屏实体机曾于 2026-11-23 完成历史 72 项测试、原生 D3D11（含连续 3 次设备丢失重置自愈并恢复 `d3d11va` 硬解与看图状态）/跨屏 ICC/WIC 缩略图/窗口控制与 `WM_CLOSE` 落盘/单实例转发及 `iris.webdav` 实测核销（见 `TESTING.md`）；A1 + B2 及 #141 / #142 极简无边框壳层（含 macOS 红绿灯隐藏/全屏恢复、视口拖拽、侧栏兜底入口条、ResetAppearance 叠层逃生与 `scripts/plugin-ui-harness.py`）以及 macOS 触控板双指捏合、系统媒体键仍待在实体 Mac / Windows 设备上人工点验。
+- **双平台新功能实机走查**：Windows 11 双屏实体机曾于 2026-11-23 完成历史 72 项测试、原生 D3D11（含连续 3 次设备丢失重置自愈并恢复 `d3d11va` 硬解与看图状态）/跨屏 ICC/WIC 缩略图/窗口控制与 `WM_CLOSE` 落盘/单实例转发及 `iris.webdav` 实测核销（见 `TESTING.md`）；A1 + B2 及 #141 / #142 的初版无边框布局（现行行为见 1.8）以及 macOS 触控板双指捏合、系统媒体键仍待在实体 Mac / Windows 设备上人工点验。
 - **最低系统版本**：打包脚本当前以 macOS 11 为构建目标；实际支持下限仍需对应系统验证。
 - **商业模式**：是否走 Open-Core，仍未决定。
-- **正式分发签名**：`scripts/release/package.py` 与发行工作流已实现未签名本地包（`--mode local`）及正式签名发布模式（`--mode release`：macOS Developer ID 逐项签名与 `notarytool` 公证装订、Windows Authenticode 签名）；实际产出已签名发行包需提供对应发行证书凭据。
+- **正式分发签名**（`--mode release`）需要正式凭据，macOS 使用 Developer ID 和 `notarytool` 公证装订，Windows 使用 Authenticode。`--mode local` 下 Windows 不签名，macOS 默认临时签名。通过门禁的 macOS 发布可选用[固定自签证书](MACOS-SIGNING.md)保持跨版本钥匙串身份，不改变 Apple 信任或公证状态。更新清单继续使用独立的 Ed25519 签名。
 - **跨显示器**：窗口移到另一块屏幕时刷新率和任意多屏 ICC 组合尚未完整验证。
 - **控制协议边界**：仅 debug 或显式 `devtools` 构建启用，限定同用户；普通 release 不监听。
 - **未复现的问题**：早期一次全新启动后先开图片黑屏的历史记录，此后未能复现。

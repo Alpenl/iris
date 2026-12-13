@@ -12,12 +12,13 @@ use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use iris_app::playback::deinterlace_label_for;
+use iris_app::playback::deinterlace_label;
 use iris_app::{
     EqChannel, PlaybackActionOutcome, SlideshowContext, SlideshowInterval, SlideshowTick, UiLocale,
 };
 use iris_core::catalog::MediaFilter;
 use iris_core::library::Kind;
+use iris_core::photo::PhotoBackground;
 use iris_core::player::{AspectMode, format_time};
 use iris_core::settings::{DeinterlaceMode, VideoEqProfile};
 
@@ -29,7 +30,9 @@ use super::super::kit::list_row::{select_row, with_kb_focus_ring};
 use super::super::kit::modal::menu_row;
 use super::super::kit::{badge_pill, ellipsis_text, hbetween, hstack, icon, vstack};
 use super::super::views::model_listener;
-use super::{PopoverAction, PopoverModel, RenderScrollNode, ScrollNode, popover_header};
+use super::{
+    PluginStatusRow, PopoverAction, PopoverModel, RenderScrollNode, ScrollNode, popover_header,
+};
 use crate::assets::Icon;
 use crate::theme::ThemeTokens;
 use sections::{
@@ -48,7 +51,9 @@ pub(super) struct MoreActionRow {
 pub(super) enum MoreStatic {
     OverflowHeader,
     OverflowDivider,
+    ReadOnlyStatus(PluginStatusRow),
     VideoAspectAndDeinterlace,
+    Transparency,
     SlideshowHeader,
     SlideshowInterval,
     VideoEq,
@@ -61,6 +66,7 @@ pub(super) enum MoreAction {
         volume: f64,
     },
     Action(MoreActionRow),
+    Status(PluginStatusRow),
     Chapter {
         index: usize,
         time: f64,
@@ -120,6 +126,7 @@ pub(super) fn compute_more_layout(m: &WindowShell, window: &Window) -> MoreLayou
     let has_overflow_rows = overflow.iter().any(|ctrl| match ctrl {
         DockOverflowControl::StreamVariant => has_stream_variant,
         DockOverflowControl::PluginToolbar => has_plugin_toolbar,
+        DockOverflowControl::PluginStatus => !m.visible_status_badges().is_empty(),
         DockOverflowControl::PhotoFilmstrip => m.photo_filmstrip_available(),
         _ => true,
     });
@@ -174,6 +181,8 @@ pub(super) fn build_more_model(
 
     if layout.is_video {
         nodes.push(ScrollNode::Static(MoreStatic::VideoAspectAndDeinterlace));
+    } else if layout.is_photo && m.photo_ready() {
+        nodes.push(ScrollNode::Static(MoreStatic::Transparency));
     }
 
     if layout.is_photo && (m.catalog_ui.slideshow.is_active() || m.can_step_photo(1)) {
@@ -195,6 +204,19 @@ pub(super) fn build_more_model(
                 pad_x: 6.,
             }),
         });
+        if m.app.photo_selection_path().is_some() {
+            nodes.push(ScrollNode::Action {
+                label: loc.pick("随机播放照片", "Shuffle Photos").into(),
+                action: PopoverAction::ShuffleSlideshow,
+                row: MoreAction::Action(MoreActionRow {
+                    id: "more-slideshow-shuffle".into(),
+                    icon: Some(Icon::Shuffle),
+                    hint: m.key_hint("photo_shuffle"),
+                    active: m.catalog_ui.slideshow.shuffled(),
+                    pad_x: 6.,
+                }),
+            });
+        }
         nodes.push(ScrollNode::Static(MoreStatic::SlideshowInterval));
     }
 
@@ -351,16 +373,10 @@ fn aspect_options(loc: UiLocale) -> [(&'static str, AspectMode); 5] {
 
 fn slideshow_options(loc: UiLocale) -> [(&'static str, SlideshowInterval); 3] {
     [
+        (SlideshowInterval::Sec3.label(loc), SlideshowInterval::Sec3),
+        (SlideshowInterval::Sec5.label(loc), SlideshowInterval::Sec5),
         (
-            SlideshowInterval::Sec3.label_for(loc),
-            SlideshowInterval::Sec3,
-        ),
-        (
-            SlideshowInterval::Sec5.label_for(loc),
-            SlideshowInterval::Sec5,
-        ),
-        (
-            SlideshowInterval::Sec10.label_for(loc),
+            SlideshowInterval::Sec10.label(loc),
             SlideshowInterval::Sec10,
         ),
     ]
@@ -369,15 +385,15 @@ fn slideshow_options(loc: UiLocale) -> [(&'static str, SlideshowInterval); 3] {
 fn deinterlace_options(loc: UiLocale) -> [(&'static str, DeinterlaceMode); 3] {
     [
         (
-            deinterlace_label_for(loc, DeinterlaceMode::Auto),
+            deinterlace_label(loc, DeinterlaceMode::Auto),
             DeinterlaceMode::Auto,
         ),
         (
-            deinterlace_label_for(loc, DeinterlaceMode::Yes),
+            deinterlace_label(loc, DeinterlaceMode::Yes),
             DeinterlaceMode::Yes,
         ),
         (
-            deinterlace_label_for(loc, DeinterlaceMode::No),
+            deinterlace_label(loc, DeinterlaceMode::No),
             DeinterlaceMode::No,
         ),
     ]
@@ -396,11 +412,32 @@ impl WindowShell {
             || image.pan[1].abs() > 1e-4
             || self.active().drag_origin.is_some();
         SlideshowContext {
-            media_kind: self.playback_view().kind(),
-            zoomed_or_panned,
+            media_kind: if self.photo_open_failed() {
+                Some(Kind::Photo)
+            } else {
+                self.playback_view().kind()
+            },
+            zoomed_or_panned: zoomed_or_panned && !self.photo_open_failed(),
             overlay_open: self.has_blocking_overlay() || self.overlays.info_open,
             load_pending: self.media_load_pending() || self.playback_view().photo_decode_pending(),
         }
+    }
+
+    pub(in crate::ui) fn toggle_slideshow_shuffle(&mut self, cx: &mut Context<Self>) {
+        if self.app.photo_selection_path().is_none() || self.gallery_open() {
+            return;
+        }
+        self.catalog_ui.slideshow.toggle_shuffle();
+        let loc = self.ui_locale();
+        self.show_toast(
+            if self.catalog_ui.slideshow.shuffled() {
+                loc.pick("幻灯片 · 随机播放", "Slideshow · Shuffle")
+            } else {
+                loc.pick("幻灯片 · 顺序播放", "Slideshow · In order")
+            },
+            cx,
+        );
+        self.notify_ui(cx);
     }
 
     pub(in crate::ui) fn stop_slideshow(&mut self) {
@@ -416,7 +453,7 @@ impl WindowShell {
     ) {
         let loc = self.ui_locale();
         if !self.catalog_ui.slideshow.is_active() {
-            if self.playback_view().kind() != Some(Kind::Photo) {
+            if !self.photo_open_failed() && self.playback_view().kind() != Some(Kind::Photo) {
                 self.show_toast(
                     loc.pick(
                         "请先打开照片再开启幻灯片",
@@ -438,7 +475,7 @@ impl WindowShell {
         if active && self.active().image.zoomed() {
             self.fit_image(&FitImage, window, cx);
         }
-        let interval = self.catalog_ui.slideshow.interval().label_for(loc);
+        let interval = self.catalog_ui.slideshow.interval().label(loc);
         self.reschedule_slideshow_timer(cx);
         let msg = if active {
             match loc {
@@ -468,7 +505,7 @@ impl WindowShell {
             format!(
                 "{} · {}",
                 loc.pick("幻灯片间隔", "Slideshow Interval"),
-                interval.label_for(loc)
+                interval.label(loc)
             ),
             cx,
         );
@@ -481,14 +518,12 @@ impl WindowShell {
             return;
         }
         let generation = self.catalog_ui.slideshow.generation();
-        let from_queue = self
-            .catalog()
-            .is_queue_active(self.playback_view().current_media_uri().as_ref());
+        let from_queue = self.app.photo_queue_active();
         let folder = if from_queue || self.catalog().filter() == MediaFilter::FavoritesOnly {
             None
         } else {
-            self.playback_view()
-                .current()
+            self.app
+                .photo_selection_path()
                 .and_then(|path| path.parent())
                 .map(|p| p.to_owned())
         };
@@ -507,14 +542,18 @@ impl WindowShell {
                         SlideshowTick::Advance => {
                             // Clearing the queue or opening another folder must not silently
                             // turn the running slideshow into one of the newly visible photos.
-                            let session = this.playback_view();
-                            let in_queue = this
-                                .catalog()
-                                .is_queue_active(session.current_media_uri().as_ref());
+                            let in_queue = this.app.photo_queue_active();
                             let same_folder = folder.as_ref().is_none_or(|folder| {
-                                session.current().and_then(|p| p.parent()) == Some(folder.as_path())
+                                this.app.photo_selection_path().and_then(|p| p.parent())
+                                    == Some(folder.as_path())
                             });
-                            if in_queue == from_queue && same_folder && this.step_photo(1, cx) {
+                            if in_queue == from_queue
+                                && same_folder
+                                && let Some(target) =
+                                    this.app.slideshow_target(&mut this.catalog_ui.slideshow)
+                            {
+                                this.photos.direction = 1;
+                                this.apply_step_action(target, true, cx);
                                 Some(interval)
                             } else {
                                 this.catalog_ui.slideshow.stop();
@@ -588,6 +627,9 @@ pub(super) fn render_more_popover(
                 .text_color(t.text_dim)
                 .child(loc.pick("折叠控制项", "Overflow Controls"))
                 .into_any_element(),
+            RenderScrollNode::Static(MoreStatic::ReadOnlyStatus(row)) => {
+                row.render(model, None, t, cx)
+            }
             RenderScrollNode::Static(MoreStatic::OverflowDivider) => div()
                 .w_full()
                 .h(px(1.))
@@ -644,6 +686,33 @@ pub(super) fn render_more_popover(
                             },
                         )),
                 )
+                .into_any_element(),
+            RenderScrollNode::Static(MoreStatic::Transparency) => vstack(6.)
+                .w_full()
+                .flex_none()
+                .px(px(10.))
+                .py(px(8.))
+                .border_b_1()
+                .border_color(t.line)
+                .child(
+                    ellipsis_text(loc.pick("透明区域背景", "Transparency background"))
+                        .text_size(t.text_xs)
+                        .text_color(t.text_dim),
+                )
+                .child(segmented(
+                    "photo-background",
+                    &[
+                        (loc.pick("深色", "Dark"), PhotoBackground::Dark),
+                        (loc.pick("浅色", "Light"), PhotoBackground::Light),
+                        (loc.pick("棋盘格", "Checker"), PhotoBackground::Checker),
+                    ],
+                    m.playback_view().photo_background(),
+                    t,
+                    model,
+                    |this, mode, _, cx| {
+                        this.set_photo_background(mode, cx);
+                    },
+                ))
                 .into_any_element(),
             RenderScrollNode::Static(MoreStatic::SlideshowHeader) => hbetween(6.)
                 .w_full()
@@ -704,6 +773,9 @@ pub(super) fn render_more_popover(
             RenderScrollNode::Action(item) => {
                 let action = item.action;
                 match item.row {
+                    MoreAction::Status(row) => {
+                        row.render(model, Some((action, item.kb_focused)), t, cx)
+                    }
                     MoreAction::OverflowVolume { muted, volume } => render_overflow_volume_row(
                         model,
                         muted,

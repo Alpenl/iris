@@ -6,6 +6,8 @@ use crate::{
 use crate::{PhotoColorFilter as Color, PhotoFilter, PhotoRatingFilter as Rating};
 use iris_core::{catalog::LocalDirectory, library::entry_from_path, store::AnnotationSnapshot};
 
+mod capture_sort;
+
 type App = AppModel<MockAppSession>;
 
 fn album(dir: &TempAppDir) -> App {
@@ -51,6 +53,10 @@ fn label(app: &mut App, color: Option<ColorLabel>) -> HostAnnotationCompletion {
     save(app, AnnotationEdit::Color { color })
 }
 
+fn reject(app: &mut App, rejected: bool) -> HostAnnotationCompletion {
+    save(app, AnnotationEdit::Rejected { rejected })
+}
+
 fn replay(app: &mut App, action: crate::PhotoHistoryAction) {
     let job = app.begin_photo_history(action).unwrap().unwrap();
     let snapshot = run(job).unwrap();
@@ -64,6 +70,46 @@ fn destination(action: Option<StepAction>) -> Option<MediaUri> {
         StepAction::OpenMediaUri { uri, .. } => uri,
         other => panic!("expected a photo, got {other:?}"),
     })
+}
+
+#[test]
+fn failed_selection_is_a_navigation_anchor_but_cannot_edit_the_previous_picture() {
+    let dir = TempAppDir::new("photo-unreadable");
+    let mut app = album(&dir);
+    let [a, b, c] = ["a.jpg", "b.jpg", "c.jpg"].map(|name| dir.join(name));
+    let first = app.begin_local_open(Some(b.clone()));
+    let failed = app.begin_local_open(Some(b.clone()));
+    assert!(!app.playback.accept_prepared_load(first));
+    assert!(app.playback.accept_prepared_load(failed));
+    app.playback.on_media_open_failed(Instant::now());
+    app.playback.remember_failed_photo(b.clone());
+
+    assert_eq!(app.photo_selection_path(), Some(b.as_path()));
+    assert_eq!(app.selected_photo_index(), Some(1));
+    assert_eq!(app.playback.view().current(), Some(a.as_path()));
+    assert_eq!(
+        destination(app.photo_step_target(-1)),
+        Some(MediaUri::from(a.as_path()))
+    );
+    assert_eq!(
+        destination(app.photo_step_target(1)),
+        Some(MediaUri::from(c.as_path()))
+    );
+    assert!(app.photo_compare_target().is_none());
+    assert!(
+        app.begin_host_annotation(Some(AnnotationEdit::Rating { rating: 5 }))
+            .is_err()
+    );
+    assert!(!app.can_access_photo_annotations());
+
+    app.begin_local_open(Some(c));
+    assert_eq!(app.selected_photo_index(), Some(2));
+    app.cancel_in_flight_media_loads();
+    assert_eq!(app.selected_photo_index(), Some(1));
+    app.playback.commit_media_open_generation();
+    assert!(app.playback.failed_photo().is_none());
+    assert_eq!(app.photo_selection_path(), Some(a.as_path()));
+    assert!(app.can_access_photo_annotations());
 }
 
 #[test]
@@ -444,7 +490,156 @@ fn show(app: &mut App, file: &Path) {
 }
 
 fn filter(app: &mut App, rating: Rating, color: Color) {
-    assert!(app.set_photo_filter(PhotoFilter { rating, color }));
+    assert!(app.set_photo_filter(PhotoFilter {
+        rating,
+        color,
+        ..Default::default()
+    }));
+}
+
+#[test]
+fn photo_rejection_filters_the_folder_and_queue_without_removing_or_rerating_files() {
+    for queued in [false, true] {
+        let dir = TempAppDir::new("photo-rejection-filter");
+        let mut app = album(&dir);
+        let [a, b, c] = ["a.jpg", "b.jpg", "c.jpg"].map(|name| dir.join(name));
+        let uri = MediaUri::Local(a.clone());
+        for path in [&b, &a] {
+            show(&mut app, path);
+            rate(&mut app, 4);
+            label(&mut app, Some(ColorLabel::Blue));
+        }
+        if queued {
+            for path in [a.clone(), c, b.clone()] {
+                assert!(app.push_queue_item(QueueItem::new(
+                    MediaUri::Local(path),
+                    "item",
+                    Kind::Photo
+                )));
+            }
+        }
+        let queue = app.queue_items_snapshot();
+        assert_eq!(app.is_queue_active_for_current(), queued);
+        let selected = PhotoFilter {
+            rating: Rating::AtLeast(4),
+            color: Color::Label(ColorLabel::Blue),
+            hide_rejected: true,
+        };
+        assert!(app.set_photo_filter(selected));
+        app.set_photo_auto_advance(true);
+        assert_eq!(app.matching_photo_count(), 2);
+        assert!(reject(&mut app, true).advance.is_none());
+        let mark = app.catalog.store().annotations(&uri).unwrap();
+        assert!(mark.rejected);
+        assert_eq!((mark.rating, mark.color), (4, Some(ColorLabel::Blue)));
+        assert_eq!(app.matching_photo_count(), 1);
+        assert_eq!(
+            destination(app.photo_step_target(1)),
+            Some(MediaUri::Local(b.clone()))
+        );
+        assert!(app.set_photo_filter(PhotoFilter {
+            hide_rejected: false,
+            ..selected
+        }));
+        assert_eq!(app.matching_photo_count(), 2);
+        assert!(app.set_photo_filter(selected));
+        show(&mut app, &b);
+        replay(&mut app, Undo);
+        assert_eq!(app.matching_photo_count(), 2);
+        assert!(!app.catalog.store().annotations(&uri).unwrap().rejected);
+        replay(&mut app, Redo);
+        assert_eq!(app.matching_photo_count(), 1);
+        assert!(app.catalog.store().annotations(&uri).unwrap().rejected);
+        assert_eq!(app.queue_items_snapshot(), queue);
+        let disk = Store::load_from_dir(&dir.join("store"));
+        assert_eq!(
+            disk.annotations(&uri),
+            app.catalog.store().annotations(&uri)
+        );
+        assert_eq!(std::fs::read(a).unwrap(), b"unchanged");
+    }
+}
+
+#[test]
+fn photo_rejection_shares_a_standalone_flag_and_blocks_observed_and_unseen_conflicts() {
+    let dir = TempAppDir::new("photo-rejection-peer");
+    let mut app = album(&dir);
+    let mut peer = album(&dir);
+    let uri = MediaUri::Local(dir.join("a.jpg"));
+    assert!(app.set_photo_filter(PhotoFilter {
+        hide_rejected: true,
+        ..Default::default()
+    }));
+    let delayed = peer
+        .begin_host_annotation(Some(AnnotationEdit::Rejected { rejected: true }))
+        .unwrap()
+        .unwrap();
+    let original = reject(&mut app, true).shared.unwrap();
+    let result = run(delayed);
+    assert!(matches!(result, Err(ErrorCode::StaleHandle)));
+    assert!(peer.finish_host_annotation(true, result).refresh);
+    assert!(peer.accept_shared_photo_annotations(original));
+    assert!(!peer.can_replay_photo_edit(Undo));
+    assert!(
+        Store::load_from_dir(&dir.join("store"))
+            .annotations(&uri)
+            .unwrap()
+            .rejected
+    );
+    let independent = label(&mut app, Some(ColorLabel::Green)).shared.unwrap();
+    assert!(peer.accept_shared_photo_annotations(independent));
+    for (rejected, count) in [(false, 3), (true, 2)] {
+        assert!(app.accept_shared_photo_annotations(reject(&mut peer, rejected).shared.unwrap()));
+        assert_eq!(app.matching_photo_count(), count);
+    }
+    replay(&mut app, Undo); // Color is still our edit. The rejection now belongs to the peer.
+    assert!(app.begin_photo_history(Undo).is_err());
+    let mark = app.catalog.store().annotations(&uri).unwrap();
+    assert!(mark.rejected && mark.color.is_none());
+    reject(&mut app, false);
+    assert!(
+        Store::load_from_dir(&dir.join("store"))
+            .annotations(&uri)
+            .is_none()
+    );
+    assert_eq!(app.matching_photo_count(), 3);
+}
+
+#[test]
+fn photo_rejection_requires_an_available_local_photo_and_cancels_on_privacy_change() {
+    let dir = TempAppDir::new("photo-rejection-privacy");
+    let mut app = album(&dir);
+    let edit = || Some(AnnotationEdit::Rejected { rejected: true });
+    app.playback.session_mut().kind = Some(Kind::Video);
+    assert!(app.begin_host_annotation(edit()).is_err());
+    app.playback.session_mut().kind = Some(Kind::Photo);
+    app.playback.session_mut().private_identity = true;
+    assert!(app.begin_host_annotation(edit()).is_err());
+    app.playback.session_mut().private_identity = false;
+    rate(&mut app, 2);
+    let path = dir.join("store/annotations.json");
+    let before = std::fs::read(&path).unwrap();
+    let hide = PhotoFilter {
+        hide_rejected: true,
+        ..Default::default()
+    };
+    assert!(app.set_photo_filter(hide));
+    let pending = app.begin_host_annotation(edit()).unwrap().unwrap();
+    app.set_privacy_mode(true);
+    assert!(pending.3.is_cancelled());
+    assert!(!app.catalog.photo_filter().active());
+    assert!(!app.set_photo_filter(hide));
+    assert!(app.begin_host_annotation(edit()).is_err());
+    let result = run(pending);
+    assert!(matches!(result, Err(ErrorCode::Cancelled)));
+    assert!(app.finish_host_annotation(true, result).shared.is_none());
+    app.set_privacy_mode(false);
+    assert!(!app.can_replay_photo_edit(Undo));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    std::fs::write(&path, b"invalid").unwrap();
+    app.refresh_shared_stores();
+    assert!(app.begin_host_annotation(edit()).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), b"invalid");
 }
 
 #[test]
@@ -485,7 +680,7 @@ fn photo_filters_intersect_search_and_keep_the_current_sort_anchor() {
     );
     assert!(!app.set_photo_filter(PhotoFilter {
         rating: Rating::Unrated,
-        color: Color::Any
+        ..Default::default()
     }));
     app.cancel_in_flight_media_loads();
     app.cycle_sort();
@@ -537,15 +732,49 @@ fn photo_filter_reacts_to_save_history_peer_edits_and_privacy() {
     assert_eq!(app.matching_photo_count(), 0);
     assert!(!app.set_photo_filter(PhotoFilter {
         rating: Rating::Unrated,
-        color: Color::Any
+        ..Default::default()
     }));
     app.set_privacy_mode(false);
     assert!(!app.catalog.photo_filter().active());
     app.playback.session_mut().private_identity = true;
     assert!(!app.set_photo_filter(PhotoFilter {
-        rating: Rating::Any,
-        color: Color::Unlabelled
+        color: Color::Unlabelled,
+        ..Default::default()
     }));
+}
+
+#[test]
+fn photo_gallery_and_export_share_local_order_and_freeze_the_selected_paths() {
+    let dir = TempAppDir::new("photo-selection");
+    let mut app = album(&dir);
+    let [a, b, c] = ["a.jpg", "b.jpg", "other/a.jpg"].map(|name| dir.join(name));
+    app.set_search_query("B.JPG".into());
+    let snapshot = app.filtered_local_photos();
+    assert_eq!(snapshot, std::slice::from_ref(&b));
+    app.set_search_query(String::new());
+    rate(&mut app, 4);
+    for (uri, kind) in [
+        (MediaUri::Local(c.clone()), Kind::Photo),
+        (
+            MediaUri::HttpUrl("https://example.invalid/remote.jpg".into()),
+            Kind::Photo,
+        ),
+        (MediaUri::Local(a.clone()), Kind::Photo),
+        (MediaUri::Local(dir.join("movie.mp4")), Kind::Video),
+        (MediaUri::Local(b.clone()), Kind::Photo),
+    ] {
+        assert!(app.push_queue_item(QueueItem::new(uri, "same title", kind)));
+    }
+    app.set_queue_order(QueueOrder::Shuffle);
+    let before = app.queue_items_snapshot();
+    assert_eq!(app.filtered_local_photos(), [c.clone(), a, b.clone()]);
+    assert_eq!(app.matching_photo_count(), 3);
+    filter(&mut app, Rating::Unrated, Color::Any);
+    assert_eq!(app.filtered_local_photos(), [c, b.clone()]);
+    filter(&mut app, Rating::AtLeast(5), Color::Any);
+    assert!(app.filtered_local_photos().is_empty());
+    assert_eq!(before, app.queue_items_snapshot());
+    assert_eq!(snapshot, [b]);
 }
 
 #[test]
@@ -625,7 +854,7 @@ fn photo_filter_rejects_invalid_values_and_never_calls_unreadable_data_unrated()
     for invalid in [Rating::Exact(6), Rating::AtLeast(0)] {
         assert!(!app.set_photo_filter(PhotoFilter {
             rating: invalid,
-            color: Color::Any
+            ..Default::default()
         }));
         assert_eq!(app.catalog.photo_filter().rating, Rating::Exact(3));
     }
@@ -636,7 +865,7 @@ fn photo_filter_rejects_invalid_values_and_never_calls_unreadable_data_unrated()
     assert!(!app.catalog.photo_filter().active());
     assert!(!app.set_photo_filter(PhotoFilter {
         rating: Rating::Unrated,
-        color: Color::Any
+        ..Default::default()
     }));
     assert_eq!(std::fs::read(path).unwrap(), b"corrupt");
 }

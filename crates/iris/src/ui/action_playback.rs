@@ -33,10 +33,17 @@ impl WindowShell {
         }
         if outcome.reset_image_view {
             self.app.playback_mut().take_pending_photo_actual();
-            self.active_mut().image.reset();
+            // A successful rotation changes the display axes. Restart a
+            // width-fitted photo at the top of its new oriented bounds.
+            let width_view = if self.active().image.fits_width() {
+                self.photo_view_at_width()
+            } else {
+                None
+            };
+            self.active_mut().image = width_view.unwrap_or_default();
             self.apply_image_view(cx);
         } else if let Some(axis) = outcome.flip_pan_axis {
-            self.active_mut().image.pan[axis] *= -1.;
+            self.active_mut().image.flip_pan(axis);
             self.apply_image_view(cx);
         }
         if let Some(osd) = outcome.osd {
@@ -68,6 +75,10 @@ impl WindowShell {
         #[cfg(any(debug_assertions, feature = "devtools"))]
         {
             self.pause_dispatches += 1;
+        }
+        if self.photo_animated() {
+            self.toggle_photo_animation(cx);
+            return;
         }
         let out = self.app.playback_mut().toggle_pause();
         self.apply_playback_action(out, cx);
@@ -180,12 +191,26 @@ impl WindowShell {
 
     fn finish_playback_mode_change(
         &mut self,
-        osd: String,
+        mode: OnEof,
         wb: iris_app::WorkbenchDomainChanges,
         queue_changed: bool,
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        let loc = self.ui_locale();
+        let osd = if self.app.is_queue_active_for_current() && mode == OnEof::Pause {
+            loc.pick(
+                "播放模式 · 本曲播完后暂停",
+                "Playback Mode · Pause After Current",
+            )
+            .to_owned()
+        } else {
+            format!(
+                "{} · {}",
+                loc.pick("播放模式", "Playback Mode"),
+                super::strings::settings::media::on_eof_label(loc, mode),
+            )
+        };
         self.show_osd(osd, cx);
         if queue_changed {
             self.broadcast_queue_changed_now(window.as_deref_mut(), cx);
@@ -206,21 +231,7 @@ impl WindowShell {
             return;
         }
         let (wb, queue_changed) = self.app.set_playback_mode(mode);
-        let loc = self.ui_locale();
-        let osd = if self.app.is_queue_active_for_current() && mode == OnEof::Pause {
-            loc.pick(
-                "播放模式 · 本曲播完后暂停",
-                "Playback Mode · Pause After Current",
-            )
-            .to_owned()
-        } else {
-            format!(
-                "{} · {}",
-                loc.pick("播放模式", "Playback Mode"),
-                super::strings::settings::media::on_eof_label(loc, mode),
-            )
-        };
-        self.finish_playback_mode_change(osd, wb, queue_changed, window, cx);
+        self.finish_playback_mode_change(mode, wb, queue_changed, window, cx);
     }
 
     pub(super) fn toggle_loop(
@@ -234,17 +245,7 @@ impl WindowShell {
             return;
         }
         let (mode, wb, queue_changed) = self.app.toggle_single_loop();
-        let loc = self.ui_locale();
-        let osd = if mode.is_loop_file() {
-            loc.pick("单曲循环已开启", "Repeat One On").to_owned()
-        } else {
-            format!(
-                "{} · {}",
-                loc.pick("播放模式", "Playback Mode"),
-                super::strings::settings::media::on_eof_label(loc, mode),
-            )
-        };
-        self.finish_playback_mode_change(osd, wb, queue_changed, Some(window), cx);
+        self.finish_playback_mode_change(mode, wb, queue_changed, Some(window), cx);
     }
 
     pub(super) fn cycle_playback_mode(
@@ -257,21 +258,7 @@ impl WindowShell {
             return;
         }
         let (mode, wb, queue_changed) = self.app.cycle_playback_mode();
-        let loc = self.ui_locale();
-        let osd = if self.app.is_queue_active_for_current() && mode == OnEof::Pause {
-            loc.pick(
-                "播放模式 · 本曲播完后暂停",
-                "Playback Mode · Pause After Current",
-            )
-            .to_owned()
-        } else {
-            format!(
-                "{} · {}",
-                loc.pick("播放模式", "Playback Mode"),
-                super::strings::settings::media::on_eof_label(loc, mode),
-            )
-        };
-        self.finish_playback_mode_change(osd, wb, queue_changed, Some(window), cx);
+        self.finish_playback_mode_change(mode, wb, queue_changed, Some(window), cx);
     }
 
     pub(super) fn toggle_subs(&mut self, _: &ToggleSubs, _: &mut Window, cx: &mut Context<Self>) {

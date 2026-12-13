@@ -28,6 +28,10 @@ sys.path.insert(0, str(RELEASE_DIR))
 import package  # noqa: E402
 from release_notes import changes_for_version  # noqa: E402
 
+_payload_spec = spec_from_file_location("verify_payload", RELEASE_DIR / "verify_payload.py")
+verify_payload = module_from_spec(_payload_spec)
+_payload_spec.loader.exec_module(verify_payload)
+
 _verify_spec = spec_from_file_location("verify_media", RELEASE_DIR / "verify-media.py")
 verify_media = module_from_spec(_verify_spec)
 _verify_spec.loader.exec_module(verify_media)
@@ -511,6 +515,52 @@ class PluginRuntimeTests(unittest.TestCase):
                     package.sign_payload(root, root / "iris", frameworks, root, {}, "macos-arm64", "local", "0.0.1", False, root)
 
 
+class MacContinuityTests(unittest.TestCase):
+    def test_credentials_are_rejected_before_preparation_or_other_signing_modes(self):
+        base = ["package.py", "--sdk", "sdk", "--output", "out", "--version", "0.0.1"]
+        for platform, mode, phase in (
+            ("darwin", "local", ["--prepare-only"]),
+            ("darwin", "local", ["--resume", "--finalize-unsigned"]),
+            ("darwin", "local", ["--package-only"]),
+            ("darwin", "release", ["--resume", "--package-only"]),
+            ("win32", "local", ["--resume", "--package-only"]),
+            ("linux", "local", ["--resume", "--package-only"]),
+        ):
+            with (self.subTest(platform=platform, mode=mode, phase=phase),
+                  patch.dict(os.environ, {"IRIS_MAC_CONTINUITY_PASSWORD": "fixture"}, clear=True),
+                  patch.object(sys, "platform", platform),
+                  patch.object(sys, "argv", [*base, "--mode", mode, *phase]),
+                  patch.object(package.subprocess, "run") as run,
+                  patch.object(package.macos_identity, "take_identity",
+                               wraps=package.macos_identity.take_identity) as take):
+                with self.assertRaises(RuntimeError):
+                    package.main()
+                take.assert_called_once_with(allowed=False)
+                self.assertFalse(set(os.environ).intersection(package.macos_identity.ENV_NAMES))
+                run.assert_not_called()
+
+    def test_dmg_pin_is_checked_after_zip_comparison_and_failure_detaches(self):
+        pin = "ab" * 32
+        steps = []
+        with (patch.dict(os.environ, {"IRIS_MAC_CONTINUITY_SHA256": pin.upper()}, clear=True),
+              patch.object(verify_payload.subprocess, "run",
+                           side_effect=lambda cmd, **kw: steps.append(cmd)) as run,
+              patch.object(Path, "is_mount", return_value=True),
+              patch.object(verify_payload, "verify_installed",
+                           side_effect=lambda *a, **kw: steps.append(["zip", "compare"])),
+              patch.object(verify_payload.macos_identity, "verify_identity",
+                           side_effect=RuntimeError("wrong certificate")) as verify):
+            with self.assertRaisesRegex(RuntimeError, "wrong certificate"):
+                verify_payload.verify_dmg(Path("image.dmg"), Path("portable.zip"))
+            self.assertEqual([cmd[1] for cmd in steps], ["verify", "attach", "compare", "detach"])
+            verify.assert_called_once_with(steps[-1][-1] / "Iris.app", pin)
+            run.reset_mock()
+            for invalid in ({"IRIS_MAC_CONTINUITY_SHA256": "abc"}, {"IRIS_MAC_CONTINUITY_PASSWORD": "fixture"}):
+                with patch.dict(os.environ, invalid), self.assertRaises(RuntimeError):
+                    verify_payload.verify_dmg(Path("image.dmg"), Path("portable.zip"))
+                run.assert_not_called()
+
+
 class WindowsSigningTests(unittest.TestCase):
     def test_both_signers_share_the_selected_powershell_and_signtool_commands(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -946,6 +996,50 @@ class MacDependencyTests(unittest.TestCase):
 
 
 class PackagingSecurityAndComplianceTests(unittest.TestCase):
+    def test_dynamic_msvc_runtime_is_only_expected_on_the_debug_executable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            exe, prefix, stage = root / "iris.exe", root / "sdk", root / "stage"
+            prefix.mkdir()
+            stage.mkdir()
+            media = prefix / "mpv.dll"
+            media.write_bytes(b"verified")
+            args = exe, prefix, {"files": {"mpv.dll": package.sha(media)}}, stage
+            with patch.object(package, "imports_pe", return_value=["VCRUNTIME140.dll"]):
+                with self.assertRaisesRegex(RuntimeError, "Unapproved external DLL VCRUNTIME140"):
+                    package.windows_dependencies(*args)
+                self.assertEqual(
+                    package.windows_dependencies(*args, debug_executable=True),
+                    {"iris.exe": ["VCRUNTIME140.dll"]},
+                )
+            with patch.object(package, "imports_pe", side_effect=[["mpv.dll"], ["VCRUNTIME140.dll"]]):
+                with self.assertRaisesRegex(RuntimeError, "Unapproved external DLL VCRUNTIME140"):
+                    package.windows_dependencies(*args, debug_executable=True)
+            with patch.object(package, "imports_pe", return_value=["other.dll"]):
+                with self.assertRaisesRegex(RuntimeError, "Unapproved external DLL other"):
+                    package.windows_dependencies(*args, debug_executable=True)
+
+    def test_windows_display_profile_uses_system_mscms_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            exe, prefix, stage = root / "iris.exe", root / "sdk", root / "stage"
+            prefix.mkdir()
+            stage.mkdir()
+            manifest = {"files": {}}
+            with patch.object(package, "imports_pe", return_value=["Mscms.DLL"]):
+                graph = package.windows_dependencies(exe, prefix, manifest, stage)
+                self.assertEqual(graph, {"iris.exe": ["Mscms.DLL"]})
+                self.assertEqual(list(stage.iterdir()), [])
+                # An unverified SDK copy must not fall through to the OS list.
+                (prefix / "mscms.dll").write_bytes(b"not a verified SDK file")
+                with self.assertRaisesRegex(RuntimeError, "Unverified media DLL"):
+                    package.windows_dependencies(exe, prefix, manifest, stage)
+            for name in ("mscms-extra.dll", r"subdir\mscms.dll"):
+                with self.subTest(name=name), patch.object(package, "imports_pe", return_value=[name]):
+                    with self.assertRaisesRegex(RuntimeError, "Unapproved external DLL"):
+                        package.windows_dependencies(exe, prefix, manifest, stage)
+            self.assertEqual(list(stage.iterdir()), [])
+
     def test_application_inputs_excludes_deleted_icon_concepts(self):
         self.assertFalse((package.ROOT / "Resources/IconConcepts").exists())
         inputs = package.application_inputs()
@@ -1049,6 +1143,44 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
                 with self.subTest(bad_path=bad_path):
                     with self.assertRaisesRegex(RuntimeError, "SDK path outside pinned prefix"):
                         package.verify_sdk_files(prefix, {bad_path: package.sha(outside)})
+
+    def test_alloc_stdlib_requires_the_verified_workspace_license(self):
+        with tempfile.TemporaryDirectory() as temp:
+            dest = Path(temp)
+            (dest / "cargo-vendor-config.toml").touch()
+            vendor = dest / "rust-vendor"
+            shared = vendor / "alloc-no-stdlib-2.0.4" / "LICENSE"
+            shared.parent.mkdir(parents=True)
+            notice = b"workspace license\n"
+
+            def collect(version="0.2.4", license_id="BSD-3-Clause"):
+                crate = vendor / f"alloc-stdlib-{version}"
+                crate.mkdir(exist_ok=True)
+                manifest = crate / "Cargo.toml"
+                manifest.write_bytes(f'[package]\nname = "alloc-stdlib"\nlicense = "{license_id}"\n'.encode())
+                (crate / ".cargo-checksum.json").write_text(
+                    json.dumps({"files": {"Cargo.toml": package.sha(manifest)}}), encoding="utf-8")
+                row = dict(name="alloc-stdlib", version=version, license=license_id, license_file=None,
+                           source="registry+https://github.com/rust-lang/crates.io-index")
+                metadata = subprocess.CompletedProcess([], 0, json.dumps({"packages": [row]}))
+                with patch.object(package.subprocess, "run", return_value=metadata):
+                    package.rust_notices(dest, {}, dest / "checkpoint.json", {"vendor": True})
+
+            with self.assertRaisesRegex(RuntimeError, "Missing shared upstream license"):
+                collect()
+            shared.write_bytes(notice)
+            with self.assertRaisesRegex(RuntimeError, "license checksum mismatch"):
+                collect()
+            with patch.object(package, "ALLOC_STDLIB_LICENSE_SHA256", hashlib.sha256(notice).hexdigest()):
+                with self.assertRaisesRegex(RuntimeError, "No upstream license notice"):
+                    collect(version="0.2.5")
+                with self.assertRaisesRegex(RuntimeError, "No upstream license notice"):
+                    collect(license_id="MIT")
+                collect()
+            self.assertEqual((dest / "rust-licenses/alloc-stdlib-0.2.4/LICENSE").read_bytes(), notice)
+            entry, = json.loads((dest / "rust-license-manifest.json").read_bytes())
+            self.assertEqual(entry["notices"], ["LICENSE"])
+            self.assertEqual(entry["notice_basis"], "upstream-files")
 
     def test_metadata_licenses_match_crate_names_across_version_bumps(self):
         resolved = package.resolve_metadata_licenses()
@@ -1779,6 +1911,9 @@ class GuestPolicyDriftTests(unittest.TestCase):
         check_project.check_webdav_media_extensions(core, webdav)
         with self.assertRaisesRegex(AssertionError, "Kind::Video"):
             check_project.check_webdav_media_extensions(core, webdav.replace('| "mpeg"', ""))
+        for ext in check_project._rust_str_list(core, "LOCAL_PREVIEW_EXT"):
+            with self.subTest(ext=ext), self.assertRaisesRegex(AssertionError, "Kind::Photo"):
+                check_project.check_webdav_media_extensions(core, webdav.replace('"bmp"', f'"bmp" | "{ext}"'))
         with self.assertRaisesRegex(AssertionError, "Kind::Audio"):
             check_project.check_webdav_media_extensions(core, webdav.replace('"wma"', '"wma" | "mka"'))
         with self.assertRaisesRegex(AssertionError, "subtitle"):
@@ -1808,6 +1943,7 @@ class GuestPolicyDriftTests(unittest.TestCase):
         expected = (
             check_project._rust_str_list(core, "VIDEO_EXT")
             + check_project._rust_str_list(core, "PHOTO_EXT")
+            + check_project._rust_str_list(core, "LOCAL_PREVIEW_EXT")
             + check_project._rust_str_list(core, "AUDIO_EXT")
         )
         self.assertEqual(list(check_windows_installer.EXTENSIONS), expected)
@@ -2731,7 +2867,9 @@ class PrebuiltMediaSdkTests(unittest.TestCase):
         self.sources_lock.write_text('{"schema": 1}\n', encoding="utf-8", newline="\n")
         self.build_media.write_text("# media build recipe\n", encoding="utf-8", newline="\n")
 
-    def make_sdk_tarball(self, path: Path, *, include_import_lib: bool = True, extra_members=()) -> Path:
+    def make_sdk_tarball(
+        self, path: Path, *, include_import_lib: bool = True, include_manifest: bool = True, extra_members=()
+    ) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
         with tarfile.open(path, "w:gz") as tf:
             files = [
@@ -2741,6 +2879,8 @@ class PrebuiltMediaSdkTests(unittest.TestCase):
             ]
             if include_import_lib:
                 files.append(("media-sdk/prefix/lib/mpv.lib", b"import-lib"))
+            if include_manifest:
+                files.append(("media-sdk/compliance/build-manifest.json", b'{"files":{}}'))
             for name, payload in files:
                 info = tarfile.TarInfo(name=name)
                 info.size = len(payload)
@@ -2995,9 +3135,11 @@ class PrebuiltMediaSdkTests(unittest.TestCase):
         fetch_media_sdk.repack_test_runtime(full, slim)
         with tarfile.open(slim, "r:gz") as tf:
             names = sorted(tf.getnames())
+            self.assertEqual(tf.extractfile("media-sdk/compliance/build-manifest.json").read(), b'{"files":{}}')
         self.assertEqual(
             names,
             [
+                "media-sdk/compliance/build-manifest.json",
                 "media-sdk/prefix/bin/avcodec-61.dll",
                 "media-sdk/prefix/bin/libmpv-2.dll",
                 "media-sdk/prefix/lib/mpv.lib",
@@ -3009,6 +3151,19 @@ class PrebuiltMediaSdkTests(unittest.TestCase):
         out_missing = self.root / "out-missing.tar.gz"
         with self.assertRaisesRegex(RuntimeError, "missing expected Windows test runtime files"):
             fetch_media_sdk.repack_test_runtime(missing_lib, out_missing)
+        self.assertFalse(out_missing.exists())
+
+        missing_manifest = self.make_sdk_tarball(self.root / "no-manifest.tar.gz", include_manifest=False)
+        with self.assertRaisesRegex(RuntimeError, "missing expected Windows test runtime files.*build-manifest.json"):
+            fetch_media_sdk.repack_test_runtime(missing_manifest, out_missing)
+        self.assertFalse(out_missing.exists())
+
+        duplicate = self.make_sdk_tarball(
+            self.root / "duplicate.tar.gz",
+            extra_members=[("file", "./media-sdk/compliance/build-manifest.json", b"{}")],
+        )
+        with self.assertRaisesRegex(RuntimeError, "duplicate Windows runtime file"):
+            fetch_media_sdk.repack_test_runtime(duplicate, out_missing)
         self.assertFalse(out_missing.exists())
 
         # Path traversal member must be rejected.
@@ -3296,6 +3451,123 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             (no_notices / "package-checkpoint.json").write_text(json.dumps(cp3), encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "completed Rust notices"):
                 package.reuse_rust(no_notices, {"identity": {"application": dict(app_hashes)}}, notices, archive_dir)
+
+    def test_local_macos_identity_signs_after_preparation_and_pins_resumed_payload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory).resolve()
+            root = tmp / "repo"
+            root.mkdir()
+            lock_path, lock = self._make_fake_workspace(root)
+            sdk = self._make_fake_sdk(tmp / "sdk", lock)
+            (root / "Resources/AppIcon.icns").write_bytes(b"icon")
+            entitlements = (package.ROOT / "Resources/Iris.entitlements").read_text(encoding="utf-8")
+            (root / "Resources/Iris.entitlements").write_text(entitlements, encoding="utf-8")
+            dist = tmp / "dist"
+            app = dist / "stage/Iris.app"
+            pin = "ab" * 32
+            credentials = {"IRIS_MAC_CONTINUITY_P12_BASE64": "YWJj",
+                           "IRIS_MAC_CONTINUITY_PASSWORD": "test-password",
+                           "IRIS_MAC_CONTINUITY_SHA256": pin.upper()}
+            with patch.dict(os.environ, credentials, clear=True):
+                identity_type = type(package.macos_identity.take_identity(allowed=True))
+            keychain = tmp / "fixture.keychain-db"
+            sha1 = "1" * 40
+            events, signed = [], []
+
+            @contextlib.contextmanager
+            def signer(identity):
+                events.append("open")
+                try:
+                    yield sha1, keychain
+                finally:
+                    events.append("closed")
+
+            def dependencies(executable, prefix, manifest, frameworks, arch):
+                for name in ("a.dylib", "b.dylib"):
+                    (frameworks / name).write_bytes(b"library")
+                return {}
+
+            def run(args, cwd=None, env=None):
+                self.assertFalse(set(os.environ).intersection(package.macos_identity.ENV_NAMES))
+                if args[:2] == ["cargo", "build"]:
+                    target = args[args.index("--target") + 1]
+                    binary = Path(env["CARGO_TARGET_DIR"]) / target / "release/iris"
+                    binary.parent.mkdir(parents=True)
+                    binary.write_bytes(b"host")
+                elif args[:2] == ["codesign", "--force"]:
+                    signed.append(args)
+                elif args[:3] == ["codesign", "--display", "--entitlements"]:
+                    return entitlements
+                elif args[0] in ("ditto", "hdiutil"):
+                    args[-1].write_bytes(b"distribution")
+                return ""
+
+            def invoke(output, *phase, material=None):
+                argv = ["package.py", "--sdk", str(sdk), "--output", str(output), "--version", "0.0.14",
+                        "--mode", "local", *phase]
+                with patch.dict(os.environ, material or {}, clear=True), patch.object(sys, "argv", argv):
+                    package.main()
+
+            with (patch.object(package, "ROOT", root), patch.object(package._media, "LOCK", lock_path),
+                  patch.object(sys, "platform", "darwin"), patch.object(package, "run", side_effect=run),
+                  patch.object(package.subprocess, "run", side_effect=self._fake_cargo_subprocess),
+                  patch.object(package, "verify_official_plugins"), patch.object(package, "mac_dependencies", dependencies),
+                  patch.object(identity_type, "signer", signer),
+                  patch.object(package.macos_identity, "verify_identity",
+                               side_effect=lambda *a: events.append("verify")) as verify,
+                  patch.object(package, "check_plugin_runtime", side_effect=lambda *a: events.append("smoke"))):
+                invoke(dist, "--prepare-only")
+                phase = ("--resume", "--package-only")
+                fallback = tmp / "fallback"
+                shutil.copytree(dist, fallback)
+                invoke(fallback, *phase)
+                self.assertEqual(events, ["smoke"])
+                self.assertEqual([cmd[2:4] for cmd in signed], [["--sign", "-"]] * 3)
+                with self.assertRaisesRegex(RuntimeError, "signing identity changed"):
+                    invoke(fallback, *phase, material=credentials)
+
+                events.clear()
+                signed.clear()
+                with (patch.object(package, "run", side_effect=RuntimeError("signing failed")),
+                      self.assertRaisesRegex(RuntimeError, "signing failed")):
+                    invoke(dist, *phase, material=credentials)
+                self.assertEqual(events, ["open", "closed"])
+                events.clear()
+                invoke(dist, *phase, material=credentials)
+                self.assertEqual(events, ["open", "closed", "verify", "smoke"])
+                verify.assert_called_once_with(app, pin)
+                self.assertEqual([cmd[-1].name for cmd in signed], ["a.dylib", "b.dylib", "Iris.app"])
+                for cmd in signed:
+                    self.assertEqual(cmd[2:7], ["--keychain", keychain, "--timestamp=none", "-s", sha1])
+                checkpoint = dist / "package-checkpoint.json"
+                state = json.loads(checkpoint.read_text(encoding="utf-8"))
+                manifests = [app / "Contents/Resources/compliance/package-manifest.json",
+                             *dist.glob("*.build-manifest.json")]
+                self.assertEqual(len(manifests), 3)
+                for path in [checkpoint, *manifests]:
+                    raw = path.read_text(encoding="utf-8")
+                    self.assertNotIn("test-password", raw)
+                    self.assertNotIn("YWJj", raw)
+                    record = state["manifest"] if path == checkpoint else json.loads(raw)
+                    self.assertEqual(record["signing"], "self-signed-keychain-continuity")
+                    self.assertEqual(record["signing_certificate_sha256"], pin)
+                    self.assertEqual(record["notarization"], "not-requested")
+
+                events.clear()
+                invoke(dist, *phase, material=credentials)
+                self.assertEqual(events, ["verify", "smoke"])
+                events.clear()
+                for changed in (None, {**credentials, "IRIS_MAC_CONTINUITY_SHA256": "cd" * 32}):
+                    with self.assertRaisesRegex(RuntimeError, "signing identity changed"):
+                        invoke(dist, *phase, material=changed)
+                with (patch.object(package.macos_identity, "verify_identity", side_effect=RuntimeError("bad signature")),
+                      self.assertRaisesRegex(RuntimeError, "bad signature")):
+                    invoke(dist, *phase, material=credentials)
+                state["manifest"]["version"] = "0.0.13"
+                package.save_checkpoint(checkpoint, state)
+                with self.assertRaisesRegex(RuntimeError, "manifest differs"):
+                    invoke(dist, *phase, material=credentials)
+                self.assertFalse(events)
 
     def test_defer_media_verify_and_verify_media_only_fail_closed_lifecycle(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -3695,6 +3967,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         self.assertIn("iris-cargo-deny-0.22.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}", rust_source)
         self.assertIn("cargo install --force cargo-deny --version 0.22.0 --locked", rust_source)
         self.assertIn("iris-rust-source-registry-v2-${{ runner.os }}-${{ runner.arch }}-${{ needs.resolve.outputs.rust_registry_hash }}", rust_source)
+        self.assertNotIn("iris-rust-source-registry-v1-", rust_source)
         self.assertIn("--prepare-rust-only", rust_source)
         self.assertIn("name: verified-rust-source", rust_source)
         self.assertIn("compression-level: 0", rust_source)
@@ -3807,6 +4080,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         self.assertIn("iris-official-plugins-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.wasm_deps_hash }}", check_wf)
         self.assertIn("iris-v2-wasm-fixtures-bundle-v1-${{ needs.changes.outputs.wasm_fixtures_hash }}", check_wf)
         self.assertIn("iris-wasm-fixtures-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.wasm_deps_hash }}", check_wf)
+        self.assertNotIn("iris-wasm-fixtures-v1-", check_wf)
         self.assertIn("iris-cargo-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.deps_hash }}", check_wf)
         win_media_job = job_block(check_wf, "windows-media")
         self.assertIn("needs: changes", win_media_job)
@@ -4096,6 +4370,13 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                         "--version", "0.0.14", "--mode", "release", "--resume", "--package-only",
                     ])
                 smoke.assert_called_once_with(payload, False, dist_out)
+
+    def test_photo_desktop_build_enables_the_isolated_transfer_controls_only_on_request(self):
+        ordinary = ["cargo", "build", "--locked", "-p", "iris"]
+        self.assertEqual(run_plugin_v2_ci.iris_build_command({}), ordinary)
+        self.assertEqual(run_plugin_v2_ci.iris_build_command({"IRIS_PHOTO_DESKTOP": "0"}), ordinary)
+        self.assertEqual(run_plugin_v2_ci.iris_build_command({"IRIS_PHOTO_DESKTOP": "1"}),
+                         ordinary + ["--features", "iris/devtools"])
 
     def test_run_workspace_v2_tests_overlaps_iris_build_and_fails_closed(self):
         with tempfile.TemporaryDirectory() as directory:

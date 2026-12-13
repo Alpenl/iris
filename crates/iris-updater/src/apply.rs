@@ -98,6 +98,12 @@ rollback() {
   exit 1
 }
 
+# Verify the final local copy after the old process has quit, including cross-volume copies.
+if [ -L "$STAGE_LOCAL" ] || ! /usr/bin/codesign --verify --deep --strict "$STAGE_LOCAL"; then
+  echo "Update aborted: staged bundle signature invalid, original application unchanged" >&2
+  rollback
+fi
+
 if [ -e "$TARGET_APP" ]; then
   if ! mv "$TARGET_APP" "$BACKUP_APP"; then
     echo "Update aborted: failed to back up $TARGET_APP to $BACKUP_APP" >&2
@@ -999,7 +1005,7 @@ pub(super) fn download_and_stage_delta_update(
     let payload_path = stage_dir.join(payload_rel);
     match staged_kind {
         TargetAssetKind::MacAppZip => {
-            verify_staged_macos_bundle(&payload_path)?;
+            prepare_staged_macos_bundle(&payload_path)?;
         }
         TargetAssetKind::WindowsDirDelta => {
             let exe = payload_path.join("iris.exe");
@@ -1326,10 +1332,24 @@ fn stage_macos_zip(archive_path: &Path, extract_dir: &Path) -> Result<()> {
     }
 
     let app_bundle = extract_dir.join("Iris.app");
-    verify_staged_macos_bundle(&app_bundle)
+    prepare_staged_macos_bundle(&app_bundle)
+}
+
+fn prepare_staged_macos_bundle(app_bundle: &Path) -> Result<()> {
+    if cfg!(target_os = "macos") {
+        let _ = Command::new("/usr/bin/xattr")
+            .arg("-cr")
+            .arg(app_bundle)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    verify_staged_macos_bundle(app_bundle)
 }
 
 fn verify_staged_macos_bundle(app_bundle: &Path) -> Result<()> {
+    ensure_no_symlink_ancestors(app_bundle, Path::new("Contents/MacOS/iris"))?;
     let macos_bin = app_bundle.join("Contents/MacOS/iris");
     if !macos_bin.is_file() {
         return Err(StageError::InvalidArchive(
@@ -1339,14 +1359,16 @@ fn verify_staged_macos_bundle(app_bundle: &Path) -> Result<()> {
     }
     verify_macho_magic(&macos_bin)?;
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if macos_bin.metadata()?.permissions().mode() & 0o111 == 0 {
+            return Err(
+                StageError::InvalidArchive("macOS update binary is not executable".into()).into(),
+            );
+        }
+    }
     if cfg!(target_os = "macos") {
-        let _ = Command::new("/usr/bin/xattr")
-            .arg("-cr")
-            .arg(app_bundle)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
         let verify = Command::new("/usr/bin/codesign")
             .args(["--verify", "--deep", "--strict"])
             .arg(app_bundle)
@@ -1362,6 +1384,37 @@ fn verify_staged_macos_bundle(app_bundle: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The location is part of the cache contract, including when a user has
+/// left the app running for some time after a download finished.
+fn verify_cached_macos_bundle(stage_dir: &Path, payload: &Path) -> Result<()> {
+    let rel = Path::new("extracted/Iris.app");
+    if stage_dir.is_symlink() || payload != stage_dir.join(rel) {
+        return Err(StageError::InvalidArchive("unexpected staged app location".into()).into());
+    }
+    ensure_no_symlink_ancestors(stage_dir, rel)?;
+    verify_staged_macos_bundle(payload)
+}
+
+impl StagedUpdate {
+    /// Run on a background executor immediately before either a manual reveal
+    /// or an automatic replacement. The swap helper still verifies its copy.
+    pub fn verify_for_handoff(&self) -> Result<(), (UpdaterErrorKind, String)> {
+        let result = match self.kind {
+            TargetAssetKind::MacAppZip => {
+                verify_cached_macos_bundle(&self.staging_dir, &self.payload_path)
+            }
+            TargetAssetKind::WindowsSetupExe if self.payload_path.is_file() => Ok(()),
+            TargetAssetKind::WindowsPortableZip | TargetAssetKind::WindowsDirDelta
+                if self.payload_path.is_dir() =>
+            {
+                Ok(())
+            }
+            _ => Err(StageError::InvalidArchive("missing staged update".into()).into()),
+        };
+        result.map_err(|err| (classify_download_error(&err), err.to_string()))
+    }
+}
+
 fn stage_windows_portable_zip(archive_path: &Path, extract_dir: &Path) -> Result<String> {
     preflight_zip_entries(archive_path, false)?;
     extract_zip_pure_rust(archive_path, extract_dir)?;
@@ -1370,13 +1423,8 @@ fn stage_windows_portable_zip(archive_path: &Path, extract_dir: &Path) -> Result
         verify_pe_executable_magic(&nested_exe)?;
         return Ok("extracted/Iris".to_owned());
     }
-    let flat_exe = extract_dir.join("iris.exe");
-    if flat_exe.is_file() {
-        verify_pe_executable_magic(&flat_exe)?;
-        return Ok("extracted".to_owned());
-    }
     Err(StageError::InvalidArchive(
-        "iris.exe not found inside Windows portable update archive".into(),
+        "Iris/iris.exe not found inside Windows portable update archive".into(),
     )
     .into())
 }
@@ -1480,7 +1528,7 @@ fn load_valid_ready_marker(
     if marker.version != version
         || marker.sha256 != expected_sha
         || marker.kind != expected_kind
-        || (require_delta && !marker.used_delta)
+        || marker.used_delta != require_delta
     {
         return None;
     }
@@ -1502,6 +1550,10 @@ fn load_valid_ready_marker(
         return None;
     }
     let existing_payload = stage_dir.join(&rel);
+    if expected_kind == TargetAssetKind::MacAppZip {
+        // The marker records the original download. Recheck the files we would actually install.
+        verify_cached_macos_bundle(stage_dir, &existing_payload).ok()?;
+    }
     existing_payload
         .exists()
         .then_some((existing_payload, marker))

@@ -1,5 +1,6 @@
 mod concurrency;
 mod github;
+mod modal;
 mod resolver_consent;
 mod support;
 
@@ -105,9 +106,12 @@ fn modal_submit_validation_failure_preserves_state_until_close_modal() {
                         placeholder: String::new(),
                         secret: true,
                         action_id: None,
+                        visible_when: None,
                     }],
                     submit_label: Some("登录".into()),
                     cancel_label: None,
+                    secondary_actions: Vec::new(),
+                    status: None,
                     timer: Some(ViewTimer {
                         interval_ms: 1_000,
                         action_id: "poll_qr".into(),
@@ -201,6 +205,7 @@ fn modal_submit_validation_failure_preserves_state_until_close_modal() {
             settings: &rig.settings,
             active_source: &mut rig.active_source,
         },
+        None,
         |_, _| user_fields.clone(),
         Instant::now(),
     );
@@ -214,6 +219,7 @@ fn modal_submit_validation_failure_preserves_state_until_close_modal() {
             settings: &rig.settings,
             active_source: &mut rig.active_source,
         },
+        None,
         |_, _| user_fields.clone(),
         Instant::now(),
     );
@@ -243,7 +249,7 @@ fn modal_submit_validation_failure_preserves_state_until_close_modal() {
     );
 
     // 2. User edits field -> inline error clears -> valid submit closes modal!
-    rig.ctrl.modal_mut().clear_feedback();
+    rig.ctrl.modal_mut().on_edit();
     assert_eq!(rig.ctrl.modal().error(), None);
     user_fields.insert("secret".into(), "goodpass".into());
     let _ = rig.ctrl.submit_active_modal(
@@ -253,6 +259,7 @@ fn modal_submit_validation_failure_preserves_state_until_close_modal() {
             settings: &rig.settings,
             active_source: &mut rig.active_source,
         },
+        None,
         |_, _| user_fields.clone(),
         Instant::now(),
     );
@@ -492,7 +499,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
         "version": "0.1.0",
         "protocol": 2,
         "abi": 2,
-        "api_version": "0.0.1",
+        "api_version": "0.0.2",
         "entry": "plugin.wasm",
         "permissions": [Capability::ReadState, Capability::Notifications],
         "subscribe_events": ["media_closed"],

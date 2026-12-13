@@ -86,7 +86,6 @@ pub(in crate::ui) mod settings_keys {
 /// State of the anchored Windows in-window App Menu popup.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::ui) struct AppMenuState {
-    pub(in crate::ui) from_sidebar: bool,
     pub(in crate::ui) index: Option<usize>,
 }
 
@@ -203,6 +202,21 @@ pub(crate) enum BuiltinDialog {
     },
 }
 
+impl BuiltinDialog {
+    pub(super) fn has_input(&self, key: &str) -> bool {
+        match self {
+            Self::OpenUrl => key == "url",
+            Self::JumpToTime => key == "jump_time",
+            Self::EditTimeMarker { .. } => key == "marker_label",
+            Self::InstallGithubPlugin => key == "github_plugin_spec",
+            Self::SavePreset { .. } | Self::EditPreset { .. } => {
+                matches!(key, "preset_name" | "preset_desc")
+            }
+            Self::ConfirmUninstallPlugin { .. } => false,
+        }
+    }
+}
+
 /// Deterministic single-step outcome of pressing `Esc` across the entire window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EscapeStep {
@@ -268,6 +282,7 @@ pub(in crate::ui) enum BrowsePage {
 #[derive(Default)]
 pub(in crate::ui) struct CatalogUiState {
     pub(in crate::ui) thumbs: ThumbCache,
+    pub(in crate::ui) gallery: super::photo_gallery::Gallery,
     pub(in crate::ui) dir_scroll: UniformListScrollHandle,
     pub(in crate::ui) dir_focus_index: Option<usize>,
     pub(in crate::ui) playlist_focus: Option<PlaylistFocusTarget>,
@@ -275,8 +290,6 @@ pub(in crate::ui) struct CatalogUiState {
     pub(in crate::ui) source_tab_dropdown_open: bool,
     pub(in crate::ui) auto_load_more_key: Option<AutoLoadMoreKey>,
     pub(in crate::ui) queue_scroll: UniformListScrollHandle,
-    pub(in crate::ui) hovered_queue_row: Option<usize>,
-    pub(in crate::ui) hovered_recent_row: Option<usize>,
     pub(in crate::ui) recent_history_collapsed: bool,
     /// Last 浏览 view the user picked; any catalog navigation since
     /// (`browse_page_gen` ≠ `dir_generation`) shows the location instead.
@@ -292,6 +305,7 @@ pub(in crate::ui) struct CatalogUiState {
     pub(in crate::ui) slideshow: iris_app::SlideshowState,
     pub(in crate::ui) slideshow_task: Option<gpui::Task<()>>,
     pub(in crate::ui) favorite_scan: Option<gpui::Task<()>>,
+    pub(in crate::ui) capture_sort: Option<gpui::Task<()>>,
     pub(in crate::ui) directory_refresh: Option<gpui::Task<()>>,
     pub(in crate::ui) remote_load: Option<gpui::Task<()>>,
     pub(in crate::ui) store_flush: Option<gpui::Task<()>>,
@@ -325,6 +339,7 @@ pub(super) struct ShortcutConflictInfo {
 
 /// Manages mutually exclusive modals, popovers, command palette, and shortcut recorder.
 pub(super) struct OverlayState {
+    pub(super) focus: super::focus::OverlayFocus,
     pub(super) dir_popup: DirectoryPopup,
     pub(super) settings_open: bool,
     pub(super) settings_tab: SettingsTab,
@@ -355,12 +370,13 @@ pub(super) struct OverlayState {
     pub(super) shortcut_conflict: Option<ShortcutConflictInfo>,
     pub(super) pending_confirm: Option<(String, Instant)>,
     pub(super) file_association_status: Option<FileAssociationStatus>,
-    pub(super) backup_include_bookmarks: bool,
+    pub(super) backup_selection: iris_core::backup::BackupSelection,
 }
 
 impl Default for OverlayState {
     fn default() -> Self {
         Self {
+            focus: Default::default(),
             dir_popup: DirectoryPopup::Hidden,
             settings_open: false,
             settings_tab: SettingsTab::General,
@@ -391,7 +407,7 @@ impl Default for OverlayState {
             shortcut_conflict: None,
             pending_confirm: None,
             file_association_status: None,
-            backup_include_bookmarks: false,
+            backup_selection: Default::default(),
         }
     }
 }
@@ -424,21 +440,14 @@ impl OverlayState {
         self.app_menu.take().is_some()
     }
 
-    pub(in crate::ui) fn open_app_menu(&mut self, from_sidebar: bool) {
+    pub(in crate::ui) fn open_app_menu(&mut self) {
         self.close_menus();
         self.palette_open = false;
         self.close_settings();
         self.dialog = None;
         self.dialog_error = None;
         self.reset_menu_scroll();
-        self.app_menu = Some(AppMenuState {
-            from_sidebar,
-            index: None,
-        });
-    }
-
-    pub(in crate::ui) fn is_app_menu_from_sidebar(&self) -> bool {
-        self.app_menu.is_some_and(|menu| menu.from_sidebar)
+        self.app_menu = Some(AppMenuState::default());
     }
 
     pub(super) fn close_menus(&mut self) {
@@ -622,6 +631,21 @@ impl OverlayState {
         self.dialog = Some(dialog);
     }
 
+    pub(super) fn close_dialog(&mut self, buffers: &mut TextInputBuffers) -> bool {
+        let Some(dialog) = self.dialog.take() else {
+            return false;
+        };
+        self.dialog_error = None;
+        if buffers
+            .active_form_key
+            .as_deref()
+            .is_some_and(|key| dialog.has_input(key))
+        {
+            buffers.active_form_key = None;
+        }
+        true
+    }
+
     /// Peels exactly one top-most UI layer on `Esc` without skipping levels.
     pub(super) fn dismiss_next_escape(
         &mut self,
@@ -635,9 +659,7 @@ impl OverlayState {
         } else if plugin_modal == PluginModalLayer::Floating {
             buffers.clear_modal_fields();
             EscapeStep::CancelPluginModal
-        } else if self.dialog.take().is_some() {
-            self.dialog_error = None;
-            buffers.active_form_key = None;
+        } else if self.close_dialog(buffers) {
             EscapeStep::CloseBuiltinDialog
         } else if self.palette_open {
             self.palette_open = false;
@@ -719,9 +741,10 @@ impl OverlayState {
     }
 }
 
-/// Which virtualized sidebar list owns an active pointer scrollbar drag.
+/// Which virtualized list owns an active pointer scrollbar drag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui) enum ScrollbarTarget {
+    Gallery,
     Files,
     Queue,
 }
@@ -771,6 +794,8 @@ pub(in crate::ui) struct ThumbCache {
     /// Missing paths in the latest window, including those already decoding.
     needed: Vec<PathBuf>,
     inflight: HashMap<PathBuf, ThumbDecode>,
+    // One screen at the current grid density, not the size of the catalog.
+    visible_capacity: usize,
     next_job: u64,
     tick: u64,
 }
@@ -786,6 +811,11 @@ impl ThumbCache {
         self.entries.len()
     }
 
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) fn workload(&self) -> (usize, usize, u64) {
+        (self.inflight.len(), self.needed.len(), self.next_job)
+    }
+
     pub(super) fn get(&self, path: &Path) -> Option<Arc<RenderImage>> {
         self.entries.get(path).map(|(_, img)| img.clone())
     }
@@ -799,6 +829,7 @@ impl ThumbCache {
                 job.invalidated = true;
             }
         }
+        self.visible_capacity = MAX_THUMB_CACHE.max(prioritized.len());
         for path in prioritized {
             if let Some((stamp, _)) = self.entries.get_mut(&path) {
                 self.tick += 1;
@@ -807,6 +838,7 @@ impl ThumbCache {
                 self.needed.push(path);
             }
         }
+        self.trim_to(self.visible_capacity);
     }
 
     pub(super) fn clear(&mut self) {
@@ -860,7 +892,14 @@ impl ThumbCache {
         let Some(img) = decoded else {
             return false;
         };
-        if self.entries.len() >= MAX_THUMB_CACHE
+        self.trim_to(self.visible_capacity.saturating_sub(1));
+        self.tick += 1;
+        self.entries.insert(path, (self.tick, img));
+        true
+    }
+
+    fn trim_to(&mut self, limit: usize) {
+        while self.entries.len() > limit
             && let Some(oldest) = self
                 .entries
                 .iter()
@@ -869,9 +908,6 @@ impl ThumbCache {
         {
             self.entries.remove(&oldest);
         }
-        self.tick += 1;
-        self.entries.insert(path, (self.tick, img));
-        true
     }
 }
 
@@ -1166,10 +1202,31 @@ pub(in crate::ui) fn preview_frame_to_render_image(
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_THUMB_CONCURRENT, OverlayState, ThumbCache, VideoPreviewUiState};
+    use super::{
+        BuiltinDialog, MAX_THUMB_CONCURRENT, OverlayState, TextInputBuffers, ThumbCache,
+        VideoPreviewUiState,
+    };
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn closing_a_dialog_only_releases_its_own_active_field() {
+        let mut overlays = OverlayState::default();
+        let mut buffers = TextInputBuffers::default();
+        overlays.open_dialog(BuiltinDialog::OpenUrl);
+        overlays.dialog_error = Some("invalid".into());
+        buffers.active_form_key = Some("url".into());
+        assert!(overlays.close_dialog(&mut buffers));
+        assert!(overlays.dialog_error.is_none());
+        assert!(buffers.active_form_key.is_none());
+        assert!(!overlays.close_dialog(&mut buffers));
+
+        overlays.open_dialog(BuiltinDialog::JumpToTime);
+        buffers.active_form_key = Some("sb:plugin:query".into());
+        assert!(overlays.close_dialog(&mut buffers));
+        assert_eq!(buffers.active_form_key.as_deref(), Some("sb:plugin:query"));
+    }
 
     #[test]
     fn preview_retirement_is_once_per_window_and_waits_for_all_cache_owners() {

@@ -1,6 +1,9 @@
 //! Unified virtual-list media/folder rows (`t.row_h`), keyboard focus rings,
 //! and interactive draggable virtual scrollbar (callback-only, zero host coupling).
 
+use std::hash::{BuildHasher, RandomState};
+use std::sync::LazyLock;
+
 use crate::ui::kit::IconSize;
 use gpui::{
     AnyElement, App, Div, ElementId, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
@@ -8,14 +11,22 @@ use gpui::{
     UniformListScrollHandle, Window, div, point, prelude::FluentBuilder, px, relative,
 };
 use iris_core::library::Kind;
+use iris_core::media_uri::MediaUri;
 use iris_core::settings::SidebarRowDensity;
 
-use super::{badge_pill, ellipsis_text, ellipsis_text_lines, icon};
+use super::{badge_pill, ellipsis_text, ellipsis_text_lines, hstack, icon};
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
 const ROW_GROUP: &str = "media-list-row";
 const SCROLLBAR_GROUP: &str = "iris-vscroll";
+
+/// GPUI retains a pending press by element ID. A replacement at the same
+/// position must not inherit it. Keep paths and URLs out of the ID itself.
+pub(in crate::ui) fn media_row_id(list: &'static str, uri: &MediaUri) -> ElementId {
+    static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    (list, HASHER.hash_one(uri)).into()
+}
 
 /// Non-shifting 1px accent outline overlaid on keyboard-focused list/menu rows.
 fn kb_focus_ring_overlay(t: ThemeTokens) -> Div {
@@ -29,11 +40,11 @@ fn kb_focus_ring_overlay(t: ThemeTokens) -> Div {
 
 /// Applies the unified keyboard focus ring to an interactive row (e.g. `kit::modal::menu_row`)
 /// without adding a duplicate `.hover(...)` handler.
-pub(in crate::ui) fn with_kb_focus_ring(
-    row: Stateful<Div>,
+pub(in crate::ui) fn with_kb_focus_ring<B: Styled + ParentElement + FluentBuilder>(
+    row: B,
     kb_focused: bool,
     t: ThemeTokens,
-) -> Stateful<Div> {
+) -> B {
     row.when(kb_focused, |d| {
         d.relative().bg(t.hover).child(kb_focus_ring_overlay(t))
     })
@@ -526,7 +537,39 @@ pub(in crate::ui) fn media_row(
     }
 }
 
-/// Trailing favorite star or remove button inside [`media_row`].
+/// GPUI resolves group hover at paint time, after text has been measured.
+/// Fit the title to each available width and paint just one line. The
+/// absolute line reserves no space and hidden controls get no mouse handlers.
+pub(in crate::ui) fn with_hover_actions(
+    row: Stateful<Div>,
+    gap: f32,
+    title: impl Fn() -> Div,
+    metadata: Option<Div>,
+    actions: impl IntoElement,
+) -> Stateful<Div> {
+    let line = || hstack(gap).w_full().child(title());
+    row.group(ROW_GROUP).child(
+        div()
+            .relative()
+            .flex_1()
+            .min_w(px(0.))
+            .child(
+                line()
+                    .children(metadata)
+                    .group_hover(ROW_GROUP, |s| s.invisible()),
+            )
+            .child(
+                line()
+                    .absolute()
+                    .inset_0()
+                    .invisible()
+                    .group_hover(ROW_GROUP, |s| s.visible())
+                    .child(actions),
+            ),
+    )
+}
+
+/// Trailing favorite star or action on a media row.
 pub(in crate::ui) fn row_action_icon(
     id: impl Into<ElementId>,
     glyph: Icon,
@@ -544,7 +587,7 @@ pub(in crate::ui) fn row_action_icon(
         .rounded(t.radius_sm)
         .cursor_pointer()
         .when(!always_visible && !active_accent, |d| {
-            d.opacity(0.).group_hover(ROW_GROUP, |s| s.opacity(1.))
+            d.invisible().group_hover(ROW_GROUP, |s| s.visible())
         })
         .hover(|s| s.bg(t.panel))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -772,15 +815,46 @@ pub(in crate::ui) fn thumb_hit_test(
 
 #[cfg(test)]
 mod tests {
+    use gpui::{ElementId, Styled, Visibility};
     use iris_core::library::Kind;
+    use iris_core::media_uri::MediaUri;
     use iris_core::settings::SidebarRowDensity;
 
     use super::{
-        ThumbHit, comfortable_cover_size, comfortable_icon_tile_size, kind_glyph,
-        scrollbar_geometry, scrollbar_offset_for_pointer, sidebar_row_height, split_filename_tail,
-        thumb_hit_test,
+        ThumbHit, comfortable_cover_size, comfortable_icon_tile_size, kind_glyph, media_row_id,
+        row_action_icon, scrollbar_geometry, scrollbar_offset_for_pointer, sidebar_row_height,
+        split_filename_tail, thumb_hit_test,
     };
+    use crate::assets::Icon;
     use crate::theme::ThemeTokens;
+
+    #[test]
+    fn row_ids_follow_the_media_and_keep_urls_out_of_element_names() {
+        let uri = MediaUri::HttpUrl("https://example.invalid/play?token=private".into());
+        let other = MediaUri::HttpUrl("https://example.invalid/play?token=other".into());
+        let id = media_row_id("queue", &uri);
+        assert_eq!(id, media_row_id("queue", &uri));
+        assert_ne!(id, media_row_id("queue", &other));
+        assert_ne!(id, media_row_id("recent", &uri));
+        assert!(matches!(id, ElementId::NamedInteger(name, _) if name.as_ref() == "queue"));
+    }
+
+    #[test]
+    fn hover_only_actions_start_hidden_but_pinned_actions_remain_visible() {
+        let t =
+            ThemeTokens::resolve_scaled("graphite", None, iris_core::settings::UiSize::Standard);
+        for (selected, always_visible) in [(false, false), (true, false), (false, true)] {
+            let mut icon = row_action_icon("row-action", Icon::Star, selected, always_visible, t);
+            assert_eq!(
+                icon.style().visibility.unwrap_or_default(),
+                if selected || always_visible {
+                    Visibility::Visible
+                } else {
+                    Visibility::Hidden
+                }
+            );
+        }
+    }
 
     #[test]
     fn sidebar_density_row_and_cover_geometry_scales_cleanly_without_mutating_tokens() {

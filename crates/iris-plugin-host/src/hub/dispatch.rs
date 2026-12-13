@@ -1,7 +1,7 @@
 use super::{
-    Binding, Command, Commands, Notice, PluginStatus,
+    Binding, Command, Commands, Notice, PluginStatus, SourceError,
     jobs::{Work, guarded},
-    worker::{Window, Worker},
+    worker::{PendingUninstall, Window, Worker},
 };
 use crate::actor::Update;
 use crate::diagnostics::DiagnosticSource;
@@ -139,59 +139,47 @@ impl Worker {
             Command::Uninstall {
                 window,
                 plugin,
+                installation_id,
                 keep_data,
             } => {
                 if self.config.installer.is_bundled(&plugin) {
                     self.error(window, Some(plugin), None, ErrorCode::Denied, None);
                     return;
                 }
-                if self.uninstalling.contains(&plugin) {
+                if self.uninstalling.contains_key(&plugin) {
+                    self.error(window, Some(plugin), None, ErrorCode::Backpressure, None);
                     return;
                 }
+                let Some(record) = self
+                    .plugins
+                    .get(&plugin)
+                    .and_then(|p| p.record.as_ref().ok())
+                    .filter(|r| r.installation_id == installation_id)
+                    .cloned()
+                else {
+                    self.error(window, Some(plugin), None, ErrorCode::StaleHandle, None);
+                    return;
+                };
                 self.cancel_upgrade_jobs(&plugin);
-                if let Some(state) = self.plugins.get_mut(&plugin) {
-                    state.stop();
-                    state.enabled = false;
-                    state.restart = false;
-                    state.status = PluginStatus::Stopping;
-                    if let Ok(record) = &state.record {
-                        for win in self.windows.values() {
-                            win.inbox
-                                .lock()
-                                .requests
-                                .cancel_owner(&record.installation_id);
-                        }
-                    }
-                    self.dirty = true;
+                let state = self.plugins.get_mut(&plugin).unwrap();
+                state.stop();
+                state.restart = false;
+                state.status = PluginStatus::Stopping;
+                for win in self.windows.values() {
+                    win.inbox
+                        .lock()
+                        .requests
+                        .cancel_owner(&record.installation_id);
                 }
-                self.config.disabled.remove(&plugin);
-                let installer = self.config.installer.clone();
-                let setup = self.config.runtime.clone();
-                let target = plugin.clone();
-                match self.submit(false, "uninstall", move || {
-                    let result = guarded(|| {
-                        let removed = installer.uninstall(&target, keep_data)?;
-                        if !keep_data && let Some(installed) = removed {
-                            super::jobs::remove_installation_data(
-                                &setup,
-                                &installed.installation_id,
-                            );
-                        }
-                        Ok(())
-                    });
-                    Work::Uninstalled {
+                self.uninstalling.insert(
+                    plugin,
+                    PendingUninstall {
                         window,
-                        plugin: target,
-                        result,
-                    }
-                }) {
-                    Ok(()) => {
-                        self.uninstalling.insert(plugin);
-                    }
-                    Err(error) => {
-                        self.error(window, Some(plugin), None, error, None);
-                    }
-                }
+                        keep_data,
+                        record: Some(record),
+                    },
+                );
+                self.dirty = true;
             }
             Command::Reload { disabled } => {
                 if let Some(disabled) = disabled {
@@ -369,14 +357,16 @@ impl Worker {
         if pending.expires.is_expired() || self.active_window(window).is_none() {
             return Err(ErrorCode::StaleHandle);
         }
-        if pending.review.is_none() {
+        if pending
+            .review
+            .as_ref()
+            .is_none_or(|review| self.uninstalling.contains_key(&review.manifest().id))
+        {
             return Err(ErrorCode::Backpressure);
         }
         let lease = self.reserve_job_lease()?;
         let review = self.reviews.remove(&id).unwrap().review.unwrap();
         let dev_source = self.dev_review_sources.remove(&id);
-        let is_bundled = review.is_bundled();
-        let bootstrap = self.config.bootstrap.clone();
         let mut installer = self.config.installer.clone();
         let setup = self.config.runtime.clone();
         let result = self.submit_reserved(false, "install", lease, move || Work::Installed {
@@ -384,15 +374,11 @@ impl Worker {
             id,
             dev_source,
             result: guarded(|| {
-                let (installed, superseded) =
-                    review.approve_with_cleanup(&mut installer, grants, keep)?;
-                for old_id in superseded {
-                    super::jobs::remove_installation_data(&setup, &old_id);
-                }
-                if is_bundled && let Some(bootstrap) = bootstrap {
-                    bootstrap.migrate_installed(&installed, &setup)?;
-                }
-                let manifest = installer.read_prior_manifest(&installed).map(Arc::new);
+                let installed =
+                    review.approve_with_cleanup(&mut installer, grants, keep, |id| {
+                        super::jobs::remove_installation_data(&setup, id)
+                    })?;
+                let manifest = installer.read_manifest(&installed).map(Arc::new);
                 Ok((installed, manifest))
             }),
         });
@@ -491,6 +477,8 @@ impl Worker {
                     HostCommand::SourceError {
                         request_id,
                         message,
+                        kind,
+                        focus_field,
                     } => {
                         let Some(state) = self.active_window(window) else {
                             return;
@@ -505,14 +493,17 @@ impl Worker {
                                 plugin,
                                 DiagnosticSource::HostError,
                                 ErrorCode::IoError,
-                                &format!("数据源请求 #{}: {message}", request_id.0),
+                                &format!("数据源请求 #{} ({kind:?}): {message}", request_id.0),
                             );
-                            self.error(
+                            self.source_error(
                                 window,
-                                Some(plugin.into()),
-                                Some(*request_id),
-                                ErrorCode::IoError,
-                                Some(message.clone()),
+                                plugin.into(),
+                                *request_id,
+                                SourceError {
+                                    message: message.clone(),
+                                    kind: *kind,
+                                    focus_field: focus_field.clone(),
+                                },
                             );
                         }
                         result
@@ -770,7 +761,6 @@ pub(super) fn is_slot_command(command: &HostCommand) -> bool {
     matches!(
         command,
         HostCommand::SetSidebar { .. }
-            | HostCommand::SetStatus { .. }
             | HostCommand::SetStatuses { .. }
             | HostCommand::SetToolbar { .. }
             | HostCommand::SetOverlay { .. }

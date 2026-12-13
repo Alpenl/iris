@@ -1,22 +1,35 @@
 //! Off-UI-thread folder scanning and photo header preparation (`safe_resolve_path` + `scan_local_or_share`).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Result;
 
+use crate::catalog::LocalDirectory;
 use crate::library::{self, Entry, FolderEntry, Kind, ScanResult};
 use crate::photo::{self, Photo};
 
+/// A bad photo is not a playable item. Keep the already-scanned entries so
+/// the caller can still select a neighbour, including on a cold folder open.
+#[derive(Debug)]
+pub struct UnreadablePhoto {
+    pub path: PathBuf,
+    pub directory: Arc<LocalDirectory>,
+}
+
+impl std::fmt::Display for UnreadablePhoto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unable to read local photo")
+    }
+}
+
 /// A folder scan and photo probe done off the UI thread, ready to load.
 pub struct Prepared {
-    pub(super) folder: PathBuf,
-    pub(super) entries: Vec<Entry>,
-    pub(super) subfolders: Vec<FolderEntry>,
+    pub(super) directory: Arc<LocalDirectory>,
     pub(super) target: Option<PathBuf>,
     pub(super) kind: Option<Kind>,
     pub(super) photo: Option<Photo>,
     pub(super) native_photo: bool,
-    photo_version: Option<photo::FileVersion>,
 }
 
 impl Prepared {
@@ -25,16 +38,16 @@ impl Prepared {
         self.target.as_deref()
     }
 
-    pub fn folder(&self) -> &Path {
-        &self.folder
+    pub fn folder(&self) -> Option<&Path> {
+        self.directory.folder()
     }
 
     pub fn entries(&self) -> &[Entry] {
-        &self.entries
+        self.directory.entries()
     }
 
     pub fn subfolders(&self) -> &[FolderEntry] {
-        &self.subfolders
+        self.directory.subfolders()
     }
 
     pub fn kind(&self) -> Option<Kind> {
@@ -43,14 +56,57 @@ impl Prepared {
 
     /// Version of the actual photo chosen by the scan, including folder opens.
     pub fn photo_version(&self) -> Option<&photo::FileVersion> {
-        self.photo_version.as_ref()
+        self.photo.as_ref()?.version()
+    }
+
+    /// A GIF or a PNG/WebP advertising animation. Decode must still confirm
+    /// a second frame before showing playback controls.
+    pub fn animation_candidate(&self) -> Option<&Photo> {
+        self.photo
+            .as_ref()
+            .filter(|photo| photo.animation_candidate)
+    }
+
+    /// The first TIFF IFD can be a small thumbnail. Use the dimensions of
+    /// the verified sensor or JPEG XL codestream, preserving the file version.
+    pub fn select_preview(
+        &mut self,
+        stored: (u32, u32),
+        orientation: u16,
+        display: (u32, u32),
+    ) -> bool {
+        self.native_photo = false;
+        if self.kind != Some(Kind::Photo)
+            || !self.target().is_some_and(photo::is_preview_format)
+            || self.photo_version().is_none()
+            || !(1..=8).contains(&orientation)
+            || stored.0 == 0
+            || stored.1 == 0
+            || stored.0.max(stored.1) > 16_384
+            || u64::from(stored.0) * u64::from(stored.1) > 100_000_000
+            || crate::geometry::OrientationTransform::from_exif_orientation(orientation)
+                .transformed_dimensions(stored.0, stored.1)
+                != display
+        {
+            return false;
+        }
+        let Some(header) = &mut self.photo else {
+            return false;
+        };
+        header.size = Some(stored);
+        header.exif_orientation = Some(orientation);
+        header.filter_orientation = false;
+        header.rotate_cw = 0;
+        header.mirror = None;
+        self.native_photo = header.display_dimensions(0) == Some(display);
+        self.native_photo
     }
 
     /// Only a successfully decoded still with the same oriented source
     /// dimensions may replace the backend load. Preview pixels can be smaller.
     pub fn select_native_photo(&mut self, source: (u32, u32)) -> bool {
         self.native_photo = self.kind == Some(Kind::Photo)
-            && self.target.is_some()
+            && self.target().is_some_and(|p| !photo::is_preview_format(p))
             && source.0 > 0
             && source.1 > 0
             && self.photo.as_ref().and_then(|p| p.display_dimensions(0)) == Some(source);
@@ -60,9 +116,20 @@ impl Prepared {
 
 /// Resolves `path` to its folder listing and photo header metadata without blocking
 /// on slow network share `canonicalize` or full per-file `stat` scans.
-pub fn prepare(path: &Path, cached: Option<(PathBuf, ScanResult)>) -> Result<Prepared> {
+pub fn prepare(path: &Path, cached: Option<Arc<LocalDirectory>>) -> Result<Prepared> {
     let path = library::safe_resolve_path(path);
-    let meta = std::fs::metadata(&path)?;
+    let meta = match std::fs::metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if library::kind_of(&path) == Some(Kind::Photo) => {
+            // A removable drive or a deleted file can disappear after scanning.
+            // Retain the current album and its last known position on failure.
+            return Err(anyhow::Error::from(error).context(UnreadablePhoto {
+                path,
+                directory: Arc::default(),
+            }));
+        }
+        Err(error) => return Err(error.into()),
+    };
     let (folder, file) = if meta.is_dir() {
         (path, None)
     } else if meta.is_file() {
@@ -73,19 +140,25 @@ pub fn prepare(path: &Path, cached: Option<(PathBuf, ScanResult)>) -> Result<Pre
     } else {
         anyhow::bail!("media path is not a regular file or directory");
     };
-    let ScanResult {
-        entries,
-        subfolders,
-    } = match cached {
-        Some((dir, scan)) if dir == folder => scan,
-        _ => library::scan_local_or_share(&folder),
-    };
+    let directory = cached
+        .filter(|d| d.folder() == Some(folder.as_path()))
+        .unwrap_or_else(|| {
+            let ScanResult {
+                entries,
+                subfolders,
+            } = library::scan_local_or_share(&folder);
+            Arc::new(LocalDirectory {
+                folder: Some(folder),
+                entries,
+                subfolders,
+            })
+        });
     let (target, kind, needs_file_check) = match file {
         Some(file) => {
             let kind = library::kind_of(&file);
             (Some(file), kind, false)
         }
-        None => entries.first().map_or((None, None, false), |e| {
+        None => directory.entries.first().map_or((None, None, false), |e| {
             (Some(e.path.clone()), Some(e.kind), true)
         }),
     };
@@ -95,44 +168,37 @@ pub fn prepare(path: &Path, cached: Option<(PathBuf, ScanResult)>) -> Result<Pre
     {
         anyhow::bail!("media path is not a regular file");
     }
-    let (photo, photo_version) = match target.as_deref() {
-        Some(path) if kind == Some(Kind::Photo) => {
-            let (photo, version) = photo::probe_for_open(path)?;
-            (Some(photo), version)
-        }
-        _ => (None, None),
+    prepare_target(directory, target, kind)
+}
+
+fn prepare_target(
+    directory: Arc<LocalDirectory>,
+    target: Option<PathBuf>,
+    kind: Option<Kind>,
+) -> Result<Prepared> {
+    let photo = match target.as_deref() {
+        Some(path) if kind == Some(Kind::Photo) => match photo::probe_for_open(path) {
+            Ok(photo) => Some(photo),
+            Err(error) => {
+                return Err(error.context(UnreadablePhoto {
+                    path: path.to_owned(),
+                    directory,
+                }));
+            }
+        },
+        _ => None,
     };
     Ok(Prepared {
         native_photo: false,
-        photo_version,
-        folder,
-        entries,
-        subfolders,
+        directory,
         target,
         kind,
         photo,
     })
 }
 
-/// A multi-file drop queue prepared off the UI thread, ready to load.
-pub struct PreparedQueue {
-    pub(super) folder: PathBuf,
-    pub(super) entries: Vec<Entry>,
-    pub(super) photo: Option<Photo>,
-}
-
-impl PreparedQueue {
-    pub fn target(&self) -> Option<&Path> {
-        self.entries.first().map(|e| e.path.as_path())
-    }
-
-    pub fn entries(&self) -> &[Entry] {
-        &self.entries
-    }
-}
-
 /// Expands selected folders in place and preserves the first occurrence of each media file.
-pub fn prepare_queue(paths: Vec<PathBuf>) -> Option<PreparedQueue> {
+pub fn prepare_queue(paths: Vec<PathBuf>) -> Result<Prepared> {
     let mut entries = Vec::new();
     for path in paths {
         let path = library::safe_resolve_path(&path);
@@ -160,32 +226,37 @@ pub fn prepare_queue(paths: Vec<PathBuf>) -> Option<PreparedQueue> {
         }
     }
     crate::catalog::dedup_suffix(&mut entries, 0, |entry| &entry.path);
-    let first = entries.first()?;
+    let first = entries
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("no playable media in selection"))?;
     let folder = first
         .path
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let photo = (first.kind == Kind::Photo)
-        .then(|| photo::probe_for_open(&first.path).map(|(photo, _)| photo))
-        .transpose()
-        .ok()?;
-    Some(PreparedQueue {
-        folder,
-        entries,
-        photo,
-    })
+    let target = first.path.clone();
+    let kind = first.kind;
+    prepare_target(
+        Arc::new(LocalDirectory {
+            folder: Some(folder),
+            entries,
+            subfolders: vec![],
+        }),
+        Some(target),
+        Some(kind),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     use iris_mpv::Mpv;
 
-    use super::{prepare, prepare_queue};
-    use crate::library::{self, Kind, ScanResult};
+    use super::{LocalDirectory, UnreadablePhoto, prepare, prepare_queue};
+    use crate::library::{self, Kind};
     use crate::media_uri::MediaUri;
     use crate::player::{
         Command, RemoteMediaRequest, RemoteSubtitle, Session, SessionEvent, Track, TrackKind,
@@ -193,6 +264,21 @@ mod tests {
     };
     use crate::settings::Settings;
     use crate::test_util::TestDir;
+
+    #[test]
+    fn an_unverified_preview_fails_before_mpv_can_open_a_thumbnail() {
+        let dir = TestDir::new("no-unverified-preview");
+        let mut session = Session::new_headless(true).unwrap();
+        for ext in ["DNG", "NEF", "CR2", "ARW", "JXL"] {
+            let path = dir.join(format!("renamed.{ext}"));
+            std::fs::write(&path, tiny_jpeg()).unwrap();
+            let item = prepare(&path, None).unwrap();
+            assert_eq!(item.kind(), Some(Kind::Photo));
+            assert!(session.open(item, 0.).is_err());
+            assert!(session.current().is_none());
+            assert!(session.machine.source.entry_id().is_none());
+        }
+    }
 
     #[test]
     fn native_photo_switch_retains_user_rotation_and_private_identity_only_for_the_same_file() {
@@ -328,22 +414,27 @@ mod tests {
         let folder = library::safe_resolve_path(&dir);
 
         let opened = prepare(&dir, None).unwrap();
-        assert_eq!(opened.folder(), folder);
+        assert_eq!(opened.folder(), Some(folder.as_path()));
         assert_eq!(opened.entries().len(), 2);
         assert_eq!(opened.target(), Some(folder.join("ep2.mp4").as_path()));
         assert_eq!(opened.kind(), Some(Kind::Video));
 
-        let cached = ScanResult {
-            entries: vec![opened.entries[1].clone()],
+        let cached = Arc::new(LocalDirectory {
+            folder: Some(folder.clone()),
+            entries: vec![opened.entries()[1].clone()],
             subfolders: Vec::new(),
-        };
-        let file = prepare(&dir.join("ep10.mp4"), Some((folder.clone(), cached))).unwrap();
+        });
+        let file = prepare(&dir.join("ep10.mp4"), Some(Arc::clone(&cached))).unwrap();
+        assert!(Arc::ptr_eq(&cached, &file.directory));
         assert_eq!(file.target(), Some(folder.join("ep10.mp4").as_path()));
         assert_eq!(file.entries().len(), 1);
 
         let other = prepare(
             &dir.join("ep10.mp4"),
-            Some((PathBuf::from("/elsewhere"), ScanResult::default())),
+            Some(Arc::new(LocalDirectory {
+                folder: Some(PathBuf::from("/elsewhere")),
+                ..Default::default()
+            })),
         )
         .unwrap();
         assert_eq!(other.entries().len(), 2);
@@ -357,9 +448,17 @@ mod tests {
         let path = dir.join("one.png");
         for data in [b"".as_slice(), b"plain text instead of pixels\n"] {
             std::fs::write(&path, data).unwrap();
-            assert!(prepare(&path, None).is_err());
-            assert!(prepare(&dir, None).is_err());
-            assert!(prepare_queue(vec![path.clone()]).is_none());
+            let canonical = library::safe_resolve_path(&path);
+            for result in [
+                prepare(&path, None),
+                prepare(&dir, None),
+                prepare_queue(vec![path.clone()]),
+            ] {
+                let failure = result.err().unwrap().downcast::<UnreadablePhoto>().unwrap();
+                assert_eq!(failure.path, canonical);
+                assert_eq!(failure.directory.entries.len(), 1);
+                assert_eq!(failure.directory.entries[0].path, canonical);
+            }
         }
 
         // Unrecognised images are still the backend's decision, including
@@ -399,7 +498,7 @@ mod tests {
         std::fs::write(&path, &jpeg[..eoi]).unwrap();
         assert_eq!(crate::photo::probe(&path).size, Some((2, 1)));
         assert!(prepare(&path, None).is_err());
-        assert!(prepare_queue(vec![path.clone()]).is_none());
+        assert!(prepare_queue(vec![path.clone()]).is_err());
 
         for tail in [
             b"".as_slice(),
@@ -410,8 +509,24 @@ mod tests {
             std::fs::write(&path, [&jpeg, tail].concat()).unwrap();
             let item = prepare(&path, None).unwrap();
             assert_eq!(item.photo.unwrap().size, Some((2, 1)));
-            assert!(prepare_queue(vec![path.clone()]).is_some());
+            assert!(prepare_queue(vec![path.clone()]).is_ok());
         }
+    }
+
+    #[test]
+    fn a_queue_can_commit_its_first_photo_with_the_probed_version() {
+        let dir = TestDir::new("native-queue");
+        let path = dir.join("still.jpg");
+        std::fs::write(&path, tiny_jpeg()).unwrap();
+        let mut queue = prepare_queue(vec![path.clone()]).unwrap();
+        let version = crate::photo::FileVersion::read(&path).unwrap();
+        assert_eq!(queue.photo_version(), Some(&version));
+        assert!(queue.animation_candidate().is_none());
+        assert!(queue.select_native_photo((2, 1)));
+        let mut session = Session::new_headless(true).unwrap();
+        session.open(queue, 0.).unwrap();
+        assert!(session.is_native_photo());
+        assert_eq!(session.display_size(), (2, 1));
     }
 
     #[test]

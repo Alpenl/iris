@@ -30,16 +30,20 @@ use crate::playback::{
     PlaybackOrchestrator, PlaybackView, SessionPort, VideoAttachSlot, WindowShutdownCoordinator,
 };
 use crate::plugins::{PluginContext, PluginController};
-use crate::updater::{UpdateApplyAction, UpdaterController, UpdaterTransition};
+use crate::updater::{UpdaterController, UpdaterTransition};
 use crate::window_routing::WindowOccupancy;
 use crate::workbench::{
     StartupWorkbench, WindowStateSnapshot, WorkbenchController, WorkbenchDomainChanges,
     WorkbenchSyncSnapshot,
 };
 
-pub use catalog_ops::{LocalOpen, MediaOpenCommit};
+pub use catalog_ops::{LocalOpenIntent, MediaOpenCommit};
 #[cfg(any(debug_assertions, feature = "devtools"))]
-pub use debug::{DebugStateSnapshot, DebugUiSnapshot, parse_debug_filter};
+pub use debug::{
+    DebugBoundsJson, DebugColorsJson, DebugPluginsJson, DebugRect, DebugShellJson, DebugSizesJson,
+    DebugStateSnapshot, DebugToolbarButtonJson, DebugUiJson, DebugUiSnapshot, DebugWindowSize,
+    debug_json_rect, debug_json_string, parse_debug_filter,
+};
 pub use photo_edits::{HostAnnotationCompletion, PhotoHistoryAction};
 pub use presets_ops::{PresetDeleteOutcome, PresetSaveOutcome, PresetSwitchOutcome};
 pub use workbench_ops::{EffectiveShellConfig, ResetAppearanceOutcome, ThemeSelectError};
@@ -65,48 +69,6 @@ pub struct AppModel<S = Session> {
 }
 
 impl AppModel<Session> {
-    /// Opens a live window model from `session`, `plugin_host`, and restored `startup` state.
-    pub fn open_window(
-        session: Session,
-        plugin_host: PluginHost,
-        startup: StartupWorkbench,
-        now: Instant,
-    ) -> anyhow::Result<(
-        Self,
-        UnboundedReceiver<SessionUpdate>,
-        UnboundedReceiver<()>,
-    )> {
-        let (playback, session_rx) = PlaybackOrchestrator::open_window(session, now)?;
-        let (workbench, locations) = startup.into_parts();
-        let (plugins, plugin_wake_rx) = PluginController::open_window(
-            plugin_host,
-            &workbench.settings.disabled_plugins,
-            &workbench.settings.theme_id,
-            Vec::new(),
-            now,
-        );
-        let preset_sidebar_mode = workbench
-            .startup_preset_transition
-            .as_ref()
-            .and_then(|t| t.sidebar_mode);
-        let mut catalog = CatalogController::with_stores(
-            locations,
-            Store::load(),
-            preset_sidebar_mode.unwrap_or(SidebarMode::Browse),
-            workbench.settings.sort_by,
-            workbench.settings.sort_order,
-            now,
-        );
-        if let Some(mode) = preset_sidebar_mode {
-            catalog.set_sidebar_mode(mode);
-        }
-        let mut model = Self::from_parts(playback, catalog, plugins, workbench);
-        model.updater = UpdaterController::live();
-        model.plugins.enable_github_updater();
-        model.apply_startup_session_settings();
-        Ok((model, session_rx, plugin_wake_rx))
-    }
-
     /// Opens a live window model sharing an app-level `Arc<PluginHost>` and singleton
     /// `Arc<PluginUpdaterHandle>`. The per-window `UpdaterController` starts disabled
     /// and receives mirrored [`UpdaterState`] updates from the app-level updater owner.
@@ -159,7 +121,7 @@ impl AppModel<Session> {
 }
 
 impl<S> AppModel<S> {
-    /// Deterministic constructor assembling pre-built sub-controllers (used by `open_window`
+    /// Deterministic constructor assembling pre-built sub-controllers (used by `open_shared_window`
     /// and headless unit/contract tests).
     pub fn from_parts(
         playback: PlaybackOrchestrator<S>,
@@ -257,10 +219,6 @@ impl<S> AppModel<S> {
 
     pub fn mirror_updater_state(&mut self, next: UpdaterState) -> UpdaterTransition {
         self.updater.mirror_state(next)
-    }
-
-    pub fn prepare_update_relaunch(&self) -> UpdateApplyAction {
-        self.updater.prepare_relaunch()
     }
 
     pub fn clone_workbench_for_secondary_window(&self) -> StartupWorkbench {
@@ -413,23 +371,6 @@ impl<S: SessionPort> AppModel<S> {
             .persist_shutdown_baseline(volume, speed, window_state_to_save);
     }
 
-    /// Convenience wrapper running both Phase-1 pre-surface-drop steps (`shutdown_plugins` +
-    /// `persist_shutdown_state`) before `VideoSurface` is dropped.
-    pub fn shutdown_before_surface_drop(
-        &mut self,
-        window_state_to_save: Option<WindowStateSnapshot>,
-        now: Instant,
-    ) {
-        self.shutdown_plugins();
-        self.persist_shutdown_state(window_state_to_save, now);
-    }
-
-    /// Phase 2 of two-phase native window shutdown (MUST run AFTER `VideoSurface` is dropped):
-    /// stops active session relays/event pump and terminates `Session`.
-    pub fn shutdown_after_surface_drop(&self) {
-        self.playback.shutdown();
-    }
-
     /// Classifies this window's current media occupancy for multi-window open routing.
     pub fn window_occupancy(&self) -> WindowOccupancy {
         let st = self.playback.session().state();
@@ -446,7 +387,7 @@ impl<S: SessionPort> AppModel<S> {
     /// Computes the current Now Playing metadata snapshot for this window without
     /// mutating throttle timers (used by app-level macOS Now Playing arbitration).
     pub fn current_now_playing_snapshot(&self) -> Option<crate::playback::NowPlayingSnapshot> {
-        crate::playback::compute_now_playing(self.playback.session())
+        crate::playback::compute_now_playing(self.playback.view())
     }
 
     /// Applies a sibling window's [`WorkbenchSyncSnapshot`] in memory (no disk write),
@@ -491,29 +432,8 @@ impl<S: SessionPort> AppModel<S> {
 
     /// Executes the idempotent 6-step two-phase window shutdown sequence via `coordinator`,
     /// guaranteeing that `drop_video_surface_first` completes strictly BEFORE `Session::shutdown()`.
-    pub fn shutdown_with_coordinator(
-        &mut self,
-        coordinator: &mut WindowShutdownCoordinator,
-        window_state_to_save: Option<WindowStateSnapshot>,
-        now: Instant,
-        disable_sleep_preventer: impl FnOnce(),
-        release_media_keys: impl FnOnce(),
-        drop_video_surface_first: impl FnOnce(),
-    ) -> bool {
-        self.shutdown_with_coordinator_and_persist(
-            coordinator,
-            window_state_to_save,
-            true,
-            now,
-            disable_sleep_preventer,
-            release_media_keys,
-            drop_video_surface_first,
-        )
-    }
-
-    /// Variant of [`Self::shutdown_with_coordinator`] allowing multi-window app quit to
-    /// flush playback progress on every window while persisting `settings.conf` only for
-    /// the focused/MRU window (`persist_settings = true`).
+    /// Multi-window app quit flushes playback progress on every window while persisting
+    /// `settings.conf` only for the focused/MRU window (`persist_settings = true`).
     #[allow(clippy::too_many_arguments)]
     pub fn shutdown_with_coordinator_and_persist(
         &mut self,

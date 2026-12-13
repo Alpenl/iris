@@ -14,13 +14,8 @@ fn hex_str(s: &str) -> String {
 
 #[test]
 fn scrub_current_files_even_past_the_recent_limit() {
-    let dir = TestDir::new("store-wide-scrub");
-    let wide = "https://cdn.test/video?ticket=secret"
-        .encode_utf16()
-        .flat_map(u16::to_le_bytes)
-        .collect::<Vec<_>>();
-    let mut key = String::new();
-    push_hex(&wide, &mut key);
+    let dir = TestDir::new("store-scrub-past-limit");
+    let key = hex_str("https://cdn.test/video?ticket=secret");
     let mut recent = String::new();
     for i in 0..MAX_RECENT {
         push_hex(format!("file-{i}.mkv").as_bytes(), &mut recent);
@@ -38,6 +33,46 @@ fn scrub_current_files_even_past_the_recent_limit() {
             .contains(&key)
     );
     assert!(std::fs::read(dir.join("records.tsv")).unwrap().is_empty());
+}
+
+#[test]
+fn recent_validates_public_rows_before_deduplication_and_truncation() {
+    let first = hex_str("first.mp4");
+    let title = hex_str("First");
+    let prefix = format!("{first}\t{title}\tfuture\tdata\n");
+    let full = (1..MAX_RECENT).fold(prefix.clone(), |mut text, i| {
+        push_hex(format!("clip-{i}.mp4").as_bytes(), &mut text);
+        text.push('\n');
+        text
+    });
+    for (start, key) in [(&prefix, first.clone()), (&full, hex_str("last.mp4"))] {
+        for suffix in ["\tzz", "\t\tfuture\0column", "\t"] {
+            let dir = TestDir::new("recent-invalid-discarded");
+            let path = dir.join("recent.tsv");
+            let original = format!("{start}{key}{suffix}\n");
+            std::fs::write(&path, &original).unwrap();
+            let mut store = Store::load_from_dir(dir.path());
+            assert!(store.is_recent_write_blocked());
+            assert_eq!(
+                store.recent_title(&MediaUri::parse("first.mp4")),
+                Some("First")
+            );
+            store.push_recent(&MediaUri::parse("new.mp4"));
+            store.save_on_shutdown();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+
+    let dir = TestDir::new("recent-valid-duplicate");
+    let path = dir.join("recent.tsv");
+    std::fs::write(
+        &path,
+        format!("{prefix}{first}\t{}\tsecond\n", hex_str("Duplicate")),
+    )
+    .unwrap();
+    let store = Store::load_from_dir(dir.path());
+    assert!(!store.is_recent_write_blocked());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), prefix);
 }
 
 #[test]
@@ -71,25 +106,17 @@ fn session_only_links_never_become_records_or_history() {
 }
 
 #[test]
-fn scrub_existing_files_and_retire_both_legacy_lists_before_clear() {
+fn scrub_existing_files_before_clear() {
     let dir = TestDir::new("store-scrub");
-    let unsafe_keys = [
-        hex_str("https://a.test/1?ticket=private"),
-        hex_str("https://secret@a.test/2"),
-    ];
+    let unsafe_key = hex_str("https://a.test/1?ticket=private");
     let plugin = MediaUri::parse("iris-plugin://provider/source/item");
     let stable = hex_str(&plugin.to_uri_string());
-    for (records, recent, key) in [
-        ("records.tsv", "recent.tsv", &unsafe_keys[0]),
-        ("uri_records.tsv", "recent_uris.tsv", &unsafe_keys[1]),
-    ] {
-        std::fs::write(
-            dir.join(records),
-            format!("{stable}\t1\t30\t90\n{key}\t1\t20\t100\n"),
-        )
-        .unwrap();
-        std::fs::write(dir.join(recent), format!("{stable}\n{key}\n")).unwrap();
-    }
+    std::fs::write(
+        dir.join("records.tsv"),
+        format!("{stable}\t1\t30\t90\n{unsafe_key}\t1\t20\t100\n"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("recent.tsv"), format!("{stable}\n{unsafe_key}\n")).unwrap();
     let mut store = Store::load_from_dir(dir.path());
     assert_eq!(store.records().len(), 1);
     assert_eq!(store.recent(), std::slice::from_ref(&plugin));
@@ -97,14 +124,8 @@ fn scrub_existing_files_and_retire_both_legacy_lists_before_clear() {
     for filename in ["records.tsv", "recent.tsv"] {
         let contents = std::fs::read_to_string(dir.join(filename)).unwrap();
         assert!(contents.contains(&stable));
-        assert!(
-            unsafe_keys
-                .iter()
-                .all(|key| !contents.contains(key.as_str()))
-        );
+        assert!(!contents.contains(unsafe_key.as_str()));
     }
-    assert!(!dir.join("uri_records.tsv").exists());
-    assert!(!dir.join("recent_uris.tsv").exists());
     store.clear_recent().unwrap();
     assert!(store.remove_favorite(&plugin));
     assert!(store.reset_progress(&plugin));
@@ -189,46 +210,40 @@ fn progress_pending_before_another_instances_reset_does_not_undo_it() {
 }
 
 #[test]
-fn unified_store_roundtrips_and_migrates_legacy_path_and_webdav_tsvs() {
+fn unified_store_roundtrips_local_and_plugin_tsvs() {
     let dir = TestDir::new("store-unified");
 
-    // Seed legacy `records.tsv` (raw local path) + legacy `uri_records.tsv` (`webdav://` URI)
-    // + legacy `recent.tsv` + `recent_uris.tsv`.
-    let legacy_local = "/素材/hello\tworld\n100%.mp4";
-    let legacy_webdav = "webdav://home-nas/Movies/Sci%20Fi/ep1.mkv";
-    std::fs::write(
-        dir.join("records.tsv"),
-        format!("{}\t1\t25.000\t100.000\n", hex_str(legacy_local)),
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("uri_records.tsv"),
-        format!("{}\t1\t30.000\t120.000\n", hex_str(legacy_webdav)),
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("recent.tsv"),
-        format!("{}\n", hex_str(legacy_local)),
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("recent_uris.tsv"),
-        format!("{}\n", hex_str(legacy_webdav)),
-    )
-    .unwrap();
-
-    let mut store = Store::load_from_dir(dir.path());
-    let local_uri = MediaUri::from(Path::new(legacy_local));
-    assert!(store.is_favorite(&local_uri));
-    assert_eq!(store.resume_path(Path::new(legacy_local)), 25.0);
-
-    let upgraded_webdav = MediaUri::Plugin {
+    let local_path = "/素材/hello\tworld\n100%.mp4";
+    let local_uri = MediaUri::from(Path::new(local_path));
+    let webdav_uri = MediaUri::Plugin {
         plugin_id: "iris.webdav".into(),
         source_id: "home-nas".into(),
         entry_id: "/Movies/Sci Fi/ep1.mkv".into(),
     };
-    assert!(store.is_favorite(&upgraded_webdav));
-    assert_eq!(store.progress_ratio(&upgraded_webdav), Some(0.25));
+    std::fs::write(
+        dir.join("records.tsv"),
+        format!(
+            "{}\t1\t25.000\t100.000\n{}\t1\t30.000\t120.000\n",
+            hex_str(&local_uri.to_uri_string()),
+            hex_str(&webdav_uri.to_uri_string()),
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("recent.tsv"),
+        format!(
+            "{}\n{}\n",
+            hex_str(&local_uri.to_uri_string()),
+            hex_str(&webdav_uri.to_uri_string()),
+        ),
+    )
+    .unwrap();
+
+    let mut store = Store::load_from_dir(dir.path());
+    assert!(store.is_favorite(&local_uri));
+    assert_eq!(store.resume_path(Path::new(local_path)), 25.0);
+    assert!(store.is_favorite(&webdav_uri));
+    assert_eq!(store.progress_ratio(&webdav_uri), Some(0.25));
     assert_eq!(store.recent().len(), 2);
 
     // A synchronous flush acknowledges changes only after the write succeeds.
@@ -242,17 +257,15 @@ fn unified_store_roundtrips_and_migrates_legacy_path_and_webdav_tsvs() {
     store.save();
     assert!(!store.is_dirty());
 
-    assert!(!dir.join("uri_records.tsv").exists());
-    assert!(!dir.join("recent_uris.tsv").exists());
     let mut reloaded = Store::load_from_dir(dir.path());
-    assert!(reloaded.is_favorite(&upgraded_webdav));
+    assert!(reloaded.is_favorite(&webdav_uri));
     assert_eq!(reloaded.resume(&cloud_item), 15.0);
 
     // EOF prunes non-favorite progress while keeping favorites.
     assert!(reloaded.remember(&cloud_item, 60.0, 60.0, true));
     assert_eq!(reloaded.clear_progress(), 2);
-    assert!(reloaded.is_favorite(&upgraded_webdav));
-    assert_eq!(reloaded.resume(&upgraded_webdav), 0.0);
+    assert!(reloaded.is_favorite(&webdav_uri));
+    assert_eq!(reloaded.resume(&webdav_uri), 0.0);
     assert_eq!(reloaded.resume(&cloud_item), 0.0);
 }
 
@@ -361,23 +374,6 @@ fn opening_while_locked_loads_history_and_preserves_the_resume_baseline() {
 
 #[cfg(windows)]
 #[test]
-fn windows_legacy_unc_record_migrates_to_local_path_encoding() {
-    let dir = TestDir::new("store-legacy-unc");
-    let raw = hex_str("file://nas/media/clip.mp4");
-    let path = dir.join("records.tsv");
-    std::fs::write(&path, format!("{raw}\t1\t10\t20\n")).unwrap();
-    let expected = MediaUri::from(Path::new(r"\\nas\media\clip.mp4"));
-    let store = Store::load_from_dir(dir.path());
-    assert!(store.is_favorite(&expected));
-    assert!(
-        std::fs::read_to_string(path)
-            .unwrap()
-            .starts_with(&hex_str(&expected.to_uri_string()))
-    );
-}
-
-#[cfg(windows)]
-#[test]
 fn push_recent_path_strips_windows_verbatim_prefix_for_in_memory_dedup() {
     let dir = TestDir::new("store-recent-verbatim");
     let mut store = Store::load_from_dir(dir.path());
@@ -389,7 +385,7 @@ fn push_recent_path_strips_windows_verbatim_prefix_for_in_memory_dedup() {
 }
 
 #[test]
-fn recent_titles_persist_sanitize_preserve_and_backfill_legacy_entries() {
+fn recent_titles_persist_sanitize_preserve_and_backfill_exact_source() {
     let dir = TestDir::new("store-recent-titles");
     let bv1 = MediaUri::Plugin {
         plugin_id: "community.bilibili".into(),
@@ -402,7 +398,6 @@ fn recent_titles_persist_sanitize_preserve_and_backfill_legacy_entries() {
         entry_id: "BV1EmykzjEU3".into(),
     };
 
-    // Seed legacy 1-column `recent.tsv` without titles (exact format from older Iris versions).
     std::fs::write(
         dir.join("recent.tsv"),
         format!(
@@ -418,11 +413,18 @@ fn recent_titles_persist_sanitize_preserve_and_backfill_legacy_entries() {
     assert_eq!(store.recent_title(&bv1), None);
     assert_eq!(store.recent_display_name(&bv1), "BV1nqyBzqEgd");
 
-    // Backfilling from a catalog page (even another source like "history") populates titles
-    // without reordering recency.
-    assert!(store.backfill_plugin_recent_titles(
+    // Different source_id never cross-backfills.
+    assert!(!store.backfill_plugin_recent_titles(
         "community.bilibili",
         "history",
+        [("BV1EmykzjEU3", "Wrong Source Title")],
+    ));
+    assert_eq!(store.recent_title(&bv2), None);
+
+    // Exact (plugin_id, source_id) populates and sanitizes titles without reordering recency.
+    assert!(store.backfill_plugin_recent_titles(
+        "community.bilibili",
+        "popular",
         [("BV1EmykzjEU3", "  【4K】实拍\t演示\u{202E}\n视频  ")],
     ));
     assert_eq!(store.recent(), &[bv1.clone(), bv2.clone()]);
@@ -559,11 +561,12 @@ fn tsv_stores_preserve_future_trailing_columns_including_long_keys() {
 }
 
 #[test]
-fn corrupt_invalid_utf8_and_oversized_tsv_rows_fail_closed_without_overwriting() {
+fn corrupt_invalid_utf8_invalid_tails_and_oversized_tsv_rows_fail_closed_without_overwriting() {
     let dir = TestDir::new("store-fail-closed");
     let clip_a = MediaUri::parse("https://example.test/a.mp4");
     let clip_b = MediaUri::parse("https://example.test/b.mp4");
     let key_a = hex_str(&clip_a.to_uri_string());
+    let title_a = hex_str("Episode A");
 
     // 1. Corrupt row in records.tsv & invalid UTF-8 in recent.tsv must fail closed.
     let corrupt_records = format!("{key_a}\t1\t20.000\t120.000\ninvalid\t1\tNaN\t60\n");
@@ -603,7 +606,31 @@ fn corrupt_invalid_utf8_and_oversized_tsv_rows_fail_closed_without_overwriting()
         corrupt_recent
     );
 
-    // 2. Oversized (> MAX_LINE) rows also fail closed without auto-scrubbing.
+    // 2. Oversized extensions and non-tab control characters block rewriting.
+    let extra_dir = TestDir::new("store-extra-cols-fail-closed");
+    let extra_records = format!(
+        "{key_a}\t1\t20.000\t120.000\t{}\n",
+        "x".repeat(super::MAX_EXTRA_COLUMNS_BYTES + 1)
+    );
+    let extra_recent = format!("{key_a}\t{title_a}\textra\0col\n");
+    std::fs::write(extra_dir.join("records.tsv"), &extra_records).unwrap();
+    std::fs::write(extra_dir.join("recent.tsv"), &extra_recent).unwrap();
+    let mut extra_store = Store::load_from_dir(extra_dir.path());
+    assert!(extra_store.is_records_write_blocked());
+    assert!(extra_store.is_recent_write_blocked());
+    assert!(extra_store.toggle_favorite(&clip_b));
+    extra_store.push_recent(&clip_b);
+    extra_store.save();
+    assert_eq!(
+        std::fs::read_to_string(extra_dir.join("records.tsv")).unwrap(),
+        extra_records
+    );
+    assert_eq!(
+        std::fs::read_to_string(extra_dir.join("recent.tsv")).unwrap(),
+        extra_recent
+    );
+
+    // 3. Oversized (> MAX_LINE) rows also fail closed without auto-scrubbing.
     let over_dir = TestDir::new("store-oversized-fail-closed");
     let oversized_records = format!(
         "{key_a}\t1\t10.000\t60.000\n{}\n",
@@ -662,36 +689,32 @@ fn failed_clear_keeps_history_and_does_not_erase_later_opens_on_retry() {
 }
 
 #[test]
-fn clear_recent_refuses_corrupt_current_or_legacy_history_without_losing_memory() {
-    for filename in ["recent.tsv", "recent_uris.tsv"] {
-        let dir = TestDir::new("store-clear-blocked");
-        let mut first = Store::load_from_dir(dir.path());
-        let item = MediaUri::parse("movie.mkv");
-        first.push_recent(&item);
-        let original = format!("{}\ninvalid-hex\n", hex_str(&item.to_uri_string()));
-        std::fs::write(dir.join(filename), &original).unwrap();
+fn clear_recent_refuses_corrupt_history_without_losing_memory() {
+    let dir = TestDir::new("store-clear-blocked");
+    let mut first = Store::load_from_dir(dir.path());
+    let item = MediaUri::parse("movie.mkv");
+    first.push_recent(&item);
+    let path = dir.join("recent.tsv");
+    let original = format!("{}\ninvalid-hex\n", hex_str(&item.to_uri_string()));
+    std::fs::write(&path, &original).unwrap();
 
-        // Both a file that changed after startup and an already blocked file.
-        let mut blocked = Store::load_from_dir(dir.path());
-        assert!(blocked.is_recent_write_blocked());
-        for store in [&mut first, &mut blocked] {
-            assert_eq!(
-                store.clear_recent().unwrap_err().kind(),
-                std::io::ErrorKind::InvalidData
-            );
-            assert!(store.is_recent_write_blocked());
-            assert_eq!(store.recent(), std::slice::from_ref(&item));
-            assert_eq!(
-                std::fs::read_to_string(dir.join(filename)).unwrap(),
-                original
-            );
-        }
+    // Both a file that changed after startup and an already blocked file.
+    let mut blocked = Store::load_from_dir(dir.path());
+    assert!(blocked.is_recent_write_blocked());
+    for store in [&mut first, &mut blocked] {
+        assert_eq!(
+            store.clear_recent().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert!(store.is_recent_write_blocked());
+        assert_eq!(store.recent(), std::slice::from_ref(&item));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
 }
 
 #[test]
 fn sibling_clear_rechecks_protected_history_before_saving_new_opens() {
-    for damaged_again in [None, Some("recent.tsv"), Some("recent_uris.tsv")] {
+    for damaged_again in [false, true] {
         let dir = TestDir::new("store-clear-repaired");
         let path = dir.join("recent.tsv");
         let mut first = Store::load_from_dir(dir.path());
@@ -708,15 +731,15 @@ fn sibling_clear_rechecks_protected_history_before_saving_new_opens() {
         assert!(sibling.recent().is_empty());
         assert!(sibling.is_recent_write_blocked());
 
-        if let Some(name) = damaged_again {
-            std::fs::write(dir.join(name), "broken again\n").unwrap();
+        if damaged_again {
+            std::fs::write(&path, "broken again\n").unwrap();
         }
         let fresh = MediaUri::parse("fresh.mkv");
         sibling.push_recent(&fresh);
         sibling.save_on_shutdown();
-        if let Some(name) = damaged_again {
+        if damaged_again {
             assert!(sibling.is_recent_write_blocked());
-            assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"broken again\n");
+            assert_eq!(std::fs::read(&path).unwrap(), b"broken again\n");
         } else {
             assert!(!sibling.is_recent_write_blocked());
             assert_eq!(Store::load_from_dir(dir.path()).recent(), &[fresh]);

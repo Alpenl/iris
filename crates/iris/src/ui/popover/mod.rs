@@ -30,7 +30,7 @@ use super::kit::modal::menu_divider;
 use super::kit::{ellipsis_text, icon, tip};
 use super::nav::ListCursor;
 use super::plugin_ui::overlay::resolve_overlay_color;
-use super::plugin_ui::{plugin_icon_svg, visible_status_badge_limit, visible_toolbar_limit};
+use super::plugin_ui::plugin_icon_svg;
 use super::state::PopoverKind;
 use super::strings::settings::media::on_eof_label;
 use super::views::model_listener;
@@ -51,7 +51,7 @@ pub(super) enum PopoverAction {
     SetPhotoScale(f64),
     KeepPhotoView,
     ComparePhotos,
-    NativePhotos,
+    Gallery,
     SetPlaybackMode(OnEof),
     SelectVariant {
         id: String,
@@ -65,9 +65,11 @@ pub(super) enum PopoverAction {
     ToggleMute,
     ToggleFavorite,
     FitImage,
+    FitPhotoWidth,
     ToggleImageSize,
     ToggleFilmstrip,
     ToggleSlideshow,
+    ShuffleSlideshow,
     RotateCw,
     ToggleHFlip,
     ToggleVFlip,
@@ -274,13 +276,103 @@ struct VariantRow {
     active: bool,
 }
 
+/// Both More (the whole slot is hidden) and +N (some badges fit) use the
+/// same keyboard action and visual row, including non-interactive badges.
+struct PluginStatusRow {
+    plugin_id: String,
+    badge: iris_api::StatusBadge,
+}
+
+impl PluginStatusRow {
+    fn into_node<S, A>(
+        self,
+        read_only: impl FnOnce(Self) -> S,
+        clickable: impl FnOnce(Self) -> A,
+    ) -> ScrollNode<S, A> {
+        if let Some(action_id) = self.badge.action_id.clone() {
+            ScrollNode::Action {
+                label: self.badge.text.clone().into(),
+                action: PopoverAction::PluginToolbar {
+                    plugin_id: self.plugin_id.clone(),
+                    action_id,
+                },
+                row: clickable(self),
+            }
+        } else {
+            ScrollNode::Static(read_only(self))
+        }
+    }
+
+    fn render(
+        self,
+        model: &Entity<WindowShell>,
+        action: Option<(PopoverAction, bool)>,
+        t: ThemeTokens,
+        cx: &App,
+    ) -> AnyElement {
+        let loc = model.read(cx).ui_locale();
+        let pid = &self.plugin_id;
+        let badge = &self.badge;
+        let custom_col = badge
+            .color
+            .as_ref()
+            .map(|c| resolve_overlay_color(c, 1.0, t));
+        let dot_col = custom_col.unwrap_or(if badge.accent { t.accent } else { t.text_faint });
+        let text_col = custom_col.unwrap_or(if badge.accent { t.text } else { t.text_muted });
+        let tip_str = badge.tooltip.clone().unwrap_or_else(|| {
+            format!(
+                "{} · {} ({pid})",
+                loc.pick("插件状态", "Plugin Status"),
+                badge.text
+            )
+        });
+        let stable_id = SharedString::from(format!("plugin-st-ov:{pid}:{}", badge.id));
+        let row = div()
+            .id(stable_id)
+            .h(t.row_h)
+            .w_full()
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(t.radius_sm)
+            .font_family(ThemeFonts::of(cx).mono)
+            .text_size(t.text_sm)
+            .text_color(text_col)
+            .tooltip(tip(tip_str, None))
+            .child(div().flex_none().size(px(6.)).bg(dot_col))
+            .child(ellipsis_text(badge.text.clone()).flex_1());
+        let Some((action, focused)) = action else {
+            return row.cursor_default().into_any_element();
+        };
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        let row = row.when_some(badge.action_id.as_deref(), |row, id| {
+            row.relative().child(super::chrome::plugin_button_probe(
+                &model.read(cx).chrome.probes.status_buttons,
+                pid,
+                &badge.id,
+                id,
+            ))
+        });
+        with_kb_focus_ring(
+            row.cursor_pointer()
+                .hover(|s| s.bg(t.hover))
+                .active(|s| s.bg(t.selected))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+            focused,
+            t,
+        )
+        .on_click(model_listener(model, move |this, _, w, cx| {
+            this.execute_popover_action(action.clone(), w, cx);
+        }))
+        .into_any_element()
+    }
+}
+
 enum PluginOverflowStatic {
     Header(&'static str),
     Divider,
-    ReadOnlyStatus {
-        plugin_id: String,
-        badge: iris_api::StatusBadge,
-    },
+    ReadOnlyStatus(PluginStatusRow),
     Empty,
 }
 
@@ -289,10 +381,7 @@ enum PluginOverflowAction {
         plugin_id: String,
         button: iris_api::ToolbarButton,
     },
-    Status {
-        plugin_id: String,
-        badge: iris_api::StatusBadge,
-    },
+    Status(PluginStatusRow),
 }
 
 pub(super) fn popover_header(
@@ -353,6 +442,7 @@ fn build_speed_model(m: &WindowShell) -> PopoverModel<NeverStatic, ValueRow> {
 
 fn build_photo_zoom_model(m: &WindowShell) -> PopoverModel<NeverStatic, ValueRow> {
     let fit = m.photo_fits_window();
+    let width = m.active().image.fits_width();
     let mut nodes = vec![ScrollNode::Action {
         label: m.ui_locale().pick("适应窗口", "Fit to Window").into(),
         action: PopoverAction::FitImage,
@@ -377,12 +467,24 @@ fn build_photo_zoom_model(m: &WindowShell) -> PopoverModel<NeverStatic, ValueRow
             action: PopoverAction::SetPhotoScale(scale),
             row: ValueRow {
                 index: nodes.len(),
-                active: !fit && current.is_some_and(|s| (s - scale).abs() < 1e-9),
+                active: !fit && !width && current.is_some_and(|s| (s - scale).abs() < 1e-9),
             },
         });
     }
     let loc = m.ui_locale();
     for (label, action, active, available) in [
+        (
+            loc.pick("适应宽度", "Fit to Width"),
+            PopoverAction::FitPhotoWidth,
+            width,
+            m.photo_view_at_width().is_some(),
+        ),
+        (
+            loc.pick("照片图库", "Photo Gallery"),
+            PopoverAction::Gallery,
+            m.gallery_open(),
+            m.can_open_gallery(),
+        ),
         (
             loc.pick("保持缩放和位置", "Keep Zoom & Pan"),
             PopoverAction::KeepPhotoView,
@@ -394,12 +496,6 @@ fn build_photo_zoom_model(m: &WindowShell) -> PopoverModel<NeverStatic, ValueRow
             PopoverAction::ComparePhotos,
             m.photos.comparing(),
             m.photos.comparing() || m.can_compare_photos(),
-        ),
-        (
-            loc.pick("原生显示（实验）", "Native (Experimental)"),
-            PopoverAction::NativePhotos,
-            m.photos.enabled(),
-            m.playback_view().current().is_some(),
         ),
     ] {
         if available {
@@ -516,27 +612,31 @@ fn build_plugin_overflow_model_from_items(
             )));
         }
         for (plugin_id, badge) in status_items {
-            if let Some(action_id) = badge.action_id.clone() {
-                nodes.push(ScrollNode::Action {
-                    label: badge.text.clone().into(),
-                    action: PopoverAction::PluginToolbar {
-                        plugin_id: plugin_id.clone(),
-                        action_id,
-                    },
-                    row: PluginOverflowAction::Status { plugin_id, badge },
-                });
-            } else {
-                nodes.push(ScrollNode::Static(PluginOverflowStatic::ReadOnlyStatus {
-                    plugin_id,
-                    badge,
-                }));
-            }
+            nodes.push(PluginStatusRow { plugin_id, badge }.into_node(
+                PluginOverflowStatic::ReadOnlyStatus,
+                PluginOverflowAction::Status,
+            ));
         }
     }
     if nodes.is_empty() {
         nodes.push(ScrollNode::Static(PluginOverflowStatic::Empty));
     }
     (header_title, PopoverModel::scroll_only(nodes))
+}
+
+// Hidden groups already live in More and must not leak into another slot's +N.
+fn inline_plugin_overflow<T: Clone>(
+    items: Vec<(&str, &T)>,
+    inline: Option<usize>,
+) -> Vec<(String, T)> {
+    let Some(visible) = inline else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .skip(visible)
+        .map(|(pid, item)| (pid.to_owned(), item.clone()))
+        .collect()
 }
 
 fn build_plugin_overflow_model(
@@ -546,21 +646,15 @@ fn build_plugin_overflow_model(
     &'static str,
     PopoverModel<PluginOverflowStatic, PluginOverflowAction>,
 ) {
-    let norm_w = m.plugin_slot_norm_width(Some(window));
-    let tb_limit = visible_toolbar_limit(norm_w);
-    let st_limit = visible_status_badge_limit(norm_w);
-    let toolbar_items = m
-        .visible_toolbar_buttons()
-        .into_iter()
-        .skip(tb_limit)
-        .map(|(pid, b)| (pid.to_string(), b.clone()))
-        .collect();
-    let status_items = m
-        .visible_status_badges()
-        .into_iter()
-        .skip(st_limit)
-        .map(|(pid, b)| (pid.to_string(), b.clone()))
-        .collect();
+    let layout = m.current_dock_visibility(window);
+    let toolbar_items = inline_plugin_overflow(
+        m.visible_toolbar_buttons(),
+        layout.and_then(|v| v.toolbar_inline),
+    );
+    let status_items = inline_plugin_overflow(
+        m.visible_status_badges(),
+        layout.and_then(|v| v.status_inline),
+    );
     build_plugin_overflow_model_from_items(toolbar_items, status_items, m.ui_locale())
 }
 
@@ -604,7 +698,6 @@ pub(super) fn render_popover(
 ) -> impl IntoElement {
     let m = model.read(cx);
     let t = ThemeTokens::of(cx);
-    let mono_font = ThemeFonts::of(cx).mono;
     let focused_ix = m.overlays.popover_index;
     let pop_scale = t.ui_scale.max(1.0);
 
@@ -647,11 +740,12 @@ pub(super) fn render_popover(
                 .flatten()
         })
     };
-    let is_top_anchored = anchor.is_some_and(|ab| {
-        let center_y = f32::from(ab.origin.y) + f32::from(ab.size.height) * 0.5;
-        center_y < vh * 0.5
-    });
-    let player_span = (!is_top_anchored && kind != PopoverKind::Presets)
+    let is_top_anchored = kind == PopoverKind::Presets
+        || anchor.is_some_and(|ab| {
+            let center_y = f32::from(ab.origin.y) + f32::from(ab.size.height) * 0.5;
+            center_y < vh * 0.5
+        });
+    let player_span = (!is_top_anchored)
         .then_some(docked_sidebar_w)
         .flatten()
         .map(|sb_w| match dir_side {
@@ -660,14 +754,8 @@ pub(super) fn render_popover(
         });
     let left_px = anchor.map(|ab| {
         if kind == PopoverKind::Presets {
-            let max_l = (vw - pop_w - 8.).max(8.);
-            let anchor_cx = f32::from(ab.origin.x) + f32::from(ab.size.width) * 0.5;
-            if anchor_cx >= vw * 0.5 {
-                let right_aligned = f32::from(ab.origin.x) + f32::from(ab.size.width) - pop_w;
-                right_aligned.clamp(8., max_l)
-            } else {
-                f32::from(ab.origin.x).clamp(8., max_l)
-            }
+            let right = f32::from(ab.origin.x) + f32::from(ab.size.width);
+            (right - pop_w).clamp(8., (vw - pop_w - 8.).max(8.))
         } else {
             let btn_cx = f32::from(ab.origin.x) + f32::from(ab.size.width) * 0.5;
             clamp_popover_left(vw, pop_w, btn_cx, player_span)
@@ -687,7 +775,7 @@ pub(super) fn render_popover(
         (top, base_max_h.min((vh - top - 8.).max(96.)))
     } else {
         let pres = m.shell_presentation();
-        let floating_offset = if pres.dock_floating {
+        let floating_offset = if pres.has_media {
             pres.floating_dock.margin_bottom
         } else {
             0.
@@ -762,6 +850,7 @@ pub(super) fn render_popover(
 
     let mut base = div()
         .id("popover")
+        .occlude()
         .absolute()
         .w(px(pop_w))
         .max_h(px(max_h))
@@ -800,7 +889,7 @@ pub(super) fn render_popover(
                         div()
                             .flex_none()
                             .whitespace_nowrap()
-                            .font_family(mono_font)
+                            .font_family(ThemeFonts::of(cx).mono)
                             .text_size(t.text_xs)
                             .text_color(t.accent)
                             .child(format!("{}/{total} · Enter", ix + 1)),
@@ -836,7 +925,8 @@ pub(super) fn render_popover(
             MouseButton::Left,
             model_listener(model, |this, _, window, cx| {
                 this.dismiss_popover(cx);
-                this.reconcile_hover_bottom_bars(window, cx);
+                this.reconcile_input_focus(window, cx);
+                this.reconcile_dock_hover(window, cx);
                 cx.stop_propagation();
                 this.notify_ui(cx);
             }),
@@ -845,7 +935,8 @@ pub(super) fn render_popover(
             MouseButton::Right,
             model_listener(model, |this, _, window, cx| {
                 this.dismiss_popover(cx);
-                this.reconcile_hover_bottom_bars(window, cx);
+                this.reconcile_input_focus(window, cx);
+                this.reconcile_dock_hover(window, cx);
                 cx.stop_propagation();
                 this.notify_ui(cx);
             }),
@@ -855,6 +946,17 @@ pub(super) fn render_popover(
 }
 
 impl WindowShell {
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) fn photo_width_menu_index(&self) -> Option<usize> {
+        if self.overlays.popover != Some(PopoverKind::PhotoZoom) {
+            return None;
+        }
+        build_photo_zoom_model(self)
+            .entries()
+            .iter()
+            .position(|entry| entry.action == PopoverAction::FitPhotoWidth)
+    }
+
     pub(super) fn dismiss_popover(&mut self, cx: &mut Context<Self>) {
         self.overlays.popover = None;
         self.overlays.popover_index = None;
@@ -927,13 +1029,13 @@ impl WindowShell {
                 self.dismiss_popover(cx);
                 self.toggle_keep_photo_view(cx);
             }
+            PopoverAction::Gallery => {
+                self.dismiss_popover(cx);
+                self.toggle_gallery(cx);
+            }
             PopoverAction::ComparePhotos => {
                 self.dismiss_popover(cx);
                 self.toggle_photo_compare(cx);
-            }
-            PopoverAction::NativePhotos => {
-                self.dismiss_popover(cx);
-                self.toggle_native_photos(cx);
             }
             PopoverAction::SetPhotoScale(scale) => {
                 self.dismiss_popover(cx);
@@ -974,10 +1076,24 @@ impl WindowShell {
                 self.fit_image(&FitImage, window, cx);
                 self.notify_ui(cx);
             }
+            PopoverAction::FitPhotoWidth => {
+                self.dismiss_popover(cx);
+                if let Some(view) = self.photo_view_at_width() {
+                    self.app.playback_mut().take_pending_photo_actual();
+                    let previous = self.active().image;
+                    self.active_mut().image = view;
+                    self.apply_image_change(previous, cx);
+                }
+                self.notify_ui(cx);
+            }
             PopoverAction::ToggleImageSize => {
                 self.toggle_image_size(&ToggleImageSize, window, cx);
             }
             PopoverAction::ToggleFilmstrip => self.toggle_filmstrip(&ToggleFilmstrip, window, cx),
+            PopoverAction::ShuffleSlideshow => {
+                self.dismiss_popover(cx);
+                self.toggle_slideshow_shuffle(cx);
+            }
             PopoverAction::ToggleSlideshow => {
                 self.dismiss_popover(cx);
                 self.toggle_slideshow(&ToggleSlideshow, window, cx);
@@ -1041,6 +1157,7 @@ impl WindowShell {
                 self.open_presets_settings(window, cx);
             }
         }
+        self.reconcile_input_focus(window, cx);
     }
 
     pub(in crate::ui) fn handle_popover_key(
@@ -1344,41 +1461,8 @@ fn render_plugin_overflow_popover(
 ) -> impl IntoElement {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let mono_font = ThemeFonts::of(cx).mono;
     let focused_ix = m.overlays.popover_index;
     let scroll_nodes = overflow_model.into_render_parts(focused_ix).scroll;
-
-    let render_status_base = |pid: &str, badge: &iris_api::StatusBadge| {
-        let custom_col = badge
-            .color
-            .as_ref()
-            .map(|c| resolve_overlay_color(c, 1.0, t));
-        let dot_col = custom_col.unwrap_or(if badge.accent { t.accent } else { t.text_faint });
-        let text_col = custom_col.unwrap_or(if badge.accent { t.text } else { t.text_muted });
-        let tip_str = badge.tooltip.clone().unwrap_or_else(|| {
-            format!(
-                "{} · {} ({pid})",
-                loc.pick("插件状态", "Plugin Status"),
-                badge.text
-            )
-        });
-        let stable_id = SharedString::from(format!("plugin-st-ov:{pid}:{}", badge.id));
-        div()
-            .id(stable_id)
-            .h(t.row_h)
-            .w_full()
-            .px(px(10.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .rounded(t.radius_sm)
-            .font_family(mono_font.clone())
-            .text_size(t.text_sm)
-            .text_color(text_col)
-            .tooltip(tip(tip_str, None))
-            .child(div().flex_none().size(px(6.)).bg(dot_col))
-            .child(ellipsis_text(badge.text.clone()).flex_1())
-    };
 
     let children: Vec<AnyElement> = scroll_nodes
         .into_iter()
@@ -1396,10 +1480,8 @@ fn render_plugin_overflow_popover(
                 .text_color(t.text_faint)
                 .child(loc.pick("没有更多插件项", "No overflow plugin items"))
                 .into_any_element(),
-            RenderScrollNode::Static(PluginOverflowStatic::ReadOnlyStatus { plugin_id, badge }) => {
-                render_status_base(&plugin_id, &badge)
-                    .cursor_default()
-                    .into_any_element()
+            RenderScrollNode::Static(PluginOverflowStatic::ReadOnlyStatus(row)) => {
+                row.render(model, None, t, cx)
             }
             RenderScrollNode::Action(item) => {
                 let action = item.action;
@@ -1423,10 +1505,11 @@ fn render_plugin_overflow_popover(
                             SharedString::from(format!("plugin-tb-ov:{plugin_id}:{}", button.id));
                         let row = div().id(stable_id);
                         #[cfg(any(debug_assertions, feature = "devtools"))]
-                        let row = row.relative().child(super::chrome::toolbar_button_probe(
+                        let row = row.relative().child(super::chrome::plugin_button_probe(
                             &m.chrome.probes.toolbar_overflow_buttons,
                             &plugin_id,
-                            &button,
+                            &button.id,
+                            &button.action_id,
                         ));
                         with_kb_focus_ring(
                             row.h(t.row_h)
@@ -1456,19 +1539,9 @@ fn render_plugin_overflow_popover(
                         }))
                         .into_any_element()
                     }
-                    PluginOverflowAction::Status { plugin_id, badge } => with_kb_focus_ring(
-                        render_status_base(&plugin_id, &badge)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.hover))
-                            .active(|s| s.bg(t.selected))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
-                        item.kb_focused,
-                        t,
-                    )
-                    .on_click(model_listener(model, move |this, _, w, cx| {
-                        this.execute_popover_action(action.clone(), w, cx);
-                    }))
-                    .into_any_element(),
+                    PluginOverflowAction::Status(row) => {
+                        row.render(model, Some((action, item.kb_focused)), t, cx)
+                    }
                 }
             }
         })

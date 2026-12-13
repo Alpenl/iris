@@ -4,11 +4,14 @@
 Run with --bin target/debug/iris. Requires ffmpeg and the wasm32-unknown-unknown
 Rust target. --sweep N and --covers N run separate workloads for comparing
 resource use across builds. They do not impose hardware-dependent memory gates.
+--inline-focus only requires a devtools build with the bundled WebDAV plugin.
 """
 
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
@@ -18,6 +21,8 @@ import runpy
 import shutil
 import subprocess
 import sys
+import tempfile
+from threading import Event, Thread
 import time
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -54,6 +59,29 @@ def interaction(session):
     return json.loads(reply(session, "interaction"))
 
 
+def open_private_photo(session, path):
+    # A private profile deliberately refuses path queries. Start with an empty
+    # window and observe completion of its one new load instead.
+    initial = interaction(session)
+    check(initial["privacy"] and not initial["media_ready"], "expected an empty private window")
+    session.send(f"open {path}")
+    wait(lambda: interaction(session), lambda state: (
+        state["photo_generation"] > initial["photo_generation"] and state["media_ready"]
+        and state["privacy"] and state["photo_native"] and not state["photo_upgrading"]
+    ), "private photo")
+    check(reply(session, f"photo-path-matches {path}") == "false", "private path exposed")
+
+
+def show_test_window(session):
+    # An occluded macOS window can change model state without painting a new frame.
+    reply(session, "focus-window 0")
+    wait(lambda: reply(session, "window-visibility"), lambda v: v in ("visible", "shown"),
+         "visible test window")
+    if " top=true " not in session.query_ui_line():
+        key(session, "t")
+    check(" top=true " in session.query_ui_line(), "test window is not pinned")
+
+
 def read_photo_marks(session, path):
     # A Python reader can deny the atomic replacement on Windows, and can
     # itself be denied access mid-replacement. Observe the writer's completion
@@ -86,6 +114,9 @@ def check_focus(session):
     key(session, f"{MOD}-p")
     for length, stroke in enumerate(("p", "space", "a"), 1):
         key(session, stroke)
+        if length == 1:
+            # Discovery can invalidate an empty plugin modal while the user types.
+            check(reply(session, "refresh-plugin-modal") == "true", "modal refresh was not consumed")
         state = interaction(session)
         check(state["palette_open"] and state["palette_focus"] and not state["viewport_focus"], state)
         check(state["query_chars"] == length and state["pause_dispatches"] == count, state)
@@ -103,9 +134,164 @@ def check_focus(session):
     return {"text": "p a", "pause_commands_typing": 0, "pause_commands_after_escape": 2}
 
 
-def reveal_dock(session):
-    size = session.query_ui_json()["window"]
-    session.move_mouse(size["w"] * 0.45, size["h"] - 10)
+def video_rect(session):
+    match = re.search(r"video_rect=Some[(](\[[^]]+\])[)]", reply(session, "state"))
+    return json.loads(match[1]) if match else None
+
+
+def check_search_focus(session):
+    """Exercise the real dispatch path, including the rendered menu hit targets."""
+    pause_count = interaction(session)["pause_dispatches"]
+
+    def focus(owner, **expected):
+        handles = ("search", "overlay", "palette", "form", "viewport")
+        expected.update({name + "_focus": name == owner for name in handles})
+        current = wait(lambda: interaction(session),
+                       lambda row: all(row[k] == v for k, v in expected.items()),
+                       f"{owner} to own focus with {expected}")
+        check(current["pause_dispatches"] == pause_count, current)
+
+    def append(text):
+        focus("search", context_menu_scene=False)
+        key(session, text[-1])
+        line = session.query_ui_line()
+        check(f'search_open=true search_q="{text}"' in line, line)
+
+    def open_menu():
+        x, y, width, height = wait(lambda: video_rect(session),
+                                   lambda r: r and min(r[2:]) > 0, "viewport bounds")
+        result = reply(session, f"right-click {x + width / 2:.1f} {y + height / 2:.1f}")
+        check(result != "failed", "viewport right-click failed")
+        focus("overlay", context_menu_scene=True)
+        return x, y, width, height
+
+    key(session, f"{MOD}-f")
+    append("a")
+    open_menu()
+    key(session, "down")
+    key(session, "escape")
+    append("ab")
+
+    key(session, f"{MOD}-,")
+    focus("overlay")
+    check(" settings=true " in reply(session, "state"), "Settings did not open")
+    key(session, "escape")
+    append("abc")
+
+    key(session, f"{MOD}-p")
+    focus("palette", palette_open=True)
+    key(session, "space")
+    key(session, "escape")
+    append("abcd")
+
+    # A plugin discovery refresh must also leave a built-in dialog alone.
+    key(session, f"{MOD}-u")
+    focus("form", dialog_open=True)
+    check(reply(session, "refresh-plugin-modal") == "true", "modal refresh was not consumed")
+    focus("form", dialog_open=True)
+    key(session, "space")
+    key(session, "escape")
+    append("abcde")
+
+    header = wait(session.query_ui_json, lambda s: s["bounds"]["presets"], "preset trigger")
+    click(session, header["bounds"]["presets"])
+    wait(lambda: reply(session, "state"), lambda s: "popover=Some(Presets)" in s, "preset menu")
+    focus("overlay")
+    key(session, "escape")
+    append("abcdef")
+
+    x, y, width, height = open_menu()
+    result = reply(session, f"click {x + width / 8:.1f} {y + height / 2:.1f}")
+    check(result != "failed", "context menu backdrop click failed")
+    append("abcdefg")
+
+    # The next two Esc presses must clear, then close, the original search.
+    key(session, "escape")
+    focus("search")
+    check('search_open=true search_q=""' in session.query_ui_line(), "search was not cleared")
+    key(session, "escape")
+    focus("viewport")
+    check("search_open=false" in session.query_ui_line(), "search stayed open")
+    check(session.get_prop("pause") == "yes", "space leaked into playback")
+    return {"search_text": "abcdefg", "pause_commands_typing": 0}
+
+
+def check_inline_focus(session):
+    """Exercise a real inline plugin form without submitting it or inspecting any field text."""
+    reply(session, "focus-window 0")
+    reply(session, "resize 1100 720")
+    home = wait(session.query_ui_json, lambda s: (
+        abs(s["window"]["w"] - 1100) <= 2 and abs(s["window"]["h"] - 720) <= 2
+        and "iris.webdav" in s["installed_plugins"] and s["bounds"]["sidebar_toggle"]
+    ), "bundled WebDAV and sidebar controls")
+    if not home["directory_open"]:
+        click(session, home["bounds"]["sidebar_toggle"])
+        wait(session.query_ui_json, lambda s: s["directory_open"], "sidebar open")
+    reply(session, "sidebar home")
+    start = wait(lambda: interaction(session), lambda s: s["add_source"], "single source provider")
+    click(session, start["add_source"])
+
+    def field(expected=None):
+        state = wait(lambda: interaction(session), lambda s: (
+            s["form_focus"] and s["focused_form"] and not s["context_menu_scene"]
+        ), "painted form field")
+        check(state["pause_dispatches"] == start["pause_dispatches"], "click leaked to playback")
+        bounds = state["focused_form"]
+        check(not expected or bounds == expected, f"expected field {expected}, focused {bounds}")
+        return bounds
+
+    first = field()
+    key(session, "tab")
+    second = field()
+    check(second["y"] >= first["y"] + first["h"], "Tab did not focus the next input")
+    key(session, "shift-tab")
+    field(first)
+    key(session, "a")
+    layout = session.query_ui_json()
+    window = layout["window"]
+    sidebar = layout["shell"]["effective_sidebar_width"]
+    left = sidebar if first["x"] < window["w"] / 2 else 0
+    width = window["w"] - sidebar
+    y = window["h"] / 4
+
+    def open_menu():
+        check(reply(session, f"right-click {left + width / 2:.1f} {y:.1f}") != "failed",
+              "viewport right-click failed")
+        wait(lambda: interaction(session), lambda s: (
+            s["context_menu_scene"] and s["overlay_focus"] and not s["form_focus"]
+        ), "menu covering the inline form")
+
+    open_menu()
+    click(session, second)
+    field(second)
+    before = session.query_ui_json()["renders"]
+    check(reply(session, "refresh-plugin-modal") == "true", "modal refresh was not consumed")
+    wait(session.query_ui_json, lambda s: s["renders"] > before, "refreshed form")
+    field(second)
+    key(session, "b")
+    field(second)
+
+    open_menu()
+    key(session, "escape")
+    field(second)
+    open_menu()
+    x1, y1 = first["x"] + first["w"] / 2, first["y"] + first["h"] / 2
+    check(reply(session, f"right-click {x1:.1f} {y1:.1f}") != "failed", "field right-click failed")
+    field(second)
+    open_menu()
+    click(session, layout["bounds"]["sidebar_toggle"])
+    field(second)
+    check(session.query_ui_json()["directory_open"], "menu click toggled the underlying sidebar")
+
+    before = session.query_ui_json()["renders"]
+    click(session, layout["bounds"]["presets"])
+    wait(lambda: interaction(session), lambda s: s["overlay_focus"], "preset popover focus")
+    wait(session.query_ui_json, lambda s: s["renders"] > before, "painted preset popover")
+    click(session, first)
+    field(first)
+    check("popover=None" in reply(session, "state"), "preset popover stayed open")
+    return {"single_click": True, "field_after_refresh": 2, "escape_and_backdrop": True,
+            "right_click_preserved_focus": True, "popover_switch": True}
 
 
 def click(session, bounds):
@@ -113,6 +299,152 @@ def click(session, bounds):
     x = bounds["x"] + bounds["w"] / 2
     y = bounds["y"] + bounds["h"] / 2
     reply(session, f"click {x:.1f} {y:.1f}")
+
+
+def wait_frameless_rect(session):
+    return wait(lambda: video_rect(session), lambda r: (
+        r and r[0] == r[1] == 0 and abs(r[2] - r[3] * 16 / 9) <= 1
+    ), "16:9 video filling the entire frameless window")
+
+
+def check_frameless_during_load(session, movie):
+    """Hold the first byte until both layout changes have been painted."""
+    requested, release = Event(), Event()
+    data = movie.read_bytes()
+
+    class Movie(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path != "/video.mp4":
+                return self.send_error(404)
+            requested.set()
+            if not release.wait(20):
+                return self.send_error(408)
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            # mpv can close a probe request before reading the entire clip.
+            with suppress(BrokenPipeError, ConnectionResetError):
+                self.wfile.write(data)
+
+    show_test_window(session)
+    if not session.query_ui_json()["directory_open"]:
+        key(session, "tab")
+    with ThreadingHTTPServer(("127.0.0.1", 0), Movie) as server:
+        worker = Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            key(session, f"{MOD}-u")
+            wait(lambda: interaction(session), lambda r: r["form_focus"], "URL input")
+            for char in f"http://127.0.0.1:{server.server_port}/video.mp4":
+                key(session, char)
+            key(session, "enter")
+            check(requested.wait(6), "no request for the test movie")
+            # Network I/O can start before the dialog backdrop leaves the hit-test tree.
+            # Size the test window after submission and use only a subsequent layout.
+            wait(lambda: interaction(session), lambda r: not r["dialog_open"], "URL dialog closed")
+            before = session.query_ui_json()["renders"]
+            session.resize(1080, 480, settle_s=0)
+            start = wait(session.query_ui_json, lambda u: (
+                u["renders"] > before and u["directory_open"] and u["bounds"]["frame_toggle"]
+                and abs(u["window"]["w"] - 1080) <= 2 and abs(u["window"]["h"] - 480) <= 2
+            ), "painted frame toggle after URL submission")
+            check(not start["shell"]["fit_window_to_video"], "expected continuous fit to be off")
+            click(session, start["bounds"]["frame_toggle"])
+            docked = wait(session.query_ui_json, lambda u: (
+                u["renders"] > start["renders"] and u["window_frame"] == "frameless"
+                and u["bounds"]["sidebar_toggle"]
+            ), "frameless with docked sidebar")
+            click(session, docked["bounds"]["sidebar_toggle"])
+            wait(session.query_ui_json, lambda u: (
+                u["renders"] > docked["renders"] and not u["directory_open"]
+            ), "painted viewport with sidebar closed")
+            check(not interaction(session)["media_ready"], "movie already loaded before first byte")
+            release.set()
+            wait(lambda: interaction(session), lambda r: r["media_ready"], "stream loaded")
+            rect = wait_frameless_rect(session)
+            session.move_mouse(380, 8)
+            header = wait(session.query_ui_json, lambda u: u["bounds"]["frame_toggle"], "hover titlebar")
+            check(not header["shell"]["fit_window_to_video"], "one-shot fit left the lock on")
+            click(session, header["bounds"]["frame_toggle"])
+            wait(session.query_ui_json, lambda u: u["window_frame"] == "standard", "return to standard")
+            return rect
+        finally:
+            release.set()
+            server.shutdown()
+            worker.join()
+
+
+def check_frameless(session):
+    # Use rendered hit targets, including while the header overlays the video.
+    def header(mode, visible=True):
+        snap = wait(session.query_ui_json, lambda s: (
+            s["shell"]["titlebar_mode"] == mode and s["shell"]["titlebar_visible"] == visible
+            and bool(s["bounds"]["frame_toggle"]) == visible
+        ), f"{mode} titlebar visible={visible}")
+        errors = ui["validate_ui_snapshot"](snap, expected_titlebar_mode=mode,
+                                             expect_titlebar_visible=visible)
+        check(not errors, errors)
+        return snap
+
+    session.resize(1080, 480)
+    if not session.query_ui_json()["directory_open"]:
+        key(session, "tab")
+    click(session, header("docked")["bounds"]["frame_toggle"])
+    wait(session.query_ui_json, lambda s: s["window_frame"] == "frameless", "frameless mode")
+    wait(lambda: video_rect(session), lambda r: r and r[0] > 0 and r[1] > 0 and abs(r[2] - r[3] * 16 / 9) <= 1,
+         "docked sidebar and header excluded from video fit")
+    click(session, header("docked")["bounds"]["sidebar_toggle"])
+    session.move_mouse(380, 220)
+    first = wait_frameless_rect(session)
+    closed = header("overlay_hover", False)
+    check(not closed["shell"]["fit_window_to_video"], "single fit enabled the continuous lock")
+    check(first[2:] == [closed["window"][k] for k in ("w", "h")], closed["window"])
+
+    session.move_mouse(380, 8)
+    hover = header("overlay_hover")
+    check(video_rect(session) == first, "revealing the header moved the video")
+    click(session, hover["bounds"]["presets"])
+    session.move_mouse(380, 220)
+    wait(lambda: reply(session, "state"), lambda r: "popover=Some(Presets)" in r, "preset menu")
+    header("overlay_hover")
+    key(session, "escape")
+    # Wait until the popover backdrop has left the rendered hit-test tree.
+    header("overlay_hover", False)
+    session.move_mouse(350, 8)
+    click(session, header("overlay_hover")["bounds"]["settings"])
+    wait(lambda: reply(session, "state"), lambda r: "settings=true" in r, "settings from overlay")
+    session.move_mouse(380, 220)
+    key(session, "escape")
+    header("overlay_hover", False)
+    session.move_mouse(380, 10)
+    click(session, header("overlay_hover")["bounds"]["sidebar_toggle"])
+    header("docked")
+    session.move_mouse(380, 220)
+    key(session, "tab")
+    header("overlay_hover", False)
+    check(wait_frameless_rect(session) == first, "repeated sidebar toggle changed the fitted window")
+
+    # A manual resize must remain free. A floating drawer must consume no video space.
+    small = session.resize(480, 320)
+    check(abs(small["window"]["h"] - 320) <= 1, small["window"])
+    for popup in ("true", "false"):
+        before = session.query_ui_json()["renders"]
+        key(session, "tab")
+        wait(lambda: reply(session, "state"), lambda r: f"popup={popup}" in r, f"drawer open={popup}")
+        # The popup backdrop intercepts pointer events until the next paint.
+        wait(session.query_ui_json, lambda s: s["renders"] > before, f"painted drawer open={popup}")
+    session.move_mouse(200, 8)
+    compact = header("overlay_hover")
+    check(compact["window"] == small["window"], compact["window"])
+    click(session, compact["bounds"]["frame_toggle"])
+    wait(session.query_ui_json, lambda s: s["window_frame"] == "standard", "return to standard")
+    header("docked")
+    session.resize(1200, 660)
+    return {"video_rect": first, "drawer_window": small["window"]}
 
 
 def check_toolbar(session):
@@ -123,8 +455,8 @@ def check_toolbar(session):
 
     def visible_dock():
         snap = session.query_ui_json()
-        if not snap["bounds"]["dock"]:
-            reveal_dock(session)
+        if not snap["dock_visible"] or not snap["bounds"]["dock"]:
+            return session.reveal_dock()
         return snap
 
     # Equal physical width, different effective layout width. The final case
@@ -136,7 +468,7 @@ def check_toolbar(session):
     ]:
         before = session.resize(width, 700)["renders"]
         key(session, f"{MOD}-{shortcut}")
-        reveal_dock(session)
+        session.reveal_dock()
         snap = wait(visible_dock, lambda s: (
             s["renders"] > before and s["ui_size"] == size
             and abs(s["window"]["w"] - width) <= 2
@@ -157,6 +489,39 @@ def check_toolbar(session):
         click(session, items[0]["bounds"])
         wait(visible_dock, lambda s: picked(s, expected + 1), "overflow plugin reply")
         results.append({"width": width, "size": size, "inline": expected, "overflow": expected + 1})
+
+    # The status-only action moves from the dock to More. A toolbar +N
+    # trigger remains mounted at this width and must not duplicate the action.
+    wide = wait(visible_dock, lambda s: s["plugins"]["status_buttons"], "inline status")
+    buttons = wide["plugins"]["status_buttons"]
+    check(wide["plugins"]["status_visible"] == len(buttons) == 1, buttons)
+    check(buttons[0]["action_id"] == "pick-11", buttons)
+    click(session, buttons[0]["bounds"])
+    inline = wait(visible_dock, lambda s: picked(s, 11), "inline status reply")
+    click(session, inline["plugins"]["toolbar_buttons"][0]["bounds"])
+    wait(visible_dock, lambda s: picked(s, 1), "reset fixture selection")
+    session.resize(700, 480)
+    narrow = wait(visible_dock, lambda s: (
+        s["plugins"]["status_total"] == 1 and s["plugins"]["status_visible"] == 0
+        and s["bounds"]["plugin_overflow"] and s["bounds"]["more_menu"]
+    ), "narrow dock with hidden status group")
+    check(not narrow["plugins"]["status_buttons"], narrow["plugins"])
+    click(session, narrow["bounds"]["plugin_overflow"])
+    overflow = wait(session.query_ui_json, lambda s: s["plugins"]["toolbar_overflow_buttons"],
+                    "toolbar-only +N menu")
+    check(not overflow["plugins"]["status_buttons"], overflow["plugins"])
+    key(session, "escape")
+    snap = wait(visible_dock, lambda s: not s["plugins"]["toolbar_overflow_buttons"],
+                "closed +N menu")
+    click(session, snap["bounds"]["more_menu"])
+    more = wait(session.query_ui_json, lambda s: s["plugins"]["status_buttons"],
+                "status action in More")
+    items = more["plugins"]["status_buttons"]
+    check(len(items) == 1 and items[0]["action_id"] == "pick-11", items)
+    click(session, items[0]["bounds"])
+    wait(visible_dock, lambda s: picked(s, 11), "More status reply")
+    results.append({"status": "pick-11", "inline_width": 960, "more_width": 700})
+    session.resize(960, 700)
     return results
 
 
@@ -178,7 +543,7 @@ def hover(session, second):
             raise AssertionError(f"preview at {second}s was not painted, last observation {state}")
         bounds = state["timeline"]
         if not bounds:
-            reveal_dock(session)
+            session.reveal_dock()
             target = None
         else:
             point = (bounds["x"] + bounds["w"] * (second + 0.5) / DURATION,
@@ -344,12 +709,11 @@ def elapsed_ms(start):
     return (time.perf_counter_ns() - start) / 1_000_000
 
 
-def perf_startup(session, mode, row, *, key_events=True):
+def perf_startup(session, mode, row):
     first = wait(session.query_ui_json, lambda s: s["renders"] > 0, "render", interval=0.002)
     row["values"][f"{mode}.first_ui_ms"] = elapsed_ms(session.launch_started_ns)
     row.update(renders=[first["renders"]], window=first["window"], sidebar=[first["directory_open"]])
-    if key_events:
-        perf_tab(session, mode, row, first)
+    perf_tab(session, mode, row, first)
     # Make the next launch genuinely warm. Keep this outside every timed region.
     wait(session.query_ui_json, lambda s: {"iris.guides", "iris.webdav"} <= set(s["installed_plugins"]),
          "installed bundled plugins", timeout=20)
@@ -419,7 +783,17 @@ def perf_video(session, movie, row):
     row["values"]["video.seek_to_vo_ms"] = elapsed_ms(start)
 
 
-def perf_photos(session, photos, row, *, key_events=True):
+def perf_photos(session, photos, row):
+    def ready(path, width):
+        state = interaction(session)
+        if not state.get("media_ready") or state.get("photo_upgrading"):
+            return False
+        if state.get("photo_native"):
+            source = state.get("photo_source_size")
+            return (isinstance(source, list) and len(source) == 2 and source[0] == width
+                    and reply(session, f"photo-path-matches {path}") == "true")
+        return at_path(session, path) and session.get_prop("video-params/w") == str(width)
+
     latencies = []
     for index, (path, width) in enumerate(photos):
         start = time.perf_counter_ns()
@@ -427,26 +801,16 @@ def perf_photos(session, photos, row, *, key_events=True):
             session.send(f"open {path}")
         else:
             key(session, "right")
-        wait(lambda: at_path(session, path) and session.get_prop("video-params/w") == str(width),
-             bool, "next photo path and decoded dimensions", interval=0.002)
+        wait(lambda: ready(path, width), bool, "next photo path and decoded dimensions", interval=0.002)
         latencies.append(elapsed_ms(start))
         if index == 0:
             wait(session.query_ui_line, lambda line: f" rows={len(photos) + 1} " in line, "photo scan")
-            if not key_events:
-                break
     row["values"]["photo.open_ms"] = latencies[0]
-    if key_events:
-        row["values"]["photo.flip_ms"] = latencies[1:]
+    row["values"]["photo.flip_ms"] = latencies[1:]
 
 
 def start_render_probe(session):
-    try:
-        check(reply(session, "perf-start") == "ok", "perf-start failed")
-    except RuntimeError as exc:
-        if "unknown command: perf-start" in str(exc):
-            return False
-        raise
-    return True
+    check(reply(session, "perf-start") == "ok", "perf-start failed")
 
 
 def perf_snapshot(session):
@@ -495,12 +859,22 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--sweep", type=int, default=0, help="Only run N oversubscribed timeline passes")
     mode.add_argument("--covers", type=int, default=0, help="Only run N full directory passes")
+    mode.add_argument("--inline-focus", action="store_true", help="Only test inline WebDAV field focus")
     mode.add_argument("--close-first", action="store_true", help="On macOS, close the older window first")
     parser.add_argument("--output-report", type=Path)
     args = parser.parse_args()
     if args.sweep < 0 or args.covers < 0:
         parser.error("pass counts must be nonnegative")
     log = args.output_report.with_suffix(".log") if args.output_report else None
+    if args.inline_focus:
+        profile = tempfile.TemporaryDirectory(prefix="iris-inline-focus-")
+        with profile as folder:
+            (Path(folder) / "settings.conf").write_text(
+                "locale=zh-CN\nui_size=standard\nauto_update=off\n", encoding="utf-8")
+            with IrisHarnessSession(args.bin.resolve(), profile=profile, log_path=log) as session:
+                report = {"inline_focus": check_inline_focus(session)}
+        return write_report(report, args.output_report)
+
     with IrisHarnessSession(args.bin.resolve(), log_path=log) as session:
         folder = session.private_dir / "media"
         folder.mkdir()
@@ -514,14 +888,12 @@ def main():
         if args.covers:
             for i in range(1, COVERS):
                 os.link(movie, folder / f"clip-{i:03}.mp4")
+        if not (args.sweep or args.covers):
+            pending_fit = check_frameless_during_load(session, movie)
         session.open_and_wait(movie)
         check(session.pause_playback(), "pause failed")
         wait(lambda: session.get_prop("pause"), lambda value: value == "yes", "initial pause")
-        # The macOS display link stops entirely when the window is occluded.
-        # Keep only the disposable player visible for frame-dependent checks.
-        reply(session, "focus-window 0")
-        key(session, "t")
-        check(" top=true " in session.query_ui_line(), "test window is not pinned")
+        show_test_window(session)
         session.resize(1200, 660)
         if args.sweep:
             report = {"timeline": sweep(session, args.sweep)}
@@ -530,12 +902,19 @@ def main():
         else:
             report = {
                 "focus": check_focus(session),
+                "search_focus": check_search_focus(session),
+                "frameless_during_load": pending_fit,
+                "frameless": check_frameless(session),
                 "toolbar": check_toolbar(session),
                 "privacy": check_privacy(session, movie, args.close_first),
             }
+    write_report(report, args.output_report)
+
+
+def write_report(report, path):
     text = json.dumps(report, ensure_ascii=False, indent=2)
-    if args.output_report:
-        args.output_report.write_text(text + "\n", encoding="utf-8")
+    if path:
+        path.write_text(text + "\n", encoding="utf-8")
     print(text)
 
 

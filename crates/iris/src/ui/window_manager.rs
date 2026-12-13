@@ -360,12 +360,12 @@ impl WindowManager {
         if let Some(mut control) = crate::debug::control_channel() {
             cx.spawn(async move |cx| {
                 while let Some(line) = control.next().await {
-                    let Ok(mouse) = cx.update(|cx| Self::handle_debug_control_line(&line, cx))
+                    let Ok(dispatch) = cx.update(|cx| Self::handle_debug_control_line(&line, cx))
                     else {
                         break;
                     };
-                    // Native mouse dispatch can synchronously re-enter GPUI. Release App first.
-                    if let Some(send) = mouse {
+                    // Native input can synchronously re-enter GPUI. Release App first.
+                    if let Some(send) = dispatch {
                         send();
                     }
                 }
@@ -1223,14 +1223,15 @@ impl WindowManager {
         if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
             return;
         }
-        let (delta, next_state) = {
-            let mgr = cx.global_mut::<Self>();
-            let delta = mgr.updater.apply_event(event);
-            (delta, mgr.updater.state().clone())
-        };
+        let delta = cx.global_mut::<Self>().updater.apply_event(event);
+        Self::mirror_app_updater_state(delta.toast, cx);
+    }
+
+    fn mirror_app_updater_state(toast: Option<(String, bool)>, cx: &mut App) {
+        let next_state = cx.global::<Self>().updater.state().clone();
         let windows = Self::live_windows(cx);
         for (ix, win) in windows.into_iter().enumerate() {
-            let toast = if ix == 0 { delta.toast.clone() } else { None };
+            let toast = if ix == 0 { toast.clone() } else { None };
             let state = next_state.clone();
             if let Some(shell) = win.shell.upgrade() {
                 shell.update(cx, |shell, cx| {
@@ -1319,10 +1320,35 @@ impl WindowManager {
     }
 
     pub(super) fn apply_ready_update_and_restart(source_id: u64, cx: &mut App) {
-        if !cx.has_global::<Self>() {
+        if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
             return;
         }
-        let action = cx.global::<Self>().updater.prepare_relaunch();
+        let verify = match cx.global_mut::<Self>().updater.prepare_relaunch() {
+            Ok(verify) => verify,
+            Err(message) => {
+                Self::handle_update_action(source_id, UpdateApplyAction::Unavailable(message), cx);
+                return;
+            }
+        };
+        cx.spawn(async move |cx| {
+            let checked = cx
+                .background_executor()
+                .spawn(async move { verify() })
+                .await;
+            let _ = cx.update(|cx| {
+                if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
+                    return;
+                }
+                let action = cx.global_mut::<Self>().updater.finish_relaunch(checked);
+                if let Some(action) = action {
+                    Self::handle_update_action(source_id, action, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn handle_update_action(source_id: u64, action: UpdateApplyAction, cx: &mut App) {
         match action {
             UpdateApplyAction::SpawnedInPlace { .. } => {
                 Self::shutdown_all_for_quit(cx);
@@ -1339,6 +1365,9 @@ impl WindowManager {
                 }
             }
             UpdateApplyAction::Unavailable(msg) => {
+                // A damaged download transitions to a retryable error in every
+                // window, including when the requesting window has since closed.
+                Self::mirror_app_updater_state(None, cx);
                 if let Some(shell) = Self::live_windows(cx)
                     .iter()
                     .find(|w| w.id == source_id)
@@ -1354,7 +1383,7 @@ impl WindowManager {
         if !cx.has_global::<Self>() {
             return;
         }
-        let next_state = {
+        {
             let mgr = cx.global_mut::<Self>();
             match mode {
                 AutoUpdateMode::AutoDownload => {
@@ -1369,15 +1398,8 @@ impl WindowManager {
                     let _ = mgr.updater.cancel_and_reset();
                 }
             }
-            mgr.updater.state().clone()
-        };
-        for win in Self::live_windows(cx) {
-            if let Some(shell) = win.shell.upgrade() {
-                shell.update(cx, |shell, cx| {
-                    shell.on_mirrored_updater_state(next_state.clone(), None, cx);
-                });
-            }
         }
+        Self::mirror_app_updater_state(None, cx);
     }
 
     // ---- App-level macOS MediaKeyBridge & Now Playing arbitration ----
@@ -1496,6 +1518,44 @@ impl WindowManager {
         }
 
         let windows = Self::live_windows(cx);
+        if let ("key-press", key) = trimmed.split_once(' ').unwrap_or((trimmed, "")) {
+            let button = match key {
+                "enter" => gpui::KeyboardButton::Enter,
+                "space" => gpui::KeyboardButton::Space,
+                _ => {
+                    eprintln!("[iris/control] key-press invalid");
+                    return None;
+                }
+            };
+            let release = windows.first().and_then(|target| {
+                let release = cx
+                    .update_window(target.handle.into(), |_, window, cx| {
+                        let release = platform::synth_key_up(window, button)?;
+                        // A focused GPUI button activates on key-up, so a key-down
+                        // that propagates still needs its matching release.
+                        window.dispatch_keystroke(
+                            gpui::Keystroke {
+                                key: key.into(),
+                                ..Default::default()
+                            },
+                            cx,
+                        );
+                        Some(release)
+                    })
+                    .ok()?;
+                // Key-down may have closed this window. Never release into a replacement.
+                target.handle.read(cx).ok()?;
+                release
+            });
+            return Some(Box::new(move || {
+                let status = if release.is_some_and(|send| send()) {
+                    "ok"
+                } else {
+                    "failed"
+                };
+                eprintln!("[iris/control] key-press {status}");
+            }));
+        }
         let mru = windows.first()?;
         if let Some(arg) = trimmed.strip_prefix("key ") {
             let arg = arg.trim().to_string();
@@ -1536,8 +1596,20 @@ impl WindowManager {
             let send = send?;
             let cmd = trimmed.split_once(' ')?.0.to_owned();
             return Some(Box::new(move || {
-                send();
-                eprintln!("[iris/control] {cmd} {x} {y}");
+                use platform::SyntheticMouse;
+                if !send() {
+                    eprintln!("[iris/control] {cmd} failed");
+                } else if matches!(
+                    action,
+                    SyntheticMouse::Wheel(_)
+                        | SyntheticMouse::DragStart
+                        | SyntheticMouse::DragMove
+                        | SyntheticMouse::DragEnd
+                ) {
+                    eprintln!("[iris/control] {cmd} ok");
+                } else {
+                    eprintln!("[iris/control] {cmd} {x} {y}");
+                }
             }));
         }
         let line_owned = trimmed.to_owned();

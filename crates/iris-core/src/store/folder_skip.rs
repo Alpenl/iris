@@ -5,7 +5,6 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::Store;
 use crate::{bounded_json, fs_util};
@@ -14,25 +13,17 @@ const LIMIT: usize = 1024 * 1024;
 
 /// Independent fixed lengths in seconds. Zero disables that end of the video.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct FolderSkip {
     pub intro_seconds: u16,
     pub outro_seconds: u16,
 }
 
-#[derive(Default, Deserialize, Serialize)]
-struct Entry {
-    #[serde(flatten)]
-    skip: FolderSkip,
-    #[serde(flatten)]
-    extra: BTreeMap<String, Value>,
-}
-
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Preferences {
     version: u8,
-    folders: BTreeMap<String, Entry>,
-    #[serde(flatten)]
-    extra: BTreeMap<String, Value>,
+    folders: BTreeMap<String, FolderSkip>,
 }
 
 fn key(folder: &Path) -> io::Result<&str> {
@@ -49,7 +40,6 @@ impl Preferences {
                 return Ok(Self {
                     version: 1,
                     folders: BTreeMap::new(),
-                    extra: BTreeMap::new(),
                 });
             }
             Ok(m) if !m.is_file() || m.len() > LIMIT as u64 => {
@@ -70,7 +60,7 @@ impl Preferences {
     }
 
     fn get(&self, folder: &str) -> FolderSkip {
-        self.folders.get(folder).map(|v| v.skip).unwrap_or_default()
+        self.folders.get(folder).copied().unwrap_or_default()
     }
 }
 
@@ -86,7 +76,7 @@ impl Store {
     }
 
     /// Merge a single edit under the profile lock. A stale window cannot replace a newer edit
-    /// for this folder, or discard another folder's preferences or future fields.
+    /// for this folder or discard another folder's preferences.
     pub fn save_folder_skip(
         &self,
         folder: &Path,
@@ -106,10 +96,10 @@ impl Store {
         if next == expected {
             return Ok(());
         }
-        let entry = prefs.folders.entry(folder.to_owned()).or_default();
-        entry.skip = next;
-        if next == FolderSkip::default() && entry.extra.is_empty() {
+        if next == FolderSkip::default() {
             prefs.folders.remove(folder);
+        } else {
+            prefs.folders.insert(folder.to_owned(), next);
         }
         let bytes = bounded_json::encode(&prefs, LIMIT).map_err(io::Error::other)?;
         fs_util::atomic_write_private(&path, bytes)
@@ -156,43 +146,42 @@ mod tests {
     }
 
     #[test]
-    fn folder_skip_preserves_future_fields_and_refuses_to_overwrite_unreadable_files() {
+    fn folder_skip_refuses_to_overwrite_unreadable_or_unknown_field_files() {
         let base = TestDir::new("folder-skip-invalid");
         let store = Store::load_from_dir(&base);
         let path = base.join("folder-skips.json");
         let folder = base.join("show");
         let key = folder.to_str().unwrap();
-        let fixture = serde_json::json!({"version": 1, "future": [1], "folders": {
-            key: {"intro_seconds": 5, "outro_seconds": 15, "extension": {"enabled": true}}
+        let valid = serde_json::json!({"version": 1, "folders": {
+            key: {"intro_seconds": 5, "outro_seconds": 15}
         }});
-        std::fs::write(&path, fixture.to_string()).unwrap();
-        let old = store.folder_skip(&folder).unwrap();
-        store
-            .save_folder_skip(&folder, old, FolderSkip::default())
-            .unwrap();
-        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved["future"], fixture["future"]);
-        assert_eq!(saved["folders"][key]["extension"]["enabled"], true);
-        assert_eq!(saved["folders"][key]["intro_seconds"], 0);
+        let skip = FolderSkip {
+            intro_seconds: 5,
+            outro_seconds: 15,
+        };
         for damaged in [
             String::from("{"),
-            fixture
-                .to_string()
-                .replace("\"version\":1", "\"version\":2"),
-            fixture
+            serde_json::json!({"version": 1, "unknown": [1], "folders": {}}).to_string(),
+            serde_json::json!({"version": 1, "folders": {
+                key: {"intro_seconds": 5, "outro_seconds": 15, "extra": true}
+            }})
+            .to_string(),
+            valid.to_string().replace("\"version\":1", "\"version\":2"),
+            valid
                 .to_string()
                 .replace("\"version\":1", "\"version\":1,\"version\":1"),
-            fixture
+            valid
                 .to_string()
                 .replace("\"outro_seconds\":15", "\"outro_seconds\":-1"),
             " ".repeat(LIMIT + 1),
         ] {
             std::fs::write(&path, &damaged).unwrap();
-            assert!(store.folder_skip(&folder).is_err());
+            assert!(store.folder_skip(&folder).is_err(), "{damaged}");
             assert!(
                 store
-                    .save_folder_skip(&folder, FolderSkip::default(), old)
-                    .is_err()
+                    .save_folder_skip(&folder, FolderSkip::default(), skip)
+                    .is_err(),
+                "{damaged}"
             );
             assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged);
         }
@@ -201,7 +190,7 @@ mod tests {
         assert!(store.folder_skip(&folder).is_err());
         assert!(
             store
-                .save_folder_skip(&folder, FolderSkip::default(), old)
+                .save_folder_skip(&folder, FolderSkip::default(), skip)
                 .is_err()
         );
         assert!(path.is_dir());

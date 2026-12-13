@@ -24,8 +24,7 @@ impl<S: SessionPort> AppModel<S> {
     /// Single-owner post-mutation reconciliation for every plugin batch outcome emitted by
     /// `AppModel`: reloads bookmarks, repairs removed plugin themes, and rebuilds directory
     /// rows exactly once so UI shells never re-run domain reconciliation or duplicate rebuilds.
-    pub(super) fn reconcile_plugin_outcome(&mut self, out: &mut PluginBatchOutcome) -> bool {
-        let prev_theme = out.domain.theme_changed;
+    pub(super) fn reconcile_plugin_outcome(&mut self, out: &mut PluginBatchOutcome) {
         if out.domain.locations_reloaded {
             self.catalog.reload_locations();
         }
@@ -41,7 +40,6 @@ impl<S: SessionPort> AppModel<S> {
         if out.domain.catalog_changed || out.domain.favorites_changed {
             self.rebuild_directory_rows();
         }
-        !prev_theme && out.domain.theme_changed
     }
 
     fn run_plugin_outcome(
@@ -53,10 +51,20 @@ impl<S: SessionPort> AppModel<S> {
         out
     }
 
-    pub fn poll_plugins(&mut self, now: Instant) -> (PluginBatchOutcome, bool) {
+    pub fn poll_plugins(&mut self, now: Instant) -> (PluginBatchOutcome, WorkbenchDomainChanges) {
         let mut out = self.with_plugin_ctx(|ctrl, ctx| ctrl.poll(ctx, now));
-        let theme_fallback = self.reconcile_plugin_outcome(&mut out);
-        (out, theme_fallback)
+        let mut wb = WorkbenchDomainChanges::empty();
+        if out.domain.uninstalled_changed {
+            let mut fallback = PluginBatchOutcome::default();
+            for effect in &out.effects {
+                if let PluginSideEffect::PluginUninstalled(id) = effect {
+                    wb.merge(self.finish_plugin_uninstall(id, now, &mut fallback));
+                }
+            }
+            out.merge(fallback);
+        }
+        self.reconcile_plugin_outcome(&mut out);
+        (out, wb)
     }
 
     pub fn maybe_tick_plugins(&mut self, now: Instant) -> PluginBatchOutcome {
@@ -293,10 +301,13 @@ impl<S: SessionPort> AppModel<S> {
 
     pub fn submit_active_plugin_modal(
         &mut self,
+        action: Option<String>,
         collect_values: impl FnOnce(&str, &PluginModal) -> BTreeMap<String, String>,
         now: Instant,
     ) -> PluginBatchOutcome {
-        self.run_plugin_outcome(|ctrl, ctx| ctrl.submit_active_modal(ctx, collect_values, now))
+        self.run_plugin_outcome(|ctrl, ctx| {
+            ctrl.submit_active_modal(ctx, action, collect_values, now)
+        })
     }
 
     pub fn cancel_active_plugin_modal(&mut self, now: Instant) -> Option<PluginBatchOutcome> {
@@ -305,12 +316,8 @@ impl<S: SessionPort> AppModel<S> {
         Some(out)
     }
 
-    pub fn clear_plugin_modal_error(&mut self) {
-        self.plugins.modal_mut().clear_error();
-    }
-
-    pub fn clear_plugin_modal_feedback(&mut self) {
-        self.plugins.modal_mut().clear_feedback();
+    pub fn plugin_modal_edited(&mut self) {
+        self.plugins.modal_mut().on_edit();
     }
 
     pub fn take_plugin_modal_focus_pending(&mut self) -> bool {
@@ -562,13 +569,16 @@ impl<S: SessionPort> AppModel<S> {
         id: &str,
         keep_data: bool,
         now: Instant,
-    ) -> (bool, PluginBatchOutcome, WorkbenchDomainChanges) {
-        let (rejected, mut out) =
-            self.with_plugin_ctx(|ctrl, ctx| ctrl.uninstall_plugin(ctx, id, keep_data, now));
-        if rejected {
-            self.reconcile_plugin_outcome(&mut out);
-            return (true, out, WorkbenchDomainChanges::empty());
-        }
+    ) -> PluginBatchOutcome {
+        self.run_plugin_outcome(|ctrl, ctx| ctrl.uninstall_plugin(ctx, id, keep_data, now).1)
+    }
+
+    fn finish_plugin_uninstall(
+        &mut self,
+        id: &str,
+        now: Instant,
+        out: &mut PluginBatchOutcome,
+    ) -> WorkbenchDomainChanges {
         let mut wb = WorkbenchDomainChanges::empty();
         // If the uninstalled plugin owned the active (or pending startup) plugin preset, fall back
         // to `"default"` BEFORE `on_plugin_uninstalled` checks `settings.theme_id` so the user's
@@ -607,8 +617,7 @@ impl<S: SessionPort> AppModel<S> {
             }
             out.domain.theme_changed = true;
         }
-        self.reconcile_plugin_outcome(&mut out);
-        (false, out, wb)
+        wb
     }
 
     pub fn reload_plugins(&mut self, now: Instant) -> (Vec<String>, PluginBatchOutcome) {
@@ -648,6 +657,7 @@ impl<S: SessionPort> AppModel<S> {
     pub fn can_access_photo_annotations(&self) -> bool {
         let player = self.playback.session();
         player.kind() == Some(Kind::Photo)
+            && self.playback.failed_photo().is_none()
             && !self.settings().privacy_mode
             && player.may_share_current_identity()
     }
@@ -657,9 +667,15 @@ impl<S: SessionPort> AppModel<S> {
         edit: Option<AnnotationEdit>,
     ) -> Result<Option<PendingHostAnnotation>, PluginBatchOutcome> {
         let player = self.playback.session();
-        if player.kind() == Some(Kind::Photo) {
+        let rejecting = matches!(edit, Some(AnnotationEdit::Rejected { .. }));
+        if player.kind() == Some(Kind::Photo) || rejecting {
             let loc = self.plugins.locale();
-            let unavailable = if !self.can_access_photo_annotations() {
+            let allowed = if rejecting {
+                self.can_cull_photos()
+            } else {
+                self.can_access_photo_annotations()
+            };
+            let unavailable = if !allowed {
                 if edit.is_none() {
                     return Ok(None);
                 }

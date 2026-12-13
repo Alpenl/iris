@@ -173,29 +173,29 @@ fn async_generation_fencing_discards_stale_local_refresh_plugin_page_and_favorit
     let save_browse_req = format!(
         "{{{{SAVE_REQ}}}}{}",
         serde_json::to_string(&Reply::Ok {
-            ok: vec![HostCommand::SetStatus {
-                badge: Some(Box::new(StatusBadge {
+            ok: vec![HostCommand::SetStatuses {
+                badges: vec![StatusBadge {
                     id: "late".into(),
                     text: "browse_seen".into(),
                     tooltip: None,
                     accent: false,
                     action_id: None,
                     color: None,
-                })),
+                }],
             }],
         })
         .unwrap()
     );
     let ack_barrier = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::SetStatus {
-            badge: Some(Box::new(StatusBadge {
+        ok: vec![HostCommand::SetStatuses {
+            badges: vec![StatusBadge {
                 id: "late".into(),
                 text: "late_flushed".into(),
                 tooltip: None,
                 accent: false,
                 action_id: None,
                 color: None,
-            })),
+            }],
         }],
     })
     .unwrap();
@@ -341,6 +341,33 @@ fn async_generation_fencing_discards_stale_local_refresh_plugin_page_and_favorit
 }
 
 #[test]
+fn remote_playlist_titles_do_not_reclassify_streams_when_opened() {
+    for (file, title, expected) in [
+        ("cover.png", "封面", Kind::Photo),
+        ("track.MP3?preview=cover.jpg", "Audio URL", Kind::Audio),
+        ("clip.mp4", "poster.png", Kind::Video),
+    ] {
+        let text = format!("#EXTM3U\n#EXTINF:-1,{title}\nhttps://cdn.example.com/{file}\n");
+        let parsed =
+            iris_core::playlist::parse_local_playlist(text.as_bytes(), std::path::Path::new("."))
+                .unwrap();
+        let item = parsed.entries.into_iter().next().unwrap().into_queue_item();
+        assert_eq!(item.kind, expected);
+        let MediaUri::HttpUrl(url) = &item.uri else {
+            panic!("expected HTTP item")
+        };
+        let DirectStreamTarget::Remote(request) =
+            parse_direct_stream_input(iris_core::locale::UiLocale::En, url, Some(item.title))
+        else {
+            panic!("expected remote request")
+        };
+        assert_eq!(request.kind, expected);
+        assert_eq!(request.title, title);
+        assert_eq!(request.uri, item.uri);
+    }
+}
+
+#[test]
 fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
     let server = LoopbackMediaServer::start(b"FAKEVIDEO".to_vec());
     let mut rig = CatalogRig::new("catalog-queue-step");
@@ -379,19 +406,27 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
     );
 
     assert!(matches!(
-        parse_direct_stream_input("   ", None),
+        parse_direct_stream_input(iris_core::locale::UiLocale::ZhHans, "   ", None),
         DirectStreamTarget::Empty
     ));
     let local_str = local_a.to_string_lossy().into_owned();
     assert!(matches!(
-        parse_direct_stream_input(&local_str, None),
+        parse_direct_stream_input(iris_core::locale::UiLocale::ZhHans, &local_str, None),
         DirectStreamTarget::LocalPath(p) if p == local_a
     ));
     assert!(matches!(
-        parse_direct_stream_input("ftp://files.example.com/a.mp4", None),
+        parse_direct_stream_input(
+            iris_core::locale::UiLocale::ZhHans,
+            "ftp://files.example.com/a.mp4",
+            None,
+        ),
         DirectStreamTarget::InvalidScheme
     ));
-    match parse_direct_stream_input("https://stream.example.com/live/index.m3u8", None) {
+    match parse_direct_stream_input(
+        iris_core::locale::UiLocale::ZhHans,
+        "https://stream.example.com/live/index.m3u8",
+        None,
+    ) {
         DirectStreamTarget::Remote(req) => {
             assert!(!req.is_live);
             assert_eq!(req.kind, Kind::Video);
@@ -403,7 +438,7 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         "https://cdn.example.com/olive.mp4",
         "https://cdn.example.com/deliver.mp4",
     ] {
-        match parse_direct_stream_input(vod_url, None) {
+        match parse_direct_stream_input(iris_core::locale::UiLocale::ZhHans, vod_url, None) {
             DirectStreamTarget::Remote(req) => assert!(!req.is_live, "{vod_url}"),
             other => panic!("expected Remote request for {vod_url}, got {other:?}"),
         }

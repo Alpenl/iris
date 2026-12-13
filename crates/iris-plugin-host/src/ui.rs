@@ -45,6 +45,9 @@ pub struct PollReport {
     pub effects: Vec<ReadyEffect>,
     pub notices: Vec<Notice>,
     pub dirty: DirtySlots,
+    /// The active slot presented its form again. Identical content can complete
+    /// a submission without invalidating the view or changing modal ordering.
+    pub active_modal_replied: bool,
     pub status_changed: bool,
 }
 impl PollReport {
@@ -107,7 +110,7 @@ impl WindowSession {
 
     /// Returns `true` only after this window has polled at least once and observed
     /// `plugin` as attached + ready (meaning any replayed global commands such as
-    /// `SetTheme` / `SetPresets` have already been applied to this window's slots).
+    /// `SetTheme` / `SetPreset` have already been applied to this window's slots).
     pub fn is_synced(&self, plugin: &str) -> bool {
         self.catalog_synced && self.enabled(plugin)
     }
@@ -322,6 +325,7 @@ impl WindowSession {
     /// [`POLL_ACTION_LIMIT`] guest commands, and [`POLL_EFFECT_LIMIT`] [`ReadyEffect`]s.
     pub fn poll(&mut self) -> PollReport {
         let mut report = PollReport::default();
+        let prior_modal = self.modal_order_in_slots();
         let ready = self.client.ready_installations();
         if ready != self.ready {
             self.ready = ready;
@@ -393,6 +397,9 @@ impl WindowSession {
             for index in batch.indices {
                 let command = &batch.update.commands[index];
                 if let HostCommand::OpenModal { .. } = command {
+                    // OpenModal also acknowledges submission. Identical replies from the
+                    // active slot count, without promoting a duplicate background modal.
+                    report.active_modal_replied |= prior_modal == Some(state.modal_order);
                     self.modal_order = self.modal_order.saturating_add(1);
                 }
                 if !state.apply(
@@ -409,6 +416,9 @@ impl WindowSession {
                 }
             }
         }
+        // Catalogue invalidations and closing a background modal do not change
+        // the active form. Receipts are consumed separately by the submitter.
+        report.dirty.modal = report.dirty.modal && prior_modal != self.modal_order_in_slots();
         report.effects = self.drain_ready_effects(current_generation);
         if report.dirty.theme {
             self.overrides.borrow_mut().take();
@@ -512,8 +522,18 @@ impl WindowSession {
     }
 
     pub fn uninstall(&self, id: &str, keep_data: bool) -> PollReport {
-        self.clear_active_stream_for_plugin(id);
-        Self::sent(Some(id), self.client.uninstall(id, keep_data))
+        // Pin what this window displayed, even if a sibling already replaced it.
+        let result = self
+            .list()
+            .iter()
+            .find(|info| info.id == id)
+            .and_then(|info| info.installed.as_ref())
+            .ok_or(ErrorCode::StaleHandle)
+            .and_then(|record| {
+                self.client
+                    .uninstall(id, &record.installation_id, keep_data)
+            });
+        Self::sent(Some(id), result)
     }
 
     pub fn reload_with_snapshot(
@@ -774,6 +794,18 @@ impl WindowSession {
         ids.into_iter().collect()
     }
 
+    // Compare slot ownership across a poll before filtering by binding liveness.
+    // A plugin can be invalidated by the worker before its removal is polled.
+    fn modal_order_in_slots(&self) -> Option<u64> {
+        if self.modal_order == 0 {
+            return None;
+        }
+        self.slots
+            .values()
+            .filter_map(|s| s.modal().map(|_| s.modal_order))
+            .max()
+    }
+
     pub fn active_modal(&self) -> Option<(&str, &PluginModal)> {
         self.slots
             .iter()
@@ -787,6 +819,33 @@ impl WindowSession {
         if let Some(slot) = self.slots.get_mut(id) {
             slot.dismiss_modal();
         }
+    }
+
+    /// Submits a plugin modal form (`action: None` for the primary submit button,
+    /// `Some(action_id)` for a `PluginModal::secondary_actions` button) as a
+    /// user-initiated `HostEvent::ModalSubmit`.
+    pub fn submit_modal(
+        &self,
+        plugin: &str,
+        modal_id: &str,
+        values: BTreeMap<String, String>,
+        action: Option<String>,
+    ) -> PollReport {
+        if super::validation::identifier(modal_id).is_err()
+            || action
+                .as_deref()
+                .is_some_and(|a| super::validation::identifier(a).is_err())
+        {
+            return Self::sent(Some(plugin), Err(ErrorCode::InvalidArgument));
+        }
+        self.send_user_event(
+            plugin,
+            HostEvent::ModalSubmit {
+                id: modal_id.to_owned(),
+                values,
+                action,
+            },
+        )
     }
 
     /// One explicit host selection controls the active plugin theme. Disabled or failed

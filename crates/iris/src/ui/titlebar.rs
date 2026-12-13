@@ -1,4 +1,4 @@
-//! Platform-native windowed and frameless-overlay title bar: permanent immutable host
+//! Platform-native windowed and frameless-overlay title bar: shared host
 //! chrome across all [`WindowFrame`](iris_core::settings::WindowFrame) / [`DockStyle`](iris_core::settings::DockStyle)
 //! layouts and media kinds.
 //!
@@ -19,8 +19,9 @@ use super::kit::icon_px;
 use crate::ui::kit::IconSize;
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Entity, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, Rgba, Stateful, StatefulInteractiveElement, Styled,
-    Window, WindowControlArea, canvas, div, prelude::FluentBuilder, px, rgb,
+    MouseButton, MouseDownEvent, ParentElement, Rgba, Stateful, StatefulInteractiveElement,
+    StyleRefinement, Styled, Window, WindowControlArea, canvas, div, prelude::FluentBuilder, px,
+    rgb,
 };
 use iris_app::UpdaterState;
 use iris_core::locale::UiLocale;
@@ -31,13 +32,10 @@ use super::actions::{
     NewWindow, OpenCommandPalette, OpenFile, OpenFolder, OpenSettings, OpenStreamUrl,
     ToggleAlwaysOnTop, TogglePrivacyMode, ToggleWindowFrame,
 };
-use super::chrome::{AppMenuVerticalAnchor, compute_app_menu_placement};
+use super::controls::anchor_wrap;
 use super::kit::list_row::with_kb_focus_ring;
-use super::kit::modal::{menu_divider, menu_row};
-use super::kit::{
-    compact_icon_button, compact_icon_button_disabled, ellipsis_text, icon, icon_button,
-    icon_button_disabled, tip,
-};
+use super::kit::modal::{menu_divider, menu_panel, menu_row};
+use super::kit::{Button, ellipsis_text, icon, tip};
 use super::nav::ListCursor;
 use super::popover::presets::render_preset_icon;
 use super::state::{PopoverKind, SettingsTab};
@@ -126,72 +124,8 @@ fn macos_light_slot(window: &Window, titlebar_h: f32) -> NativeLightSlot {
 fn macos_lights_cluster_width(slot: NativeLightSlot) -> f32 {
     slot.center_x + slot.diameter / 2.0 + MACOS_LIGHTS_TRAILING_PAD
 }
-/// Width of each Windows compact caption cell (`Pin` in Minimal, `Minimize`, `Maximize/Restore`, `Close`).
+/// Width of each Windows compact caption cell (`Pin`, `Minimize`, `Maximize/Restore`, `Close`).
 const WIN_CAPTION_BTN_W: f32 = 40.;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RightToolKind {
-    Frameless,
-    Settings,
-    SidebarToggle,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MinimalControlsBackdrop {
-    /// Seamless transparent mount over an open matching-side docked sidebar.
-    SeamlessOverSidebar,
-    /// Subtle translucent floating corner backing over video / empty viewport (or when
-    /// a narrow matching sidebar cannot fully back the cluster).
-    FloatingOverlay,
-}
-
-/// Logical width of the macOS Minimal-mode top-left 4-control cluster
-/// (native traffic lights + fourth Pin light + trailing pad).
-pub(in crate::ui) fn macos_minimal_controls_width() -> f32 {
-    macos_lights_cluster_width(MACOS_FALLBACK_LIGHT_SLOT)
-}
-
-/// Logical width of the Windows Minimal-mode top-right 4-control caption strip
-/// (`Pin` + `Minimize` + `Maximize/Restore` + `Close`, uniform 40px cells).
-pub(in crate::ui) fn windows_minimal_controls_width() -> f32 {
-    WIN_CAPTION_BTN_W * 4.0
-}
-
-/// Resolves whether the Minimal-mode corner window-controls cluster blends seamlessly into
-/// an open matching-side docked sidebar or renders a translucent floating backdrop over video.
-fn resolve_minimal_controls_backdrop(
-    is_macos: bool,
-    directory_open: bool,
-    directory_side: Side,
-    sidebar_w: f32,
-) -> MinimalControlsBackdrop {
-    if is_macos {
-        if directory_open
-            && directory_side == Side::Left
-            && sidebar_w >= macos_minimal_controls_width()
-        {
-            MinimalControlsBackdrop::SeamlessOverSidebar
-        } else {
-            MinimalControlsBackdrop::FloatingOverlay
-        }
-    } else if directory_open
-        && directory_side == Side::Right
-        && sidebar_w >= windows_minimal_controls_width()
-    {
-        MinimalControlsBackdrop::SeamlessOverSidebar
-    } else {
-        MinimalControlsBackdrop::FloatingOverlay
-    }
-}
-
-// Pin always belongs to the platform's window controls, never to this toolbar.
-fn titlebar_right_tool_order(directory_side: Side) -> &'static [RightToolKind] {
-    use RightToolKind::{Frameless, Settings, SidebarToggle};
-    match directory_side {
-        Side::Left => &[Frameless, Settings],
-        Side::Right => &[Frameless, Settings, SidebarToggle],
-    }
-}
 
 pub(super) fn render_titlebar(
     model: &Entity<WindowShell>,
@@ -206,21 +140,80 @@ pub(super) fn render_titlebar(
     let win_w = f32::from(window.viewport_size().width);
     let dir_side = m.settings().directory_side;
 
-    let breadcrumb = render_title_breadcrumb(m, win_w, t, cx);
-    let has_breadcrumb = breadcrumb.is_some();
-    let show_version = !has_breadcrumb && win_w >= 640.;
-
-    let brand_version = render_brand_version(show_version, t, cx);
-    let mut sidebar_btn = Some(render_sidebar_button(model, m, modal_open, t).into_any_element());
-    let mut settings_btn = Some(render_settings_button(model, m, modal_open, t).into_any_element());
-    let mut frameless_btn =
-        Some(render_frameless_button(model, m, modal_open, t).into_any_element());
-    let update_pill = render_update_pill(model, m, modal_open, t);
-    let compact_preset = win_w / t.ui_scale.max(1.0) < 680.;
-    let preset_pill = render_preset_pill(model, m, modal_open, compact_preset, t);
-
+    let normal_width = win_w / t.ui_scale.max(1.);
+    let breadcrumb = render_title_breadcrumb(m, normal_width, t, cx);
+    let show_version = breadcrumb.is_none() && normal_width >= 640.;
     let hide_dividers = m.hide_shell_dividers();
-    let bar = div()
+    let compact = normal_width < 680.;
+    let mac = platform::IS_MACOS;
+    let title = div()
+        .id("drag")
+        .relative()
+        .flex_1()
+        .min_w(px(0.))
+        .h_full()
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .gap(px(if mac { 8. } else { 6. }))
+        .px(px(if mac { 8. } else { 6. }))
+        .when(mac, |d| {
+            d.on_mouse_down(
+                MouseButton::Left,
+                model_listener(model, |this, ev: &MouseDownEvent, window, _| {
+                    if ev.click_count >= 2 {
+                        this.active_mut().pending_win_drag_origin = None;
+                        platform::titlebar_double_click(window);
+                    } else {
+                        this.active_mut().pending_win_drag_origin = Some(ev.position);
+                    }
+                }),
+            )
+        })
+        .when(!mac, |d| {
+            d.child(
+                // Leave the native top resize edge above the Windows drag area.
+                div()
+                    .absolute()
+                    .inset_0()
+                    .top(if platform::is_window_maximized(window) {
+                        px(0.)
+                    } else {
+                        px(4.)
+                    })
+                    .window_control_area(WindowControlArea::Drag),
+            )
+        })
+        .child(render_brand_version(show_version, t, cx))
+        .when_some(breadcrumb, |d, bc| {
+            d.child(titlebar_divider(hide_dividers, t, 0.))
+                .child(bc)
+                .when(normal_width >= 900., |d| {
+                    d.children(m.playback().media_info().map(|info| {
+                        ellipsis_text(info)
+                            .max_w(px(win_w * 0.21))
+                            .font_family(ThemeFonts::of(cx).mono)
+                            .text_size(t.text_xs)
+                            .text_color(t.text_dim)
+                    }))
+                })
+        });
+
+    let sidebar = || render_sidebar_button(model, m, t);
+    let tools = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(if mac { 4. } else { 2. }))
+        .when(mac, |d| d.pr(px(10.)))
+        .children(render_update_pill(model, m, modal_open, compact, t))
+        .child(render_preset_pill(model, m, modal_open, compact, t))
+        .child(render_frameless_button(model, m, t))
+        .child(render_settings_button(model, m, t))
+        .when(dir_side == Side::Right, |d| d.child(sidebar()));
+
+    div()
+        .id("titlebar")
         .h(t.titlebar_h)
         .w_full()
         .flex_none()
@@ -232,162 +225,28 @@ pub(super) fn render_titlebar(
         } else {
             t.titlebar_bg
         })
-        .when(!hide_dividers, |d| d.border_b_1().border_color(t.line));
-
-    let right_tool_elements: Vec<AnyElement> = titlebar_right_tool_order(dir_side)
-        .iter()
-        .filter_map(|tool| match tool {
-            RightToolKind::Frameless => frameless_btn.take(),
-            RightToolKind::Settings => settings_btn.take(),
-            RightToolKind::SidebarToggle => sidebar_btn.take(),
-        })
-        .collect();
-
-    if platform::IS_MACOS {
-        let slot = macos_light_slot(window, f32::from(t.titlebar_h));
-        let right_tools = div()
-            .flex_shrink()
-            .min_w(px(0.))
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .pr(px(10.))
-            .children(update_pill)
-            .child(preset_pill)
-            .children(right_tool_elements);
-
-        bar.child(macos_window_controls(
-            model,
-            m,
-            slot,
-            pin_opacity,
-            window,
-            t,
-        ))
-        .children(sidebar_btn)
-        .child(
-            mac_drag_region(model)
-                .gap(px(8.))
-                .pl(px(8.))
-                .pr(px(8.))
-                .child(brand_version)
-                .when_some(breadcrumb, |d, bc| {
-                    d.child(titlebar_divider(hide_dividers, t, 0.)).child(bc)
-                })
-                .when(!has_breadcrumb, |d| d.child(div().flex_1())),
-        )
-        .child(right_tools)
-    } else {
-        let app_menu_btn = render_app_menu_button(model, m, modal_open, t);
-        let right_tools = div()
-            .flex_shrink()
-            .min_w(px(0.))
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .children(update_pill)
-            .child(preset_pill)
-            .children(right_tool_elements);
-        bar.child(
-            div()
-                .flex_none()
-                .h_full()
-                .flex()
-                .items_center()
-                .gap(px(2.))
-                .pl(px(4.))
-                .child(app_menu_btn)
-                .children(sidebar_btn),
-        )
-        .child(win_drag_region(
-            window,
-            brand_version,
-            breadcrumb,
-            has_breadcrumb,
-            hide_dividers,
-            t,
-        ))
-        .child(right_tools)
-        .child(titlebar_divider(hide_dividers, t, 2.))
-        .child(win_controls(model, m, window, false, true, t))
-    }
-}
-
-/// Renders frameless Minimal-mode (`TitlebarMode::Hidden`, windowed) corner window controls:
-/// - macOS (`IS_MACOS`): Always-on-Top `Pin` button at top-left right beside the 3 native
-///   `NSWindow` traffic lights (runtime geometry, vertically centered within `t.titlebar_h`), backed
-///   by a subtle floating corner surface over video and transparent over an open left sidebar.
-/// - Windows (`!IS_MACOS`): unified top-right 4-button caption strip (`Pin` + native
-///   `Min`/`Max`/`Close` via `WindowControlArea`, preserving Win11 Snap Layouts & 4px unmaximized
-///   `HTTOP` resize inset), backed by a subtle translucent `rounded_bl` surface over video and
-///   seamless over an open right sidebar.
-pub(super) fn render_minimal_window_controls(
-    model: &Entity<WindowShell>,
-    pin_opacity: f32,
-    window: &Window,
-    cx: &App,
-) -> impl IntoElement {
-    let m = model.read(cx);
-    let t = ThemeTokens::of(cx);
-    let modal_open = m.has_active_modal();
-    let blocking_overlay = m.has_blocking_overlay();
-    let hide_dividers = m.hide_shell_dividers();
-    let dir_open = m.docked_sidebar_open();
-    let dir_side = m.settings().directory_side;
-    let vw = f32::from(window.viewport_size().width);
-    let sidebar_w = m.effective_sidebar_width_for(vw, false);
-    let backdrop =
-        resolve_minimal_controls_backdrop(platform::IS_MACOS, dir_open, dir_side, sidebar_w);
-    let floating_backdrop = backdrop == MinimalControlsBackdrop::FloatingOverlay;
-    let corner_r = px(f32::from(t.radius_md).max(6.));
-
-    if platform::IS_MACOS {
-        let slot = macos_light_slot(window, f32::from(t.titlebar_h));
-        let pill = floating_backdrop && !m.show_minimal_top_bar();
-        macos_window_controls(model, m, slot, pin_opacity, window, t)
-            .absolute()
-            .top_0()
-            .left_0()
-            .when(pill, |d| {
-                d.occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                    .bg(t.overlay)
-                    .rounded_br(corner_r)
-                    .overflow_hidden()
-                    .when(!hide_dividers, |d| {
-                        d.border_b_1().border_r_1().border_color(t.line)
-                    })
-            })
-    } else {
-        div()
-            .id("minimal-win-controls")
-            .absolute()
-            .top_0()
-            .right_0()
-            .h(t.titlebar_h)
-            .flex()
-            .items_center()
-            .occlude()
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .when(floating_backdrop && !m.show_minimal_top_bar(), |d| {
-                d.bg(t.overlay)
-                    .rounded_bl(corner_r)
-                    .overflow_hidden()
-                    .when(!hide_dividers, |d| {
-                        d.border_b_1().border_l_1().border_color(t.line)
-                    })
-            })
-            .child(win_controls(
+        .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
+        .when(mac, |d| {
+            let slot = macos_light_slot(window, f32::from(t.titlebar_h));
+            d.child(macos_window_controls(
                 model,
                 m,
+                slot,
+                pin_opacity,
                 window,
-                modal_open,
-                !blocking_overlay,
                 t,
             ))
-    }
+        })
+        .when(!mac, |d| {
+            d.pl(px(4.)).child(render_app_menu_button(model, m, t))
+        })
+        .when(dir_side == Side::Left, |d| d.child(sidebar()))
+        .child(title)
+        .child(tools)
+        .when(!mac, |d| {
+            d.child(titlebar_divider(hide_dividers, t, 2.))
+                .child(win_controls(model, m, window, t))
+        })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -421,21 +280,12 @@ const APP_MENU_LAYOUT: &[Option<AppMenuAction>] = &[
 ];
 
 impl WindowShell {
-    pub(in crate::ui) fn toggle_app_menu(
-        &mut self,
-        from_sidebar: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let opening =
-            !(self.app_menu_visible() && self.overlays.is_app_menu_from_sidebar() == from_sidebar);
-        if opening {
-            self.overlays.open_app_menu(from_sidebar);
-            self.text_inputs.active_form_key = None;
-            self.focus.focus(window);
+    pub(in crate::ui) fn toggle_app_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.app_menu_visible() {
+            self.overlays.open_app_menu();
         } else {
             self.overlays.close_menus();
-            self.reconcile_hover_bottom_bars(window, cx);
+            self.reconcile_dock_hover(window, cx);
         }
         self.reconcile_input_focus(window, cx);
         self.wake_cursor(cx);
@@ -449,7 +299,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.overlays.close_app_menu();
-        self.reconcile_hover_bottom_bars(window, cx);
+        self.reconcile_dock_hover(window, cx);
         match action {
             AppMenuAction::NewWindow => {
                 self.new_window(&NewWindow, window, cx);
@@ -478,8 +328,6 @@ impl WindowShell {
             }
             AppMenuAction::Shortcuts => {
                 self.open_settings_tab(Some(SettingsTab::Shortcuts), Some(window), cx);
-                self.focus.focus(window);
-                self.reconcile_input_focus(window, cx);
                 self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
@@ -493,6 +341,7 @@ impl WindowShell {
                 cx.quit();
             }
         }
+        self.reconcile_input_focus(window, cx);
     }
 
     pub(in crate::ui) fn handle_app_menu_key(
@@ -508,10 +357,7 @@ impl WindowShell {
         let current_idx = self.overlays.app_menu.and_then(|menu| menu.index);
         match key {
             "escape" => {
-                self.overlays.close_app_menu();
-                self.reconcile_hover_bottom_bars(window, cx);
-                self.wake_cursor(cx);
-                self.notify_ui(cx);
+                self.toggle_app_menu(window, cx);
                 true
             }
             "up" | "down" => {
@@ -556,8 +402,6 @@ impl WindowShell {
     }
 }
 
-/// Renders the anchored Windows in-window App Menu popup dynamically next to whichever
-/// `☰` button opened it (top-left titlebar or sidebar fallback entry strip).
 pub(super) fn render_app_menu(
     model: &Entity<WindowShell>,
     window: &Window,
@@ -569,26 +413,8 @@ pub(super) fn render_app_menu(
     let vp = window.viewport_size();
     let vw = f32::from(vp.width);
     let menu_w = (264. * t.ui_scale).min((vw - 12.).max(180.));
-    let anchor = if m.overlays.is_app_menu_from_sidebar() {
-        m.chrome
-            .probes
-            .anchor_sidebar_app_menu
-            .get()
-            .or_else(|| m.chrome.probes.anchor_titlebar_app_menu.get())
-    } else {
-        m.chrome
-            .probes
-            .anchor_titlebar_app_menu
-            .get()
-            .or_else(|| m.chrome.probes.anchor_sidebar_app_menu.get())
-    };
-    let placement = compute_app_menu_placement(
-        anchor,
-        vp,
-        menu_w,
-        f32::from(t.titlebar_h),
-        m.windowed_titlebar_hidden(),
-    );
+    let top = f32::from(t.titlebar_h) + 2.;
+    let max_h = (f32::from(vp.height) - top - 8.).clamp(96., 420.);
     let focused_idx = m.overlays.app_menu.and_then(|menu| menu.index);
 
     let rows: Vec<AnyElement> = APP_MENU_LAYOUT
@@ -697,113 +523,27 @@ pub(super) fn render_app_menu(
         .on_mouse_down(
             MouseButton::Left,
             model_listener(model, |this, _, window, cx| {
-                this.overlays.close_app_menu();
-                this.reconcile_hover_bottom_bars(window, cx);
+                if this.app_menu_visible() {
+                    this.toggle_app_menu(window, cx);
+                }
                 cx.stop_propagation();
-                this.wake_cursor(cx);
-                this.notify_ui(cx);
             }),
         )
         .on_mouse_down(
             MouseButton::Right,
             model_listener(model, |this, _, window, cx| {
-                this.overlays.close_app_menu();
-                this.reconcile_hover_bottom_bars(window, cx);
+                if this.app_menu_visible() {
+                    this.toggle_app_menu(window, cx);
+                }
                 cx.stop_propagation();
-                this.wake_cursor(cx);
-                this.notify_ui(cx);
             }),
         )
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-        .child({
-            let panel = div()
-                .id("app-menu")
-                .absolute()
-                .left(px(placement.left))
-                .w(px(menu_w))
-                .max_h(px(placement.max_h))
-                .overflow_y_scroll()
-                .track_scroll(&m.overlays.menu_scroll)
-                .p(px(4.))
-                .flex()
-                .flex_col()
-                .rounded(t.radius_md)
-                .bg(t.panel)
-                .border_1()
-                .border_color(t.line_strong)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .children(rows);
-            match placement.vertical {
-                AppMenuVerticalAnchor::Top(top) => panel.top(px(top)),
-                AppMenuVerticalAnchor::Bottom(bottom) => panel.bottom(px(bottom)),
-            }
-        })
-}
-
-fn mac_drag_region(model: &Entity<WindowShell>) -> Stateful<Div> {
-    div()
-        .id("drag")
-        .flex_1()
-        .min_w(px(0.))
-        .h_full()
-        .flex()
-        .items_center()
-        .on_mouse_down(
-            MouseButton::Left,
-            model_listener(model, |this, ev: &MouseDownEvent, window, _| {
-                if ev.click_count >= 2 {
-                    this.active_mut().pending_win_drag_origin = None;
-                    platform::titlebar_double_click(window);
-                } else {
-                    // Use a small pointer-move threshold so fast double-click zoom isn't swallowed.
-                    this.active_mut().pending_win_drag_origin = Some(ev.position);
-                }
-            }),
-        )
-}
-
-fn win_drag_region(
-    window: &Window,
-    brand_version: Div,
-    breadcrumb: Option<AnyElement>,
-    has_breadcrumb: bool,
-    hide_dividers: bool,
-    t: ThemeTokens,
-) -> Div {
-    let maximized = platform::is_window_maximized(window);
-    div()
-        .relative()
-        .flex_1()
-        .min_w(px(0.))
-        .h_full()
-        .flex()
-        .items_center()
         .child(
-            // Leave top ~4px outside `WindowControlArea::Drag` when unmaximized so `HTTOP` resize works.
-            div()
-                .absolute()
-                .top(if maximized { px(0.) } else { px(4.) })
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .window_control_area(WindowControlArea::Drag),
-        )
-        .child(
-            div()
-                .relative()
-                .flex_1()
-                .min_w(px(0.))
-                .h_full()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .px(px(6.))
-                .child(brand_version)
-                .when_some(breadcrumb, |d, bc| {
-                    d.child(titlebar_divider(hide_dividers, t, 0.)).child(bc)
-                })
-                .when(!has_breadcrumb, |d| d.child(div().flex_1())),
+            menu_panel("app-menu", menu_w, max_h, &m.overlays.menu_scroll, t)
+                .left(px(6.))
+                .top(px(top))
+                .children(rows),
         )
 }
 
@@ -854,228 +594,126 @@ fn render_brand_version(show_version: bool, t: ThemeTokens, cx: &App) -> Div {
         })
 }
 
+fn title_button(
+    id: &'static str,
+    glyph: Icon,
+    active: bool,
+    m: &WindowShell,
+    t: ThemeTokens,
+    tooltip: impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static,
+) -> Button {
+    // Invalidate the visible tooltip when a modal replaces the action hint.
+    let disabled = m.has_active_modal();
+    let id = (id, usize::from(disabled));
+    let button = if platform::IS_MACOS {
+        Button::icon(id, glyph, t)
+    } else {
+        Button::compact_icon(id, glyph, t)
+    };
+    button
+        .selected(active)
+        .stop_mouse_down(MouseButton::Left)
+        .stop_mouse_down(MouseButton::Right)
+        .disabled_with_tip(
+            disabled,
+            m.ui_locale()
+                .pick("请先关闭当前对话框", "Close the current dialog first"),
+            tooltip,
+        )
+}
+
 fn render_app_menu_button(
     model: &Entity<WindowShell>,
     m: &WindowShell,
-    modal_open: bool,
     t: ThemeTokens,
 ) -> impl IntoElement {
-    let loc = m.ui_locale();
-    let open = m.app_menu_visible() && !m.overlays.is_app_menu_from_sidebar();
-    let menu_slot = m.chrome.probes.anchor_titlebar_app_menu.clone();
-    let btn = if modal_open {
-        compact_icon_button_disabled("tb-app-menu", Icon::Menu, false, false, t)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-    } else {
-        compact_icon_button(
-            ("tb-app-menu", usize::from(open)),
-            Icon::Menu,
-            open,
-            false,
-            t,
-        )
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .tooltip(tip(loc.pick("应用菜单", "App Menu"), None))
-        .on_click(model_listener(model, |this, _, w, cx| {
-            this.toggle_app_menu(false, w, cx);
-        }))
-    };
-    div().relative().flex_none().child(btn).child(
-        canvas(move |b, _, _| menu_slot.set(Some(b)), |_, _, _, _| {})
-            .absolute()
-            .inset_0()
-            .size_full(),
+    let btn = title_button(
+        "tb-app-menu",
+        Icon::Menu,
+        m.app_menu_visible(),
+        m,
+        t,
+        tip(m.ui_locale().pick("应用菜单", "App Menu"), None),
     )
+    .on_click(model_listener(model, |this, _, w, cx| {
+        if !this.has_active_modal() {
+            this.toggle_app_menu(w, cx);
+        }
+    }));
+    anchor_wrap(m.chrome.probes.anchor_titlebar_app_menu.clone(), btn)
 }
 
 fn render_sidebar_button(
     model: &Entity<WindowShell>,
     m: &WindowShell,
-    modal_open: bool,
     t: ThemeTokens,
 ) -> impl IntoElement {
     let loc = m.ui_locale();
-    let dir_open = m.sidebar_is_visible();
-    let left_side = m.settings().directory_side == Side::Left;
-    let sidebar_slot = m.chrome.probes.anchor_sidebar_toggle.clone();
-    let glyph = if left_side {
+    let open = m.sidebar_is_visible();
+    let glyph = if m.settings().directory_side == Side::Left {
         Icon::PanelLeft
     } else {
         Icon::PanelRight
     };
-    let dir_id = (
-        "tb-dir",
-        usize::from(dir_open) * 2 + usize::from(!left_side),
-    );
-    let btn = if modal_open {
-        let disabled = if platform::IS_MACOS {
-            icon_button_disabled(dir_id, glyph, dir_open, t)
-        } else {
-            compact_icon_button_disabled(dir_id, glyph, dir_open, false, t)
-        };
-        disabled.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    let (id, label) = if open {
+        ("tb-dir-hide", loc.pick("收起侧栏", "Hide Sidebar"))
     } else {
-        let interactive = if platform::IS_MACOS {
-            icon_button(dir_id, glyph, dir_open, t)
-        } else {
-            compact_icon_button(dir_id, glyph, dir_open, false, t)
-        };
-        interactive
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .tooltip(tip(
-                if dir_open {
-                    loc.pick("收起侧栏", "Hide Sidebar")
-                } else {
-                    loc.pick("展开侧栏", "Show Sidebar")
-                },
-                m.key_hint("toggle_directory"),
-            ))
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.toggle_directory_with_kb(false, w, cx);
-            }))
+        ("tb-dir-show", loc.pick("展开侧栏", "Show Sidebar"))
     };
-    div().relative().flex_none().child(btn).child(
-        canvas(move |b, _, _| sidebar_slot.set(Some(b)), |_, _, _, _| {})
-            .absolute()
-            .inset_0()
-            .size_full(),
-    )
+    let btn = title_button(id, glyph, open, m, t, m.act_tip(label, "toggle_directory")).on_click(
+        model_listener(model, |this, _, w, cx| {
+            this.toggle_directory_with_kb(false, w, cx);
+        }),
+    );
+    anchor_wrap(m.chrome.probes.anchor_sidebar_toggle.clone(), btn)
 }
 
 fn render_settings_button(
     model: &Entity<WindowShell>,
     m: &WindowShell,
-    modal_open: bool,
     t: ThemeTokens,
 ) -> impl IntoElement {
-    let loc = m.ui_locale();
-    let settings_slot = m.chrome.probes.anchor_settings.clone();
-    let settings_open = m.overlays.settings_open;
-    let settings_id = ("tb-settings", usize::from(settings_open));
-    let btn = if modal_open {
-        let disabled = if platform::IS_MACOS {
-            icon_button_disabled(settings_id, Icon::Settings, settings_open, t)
-        } else {
-            compact_icon_button_disabled(settings_id, Icon::Settings, settings_open, false, t)
-        };
-        disabled.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-    } else {
-        let interactive = if platform::IS_MACOS {
-            icon_button(settings_id, Icon::Settings, settings_open, t)
-        } else {
-            compact_icon_button(settings_id, Icon::Settings, settings_open, false, t)
-        };
-        interactive
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .tooltip(tip(
-                loc.pick("设置", "Settings"),
-                m.key_hint("open_settings"),
-            ))
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.open_settings(&OpenSettings, w, cx);
-            }))
-    };
-    div().relative().flex_none().child(btn).child(
-        canvas(move |b, _, _| settings_slot.set(Some(b)), |_, _, _, _| {})
-            .absolute()
-            .inset_0()
-            .size_full(),
+    let btn = title_button(
+        "tb-settings",
+        Icon::Settings,
+        m.overlays.settings_open,
+        m,
+        t,
+        m.act_tip(m.ui_locale().pick("设置", "Settings"), "open_settings"),
     )
+    .on_click(model_listener(model, |this, _, w, cx| {
+        if !this.has_active_modal() {
+            this.open_settings(&OpenSettings, w, cx);
+        }
+    }));
+    anchor_wrap(m.chrome.probes.anchor_settings.clone(), btn)
 }
 
-pub(in crate::ui) fn render_minimal_top_bar(
+fn render_frameless_button(
     model: &Entity<WindowShell>,
-    window: &Window,
-    cx: &App,
+    m: &WindowShell,
+    t: ThemeTokens,
 ) -> impl IntoElement {
-    let m = model.read(cx);
-    let t = ThemeTokens::of(cx);
-    let win_w = f32::from(window.viewport_size().width);
-    let controls_over_bar = resolve_minimal_controls_backdrop(
-        platform::IS_MACOS,
-        m.docked_sidebar_open(),
-        m.settings().directory_side,
-        m.effective_sidebar_width_for(win_w, false),
-    ) == MinimalControlsBackdrop::FloatingOverlay;
-    let left_pad = if platform::IS_MACOS && controls_over_bar {
-        macos_lights_cluster_width(macos_light_slot(window, f32::from(t.titlebar_h)))
-    } else {
-        12.
-    };
-    let right_pad = if !platform::IS_MACOS && controls_over_bar {
-        windows_minimal_controls_width() + 8.
-    } else {
-        12.
-    };
-    div()
-        .id("minimal-top-bar")
-        .absolute()
-        .top_0()
-        .left_0()
-        .right_0()
-        .h(t.titlebar_h)
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .pl(px(left_pad))
-        .pr(px(right_pad))
-        .bg(if t.dock_bg.a < 0.99 {
-            t.dock_bg
+    let active = m.settings().window_frame == WindowFrame::Frameless;
+    let label = chrome::frame_toggle_label(m.ui_locale(), active);
+    let btn = title_button(
+        if active {
+            "win-framed"
         } else {
-            t.overlay
-        })
-        .border_b_1()
-        .border_color(if m.hide_shell_dividers() {
-            t.line
-        } else {
-            t.line_strong
-        })
-        .occlude()
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-        .when(platform::IS_MACOS, |d| {
-            d.on_mouse_down(
-                MouseButton::Left,
-                model_listener(model, |this, ev: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    if this.has_blocking_overlay() {
-                        return;
-                    }
-                    if ev.click_count >= 2 {
-                        this.active_mut().pending_win_drag_origin = None;
-                        platform::titlebar_double_click(window);
-                    } else {
-                        this.active_mut().pending_win_drag_origin = Some(ev.position);
-                    }
-                }),
-            )
-        })
-        .when(!platform::IS_MACOS, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .top(if platform::is_window_maximized(window) {
-                        px(0.)
-                    } else {
-                        px(4.)
-                    })
-                    .left_0()
-                    .right(px(if controls_over_bar { right_pad } else { 0. }))
-                    .bottom_0()
-                    .when(!m.has_blocking_overlay(), |d| {
-                        d.window_control_area(WindowControlArea::Drag)
-                    }),
-            )
-        })
-        .children(render_title_breadcrumb(m, win_w, t, cx))
-        .child(
-            div()
-                .flex_none()
-                .whitespace_nowrap()
-                .font_family(ThemeFonts::of(cx).mono)
-                .text_size(t.text_xs)
-                .text_color(t.text_dim)
-                .children(m.playback().media_info()),
-        )
+            "win-frameless"
+        },
+        Icon::Frameless,
+        active,
+        m,
+        t,
+        m.act_tip(label, "toggle_window_frame"),
+    )
+    .on_click(model_listener(model, |this, _, w, cx| {
+        if !this.has_active_modal() {
+            this.toggle_window_frame_action(&ToggleWindowFrame, w, cx);
+        }
+    }));
+    anchor_wrap(m.chrome.probes.anchor_frame_toggle.clone(), btn)
 }
 
 /// Disc colors measured from both native traffic light styles on macOS 27.
@@ -1161,6 +799,38 @@ fn macos_window_controls(
     ))))
 }
 
+fn bind_pin(model: &Entity<WindowShell>, m: &WindowShell, button: Button) -> AnyElement {
+    let loc = m.ui_locale();
+    let blocked = |shell: &WindowShell| {
+        if platform::IS_MACOS {
+            shell.has_blocking_overlay()
+        } else {
+            shell.has_active_modal()
+        }
+    };
+    let label = if m.settings().always_on_top {
+        loc.pick("取消窗口置顶", "Disable Always on Top")
+    } else {
+        loc.pick("窗口置顶", "Always on Top")
+    };
+    button
+        .stop_mouse_down(MouseButton::Left)
+        .stop_mouse_down(MouseButton::Right)
+        .disabled_with_tip(
+            blocked(m),
+            loc.pick(
+                "请先关闭当前菜单或对话框",
+                "Close the current menu or dialog first",
+            ),
+            tip(label, m.key_hint("toggle_always_on_top")),
+        )
+        .on_click(model_listener(model, move |this, _, w, cx| {
+            if !blocked(this) {
+                this.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
+            }
+        }))
+}
+
 fn render_pin_light(
     model: &Entity<WindowShell>,
     m: &WindowShell,
@@ -1168,7 +838,7 @@ fn render_pin_light(
     pin_opacity: f32,
     window: &Window,
     t: ThemeTokens,
-) -> Stateful<Div> {
+) -> AnyElement {
     let d = slot.diameter;
     let pinned = m.settings().always_on_top;
     // Native lights regain their color while the group is hovered.
@@ -1199,9 +869,8 @@ fn render_pin_light(
             gpui::linear_color_stop(to, start + 0.5),
         )
     };
-    let loc = m.ui_locale();
-    div()
-        .id(("mac-pin-light", usize::from(pinned)))
+    // Do not occlude: the parent group still owns the native hover fade.
+    let light = Button::surface(("mac-pin-light", usize::from(pinned)), None, None, t)
         .absolute()
         .right_0()
         .top_0()
@@ -1209,22 +878,6 @@ fn render_pin_light(
         .flex()
         .items_center()
         .justify_center()
-        // Do not occlude: blocking hit tests here prevents the parent group's hover state.
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .when(!m.has_blocking_overlay(), |d| {
-            d.tooltip(tip(
-                if pinned {
-                    loc.pick("取消窗口置顶", "Disable Always on Top")
-                } else {
-                    loc.pick("窗口置顶", "Always on Top")
-                },
-                m.key_hint("toggle_always_on_top"),
-            ))
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
-            }))
-        })
         .map(|el| match shade.rim_angle {
             Some(angle) => el
                 .child(disc(0., fill))
@@ -1241,73 +894,8 @@ fn render_pin_light(
             } else {
                 pin_opacity
             }),
-        )
-}
-
-fn render_frameless_button(
-    model: &Entity<WindowShell>,
-    m: &WindowShell,
-    modal_open: bool,
-    t: ThemeTokens,
-) -> Stateful<Div> {
-    const GROUP: &str = "win-frameless";
-    let loc = m.ui_locale();
-    let frameless = m.settings().window_frame == WindowFrame::Frameless;
-    let hint = m.key_hint("toggle_window_frame");
-    let tip_label = if frameless {
-        loc.pick("恢复标准窗口", "Standard Window")
-    } else {
-        loc.pick("无边框窗口", "Frameless Window")
-    };
-    let interactive = !modal_open;
-    let btn_h = if platform::IS_MACOS {
-        t.control_h_md
-    } else {
-        t.control_h_sm
-    };
-    div()
-        .id((GROUP, usize::from(frameless)))
-        .group(GROUP)
-        .h(btn_h)
-        .min_w(btn_h)
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(t.radius_sm)
-        .when(frameless, |d| {
-            d.bg(t.selected).border_1().border_color(t.accent)
-        })
-        .when(interactive, |d| d.tooltip(tip(tip_label, hint)))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .when(modal_open, |d| d.opacity(0.45))
-        .when(!interactive, |d| d.cursor_default())
-        .when(interactive, |d| {
-            d.cursor_pointer()
-                .hover(move |s| {
-                    if frameless {
-                        s.bg(t.hover).border_color(t.accent)
-                    } else {
-                        s.bg(t.hover)
-                    }
-                })
-                .active(move |s| s.bg(t.selected))
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.toggle_window_frame_action(&ToggleWindowFrame, w, cx);
-                }))
-        })
-        .child(
-            icon(
-                Icon::Frameless,
-                IconSize::Sm,
-                if frameless { t.accent } else { t.text_dim },
-                t,
-            )
-            .when(interactive, |ic| {
-                ic.group_hover(GROUP, move |s| s.text_color(t.text))
-            }),
-        )
+        );
+    bind_pin(model, m, light)
 }
 
 fn render_title_breadcrumb(
@@ -1362,15 +950,6 @@ fn render_title_breadcrumb(
     )
 }
 
-fn render_update_pill(
-    model: &Entity<WindowShell>,
-    m: &WindowShell,
-    modal_open: bool,
-    t: ThemeTokens,
-) -> Option<AnyElement> {
-    render_update_pill_for(model, m, modal_open, t, "win", 168.)
-}
-
 fn render_preset_pill(
     model: &Entity<WindowShell>,
     m: &WindowShell,
@@ -1418,68 +997,76 @@ fn render_preset_pill(
     let tooltip_text = p_str::pill_tooltip(loc, &label, modified);
     let cycle_hint = m.key_hint("cycle_preset");
     let slot = m.chrome.probes.anchor_presets.clone();
-    let interactive = !modal_open;
-
     let scale = t.ui_scale.max(1.0);
-    let pill =
+    let pill = Button::surface(
+        "win-preset-pill",
+        Some(
+            StyleRefinement::default()
+                .bg(t.hover)
+                .border_color(t.accent),
+        ),
+        Some(StyleRefinement::default().bg(t.selected)),
+        t,
+    )
+    .selected(open)
+    .flex_shrink()
+    .min_w(px(0.))
+    .max_w(px(if compact {
+        (52. * scale).round()
+    } else {
+        (148. * scale).round()
+    }))
+    .h(px(
+        (f32::from(t.control_h_sm) - 2.).max(if platform::IS_MACOS { 22. } else { 20. })
+    ))
+    .px(px(if compact { 6. } else { 7. }))
+    .flex()
+    .items_center()
+    .gap(px(5.))
+    .rounded(t.radius_md)
+    .border_1()
+    .border_color(if open {
+        t.accent
+    } else if non_default || modified {
+        t.line_strong
+    } else {
+        t.line
+    })
+    .bg(t.panel)
+    .stop_mouse_down(MouseButton::Left)
+    .stop_mouse_down(MouseButton::Right)
+    .disabled_with_tip(
+        modal_open,
+        loc.pick("请先关闭当前对话框", "Close the current dialog first"),
+        tip(tooltip_text, cycle_hint),
+    )
+    .child(icon_el)
+    .when(!compact, |d| {
+        d.child(
+            ellipsis_text(label)
+                .text_size(t.text_sm)
+                .text_color(if open || non_default {
+                    t.text
+                } else {
+                    t.text_muted
+                }),
+        )
+    })
+    .when(modified, |d| {
+        d.child(div().size(px(5.)).flex_none().rounded_full().bg(t.accent))
+    })
+    .child(
         div()
-            .id(("win-preset-pill", usize::from(open)))
-            .flex_shrink()
-            .min_w(px(0.))
-            .max_w(px(if compact {
-                (52. * scale).round()
-            } else {
-                (148. * scale).round()
-            }))
-            .h(px(
-                (f32::from(t.control_h_sm) - 2.).max(if platform::IS_MACOS { 22. } else { 20. })
-            ))
-            .px(px(if compact { 6. } else { 7. }))
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .rounded(t.radius_md)
-            .border_1()
-            .border_color(if open {
-                t.accent
-            } else if non_default || modified {
-                t.line_strong
-            } else {
-                t.line
-            })
-            .bg(if open { t.selected } else { t.panel })
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .when(modal_open, |d| d.opacity(0.45).cursor_default())
-            .when(interactive, |d| {
-                d.cursor_pointer()
-                    .tooltip(tip(tooltip_text, cycle_hint))
-                    .hover(move |s| s.bg(t.hover).border_color(t.accent))
-                    .active(move |s| s.bg(t.selected))
-                    .on_click(model_listener(model, |this, _, w, cx| {
-                        this.toggle_popover(PopoverKind::Presets, w, cx);
-                    }))
-            })
-            .child(icon_el)
-            .when(!compact, |d| {
-                d.child(ellipsis_text(label).text_size(t.text_sm).text_color(
-                    if open || non_default {
-                        t.text
-                    } else {
-                        t.text_muted
-                    },
-                ))
-            })
-            .when(modified, |d| {
-                d.child(div().size(px(5.)).flex_none().rounded_full().bg(t.accent))
-            })
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(t.text_xs)
-                    .text_color(if open { t.accent } else { t.text_faint })
-                    .child("▾"),
-            );
+            .flex_none()
+            .text_size(t.text_xs)
+            .text_color(if open { t.accent } else { t.text_faint })
+            .child("▾"),
+    )
+    .on_click(model_listener(model, |this, _, w, cx| {
+        if !this.has_active_modal() {
+            this.toggle_popover(PopoverKind::Presets, w, cx);
+        }
+    }));
 
     div()
         .relative()
@@ -1495,13 +1082,12 @@ fn render_preset_pill(
         .into_any_element()
 }
 
-pub(in crate::ui) fn render_update_pill_for(
+fn render_update_pill(
     model: &Entity<WindowShell>,
     m: &WindowShell,
     modal_open: bool,
+    compact: bool,
     t: ThemeTokens,
-    id_prefix: &'static str,
-    max_w: f32,
 ) -> Option<AnyElement> {
     let state = m.app.updater_state();
     let loc = m.ui_locale();
@@ -1624,46 +1210,57 @@ pub(in crate::ui) fn render_update_pill_for(
         _ => return None,
     };
 
-    let elem_id = gpui::SharedString::from(format!("{id_prefix}-{id}"));
     Some(
-        div()
-            .id(elem_id)
-            .flex_shrink()
-            .min_w(px(0.))
-            .max_w(px(max_w))
-            .h(px(
-                (f32::from(t.control_h_sm) - 2.).max(if platform::IS_MACOS { 22. } else { 20. })
-            ))
-            .px(px(7.))
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .rounded(t.radius_md)
-            .border_1()
-            .border_color(if highlight { t.accent } else { t.line_strong })
-            .bg(if highlight { t.selected } else { t.panel })
-            .tooltip(tip(tooltip_text, None))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .when(modal_open, |d| d.opacity(0.45).cursor_default())
-            .when(!modal_open, |d| {
-                d.cursor_pointer()
-                    .hover(|s| s.bg(t.hover).border_color(t.accent))
-                    .on_click(model_listener(model, move |this, _, _, cx| {
-                        this.overlays.close_app_menu();
-                        match action {
-                            PillAction::Restart => this.apply_ready_update_and_restart(cx),
-                            PillAction::Download => this.trigger_update_download(cx),
-                            PillAction::OpenSettings => this.open_update_settings(cx),
-                        }
-                    }))
-            })
-            .child(icon(glyph, IconSize::Sm, t.accent, t))
-            .child(
+        Button::surface(
+            id,
+            Some(
+                StyleRefinement::default()
+                    .bg(t.hover)
+                    .border_color(t.accent),
+            ),
+            None,
+            t,
+        )
+        .selected(highlight)
+        .flex_shrink()
+        .min_w(px(0.))
+        .max_w(px(if compact { 40. } else { 168. }))
+        .h(px(
+            (f32::from(t.control_h_sm) - 2.).max(if platform::IS_MACOS { 22. } else { 20. })
+        ))
+        .px(px(7.))
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .rounded(t.radius_md)
+        .border_1()
+        .border_color(if highlight { t.accent } else { t.line_strong })
+        .bg(t.panel)
+        .stop_mouse_down(MouseButton::Left)
+        .disabled_with_tip(
+            modal_open,
+            loc.pick("请先关闭当前对话框", "Close the current dialog first"),
+            tip(tooltip_text, None),
+        )
+        .child(icon(glyph, IconSize::Sm, t.accent, t))
+        .when(!compact, |d| {
+            d.child(
                 ellipsis_text(label)
                     .text_size(t.text_sm)
                     .text_color(if highlight { t.text } else { t.text_muted }),
             )
-            .into_any_element(),
+        })
+        .on_click(model_listener(model, move |this, _, _, cx| {
+            if this.has_active_modal() {
+                return;
+            }
+            this.overlays.close_app_menu();
+            match action {
+                PillAction::Restart => this.apply_ready_update_and_restart(cx),
+                PillAction::Download => this.trigger_update_download(cx),
+                PillAction::OpenSettings => this.open_update_settings(cx),
+            }
+        })),
     )
 }
 
@@ -1674,19 +1271,17 @@ struct WinCaptionStyle {
     hover_bg: Rgba,
     active_bg: Rgba,
     maximized: bool,
-    dimmed: bool,
-    interactive: bool,
 }
 
 fn win_caption_btn(
     id: impl Into<ElementId>,
     group: &'static str,
-    area: Option<WindowControlArea>,
+    area: WindowControlArea,
     glyph: Icon,
     style: WinCaptionStyle,
     tooltip_label: Option<&'static str>,
 ) -> Stateful<Div> {
-    // With an `area`, do NOT call `stop_propagation()` or attach `on_click`: GPUI's Win32 NC
+    // Do NOT call `stop_propagation()` or attach `on_click`: GPUI's Win32 NC
     // handlers dispatch SW_MINIMIZE, SW_MAXIMIZE/SW_NORMAL, Win11 Snap Layouts, and WM_CLOSE natively.
     // Inset the `WindowControlArea` top by 4px when unmaximized so Win32 `HTTOP`/`HTTOPRIGHT`
     // top-edge resize works over the caption strip while keeping maximized `(max_x, 0)` flush.
@@ -1700,28 +1295,21 @@ fn win_caption_btn(
         .flex()
         .items_center()
         .justify_center()
-        .when(style.dimmed, |d| d.opacity(0.45))
-        .when(!style.interactive, |d| d.cursor_default())
-        .when(style.interactive, |d| {
-            d.hover(move |s| s.bg(style.hover_bg))
-                .active(move |s| s.bg(style.active_bg))
-                .when_some(tooltip_label, |d, label| d.tooltip(tip(label, None)))
-                .when_some(area, |d, area| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .top(if style.maximized { px(0.) } else { px(4.) })
-                            .left_0()
-                            .right_0()
-                            .bottom_0()
-                            .window_control_area(area),
-                    )
-                })
-        })
+        .hover(move |s| s.bg(style.hover_bg))
+        .active(move |s| s.bg(style.active_bg))
+        .when_some(tooltip_label, |d, label| d.tooltip(tip(label, None)))
         .child(
-            icon_px(glyph, px(11.), style.rest_fg).when(style.interactive, |ic| {
-                ic.group_hover(group, move |s| s.text_color(style.hover_fg))
-            }),
+            div()
+                .absolute()
+                .top(if style.maximized { px(0.) } else { px(4.) })
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .window_control_area(area),
+        )
+        .child(
+            icon_px(glyph, px(11.), style.rest_fg)
+                .group_hover(group, move |s| s.text_color(style.hover_fg)),
         )
 }
 
@@ -1732,8 +1320,6 @@ fn win_controls(
     model: &Entity<WindowShell>,
     m: &WindowShell,
     window: &Window,
-    dimmed: bool,
-    interactive: bool,
     t: ThemeTokens,
 ) -> impl IntoElement {
     let loc = m.ui_locale();
@@ -1749,8 +1335,6 @@ fn win_controls(
         hover_bg: t.hover,
         active_bg: t.selected,
         maximized,
-        dimmed,
-        interactive,
     };
     let close_style = WinCaptionStyle {
         rest_fg,
@@ -1758,47 +1342,39 @@ fn win_controls(
         hover_bg: rgb(0xC42B1C),
         active_bg: rgb(0xB32719),
         maximized,
-        dimmed,
-        interactive,
     };
 
     let pinned = m.settings().always_on_top;
-    let modal_open = m.has_active_modal();
-    let pin_style = WinCaptionStyle {
-        dimmed: modal_open,
-        interactive: interactive && !modal_open,
-        ..neutral
-    };
-    // No `WindowControlArea`: `WM_NCHITTEST` then still yields `HTTOP` on the unmaximized
-    // top 4px resize edge, and GPUI handles clicks below it.
-    let pin_btn = win_caption_btn(
-        ("win-pin", usize::from(pinned)),
-        "win-pin",
-        None,
-        if pinned { Icon::PinFill } else { Icon::Pin },
-        pin_style,
-        None,
-    )
-    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-    .when(pin_style.interactive, |d| {
-        d.tooltip(tip(
-            if pinned {
-                loc.pick("取消窗口置顶", "Disable Always on Top")
-            } else {
-                loc.pick("窗口置顶", "Always on Top")
-            },
-            m.key_hint("toggle_always_on_top"),
-        ))
-        .on_click(model_listener(model, |this, _, w, cx| {
-            this.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
-        }))
-    });
+    // No WindowControlArea: the unmaximized top 4 px remain a native resize edge.
+    let pin_btn = bind_pin(
+        model,
+        m,
+        Button::surface(
+            ("win-pin", usize::from(pinned)),
+            Some(StyleRefinement::default().bg(neutral.hover_bg)),
+            Some(StyleRefinement::default().bg(neutral.active_bg)),
+            t,
+        )
+        .w(px(WIN_CAPTION_BTN_W))
+        .h_full()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            icon_px(
+                if pinned { Icon::PinFill } else { Icon::Pin },
+                px(11.),
+                rest_fg,
+            )
+            .group_hover("ghost", |s| s.text_color(neutral.hover_fg)),
+        ),
+    );
 
     let min_btn = win_caption_btn(
         "win-min",
         "win-min",
-        Some(WindowControlArea::Min),
+        WindowControlArea::Min,
         Icon::Minimize,
         neutral,
         Some(loc.pick("最小化", "Minimize")),
@@ -1807,7 +1383,7 @@ fn win_controls(
     let max_btn = win_caption_btn(
         ("win-max", usize::from(maximized)),
         "win-max",
-        Some(WindowControlArea::Max),
+        WindowControlArea::Max,
         if maximized {
             Icon::Restore
         } else {
@@ -1820,7 +1396,7 @@ fn win_controls(
     let close_btn = win_caption_btn(
         "win-close",
         "win-close",
-        Some(WindowControlArea::Close),
+        WindowControlArea::Close,
         Icon::Close,
         close_style,
         Some(loc.pick("关闭", "Close")),
@@ -1839,14 +1415,6 @@ fn win_controls(
 
 #[cfg(test)]
 mod tests {
-    use iris_core::settings::Side;
-
-    use super::{
-        MinimalControlsBackdrop, RightToolKind, macos_minimal_controls_width,
-        resolve_minimal_controls_backdrop, titlebar_right_tool_order,
-        windows_minimal_controls_width,
-    };
-
     #[test]
     fn pin_rollover_is_contiguous_and_excludes_padding() {
         let hit = |x, y| super::light_hit(super::MACOS_FALLBACK_LIGHT_SLOT, x, y);
@@ -1875,71 +1443,5 @@ mod tests {
         assert_eq!(hover.opacity(mid), opacity);
         assert_eq!(hover.opacity(mid + Duration::from_millis(200)), 0.);
         assert!(hover.transition.is_none());
-    }
-
-    #[test]
-    fn sidebar_toggle_moves_to_right_tool_edge_when_directory_is_on_right() {
-        use RightToolKind::{Frameless, Settings, SidebarToggle};
-        assert_eq!(
-            titlebar_right_tool_order(Side::Left),
-            &[Frameless, Settings]
-        );
-        assert_eq!(
-            titlebar_right_tool_order(Side::Right),
-            &[Frameless, Settings, SidebarToggle]
-        );
-    }
-
-    #[test]
-    fn minimal_window_controls_backdrop_and_widths_match_macos_and_windows_geometry() {
-        // - macOS: center 88px + radius 7px + pad 12px = 107px
-        // - Windows: 4 * 40px flush caption strip (Pin + Min/Max/Close) = 160px
-        assert_eq!(macos_minimal_controls_width(), 107.0);
-        assert_eq!(windows_minimal_controls_width(), 160.0);
-        assert!(macos_minimal_controls_width() <= 160.0);
-        assert!(windows_minimal_controls_width() <= 160.0);
-
-        // macOS blends seamlessly only over an open left sidebar; floats over video when closed
-        // or when the sidebar is docked on the right.
-        assert_eq!(
-            resolve_minimal_controls_backdrop(true, true, Side::Left, 160.0),
-            MinimalControlsBackdrop::SeamlessOverSidebar
-        );
-        assert_eq!(
-            resolve_minimal_controls_backdrop(true, true, Side::Left, 280.0),
-            MinimalControlsBackdrop::SeamlessOverSidebar
-        );
-        assert_eq!(
-            resolve_minimal_controls_backdrop(true, true, Side::Right, 280.0),
-            MinimalControlsBackdrop::FloatingOverlay
-        );
-        assert_eq!(
-            resolve_minimal_controls_backdrop(true, false, Side::Left, 280.0),
-            MinimalControlsBackdrop::FloatingOverlay
-        );
-
-        // Windows blends seamlessly over an open right sidebar wide enough to back all 4 cells
-        // (including minimum 160px width), falls back to a floating backing if narrower,
-        // and floats over video when closed or when the sidebar is docked on the left.
-        assert_eq!(
-            resolve_minimal_controls_backdrop(false, true, Side::Right, 220.0),
-            MinimalControlsBackdrop::SeamlessOverSidebar
-        );
-        assert_eq!(
-            resolve_minimal_controls_backdrop(false, true, Side::Right, 160.0),
-            MinimalControlsBackdrop::SeamlessOverSidebar
-        );
-        assert_eq!(
-            resolve_minimal_controls_backdrop(false, true, Side::Right, 159.0),
-            MinimalControlsBackdrop::FloatingOverlay
-        );
-        assert_eq!(
-            resolve_minimal_controls_backdrop(false, true, Side::Left, 280.0),
-            MinimalControlsBackdrop::FloatingOverlay
-        );
-        assert_eq!(
-            resolve_minimal_controls_backdrop(false, false, Side::Right, 280.0),
-            MinimalControlsBackdrop::FloatingOverlay
-        );
     }
 }

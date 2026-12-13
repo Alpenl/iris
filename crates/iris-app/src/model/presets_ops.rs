@@ -469,11 +469,13 @@ impl<S: SessionPort> AppModel<S> {
         self.plugins.list().iter().any(|p| {
             p.id == src_pid
                 && (((p.enabled || wanted_enabled)
-                    && matches!(p.status, PluginStatus::Dormant | PluginStatus::Loading))
+                    && matches!(
+                        p.status,
+                        PluginStatus::Dormant | PluginStatus::Loading | PluginStatus::Stopping
+                    ))
                     || (wanted_enabled && p.status == PluginStatus::Disabled)
                     || ((p.enabled || wanted_enabled)
                         && p.status == PluginStatus::Ready
-                        && p.binding.as_ref().is_some_and(|b| b.is_live())
                         && !self.plugins.is_synced(src_pid)))
         })
     }
@@ -492,6 +494,17 @@ impl<S: SessionPort> AppModel<S> {
         if !self.plugins.window().is_connected() {
             return None;
         }
+        // A local disable changes preferences before the host publishes its
+        // new catalog. A pending uninstall revokes the same binding but leaves
+        // the preference intact until the host confirms removal.
+        let wanted_enabled = |id: &str| {
+            !self
+                .workbench
+                .settings
+                .disabled_plugins
+                .iter()
+                .any(|d| d == id)
+        };
         // 0. Deferred `open_source` from a cold-startup custom preset awaiting plugin discovery.
         if let Some((src_pid, src_id)) = self.workbench.pending_startup_open_source.clone() {
             let source_ready = self
@@ -499,14 +512,8 @@ impl<S: SessionPort> AppModel<S> {
                 .media_sources()
                 .iter()
                 .any(|(pid, _, s)| *pid == src_pid && s.id == src_id);
-            let wanted_enabled = !self
-                .workbench
-                .settings
-                .disabled_plugins
-                .iter()
-                .any(|d| d == &src_pid);
-            let still_loading =
-                !source_ready && self.is_plugin_source_still_loading(&src_pid, wanted_enabled);
+            let still_loading = !source_ready
+                && self.is_plugin_source_still_loading(&src_pid, wanted_enabled(&src_pid));
             if source_ready {
                 self.workbench.pending_startup_open_source = None;
                 let prev_mode = self.catalog.sidebar_mode();
@@ -532,26 +539,25 @@ impl<S: SessionPort> AppModel<S> {
         }
         // 1. Deferred startup plugin preset awaiting plugin catalog/ready state.
         if let Some(wanted) = self.workbench.pending_startup_preset.clone() {
-            if let Some(preset) = self.find_preset(&wanted) {
-                let initial_layout = self.capture_current_layout_snap(window_size);
-                let step = self
-                    .workbench
-                    .apply_resolved_startup_preset(&preset, initial_layout);
-                return Some(self.finish_preset_switch_step(
-                    &wanted,
-                    preset.name,
-                    step,
-                    false,
-                    now,
-                ));
-            }
-            if let Some(owner_pid) = parse_plugin_preset_id(&wanted) {
+            if let Some(owner_pid) = parse_plugin_preset_id(&wanted)
+                && wanted_enabled(owner_pid)
+            {
+                if let Some(preset) = self.find_preset(&wanted) {
+                    let initial_layout = self.capture_current_layout_snap(window_size);
+                    let step = self
+                        .workbench
+                        .apply_resolved_startup_preset(&preset, initial_layout);
+                    return Some(self.finish_preset_switch_step(
+                        &wanted,
+                        preset.name,
+                        step,
+                        false,
+                        now,
+                    ));
+                }
                 if self.plugins.is_plugin_attaching_or_loading(owner_pid) {
                     return None;
                 }
-                // Plugin is missing, disabled, failed, or synced without declaring `wanted`.
-                self.workbench.pending_startup_preset = None;
-                return self.switch_preset("default", window_size, now);
             }
             self.workbench.pending_startup_preset = None;
             return self.switch_preset("default", window_size, now);
@@ -560,8 +566,9 @@ impl<S: SessionPort> AppModel<S> {
         // 2. Live active plugin preset disappeared (plugin disabled/uninstalled/removed via SetPresets).
         let active_id = self.workbench.settings.active_preset.clone();
         if let Some(owner_pid) = parse_plugin_preset_id(&active_id)
-            && self.find_preset(&active_id).is_none()
-            && !self.plugins.is_plugin_attaching_or_loading(owner_pid)
+            && (!wanted_enabled(owner_pid)
+                || (self.find_preset(&active_id).is_none()
+                    && !self.plugins.is_plugin_attaching_or_loading(owner_pid)))
         {
             return self.switch_preset("default", window_size, now);
         }

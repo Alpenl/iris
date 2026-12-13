@@ -10,15 +10,15 @@ use std::{
     },
 };
 
-struct Server {
-    origin: String,
+pub(super) struct Server {
+    pub(super) origin: String,
     stop: Arc<AtomicBool>,
     seen: Arc<Mutex<Vec<String>>>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Server {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
@@ -128,8 +128,14 @@ fn serve(mut stream: TcpStream, seen: &Mutex<Vec<String>>) {
 
 fn check_errors(notices: &[Notice]) {
     for notice in notices {
-        if let Notice::Error { code, message, .. } = notice {
-            panic!("official WebDAV: {code:?} {message:?}");
+        match notice {
+            Notice::Error { code, message, .. } => {
+                panic!("official WebDAV: {code:?} {message:?}");
+            }
+            Notice::SourceError { error, .. } => {
+                panic!("official WebDAV source error: {error:?}");
+            }
+            _ => {}
         }
     }
 }
@@ -223,18 +229,13 @@ fn official_webdav_wasm_requires_host_consent_and_preserves_sources_across_reope
                     ("endpoint".into(), format!("{}/dav/", server.origin)),
                     ("auth".into(), "basic".into()),
                     ("username".into(), "user".into()),
-                    ("secret".into(), "password".into()),
+                    ("password".into(), "password".into()),
                 ]),
+                action: None,
             },
         )
         .notices,
     );
-    wait(|| {
-        check_errors(&one.poll().notices);
-        one.media_sources().len() == 1
-    });
-    assert_eq!(fixture.host.control_stores_used(), 1);
-    let (_, request) = one.browse("iris.webdav", target()).unwrap();
     let mut review = None;
     wait(|| {
         let notices = one.poll().notices;
@@ -251,6 +252,12 @@ fn official_webdav_wasm_requires_host_consent_and_preserves_sources_across_reope
     assert!(review.private && review.plaintext);
     one.confirm_origin(review.id, true, true).unwrap();
     drop(review);
+    wait(|| {
+        check_errors(&one.poll().notices);
+        one.media_sources().len() == 1
+    });
+    assert_eq!(fixture.host.control_stores_used(), 1);
+    let (_, request) = one.browse("iris.webdav", target()).unwrap();
     let page = await_page(&mut one, request);
     assert_eq!(
         page.folder_id, None,

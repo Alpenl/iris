@@ -24,11 +24,13 @@ fn dummy_img() -> Arc<RenderImage> {
 
 fn sample_plugin_modal() -> PluginModal {
     PluginModal {
-        id: "webdav-auth".into(),
-        title: "添加 WebDAV".into(),
+        id: "demo-auth".into(),
+        title: "连接远程源".into(),
         subtitle: None,
         submit_label: Some("连接".into()),
         cancel_label: Some("取消".into()),
+        secondary_actions: Vec::new(),
+        status: None,
         timer: None,
         widgets: vec![
             Widget::Input {
@@ -38,6 +40,7 @@ fn sample_plugin_modal() -> PluginModal {
                 placeholder: String::new(),
                 secret: false,
                 action_id: None,
+                visible_when: None,
             },
             Widget::Input {
                 id: "pass".into(),
@@ -46,12 +49,14 @@ fn sample_plugin_modal() -> PluginModal {
                 placeholder: String::new(),
                 secret: true,
                 action_id: None,
+                visible_when: None,
             },
             Widget::Toggle {
                 id: "ro".into(),
                 label: "只读".into(),
                 checked: true,
                 action_id: None,
+                visible_when: None,
             },
         ],
         width: None,
@@ -92,6 +97,41 @@ fn thumb_cache_enforces_concurrency_and_lru_eviction() {
 }
 
 #[test]
+fn gallery_pins_a_large_viewport_and_reuses_overlap_before_shrinking_back() {
+    let mut cache = ThumbCache::default();
+    let screen = MAX_THUMB_CACHE + 32;
+    let paths: Vec<_> = (0..=screen)
+        .map(|i| PathBuf::from(format!("{i}.jpg")))
+        .collect();
+    cache.enqueue_window(paths[..screen].to_vec());
+    loop {
+        let batch = cache.pop_next_batch();
+        if batch.is_empty() {
+            break;
+        }
+        assert!(batch.len() <= MAX_THUMB_CONCURRENT);
+        for (job, path) in batch {
+            assert!(cache.finish(job, path, Some(dummy_img())));
+        }
+    }
+    assert!(paths[..screen].iter().all(|p| cache.get(p).is_some()));
+    cache.enqueue_window(paths[1..].to_vec());
+    let batch = cache.pop_next_batch();
+    assert_eq!(batch.len(), 1);
+    for (job, path) in batch {
+        assert!(cache.finish(job, path, Some(dummy_img())));
+    }
+    assert!(cache.get(&paths[0]).is_none());
+    assert!(paths[1..].iter().all(|p| cache.get(p).is_some()));
+    cache.enqueue_window(vec![paths[1].clone()]);
+    assert!(cache.get(&paths[1]).is_some());
+    assert_eq!(
+        paths.iter().filter(|p| cache.get(p).is_some()).count(),
+        MAX_THUMB_CACHE
+    );
+}
+
+#[test]
 fn thumb_cache_reuses_the_same_request_across_consecutive_windows() {
     let mut cache = ThumbCache::default();
     let path = PathBuf::from("/p/a.jpg");
@@ -106,7 +146,9 @@ fn thumb_cache_reuses_the_same_request_across_consecutive_windows() {
 
 #[test]
 fn photo_ratings_only_dispatch_in_an_unblocked_photo_viewport() {
-    use super::actions::{RatePhoto, RedoPhotoMark, UndoPhotoMark, runtime_bindings};
+    use super::actions::{
+        RatePhoto, RedoPhotoMark, TogglePhotoRejection, UndoPhotoMark, runtime_bindings,
+    };
     use super::viewport::build_viewport_key_context;
     use gpui::Action;
     use iris_core::keymap::{Keymap, KeymapScheme, PHOTO_RATING_ACTIONS};
@@ -138,6 +180,7 @@ fn photo_ratings_only_dispatch_in_an_unblocked_photo_viewport() {
         }
         verify(&UndoPhotoMark, "photo_undo");
         verify(&RedoPhotoMark, "photo_redo");
+        verify(&TogglePhotoRejection, "photo_reject");
     }
 }
 
@@ -433,6 +476,41 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
 }
 
 #[test]
+fn modal_refresh_keeps_the_chosen_field_and_never_resurrects_a_blurred_input() {
+    let mut buffers = TextInputBuffers::default();
+    let modal = sample_plugin_modal();
+    let current = Some(("demo", &modal));
+    assert!(buffers.sync_plugin_modal(current));
+    let key = "modal:demo:demo-auth:pass";
+    buffers.active_form_key = Some(key.into());
+    buffers
+        .form_fields
+        .get_mut(key)
+        .unwrap()
+        .replace_and_mark_utf16(None, "中", None);
+    assert!(!buffers.sync_plugin_modal(current));
+    assert_eq!(buffers.active_form_key.as_deref(), Some(key));
+    assert!(buffers.form_fields[key].marked_range.is_some());
+
+    buffers.active_form_key = None;
+    assert!(!buffers.sync_plugin_modal(current));
+    assert_eq!(buffers.active_form_key, None);
+    buffers.active_form_key = Some("sb:demo:other".into());
+    assert!(!buffers.sync_plugin_modal(current));
+    assert_eq!(buffers.active_form_key.as_deref(), Some("sb:demo:other"));
+
+    let mut replacement = modal.clone();
+    replacement.id = "other".into();
+    assert!(!buffers.is_current_modal("demo", &replacement));
+    assert!(buffers.sync_plugin_modal(Some(("demo", &replacement))));
+    assert!(!buffers.form_fields.contains_key(key));
+    assert_eq!(
+        buffers.active_form_key.as_deref(),
+        Some("modal:demo:other:url")
+    );
+}
+
+#[test]
 fn plugin_modal_async_submit_retains_inputs_until_close_or_cancel() {
     let mut modal_state = iris_app::PluginModalState::default();
     let mut buf = TextInputBuffers::default();
@@ -440,22 +518,22 @@ fn plugin_modal_async_submit_retains_inputs_until_close_or_cancel() {
     buf.form_fields
         .insert("sb:notes:draft".into(), TextInputState::with_text("keep"));
 
-    assert!(buf.sync_plugin_modal(Some(("iris.webdav", &modal))));
+    assert!(buf.sync_plugin_modal(Some(("demo.src", &modal))));
     buf.form_fields.insert(
-        "modal:iris.webdav:webdav-auth:url".into(),
+        "modal:demo.src:demo-auth:url".into(),
         TextInputState::with_text("https://nas.local:5006"),
     );
     buf.form_fields.insert(
-        "modal:iris.webdav:webdav-auth:pass".into(),
+        "modal:demo.src:demo-auth:pass".into(),
         TextInputState::with_text("bad-pass"),
     );
 
     // 1. Submit marks submitting state, debounces rapid re-click, and preserves inputs.
     let vals = modal_state
         .begin_submit(
-            "iris.webdav",
+            "demo.src",
             &modal,
-            buf.collect_modal_values("iris.webdav", &modal),
+            buf.collect_modal_values("demo.src", &modal),
         )
         .expect("first submit proceeds");
     assert_eq!(
@@ -467,22 +545,22 @@ fn plugin_modal_async_submit_retains_inputs_until_close_or_cancel() {
     assert!(
         modal_state
             .begin_submit(
-                "iris.webdav",
+                "demo.src",
                 &modal,
-                buf.collect_modal_values("iris.webdav", &modal),
+                buf.collect_modal_values("demo.src", &modal),
             )
             .is_none()
     );
 
     // Validation error (Toast or re-sent same-id OpenModal): user's inputs stay intact!
-    modal_state.clear_submitting_for("iris.webdav");
-    assert!(!buf.sync_plugin_modal(Some(("iris.webdav", &modal))));
+    modal_state.fail_submission_for("demo.src", None);
+    assert!(!buf.sync_plugin_modal(Some(("demo.src", &modal))));
     assert_eq!(
-        buf.form_fields["modal:iris.webdav:webdav-auth:url"].text(),
+        buf.form_fields["modal:demo.src:demo-auth:url"].text(),
         "https://nas.local:5006"
     );
     assert_eq!(
-        buf.form_fields["modal:iris.webdav:webdav-auth:pass"].text(),
+        buf.form_fields["modal:demo.src:demo-auth:pass"].text(),
         "bad-pass"
     );
 
@@ -490,32 +568,32 @@ fn plugin_modal_async_submit_retains_inputs_until_close_or_cancel() {
     assert!(
         modal_state
             .begin_submit(
-                "iris.webdav",
+                "demo.src",
                 &modal,
-                buf.collect_modal_values("iris.webdav", &modal),
+                buf.collect_modal_values("demo.src", &modal),
             )
             .is_some()
     );
     modal_state.on_cancel();
     buf.clear_modal_fields();
-    assert!(!modal_state.is_submitting("iris.webdav", "webdav-auth"));
+    assert!(!modal_state.is_submitting("demo.src", "demo-auth"));
     assert!(!buf.form_fields.keys().any(|k| k.starts_with("modal:")));
     assert_eq!(buf.form_fields["sb:notes:draft"].text(), "keep");
 
     // 3. Re-open, submit (simulating hung plugin), then `ModalCancel` -> cleans `modal:*`.
-    assert!(buf.sync_plugin_modal(Some(("iris.webdav", &modal))));
+    assert!(buf.sync_plugin_modal(Some(("demo.src", &modal))));
     assert!(
         modal_state
             .begin_submit(
-                "iris.webdav",
+                "demo.src",
                 &modal,
-                buf.collect_modal_values("iris.webdav", &modal),
+                buf.collect_modal_values("demo.src", &modal),
             )
             .is_some()
     );
     modal_state.on_cancel();
     buf.clear_modal_fields();
-    assert!(!modal_state.is_submitting("iris.webdav", "webdav-auth"));
+    assert!(!modal_state.is_submitting("demo.src", "demo-auth"));
     assert!(buf.active_form_key.is_none());
     assert!(!buf.form_fields.keys().any(|k| k.starts_with("modal:")));
 }
@@ -560,15 +638,16 @@ fn plugin_modal_feedback_clears_inline_error_on_non_text_edit() {
     assert!(
         modal_state
             .begin_submit(
-                "iris.webdav",
+                "demo.src",
                 &modal,
-                buf.collect_modal_values("iris.webdav", &modal),
+                buf.collect_modal_values("demo.src", &modal),
             )
             .is_some()
     );
-    modal_state.set_error("验证失败");
-    modal_state.clear_feedback();
-    assert!(!modal_state.is_submitting("iris.webdav", "webdav-auth"));
+    assert!(modal_state.fail_submission_for("demo.src", Some("验证失败")));
+    assert!(modal_state.error().is_some());
+    modal_state.on_edit();
+    assert!(!modal_state.is_submitting("demo.src", "demo-auth"));
     assert!(modal_state.error().is_none());
 }
 
@@ -732,16 +811,16 @@ fn stacked_consent_sheets_and_modal_error_clear_do_not_clobber_active_state() {
     assert!(
         modal_state
             .begin_submit(
-                "iris.webdav",
+                "demo.src",
                 &modal,
-                buf.collect_modal_values("iris.webdav", &modal),
+                buf.collect_modal_values("demo.src", &modal),
             )
             .is_some()
     );
-    assert!(!modal_state.clear_submitting_for("other.plugin"));
-    assert!(modal_state.is_submitting("iris.webdav", "webdav-auth"));
-    assert!(modal_state.clear_submitting_for("iris.webdav"));
-    assert!(!modal_state.is_submitting("iris.webdav", "webdav-auth"));
+    assert!(!modal_state.fail_submission_for("other.plugin", None));
+    assert!(modal_state.is_submitting("demo.src", "demo-auth"));
+    assert!(modal_state.fail_submission_for("demo.src", None));
+    assert!(!modal_state.is_submitting("demo.src", "demo-auth"));
 }
 
 #[test]
@@ -986,14 +1065,14 @@ fn root_nav_priority_settings_tabs_and_dir_search_enter_respect_five_layer_stack
         step_settings_tab(SettingsTab::About, 1),
         SettingsTab::General
     );
-    assert!(matching_settings_entries("   ").is_empty());
+    assert!(matching_settings_entries(iris_core::locale::UiLocale::ZhHans, "   ").is_empty());
     assert!(
-        matching_settings_entries("字幕")
+        matching_settings_entries(iris_core::locale::UiLocale::ZhHans, "字幕")
             .iter()
             .any(|(tab, _, _)| *tab == SettingsTab::Tracks)
     );
     assert!(
-        matching_settings_entries("快捷键 录制")
+        matching_settings_entries(iris_core::locale::UiLocale::ZhHans, "快捷键 录制")
             .iter()
             .any(|(tab, _, _)| *tab == SettingsTab::Shortcuts)
     );
@@ -1156,10 +1235,23 @@ fn dock_visibility_and_more_menu_overflow_cover_all_controls_without_gaps_or_dup
     use iris_core::library::Kind;
     use iris_core::settings::{DockStyle, UiSize};
 
-    use super::controls::{DockOverflowControl, DockVisibility, visible_toolbar_count_for_width};
+    use super::controls::{DockOverflowControl, DockSlotOccupancy, DockVisibility};
     use super::plugin_ui::MAX_VISIBLE_STATUS_BADGES;
 
     assert_eq!(MAX_VISIBLE_STATUS_BADGES, 2);
+    let visible_toolbar_count_for_width = |toolbar_buttons, width| {
+        DockVisibility::for_width_with_slots(
+            width,
+            Kind::Video,
+            DockStyle::Standard,
+            DockSlotOccupancy {
+                toolbar_buttons,
+                ..DockSlotOccupancy::WORST_CASE
+            },
+        )
+        .toolbar_inline
+        .unwrap_or_default()
+    };
     assert_eq!(visible_toolbar_count_for_width(0, 1760.), 0);
     assert_eq!(visible_toolbar_count_for_width(3, 1440.), 3);
     for (width, expected) in [(960., 2), (1120., 4), (1440., 8), (1760., 12)] {
@@ -1187,6 +1279,7 @@ fn dock_visibility_and_more_menu_overflow_cover_all_controls_without_gaps_or_dup
         DockOverflowControl::Favorite,
         DockOverflowControl::MediaInfo,
         DockOverflowControl::PluginToolbar,
+        DockOverflowControl::PluginStatus,
     ];
     let expected_audio = [
         DockOverflowControl::AudioTrack,
@@ -1197,6 +1290,7 @@ fn dock_visibility_and_more_menu_overflow_cover_all_controls_without_gaps_or_dup
         DockOverflowControl::Favorite,
         DockOverflowControl::MediaInfo,
         DockOverflowControl::PluginToolbar,
+        DockOverflowControl::PluginStatus,
     ];
     let expected_photo = [
         DockOverflowControl::PhotoZoom,
@@ -1208,10 +1302,11 @@ fn dock_visibility_and_more_menu_overflow_cover_all_controls_without_gaps_or_dup
         DockOverflowControl::Favorite,
         DockOverflowControl::MediaInfo,
         DockOverflowControl::PluginToolbar,
+        DockOverflowControl::PluginStatus,
     ];
 
     for width in [480.0_f32, 600.0, 960.0, 1440.0] {
-        for style in [DockStyle::Standard, DockStyle::Floating, DockStyle::DualRow] {
+        for style in [DockStyle::Standard, DockStyle::Floating] {
             for (kind, expected) in [
                 (Kind::Video, expected_video.as_slice()),
                 (Kind::Audio, expected_audio.as_slice()),
@@ -1262,7 +1357,7 @@ fn settings_form_visibility_search_badges_and_escape_cleanup_prevent_focus_deadl
     use iris_core::keymap::ActionCategory;
     use iris_core::locale::UiLocale;
 
-    use super::settings::matching_settings_entries_for;
+    use super::settings::matching_settings_entries;
     use super::state::{AppearanceView, PluginsView, ShortcutFilter, TracksView};
 
     // 1. Per-tab & per-sub-view visibility validation prevents hidden settings:* inputs
@@ -1360,7 +1455,7 @@ fn settings_form_visibility_search_badges_and_escape_cleanup_prevent_focus_deadl
     // 3. Global Settings Search shows `Tab › Sub-tab` badges, includes new keywords
     //    (volume/150, png/jpeg/webp), routes Startup Window State to General -> Basic,
     //    and excludes deleted live toggles.
-    let vol_hits = matching_settings_entries_for(UiLocale::En, "volume 150");
+    let vol_hits = matching_settings_entries(UiLocale::En, "volume 150");
     assert!(
         vol_hits
             .iter()
@@ -1368,39 +1463,39 @@ fn settings_form_visibility_search_badges_and_escape_cleanup_prevent_focus_deadl
                 && badge == "Subtitles & Audio › Audio"),
         "expected volume 150 hit in Subtitles & Audio › Audio: {vol_hits:?}"
     );
-    let shot_hits = matching_settings_entries_for(UiLocale::En, "webp");
+    let shot_hits = matching_settings_entries(UiLocale::En, "webp");
     assert!(
         shot_hits
             .iter()
             .any(|(tab, _, badge)| *tab == SettingsTab::Playback && badge == "Playback › Video"),
         "expected webp hit in Playback › Video: {shot_hits:?}"
     );
-    let startup_hits = matching_settings_entries_for(UiLocale::En, "startup");
+    let startup_hits = matching_settings_entries(UiLocale::En, "startup");
     assert!(
         startup_hits
             .iter()
             .any(|(tab, _, badge)| *tab == SettingsTab::General && badge == "General › Basic"),
         "expected startup hit in General › Basic: {startup_hits:?}"
     );
-    let about_hits = matching_settings_entries_for(UiLocale::En, "iris-plugins");
+    let about_hits = matching_settings_entries(UiLocale::En, "iris-plugins");
     assert!(
         about_hits
             .iter()
             .any(|(tab, _, badge)| *tab == SettingsTab::About && badge == "About"),
         "expected iris-plugins hit in About: {about_hits:?}"
     );
-    let update_hits = matching_settings_entries_for(UiLocale::En, "update");
+    let update_hits = matching_settings_entries(UiLocale::En, "update");
     assert!(
         update_hits
             .iter()
             .any(|(tab, _, badge)| *tab == SettingsTab::About && badge == "About"),
         "expected update hit in About: {update_hits:?}"
     );
-    assert!(matching_settings_entries_for(UiLocale::En, "always on top").is_empty());
+    assert!(matching_settings_entries(UiLocale::En, "always on top").is_empty());
 }
 
 #[test]
-fn dock_visibility_scaling_dual_extras_floating_status_and_filmstrip_window_bounds() {
+fn dock_visibility_scaling_floating_status_and_filmstrip_window_bounds() {
     use iris_core::library::Kind;
     use iris_core::settings::DockStyle;
 
@@ -1428,20 +1523,13 @@ fn dock_visibility_scaling_dual_extras_floating_status_and_filmstrip_window_boun
             .contains(&DockOverflowControl::PluginToolbar)
     );
 
-    // DualRow extra video buttons (-1f / +1f / A-B) stay gated until >= 780 logical px.
-    assert!(!DockVisibility::for_width(680., Kind::Video, DockStyle::DualRow).show_dual_extras);
-    assert!(!DockVisibility::for_width(760., Kind::Video, DockStyle::DualRow).show_dual_extras);
-    assert!(DockVisibility::for_width(780., Kind::Video, DockStyle::DualRow).show_dual_extras);
-    assert!(!DockVisibility::for_width(1200., Kind::Video, DockStyle::Standard).show_dual_extras);
-    assert!(!DockVisibility::for_width(1200., Kind::Audio, DockStyle::DualRow).show_dual_extras);
-
     // Floating dock capsule shows plugin UiStatus badges and normal (non-compact) spacing/readout
     // across all media kinds at max width (760px >= 680px), staying compact below 680px.
     for kind in [Kind::Video, Kind::Audio, Kind::Photo] {
         let floating =
             DockVisibility::for_scaled_width(FLOATING_DOCK_MAX_W, 1.0, kind, DockStyle::Floating);
         assert!(
-            floating.show_plugin_status,
+            floating.status_inline.is_some(),
             "Floating dock at FLOATING_DOCK_MAX_W should show UiStatus for {kind:?}"
         );
         assert!(
@@ -1474,21 +1562,18 @@ fn app_menu_state_is_mutually_exclusive_with_menus_and_modals_and_dismisses_on_e
     let mut overlay = OverlayState::default();
     let mut buffers = TextInputBuffers::default();
 
-    overlay.open_app_menu(true);
+    overlay.open_app_menu();
     assert!(overlay.app_menu.is_some());
-    assert!(overlay.is_app_menu_from_sidebar());
     assert!(overlay.has_menu_or_modal());
 
     // Opening a popover closes AppMenu automatically.
     overlay.toggle_popover(PopoverKind::Speed);
     assert!(overlay.app_menu.is_none());
-    assert!(!overlay.is_app_menu_from_sidebar());
     assert_eq!(overlay.popover, Some(PopoverKind::Speed));
 
-    // Re-opening AppMenu closes popover and resets sidebar anchor flag.
-    overlay.open_app_menu(false);
+    // Re-opening AppMenu closes the popover.
+    overlay.open_app_menu();
     assert!(overlay.app_menu.is_some());
-    assert!(!overlay.is_app_menu_from_sidebar());
     assert_eq!(overlay.popover, None);
 
     // Context menu supersedes AppMenu cleanly.
@@ -1500,27 +1585,27 @@ fn app_menu_state_is_mutually_exclusive_with_menus_and_modals_and_dismisses_on_e
     assert!(overlay.context_menu.is_some());
 
     // Opening palette or settings closes AppMenu via close_all().
-    overlay.open_app_menu(true);
+    overlay.open_app_menu();
     assert!(overlay.toggle_palette());
     assert!(overlay.app_menu.is_none());
-    overlay.open_app_menu(true);
+    overlay.open_app_menu();
     overlay.open_settings(Some(SettingsTab::General));
     assert!(overlay.app_menu.is_none());
 
     // Opening AppMenu while Settings or a Dialog is open closes those modals symmetrically.
-    overlay.open_app_menu(false);
+    overlay.open_app_menu();
     assert!(overlay.app_menu.is_some());
     assert!(!overlay.settings_open);
     overlay.open_dialog(BuiltinDialog::OpenUrl);
     assert!(overlay.app_menu.is_none());
     assert!(overlay.dialog.is_some());
-    overlay.open_app_menu(true);
+    overlay.open_app_menu();
     assert!(overlay.app_menu.is_some());
     assert!(overlay.dialog.is_none());
     overlay.close_app_menu();
 
     // Esc peels AppMenu before Popover/MediaInfo and after ContextMenu.
-    overlay.open_app_menu(true);
+    overlay.open_app_menu();
     overlay.info_open = true;
     assert_eq!(
         overlay.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false),
@@ -1610,7 +1695,6 @@ fn dock_slot_reclamation_popover_clamping_and_sidebar_nav_firewall_hold_under_sc
         toolbar_buttons: 0,
         status_badges: 0,
         has_stream_variant: false,
-        has_dock_sidebar_toggle: false,
     };
     let one_tb_slots = DockSlotOccupancy {
         toolbar_buttons: 1,
@@ -1657,7 +1741,7 @@ fn dock_slot_reclamation_popover_clamping_and_sidebar_nav_firewall_hold_under_sc
     );
     let narrow_with_two_tb =
         DockVisibility::for_width_with_slots(536.0, Kind::Video, DockStyle::Standard, two_tb_slots);
-    assert!(!narrow_with_two_tb.show_plugin_toolbar);
+    assert!(narrow_with_two_tb.toolbar_inline.is_none());
 
     let vis_reclaimed = DockVisibility::for_scaled_width_with_slots(
         744.0,
@@ -1670,10 +1754,10 @@ fn dock_slot_reclamation_popover_clamping_and_sidebar_nav_firewall_hold_under_sc
     assert!(vis_reclaimed.show_speed);
     assert!(vis_reclaimed.show_audio_track);
     assert!(vis_reclaimed.show_subtitles);
-    assert!(!vis_reclaimed.show_plugin_toolbar);
+    assert!(vis_reclaimed.toolbar_inline.is_none());
     let visible = vis_reclaimed.visible_secondary_controls(Kind::Video);
     let overflow = vis_reclaimed.overflow_controls(Kind::Video);
-    assert_eq!(visible.len() + overflow.len(), 9);
+    assert_eq!(visible.len() + overflow.len(), 10);
     for ctrl in &visible {
         assert!(!overflow.contains(ctrl));
     }
@@ -1746,7 +1830,7 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
 
     use super::actions::{ActivatePreset, CyclePreset, runtime_bindings};
     use super::build_root_key_context;
-    use super::settings::matching_settings_entries_for;
+    use super::settings::matching_settings_entries;
     use super::state::{AppearanceView, PopoverKind, settings_keys};
     use super::viewport::build_viewport_key_context_with_sidebar_nav;
     use super::views::should_repaint_plugin_outcome;
@@ -1862,7 +1946,7 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
 
     // PopoverKind::Presets is mutually exclusive with AppMenu/Settings/ContextMenu and
     // dismisses on Escape cleanly.
-    ov.open_app_menu(false);
+    ov.open_app_menu();
     assert!(ov.app_menu.is_some());
     ov.toggle_popover(PopoverKind::Presets);
     assert_eq!(ov.popover, Some(PopoverKind::Presets));
@@ -1901,14 +1985,14 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
     assert!(ov.dialog.is_none());
     assert!(buffers.active_form_key.is_none());
 
-    let zh_hits = matching_settings_entries_for(UiLocale::ZhHans, "预设");
+    let zh_hits = matching_settings_entries(UiLocale::ZhHans, "预设");
     assert!(
         zh_hits
             .iter()
             .any(|(tab, _, badge)| *tab == SettingsTab::Appearance && badge.contains("工作区预设")),
         "expected zh preset search hit: {zh_hits:?}"
     );
-    let en_hits = matching_settings_entries_for(UiLocale::En, "preset");
+    let en_hits = matching_settings_entries(UiLocale::En, "preset");
     assert!(
         en_hits
             .iter()
@@ -1946,7 +2030,7 @@ fn privacy_mode_action_binding_search_and_sync_contracts() {
     use iris_core::locale::UiLocale;
 
     use super::actions::{TogglePrivacyMode, runtime_bindings};
-    use super::settings::matching_settings_entries_for;
+    use super::settings::matching_settings_entries;
     use super::state::SettingsTab;
 
     let keymap = Keymap::default();
@@ -1958,14 +2042,14 @@ fn privacy_mode_action_binding_search_and_sync_contracts() {
         "expected TogglePrivacyMode runtime keybinding"
     );
 
-    let zh_hits = matching_settings_entries_for(UiLocale::ZhHans, "隐私");
+    let zh_hits = matching_settings_entries(UiLocale::ZhHans, "隐私");
     assert!(
         zh_hits
             .iter()
             .any(|(tab, _, _)| *tab == SettingsTab::General),
         "expected zh privacy search hit: {zh_hits:?}"
     );
-    let en_hits = matching_settings_entries_for(UiLocale::En, "privacy");
+    let en_hits = matching_settings_entries(UiLocale::En, "privacy");
     assert!(
         en_hits
             .iter()

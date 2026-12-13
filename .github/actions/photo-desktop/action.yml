@@ -15,7 +15,7 @@ runs:
         python -B scripts/photo_matrix.py generate --portable target/photo-cases
     # The plugin step already built this exact debug executable. A manual
     # desktop run must not change it or grant GUI credit to a headless run.
-    - name: Check native photos, original-size pixels and two-window culling
+    - name: Check native photos, original-size pixels, gallery, animation and transfers
       id: photo_windows
       env:
         PYTHONUTF8: '1'
@@ -23,9 +23,9 @@ runs:
       shell: bash
       run: |
         if [[ "$RUNNER_OS" == Windows ]]; then
-          python -B scripts/dev.py test photo --desktop --allow-desktop-capture --matrix target/photo-cases
+          python -B scripts/dev.py test photo --desktop --collection --allow-desktop-capture --matrix target/photo-cases
         else
-          python -B scripts/dev.py test photo --desktop
+          python -B scripts/dev.py test photo --desktop --collection
         fi
     - name: Report real desktop coverage and failures
       if: ${{ !cancelled() && (steps.photo_windows.outcome == 'success' || steps.photo_windows.outcome == 'failure') }}
@@ -34,7 +34,7 @@ runs:
         IRIS_V2_PREBUILT_FIXTURES: ${{ runner.temp }}/v2-wasm-fixtures
       shell: bash
       run: |
-        required=(--require-pipeline --require-detail --require-culling)
+        required=(--require-pipeline --require-detail --require-culling --require-collection)
         if [[ "$RUNNER_OS" == Windows ]]; then
           required+=(--require-matrix)
         fi
@@ -46,6 +46,11 @@ runs:
         name: iris-photo-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
         path: |
           target/v2-ci/photo-desktop-environment.json
+          target/v2-contracts/photo-animation*.json
+          target/v2-contracts/photo-gallery*.json
+          target/v2-contracts/photo-transfer*.json
+          target/v2-contracts/photo-previews*.json
+          target/v2-contracts/photo-reading*.json
           target/v2-contracts/photo-culling*.json
           target/v2-contracts/photo-pipeline*.json
           target/v2-contracts/photo-detail*.json

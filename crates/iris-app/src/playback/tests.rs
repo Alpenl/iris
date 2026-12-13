@@ -591,7 +591,7 @@ fn photo_slideshow_holds_through_decode_but_can_pass_a_failed_photo() {
     let mut slides = SlideshowState::new();
     assert!(slides.toggle());
     let mut tick = |session: &FakeSession| {
-        let view = super::PlaybackView::new(session);
+        let view = super::PlaybackView::new(session, UiLocale::En);
         slides.on_tick(
             slides.generation(),
             SlideshowContext {

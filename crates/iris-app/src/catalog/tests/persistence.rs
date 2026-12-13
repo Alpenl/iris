@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use iris_core::bookmarks::{LocationStore, PinnedBookmark};
+use iris_core::bookmarks::LocationStore;
 use iris_core::catalog::LocalDirectory;
 use iris_core::media_uri::MediaUri;
 use iris_core::store::Store;
@@ -47,7 +47,7 @@ fn bookmarks_persistence_and_background_webdav_migration_sync() {
         "NAS Anime".into(),
         MediaUri::Plugin {
             plugin_id: "iris.webdav".into(),
-            source_id: "legacy-slot".into(),
+            source_id: "dav-slot".into(),
             entry_id: "/Anime".into(),
         },
         Some("/Anime".into()),
@@ -73,17 +73,15 @@ fn bookmarks_persistence_and_background_webdav_migration_sync() {
         rig.catalog.prepare_open_bookmark(&bm3),
         BookmarkAction::BrowsePlugin {
             plugin_id: "iris.webdav".into(),
-            source_id: "legacy-slot".into(),
+            source_id: "dav-slot".into(),
             folder_id: Some("/Anime".into()),
         }
     );
-    // Upgraded legacy WebDAV bookmark (`folder_id: None`, non-empty `entry_id`) must match
-    // `current_location_bookmark_id()` identically to `prepare_open_bookmark`.
     let make_plugin_view = |folder: &str| {
         crate::ActiveSource::Plugin(Box::new(crate::PluginSourceView {
             plugin_id: "iris.webdav".into(),
             plugin_name: "WebDAV".into(),
-            source_id: "legacy-slot".into(),
+            source_id: "dav-slot".into(),
             source_name: "NAS".into(),
             supports_search: false,
             auth_command_id: None,
@@ -103,63 +101,13 @@ fn bookmarks_persistence_and_background_webdav_migration_sync() {
     };
     rig.catalog.active_source = make_plugin_view("/Anime");
     assert_eq!(rig.catalog.current_location_bookmark_id(), Some("bm-3"));
-    let legacy_bm = rig.catalog.pin_bookmark(
-        "Legacy Movies".into(),
-        MediaUri::Plugin {
-            plugin_id: "iris.webdav".into(),
-            source_id: "legacy-slot".into(),
-            entry_id: "/Movies".into(),
-        },
-        None,
-    );
     rig.catalog.active_source = make_plugin_view("/Movies");
-    assert_eq!(
-        rig.catalog.current_location_bookmark_id(),
-        Some(legacy_bm.id.as_str())
-    );
-    assert!(rig.catalog.remove_bookmark(&legacy_bm.id));
     assert_eq!(rig.catalog.current_location_bookmark_id(), None);
     assert_eq!(
         rig.catalog.prepare_open_bookmark(&bm2_reused),
         BookmarkAction::OpenDirectStream {
             url: "https://live.example.com/ch2.m3u8".into(),
             title: Some("Backup Stream".into()),
-        }
-    );
-
-    // Simulate background `iris.webdav` source migration rewriting `legacy-slot` -> `dav-1` in `locations.json`.
-    let mut migrated = LocationStore::load_from(&rig.locations_file());
-    migrated.add_bookmark(PinnedBookmark {
-        id: "bm-3".into(),
-        name: "NAS Anime".into(),
-        uri: MediaUri::Plugin {
-            plugin_id: "iris.webdav".into(),
-            source_id: "dav-1".into(),
-            entry_id: "/Anime".into(),
-        },
-        folder_id: Some("/Anime".into()),
-    });
-    rig.catalog.apply_plugin_domain_changes(
-        crate::PluginDomainChanges {
-            locations_reloaded: true,
-            ..Default::default()
-        },
-        &rig.plugins,
-        None,
-        None,
-    );
-    let synced_bm3 = rig
-        .catalog
-        .bookmarks()
-        .iter()
-        .find(|b| b.id == "bm-3")
-        .expect("bm-3 preserved");
-    assert_eq!(
-        synced_bm3.uri,
-        MediaUri::Plugin {
-            plugin_id: "iris.webdav".into(),
-            source_id: "dav-1".into(),
-            entry_id: "/Anime".into(),
         }
     );
 }
@@ -341,7 +289,7 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
         entry_id: "secret-ep".into(),
     };
     let public_http = MediaUri::HttpUrl("https://cdn.example.com/public_talk.mp4".into());
-    let placeholder_plugin = MediaUri::Plugin {
+    let untitled_plugin = MediaUri::Plugin {
         plugin_id: "demo.pub".into(),
         source_id: "s".into(),
         entry_id: "clip-1".into(),
@@ -361,12 +309,8 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
     );
     rig.catalog
         .record_media_opened(Some(public_http.clone()), true, Some("Public Talk"), false);
-    rig.catalog.record_media_opened(
-        Some(placeholder_plugin.clone()),
-        true,
-        Some("插件媒体"),
-        false,
-    );
+    rig.catalog
+        .record_media_opened(Some(untitled_plugin.clone()), true, None, false);
     assert!(!rig.catalog.record_progress(
         Some(PlayerProgress::Uri {
             uri: secret_http.to_uri_string(),
@@ -409,7 +353,7 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
     assert!((final_store.resume(&public_http) - 88.0).abs() < 0.01);
     assert!(final_store.recent().contains(&public_http));
     assert_eq!(final_store.recent_title(&public_http), Some("Public Talk"));
-    assert_eq!(final_store.recent_title(&placeholder_plugin), None);
+    assert_eq!(final_store.recent_title(&untitled_plugin), None);
     assert!(!final_store.recent().contains(&secret_http));
     assert!(!final_store.recent().contains(&private_plugin));
 
@@ -476,6 +420,36 @@ fn flush_on_shutdown_waits_for_a_briefly_held_records_lock() {
     assert_eq!(
         Store::load_from_dir(&rig.data_dir()).resume_path(&clip),
         95.0
+    );
+}
+
+#[test]
+fn supplied_remote_titles_can_match_translated_labels_without_exposing_private_uris() {
+    let mut rig = CatalogRig::new("remote-titles");
+    for (index, title) in ["插件媒体", "Plugin Media"].into_iter().enumerate() {
+        for uri in [
+            MediaUri::HttpUrl(format!("https://cdn.example.com/{index}.mp4")),
+            MediaUri::Plugin {
+                plugin_id: "demo.pub".into(),
+                source_id: "s".into(),
+                entry_id: format!("clip-{index}"),
+            },
+        ] {
+            rig.catalog
+                .record_media_opened(Some(uri.clone()), true, Some(title), false);
+            assert_eq!(
+                Store::load_from_dir(&rig.data_dir()).recent_title(&uri),
+                Some(title)
+            );
+        }
+    }
+    let private = MediaUri::HttpUrl("https://cdn.example.com/a.mp4?token=secret".into());
+    rig.catalog
+        .record_media_opened(Some(private.clone()), true, Some("Plugin Media"), false);
+    assert!(
+        !Store::load_from_dir(&rig.data_dir())
+            .recent()
+            .contains(&private)
     );
 }
 

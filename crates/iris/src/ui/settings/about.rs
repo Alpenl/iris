@@ -2,15 +2,12 @@
 //! official GitHub / plugin organization links.
 
 use crate::ui::kit::IconSize;
-use gpui::{
-    AnyElement, App, Entity, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, div, px,
-};
+use gpui::{AnyElement, App, Entity, FontWeight, IntoElement, ParentElement, Styled, div, px};
 use iris_core::locale::UiLocale;
 
 use super::super::WindowShell;
 use super::super::kit::{
-    ButtonSize, ButtonVariant, badge_pill, button, ellipsis_text, hbetween, hstack, icon,
+    Button, ButtonSize, ButtonVariant, badge_pill, ellipsis_text, hbetween, hstack, icon,
     section_label, surface_card, vstack,
 };
 use super::super::strings::settings as s_str;
@@ -97,7 +94,7 @@ fn render_link_row(link: AboutLink, loc: UiLocale, t: ThemeTokens, cx: &App) -> 
                 ),
         )
         .child(
-            button(
+            Button::text(
                 link.id,
                 s_str::about_open_link_btn(loc),
                 ButtonVariant::Secondary,

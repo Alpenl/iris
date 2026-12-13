@@ -1,17 +1,17 @@
 //! Standalone ABI v2 test guest, like the SDK's freestanding contract.c.
-//! No imports, snapshots, persistence or additional UI surfaces are needed.
+//! No imports, snapshots or persistence are needed.
 
 use std::cell::RefCell;
 
 const BUTTONS: u8 = 10;
 
 fn reply(event: &str) -> String {
-    // The host sends compact JSON. With only ui_toolbar granted, action events
+    // The host sends compact JSON. With only UI permissions, action events
     // have no snapshot, including inside the per-window envelope.
     let picked = if event.contains(r#""event":"window_opened""#) {
         None
     } else if event.contains(r#""event":"action""#)
-        && let Some(n) = (1..=BUTTONS).find(|n| event.contains(&format!(r#""id":"pick-{n}""#)))
+        && let Some(n) = (1..=BUTTONS + 1).find(|n| event.contains(&format!(r#""id":"pick-{n}""#)))
     {
         Some(n)
     } else {
@@ -27,7 +27,10 @@ fn reply(event: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(",");
-    format!(r#"{{"ok":[{{"command":"set_toolbar","buttons":[{buttons}]}}]}}"#)
+    let status_action = BUTTONS + 1;
+    format!(
+        r#"{{"ok":[{{"command":"set_toolbar","buttons":[{buttons}]}},{{"command":"set_statuses","badges":[{{"id":"status","text":"S","action_id":"pick-{status_action}"}}]}}]}}"#
+    )
 }
 
 // Each call has two live buffers at most (request and reply). Keep them owned

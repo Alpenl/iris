@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, Window};
 use iris_app::{
-    EofOutcome, LocalOpen, MediaOpenCommit, NowPlayingSnapshot, OpenMediaBatchAction, SAVE_EVERY,
-    StoreFlushIntent, SubtitleFlushOutcome, plan_open_paths,
+    EofOutcome, LocalOpenIntent, MediaOpenCommit, NowPlayingSnapshot, OpenMediaBatchAction,
+    SAVE_EVERY, StoreFlushIntent, SubtitleFlushOutcome, plan_open_paths,
 };
 use iris_core::library::Kind;
 use iris_core::player::{self, SessionUpdate};
@@ -84,7 +84,7 @@ impl WindowShell {
                 stats_refreshed = true;
                 tick_dirty = true;
             }
-            if self.chrome_shown() || changes.media_kind == Some(Kind::Audio) {
+            if self.dock_is_visible() || changes.media_kind == Some(Kind::Audio) {
                 let sec = t.max(0.).floor() as i64;
                 let bar_px = if report.duration > 0. {
                     let logical_w = self
@@ -129,7 +129,7 @@ impl WindowShell {
             tick_dirty = true;
         }
         if report.cache_duration_changed
-            && self.chrome_shown()
+            && self.dock_is_visible()
             && !report.paused
             && report.duration > 0.
         {
@@ -199,7 +199,7 @@ impl WindowShell {
             &changes,
             tick_dirty,
             stats_refreshed,
-            self.chrome_shown(),
+            self.dock_is_visible(),
             self.overlays.settings_open,
             self.overlays.popover.is_some(),
         ) {
@@ -232,9 +232,25 @@ impl WindowShell {
         }));
     }
 
+    pub(super) fn failed_photo_path(&self) -> Option<&Path> {
+        let media = self.playback_view();
+        self.playback().failed_photo().or_else(|| {
+            (media.kind() == Some(Kind::Photo) && media.is_failed())
+                .then(|| media.current())
+                .flatten()
+        })
+    }
+
+    pub(super) fn photo_open_failed(&self) -> bool {
+        self.failed_photo_path().is_some()
+    }
+
     /// Synchronizes window-local chrome/thumbnail/annotation UI state after `AppModel` has
     /// already committed a media open.
     pub(super) fn on_media_opened_ui(&mut self, cx: &mut Context<Self>) {
+        if self.playback_view().kind() != Some(Kind::Photo) || self.gallery_open() {
+            self.catalog_ui.gallery.reset();
+        }
         self.photos.peek = None;
         if self.playback_view().native_photo_rotation().is_some() {
             self.catalog_ui.slideshow.photo_ready(Instant::now());
@@ -326,6 +342,20 @@ impl WindowShell {
     ) {
         match commit {
             MediaOpenCommit::StaleGeneration => return,
+            MediaOpenCommit::PhotoRecovered => {
+                // Preserve the user's view and cache policy. In particular, a
+                // cleared history must not become reusable on a renderer change.
+                let reusable = self.photos.reusable && !self.settings().privacy_mode;
+                self.chrome.render.reset();
+                self.sync_photo_load_ui(cx);
+                let before = self.active().image;
+                self.sync_viewport_effects(cx);
+                let after = self.active().image;
+                if (before.zoom, before.pan) == (after.zoom, after.pan) {
+                    self.apply_image_view(cx);
+                }
+                self.photos.reusable = reusable;
+            }
             MediaOpenCommit::Opened {
                 queued_count,
                 flush_idle_subtitles,
@@ -362,14 +392,21 @@ impl WindowShell {
                 is_error_toast,
                 now_playing,
             } => {
-                self.stop_slideshow();
+                if self.playback().failed_photo().is_none() {
+                    self.stop_slideshow();
+                } else {
+                    self.catalog_ui.gallery.hide_on_failed_open();
+                    self.overlays.info_open = false;
+                }
                 if let Some(snapshot) = now_playing {
                     self.apply_now_playing_snapshot(snapshot, cx);
                 }
                 self.sync_favorite_scan_handle();
                 self.video_preview.clear_hover();
                 self.on_media_open_failed_ui(cx);
-                self.show_media_toast(message, is_error_toast, cx);
+                if self.playback().failed_photo().is_none() {
+                    self.show_media_toast(message, is_error_toast, cx);
+                }
             }
         }
         if self.catalog_ui.sidebar_kb_active {
@@ -477,30 +514,25 @@ impl WindowShell {
     }
 
     pub(crate) fn open_path(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let native = self.photos.enabled() && self.active().video.borrow().is_some();
-        self.start_local_open(path, native, LocalOpen::Select, cx);
+        self.start_local_open(path, LocalOpenIntent::Select, cx);
     }
 
-    pub(super) fn switch_photo_backend(&mut self, native: bool, cx: &mut Context<Self>) {
+    /// Switch the active photo to mpv if the GPU surface rejected its native plane.
+    pub(super) fn fallback_photo_to_mpv(&mut self, cx: &mut Context<Self>) {
         if let Some(path) = self.playback_view().current().map(Path::to_owned) {
-            self.start_local_open(&path, native, LocalOpen::SwitchPhotoBackend, cx);
+            self.start_local_open(&path, LocalOpenIntent::PhotoFallback, cx);
         }
     }
 
-    fn start_local_open(
-        &mut self,
-        path: &Path,
-        native: bool,
-        intent: LocalOpen,
-        cx: &mut Context<Self>,
-    ) {
+    fn start_local_open(&mut self, path: &Path, intent: LocalOpenIntent, cx: &mut Context<Self>) {
         self.end_photo_peek(None, cx);
-        let coalesce = self.playback().should_coalesce_photo_open(path);
+        let selecting = intent == LocalOpenIntent::Select;
+        let coalesce = selecting && self.playback().should_coalesce_photo_open(path);
         if self.settings().privacy_mode {
             platform::clear_os_recent_documents();
         }
         self.cancel_media_loads();
-        if intent == LocalOpen::Select {
+        if selecting {
             self.close_plugin_browse();
             self.save_progress_sync();
             if !self.advance_plugin_media(cx) {
@@ -516,16 +548,13 @@ impl WindowShell {
 
         cx.spawn(async move |this, cx| {
             // A second loadfile during decode can block on mpv's core lock.
-            // Give repeated keys one loading-indicator interval to settle.
+            // Let a short burst of repeated navigation keys settle.
             if coalesce {
-                let delay = if native {
-                    Duration::from_millis(32)
-                } else {
-                    LOCAL_LOAD_DELAY
-                };
-                cx.background_executor().timer(delay).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(32))
+                    .await;
             }
-            // Check before cloning the directory listing or probing the file.
+            // Check before taking the directory snapshot or probing the file.
             // Commit checks again in case navigation continued during prepare.
             let Ok(Some((path, cached, request))) = this.update(cx, |this, cx| {
                 let path = this.playback().pending_path_for(generation)?;
@@ -533,7 +562,8 @@ impl WindowShell {
                 Some((
                     path.to_owned(),
                     this.catalog().cached_parent_scan(path),
-                    native.then(|| this.photos.request(path)),
+                    (selecting && this.active().video.borrow().is_some())
+                        .then(|| this.photos.request(path)),
                 ))
             }) else {
                 return;
@@ -544,7 +574,7 @@ impl WindowShell {
                 .spawn(async move {
                     let prepared = player::prepare(&path, cached);
                     let decoded = match (request, &prepared) {
-                        (Some(req), Ok(item)) => req.resolve(item).await,
+                        (Some(req), Ok(item)) => req.decode_open(item).await,
                         _ => None,
                     };
                     (prepared, decoded)
@@ -556,16 +586,16 @@ impl WindowShell {
                 }
                 let decoded = decoded
                     .filter(|_| decode_scope.as_ref().is_some_and(|scope| scope.live()))
-                    .filter(|(frame, _)| prepared.as_mut().is_ok_and(|item| frame.select(item)));
-                let view = if intent == LocalOpen::SwitchPhotoBackend {
-                    Some(this.active().image)
-                } else {
-                    prepared
-                        .as_ref()
-                        .ok()
-                        .and_then(|item| this.view_for_photo_turn(item))
-                };
-                let compare = this.photos.compare_pending.take() == Some(generation);
+                    .filter(|result| {
+                        prepared
+                            .as_mut()
+                            .is_ok_and(|item| result.frame.select(item))
+                    });
+                let view = prepared
+                    .as_ref()
+                    .ok()
+                    .filter(|_| selecting)
+                    .and_then(|item| this.view_for_photo_turn(item));
                 let was_comparing = this.photos.comparing();
                 let commit = this.app.commit_prepared_local_open(
                     generation,
@@ -573,38 +603,26 @@ impl WindowShell {
                     intent,
                     Instant::now(),
                 );
-                let opened = matches!(commit, MediaOpenCommit::Opened { .. });
-                let reusable = !this.settings().privacy_mode
-                    && (intent == LocalOpen::Select || this.photos.reusable);
+                let opened = matches!(
+                    commit,
+                    MediaOpenCommit::Opened { .. } | MediaOpenCommit::PhotoRecovered
+                );
                 if opened && let Some(frame) = decoded {
-                    this.photos.install(frame, reusable);
+                    this.install_native_photo(frame, !this.settings().privacy_mode, cx);
                 }
                 this.finish_open_with_view(commit, view, cx);
-                if opened && intent == LocalOpen::SwitchPhotoBackend {
-                    this.photos.reusable = reusable;
-                }
-                if compare && !opened {
+                if opened
+                    && was_comparing
+                    && this.playback_view().kind() == Some(Kind::Photo)
+                    && this.playback_view().native_photo_rotation().is_none()
+                {
                     this.show_toast(
-                        this.ui_locale()
-                            .pick("此照片无法并排比较", "This photo cannot be compared"),
+                        this.ui_locale().pick(
+                            "此照片不支持并排比较，已恢复单图",
+                            "Comparison unavailable for this photo",
+                        ),
                         cx,
                     );
-                }
-                if opened
-                    && this.playback_view().kind() == Some(Kind::Photo)
-                    && (compare || was_comparing)
-                {
-                    if this.playback_view().native_photo_rotation().is_none() {
-                        this.show_toast(
-                            this.ui_locale().pick(
-                                "此照片不支持并排比较，已恢复单图",
-                                "Comparison unavailable for this photo",
-                            ),
-                            cx,
-                        );
-                    } else if compare {
-                        this.toggle_photo_compare(cx);
-                    }
                 }
                 if this.playback_view().native_photo_rotation().is_some()
                     && !this.media_load_pending()
@@ -628,17 +646,39 @@ impl WindowShell {
         }
         self.overlays.close_menus();
         let generation = self.app.begin_local_open(paths.first().cloned());
-        let task = cx
-            .background_executor()
-            .spawn(async move { player::prepare_queue(paths) });
+        let request = paths
+            .first()
+            .filter(|_| self.active().video.borrow().is_some())
+            .map(|path| self.photos.request(path));
+        let scope = request.as_ref().map(|req| req.scope.clone());
+        let task = cx.background_executor().spawn(async move {
+            let prepared = player::prepare_queue(paths);
+            let decoded = match (request, prepared.as_ref()) {
+                (Some(req), Ok(item)) => req.decode_open(item).await,
+                _ => None,
+            };
+            (prepared, decoded)
+        });
         self.schedule_loading_indicator(generation, cx);
 
         cx.spawn(async move |this, cx| {
-            let prepared = task.await;
+            let (mut prepared, decoded) = task.await;
             let _ = this.update(cx, |this, cx| {
+                let decoded = decoded
+                    .filter(|_| scope.as_ref().is_some_and(|scope| scope.live()))
+                    .filter(|result| {
+                        prepared
+                            .as_mut()
+                            .is_ok_and(|item| result.frame.select(item))
+                    });
                 let commit =
                     this.app
                         .commit_prepared_batch_open(generation, prepared, Instant::now());
+                if matches!(commit, MediaOpenCommit::Opened { .. })
+                    && let Some(frame) = decoded
+                {
+                    this.install_native_photo(frame, !this.settings().privacy_mode, cx);
+                }
                 this.finish_media_open_commit(commit, cx);
             });
         })
@@ -646,12 +686,17 @@ impl WindowShell {
     }
 
     pub(super) fn ensure_filmstrip_thumbnails(&mut self, cx: &mut Context<Self>) {
+        self.scan_capture_times(cx);
+        if self.gallery_open() {
+            self.refresh_gallery(cx);
+            return;
+        }
         let prioritized = self.app.prioritized_filmstrip_window();
         self.catalog_ui.thumbs.enqueue_window(prioritized);
         self.pump_thumbnail_queue(cx);
     }
 
-    fn pump_thumbnail_queue(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn pump_thumbnail_queue(&mut self, cx: &mut Context<Self>) {
         for (job_id, path) in self.catalog_ui.thumbs.pop_next_batch() {
             let task = cx.background_executor().spawn(async move {
                 let decoded = platform::decode_thumbnail(&path, 160);
@@ -662,7 +707,10 @@ impl WindowShell {
                 let _ = this.update(cx, |this, cx| {
                     let changed = this.catalog_ui.thumbs.finish(job_id, path, decoded);
                     this.pump_thumbnail_queue(cx);
-                    if changed && this.chrome_shown() && this.settings().photo_filmstrip {
+                    if changed
+                        && (this.gallery_open()
+                            || (this.dock_is_visible() && this.settings().photo_filmstrip))
+                    {
                         this.notify_ui(cx);
                     }
                 });

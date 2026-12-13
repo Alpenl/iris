@@ -16,7 +16,7 @@ const SINGLE_LIMIT: u64 = 200 * MIB;
 const RESIDENT_LIMIT: u64 = 2 * SINGLE_LIMIT;
 static RESIDENT: AtomicU64 = AtomicU64::new(0);
 
-struct Charge<'a> {
+pub(crate) struct Charge<'a> {
     counter: &'a AtomicU64,
     bytes: u64,
 }
@@ -43,6 +43,14 @@ impl<'a> Charge<'a> {
     }
 }
 
+impl Charge<'static> {
+    /// Reserve the input byte stream, canvas and codec work space
+    /// before allocating them. Published frames carry their own charges.
+    pub(crate) fn workspace(bytes: u64) -> Option<Self> {
+        Self::reserve(&RESIDENT, bytes)
+    }
+}
+
 impl Drop for Charge<'_> {
     fn drop(&mut self) {
         self.counter.fetch_sub(self.bytes, Ordering::Relaxed);
@@ -51,7 +59,18 @@ impl Drop for Charge<'_> {
 
 pub(crate) struct PhotoPixels {
     pixels: native::PhotoPixels,
+    pub(crate) preview: Option<super::PreviewInfo>,
+    /// DirectComposition can reject a request asynchronously, after the
+    /// decoded pixel buffer has already changed within the same animation.
+    #[cfg(windows)]
+    pub(crate) source_id: Arc<()>,
     _charge: Charge<'static>,
+}
+
+impl PhotoPixels {
+    pub(crate) fn embedded_preview(&self) -> bool {
+        self.preview.is_some_and(|p| p.embedded)
+    }
 }
 
 impl std::ops::Deref for PhotoPixels {
@@ -89,13 +108,89 @@ pub(crate) fn decode_photo(
     charge.resize(pixels.bytes)?;
     Some(Arc::new(PhotoPixels {
         pixels,
+        preview: None,
         _charge: charge,
+        #[cfg(windows)]
+        source_id: Arc::new(()),
     }))
+}
+
+/// Straight RGBA in display order, already oriented and converted to sRGB.
+pub(crate) fn photo_from_rgba(image: image::RgbaImage) -> Option<Arc<PhotoPixels>> {
+    let size = image.dimensions();
+    if !(1..=8192).contains(&size.0) || !(1..=8192).contains(&size.1) {
+        return None;
+    }
+    let bytes = u64::from(size.0) * u64::from(size.1) * 4;
+    let mut data = image.into_raw();
+    if data.len() as u64 != bytes {
+        return None;
+    }
+    let mut charge = Charge::reserve(&RESIDENT, bytes)?;
+    premultiply_bgra(&mut data);
+    #[cfg(target_os = "macos")]
+    let pixels = native::photo_from_bgra(size, &data)?;
+    #[cfg(windows)]
+    let pixels = native::PhotoPixels {
+        source: size,
+        size,
+        bytes,
+        exif: iris_core::geometry::OrientationTransform::IDENTITY,
+        bgra: data.into_boxed_slice(),
+    };
+    charge.resize(pixels.bytes)?;
+    Some(Arc::new(PhotoPixels {
+        pixels,
+        preview: None,
+        _charge: charge,
+        #[cfg(windows)]
+        source_id: Arc::new(()),
+    }))
+}
+
+/// Keep sensor dimensions for framing and the actual decoded pixel size
+/// for zoom resolution and accounting.
+pub(super) fn preview_from_rgba(
+    image: image::RgbaImage,
+    info: super::PreviewInfo,
+) -> Option<Arc<PhotoPixels>> {
+    let source = info.display();
+    if image.width() > source.0 || image.height() > source.1 {
+        return None;
+    }
+    let mut pixels = photo_from_rgba(image)?;
+    let surface = Arc::get_mut(&mut pixels)?;
+    surface.pixels.source = source;
+    surface.preview = Some(info);
+    Some(pixels)
+}
+
+pub(super) fn premultiply_bgra(data: &mut [u8]) {
+    for pixel in data.as_chunks_mut::<4>().0 {
+        let alpha = u16::from(pixel[3]);
+        for channel in &mut pixel[..3] {
+            *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+        }
+        pixel.swap(0, 2);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgba_frames_use_premultiplied_bgra_and_keep_transparency() {
+        let mut data = [255, 25, 0, 128, 100, 80, 70, 0, 7, 8, 9, 255];
+        premultiply_bgra(&mut data);
+        assert_eq!(data, [0, 13, 128, 128, 0, 0, 0, 0, 9, 8, 7, 255]);
+        let rgba = image::RgbaImage::from_raw(1, 1, vec![1, 2, 3, 4]).unwrap();
+        let surface = photo_from_rgba(rgba).unwrap();
+        assert_eq!(surface.size, (1, 1));
+        assert_eq!(surface.source, (1, 1));
+        assert!(surface.bytes >= 4);
+        assert!(photo_from_rgba(image::RgbaImage::new(8193, 1)).is_none());
+    }
 
     #[test]
     fn photo_budget_can_replace_a_fit_preview_during_a_48mp_comparison() {

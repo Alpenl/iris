@@ -30,9 +30,10 @@ impl Rig {
             &CancelToken::new(),
         )
         .unwrap()
-        .approve_with_cleanup(&mut self.installer, BTreeSet::new(), false)
+        .approve_with_cleanup(&mut self.installer, BTreeSet::new(), false, |_| {
+            panic!("unexpected purge")
+        })
         .unwrap()
-        .0
     }
     fn apply(&self, bytes: Vec<u8>, manual: bool) -> Result<GithubUpgradeDecision, ErrorCode> {
         self.installer.apply_or_review_github_upgrade(
@@ -192,7 +193,8 @@ fn github_permission_review_preserves_policy_and_rejects_later_changes() {
         review.approve_with_cleanup(
             &mut rig.installer,
             BTreeSet::from([Capability::Secrets]),
-            true
+            true,
+            |_| panic!("unexpected purge"),
         ),
         Err(ErrorCode::StaleHandle)
     );
@@ -222,7 +224,8 @@ fn github_review_construction_cannot_pair_old_policy_with_new_previous() {
         review.approve_with_cleanup(
             &mut rig.installer,
             BTreeSet::from([Capability::Secrets]),
-            true
+            true,
+            |_| panic!("unexpected purge"),
         ),
         Err(ErrorCode::StaleHandle)
     );

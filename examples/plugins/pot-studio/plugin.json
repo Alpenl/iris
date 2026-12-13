@@ -2,11 +2,11 @@
   "id": "example.pot-studio",
   "name": "双行精密工作台",
   "version": "0.1.0",
-  "api_version": "0.0.1",
+  "api_version": "0.0.2",
   "protocol": 2,
   "abi": 2,
   "author": "Iris Examples",
-  "description": "纯声明式高密度暗色视觉主题、双行工作台风格建议与锐利几何安全静态 SVG 图标包示例，不执行 Guest 代码。",
+  "description": "纯声明式紧凑暗色视觉主题与锐利几何安全静态 SVG 图标包示例，不执行 Guest 代码。",
   "entry": null,
   "permissions": [
     "ui_theme"
@@ -41,8 +41,6 @@
     "dock_height": 56.0,
     "row_height": 24.0,
     "corner_radius": 2.0,
-    "density": "compact",
-    "preferred_chrome_style": "dual_row",
     "icons": {
       "play": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"currentColor\"><polygon points=\"6 4 20 12 6 20 6 4\"/></svg>",
       "pause": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"currentColor\"><rect x=\"5\" y=\"4\" width=\"5\" height=\"16\"/><rect x=\"14\" y=\"4\" width=\"5\" height=\"16\"/></svg>",

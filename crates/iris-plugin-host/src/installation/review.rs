@@ -1,4 +1,4 @@
-use super::{Approval, ArchivedIdentity, Installed, Installer};
+use super::{Approval, ArchivedIdentity, InstallationState, Installed, Installer};
 use crate::{
     engine::CompiledModule,
     github::GithubSourceRecord,
@@ -16,8 +16,7 @@ use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
 pub(crate) struct Review {
     manifest: Manifest,
     digest: [u8; 32],
-    previous: Option<Installed>,
-    archived: Option<ArchivedIdentity>,
+    state: InstallationState,
     github: Option<GithubSourceRecord>,
     bytes: Vec<u8>,
     bundled: bool,
@@ -117,18 +116,7 @@ impl Review {
         } else {
             Provenance::User
         };
-        let package = match Package::from_zip(&bytes, provenance) {
-            Ok(pkg) => pkg,
-            Err(ErrorCode::InvalidArgument) => {
-                if let Some(msg) =
-                    Package::diagnose_legacy_incompatibility(&bytes, crate::github::error_locale())
-                {
-                    return Err((ErrorCode::Unsupported, Some(msg)));
-                }
-                return Err((ErrorCode::InvalidArgument, None));
-            }
-            Err(err) => return Err((err, None)),
-        };
+        let package = Package::from_zip(&bytes, provenance).map_err(|err| (err, None))?;
         check_manifest_api_compat(&package.manifest)?;
         let module = package
             .wasm()
@@ -138,10 +126,9 @@ impl Review {
         if cancel.is_cancelled() {
             return Err((ErrorCode::Cancelled, None));
         }
-        let previous = installer
-            .record(&package.manifest.id)
+        let state = installer
+            .installation_state(&package.manifest.id)
             .map_err(|err| (err, None))?;
-        let archived = installer.archived(&package.manifest.id).ok().flatten();
         let manifest = package.manifest.clone();
         let digest = package.digest;
         drop(package);
@@ -151,8 +138,7 @@ impl Review {
         Ok(Self {
             manifest,
             digest,
-            previous,
-            archived,
+            state,
             github,
             bytes,
             bundled,
@@ -162,7 +148,7 @@ impl Review {
         })
     }
     pub(crate) fn bind_github_upgrade_previous(&mut self, previous: Installed) {
-        self.previous = Some(previous);
+        self.state.current = Some(previous);
     }
     pub(crate) fn manifest(&self) -> &Manifest {
         &self.manifest
@@ -171,10 +157,10 @@ impl Review {
         self.digest
     }
     pub(crate) fn previous(&self) -> Option<&Installed> {
-        self.previous.as_ref()
+        self.state.current.as_ref()
     }
     pub(crate) fn archived(&self) -> Option<&ArchivedIdentity> {
-        self.archived.as_ref()
+        self.state.archived.as_ref()
     }
     pub(crate) fn github(&self) -> Option<&GithubSourceRecord> {
         self.github.as_ref()
@@ -193,22 +179,23 @@ impl Review {
         installer: &mut Installer,
         grants: BTreeSet<Capability>,
         keep_identity: bool,
-    ) -> Result<(Installed, Vec<String>), ErrorCode> {
+        remove_data: impl FnOnce(&str) -> Result<(), ErrorCode>,
+    ) -> Result<Installed, ErrorCode> {
         if self.expires.is_expired() {
             return Err(ErrorCode::StaleHandle);
         }
         let previous = if keep_identity {
-            if let Some(prev) = self.previous.as_ref() {
-                Some((prev.installation_id.clone(), prev.digest))
-            } else if let Some(arch) = self.archived.as_ref() {
-                Some((arch.installation_id.clone(), arch.digest))
-            } else {
-                return Err(ErrorCode::StaleHandle);
-            }
+            let (id, digest) = self.state.identity().ok_or(ErrorCode::StaleHandle)?;
+            Some((id.to_owned(), digest))
         } else {
             None
         };
-        installer.install_reviewed_with_github(
+        let provenance = if self.bundled {
+            Provenance::Bundled(installer.bundled_pins())
+        } else {
+            Provenance::User
+        };
+        installer.install_from(
             &self.bytes,
             Approval {
                 digest: self.digest,
@@ -216,10 +203,10 @@ impl Review {
                 network: self.manifest.network,
                 previous,
             },
-            self.bundled,
+            provenance,
             self.github,
-            Some(&self.previous),
-            Some(&self.archived),
+            Some(self.state),
+            remove_data,
         )
     }
 }

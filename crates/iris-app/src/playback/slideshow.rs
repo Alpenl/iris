@@ -1,6 +1,9 @@
 //! Pure, thread-free photo slideshow state machine (`3s` / `5s` / `10s` intervals)
 //! with automatic pause guards on zoom/pan, blocking overlays, or non-photo media.
 
+use std::collections::BTreeSet;
+use std::hash::{BuildHasher, RandomState};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use iris_core::library::Kind;
@@ -34,11 +37,7 @@ impl SlideshowInterval {
         }
     }
 
-    pub const fn label(self) -> &'static str {
-        self.label_for(UiLocale::ZhHans)
-    }
-
-    pub const fn label_for(self, locale: UiLocale) -> &'static str {
+    pub const fn label(self, locale: UiLocale) -> &'static str {
         match self {
             Self::Sec3 => locale.pick("3 秒", "3s"),
             Self::Sec5 => locale.pick("5 秒", "5s"),
@@ -78,12 +77,16 @@ pub enum SlideshowTick {
 }
 
 /// Pure photo slideshow coordinator driven by a GPUI async timer (zero OS threads).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SlideshowState {
     active: bool,
     interval: SlideshowInterval,
     generation: u64,
     ready_at: Option<Instant>,
+    shuffled: bool,
+    album: Vec<PathBuf>,
+    remaining: Vec<usize>,
+    unreadable: BTreeSet<PathBuf>,
 }
 
 impl SlideshowState {
@@ -93,6 +96,10 @@ impl SlideshowState {
             interval: SlideshowInterval::Sec5,
             generation: 0,
             ready_at: None,
+            shuffled: false,
+            album: Vec::new(),
+            remaining: Vec::new(),
+            unreadable: BTreeSet::new(),
         }
     }
 
@@ -111,6 +118,7 @@ impl SlideshowState {
     /// Toggles active state and bumps `generation` so superseded async timers exit.
     pub fn toggle(&mut self) -> bool {
         self.active = !self.active;
+        self.reset_round();
         self.ready_at = None;
         self.generation = self.generation.wrapping_add(1);
         self.active
@@ -122,9 +130,66 @@ impl SlideshowState {
             return false;
         }
         self.active = false;
+        self.reset_round();
         self.ready_at = None;
         self.generation = self.generation.wrapping_add(1);
         true
+    }
+
+    pub fn shuffled(&self) -> bool {
+        self.shuffled
+    }
+
+    pub fn toggle_shuffle(&mut self) {
+        self.shuffled = !self.shuffled;
+        self.reset_round();
+    }
+
+    fn reset_round(&mut self) {
+        self.album.clear();
+        self.remaining.clear();
+        self.unreadable.clear();
+    }
+
+    /// Use the queue's Fisher-Yates implementation without reordering the
+    /// visible queue. A manual turn consumes that item in the current round.
+    pub(crate) fn shuffled_target(
+        &mut self,
+        photos: &[PathBuf],
+        current: &Path,
+    ) -> Option<PathBuf> {
+        if photos.is_empty() || (photos.len() == 1 && photos[0] == current) {
+            return None;
+        }
+        let current = photos.iter().position(|p| p == current);
+        let changed = self.album != photos;
+        if changed {
+            self.album = photos.to_vec();
+            self.remaining.clear();
+        } else {
+            self.remaining.retain(|i| Some(*i) != current);
+        }
+        if self.remaining.is_empty() {
+            let seed = RandomState::new().hash_one(self.generation);
+            self.remaining =
+                iris_core::catalog::build_shuffle_plan_avoiding_last(photos.len(), seed, current);
+        }
+        if changed {
+            self.remaining.retain(|i| Some(*i) != current);
+        }
+        let index = self.remaining.pop()?;
+        Some(photos[index].clone())
+    }
+
+    /// A run of failed images must stop at the first repeat. A good frame
+    /// clears this set, so a bad file never permanently blacklists itself.
+    pub(crate) fn can_advance_to(&mut self, failed: Option<&Path>, target: Option<&Path>) -> bool {
+        if let Some(path) = failed {
+            self.unreadable.insert(path.to_owned());
+        } else {
+            self.unreadable.clear();
+        }
+        target.is_none_or(|p| !self.unreadable.contains(p))
     }
 
     /// Updates interval and bumps `generation` if active so callers reschedule promptly.
@@ -143,6 +208,7 @@ impl SlideshowState {
     /// Keep the running timer and its original folder / queue scope.
     pub fn photo_ready(&mut self, now: Instant) {
         if self.active {
+            self.unreadable.clear();
             self.ready_at = Some(now);
         }
     }
@@ -190,6 +256,60 @@ mod tests {
             overlay_open: false,
             load_pending: false,
         }
+    }
+
+    #[test]
+    fn shuffled_rounds_consume_the_open_photo_and_do_not_repeat_at_wrap() {
+        use std::collections::HashSet;
+        use std::path::PathBuf;
+        let photos: Vec<_> = ["a.png", "b.jpg", "c.webp", "d.gif"]
+            .map(PathBuf::from)
+            .into();
+        let mut slides = SlideshowState::new();
+        slides.toggle_shuffle();
+        slides.toggle();
+        let mut current = photos[1].clone();
+        let mut seen = HashSet::from([current.clone()]);
+        for _ in 1..photos.len() {
+            current = slides.shuffled_target(&photos, &current).unwrap();
+            assert!(seen.insert(current.clone()));
+        }
+        let boundary = current.clone();
+        seen.clear();
+        for _ in 0..photos.len() {
+            let next = slides.shuffled_target(&photos, &current).unwrap();
+            if seen.is_empty() {
+                assert_ne!(next, boundary);
+            }
+            assert!(seen.insert(next.clone()));
+            current = next;
+        }
+        // Manually picking the final unseen image starts the next round.
+        slides.remaining = vec![2];
+        assert_ne!(
+            slides.shuffled_target(&photos, &photos[2]).unwrap(),
+            photos[2]
+        );
+        assert!(slides.shuffled_target(&[], &current).is_none());
+        assert!(slides.shuffled_target(&photos[1..2], &photos[1]).is_none());
+        assert_eq!(
+            slides.shuffled_target(&photos[1..3], &photos[2]),
+            Some(photos[1].clone())
+        );
+        slides.stop();
+        assert!(slides.album.is_empty());
+        assert!(slides.remaining.is_empty());
+    }
+
+    #[test]
+    fn a_folder_of_bad_photos_stops_before_retrying_the_first_one() {
+        use std::path::Path;
+        let mut slides = SlideshowState::new();
+        let (a, b) = (Some(Path::new("a")), Some(Path::new("b")));
+        assert!(slides.can_advance_to(a, b));
+        assert!(!slides.can_advance_to(b, a));
+        assert!(slides.can_advance_to(None, a));
+        assert!(slides.can_advance_to(b, a));
     }
 
     #[test]

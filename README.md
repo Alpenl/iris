@@ -19,7 +19,7 @@
 
 ![Iris playing a video, with the playlist in the sidebar](docs/images/player-en.webp)
 
-Iris plays video and audio and shows photos on macOS and Windows. [libmpv](https://mpv.io) handles playback and decodes photos by default, the interface is written in Rust with [GPUI](https://www.gpui.rs), and the picture is drawn in a native layer of its own. Sandboxed WebAssembly plugins add remote sources, themes and overlays.
+Iris plays video and audio and shows photos on macOS and Windows. [libmpv](https://mpv.io) handles video and audio playback (and fallback decoding for unsupported stills), the interface is written in Rust with [GPUI](https://www.gpui.rs), and the picture is drawn in a native layer of its own. Sandboxed WebAssembly plugins add remote sources, themes and overlays.
 
 > [!NOTE]
 > Iris is in early development, and things may still change between versions.
@@ -32,13 +32,15 @@ Iris plays video and audio and shows photos on macOS and Windows. [libmpv](https
 | macOS, Intel | `Iris-<version>-macos-x86_64.dmg` |
 | Windows, x86_64 | `Iris-<version>-windows-x86_64-setup.exe`, or the `.zip` to run without installing |
 
-The packages aren't signed or notarized yet, so the system blocks the first launch. [Install Iris](https://iris-plugins.github.io/iris-website/en/guide/install/#first-launch) shows how to open it. After that Iris updates itself. Linux isn't supported.
+Your system may warn you on first launch. See [Install Iris](https://iris-plugins.github.io/iris-website/en/guide/install/#first-launch) for help. Iris can then update itself. Linux isn't supported.
+
+On macOS, check the release notes for the signing method. When you first switch to a build with a persistent self-signed certificate, Keychain may ask for access again. Choose **Always Allow** only if you trust the copy of Iris making the request. Updates signed with the same certificate can usually reuse that permission. Apple does not notarize these self-signed builds.
 
 ## What it looks like
 
 <table>
 <tr>
-<td width="50%" valign="top"><img src="docs/images/floating-en.webp" alt="Frameless window with floating controls"><br><b>Frameless window, floating controls.</b> Two window styles and three control styles can be combined freely.</td>
+<td width="50%" valign="top"><img src="docs/images/floating-en.webp" alt="Frameless window with floating controls"><br><b>Frameless window, floating controls.</b> Use the button next to the workspace picker to toggle the frame. Move the pointer to the top edge during playback to reveal the same controls.</td>
 <td width="50%" valign="top"><img src="docs/images/photos-en.webp" alt="Photo view with a filmstrip and photo details"><br><b>Photos.</b> Embedded color profiles, shooting details, a filmstrip and zoom around the pointer.</td>
 </tr>
 <tr>
@@ -51,7 +53,7 @@ The packages aren't signed or notarized yet, so the system blocks the first laun
 
 - **[Playback](https://iris-plugins.github.io/iris-website/en/guide/playback/)**: hardware decoding with a software fallback, chapters, A-B loop, frame stepping, 0.25×–4× speed, resume where you left off, picture equalizer, screenshots, and media keys on both systems.
 - **[Subtitles and audio](https://iris-plugins.github.io/iris-website/en/guide/subtitles-audio/)**: two subtitles at once, custom subtitle styles, jumping line by line, delay adjustment, sound presets and output device switching.
-- **[Photos](https://iris-plugins.github.io/iris-website/en/guide/photos/)**: wide-gamut display, HEIC, EXIF details, slideshow, and remote photos that load only what they need.
+- **[Photos](https://iris-plugins.github.io/iris-website/en/guide/photos/)**: browse a contact sheet, compare and mark shots, copy a selection to a folder, or loop an animation. Remote photos load only what they need.
 - **[Library](https://iris-plugins.github.io/iris-website/en/guide/sidebar/)**: a queue across folders and remote sources, M3U import and export, favorites, bookmarks, and built-in WebDAV for a NAS.
 - **[Your own setup](https://iris-plugins.github.io/iris-website/en/guide/appearance/)**: six built-in themes, four interface sizes, workspace presets, and shortcut schemes for [Iris, mpv, PotPlayer and IINA](https://iris-plugins.github.io/iris-website/en/guide/shortcuts/).
 - **[Plugins](https://iris-plugins.github.io/iris-website/en/guide/plugins/)**: install from the built-in directory or any GitHub repository. You review the permissions first.
@@ -65,25 +67,34 @@ Drop a file or folder onto the window, or press `⌘O` / `Ctrl+O`. These keys co
 
 | Key | Action |
 |---|---|
-| `Space` | Play or pause, or toggle 1:1 on a photo |
+| `Space` | Play or pause video, audio or animation. Toggle 1:1 on a still. |
 | `←` `→` | Seek in a video or browse photos only |
 | `Page Up` `Page Down` | Previous or next item, including videos |
 | `0` | Fit a photo to the window |
 | `1`–`5` / `X` | Rate a photo / clear its rating. The filmstrip shows stars and color labels. |
 | `G` / `P` / `I` | Toggle the filmstrip, slideshow or photo details |
+| `Shift+G` | Open the gallery for the current local selection. Press Enter or double-click to view a photo. Esc returns to the same position. |
+| `Shift+X` | Toggle the reject mark without deleting the photo |
+| `Shift+P` | Toggle shuffle for the slideshow |
 | `C` / `Esc` | Compare two local photos or return to a single photo |
 | Hold `Z` / `K` | Hold Z for a temporary size change. Press K to keep zoom and pan across photos. |
-| `⌘Z` / `Ctrl+Z` | Undo a star or color change. Add Shift to redo. |
+| `⌘Z` / `Ctrl+Z` | Undo a rating, color or reject change. Add Shift to redo. |
 | `Tab` | Sidebar |
 | `F` | Fullscreen |
 | `⌘P` / `Ctrl+P` | Command palette |
 | `⌘,` / `Ctrl+,` | Settings |
 
-In the mpv Classic scheme, use `⌘1`–`⌘5` on Mac or `Ctrl+1`–`Ctrl+5` on Windows to rate photos. `1` keeps its actual-size shortcut. Iris saves ratings in your profile and leaves the original file untouched. Privacy mode hides ratings and color labels and disables editing them.
+In the mpv Classic scheme, use `⌘1`–`⌘5` on Mac or `Ctrl+1`–`Ctrl+5` on Windows to rate photos. `1` keeps its actual-size shortcut. Iris keeps marks in your profile and leaves the originals untouched. Privacy mode hides marks and disables editing, photo copying and batch export.
 
-Open photo details with `I` to filter by rating or color and to turn on **Advance after rating**. Compare keeps the left photo fixed. Use the arrows to change the right photo. Zoom and pan affect both sides, and edits apply to the right photo. Comparison requires two supported photos from the same local folder with privacy mode off.
+Press `I` to filter by rating or color, hide rejected photos or enable **Advance after rating**. Choose **Date taken** in the sidebar to sort a local folder. Undated files stay at the end and the playback queue keeps its order.
 
-Click the zoom percentage to try **Native (Experimental)** for this window. The viewer can show a smaller preview while it decodes more detail. Unsupported images return to mpv. For screenshots or LUT previews, exit comparison and turn off native viewing.
+Right-click a local photo to copy the image for pasting into an app or copy the file for pasting into a folder. **Copy Filtered Photos to Folder…** copies the original files from the current results. With no filter this includes all local photos in the list. Iris gives conflicting copies new names and leaves existing files intact.
+
+Compare keeps the left photo fixed. Use the arrows to change the right photo. Zoom and pan affect both sides, and edits apply to the right photo. Comparison requires two supported photos from the same local folder with privacy mode off.
+
+Click the zoom percentage and choose **Fit to Width** to read a long image with the wheel. In the More menu, set the transparency background to dark, light or checkerboard. Local GIF, APNG and animated WebP files loop automatically. If a photo fails to open, the arrows continue from the failed item, even when the previous picture stays visible.
+
+Supported local photos use the native photo pipeline by default, showing a preview while decoding more detail; unsupported formats, sizes or color profiles fall back to mpv automatically. Exit comparison to save a supported native image. Local DNG, CR2, NEF, ARW and JPEG XL previews depend on available decoders, and an embedded preview may contain less detail than the original.
 
 See [all shortcuts](https://iris-plugins.github.io/iris-website/en/guide/shortcuts/), or continue with [Getting started](https://iris-plugins.github.io/iris-website/en/guide/getting-started/). Iris also opens files from the command line: `iris [PATH]`, or `iris -- -clip.mp4` for a path that starts with `-`.
 
@@ -141,8 +152,8 @@ crates/
 ├── iris-updater/          Client self-updater (depends only on iris-base): Ed25519-signed
 │                          manifest verification, SHA-256 staging, and in-place replacement
 │  # Plugin API and official plugins
-├── iris-api/              Plugin protocol shared by host and plugins (serde only, on crates.io)
-├── iris-plugin-sdk/       Guest-side SDK for writing Wasm plugins (on crates.io)
+├── iris-api/              Plugin protocol shared by host and plugins (serde only, source API 0.0.2)
+├── iris-plugin-sdk/       Guest-side SDK for Wasm plugins (use a local path until 0.0.2 is published)
 ├── iris-plugin-webdav/    Official WebDAV source plugin (iris.webdav)
 └── iris-plugin-guides/    Official composition guides plugin (iris.guides)
 examples/plugins/          Host regression fixtures (themes and SDK examples)
@@ -154,7 +165,7 @@ Dependencies point one way: `iris` → `iris-app` → `iris-plugin-host` → `ir
 
 </details>
 
-Design documents, currently in Chinese: [Architecture](docs/ARCHITECTURE.md) · [Decisions and roadmap](docs/DECISIONS.md) · [Design discussions](docs/DISCUSSIONS.md) · [Plugin contract](docs/PLUGINS.md) · [Plugin API 0.0.1 migration](docs/PLUGIN_API_0_0_1_MIGRATION.md) · [Plugin registry](docs/PLUGIN_REGISTRY.md) · [Plugin V2 architecture](docs/PLUGIN_V2_ARCHITECTURE.md) and [decisions](docs/PLUGIN_V2_DECISIONS.md) · [Testing](docs/TESTING.md) · [Changelog](CHANGELOG.md) (in English)
+Design documents, currently in Chinese: [Architecture](docs/ARCHITECTURE.md) · [Decisions and roadmap](docs/DECISIONS.md) · [Design discussions](docs/DISCUSSIONS.md) · [Plugin contract](docs/PLUGINS.md) · [Plugin API 0.0.2 guide](docs/PLUGIN_API_0_0_1_MIGRATION.md) · [Plugin registry](docs/PLUGIN_REGISTRY.md) · [Plugin V2 architecture](docs/PLUGIN_V2_ARCHITECTURE.md) and [decisions](docs/PLUGIN_V2_DECISIONS.md) · [Testing](docs/TESTING.md) · [Changelog](CHANGELOG.md) (in English)
 
 ## License
 

@@ -6,9 +6,9 @@ use gpui::{
     AnyElement, App, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
-use iris_app::playback::video_eq_profile_label_for;
+use iris_app::playback::video_eq_profile_label;
 use iris_app::{EqChannel, UiLocale};
-use iris_core::settings::{OnEof, VideoEqProfile};
+use iris_core::settings::{MAX_VIDEO_EQ, OnEof, VideoEqProfile};
 
 use super::{MoreAction, MoreActionRow, MoreStatic};
 use crate::assets::Icon;
@@ -16,10 +16,10 @@ use crate::theme::ThemeTokens;
 use crate::ui::WindowShell;
 use crate::ui::actions::ToggleMute;
 use crate::ui::controls::{DockOverflowControl, playback_mode_icon};
-use crate::ui::kit::form::{chip_button, stepper_for};
+use crate::ui::kit::form::{StepAvailability, chip_button, stepper_for};
 use crate::ui::kit::list_row::with_kb_focus_ring;
 use crate::ui::kit::{ellipsis_text, hbetween, hstack, icon, vstack};
-use crate::ui::popover::{PopoverAction, ScrollNode};
+use crate::ui::popover::{PluginStatusRow, PopoverAction, ScrollNode};
 use crate::ui::state::PopoverKind;
 use crate::ui::strings::settings::media::on_eof_label;
 use crate::ui::views::model_listener;
@@ -218,6 +218,17 @@ pub(super) fn build_overflow_nodes(
                     );
                 }
             }
+            DockOverflowControl::PluginStatus => {
+                for (pid, badge) in m.visible_status_badges() {
+                    nodes.push(
+                        PluginStatusRow {
+                            plugin_id: pid.to_owned(),
+                            badge: badge.clone(),
+                        }
+                        .into_node(MoreStatic::ReadOnlyStatus, MoreAction::Status),
+                    );
+                }
+            }
             DockOverflowControl::PhotoZoom => push_menu(
                 &mut nodes,
                 "ov-photo-zoom".into(),
@@ -333,6 +344,7 @@ pub(super) fn render_overflow_volume_row(
             .child(stepper_for(
                 "ov-vol",
                 disp,
+                StepAvailability::between(volume, 0.0, model.read(cx).settings().max_volume()),
                 silent,
                 loc,
                 t,
@@ -396,7 +408,7 @@ pub(super) fn render_eq_section(
                 let active = active_profile == Some(profile);
                 chip_button(
                     ("eq-profile", i),
-                    video_eq_profile_label_for(loc, profile),
+                    video_eq_profile_label(loc, profile),
                     active,
                     t,
                 )
@@ -422,7 +434,7 @@ pub(super) fn render_eq_section(
                 .flex_wrap()
                 .min_h(t.control_h_sm)
                 .child(
-                    ellipsis_text(ch.label_for(loc))
+                    ellipsis_text(ch.label(loc))
                         .flex_1()
                         .min_w(px(72.))
                         .text_size(t.text_sm)
@@ -431,6 +443,7 @@ pub(super) fn render_eq_section(
                 .child(stepper_for(
                     id,
                     disp,
+                    StepAvailability::between(val, -MAX_VIDEO_EQ, MAX_VIDEO_EQ),
                     val != 0,
                     loc,
                     t,

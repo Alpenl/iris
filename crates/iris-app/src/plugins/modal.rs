@@ -4,70 +4,96 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 
-use iris_api::{PluginModal, SidebarPanel};
+use iris_api::{ModalStatus, PluginModal, SidebarPanel};
 
-/// Consolidated async submission, inline validation error, and focus-dirty state
-/// for plugin-owned modals.
+/// Keep validation tied to the current draft without retaining a copy of secret inputs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum ModalFeedback {
+    #[default]
+    Current,
+    Edited,
+    Error(String),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PluginModalState {
-    submitting: Option<(String, String)>,
-    error: Option<String>,
+    owner: Option<(String, String)>,
+    submitting: bool,
+    feedback: ModalFeedback,
     focus_pending: bool,
 }
 
 impl PluginModalState {
+    fn owns(&self, pid: &str, modal_id: &str) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|(p, m)| p == pid && m == modal_id)
+    }
+
     pub fn begin_submit(
         &mut self,
         pid: &str,
         modal: &PluginModal,
         values: BTreeMap<String, String>,
     ) -> Option<BTreeMap<String, String>> {
-        if self
-            .submitting
-            .as_ref()
-            .is_some_and(|(p, m)| p == pid && m == &modal.id)
-        {
+        if self.is_submitting(pid, &modal.id) {
             return None;
         }
-        self.error = None;
-        self.submitting = Some((pid.to_owned(), modal.id.clone()));
+        self.owner = Some((pid.to_owned(), modal.id.clone()));
+        self.submitting = true;
+        self.feedback = ModalFeedback::Current;
         Some(values)
     }
 
-    pub fn clear_submitting_for(&mut self, pid: &str) -> bool {
-        if self.submitting.as_ref().is_some_and(|(p, _)| p == pid) {
-            self.submitting = None;
-            return true;
+    pub fn fail_submission_for(&mut self, pid: &str, message: Option<&str>) -> bool {
+        if !self.submitting || self.owner.as_ref().is_none_or(|(p, _)| p != pid) {
+            return false;
         }
-        false
-    }
-
-    pub fn set_error(&mut self, message: impl Into<String>) {
-        self.error = Some(message.into());
+        self.submitting = false;
+        if self.feedback != ModalFeedback::Edited {
+            self.feedback = message.map_or(ModalFeedback::Edited, |message| {
+                ModalFeedback::Error(message.to_owned())
+            });
+        }
+        true
     }
 
     pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+        match &self.feedback {
+            ModalFeedback::Error(message) => Some(message),
+            _ => None,
+        }
     }
 
-    pub fn clear_error(&mut self) {
-        self.error = None;
+    pub fn status<'m>(&self, modal: &'m PluginModal) -> Option<&'m ModalStatus> {
+        modal.status.as_ref().filter(|s| {
+            !self.submitting && self.feedback == ModalFeedback::Current && !s.text.trim().is_empty()
+        })
     }
 
-    pub fn clear_feedback(&mut self) {
-        self.submitting = None;
-        self.error = None;
+    pub fn on_edit(&mut self) {
+        self.feedback = ModalFeedback::Edited;
     }
 
     pub fn on_cancel(&mut self) {
-        self.submitting = None;
-        self.error = None;
-        self.focus_pending = true;
+        self.on_presentation(None);
     }
 
-    pub fn on_dirty(&mut self) {
-        self.submitting = None;
-        self.error = None;
+    pub(super) fn on_presentation(&mut self, active: Option<(&str, &PluginModal)>) {
+        // A reply completes the operation, even if its rendered content did not
+        // change. Editing during the request invalidates the result for this draft.
+        self.submitting = false;
+        if let Some((pid, modal)) = active {
+            if !self.owns(pid, &modal.id) {
+                self.owner = Some((pid.to_owned(), modal.id.clone()));
+                self.feedback = ModalFeedback::Current;
+            } else if self.feedback != ModalFeedback::Edited {
+                self.feedback = ModalFeedback::Current;
+            }
+        } else {
+            self.owner = None;
+            self.feedback = ModalFeedback::Current;
+        }
         self.focus_pending = true;
     }
 
@@ -84,9 +110,7 @@ impl PluginModalState {
     }
 
     pub fn is_submitting(&self, pid: &str, modal_id: &str) -> bool {
-        self.submitting
-            .as_ref()
-            .is_some_and(|(p, m)| p == pid && m == modal_id)
+        self.submitting && self.owns(pid, modal_id)
     }
 }
 
@@ -179,6 +203,8 @@ mod tests {
             subtitle: None,
             submit_label: None,
             cancel_label: None,
+            secondary_actions: Vec::new(),
+            status: None,
             widgets: Vec::new(),
             timer: None,
             width: None,
@@ -188,7 +214,52 @@ mod tests {
     }
 
     #[test]
-    fn clear_error_preserves_in_flight_submitting_lock() {
+    fn draft_changes_hide_prior_and_in_flight_status_until_resubmitted() {
+        let mut state = PluginModalState::default();
+        let mut modal = sample_modal("login");
+        modal.status = Some(iris_api::ModalStatus {
+            text: "Online".into(),
+            color: None,
+        });
+        let active = Some(("demo", &modal));
+        state.on_presentation(active);
+        assert!(state.status(&modal).is_some());
+        state.on_edit();
+        assert!(state.status(&modal).is_none());
+        assert!(
+            state
+                .begin_submit("demo", &modal, BTreeMap::new())
+                .is_some()
+        );
+        assert!(state.fail_submission_for("demo", Some("invalid host")));
+        assert_eq!(state.error(), Some("invalid host"));
+        state.on_edit();
+        assert_eq!(state.error(), None);
+        assert!(state.status(&modal).is_none());
+        assert!(
+            state
+                .begin_submit("demo", &modal, BTreeMap::new())
+                .is_some()
+        );
+        assert!(state.status(&modal).is_none());
+        state.on_edit();
+        state.on_presentation(active);
+        assert!(!state.is_submitting("demo", "login"));
+        assert!(state.status(&modal).is_none());
+        assert!(
+            state
+                .begin_submit("demo", &modal, BTreeMap::new())
+                .is_some()
+        );
+        state.on_presentation(active);
+        assert!(state.status(&modal).is_some());
+        state.on_edit();
+        state.on_presentation(Some(("other", &modal)));
+        assert!(state.status(&modal).is_some());
+    }
+
+    #[test]
+    fn editing_preserves_in_flight_submitting_lock() {
         let mut state = PluginModalState::default();
         let modal = sample_modal("login");
         let values = BTreeMap::from([("host".into(), "https://example.com".into())]);
@@ -200,21 +271,19 @@ mod tests {
         // Duplicate submit while in flight is blocked.
         assert_eq!(state.begin_submit("webdav", &modal, values.clone()), None);
 
-        state.set_error("invalid host");
-        assert_eq!(state.error(), Some("invalid host"));
-
-        // Editing a field clears only the inline error and keeps the single-flight lock intact.
-        state.clear_error();
+        // Editing invalidates feedback but keeps the single-flight lock intact.
+        state.on_edit();
         assert_eq!(state.error(), None);
         assert!(state.is_submitting("webdav", "login"));
         assert_eq!(state.begin_submit("webdav", &modal, values), None);
-        assert!(state.clear_submitting_for("webdav"));
+        assert!(state.fail_submission_for("webdav", Some("outdated failure")));
+        assert!(state.error().is_none());
         assert!(!state.is_submitting("webdav", "login"));
 
         // Full reset clears both error and submitting.
         let _ = state.begin_submit("webdav", &modal, BTreeMap::new());
-        state.set_error("failed");
-        state.clear_feedback();
+        assert!(state.fail_submission_for("webdav", Some("failed")));
+        state.on_cancel();
         assert_eq!(state.error(), None);
         assert!(!state.is_submitting("webdav", "login"));
     }

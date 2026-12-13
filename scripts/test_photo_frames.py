@@ -130,13 +130,14 @@ class SwatchTests(unittest.TestCase):
         self.assertTrue(frames.icc_matches(sample, guard.name))
         self.assertFalse(frames.icc_matches(sample, last.name))
 
-    def test_report_checks_both_files_but_reads_old_results(self):
+    def test_report_checks_both_files_and_rejects_missing_digests(self):
         source, snap = self.temp / "red-p3.png", self.temp / "snap.png"
         source.write_bytes(b"source")
         snap.write_bytes(b"frame")
         result = frames.icc_hashes(source, snap)
         verify = REPORT["verify_inputs"]
-        verify({}, source, snap)
+        with self.assertRaisesRegex(RuntimeError, "source_sha256"):
+            verify({}, source, snap)
         verify(result, source, snap)
         for file, key in [(source, "source_sha256"), (snap, "snap_sha256")]:
             original = file.read_bytes()
@@ -166,12 +167,39 @@ class FlipTests(unittest.TestCase):
         self.enterContext(patch.object(frames.time, "sleep"))
 
     def test_new_path_with_previous_width_and_correct_width_on_wrong_path_are_insufficient(self):
-        self.enterContext(patch.object(frames.time, "perf_counter", return_value=0.0))
-        self.iris.get.side_effect = [(self.files[0], 0.1), (self.files[1], 0.2), ("8064", 0.3),
-                                     (self.files[1], 0.4), ("8062", 0.5)]
+        ready = '{"media_ready":true,"photo_native":false}'
+        self.simulate_replies(("interaction", 0.1, ready), ("interaction", 0.2, ready),
+                              ("interaction", 0.2, ready))
+        self.iris.get_prop.side_effect = [self.files[0], self.files[1], "8064", self.files[1], "8062"]
         self.assertEqual(frames.wait_for_photo(self.iris, self.files[1], 0, 30, 8062), 0.5)
-        self.assertEqual(self.iris.get.call_args_list, [
+        self.assertEqual(self.iris.get_prop.call_args_list, [
             call("path"), call("path"), call("video-params/w"), call("path"), call("video-params/w")])
+
+    def test_native_wait_requires_committed_matching_identity_and_finished_source_size(self):
+        ready = dict(media_ready=True, photo_native=True, privacy=False, photo_upgrading=False,
+                     photo_source_size=[8062, 6048])
+        self.simulate_replies(
+            ("interaction", 0.1, json.dumps(ready | {"photo_upgrading": True})),
+            ("interaction", 0.1, json.dumps(ready | {"photo_source_size": [8064, 6048]})),
+            ("interaction", 0.1, json.dumps(ready)), ("photo-path-matches", 0.1, "false"),
+            ("interaction", 0.1, json.dumps(ready)), ("photo-path-matches", 0.1, "true"))
+        self.assertAlmostEqual(frames.wait_for_photo(self.iris, self.files[1], 0, 30, 8062), 0.6)
+        self.iris.get_prop.assert_not_called()
+
+    def test_ui_flip_native_excludes_identity_round_trip_and_never_queries_mpv(self):
+        ready = dict(media_ready=True, photo_native=True, privacy=False, photo_upgrading=False,
+                     photo_source_size=[8062, 6048])
+        for matches in ("false", "true"):
+            self.simulate_replies(("state", 0.01, "pos=0 video=(8062, 6048)"),
+                                  ("interaction", 0.01, json.dumps(ready)),
+                                  ("photo-path-matches", 0.15, matches))
+            if matches == "false":
+                with self.assertRaisesRegex(RuntimeError, "Expected current photo"):
+                    frames.ui_flip_step(self.iris, self.files[1], 8062, keys=())
+            else:
+                result = frames.ui_flip_step(self.iris, self.files[1], 8062, keys=())
+                self.assertEqual(result["ready_ms"], 20)
+        self.iris.get_prop.assert_not_called()
 
     def test_complete_sequence_and_burst_destination(self):
         with patch.object(frames, "wait_for_photo", return_value=0.25) as wait:
@@ -182,9 +210,9 @@ class FlipTests(unittest.TestCase):
         self.assertEqual([c.args[1] for c in wait.call_args_list], self.files[1:] + [self.files[18], self.files[8]])
 
     def test_property_response_after_deadline_does_not_count(self):
-        self.iris.get.side_effect = [(self.files[1], 0.2), ("8062", 31)]
-        with patch.object(frames.time, "perf_counter", side_effect=[0, 31]):
-            self.assertIsNone(frames.wait_for_photo(self.iris, self.files[1], 0, 30, 8062))
+        self.simulate_replies(("interaction", 31, '{"media_ready":true,"photo_native":false}'))
+        self.iris.get_prop.side_effect = [self.files[1], "8062"]
+        self.assertIsNone(frames.wait_for_photo(self.iris, self.files[1], 0, 30, 8062))
 
     def test_missing_file_and_failed_first_load_cannot_pass(self):
         self.iris.open_and_wait.return_value = None
@@ -204,7 +232,7 @@ class FlipTests(unittest.TestCase):
         clock = self.enterContext(patch.object(frames.time, "perf_counter", return_value=0.0))
         rows = iter(responses)
 
-        def reply(prefix, timeout):
+        def reply(prefix, timeout=20):
             command, elapsed, content = next(rows)
             self.assertEqual(prefix, f"[iris/control] {command} ")
             self.assertGreater(timeout, 0)
@@ -218,15 +246,15 @@ class FlipTests(unittest.TestCase):
         self.simulate_replies(("key", 0.05, "right handled=true"),
                               ("state", 0.02, "pos=0 video=(8064, 6048)"),
                               ("state", 0.01, "pos=0 video=(8062, 6048)"),
-                              ("interaction", 0.03, '{"media_ready":false}'),
+                              ("interaction", 0.03, '{"media_ready":false,"photo_native":false}'),
                               ("state", 0.01, "pos=0 video=(8062, 6048)"),
-                              ("interaction", 0.01, '{"media_ready":true}'))
-        self.iris.get.side_effect = [(self.files[1], 4.0), ("8062", 9.0)]
+                              ("interaction", 0.01, '{"media_ready":true,"photo_native":false}'))
+        self.iris.get_prop.side_effect = [self.files[1], "8062"]
         self.assertEqual(frames.ui_flip_step(self.iris, self.files[1], 8062), dict(
             file=self.files[1].name, ack_ms=50, probes=5, worst_reply_ms=30, ready_ms=130))
         self.assertEqual([c for c in self.iris.mock_calls if c[0] != "wait_for"], [
             call.send("key right"), call.send("state"), call.send("state"), call.send("interaction"),
-            call.send("state"), call.send("interaction"), call.get("path"), call.get("video-params/w")])
+            call.send("state"), call.send("interaction"), call.get_prop("path"), call.get_prop("video-params/w")])
 
     def test_ui_flip_rejects_invalid_readiness_late_replies_and_wrong_destinations(self):
         for value, elapsed, path, width, error in (
@@ -236,8 +264,8 @@ class FlipTests(unittest.TestCase):
         ):
             with self.subTest(error=error, path=path, width=width):
                 self.simulate_replies(("state", 0.01, "pos=0 video=(8062, 6048)"),
-                                      ("interaction", elapsed, '{"media_ready":' + value + '}'))
-                self.iris.get.side_effect = [(self.files[path], 1), (width, 2)]
+                                      ("interaction", elapsed, '{"photo_native":false,"media_ready":' + value + '}'))
+                self.iris.get_prop.side_effect = [self.files[path], width]
                 with self.assertRaisesRegex(RuntimeError, error):
                     frames.ui_flip_step(self.iris, self.files[1], 8062, keys=())
 
@@ -261,13 +289,13 @@ class FlipTests(unittest.TestCase):
     def test_ui_flip_queues_burst_before_collecting_each_ack(self):
         clock = self.simulate_replies(("key", 0.06, "left handled=true"), ("key", 0.02, "left handled=true"),
                                       ("state", 0.01, "pos=0 video=(8064, 6048)"),
-                                      ("interaction", 0.01, '{"media_ready":true}'))
+                                      ("interaction", 0.01, '{"media_ready":true,"photo_native":false}'))
 
         def sleep(seconds):
             clock.return_value += seconds
 
         frames.time.sleep.side_effect = sleep
-        self.iris.get.side_effect = [(self.files[0], 0.2), ("8064", 0.3)]
+        self.iris.get_prop.side_effect = [self.files[0], "8064"]
         result = frames.ui_flip_step(self.iris, self.files[0], 8064, keys=("left", "left"))
         self.assertEqual(self.iris.mock_calls[:2], [call.send("key left")] * 2)
         self.assertEqual(result["key_replies_ms"], [110, 80])
@@ -278,7 +306,7 @@ class FlipTests(unittest.TestCase):
         self.simulate_replies(("key", 0.01, "left handled=true"), ("key", 0.01, "right handled=true"))
         with self.assertRaisesRegex(RuntimeError, "unexpected left key"):
             frames.ui_flip_step(self.iris, self.files[0], 8064, keys=("left",) * 3)
-        self.iris.get.assert_not_called()
+        self.iris.get_prop.assert_not_called()
 
 
 if __name__ == "__main__":

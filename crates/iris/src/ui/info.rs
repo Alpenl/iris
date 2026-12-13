@@ -11,7 +11,7 @@ use iris_core::photo::ExifSummary;
 use iris_core::settings::Side;
 
 use super::WindowShell;
-use super::kit::{ellipsis_text, icon_button, panel_header, tip, vstack};
+use super::kit::{Button, ellipsis_text, panel_header, tip, vstack};
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
@@ -30,6 +30,11 @@ fn photo_format(
         "jpeg" | "jpg" => "JPEG",
         "png" => "PNG",
         "apng" => "APNG",
+        "jxl" => "JPEG XL",
+        "dng" => "DNG",
+        "cr2" => "Canon CR2",
+        "arw" => "Sony ARW",
+        "nef" => "Nikon NEF",
         "gif" => "GIF",
         "webp" => "WebP",
         "tiff" | "tif" => "TIFF",
@@ -317,25 +322,16 @@ pub(super) fn render_info_overlay(
     let vp = window.viewport_size();
     let pres = m.shell_presentation();
     let side_margin = if fullscreen { FLOAT_GAP } else { 12. };
-    let sidebar_w = if m.docked_sidebar_open() {
-        m.effective_sidebar_width_for(f32::from(vp.width), false)
-    } else {
-        0.
-    };
+    let sidebar_w = m.docked_sidebar_width(f32::from(vp.width));
     let video_w = (f32::from(vp.width) - sidebar_w).max(0.);
-    let docked_tb_h = if pres.docked_titlebar {
+    let docked_tb_h = if pres.titlebar == super::chrome::TitlebarState::Docked {
         f32::from(t.titlebar_h)
     } else {
         0.
     };
     let dock_h = m.effective_dock_height(t);
-    let docked_dock_h = if !fullscreen && pres.dock_visible && !pres.dock_floating {
-        dock_h
-    } else {
-        0.
-    };
-    let video_h = (f32::from(vp.height) - docked_tb_h - docked_dock_h).max(0.);
-    let mut bottom_reserve = if pres.dock_floating {
+    let video_h = (f32::from(vp.height) - docked_tb_h).max(0.);
+    let mut bottom_reserve = if pres.has_media {
         dock_h + pres.floating_dock.margin_bottom
     } else {
         0.
@@ -388,7 +384,7 @@ pub(super) fn render_info_overlay(
             )
     };
     let info_slot = m.chrome.probes.info_bounds.clone();
-    let close_btn = icon_button("info-close", Icon::Close, false, t)
+    let close_btn = Button::icon("info-close", Icon::Close, t)
         .tooltip(tip(
             loc.pick("关闭详情", "Close Info"),
             m.key_hint("toggle_info"),
@@ -397,8 +393,7 @@ pub(super) fn render_info_overlay(
             this.overlays.info_open = false;
             this.wake_cursor(cx);
             this.notify_ui(cx);
-        }))
-        .into_any_element();
+        }));
     let place_left = panel_on_left(m.settings().directory_side, fullscreen);
     let panel_box = div()
         .id("media-info")

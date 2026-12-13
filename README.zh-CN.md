@@ -19,7 +19,7 @@
 
 ![Iris 正在播放视频，侧栏显示播放列表](docs/images/player-zh.webp)
 
-Iris 可以播放视频和音频，也可以看照片。[libmpv](https://mpv.io) 负责音视频播放和默认的照片解码，界面用 Rust 和 [GPUI](https://www.gpui.rs) 编写，画面在单独的原生图层里显示。远程来源、主题和画面叠层由 WebAssembly 沙箱里的插件提供。
+Iris 可以播放视频和音频，也可以看照片。[libmpv](https://mpv.io) 负责音视频播放以及不支持静态照片的回退解码，界面用 Rust 和 [GPUI](https://www.gpui.rs) 编写，画面在单独的原生图层里显示。远程来源、主题和画面叠层由 WebAssembly 沙箱里的插件提供。
 
 > [!NOTE]
 > Iris 还在早期开发阶段，版本之间可能有较大改动。
@@ -32,13 +32,15 @@ Iris 可以播放视频和音频，也可以看照片。[libmpv](https://mpv.io)
 | macOS Intel | `Iris-<版本>-macos-x86_64.dmg` |
 | Windows x86_64 | `Iris-<版本>-windows-x86_64-setup.exe`，或者免安装的 `.zip` |
 
-安装包还没有签名和公证，第一次打开会被系统拦截，处理方法见[安装 Iris](https://iris-plugins.github.io/iris-website/guide/install/#首次打开)。之后 Iris 会自己更新。暂不支持 Linux。
+第一次打开时系统可能会提示风险，处理方法见[安装 Iris](https://iris-plugins.github.io/iris-website/guide/install/#首次打开)。之后 Iris 可以自动更新。暂不支持 Linux。
+
+macOS 版的签名方式见发行说明。首次升级到使用固定自签证书的版本时，钥匙串可能再次请求授权。确认请求来自可信的 Iris 后，可选择**始终允许**。后续使用同一证书签名的更新通常可沿用授权。这些自签版本未经 Apple 公证。
 
 ## 界面
 
 <table>
 <tr>
-<td width="50%" valign="top"><img src="docs/images/floating-zh.webp" alt="无边框窗口和悬浮控制栏"><br><b>无边框窗口和悬浮控制栏。</b>两种窗口和三种控制栏可以自由组合。</td>
+<td width="50%" valign="top"><img src="docs/images/floating-zh.webp" alt="无边框窗口和悬浮控制栏"><br><b>无边框窗口和悬浮控制栏。</b>点工作区旁的按钮即可切换无边框。单独观看时，指针移到上沿可唤出同一排按钮。</td>
 <td width="50%" valign="top"><img src="docs/images/photos-zh.webp" alt="照片、缩略图条和拍摄信息"><br><b>看照片。</b>识别内嵌色彩配置，显示拍摄信息和缩略图条，围绕指针缩放。</td>
 </tr>
 <tr>
@@ -51,7 +53,7 @@ Iris 可以播放视频和音频，也可以看照片。[libmpv](https://mpv.io)
 
 - **[播放](https://iris-plugins.github.io/iris-website/guide/playback/)**：硬件解码，不支持时自动改用软件解码；章节、A-B 循环、逐帧、0.25×–4× 倍速、续播、画面调整、截图，以及系统媒体键。
 - **[字幕与音频](https://iris-plugins.github.io/iris-website/guide/subtitles-audio/)**：双字幕、字幕样式、按句跳转、延迟调整、音效预设和输出设备切换。
-- **[照片](https://iris-plugins.github.io/iris-website/guide/photos/)**：广色域显示、HEIC、EXIF 信息、幻灯片；远程照片只读取需要的部分。
+- **[照片](https://iris-plugins.github.io/iris-website/guide/photos/)**：从图库总览到并排比较，按标记筛选并复制原图，也能循环看动图。远程照片只读取需要的部分。
 - **[播放列表与浏览](https://iris-plugins.github.io/iris-website/guide/sidebar/)**：跨文件夹和远程来源的队列、M3U 导入导出、收藏、书签，内置 WebDAV 可以直接连 NAS。
 - **[外观与预设](https://iris-plugins.github.io/iris-website/guide/appearance/)**：六套内置主题、四档界面大小、工作区预设，以及 [Iris、mpv、PotPlayer、IINA](https://iris-plugins.github.io/iris-website/guide/shortcuts/) 四套快捷键。
 - **[插件](https://iris-plugins.github.io/iris-website/guide/plugins/)**：从内置目录或任意 GitHub 仓库安装，安装前先由你确认权限。
@@ -65,25 +67,34 @@ Iris 可以播放视频和音频，也可以看照片。[libmpv](https://mpv.io)
 
 | 按键 | 作用 |
 |---|---|
-| `Space` | 播放或暂停，看照片时切换 1:1 |
+| `Space` | 播放或暂停音视频、动图。看静态图时切换 1:1 |
 | `←` `→` | 视频快退、快进，看照片时只在照片之间翻页 |
 | `Page Up` `Page Down` | 上一个、下一个媒体，包含视频 |
 | `0` | 让照片适应窗口 |
 | `1`–`5` / `X` | 给照片评星 / 清除评分。缩略图条会显示星级和色标。 |
 | `G` / `P` / `I` | 分别开关缩略图条、幻灯片、照片详情 |
+| `Shift+G` | 打开当前筛选结果的图库。按 Enter 或双击看大图，按 Esc 回到原位置。 |
+| `Shift+X` | 标记或取消淘汰，保留原文件 |
+| `Shift+P` | 开关幻灯片随机播放 |
 | `C` / `Esc` | 并排比较两张本地照片 / 返回单图 |
 | 按住 `Z` / 按 `K` | 临时切换显示比例 / 翻页时保持缩放和位置 |
-| `⌘Z` / `Ctrl+Z` | 撤销评分或色标修改。加按 Shift 重做。 |
+| `⌘Z` / `Ctrl+Z` | 撤销评分、色标或淘汰标记。加按 Shift 重做。 |
 | `Tab` | 侧栏 |
 | `F` | 全屏 |
 | `⌘P` / `Ctrl+P` | 命令面板 |
 | `⌘,` / `Ctrl+,` | 设置 |
 
-使用 mpv 经典方案时，Mac 用 `⌘1`–`⌘5` 评分，Windows 用 `Ctrl+1`–`Ctrl+5`。单按 `1` 仍切换原尺寸。评分保存在个人配置里，不改动原图。隐私模式下，评分和色标都会隐藏，无法编辑。
+使用 mpv 经典方案时，Mac 用 `⌘1`–`⌘5` 评分，Windows 用 `Ctrl+1`–`Ctrl+5`。单按 `1` 仍切换原尺寸。标记保存在个人配置里，原图保持不变。隐私模式会隐藏标记，停用标记编辑、复制照片和批量导出。
 
-按 `I` 打开照片详情，可以按星级、色标筛选，也可以开启「评分后自动下一张」。并排比较时，左图固定，方向键切换右图。缩放和平移两边联动，评分和色标只改右图。请在非隐私模式下选择同一文件夹中受支持的两张本地照片。
+按 `I` 打开照片详情，可以按星级、色标筛选，隐藏已淘汰的照片，或开启「评分后自动下一张」。在侧栏选择「拍摄时间」可以给本地目录排序，缺失时间的文件始终排在末尾，播放队列顺序保持不变。
 
-点缩放百分比可为当前窗口开启「原生显示（实验）」。照片会先显示预览，放大时再补充细节。遇到不支持的图片时回到 mpv。需要截图或预览 LUT 时，请退出比较并关闭原生显示。
+右键点本地照片，选「复制图片」可粘贴到其他应用，选「复制文件」可粘贴到文件夹。「复制筛选结果到文件夹…」会复制当前结果里的原文件。没有筛选时，范围是列表里的所有本地照片。遇到同名文件，Iris 会为副本另取名字，保留已有文件。
+
+并排比较时，左图固定，方向键切换右图。缩放和平移两边联动，评分和色标只改右图。请在非隐私模式下选择同一文件夹中受支持的两张本地照片。
+
+点缩放百分比选择「适应宽度」，再用滚轮阅读长图。「更多」菜单可把透明区域背景切换为深色、浅色或棋盘格。本地 GIF、APNG 和动态 WebP 会自动循环。遇到坏图时，画面可能保留上一张，方向键从出错的位置继续翻页。
+
+受支持的本地照片默认启用原生照片管线，会先显示预览，放大时再补充细节；不支持的格式、尺寸或色彩配置会自动回退到 mpv。退出比较后可为支持的原生图片截图。本地 DNG、CR2、NEF、ARW 和 JPEG XL 的预览能力取决于可用的解码器，内嵌预览的细节可能少于原图。
 
 完整列表见[快捷键与鼠标](https://iris-plugins.github.io/iris-website/guide/shortcuts/)，更多用法从[快速上手](https://iris-plugins.github.io/iris-website/guide/getting-started/)开始。也可以在命令行里打开文件：`iris [路径]`；路径以 `-` 开头时用 `iris -- -clip.mp4`。
 
@@ -141,18 +152,17 @@ crates/
 ├── iris-updater/          客户端自动更新（只依赖 iris-base）：Ed25519 签名清单校验、
 │                          流式 SHA-256 下载暂存与跨平台原地替换
 │  # 插件接口与官方插件
-├── iris-api/              宿主与插件共用的协议（protocol: 2 / ABI: 2 / 接口 0.0.1，仅依赖 serde，
-│                          已发布 crates.io）
-├── iris-plugin-sdk/       Wasm 插件（Guest 侧）开发 SDK（0.0.1，已发布 crates.io）
+├── iris-api/              宿主与插件共用的协议（protocol 2 / ABI 2，源码接口 0.0.2，仅依赖 serde）
+├── iris-plugin-sdk/       Wasm 插件开发 SDK（源码 0.0.2，发布前使用本地路径）
 ├── iris-plugin-webdav/    官方 WebDAV 数据源插件（iris.webdav，独立版本 0.1.0）
 └── iris-plugin-guides/    官方构图辅助线插件（iris.guides，独立版本 0.1.0）
 examples/
-├── registry.json          兼容 <= v0.0.26 客户端的社区目录镜像（仅 iris-plugins/*，schema_version = 1）
+├── registry.json          社区发现目录样例（schema_version = 1，api_version = 0.0.2）
 └── plugins/               宿主回归测试夹具（写插件请用 iris-plugins 组织的模板）
     ├── slate-minimal/     纯声明式极简无边框 Theme v2 + 单工作区预设示例
     ├── daylight-studio/   纯声明式浅色 Theme v2 + 细线 SVG 图标包示例
-    ├── nordic-glass/      纯声明式冰蓝暗色 Theme v2 + IINA 悬浮双行胶囊示例
-    ├── pot-studio/        纯声明式高密度双行工作台 Theme v2 示例
+    ├── nordic-glass/      纯声明式冰蓝暗色 Theme v2 + 圆润 SVG 图标包示例
+    ├── pot-studio/        纯声明式紧凑暗色 Theme v2 + 锐利几何 SVG 图标包示例
     ├── cinema-ui/         纯声明式暗琥珀主题示例（不含 Wasm 代码）
     ├── watch-stats/       观影计时与富播放快照 Rust Wasm 插件示例
     └── virtual-audio/     虚拟音频流与 SDK 构建器 Rust Wasm 插件示例
@@ -164,7 +174,7 @@ scripts/                   项目检查与构建工具
 
 </details>
 
-设计文档：[架构](docs/ARCHITECTURE.md) · [决策与路线图](docs/DECISIONS.md) · [决议讨论录](docs/DISCUSSIONS.md) · [插件契约](docs/PLUGINS.md) · [插件 API 0.0.1 迁移](docs/PLUGIN_API_0_0_1_MIGRATION.md) · [社区插件目录规范](docs/PLUGIN_REGISTRY.md) · [Plugin V2 架构](docs/PLUGIN_V2_ARCHITECTURE.md)与[决议](docs/PLUGIN_V2_DECISIONS.md) · [测试](docs/TESTING.md) · [变更日志](CHANGELOG.md)（英文）
+设计文档：[架构](docs/ARCHITECTURE.md) · [决策与路线图](docs/DECISIONS.md) · [决议讨论录](docs/DISCUSSIONS.md) · [插件契约](docs/PLUGINS.md) · [插件 API 0.0.2 升级指南](docs/PLUGIN_API_0_0_1_MIGRATION.md) · [社区插件目录规范](docs/PLUGIN_REGISTRY.md) · [Plugin V2 架构](docs/PLUGIN_V2_ARCHITECTURE.md)与[决议](docs/PLUGIN_V2_DECISIONS.md) · [测试](docs/TESTING.md) · [变更日志](CHANGELOG.md)（英文）
 
 ## 许可
 

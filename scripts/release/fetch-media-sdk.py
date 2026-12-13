@@ -207,23 +207,24 @@ def _normalize_member_name(member_name: str) -> str:
     return normalized
 
 
+WINDOWS_RUNTIME_FILES = frozenset({
+    "media-sdk/prefix/lib/mpv.lib",
+    "media-sdk/compliance/build-manifest.json",
+})
+
+
 def _is_test_runtime_member(member_name: str) -> bool:
     normalized = _normalize_member_name(member_name)
     parts = PurePosixPath(normalized).parts
     if not parts or parts[0] == "/" or ".." in parts:
         raise RuntimeError(f"Unsafe tar member path in prebuilt media SDK: {member_name!r}")
-    if len(parts) < 3 or parts[0] != "media-sdk" or parts[1] != "prefix":
-        return False
-    if parts[2] == "bin":
-        return True
-    return parts[2:] == ("lib", "mpv.lib")
+    return parts[:3] == ("media-sdk", "prefix", "bin") or normalized in WINDOWS_RUNTIME_FILES
 
 
 def repack_test_runtime(full_archive: Path, output_archive: Path) -> None:
-    """Extract only `media-sdk/prefix/bin` and `media-sdk/prefix/lib/mpv.lib` for CI test runtime."""
+    """Keep Windows runtime binaries, the import library and the original SDK checksums."""
     output_archive.parent.mkdir(parents=True, exist_ok=True)
-    kept = 0
-    has_import_lib = False
+    missing = set(WINDOWS_RUNTIME_FILES)
     try:
         with (
             tarfile.open(os.fspath(full_archive), "r|gz") as src,
@@ -235,21 +236,21 @@ def repack_test_runtime(full_archive: Path, output_archive: Path) -> None:
                 if member.issym() or member.islnk():
                     raise RuntimeError(f"Unexpected symlink in Windows test runtime: {member.name!r}")
                 normalized = _normalize_member_name(member.name)
-                if normalized == "media-sdk/prefix/lib/mpv.lib":
-                    has_import_lib = True
+                if normalized in WINDOWS_RUNTIME_FILES:
+                    if not member.isfile() or normalized not in missing:
+                        raise RuntimeError(f"Invalid or duplicate Windows runtime file: {normalized}")
+                    missing.remove(normalized)
                 info = copy.copy(member)
                 info.name = normalized
                 fileobj = src.extractfile(member) if member.isfile() else None
                 dst.addfile(info, fileobj)
-                kept += 1
+        if missing:
+            raise RuntimeError(
+                f"Prebuilt media SDK {full_archive} missing expected Windows test runtime files: {sorted(missing)}"
+            )
     except BaseException:
         output_archive.unlink(missing_ok=True)
         raise
-    if kept == 0 or not has_import_lib:
-        output_archive.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"Prebuilt media SDK {full_archive} missing expected Windows test runtime files (kept={kept}, mpv.lib={has_import_lib})"
-        )
 
 
 def _write_github_output(github_output: Path | None, reused: bool) -> None:

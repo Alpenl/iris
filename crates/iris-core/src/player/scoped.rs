@@ -162,8 +162,8 @@ impl Session {
         self.reset_backend_for_load()?;
         self.machine.on_eof = settings.on_eof;
         let mut owned = options(playback.profile);
-        if let Some(photo) = &playback.photo {
-            owned.extend(photo.mpv_options());
+        if playback.kind == Kind::Photo {
+            owned.extend(self.photo_load_options(playback.photo.as_ref()));
         } else if (!user_open || settings.resume_playback)
             && !playback.is_live
             && matches!(playback.kind, Kind::Video | Kind::Audio)
@@ -199,7 +199,7 @@ impl Session {
         let attachment_count = playback.attachments.len();
         let kind = playback.kind;
         let is_live = playback.is_live;
-        let title = playback.title.clone();
+        let title = (!playback.title.trim().is_empty()).then(|| playback.title.clone());
         let photo = playback.photo.clone();
         self.prepare_enhancements_for_load();
         let ops = self.machine.begin_load(
@@ -207,7 +207,7 @@ impl Session {
             MediaIdentity {
                 local_path: None,
                 uri: uri.to_uri_string(),
-                title: Some(title),
+                title,
                 private_identity: false,
                 kind,
                 photo,

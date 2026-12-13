@@ -9,11 +9,13 @@ pub mod model;
 pub mod playback;
 pub mod plugins;
 pub mod sidebar_pages;
+pub mod text_match;
 pub mod updater;
 pub mod window_routing;
 pub mod workbench;
 
 pub use iris_core::locale::{AppLocale, UiLocale};
+pub use text_match::{CaseInsensitiveNeedle, contains_lowercased_needle};
 
 pub use catalog::{
     BookmarkAction, CatalogController, CatalogCounts, CompletedFavoriteScan, DirRow,
@@ -21,29 +23,30 @@ pub use catalog::{
     PhotoColorFilter, PhotoFilter, PhotoRatingFilter, PlaylistExportOutcome, PlaylistImportOutcome,
     QueueOrder, SAVE_EVERY, StepAction, StoreFlushIntent, StoreFlushReceipt, can_step_queue,
     default_playlist_export_dir, ensure_m3u8_extension, export_queue_to_m3u8_file,
-    fav_uri_to_catalog_item, load_playlist_from_path, parse_direct_stream_input,
-    parse_direct_stream_input_for, plan_open_paths, playlist_entries_to_queue_items,
-    resolve_queue_paths,
+    fav_uri_to_catalog_item, load_playlist_from_path, parse_direct_stream_input, plan_open_paths,
+    playlist_entries_to_queue_items, resolve_queue_paths,
 };
 pub use iris_updater::{UpdaterEvent, UpdaterState};
 pub use model::{
-    AppModel, EffectiveShellConfig, HostAnnotationCompletion, LocalOpen, MediaOpenCommit,
+    AppModel, EffectiveShellConfig, HostAnnotationCompletion, LocalOpenIntent, MediaOpenCommit,
     PhotoHistoryAction, PresetDeleteOutcome, PresetSaveOutcome, PresetSwitchOutcome,
     ResetAppearanceOutcome, ThemeSelectError,
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
-pub use model::{DebugStateSnapshot, DebugUiSnapshot, parse_debug_filter};
+pub use model::{
+    DebugBoundsJson, DebugColorsJson, DebugPluginsJson, DebugRect, DebugShellJson, DebugSizesJson,
+    DebugStateSnapshot, DebugToolbarButtonJson, DebugUiJson, DebugUiSnapshot, DebugWindowSize,
+    debug_json_rect, debug_json_string, parse_debug_filter,
+};
 pub use playback::{
     EofOutcome, EqChannel, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot, PendingSubtitles,
     PlaybackActionOutcome, PlaybackController, PlaybackDomainChanges, PlaybackEventReport,
     PlaybackOrchestrator, PlaybackView, PlayerProgress, SessionPort, SlideshowContext,
     SlideshowInterval, SlideshowState, SlideshowTick, SubtitleFlushOutcome, VideoAttachSlot,
-    WindowShutdownCoordinator, aspect_label, aspect_label_for, audio_channels_label,
-    audio_channels_label_for, audio_eq_preset_label, audio_eq_preset_label_for,
-    compute_now_playing, deinterlace_label, deinterlace_label_for, player_action_error_label,
-    player_action_error_label_for, should_prevent_display_sleep, should_recover_after_gpu_reset,
-    split_open_paths, track_label, track_label_for, video_eq_profile_label,
-    video_eq_profile_label_for,
+    WindowShutdownCoordinator, aspect_label, audio_channels_label, audio_eq_preset_label,
+    compute_now_playing, deinterlace_label, player_action_error_label,
+    should_prevent_display_sleep, should_recover_after_gpu_reset, split_open_paths, track_label,
+    video_eq_profile_label,
 };
 pub use plugins::{
     ActiveSource, ActiveStreamMeta, AuditCapabilityGroup, CapabilityAuditEntry,
@@ -53,12 +56,11 @@ pub use plugins::{
     PluginController, PluginDiagnosticsSnapshot, PluginDirectoryState, PluginDomainChanges,
     PluginGithubCardState, PluginGithubMirror, PluginLogEntry, PluginModalState, PluginRegistry,
     PluginSideEffect, PluginSourceView, PluginThemeOption, PluginThemeStatus, QuotaItem,
-    RegistryEntry, RegistryKind, SourceHealth, StartedThumbnailFetch, ThumbKey, ThumbnailCache,
-    ViewTimerSlot, can_seek_skip_range, capability_audit_groups, error_code_label,
-    error_code_label_for, filtered_registry_entries, find_plugin_playlist_index,
-    plugin_theme_options, plugin_theme_status_for, remote_search_query, resolve_playlist_current,
-    run_view_timer, should_record_progress, should_suppress_playback_error_toast,
-    theme_suggested_layout,
+    RegistryEntry, RegistryKind, SourceError, SourceErrorKind, SourceHealth, StartedThumbnailFetch,
+    ThumbKey, ThumbnailCache, ViewTimerSlot, can_seek_skip_range, capability_audit_groups,
+    error_code_label, filtered_registry_entries, find_plugin_playlist_index, plugin_theme_options,
+    plugin_theme_status_for, remote_search_query, resolve_playlist_current, run_view_timer,
+    should_record_progress, should_suppress_playback_error_toast,
 };
 pub use sidebar_pages::{BrowseRecentItem, browse_home_recent_items};
 pub use updater::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterController, UpdaterTransition};
@@ -68,17 +70,15 @@ pub use window_routing::{
 };
 pub use workbench::{
     BOTTOM_DRAWER_HEIGHT_RATIO, BOTTOM_DRAWER_MIN_H, BOTTOM_DRAWER_TOP_CLEARANCE,
-    BackupImportOutcome, COMPACT_SIDEBAR_WINDOW_H, FIT_ASPECT_DEADBAND, FitWindowRect,
-    InitialWindowMode, InitialWindowState, MIN_DOCKED_SIDEBAR_WINDOW_W, MIN_SIDE_DRAWER_WINDOW_W,
-    MIN_WINDOW_SIZE, NARROW_SIDEBAR_LAYOUT_W, PORTRAIT_ASPECT_RATIO, PresetDeleteStep,
-    PresetSaveStep, PresetSwitchStep, ResizeEdge, SIDE_DRAWER_MAX_W, ShortcutRecordOutcome,
-    SidebarLayoutMode, SidebarWidthParams, StartupWorkbench, WindowFitAnchor, WindowStateSnapshot,
-    WorkRect, WorkbenchController, WorkbenchDomainChanges, WorkbenchSyncSnapshot,
+    COMPACT_SIDEBAR_WINDOW_H, FIT_ASPECT_DEADBAND, FitWindowRect, InitialWindowMode,
+    InitialWindowState, MIN_DOCKED_SIDEBAR_WINDOW_W, MIN_SIDE_DRAWER_WINDOW_W, MIN_WINDOW_SIZE,
+    NARROW_SIDEBAR_LAYOUT_W, PORTRAIT_ASPECT_RATIO, PresetDeleteStep, PresetSaveStep,
+    PresetSwitchStep, ResizeEdge, SIDE_DRAWER_MAX_W, ShortcutRecordOutcome, SidebarLayoutMode,
+    SidebarWidthParams, StartupWorkbench, WindowFitAnchor, WindowStateSnapshot, WorkRect,
+    WorkbenchController, WorkbenchDomainChanges, WorkbenchSyncSnapshot,
     apply_appearance_reset_defaults, aspect_within_deadband, compute_auto_sidebar_width,
     compute_bottom_drawer_height, compute_fitted_window_rect, compute_side_drawer_width,
-    compute_sidebar_adjusted_window_rect, constrain_aspect_resize_rect,
-    effective_video_display_size, fit_video_viewport_size, initial_window_size,
-    initial_window_state, max_sidebar_width, resolve_responsive_sidebar_width,
-    resolve_sidebar_layout_mode, sidebar_compact_height_at, sidebar_floats_at,
-    sidebar_is_narrow_at,
+    constrain_aspect_resize_rect, effective_video_display_size, fit_video_viewport_size,
+    initial_window_size, initial_window_state, max_sidebar_width, resolve_responsive_sidebar_width,
+    resolve_sidebar_layout_mode, sidebar_compact_height_at, sidebar_is_narrow_at,
 };

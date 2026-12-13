@@ -11,17 +11,14 @@ use serde::{Deserialize, Serialize};
 use crate::library::{Entry, FolderEntry, Kind, SortBy, SortOrder, natural_cmp};
 use crate::media_uri::MediaUri;
 
-/// Active sidebar page: what plays next (`Playlist`) or finding something else (`Browse`).
-///
-/// Stored as the old tab names so older builds still read new presets: `Browse` is written
-/// as `"files"` and also reads the retired `"sources"` / `"plugins"` tabs; `Playlist` is
-/// written and read as `"queue"`.
+/// Active sidebar page. Stored names belong to the preset format, independently
+/// of the names presented in the UI or in the plugin API.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum SidebarMode {
     #[serde(rename = "queue")]
     Playlist,
     #[default]
-    #[serde(rename = "files", alias = "sources", alias = "plugins")]
+    #[serde(rename = "files")]
     Browse,
 }
 
@@ -162,6 +159,8 @@ pub fn sort_catalog_items(items: &mut [CatalogItem], by: SortBy, ascending: bool
         (false, false) => {
             let ord = match by {
                 SortBy::Name => natural_cmp(&a.name, &b.name),
+                // The asynchronous date pass starts from this deterministic tie order.
+                SortBy::DateTaken => return natural_cmp(&a.name, &b.name),
                 SortBy::Modified => a
                     .modified_secs
                     .cmp(&b.modified_secs)
@@ -1124,23 +1123,17 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn sidebar_mode_reads_retired_tabs_and_writes_names_old_builds_understand() {
+    fn sidebar_mode_serde_uses_canonical_names() {
         for (raw, mode) in [
             ("\"files\"", SidebarMode::Browse),
-            ("\"sources\"", SidebarMode::Browse),
-            ("\"plugins\"", SidebarMode::Browse),
             ("\"queue\"", SidebarMode::Playlist),
         ] {
             assert_eq!(serde_json::from_str::<SidebarMode>(raw).unwrap(), mode);
+            assert_eq!(serde_json::to_string(&mode).unwrap(), raw);
         }
-        assert_eq!(
-            serde_json::to_string(&SidebarMode::Browse).unwrap(),
-            "\"files\""
-        );
-        assert_eq!(
-            serde_json::to_string(&SidebarMode::Playlist).unwrap(),
-            "\"queue\""
-        );
+        for unknown in ["\"browse\"", "\"sources\"", "\"plugins\"", "\"playlist\""] {
+            assert!(serde_json::from_str::<SidebarMode>(unknown).is_err());
+        }
         assert_eq!(SidebarMode::default(), SidebarMode::Browse);
     }
 

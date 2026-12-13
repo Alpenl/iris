@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use iris_plugin_sdk::{
     api::{
-        Color, PluginModal, is_valid_id,
+        Color, FieldCondition, PluginModal, is_valid_id,
         v2::{HostCommand, source::SourceDescriptor},
     },
     ui::{self, ModalBuilder},
@@ -16,6 +16,7 @@ use super::protocol::{WebDavAuth, WebDavConnection, normalize_dav_path};
 
 pub(super) const ADD_MODAL_ID: &str = "webdav.add";
 pub(super) const EDIT_MODAL_ID: &str = "webdav.edit";
+pub(super) const TEST_ACTION_ID: &str = "test";
 
 pub(super) fn toast(msg: impl Into<String>) -> Vec<HostCommand> {
     vec![ui::toast(msg)]
@@ -116,8 +117,8 @@ pub(super) fn build_modal_with_probe(
     };
     let (auth_key, username) = match existing.map(|c| &c.auth) {
         Some(WebDavAuth::Basic { username }) => ("basic", username.as_str()),
-        Some(WebDavAuth::Bearer) => ("bearer", ""),
-        Some(WebDavAuth::None) => ("none", ""),
+        Some(WebDavAuth::Bearer) => ("token", ""),
+        Some(WebDavAuth::None) => ("anonymous", ""),
         None => ("basic", ""),
     };
     let base_val = existing
@@ -155,27 +156,48 @@ pub(super) fn build_modal_with_probe(
             auth_key,
             [
                 ("basic", "账号密码"),
-                ("bearer", "令牌"),
-                ("none", "不需要"),
+                ("token", "令牌"),
+                ("anonymous", "不需要"),
             ],
             None,
         )
-        .input("username", "用户名", username, "选「账号密码」时填写")
-        .secret_input("secret", "密码", "选「令牌」时在这里填令牌")
-        .label(sec_hint, true, false)
+        .input_when(
+            "username",
+            "用户名",
+            username,
+            "输入用户名",
+            FieldCondition::equals("auth", "basic"),
+        )
+        .secret_input_when(
+            "password",
+            "密码",
+            "输入密码",
+            FieldCondition::equals("auth", "basic"),
+        )
+        .secret_input_when(
+            "token",
+            "令牌",
+            "输入访问令牌",
+            FieldCondition::equals("auth", "token"),
+        )
+        .label_when(
+            sec_hint,
+            true,
+            false,
+            FieldCondition::equals_any("auth", ["basic", "token"]),
+        )
         .input("base_path", "从哪个文件夹开始", base_val, "/Movies")
-        .label("可留空，从根目录开始", true, false);
+        .label("可留空，从根目录开始", true, false)
+        .secondary_action(TEST_ACTION_ID, "测试连接")
+        .submit_label("保存并连接")
+        .cancel_label("取消");
     if let Some(count) = probe_items {
-        builder = builder.badge(
-            format!("✓ 已连通 · {count} 项"),
+        builder = builder.status(
+            format!("已连通 · {count} 项"),
             Some(Color::Hex("#34D399".into())),
-            None,
         );
     }
-    builder
-        .submit_label("保存并连接")
-        .cancel_label("取消")
-        .build()
+    builder.build()
 }
 
 pub(super) struct ValidatedServer {
@@ -211,19 +233,36 @@ pub(super) fn validate_modal_submit(
     let name = field("name").trim();
     let endpoint = field("endpoint").trim();
     let username = field("username").trim();
-    let secret = field("secret");
+    let (auth, secret) = match field("auth") {
+        "anonymous" => (WebDavAuth::None, ""),
+        "basic" => {
+            if username.is_empty() {
+                return Err("选了「账号密码」就要填用户名。填上用户名，或换一种登录方式。".into());
+            }
+            (
+                WebDavAuth::Basic {
+                    username: username.into(),
+                },
+                field("password"),
+            )
+        }
+        "token" => (WebDavAuth::Bearer, field("token")),
+        _ => return Err("请选择有效的登录方式。".into()),
+    };
+    let invalid_basic_user = matches!(auth, WebDavAuth::Basic { .. })
+        && (username.len() > 256 || username.contains([':', '\r', '\n', '\0']));
+    let invalid_secret =
+        auth != WebDavAuth::None && (secret.len() > 2048 || secret.contains(['\r', '\n', '\0']));
     if name.is_empty()
         || name.len() > 256
         || name.chars().any(char::is_control)
         || endpoint.len() > 4096
         || field("base_path").len() > 4096
-        || username.len() > 256
-        || secret.len() > 2048
-        || username.contains([':', '\r', '\n', '\0'])
-        || secret.contains(['\r', '\n', '\0'])
+        || invalid_basic_user
+        || invalid_secret
     {
         return Err(
-            "名称、地址、用户名或密码里有不支持的字符，或者太长了。检查一下再保存。".into(),
+            "名称、地址、用户名或凭据里有不支持的字符，或者太长了。检查一下再保存。".into(),
         );
     }
     let mut url = validate_stream_url(endpoint).map_err(
@@ -231,29 +270,32 @@ pub(super) fn validate_modal_submit(
     )?;
     url.set_query(None);
     url.set_fragment(None);
-    let auth = match field("auth") {
-        "none" | "" => WebDavAuth::None,
-        "basic" if !username.is_empty() => WebDavAuth::Basic {
-            username: username.into(),
-        },
-        "bearer" => WebDavAuth::Bearer,
-        _ => return Err("选了「账号密码」就要填用户名。填上用户名，或换一种登录方式。".into()),
-    };
     let reuse = edit.is_some_and(|old| {
-        old.auth == auth && url::Url::parse(&old.endpoint).is_ok_and(|u| u.origin() == url.origin())
+        old.auth == auth
+            && super::config::secret_key(old).is_some()
+            && url::Url::parse(&old.endpoint).is_ok_and(|u| u.origin() == url.origin())
     });
     if auth != WebDavAuth::None && secret.is_empty() && !reuse {
-        return Err(
-            "还没填密码或令牌。新添加的位置，或改了地址、登录方式、用户名后，都要重新填一次。"
-                .into(),
-        );
+        return Err(match auth {
+            WebDavAuth::Basic { .. } => {
+                "还没填密码。新添加的位置，或改了地址、登录方式、用户名后，都要重新填一次。"
+            }
+            WebDavAuth::Bearer => {
+                "还没填令牌。新添加的位置，或改了地址、登录方式后，都要重新填一次。"
+            }
+            WebDavAuth::None => unreachable!(),
+        }
+        .into());
     }
     let id = edit.map_or_else(
         || allocate_id(servers, name, url.as_str()),
         |old| old.id.clone(),
     );
-    let credential_key =
-        (reuse && auth != WebDavAuth::None).then(|| super::config::secret_key(edit.unwrap()));
+    let credential_key = if reuse {
+        edit.and_then(super::config::secret_key).map(str::to_owned)
+    } else {
+        None
+    };
     let conn = WebDavConnection {
         id,
         name: name.into(),

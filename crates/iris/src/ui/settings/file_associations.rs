@@ -12,7 +12,7 @@ use iris_core::locale::UiLocale;
 
 use super::super::WindowShell;
 use super::super::kit::{
-    ButtonSize, ButtonVariant, badge_pill, button, ellipsis_text, hbetween, hstack, section_label,
+    Button, ButtonSize, ButtonVariant, badge_pill, ellipsis_text, hbetween, hstack, section_label,
     surface_card, tip, vstack,
 };
 use super::super::strings::settings as s_str;
@@ -55,7 +55,7 @@ pub(super) fn render_file_associations_section(
                 ),
             };
 
-            let register_btn = button(
+            let register_btn = Button::text(
                 "file-assoc-register-btn",
                 s_str::file_assoc_register_open_btn(loc),
                 ButtonVariant::Primary,
@@ -99,7 +99,7 @@ pub(super) fn render_file_associations_section(
                 .child(register_btn)
                 .when(show_remove, |d| {
                     d.child(
-                        button(
+                        Button::text(
                             "file-assoc-unregister-btn",
                             s_str::file_assoc_unregister_btn(loc),
                             ButtonVariant::Secondary,

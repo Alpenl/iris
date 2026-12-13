@@ -265,6 +265,7 @@ impl WindowShell {
             return true;
         }
         let handle = match drag.target {
+            ScrollbarTarget::Gallery => &self.catalog_ui.gallery.scroll,
             ScrollbarTarget::Files => &self.catalog_ui.dir_scroll,
             ScrollbarTarget::Queue => &self.catalog_ui.queue_scroll,
         };
@@ -360,14 +361,18 @@ impl WindowShell {
         let handled = match layer {
             RootNavLayer::Blocked | RootNavLayer::Palette => false,
             RootNavLayer::Workspace => {
-                self.sidebar_kb_nav_active() && self.handle_sidebar_workspace_key(key, window, cx)
+                if self.sidebar_kb_nav_active() {
+                    self.handle_sidebar_workspace_key(key, window, cx)
+                } else {
+                    self.gallery_key(key, cx)
+                }
             }
             RootNavLayer::HostConsent if key == "enter" => {
                 self.approve_host_consent(window, cx);
                 true
             }
             RootNavLayer::PluginModal if key == "enter" => {
-                self.submit_active_plugin_modal(window, cx);
+                self.submit_active_plugin_modal(None, window, cx);
                 true
             }
             RootNavLayer::BuiltinDialog => match key {
@@ -539,8 +544,6 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.catalog_ui.hovered_queue_row = None;
-        self.catalog_ui.hovered_recent_row = None;
         self.catalog_ui.source_tab_dropdown_open = false;
         self.plugin_ui.active_slider_drag = None;
         self.app.set_sidebar_mode(target_mode);
@@ -709,14 +712,11 @@ impl WindowShell {
                         {
                             self.app.remove_queue_at(qix);
                             let next_page = self.app.playlist_page();
-                            let new_len = self.catalog().queue().len();
                             self.catalog_ui.playlist_focus = clamp_playlist_focus(
                                 &next_page,
                                 Some(PlaylistFocusTarget::Queue(qix)),
                             )
                             .or_else(|| initial_playlist_focus(&next_page, None));
-                            self.catalog_ui.hovered_queue_row =
-                                self.catalog_ui.hovered_queue_row.filter(|&h| h < new_len);
                             self.broadcast_queue_changed_now(Some(window), cx);
                             self.notify_ui(cx);
                         }

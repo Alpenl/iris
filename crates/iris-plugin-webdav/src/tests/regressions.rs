@@ -129,18 +129,15 @@ fn configure_uses_a_valid_modal_id_and_submits_to_the_same_connection() {
 }
 
 #[test]
-fn max_length_64_byte_connection_id_opens_valid_modal_and_derives_valid_secret_key() {
+fn max_length_64_byte_connection_id_opens_valid_modal_and_preserves_credential_key() {
     let (mut plugin, mut host) = fixture("https://nas.example/dav/");
     let id_64 = "a".repeat(64);
     assert!(is_valid_id(&id_64));
     plugin.servers[0].id = id_64.clone();
-    plugin.servers[0].credential_key = None;
 
-    let fallback_key = config::secret_key(&plugin.servers[0]);
-    assert!(
-        is_valid_id(&fallback_key),
-        "fallback secret key `{fallback_key}` must stay within 64-byte is_valid_id"
-    );
+    let cred_key = config::secret_key(&plugin.servers[0]).expect("valid cred.<hex> key");
+    assert!(is_valid_id(cred_key));
+    let expected_key = cred_key.to_owned();
 
     let commands = plugin
         .event(
@@ -171,16 +168,26 @@ fn max_length_64_byte_connection_id_opens_valid_modal_and_derives_valid_secret_k
                         ("endpoint".into(), "https://nas.example/dav/".into()),
                         ("auth".into(), "basic".into()),
                         ("username".into(), "test".into()),
-                        ("secret".into(), String::new()),
+                        ("password".into(), String::new()),
                     ]),
+                    action: None,
                 },
             ),
             &mut host,
         )
         .unwrap();
+    assert!(submit_cmds.is_empty());
+    let probe_cmds = complete_probe(
+        &mut plugin,
+        &mut host,
+        1,
+        "https://nas.example",
+        "https://nas.example/dav/",
+        true,
+    );
     assert!(
-        submit_cmds.is_empty(),
-        "valid 64-byte ID edit should submit StateWrite, got {submit_cmds:?}"
+        probe_cmds.is_empty(),
+        "valid 64-byte ID edit should submit StateWrite after probe, got {probe_cmds:?}"
     );
     let (write_op, task) = host.pop();
     let Task::StateWrite {
@@ -194,7 +201,7 @@ fn max_length_64_byte_connection_id_opens_valid_modal_and_derives_valid_secret_k
     assert_eq!(decoded[0].id, id_64);
     assert_eq!(
         decoded[0].credential_key.as_deref(),
-        Some(fallback_key.as_str())
+        Some(expected_key.as_str())
     );
     let finish = plugin
         .event(
@@ -214,7 +221,7 @@ fn max_length_64_byte_connection_id_opens_valid_modal_and_derives_valid_secret_k
 
 #[test]
 fn long_names_and_duplicate_name_suffixes_allow_credentialed_connections() {
-    for auth in ["basic", "bearer"] {
+    for (auth, secret_field) in [("basic", "password"), ("token", "token")] {
         let (mut plugin, mut host) = fixture("https://nas.example/dav/");
         let name = "abcdefghijklmnopqrstuvwxyz123456";
         // Force allocation of a suffix in addition to the longest generated slug.
@@ -230,14 +237,24 @@ fn long_names_and_duplicate_name_suffixes_allow_credentialed_connections() {
                             ("endpoint".into(), "https://nas.example/dav/".into()),
                             ("auth".into(), auth.into()),
                             ("username".into(), "test".into()),
-                            ("secret".into(), "new-secret".into()),
+                            (secret_field.into(), "new-secret".into()),
                         ]),
+                        action: None,
                     },
                 ),
                 &mut host,
             )
             .unwrap();
         assert!(commands.is_empty());
+        let probe_cmds = complete_probe(
+            &mut plugin,
+            &mut host,
+            1,
+            "https://nas.example",
+            "https://nas.example/dav/",
+            false,
+        );
+        assert!(probe_cmds.is_empty());
         let (write_secret, task) = host.pop();
         let Task::SecretWrite {
             key,
@@ -248,6 +265,7 @@ fn long_names_and_duplicate_name_suffixes_allow_credentialed_connections() {
             panic!("expected secret write")
         };
         assert!(is_valid_id(&key));
+        assert!(key.starts_with("cred."));
         assert_eq!(secret, "new-secret");
         plugin
             .event(
@@ -279,7 +297,7 @@ fn long_names_and_duplicate_name_suffixes_allow_credentialed_connections() {
                 &mut host,
             )
             .unwrap();
-        assert_eq!(config::secret_key(&plugin.servers[1]), key);
+        assert_eq!(config::secret_key(&plugin.servers[1]), Some(key.as_str()));
     }
 }
 
@@ -355,13 +373,23 @@ fn removing_connection_clears_editing_target_across_all_open_windows() {
                     values: BTreeMap::from([
                         ("name".into(), "NAS".into()),
                         ("endpoint".into(), "https://fresh.example/dav/".into()),
-                        ("auth".into(), "none".into()),
+                        ("auth".into(), "anonymous".into()),
                     ]),
+                    action: None,
                 },
             ),
             &mut host,
         )
         .unwrap();
+    let probe_cmds = complete_probe(
+        &mut plugin,
+        &mut host,
+        2,
+        "https://fresh.example",
+        "https://fresh.example/dav/",
+        false,
+    );
+    assert!(probe_cmds.is_empty());
     let (add_state_op, _) = host.pop();
     plugin
         .event(
@@ -386,8 +414,9 @@ fn removing_connection_clears_editing_target_across_all_open_windows() {
                     values: BTreeMap::from([
                         ("name".into(), "Stale Overwrite".into()),
                         ("endpoint".into(), "https://stale.example/dav/".into()),
-                        ("auth".into(), "none".into()),
+                        ("auth".into(), "anonymous".into()),
                     ]),
+                    action: None,
                 },
             ),
             &mut host,

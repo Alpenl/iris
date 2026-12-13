@@ -110,12 +110,7 @@ pub fn resolve_queue_paths(paths: Vec<PathBuf>) -> Vec<QueueItem> {
 }
 
 /// Parses and validates a user-supplied direct stream URL or local path fallback.
-pub fn parse_direct_stream_input(raw_url: &str, title: Option<String>) -> DirectStreamTarget {
-    parse_direct_stream_input_for(iris_core::locale::UiLocale::ZhHans, raw_url, title)
-}
-
-/// Locale-parameterized variant of [`parse_direct_stream_input`].
-pub fn parse_direct_stream_input_for(
+pub fn parse_direct_stream_input(
     locale: iris_core::locale::UiLocale,
     raw_url: &str,
     title: Option<String>,
@@ -139,7 +134,7 @@ pub fn parse_direct_stream_input_for(
             .map(str::to_owned)
             .unwrap_or_else(|| parsed.host_str().unwrap_or(fallback_title).to_owned())
     });
-    let kind = library::kind_of(Path::new(&name)).unwrap_or(Kind::Video);
+    let kind = library::stream_kind(&parsed);
     DirectStreamTarget::Remote(Box::new(RemoteMediaRequest {
         uri: MediaUri::HttpUrl(clean_url.clone()),
         title: name,
@@ -188,11 +183,15 @@ impl CatalogController {
     /// Closes any active plugin browse view and resets `active_source` to `Local`, bumping `dir_generation`
     /// so late browse pages or local refreshes cannot clobber the transition.
     pub fn close_plugin_browse(&mut self, plugins: &mut PluginController) -> PluginBatchOutcome {
+        // Every local open fences old plugin requests, including sibling
+        // turns. Only switching sources invalidates the local row index here.
         self.bump_dir_generation();
+        if !self.active_source.is_local() {
+            self.built_rows_key = None;
+        }
         let out = plugins.close_browse(&mut self.active_source);
         self.plugin_sort_override = None;
         self.active_source = ActiveSource::Local;
-        self.built_rows_key = None;
         out
     }
 
@@ -350,15 +349,11 @@ impl CatalogController {
                     MediaUri::Plugin {
                         plugin_id,
                         source_id,
-                        entry_id,
+                        ..
                     } => {
-                        let bm_folder = b
-                            .folder_id
-                            .as_deref()
-                            .or_else(|| (!entry_id.is_empty()).then_some(entry_id.as_str()));
                         plugin_id == &ps.plugin_id
                             && source_id == &ps.source_id
-                            && bm_folder == ps.folder_id.as_deref()
+                            && b.folder_id.as_deref() == ps.folder_id.as_deref()
                     }
                     _ => false,
                 })
@@ -437,17 +432,13 @@ impl CatalogController {
             MediaUri::Plugin {
                 plugin_id,
                 source_id,
-                entry_id,
+                ..
             } => {
                 self.sidebar_mode = SidebarMode::Browse;
-                let folder_id = bm
-                    .folder_id
-                    .clone()
-                    .or_else(|| (!entry_id.is_empty()).then(|| entry_id.clone()));
                 BookmarkAction::BrowsePlugin {
                     plugin_id: plugin_id.clone(),
                     source_id: source_id.clone(),
-                    folder_id,
+                    folder_id: bm.folder_id.clone(),
                 }
             }
             MediaUri::HttpUrl(url) => BookmarkAction::OpenDirectStream {

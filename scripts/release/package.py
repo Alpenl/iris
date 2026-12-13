@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Build Iris against the verified media SDK and package without system media fallbacks.
 
-Use --mode local for unsigned distributions. For a signed release, run
+Use --mode local for distributions without Developer ID or Authenticode.
+Only macOS --resume --package-only may use a local Keychain continuity identity.
+For a signed release, run
 --prepare-only before provisioning signing credentials (optionally reusing
 Rust source artifacts from --prepare-rust-only via --reuse-rust, and deferring
 media runtime verification on cross-architecture compile hosts via
@@ -15,6 +17,7 @@ Rust compliance requires cargo-deny 0.22.0 and the workspace Cargo.lock.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import gzip
 import hashlib
 import json
@@ -37,6 +40,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.dont_write_bytecode = True
 os.environ.setdefault("NoDefaultCurrentDirectoryInExePath", "1")
 sys.path.insert(0, str(Path(__file__).parent))
+import macos_identity
+from package_manifest import AD_HOC_SIGNING, CONTINUITY_SIGNING, RUST_TARGETS
 from plugin_runtime import verify_runtime_receipt
 from importlib.util import spec_from_file_location, module_from_spec
 _spec = spec_from_file_location("media_recipe", Path(__file__).with_name("build-media.py"))
@@ -45,7 +50,8 @@ _spec.loader.exec_module(_media)
 run = _media.run
 
 SIGNING_ENV = ("IRIS_WINDOWS_PFX", "IRIS_WINDOWS_PFX_PASSWORD", "IRIS_TIMESTAMP_URL",
-               "IRIS_MAC_SIGN_IDENTITY", "IRIS_NOTARY_PROFILE", "IRIS_NOTARY_KEYCHAIN")
+               "IRIS_MAC_SIGN_IDENTITY", "IRIS_NOTARY_PROFILE", "IRIS_NOTARY_KEYCHAIN",
+               *macos_identity.ENV_NAMES)
 DMG_CREATE_RETRY_DELAYS = (2.0, 5.0, 10.0)
 
 
@@ -88,6 +94,11 @@ wasmtime-internal-core wasmtime-internal-jit-debug wasmtime-internal-jit-icache-
 wasmtime-internal-versioned-export-macros winapi-i686-pc-windows-gnu winapi-x86_64-pc-windows-gnu
 zune-inflate
 """.split())
+
+# alloc-stdlib 0.2.4 omits the workspace license from its published subdirectory.
+# Its locked sibling ships this exact file from the repository root:
+# https://github.com/dropbox/rust-alloc-no-stdlib/blob/ae42d22078b98549e987d2f03d12df7b984fde47/LICENSE
+ALLOC_STDLIB_LICENSE_SHA256 = "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae"
 
 
 def resolve_metadata_licenses(lock_path=None):
@@ -295,11 +306,12 @@ def imports_pe(path):
     return names
 
 
-def windows_dependencies(executable, prefix, manifest, destination):
+def windows_dependencies(executable, prefix, manifest, destination, *, debug_executable=False):
     available = {p.name.lower(): p for p in prefix.rglob("*.dll")}
     # OS components only. Third party runtimes must come from our checksum manifest.
     system = set("advapi32 avrt bcrypt cabinet cfgmgr32 comctl32 comdlg32 crypt32 cryptbase cryptnet d2d1 d3d11 d3d12 d3dcompiler_47 dcomp dbghelp dnsapi dwrite dwmapi dxgi dxva2 gdi32 hid imm32 iphlpapi kernel32 kernelbase mf mfplat mfreadwrite mfuuid mmdevapi mpr msimg32 msvcrt ncrypt netapi32 normaliz ntdll ole32 oleacc oleaut32 opengl32 powrprof propsys psapi rpcrt4 secur32 setupapi shell32 shcore shlwapi synchronization ucrtbase user32 userenv usp10 uxtheme version windowscodecs winhttp wininet winmm winscard winspool wintrust ws2_32 wtsapi32".split())
-    system.update({"bcryptprimitives", "icuuc"})
+    # The Windows photo renderer calls GetStandardColorSpaceProfileW from mscms.dll.
+    system.update({"bcryptprimitives", "icuuc", "mscms"})
     queue = [executable]
     seen = set()
     graph = {}
@@ -321,6 +333,9 @@ def windows_dependencies(executable, prefix, manifest, destination):
                 if not target.exists():
                     shutil.copy2(source, target)
                 queue.append(target)
+            elif debug_executable and binary == executable and key == "vcruntime140.dll":
+                # Only the CI debug host links the dynamic CRT. Packages use +crt-static.
+                continue
             elif key.removesuffix(".dll") not in system and not key.startswith(("api-ms-win-", "ext-ms-win-")):
                 raise RuntimeError(f"Unapproved external DLL {dep} imported by {binary}; refusing host fallback")
     return graph
@@ -498,9 +513,20 @@ def rust_notices(destination, env, checkpoint, state):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(original, target)
                 files.append(custom_posix)
+        crate = f"{package['name']}@{package['version']}"
+        if not files and crate == "alloc-stdlib@0.2.4" and package["license"] == "BSD-3-Clause":
+            shared = vendor / "alloc-no-stdlib-2.0.4" / "LICENSE"
+            if shared.is_symlink() or not shared.is_file():
+                raise RuntimeError(f"Missing shared upstream license for {crate}")
+            notice = shared.read_bytes()
+            if hashlib.sha256(notice).hexdigest() != ALLOC_STDLIB_LICENSE_SHA256:
+                raise RuntimeError(f"Shared upstream license checksum mismatch for {crate}")
+            target = notices / directory.name / "LICENSE"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(notice)
+            files.append(target.name)
         upstream_notice = bool(files)
         if not files:
-            crate = f"{package['name']}@{package['version']}"
             if (
                 crate not in allowed_metadata_licenses
                 or not package["license"]
@@ -666,7 +692,7 @@ def prepare_rust_only(output, version, mode, resume, parser):
 
 MEDIA_EXTENSIONS = (
     "mp4", "m4v", "mkv", "mov", "webm", "avi", "ts", "m2ts", "flv", "wmv", "mpg", "mpeg",
-    "jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "avif", "tif", "tiff", "bmp",
+    "jpg", "jpeg", "png", "apng", "webp", "gif", "heic", "heif", "avif", "tif", "tiff", "bmp", "dng", "cr2", "nef", "arw", "jxl",
     "mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "alac", "aiff", "wma",
 )
 
@@ -888,7 +914,17 @@ def check_plugin_runtime(payload, windows, output):
     )
 
 
-def sign_payload(payload, executable, frameworks, notices, graph, target, mode, version, windows, output):
+def verify_macos_signature(payload, continuity):
+    if continuity is not None:
+        macos_identity.verify_identity(payload, continuity.sha256)
+    else:
+        run(["codesign", "--verify", "--deep", "--strict", payload])
+
+
+def sign_payload(payload, executable, frameworks, notices, graph, target, mode, version, windows, output,
+                 continuity=None):
+    if continuity is not None and (windows or mode != "local"):
+        raise RuntimeError("Keychain continuity signing requires a local macOS package")
     release = mode == "release"
     record = {"mode": mode, "signing": "unsigned-local", "notarization": "not-requested",
               "target": target, "version": version, "native_dependencies": graph}
@@ -898,15 +934,14 @@ def sign_payload(payload, executable, frameworks, notices, graph, target, mode, 
             run([*signer, file])
         record["signing"] = "authenticode-verified"
     if not windows:
-        signing = ["--timestamp", "--options", "runtime"] if release else []
-        identity = os.environ["IRIS_MAC_SIGN_IDENTITY"] if release else "-"
-        for file in sorted(frameworks.glob("*.dylib")):
-            run(["codesign", "--force", "--sign", identity, *signing, file])
-            run(["codesign", "--verify", "--strict", file])
-        record["signing"] = "developer-id-hardened-runtime" if release else "ad-hoc-local-not-developer-id"
         if release:
             # The sealed resource records the release requirement. The external manifest records the outcome.
+            record["signing"] = "developer-id-hardened-runtime"
             record["notarization"] = "required; see accompanying build manifest for result"
+        elif continuity is not None:
+            record.update(signing=CONTINUITY_SIGNING, signing_certificate_sha256=continuity.sha256)
+        else:
+            record["signing"] = AD_HOC_SIGNING
     (notices / "package-manifest.json").write_text(
         json.dumps(record, indent=2) + "\n", encoding="utf-8", newline="\n"
     )
@@ -914,8 +949,19 @@ def sign_payload(payload, executable, frameworks, notices, graph, target, mode, 
         # Pulley64 executes Wasm bytecode in read-only memory without JIT executable pages.
         # Resources/Iris.entitlements stays an empty <dict/>; reject any unapproved entitlement.
         entitlements = ROOT / "Resources/Iris.entitlements"
-        run(["codesign", "--force", "--sign", identity, *signing, "--entitlements", entitlements, payload])
-        run(["codesign", "--verify", "--deep", "--strict", payload])
+        with (continuity.signer() if continuity is not None else nullcontext()) as signer:
+            if continuity is not None:
+                sha1, keychain = signer
+                signing = ["--keychain", keychain, "--timestamp=none", "-s", sha1]
+            elif release:
+                signing = ["--sign", os.environ["IRIS_MAC_SIGN_IDENTITY"], "--timestamp", "--options", "runtime"]
+            else:
+                signing = ["--sign", "-"]
+            for file in sorted(frameworks.glob("*.dylib")):
+                run(["codesign", "--force", *signing, file])
+                run(["codesign", "--verify", "--strict", file])
+            run(["codesign", "--force", *signing, "--entitlements", entitlements, payload])
+        verify_macos_signature(payload, continuity)
         signed = run(["codesign", "--display", "--entitlements", ":-", payload])
         begin, end = signed.find("<?xml"), signed.rfind("</plist>")
         if begin < 0 or end < begin or plistlib.loads(signed[begin:end + len("</plist>")].encode()) != plistlib.loads(entitlements.read_bytes()):
@@ -1033,13 +1079,11 @@ def main():
     parser.add_argument("--defer-rust-source", action="store_true", help="Defer Rust license gate, notices, and vendor archive reuse until --finalize-unsigned --resume --reuse-rust (only allowed with --prepare-only)")
     parser.add_argument("--defer-official-plugins", action="store_true", help="Defer canonical official Wasm plugin verification until --finalize-unsigned --resume with IRIS_VERIFIED_OFFICIAL_PLUGINS (only allowed with --prepare-only)")
     parser.add_argument("--warm-cache-only", action="store_true", help="Verify SDK and compile release binary to warm Cargo cache without writing checkpoints or source archives (only allowed with --prepare-only --defer-rust-source --defer-official-plugins)")
-    parser.add_argument(
-        "--source-mode",
-        choices=["embedded", "sidecar"],
-        default="sidecar",
-        help="sidecar (default) ships source archives alongside the installers; embedded includes them in compliance/"
-    )
     args = parser.parse_args()
+    # Remove all continuity inputs before even a verification subprocess can inherit them.
+    continuity = macos_identity.take_identity(
+        allowed=sys.platform == "darwin" and args.mode == "local" and args.resume and args.package_only
+    )
     if args.defer_media_verify and not args.prepare_only:
         parser.error("--defer-media-verify is only allowed with --prepare-only")
     if args.defer_rust_source and not args.prepare_only:
@@ -1109,7 +1153,7 @@ def main():
         env = {key: value for key, value in os.environ.items() if key not in SIGNING_ENV}
         env["MPV_LIB_DIR"] = str(prefix / "lib")
         env["PKG_CONFIG_PATH"] = str(prefix / "lib/pkgconfig")
-        target = {"windows-x86_64": "x86_64-pc-windows-msvc", "macos-arm64": "aarch64-apple-darwin", "macos-x86_64": "x86_64-apple-darwin"}[manifest["target"]]
+        target = RUST_TARGETS[manifest["target"]]
         if windows:
             env["RUSTFLAGS"] = "-C target-feature=+crt-static -C link-arg=/PDBALTPATH:%_PDB%"
         else:
@@ -1120,9 +1164,8 @@ def main():
         return
     checkpoint = output / "package-checkpoint.json"
     identity = {"application": application_inputs(), "sdk_manifest": sha(compliance / "build-manifest.json"),
-                "mode": args.mode, "version": args.version, "target": manifest["target"]}
-    identity["source_mode"] = args.source_mode
-    identity["media_source"] = media_digest
+                "mode": args.mode, "version": args.version, "target": manifest["target"],
+                "media_source": media_digest}
     state = {"identity": identity}
     if checkpoint.exists():
         state = json.loads(checkpoint.read_text(encoding="utf-8"))
@@ -1230,7 +1273,7 @@ def main():
     env = {key: value for key, value in os.environ.items() if key not in SIGNING_ENV}
     env["MPV_LIB_DIR"] = str(prefix / "lib")
     env["PKG_CONFIG_PATH"] = str(prefix / "lib/pkgconfig")
-    target = {"windows-x86_64": "x86_64-pc-windows-msvc", "macos-arm64": "aarch64-apple-darwin", "macos-x86_64": "x86_64-apple-darwin"}[manifest["target"]]
+    target = RUST_TARGETS[manifest["target"]]
     if windows:
         # Avoid shipping an untracked VCRUNTIME DLL; strip host absolute PDB path from PE debug directory.
         env["RUSTFLAGS"] = "-C target-feature=+crt-static -C link-arg=/PDBALTPATH:%_PDB%"
@@ -1321,12 +1364,23 @@ def main():
     sources = {file.name: file for file in sorted(archive_dir.glob("*.tar.gz"))}
     sources[media_archive.name] = media_archive
     source_names = {name: f"{artifact}.{name}" for name in sources}
+    if not windows and not release and state.get("distributions") and not state.get("payload"):
+        raise RuntimeError("Completed distributions require a signed payload checkpoint")
     if state.get("payload"):
         if tree_hashes(stage) != state["payload"]:
             raise RuntimeError("Completed signed package payload changed or disappeared")
         package = state["manifest"]
         if not windows:
-            run(["codesign", "--verify", "--deep", "--strict", payload])
+            if not release:
+                signing = CONTINUITY_SIGNING if continuity is not None else AD_HOC_SIGNING
+                expected = continuity.sha256 if continuity is not None else None
+                if (package.get("signing") != signing or package.get("signing_certificate_sha256") != expected
+                        or package.get("mode") != args.mode or package.get("notarization") != "not-requested"):
+                    raise RuntimeError("macOS signing identity changed since the payload checkpoint")
+                sealed = json.loads((packaged_notices / "package-manifest.json").read_text(encoding="utf-8"))
+                if sealed != package:
+                    raise RuntimeError("Signed package manifest differs from its checkpoint")
+            verify_macos_signature(payload, continuity)
             if release:
                 run(["xcrun", "stapler", "validate", payload])
         # The checkpoint covers the payload tree, not an earlier smoke receipt.
@@ -1336,25 +1390,21 @@ def main():
             shutil.rmtree(stage)
         executable, frameworks = stage_payload(payload, built, windows, args.version)
         shutil.copytree(notices, packaged_notices)
-        if args.source_mode == "embedded":
-            for name, file in sources.items():
-                shutil.copy2(file, packaged_notices / name)
-        else:
-            (packaged_notices / "CORRESPONDING-SOURCE.txt").write_text(
-                "Full third-party license notices, pinned upstream revisions (sources.lock.json), and\n"
-                "build configuration are embedded in this compliance/ directory.\n"
-                "Download these exact corresponding source archives from the same GitHub Release as\n"
-                "this Iris distribution:\n"
-                + "".join(f"{sha(sources[name])}  {filename}\n" for name, filename in sorted(source_names.items())),
-                encoding="utf-8",
-                newline="\n",
-            )
+        (packaged_notices / "CORRESPONDING-SOURCE.txt").write_text(
+            "Full third-party license notices, pinned upstream revisions (sources.lock.json), and\n"
+            "build configuration are embedded in this compliance/ directory.\n"
+            "Download these exact corresponding source archives from the same GitHub Release as\n"
+            "this Iris distribution:\n"
+            + "".join(f"{sha(sources[name])}  {filename}\n" for name, filename in sorted(source_names.items())),
+            encoding="utf-8",
+            newline="\n",
+        )
         graph = windows_dependencies(executable, prefix, manifest, frameworks) if windows else mac_dependencies(
             executable, prefix, manifest, frameworks, manifest["target"].removeprefix("macos-"))
         package = sign_payload(payload, executable, frameworks, packaged_notices, graph,
-                               target, args.mode, args.version, windows, output)
+                               target, args.mode, args.version, windows, output, continuity=continuity)
         # Execute the actual staged/signed host before notarizing or checkpointing.
-        # A codesign verification alone cannot prove that JIT mappings are permitted.
+        # A codesign verification alone cannot prove that the pulley64 plugin runtime boots cleanly.
         check_plugin_runtime(payload, windows, output)
         notarize_payload(payload, package, windows, release, output)
         state.update(payload=tree_hashes(stage), manifest=package)
@@ -1390,12 +1440,11 @@ def main():
             run(["codesign", "--verify", "--strict", setup])
             run(["xcrun", "stapler", "validate", setup])
 
-    if args.source_mode == "sidecar":
-        for name, file in sources.items():
-            shutil.copy2(file, output / source_names[name])
+    for name, file in sources.items():
+        shutil.copy2(file, output / source_names[name])
     for binary in (zip_path, setup):
         bundle = {**package, "binary_sha256": state["distributions"][binary.name], "media_build": manifest,
-                  "corresponding_source": source_names if args.source_mode == "sidecar" else "embedded"}
+                  "corresponding_source": source_names}
         if release and not windows and binary == setup:
             bundle["disk_image_notarization"] = "accepted-and-stapled"
         (output / (binary.name + ".build-manifest.json")).write_text(

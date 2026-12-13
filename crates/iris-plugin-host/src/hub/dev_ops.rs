@@ -143,7 +143,7 @@ impl Worker {
         if self.config.installer.is_bundled(&plugin) {
             return Err(ErrorCode::Denied);
         }
-        if self.uninstalling.contains(&plugin) {
+        if self.uninstalling.contains_key(&plugin) {
             return Err(ErrorCode::Backpressure);
         }
         let Some(target_path) = path.or_else(|| self.get_dev_source(&plugin)) else {
@@ -177,7 +177,7 @@ impl Worker {
                 )?;
                 let manifest = match &decision {
                     DevReloadDecision::Applied { installed, .. } => {
-                        installer.read_prior_manifest(installed).map(Arc::new)
+                        installer.read_manifest(installed).map(Arc::new)
                     }
                     DevReloadDecision::Escalated { .. } => None,
                 };
@@ -210,7 +210,10 @@ impl Worker {
         match result {
             Ok((DevReloadDecision::Applied { installed, version }, manifest)) => {
                 let installed = *installed;
-                if self.shutdown || cancelled || self.uninstalling.contains(&installed.plugin_id) {
+                if self.shutdown
+                    || cancelled
+                    || self.uninstalling.contains_key(&installed.plugin_id)
+                {
                     return;
                 }
                 let Some(state) = self.plugins.get_mut(&installed.plugin_id) else {
@@ -261,7 +264,7 @@ impl Worker {
             )) => {
                 if self.shutdown
                     || cancelled
-                    || self.uninstalling.contains(&plugin_id)
+                    || self.uninstalling.contains_key(&plugin_id)
                     || !self.plugins.contains_key(&plugin_id)
                 {
                     return;
@@ -489,7 +492,9 @@ mod tests {
         client.dismiss_review(escalated.id).unwrap();
 
         // 4. Uninstall clears in-memory dev_sources.
-        client.uninstall("vendor.live", false).unwrap();
+        client
+            .uninstall("vendor.live", &reloaded.installation_id, false)
+            .unwrap();
         wait_notice(&client, Duration::from_secs(10), |n| match n {
             Notice::Uninstalled(id) if id == "vendor.live" => Some(()),
             _ => None,

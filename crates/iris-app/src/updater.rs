@@ -4,14 +4,15 @@
 //! and pure UI state transitions without touching GPUI or windowing types.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedReceiver;
 use iris_core::locale::UiLocale;
 use iris_core::settings::AutoUpdateMode;
 use iris_updater::{
-    FallbackReason, RelaunchError, UpdaterConfig, UpdaterErrorKind, UpdaterEvent, UpdaterHandle,
-    UpdaterState, spawn_in_place_relaunch,
+    FallbackReason, RelaunchError, StagedUpdate, UpdaterConfig, UpdaterErrorKind, UpdaterEvent,
+    UpdaterHandle, UpdaterState, spawn_in_place_relaunch,
 };
 pub use iris_updater::{
     FallbackReason as UpdaterFallbackReason, RelaunchError as UpdaterRelaunchError,
@@ -218,8 +219,16 @@ pub enum UpdateApplyAction {
     Unavailable(String),
 }
 
+/// Only the completed background check can authorize the corresponding
+/// handoff. An identical download after cancellation has a different ticket.
+pub struct RelaunchCheck {
+    staged: Arc<StagedUpdate>,
+    result: Result<(), (UpdaterErrorKind, String)>,
+}
+
 pub struct UpdaterController {
     state: UpdaterState,
+    pending_relaunch: Option<Arc<StagedUpdate>>,
     handle: Option<UpdaterHandle>,
     rx: Option<UnboundedReceiver<UpdaterEvent>>,
     last_auto_check: Option<Instant>,
@@ -232,6 +241,7 @@ impl UpdaterController {
     pub fn disabled() -> Self {
         Self {
             state: UpdaterState::Idle,
+            pending_relaunch: None,
             handle: None,
             rx: None,
             last_auto_check: None,
@@ -250,6 +260,7 @@ impl UpdaterController {
         let (handle, rx) = UpdaterHandle::new(config);
         Self {
             state: UpdaterState::Idle,
+            pending_relaunch: None,
             handle: Some(handle),
             rx: Some(rx),
             last_auto_check: None,
@@ -271,12 +282,15 @@ impl UpdaterController {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.handle.as_ref().is_some_and(UpdaterHandle::is_busy)
+        self.pending_relaunch.is_some() || self.handle.as_ref().is_some_and(UpdaterHandle::is_busy)
     }
 
     /// Triggers an update check when `manual` is true or when `mode != Off` and at least
     /// [`AUTO_CHECK_INTERVAL`] has elapsed since the previous automatic check.
     pub fn check_for_updates(&mut self, manual: bool, mode: AutoUpdateMode, now: Instant) -> bool {
+        if self.pending_relaunch.is_some() {
+            return false;
+        }
         let Some(ref handle) = self.handle else {
             return false;
         };
@@ -335,6 +349,9 @@ impl UpdaterController {
         }
         let UpdaterEvent::StateChanged(next) = event;
         let state_changed = self.state != next;
+        if state_changed {
+            self.pending_relaunch = None;
+        }
         let titlebar_visible_changed =
             state_changed && (shows_in_titlebar(&self.state) || shows_in_titlebar(&next));
 
@@ -437,6 +454,9 @@ impl UpdaterController {
     /// without emitting duplicate toasts.
     pub fn mirror_state(&mut self, next: UpdaterState) -> UpdaterTransition {
         let state_changed = self.state != next;
+        if state_changed {
+            self.pending_relaunch = None;
+        }
         let titlebar_visible_changed =
             state_changed && (shows_in_titlebar(&self.state) || shows_in_titlebar(&next));
         self.state = next;
@@ -447,8 +467,37 @@ impl UpdaterController {
         }
     }
 
-    /// Spawns the detached OS replacement helper when `ReadyToRestart` is active.
-    pub fn prepare_relaunch(&self) -> UpdateApplyAction {
+    /// Reserve this request before returning the blocking checks to the caller's
+    /// background executor. Repeated clicks cannot launch multiple swappers.
+    pub fn prepare_relaunch(
+        &mut self,
+    ) -> Result<impl FnOnce() -> RelaunchCheck + Send + 'static + use<>, String> {
+        if self.is_busy() {
+            return Err(self
+                .locale
+                .pick("正在执行更新任务，请稍候…", "Update task already running…")
+                .into());
+        }
+        let UpdaterState::ReadyToRestart { staged, .. } = &self.state else {
+            return Err(self
+                .locale
+                .pick("当前没有已就绪的更新包", "No staged update is ready")
+                .into());
+        };
+        let staged = Arc::new(staged.clone());
+        self.pending_relaunch = Some(staged.clone());
+        Ok(move || RelaunchCheck {
+            result: staged.verify_for_handoff(),
+            staged,
+        })
+    }
+
+    /// A cancelled or superseded request must never reveal a path or quit.
+    pub fn finish_relaunch(&mut self, checked: RelaunchCheck) -> Option<UpdateApplyAction> {
+        if !Arc::ptr_eq(self.pending_relaunch.as_ref()?, &checked.staged) {
+            return None;
+        }
+        self.pending_relaunch = None;
         let loc = self.locale;
         let UpdaterState::ReadyToRestart {
             info,
@@ -457,13 +506,23 @@ impl UpdaterController {
             fallback_reason,
         } = &self.state
         else {
-            return UpdateApplyAction::Unavailable(
-                loc.pick("当前没有已就绪的更新包", "No staged update is ready")
-                    .into(),
-            );
+            return None;
         };
+        if let Err((kind, message)) = checked.result {
+            let toast = loc.pick(
+                "已下载的更新包未通过复核，请重新下载。当前应用未更改。",
+                "The downloaded update failed verification. Download it again. The current app is unchanged.",
+            );
+            self.state = UpdaterState::Error {
+                kind,
+                message,
+                retry_info: Some(info.clone()),
+                manual: true,
+            };
+            return Some(UpdateApplyAction::Unavailable(toast.into()));
+        }
         if !can_replace_in_place {
-            return UpdateApplyAction::RevealStaged {
+            return Some(UpdateApplyAction::RevealStaged {
                 path: staged.payload_path.clone(),
                 reason: fallback_reason
                     .as_ref()
@@ -475,20 +534,22 @@ impl UpdaterController {
                         )
                         .into()
                     }),
-            };
+            });
         }
         let Some(ref handle) = self.handle else {
-            return UpdateApplyAction::Unavailable(
+            return Some(UpdateApplyAction::Unavailable(
                 loc.pick("更新服务未启用", "Update service is disabled")
                     .into(),
-            );
+            ));
         };
-        match spawn_in_place_relaunch(&handle.config().install_target, staged) {
-            Ok(()) => UpdateApplyAction::SpawnedInPlace {
-                version: info.version.clone(),
+        Some(
+            match spawn_in_place_relaunch(&handle.config().install_target, staged) {
+                Ok(()) => UpdateApplyAction::SpawnedInPlace {
+                    version: info.version.clone(),
+                },
+                Err(err) => UpdateApplyAction::Unavailable(format_relaunch_error(loc, &err)),
             },
-            Err(err) => UpdateApplyAction::Unavailable(format_relaunch_error(loc, &err)),
-        }
+        )
     }
 
     pub fn shutdown(&self) {
@@ -502,6 +563,7 @@ impl UpdaterController {
     /// visible updater state changed.
     pub fn cancel_and_reset(&mut self) -> bool {
         self.shutdown();
+        self.pending_relaunch = None;
         self.ignore_events_until_started = true;
         let dirty = !matches!(self.state, UpdaterState::Idle);
         self.state = UpdaterState::Idle;
@@ -520,7 +582,6 @@ fn shows_in_titlebar(state: &UpdaterState) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -581,16 +642,20 @@ mod tests {
             asset: None,
             delta: None,
         };
-        let staged = StagedUpdate {
+        let staging_dir =
+            std::env::temp_dir().join(format!("iris-upd-reveal-{}", std::process::id()));
+        std::fs::create_dir(&staging_dir).unwrap();
+        let mut staged = StagedUpdate {
             version: "0.0.5".into(),
             tag: "v0.0.5".into(),
             html_url: info.html_url.clone(),
-            kind: TargetAssetKind::MacAppZip,
-            staging_dir: PathBuf::from("/tmp/iris-upd-v0.0.5"),
-            payload_path: PathBuf::from("/tmp/iris-upd-v0.0.5/extracted/Iris.app"),
+            kind: TargetAssetKind::WindowsSetupExe,
+            staging_dir: staging_dir.clone(),
+            payload_path: staging_dir.join("installer.exe"),
             used_delta: false,
             deleted_rel_paths: Vec::new(),
         };
+        std::fs::write(&staged.payload_path, b"MZ").unwrap();
         // Background check transitions that never appear in the titlebar must not trigger titlebar repaints.
         let hidden = ctrl.apply_event(UpdaterEvent::StateChanged(UpdaterState::Checking {
             manual: false,
@@ -598,23 +663,68 @@ mod tests {
         assert!(!hidden.titlebar_visible_changed);
         assert!(hidden.state_changed);
 
-        let delta = ctrl.apply_event(UpdaterEvent::StateChanged(UpdaterState::ReadyToRestart {
-            info,
+        let ready = UpdaterState::ReadyToRestart {
+            info: info.clone(),
             staged: staged.clone(),
             can_replace_in_place: false,
             fallback_reason: Some("只读测试目录".into()),
-        }));
+        };
+        let delta = ctrl.apply_event(UpdaterEvent::StateChanged(ready.clone()));
         assert!(delta.titlebar_visible_changed);
         assert!(delta.state_changed);
         assert!(delta.toast.is_some());
 
+        let stale = ctrl.prepare_relaunch().unwrap();
+        assert!(ctrl.prepare_relaunch().is_err());
+        assert!(ctrl.cancel_and_reset());
+        ctrl.mirror_state(ready);
+        let verify = ctrl.prepare_relaunch().unwrap();
+        assert_eq!(ctrl.finish_relaunch(stale()), None);
+        assert!(ctrl.is_busy());
         assert_eq!(
-            ctrl.prepare_relaunch(),
-            UpdateApplyAction::RevealStaged {
-                path: staged.payload_path,
+            ctrl.finish_relaunch(verify()),
+            Some(UpdateApplyAction::RevealStaged {
+                path: staged.payload_path.clone(),
                 reason: "只读测试目录".into(),
-            }
+            })
         );
+        assert!(!ctrl.is_busy());
+
+        // Damage discovered on click prevents either revealing a broken app
+        // or starting the helper. Keep the signed release for a retry.
+        staged.kind = TargetAssetKind::MacAppZip;
+        staged.payload_path = staging_dir.join("extracted/Iris.app");
+        std::fs::create_dir_all(&staged.payload_path).unwrap();
+        for can_replace_in_place in [false, true] {
+            ctrl.mirror_state(UpdaterState::ReadyToRestart {
+                info: info.clone(),
+                staged: staged.clone(),
+                can_replace_in_place,
+                fallback_reason: None,
+            });
+            let verify = ctrl.prepare_relaunch().unwrap();
+            assert!(matches!(
+                ctrl.finish_relaunch(verify()),
+                Some(UpdateApplyAction::Unavailable(msg)) if !msg.is_empty()
+            ));
+            assert!(matches!(
+                ctrl.state(),
+                UpdaterState::Error {
+                    kind: iris_updater::UpdaterErrorKind::InvalidArchive,
+                    retry_info: Some(retry),
+                    manual: true,
+                    ..
+                } if retry == &info
+            ));
+            assert!(!ctrl.is_busy());
+        }
+        wait_for_app_updater_idle();
+        assert!(
+            ctrl.download_available(),
+            "retry must schedule a new download"
+        );
+        ctrl.shutdown();
+        std::fs::remove_dir_all(staging_dir).unwrap();
         wait_for_app_updater_idle();
     }
 

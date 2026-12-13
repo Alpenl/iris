@@ -12,7 +12,7 @@ use gpui::{
     px, relative,
 };
 
-use super::super::super::kit::form::{check_indicator, chip_button, stepper_box};
+use super::super::super::kit::form::{StepAvailability, checkbox_row, chip_button, stepper_box};
 use super::super::super::kit::text_buffer::format_slider_value;
 use super::super::super::kit::text_field::{FormEnterCallback, TextFieldSpec, render_text_field};
 use super::super::super::kit::{badge_pill, hbetween, hstack, surface_card, tip, vstack};
@@ -118,13 +118,17 @@ impl WidgetCx<'_> {
                 .and_then(|k| this.text_inputs.form_fields.get(k))
                 .and_then(|s| s.text().trim().parse::<f64>().ok())
                 .map_or(cur_val, |v| finite_value(v, lo, hi, cur_val));
-            step_dispatch(this, step_clamped(base, delta, lo, hi), w, cx);
+            let next = step_clamped(base, delta, lo, hi);
+            if next != base {
+                step_dispatch(this, next, w, cx);
+            }
         });
         let dec_cb = step_cb.clone();
         let controls = stepper_box(
             widget_element_id("pl-sldr-dec", &self.scope, None),
             widget_element_id("pl-sldr-inc", &self.scope, None),
             readout,
+            StepAvailability::between(cur_val, lo, hi),
             self.rest_bg,
             t,
             self.cx,
@@ -412,18 +416,30 @@ impl WidgetCx<'_> {
         let lbl_size = if is_modal { t.text_md } else { t.text_sm };
         let lbl = trunc_txt(label, lbl_size, lbl_col).flex_1();
         let pid_owned = self.pid.to_string();
+        let modal_id = self.modal_id.map(str::to_owned);
         let row_id = widget_element_id("pl-tgl", &self.scope, Some(&id));
-        row_box(row_id, self.rest_bg, border, t)
+        let row = row_box(row_id, self.rest_bg, border, t)
             .h(self.control_h())
             .px(px(if is_modal { 10. } else { 8. }))
-            .on_click(model_listener(self.model, move |this, _, w, cx| {
-                let next_s = if !cur { "true" } else { "false" };
+            .child(lbl);
+        checkbox_row(
+            row,
+            cur,
+            t,
+            model_listener(self.model, move |this, &next: &bool, w, cx| {
+                if let Some(mid) = modal_id.as_deref()
+                    && this
+                        .plugins()
+                        .active_modal()
+                        .is_none_or(|(pid, modal)| pid != pid_owned || modal.id != mid)
+                {
+                    return;
+                }
                 let target = (&pid_owned[..], &id[..], action_id.as_deref(), mk.as_deref());
-                dispatch_widget_value(this, target, next_s.into(), w, cx);
-            }))
-            .child(lbl)
-            .child(check_indicator(cur, t))
-            .into_any_element()
+                dispatch_widget_value(this, target, next.to_string(), w, cx);
+            }),
+        )
+        .into_any_element()
     }
 
     pub(super) fn select(
@@ -557,17 +573,12 @@ impl WidgetCx<'_> {
                 sec_h,
                 self.rest_bg,
                 t,
+                self.loc,
             )
             .flex_none()
-            .when(!sec_disabled, |d| {
-                d.on_click(model_listener(self.model, move |this, _, w, cx| {
-                    cx.stop_propagation();
-                    this.invoke_plugin_action(&pid_sec, &sec_act, w, cx);
-                }))
-            })
-            .when(sec_disabled, |d| {
-                d.on_click(|_, _, cx| cx.stop_propagation())
-            })
+            .on_click_in_row(model_listener(self.model, move |this, _, w, cx| {
+                this.invoke_plugin_action(&pid_sec, &sec_act, w, cx);
+            }))
         });
         let (bg, border) = if active {
             (t.selected, t.accent)
@@ -630,6 +641,7 @@ impl WidgetCx<'_> {
                 t.control_h_md,
                 t.panel,
                 t,
+                loc,
             )
             .tooltip(tip(open_tip, None))
             .on_click(model_listener(self.model, move |this, _, _, cx| {
@@ -663,6 +675,7 @@ impl WidgetCx<'_> {
             t.control_h_md,
             t.panel,
             t,
+            loc,
         )
         .on_click(model_listener(self.model, move |this, _, _, cx| {
             let loc = this.ui_locale();

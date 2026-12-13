@@ -140,7 +140,7 @@ impl Installer {
             .record(&plugin_id)
             .map_err(|err| (err, None))?
             .ok_or((ErrorCode::StaleHandle, None))?;
-        let prior_manifest = self.read_prior_manifest(&prior);
+        let prior_manifest = self.read_manifest(&prior);
         let new_permissions: Vec<Capability> = package
             .manifest
             .permissions
@@ -190,8 +190,8 @@ impl Installer {
         let prev_pin = Some((prior.installation_id.clone(), prior.digest));
         drop(package);
 
-        let (installed, _) = self
-            .install_reviewed_with_github(
+        let installed = self
+            .install_from(
                 &bytes,
                 Approval {
                     digest,
@@ -199,10 +199,10 @@ impl Installer {
                     network,
                     previous: prev_pin,
                 },
-                false,
+                Provenance::User,
                 None,
-                Some(&Some(prior)),
-                None,
+                Some(super::InstallationState::active(prior)),
+                |_| Err(ErrorCode::StaleHandle),
             )
             .map_err(|err| (err, None))?;
         Ok(DevReloadDecision::Applied {
@@ -413,8 +413,10 @@ mod tests {
             .review_dev_path(&dev, &rig.resources, &CancelToken::new())
             .unwrap();
         let grants = BTreeSet::from([Capability::ReadState, Capability::UiStatus]);
-        let (first, _) = review
-            .approve_with_cleanup(&mut rig.installer, grants, false)
+        let first = review
+            .approve_with_cleanup(&mut rig.installer, grants, false, |_| {
+                panic!("unexpected purge")
+            })
             .unwrap();
         assert!(first.github.is_none());
 
@@ -466,11 +468,12 @@ mod tests {
             .installer
             .review_dev_path(&dev, &rig.resources, &CancelToken::new())
             .unwrap();
-        let (prior, _) = review
+        let prior = review
             .approve_with_cleanup(
                 &mut rig.installer,
                 BTreeSet::from([Capability::UiStatus]),
                 false,
+                |_| panic!("unexpected purge"),
             )
             .unwrap();
 

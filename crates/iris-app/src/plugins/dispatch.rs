@@ -16,13 +16,11 @@ use iris_core::media_uri::MediaUri;
 use iris_core::player::TrackKind;
 use iris_core::store::Store;
 use iris_plugin_host::{
-    ActionKind, Event as PluginEvent, Notice, PollReport, RequestTarget, WindowAction,
+    ActionKind, Event as PluginEvent, Notice, PollReport, RequestTarget, SourceError, WindowAction,
 };
 
 use super::enhance::{EnhancementStep, apply_ready_effect_step, execute_enhancement_step};
-use super::ports::{
-    DEFAULT_PLUGIN_MEDIA_TITLE, PluginBatchOutcome, PluginContext, PluginSideEffect, SessionPort,
-};
+use super::ports::{PluginBatchOutcome, PluginContext, PluginSideEffect, SessionPort};
 use super::sources::{
     ActiveSource, ActiveStreamMeta, StreamReply, prefer_fresh_stream_variants,
     resolve_playlist_current, save_player_progress_sync, should_fallback_error_toast,
@@ -257,6 +255,7 @@ impl PluginController {
             effects,
             notices,
             dirty,
+            active_modal_replied,
             status_changed,
         } = report;
         let mut out = PluginBatchOutcome {
@@ -307,8 +306,14 @@ impl PluginController {
                 out.domain.catalog_changed = true;
             }
         }
-        if dirty.modal {
-            self.modal.on_dirty();
+        if dirty.modal
+            || (active_modal_replied
+                && self
+                    .window
+                    .active_modal()
+                    .is_some_and(|(pid, modal)| self.modal.is_submitting(pid, &modal.id)))
+        {
+            self.modal.on_presentation(self.window.active_modal());
             out.domain.modal_changed = true;
         }
         out
@@ -479,11 +484,9 @@ impl PluginController {
             }
             ActionKind::ShowToast { message } => {
                 out.domain.modal_changed = true;
-                if self.modal.clear_submitting_for(&pid)
-                    && self.window.active_modal().is_some_and(|(p, _)| p == pid)
+                if !self.modal.fail_submission_for(&pid, Some(&message))
+                    || self.window.active_modal().is_none_or(|(p, _)| p != pid)
                 {
-                    self.modal.set_error(message);
-                } else {
                     out.push_toast(message, false);
                 }
             }
@@ -663,12 +666,8 @@ impl PluginController {
                 else {
                     return out;
                 };
-                if playback.title.trim().is_empty() || playback.title == DEFAULT_PLUGIN_MEDIA_TITLE
-                {
-                    let loc = self.locale;
-                    playback.title = fallback_title
-                        .filter(|t| !t.trim().is_empty())
-                        .unwrap_or_else(|| crate::i18n::default_plugin_media_title(loc).into());
+                if playback.title.trim().is_empty() {
+                    playback.title = fallback_title.unwrap_or_default();
                 }
                 let requested_target = match &ticket.target {
                     RequestTarget::Resolve { source, entry, .. } => {
@@ -852,6 +851,25 @@ impl PluginController {
                     }
                 }
             }
+            Notice::SourceError {
+                plugin,
+                request,
+                error,
+            } => {
+                log::warn!(
+                    "plugin source error ({plugin}, req={request:?}, kind={:?}, focus={:?}): {}",
+                    error.kind,
+                    error.focus_field,
+                    error.message
+                );
+                let detail = error.message.clone();
+                let (matched_source, err_out) =
+                    self.handle_source_error(ctx.active_source, &plugin, request, error);
+                out.merge(err_out);
+                if !matched_source {
+                    out.push_toast(format!("{plugin} · {detail}"), false);
+                }
+            }
             Notice::Error {
                 plugin,
                 request,
@@ -877,15 +895,23 @@ impl PluginController {
                     out.domain.consent_changed = true;
                 } else if request.is_none()
                     && let Some(pid) = plugin.as_deref()
-                    && self.modal.clear_submitting_for(pid)
+                    && self.modal.fail_submission_for(pid, None)
                 {
                     out.domain.modal_changed = true;
                 }
                 let detail = message
                     .unwrap_or_else(|| crate::i18n::error_code_label(self.locale, code).to_owned());
                 let matched_source = if let (Some(pid), Some(id)) = (plugin.as_deref(), request) {
-                    let (matched, err_out) =
-                        self.handle_source_error(ctx.active_source, pid, id, detail.clone());
+                    let (matched, err_out) = self.handle_source_error(
+                        ctx.active_source,
+                        pid,
+                        id,
+                        SourceError {
+                            message: detail.clone(),
+                            kind: iris_api::SourceErrorKind::Network,
+                            focus_field: None,
+                        },
+                    );
                     out.merge(err_out);
                     matched
                 } else {
@@ -930,6 +956,33 @@ impl PluginController {
                     self.locale,
                 ));
             }
+            Notice::UninstallFailed {
+                plugin,
+                keep_data,
+                code,
+            } => {
+                let name = self.display_name(&plugin);
+                let reason = crate::i18n::error_code_label(self.locale, code);
+                let msg = match (self.locale, keep_data) {
+                    (iris_core::locale::UiLocale::ZhHans, true) => {
+                        format!("未能保留数据并删除插件 {name}（{reason}），请重试")
+                    }
+                    (iris_core::locale::UiLocale::ZhHans, false) => {
+                        format!("插件 {name} 删除未完成（{reason}），部分数据可能已清除，请重试")
+                    }
+                    (iris_core::locale::UiLocale::En, true) => {
+                        format!(
+                            "Could not remove {name} and retain its data ({reason}). Please retry."
+                        )
+                    }
+                    (iris_core::locale::UiLocale::En, false) => {
+                        format!(
+                            "Removal of {name} was incomplete ({reason}). Some data may already be gone. Please retry."
+                        )
+                    }
+                };
+                out.push_toast(msg, true);
+            }
             Notice::Uninstalled(plugin_id) => {
                 let name = self.display_name(&plugin_id);
                 self.clear_plugin_github_state(&plugin_id);
@@ -938,6 +991,9 @@ impl PluginController {
                 out.domain.theme_changed = true;
                 out.domain.presets_changed = true;
                 out.domain.uninstalled_changed = true;
+                out.effects.push(PluginSideEffect::ResetThumbnails);
+                out.effects
+                    .push(PluginSideEffect::PluginUninstalled(plugin_id));
                 let msg = match self.locale {
                     iris_core::locale::UiLocale::ZhHans => format!("已删除插件 {name}"),
                     iris_core::locale::UiLocale::En => format!("Removed plugin {name}"),
@@ -1338,8 +1394,8 @@ pub(super) fn convert_owned_queue_items(
 
 fn map_sidebar_mode_to_api(mode: SidebarMode) -> ApiSidebarTab {
     match mode {
-        SidebarMode::Browse => ApiSidebarTab::Files,
-        SidebarMode::Playlist => ApiSidebarTab::Queue,
+        SidebarMode::Browse => ApiSidebarTab::Browse,
+        SidebarMode::Playlist => ApiSidebarTab::Playlist,
     }
 }
 

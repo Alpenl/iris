@@ -1,4 +1,4 @@
-//! Streaming TSV reader and canonical hex / legacy URI codecs shared by `store` and `recent`.
+//! Streaming TSV reader and canonical hex URI codecs shared by `store` and `recent`.
 
 use std::io::{self, BufRead, Read};
 use std::path::Path;
@@ -29,12 +29,11 @@ pub(super) enum RowStatus {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct TsvReadOutcome {
-    pub existed: bool,
     pub needs_rewrite: bool,
     pub corrupt: bool,
 }
 
-// Stream the old unbounded files while limiting each row's allocation.
+// Stream TSV files while bounding each row's allocation.
 pub(super) fn read_tsv(
     path: &Path,
     mut row: impl FnMut(&str) -> RowStatus,
@@ -46,11 +45,7 @@ pub(super) fn read_tsv(
     };
     let mut reader = io::BufReader::new(file);
     let mut line = Vec::new();
-    let mut outcome = TsvReadOutcome {
-        existed: true,
-        needs_rewrite: false,
-        corrupt: false,
-    };
+    let mut outcome = TsvReadOutcome::default();
     loop {
         line.clear();
         let n = reader
@@ -119,57 +114,21 @@ pub(super) fn decode_hex_bytes(hex_text: &str, max_bytes: usize) -> Option<Vec<u
     Some(out)
 }
 
-/// Decodes a hex-encoded canonical URI, legacy UTF-8 path/WebDAV URI, or legacy OS path.
+/// Decodes a hex-encoded canonical URI or local path.
 pub(super) fn decode_any_media_uri(hex_text: &str) -> Option<MediaUri> {
     let bytes = decode_hex_bytes(hex_text, MAX_RECORD_KEY)?;
-    if bytes.is_empty() {
+    if bytes.is_empty() || bytes.contains(&0) {
         return None;
     }
-    if !bytes.contains(&0)
-        && let Ok(s) = std::str::from_utf8(&bytes)
-        && !s.is_empty()
-    {
-        #[cfg(windows)]
-        if let Some(path) = MediaUri::legacy_unc_file_uri_path(s) {
-            return Some(MediaUri::from(path));
-        }
-        return Some(MediaUri::parse_persisted(s));
+    if let Ok(s) = std::str::from_utf8(&bytes) {
+        return Some(MediaUri::parse(s));
     }
-    // Legacy Windows paths used UTF-16LE, including in data directories subsequently
-    // moved to Unix. Decode textual URIs before treating any bytes as an opaque OS path.
     #[cfg(unix)]
-    if !bytes.contains(&0) {
+    {
         use std::os::unix::ffi::OsStringExt;
-        return Some(MediaUri::Local(std::ffi::OsString::from_vec(bytes).into()));
+        Some(MediaUri::Local(std::ffi::OsString::from_vec(bytes).into()))
     }
-    if !bytes.len().is_multiple_of(2) {
-        return None;
-    }
-    let units: Vec<u16> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .copied()
-        .map(u16::from_le_bytes)
-        .collect();
-    if units.contains(&0) {
-        return None;
-    }
-    if let Ok(text) = String::from_utf16(&units) {
-        #[cfg(windows)]
-        if let Some(path) = MediaUri::legacy_unc_file_uri_path(&text) {
-            return Some(MediaUri::from(path));
-        }
-        return Some(MediaUri::parse_persisted(&text));
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStringExt;
-        Some(MediaUri::Local(
-            std::ffi::OsString::from_wide(&units).into(),
-        ))
-    }
-    #[cfg(unix)]
+    #[cfg(not(unix))]
     {
         None
     }

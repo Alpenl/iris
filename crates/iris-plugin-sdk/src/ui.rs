@@ -2,8 +2,9 @@
 //! `SidebarPanel`, `SidebarSection`, `StatusBadge`, `Widget`, and common commands).
 
 use iris_api::{
-    ButtonSpec, Color, OverlayNode, PluginModal, RemoteResource, SelectOption, SidebarPanel,
-    SidebarSection, StatusBadge, TextAlign, ToolbarButton, ViewTimer, Widget,
+    ButtonSpec, Color, FieldCondition, ModalAction, ModalStatus, OverlayNode, PluginModal,
+    RemoteResource, SelectOption, SidebarPanel, SidebarSection, StatusBadge, TextAlign,
+    ToolbarButton, ViewTimer, Widget,
     v2::{HostCommand, LogLevel},
 };
 
@@ -116,8 +117,8 @@ impl StatusBadgeBuilder {
     }
 
     pub fn into_command(self) -> HostCommand {
-        HostCommand::SetStatus {
-            badge: Some(Box::new(self.badge)),
+        HostCommand::SetStatuses {
+            badges: vec![self.badge],
         }
     }
 }
@@ -407,6 +408,8 @@ impl ModalBuilder {
                 widgets: Vec::new(),
                 submit_label: None,
                 cancel_label: None,
+                secondary_actions: Vec::new(),
+                status: None,
                 timer: None,
                 width: None,
                 max_height: None,
@@ -445,6 +448,22 @@ impl ModalBuilder {
         self
     }
 
+    pub fn secondary_action(mut self, id: impl Into<String>, label: impl Into<String>) -> Self {
+        self.modal.secondary_actions.push(ModalAction {
+            id: id.into(),
+            label: label.into(),
+        });
+        self
+    }
+
+    pub fn status(mut self, text: impl Into<String>, color: Option<Color>) -> Self {
+        self.modal.status = Some(ModalStatus {
+            text: text.into(),
+            color,
+        });
+        self
+    }
+
     pub fn timer(mut self, interval_ms: u32, action_id: impl Into<String>) -> Self {
         self.modal.timer = Some(ViewTimer {
             interval_ms,
@@ -466,6 +485,25 @@ impl ModalBuilder {
             color: None,
             size: None,
             bold: false,
+            visible_when: None,
+        })
+    }
+
+    pub fn label_when(
+        self,
+        text: impl Into<String>,
+        muted: bool,
+        mono: bool,
+        condition: FieldCondition,
+    ) -> Self {
+        self.widget(Widget::Label {
+            text: text.into(),
+            muted,
+            mono,
+            color: None,
+            size: None,
+            bold: false,
+            visible_when: Some(condition),
         })
     }
 
@@ -548,6 +586,26 @@ impl ModalBuilder {
             placeholder: placeholder.into(),
             secret: false,
             action_id: None,
+            visible_when: None,
+        })
+    }
+
+    pub fn input_when(
+        self,
+        id: impl Into<String>,
+        label: impl Into<String>,
+        value: impl Into<String>,
+        placeholder: impl Into<String>,
+        condition: FieldCondition,
+    ) -> Self {
+        self.widget(Widget::Input {
+            id: id.into(),
+            label: Some(label.into()),
+            value: value.into(),
+            placeholder: placeholder.into(),
+            secret: false,
+            action_id: None,
+            visible_when: Some(condition),
         })
     }
 
@@ -564,6 +622,25 @@ impl ModalBuilder {
             placeholder: placeholder.into(),
             secret: true,
             action_id: None,
+            visible_when: None,
+        })
+    }
+
+    pub fn secret_input_when(
+        self,
+        id: impl Into<String>,
+        label: impl Into<String>,
+        placeholder: impl Into<String>,
+        condition: FieldCondition,
+    ) -> Self {
+        self.widget(Widget::Input {
+            id: id.into(),
+            label: Some(label.into()),
+            value: String::new(),
+            placeholder: placeholder.into(),
+            secret: true,
+            action_id: None,
+            visible_when: Some(condition),
         })
     }
 
@@ -579,6 +656,24 @@ impl ModalBuilder {
             label: label.into(),
             checked,
             action_id,
+            visible_when: None,
+        })
+    }
+
+    pub fn toggle_when(
+        self,
+        id: impl Into<String>,
+        label: impl Into<String>,
+        checked: bool,
+        action_id: Option<String>,
+        condition: FieldCondition,
+    ) -> Self {
+        self.widget(Widget::Toggle {
+            id: id.into(),
+            label: label.into(),
+            checked,
+            action_id,
+            visible_when: Some(condition),
         })
     }
 
@@ -596,6 +691,26 @@ impl ModalBuilder {
             selected: selected.into(),
             options,
             action_id,
+            visible_when: None,
+        })
+    }
+
+    pub fn select_when(
+        self,
+        id: impl Into<String>,
+        label: Option<String>,
+        selected: impl Into<String>,
+        options: Vec<SelectOption>,
+        action_id: Option<String>,
+        condition: FieldCondition,
+    ) -> Self {
+        self.widget(Widget::Select {
+            id: id.into(),
+            label,
+            selected: selected.into(),
+            options,
+            action_id,
+            visible_when: Some(condition),
         })
     }
 
@@ -687,11 +802,29 @@ impl ModalBuilder {
             children,
             gap,
             wrap,
+            visible_when: None,
         })
     }
 
     pub fn column(self, children: Vec<Widget>, gap: Option<f32>) -> Self {
-        self.widget(Widget::Column { children, gap })
+        self.widget(Widget::Column {
+            children,
+            gap,
+            visible_when: None,
+        })
+    }
+
+    pub fn column_when(
+        self,
+        children: Vec<Widget>,
+        gap: Option<f32>,
+        condition: FieldCondition,
+    ) -> Self {
+        self.widget(Widget::Column {
+            children,
+            gap,
+            visible_when: Some(condition),
+        })
     }
 
     pub fn card(self, title: Option<String>, children: Vec<Widget>, accent: bool) -> Self {
@@ -701,6 +834,7 @@ impl ModalBuilder {
             bg: None,
             border: None,
             accent,
+            visible_when: None,
         })
     }
 
@@ -795,6 +929,7 @@ impl SectionBuilder {
             color: None,
             size: None,
             bold: false,
+            visible_when: None,
         })
     }
 
@@ -878,6 +1013,7 @@ impl SectionBuilder {
             placeholder: placeholder.into(),
             secret: false,
             action_id,
+            visible_when: None,
         })
     }
 
@@ -893,6 +1029,7 @@ impl SectionBuilder {
             label: label.into(),
             checked,
             action_id,
+            visible_when: None,
         })
     }
 
@@ -910,6 +1047,7 @@ impl SectionBuilder {
             selected: selected.into(),
             options,
             action_id,
+            visible_when: None,
         })
     }
 
@@ -982,11 +1120,16 @@ impl SectionBuilder {
             children,
             gap,
             wrap,
+            visible_when: None,
         })
     }
 
     pub fn column(self, children: Vec<Widget>, gap: Option<f32>) -> Self {
-        self.widget(Widget::Column { children, gap })
+        self.widget(Widget::Column {
+            children,
+            gap,
+            visible_when: None,
+        })
     }
 
     pub fn card(self, title: Option<String>, children: Vec<Widget>, accent: bool) -> Self {
@@ -996,6 +1139,7 @@ impl SectionBuilder {
             bg: None,
             border: None,
             accent,
+            visible_when: None,
         })
     }
 
@@ -1353,18 +1497,38 @@ mod tests {
 
         let modal = ModalBuilder::new("cfg", "Config")
             .input("name", "Name", "", "NAS")
-            .secret_input("pass", "Password", "Required")
             .select_pairs(
                 "auth",
                 Some("Auth".into()),
-                "none",
-                [("none", "None")],
+                "basic",
+                [("basic", "Basic"), ("none", "None")],
                 None,
             )
+            .secret_input_when(
+                "pass",
+                "Password",
+                "Required",
+                iris_api::FieldCondition::equals("auth", "basic"),
+            )
+            .label_when(
+                "Stored in keychain",
+                true,
+                false,
+                iris_api::FieldCondition::equals("auth", "basic"),
+            )
             .list_item_with_thumbnail("row", "Row", None, None, false, "pick", Some(thumb))
+            .secondary_action("test", "Test")
+            .status("Connected", Some(iris_api::Color::Accent))
             .submit_label("Save")
             .into_command();
-        assert!(matches!(modal, HostCommand::OpenModal { .. }));
+        assert!(matches!(
+            modal,
+            HostCommand::OpenModal { ref modal }
+                if modal.secondary_actions.len() == 1
+                    && modal.secondary_actions[0].id == "test"
+                    && modal.status.as_ref().is_some_and(|s| s.text == "Connected")
+                    && modal.widgets[2].visible_when().is_some()
+        ));
 
         let status = StatusBadgeBuilder::new("b", "Ready")
             .tooltip("Tip")
@@ -1372,7 +1536,7 @@ mod tests {
             .color(iris_api::Color::Accent)
             .action("go")
             .into_command();
-        assert!(matches!(status, HostCommand::SetStatus { badge: Some(_) }));
+        assert!(matches!(status, HostCommand::SetStatuses { badges } if badges.len() == 1));
 
         let statuses = super::set_statuses(vec![StatusBadgeBuilder::new("s1", "OK").build()]);
         assert!(matches!(statuses, HostCommand::SetStatuses { badges } if badges.len() == 1));

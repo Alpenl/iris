@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use iris_core::catalog::{
     CatalogItem, CatalogItemKind, LocalDirectory, MediaFilter, sort_catalog_items_with_order,
@@ -15,6 +15,7 @@ use iris_plugin_host::catalog_item_from_source_entry;
 use super::{CatalogController, DirRow, PhotoFilter, StepAction};
 use crate::playback::SessionPort;
 use crate::plugins::{ActiveSource, PluginController};
+use crate::text_match::CaseInsensitiveNeedle;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CatalogItemSlot {
@@ -52,69 +53,6 @@ pub(super) struct BuiltRowsKey {
     pub(super) remote_search_matched: bool,
     pub(super) favorite_gen: u64,
     pub(super) favorite_items_len: usize,
-}
-
-fn contains_ascii_ignore_case_raw(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    let nlen = needle_lower.len();
-    if nlen == 0 {
-        return true;
-    }
-    if nlen > haystack.len() {
-        return false;
-    }
-    let first = needle_lower[0];
-    let first_upper = first.to_ascii_uppercase();
-    let last = haystack.len() - nlen;
-    let mut i = 0;
-    while i <= last {
-        let b = haystack[i];
-        if (b == first || b == first_upper)
-            && haystack[i..i + nlen].eq_ignore_ascii_case(needle_lower)
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Zero-allocation case-insensitive substring matcher when ASCII (including mixed CJK+ASCII
-/// haystacks with an ASCII needle), or using a reusable scratch buffer for Unicode needles.
-/// Exact parity with `haystack.to_lowercase().contains(needle_lower)` across all Unicode scalars.
-fn contains_case_insensitive(
-    haystack: &str,
-    needle_lower: &str,
-    ascii_needle: bool,
-    may_fold_non_ascii: bool,
-    scratch: &mut String,
-) -> bool {
-    if needle_lower.is_empty() {
-        return true;
-    }
-    if ascii_needle {
-        if contains_ascii_ignore_case_raw(haystack.as_bytes(), needle_lower.as_bytes()) {
-            return true;
-        }
-        // Only U+0130 ('İ' -> "i\u{0307}") and U+212A ('K' -> "k") lowercase from non-ASCII to ASCII.
-        if haystack.is_ascii()
-            || !may_fold_non_ascii
-            || (!haystack.contains('\u{0130}') && !haystack.contains('\u{212A}'))
-        {
-            return false;
-        }
-    } else if haystack.is_ascii() {
-        return false;
-    }
-    if haystack.contains('\u{03A3}') {
-        return haystack.to_lowercase().contains(needle_lower);
-    }
-    scratch.clear();
-    for ch in haystack.chars() {
-        for lc in ch.to_lowercase() {
-            scratch.push(lc);
-        }
-    }
-    scratch.contains(needle_lower)
 }
 
 /// Background favorite-URI metadata resolution job fenced by monotonic `generation`.
@@ -213,7 +151,9 @@ fn next_sort_mode(by: SortBy, order: SortOrder) -> (SortBy, SortOrder) {
         (SortBy::Modified, SortOrder::Desc) => (SortBy::Modified, SortOrder::Asc),
         (SortBy::Modified, SortOrder::Asc) => (SortBy::Size, SortOrder::Desc),
         (SortBy::Size, SortOrder::Desc) => (SortBy::Size, SortOrder::Asc),
-        (SortBy::Size, SortOrder::Asc) => (SortBy::Name, SortOrder::Asc),
+        (SortBy::Size, SortOrder::Asc) => (SortBy::DateTaken, SortOrder::Desc),
+        (SortBy::DateTaken, SortOrder::Desc) => (SortBy::DateTaken, SortOrder::Asc),
+        (SortBy::DateTaken, SortOrder::Asc) => (SortBy::Name, SortOrder::Asc),
     }
 }
 
@@ -433,6 +373,7 @@ impl CatalogController {
         let source_unchanged = self.built_source_key.as_ref() == Some(&next_source_key);
 
         if !source_unchanged {
+            self.capture_sort = Default::default();
             let can_resort_in_place = self.built_source_base.as_ref()
                 == Some(&next_source_key.base)
                 && next_source_key.sort.is_some();
@@ -507,18 +448,8 @@ impl CatalogController {
                     if ps.remote_search_query.as_deref() == Some(trimmed)
             );
         let effective_query = if remote_search_matched { "" } else { trimmed };
-        let needle_lower = if effective_query.is_empty() {
-            String::new()
-        } else {
-            effective_query.to_lowercase()
-        };
-        let ascii_needle = needle_lower.is_ascii();
-        let may_fold_non_ascii = ascii_needle
-            && needle_lower
-                .as_bytes()
-                .iter()
-                .any(|&b| b == b'i' || b == b'k');
-        let has_query = !needle_lower.is_empty();
+        let needle = CaseInsensitiveNeedle::new(effective_query);
+        let has_query = !needle.is_empty();
 
         let raw_items = if self.filter == MediaFilter::FavoritesOnly {
             &self.favorite_items
@@ -588,22 +519,11 @@ impl CatalogController {
                 continue;
             }
             if has_query
-                && !contains_case_insensitive(
-                    &item.name,
-                    &needle_lower,
-                    ascii_needle,
-                    may_fold_non_ascii,
-                    &mut scratch,
-                )
-                && !item.subtitle.as_deref().is_some_and(|sub| {
-                    contains_case_insensitive(
-                        sub,
-                        &needle_lower,
-                        ascii_needle,
-                        may_fold_non_ascii,
-                        &mut scratch,
-                    )
-                })
+                && !needle.matches_with_scratch(&item.name, &mut scratch)
+                && !item
+                    .subtitle
+                    .as_deref()
+                    .is_some_and(|sub| needle.matches_with_scratch(sub, &mut scratch))
             {
                 continue;
             }
@@ -743,9 +663,8 @@ impl CatalogController {
 
     /// Cycles the active sort mode and rebuilds rows.
     ///
-    /// Local folders cycle through the 6 canonical `(SortBy, SortOrder)` modes and update
-    /// `(self.sort_by, self.sort_order)`. Remote plugin sources cycle `None` (native feed
-    /// order) through the 6 modes and back to `None` without mutating the local preference.
+    /// Local photo folders add capture date after size. Plugins cycle through
+    /// the six ordinary modes and back to native order without changing this preference.
     pub fn cycle_sort(
         &mut self,
         plugins: &PluginController,
@@ -753,7 +672,16 @@ impl CatalogController {
         current_local: Option<&Path>,
     ) -> Option<(SortBy, SortOrder)> {
         if self.active_source.is_local() {
-            let (next_by, next_ord) = next_sort_mode(self.sort_by, self.sort_order);
+            let next = next_sort_mode(self.sort_by, self.sort_order);
+            let (next_by, next_ord) = if next.0 == SortBy::DateTaken
+                && (self.counts.photo == 0
+                    || self.local_dir.folder().is_none()
+                    || !matches!(self.filter, MediaFilter::All | MediaFilter::Photo))
+            {
+                (SortBy::Name, SortOrder::Asc)
+            } else {
+                next
+            };
             self.set_sort(next_by, next_ord, plugins, current_uri, current_local);
             Some((next_by, next_ord))
         } else {
@@ -770,12 +698,15 @@ impl CatalogController {
 
     /// Installs a newly opened [`LocalDirectory`] and bumps `dir_generation` to invalidate any
     /// in-flight folder refresh scan (caller may follow with [`Self::rebuild_rows`]).
-    pub fn install_local_directory(&mut self, dir: LocalDirectory) {
+    pub fn install_local_directory(&mut self, dir: impl Into<Arc<LocalDirectory>>) {
+        let dir = dir.into();
         self.bump_dir_generation();
         self.plugin_sort_override = None;
-        let unchanged = self.active_source.is_local() && self.local_dir == dir;
+        let unchanged = self.active_source.is_local()
+            && (Arc::ptr_eq(&self.local_dir, &dir) || self.local_dir == dir);
         self.active_source = ActiveSource::Local;
         if !unchanged {
+            self.capture_sort = Default::default();
             self.local_dir = dir;
             self.local_source_rev = self.local_source_rev.wrapping_add(1);
             self.built_rows_key = None;
@@ -831,9 +762,11 @@ impl CatalogController {
             return false;
         }
         self.active_local_refresh = None;
-        self.local_dir.folder = Some(ticket.folder.clone());
-        self.local_dir.entries = scan.entries;
-        self.local_dir.subfolders = scan.subfolders;
+        self.local_dir = Arc::new(LocalDirectory {
+            folder: Some(ticket.folder.clone()),
+            entries: scan.entries,
+            subfolders: scan.subfolders,
+        });
         self.local_source_rev = self.local_source_rev.wrapping_add(1);
         self.built_rows_key = None;
         self.rebuild_rows(plugins, current_uri, current_local);

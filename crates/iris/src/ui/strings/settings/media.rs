@@ -191,15 +191,15 @@ pub(in crate::ui) const fn deinterlace_options(
 ) -> [(&'static str, DeinterlaceMode); 3] {
     [
         (
-            iris_app::deinterlace_label_for(loc, DeinterlaceMode::Auto),
+            iris_app::deinterlace_label(loc, DeinterlaceMode::Auto),
             DeinterlaceMode::Auto,
         ),
         (
-            iris_app::deinterlace_label_for(loc, DeinterlaceMode::Yes),
+            iris_app::deinterlace_label(loc, DeinterlaceMode::Yes),
             DeinterlaceMode::Yes,
         ),
         (
-            iris_app::deinterlace_label_for(loc, DeinterlaceMode::No),
+            iris_app::deinterlace_label(loc, DeinterlaceMode::No),
             DeinterlaceMode::No,
         ),
     ]
@@ -531,11 +531,11 @@ pub(in crate::ui) const fn audio_channels_options(
             AudioChannelsMode::AutoSafe,
         ),
         (
-            iris_app::audio_channels_label_for(loc, AudioChannelsMode::Stereo),
+            iris_app::audio_channels_label(loc, AudioChannelsMode::Stereo),
             AudioChannelsMode::Stereo,
         ),
         (
-            iris_app::audio_channels_label_for(loc, AudioChannelsMode::Mono),
+            iris_app::audio_channels_label(loc, AudioChannelsMode::Mono),
             AudioChannelsMode::Mono,
         ),
     ]
@@ -554,19 +554,19 @@ pub(in crate::ui) const fn audio_eq_copy(loc: UiLocale) -> (&'static str, &'stat
 pub(in crate::ui) const fn audio_eq_options(loc: UiLocale) -> [(&'static str, AudioEqPreset); 5] {
     [
         (
-            iris_app::audio_eq_preset_label_for(loc, AudioEqPreset::Flat),
+            iris_app::audio_eq_preset_label(loc, AudioEqPreset::Flat),
             AudioEqPreset::Flat,
         ),
         (
-            iris_app::audio_eq_preset_label_for(loc, AudioEqPreset::Voice),
+            iris_app::audio_eq_preset_label(loc, AudioEqPreset::Voice),
             AudioEqPreset::Voice,
         ),
         (
-            iris_app::audio_eq_preset_label_for(loc, AudioEqPreset::BassBoost),
+            iris_app::audio_eq_preset_label(loc, AudioEqPreset::BassBoost),
             AudioEqPreset::BassBoost,
         ),
         (
-            iris_app::audio_eq_preset_label_for(loc, AudioEqPreset::Cinema),
+            iris_app::audio_eq_preset_label(loc, AudioEqPreset::Cinema),
             AudioEqPreset::Cinema,
         ),
         (loc.pick("夜间响度", "Late Night"), AudioEqPreset::LateNight),

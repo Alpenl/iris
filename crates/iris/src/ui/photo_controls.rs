@@ -4,6 +4,7 @@ use gpui::{Context, Window};
 use iris_app::StepAction;
 use iris_core::geometry::{ImageView, OrientationTransform};
 use iris_core::library::Kind;
+use iris_core::photo::PhotoBackground;
 
 use super::WindowShell;
 use super::native_photo::Frame;
@@ -15,6 +16,37 @@ pub(super) struct Reference {
 }
 
 impl WindowShell {
+    pub(super) fn set_photo_background(
+        &mut self,
+        mode: PhotoBackground,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.photo_ready() {
+            return false;
+        }
+        if mode == self.playback_view().photo_background() {
+            return true;
+        }
+        let result = crate::video::photo_background_pixels(mode).and_then(|texture| {
+            self.app.playback_mut().set_photo_background(mode)?;
+            Ok(texture)
+        });
+        let Ok(texture) = result else {
+            self.show_toast(
+                self.ui_locale().pick(
+                    "无法更改透明背景",
+                    "Could not change transparency background",
+                ),
+                cx,
+            );
+            return false;
+        };
+        self.photos.background = texture;
+        self.sync_native_photo(cx);
+        self.notify_ui(cx);
+        true
+    }
+
     pub(super) fn toggle_keep_photo_view(&mut self, cx: &mut Context<Self>) {
         if self.playback_view().kind() != Some(Kind::Photo) {
             return;
@@ -30,23 +62,6 @@ impl WindowShell {
             cx,
         );
         self.notify_ui(cx);
-    }
-
-    pub(super) fn toggle_native_photos(&mut self, cx: &mut Context<Self>) {
-        if self.media_load_pending() || self.playback_view().kind() != Some(Kind::Photo) {
-            return;
-        }
-        let enable = !self.photos.enabled();
-        self.photos.prefer_native = Some(enable);
-        if !enable {
-            self.photos.reference = None;
-        }
-        if enable != self.playback_view().native_photo_rotation().is_some() {
-            self.switch_photo_backend(enable, cx);
-        } else {
-            self.sync_viewport_effects(cx);
-            self.notify_ui(cx);
-        }
     }
 
     pub(super) fn can_compare_photos(&self) -> bool {
@@ -70,15 +85,6 @@ impl WindowShell {
     pub(super) fn toggle_photo_compare(&mut self, cx: &mut Context<Self>) {
         if self.photos.reference.take().is_some() {
             self.photos.cancel();
-            if !self.photos.enabled() {
-                if let Some(pending) = self.playback().pending_path().map(ToOwned::to_owned) {
-                    self.open_path(&pending, cx);
-                } else if !self.media_load_pending()
-                    && self.playback_view().native_photo_rotation().is_some()
-                {
-                    self.switch_photo_backend(false, cx);
-                }
-            }
             self.sync_viewport_effects(cx);
             self.notify_ui(cx);
             return;
@@ -101,11 +107,14 @@ impl WindowShell {
             self.photos.reference = Some(reference);
             self.photos.direction = 1;
             self.apply_step_action(target, true, cx);
-        } else if self.playback_view().native_photo_rotation().is_none() {
-            // A compare request on the standard viewer first decodes the
-            // actual reference. Superseding this open must also cancel pinning.
-            self.switch_photo_backend(true, cx);
-            self.photos.compare_pending = Some(self.playback().load_generation());
+        } else {
+            self.show_toast(
+                self.ui_locale().pick(
+                    "此照片不支持并排比较",
+                    "Comparison unavailable for this photo",
+                ),
+                cx,
+            );
         }
     }
 
@@ -166,7 +175,7 @@ impl WindowShell {
         let same_album = session
             .current()?
             .parent()
-            .is_some_and(|folder| folder == item.folder());
+            .is_some_and(|folder| Some(folder) == item.folder());
         let keep = (self.photos.keep_view || self.photos.comparing())
             && !self.catalog_ui.slideshow.is_active();
         (same_album

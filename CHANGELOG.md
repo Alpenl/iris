@@ -6,42 +6,79 @@ All notable changes to Iris are documented in this file.
 
 ---
 
-## [Unreleased]
+## [v0.0.40] — 2026-12-13
 
-### Photos
+**Iris now requires plugin API `0.0.2`.** Third-party plugins and themes built for `0.0.1` need an update before Iris can load them. WebDAV and Guides ship with this release and already use the new API. Plugin authors can follow the [migration guide](https://github.com/Alpenl/iris/blob/v0.0.40/docs/PLUGIN_API_0_0_1_MIGRATION.md).
 
-- Browse photos with the arrow keys, filmstrip or slideshow without jumping into videos. Use Page Up and Page Down to include other media. A slideshow fits each photo to the window and waits while you zoom in.
-- Double-click a detail to see it at 1:1 under the pointer. Click the zoom percentage to pick a scale, or right-click it to fit the photo. The selected scale survives window and sidebar changes.
-- Zoom uses the original pixel dimensions, even for tiny icons and tall panoramas. Photo details flag a reduced preview when the image exceeds the texture limit.
-- Press I for dimensions, camera and exposure details where available. Set stars and a color label without changing the original file.
-- Rate photos with 1–5 or clear the rating with X. The filmstrip shows saved ratings and color labels. In mpv Classic, use Cmd or Ctrl with the number keys.
-- You can move to the next photo immediately after rating a local file. Privacy mode hides personal photo marks and blocks edits.
-- When paging quickly through large local photos, the filmstrip follows your selection and skips intermediate loads. Each slideshow interval starts when the photo is ready, even after a manual turn.
-- Flipping a mirrored photo back to its original orientation now preserves all four corners through further rotations. Photo details no longer use file modification time as capture time.
-- Filter a local selection by rating and color, optionally advance after a saved rating, and undo or redo individual changes. An edit already observed in another window can no longer be overwritten by stale undo history.
-- Press C to compare neighboring photos from the same folder with linked zoom and pan. Hold Z to inspect a detail or press K to keep the view across turns.
-- The zoom menu offers experimental native photo viewing with directional prefetch and larger decodes when zooming. Normal playback still uses mpv. The inspector shows lens and exposure information when present.
-- Reject empty files, plain text disguised as a photo and identifiable truncated JPEGs before replacing the displayed photo.
+### Photos and playback
 
-### Playback and backups
+- Supported local photos now open in the native viewer by default. A preview appears while finer detail loads. Iris falls back to mpv for unsupported formats, sizes or color profiles.
+- Switching to mpv keeps photo rotation, mirroring and privacy choices. Changing shortcut presets respects custom navigation keys so turning the page no longer rates a photo by mistake.
+- Frameless windows now fit the video even when its dimensions arrive after you switch modes or close the sidebar. Resizing the window yourself cancels the pending adjustment.
 
-- Set intro and outro lengths for local videos in the same folder under Settings → Playback → Video ([#250](https://github.com/Alpenl/iris/issues/250)). You can rewind into the intro or seek into the credits. The rules stay in your profile and are inactive in privacy mode.
-- If Iris quits during a backup import, the next launch attempts to restore the original settings, shortcuts, bookmarks and presets before using them. If recovery cannot safely finish, Iris preserves the files and explains why startup stopped.
+### Controls and plugins
+
+- Narrow windows move plugin actions into the More menu. Short windows scroll the active form field into view. Switching WebDAV sign-in methods keeps typing in the form and clears outdated connection results.
+- Repeating a WebDAV connection test no longer blocks saving. Plugin updates wait until all windows have finished streaming from that plugin before replacing it.
+
+### Settings and updates
+
+- The two-row control bar has been retired. If Iris cannot read a preset, it keeps the original file, loads the readable presets and blocks incomplete exports. You can still restore settings separately.
+- Importing a full settings backup as a shortcut file leaves your shortcuts intact.
+- Iris checks the staged app again before installing an update. On macOS, the first update to a persistent self-signed certificate may prompt for Keychain access. Later updates signed with the same certificate can usually reuse that permission.
+
+---
+
+## [v0.0.39] — 2026-12-13
+
+### Frameless windows
+
+- Switch between standard and frameless windows with the button next to the workspace picker. The full top bar stays visible on the home screen and while the sidebar is docked. When watching media on its own, move the pointer to the top edge to reveal the same controls without shifting the picture.
+- Entering frameless mode or closing a docked sidebar now fits the window to the video once. This removes the extra space left by the sidebar when the screen and minimum window size allow it. Your continuous fit preference stays unchanged.
+- Narrow windows keep the sidebar in a drawer. Opening or closing it leaves the window size alone.
+
+### Controls
+
+- Find the sidebar button on the same side of the top bar in both window modes. The media controls keep their space for playback, photo tools and plugins.
+- The media inspector stays clear of the top bar, and opening the workspace menu keeps its button visible.
+
+---
+
+## [v0.0.38] — 2026-12-13
+
+You can update directly from v0.0.35. Packaging checks stopped v0.0.36 and v0.0.37 before publication. We restored a missing dependency license and registered the Windows system library used to check display color profiles. CI now checks both before tagging.
+
+### Browse and compare photos
+
+- Press `Shift+G` to see the current selection as a gallery. Press Enter or double-click a photo to open it. Esc returns to the same spot. Sort a local folder by date taken, or press `I` to see dimensions, camera, lens and exposure details when available.
+- Use the arrow keys to browse photos without jumping into videos. Page Up and Page Down include other media. Press `G` for the filmstrip, `P` for a slideshow and `Shift+P` to shuffle. Each slide gets its full interval once the photo is ready. Zooming in pauses the slideshow.
+- Double-click a detail for a 1:1 view under the pointer. Click the zoom percentage to choose a scale or fit a long image to the window width. Select a dark, light or checkerboard background for transparency.
+- Press `C` to compare two local photos from the same folder. Zoom and pan both sides together while browsing on the right. Hold `Z` to inspect a detail or press `K` to keep the view between photos.
+- Local GIF, APNG and animated WebP files loop automatically. Press Space to pause or resume. Iris can also preview supported local RAW and JPEG XL files. The WebDAV plugin now lists APNG files as photos.
+
+### Pick and copy photos
+
+- Rate photos with `1`–`5`, clear a rating with `X` or mark a photo as rejected with `Shift+X`. In mpv Classic, hold Cmd on Mac or Ctrl on Windows with the number keys. Ratings, color labels and reject marks stay in your profile. You can undo and redo edits without changing the originals.
+- Press `I` to filter by rating or color, hide rejects or advance after rating. Right-click to copy an image, a file or all filtered originals to a folder. Iris gives conflicting copies new names. Privacy mode hides personal marks and disables editing and copying photos.
+
+### Playback and performance
+
+- Set intro and outro lengths for local videos in the same folder under Settings → Playback → Video ([#250](https://github.com/Alpenl/iris/issues/250)). You can still rewind into the intro or seek into the credits. The rules are inactive in privacy mode.
+- Rapid timeline clicks, drags and the next keyboard seek follow the latest target on seekable videos of known length. Timeline previews reuse work at the same position and limit decoder threads.
+- Moving between photos and videos in a large local folder reuses the file list and row index. The filmstrip follows rapid selections while Iris skips intermediate loads.
+- Try **Native (Experimental)** in the zoom menu to prefetch nearby local photos and show a fitted preview before decoding more detail. Ordinary stills continue to use mpv by default. Photo details indicate when only a reduced preview is available.
+
+### Fixes and recovery
+
+- Skip past a damaged photo without accidentally rating the previous image. Rotating a mirrored photo preserves all four corners. Missing capture dates no longer default to the file modification time.
+- If Iris quits during a backup import, the next launch attempts to restore the original settings, shortcuts, bookmarks and presets. If recovery cannot safely finish, Iris preserves the files and explains why startup stopped.
+- The always-on-top button matches the neighboring window controls on macOS and Windows. A pinned window keeps its pin symbol visible. Plugin themes `nord` and `warm` now select Glacier and Studio throughout the interface.
 
 ### Development and release checks
 
-- Compare the installed Windows and macOS payloads with their ZIPs. Before publishing, exercise the previous updater against the signed candidate. A retry checks existing assets before filling any verified gaps.
-- Use `scripts/dev.py` to inspect prerequisites, run relevant checks, reproduce playback tests, compare performance runs and review which acceptance checks still lack evidence.
-- Run `scripts/dev.py test photo` for focused Rust tests. Use `report --require-photo` to check a desktop photo run against the current build.
-- Run `scripts/dev.py test photo --desktop` on an isolated desktop to check the active window, original-size detail and two-window culling. Add a generated image corpus with `--matrix`.
-- Compare photo runs with `bench photo` and `compare --photo`. Export verified results with `report --bundle` and check archive integrity with `verify-bundle`.
-- Check available build space with `scripts/dev.py disk` and preview unused incremental caches with `scripts/dev.py clean`.
-
-### Fixed
-
-- On macOS, the always-on-top button now matches the three native window buttons in size, position and shading. A pinned window keeps the pin symbol visible instead of drawing a ring.
-- On Windows, the always-on-top button now matches the minimize, maximize and close buttons in size, hover and inactive dimming, in both standard and frameless windows. A pinned window shows a filled pin instead of an accent-colored box or underline.
-- Plugin presets that set `theme` to `nord` or `warm` now show the Glacier and Studio themes instead of Graphite. Settings and the command palette mark the matching theme as active.
+- Use `scripts/dev.py test photo` for focused tests. Add `--desktop` on an isolated desktop, `--matrix` for the generated image corpus and `--collection` for gallery, animation, copying, previews and reading checks. Check coverage with `report --require-photo` and `report --require-collection`.
+- Use `bench photo` and `compare --photo` to compare runs. Export results with `report --bundle` and check the archive with `verify-bundle`. Inspect disk usage with `disk` or preview unused incremental caches with `clean`.
+- Release checks compare installed files with the update ZIPs and exercise the previous updater against the signed candidate. Resumed uploads verify existing assets before adding missing files.
 
 ## [v0.0.35] — 2026-12-12
 

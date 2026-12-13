@@ -1,6 +1,6 @@
 # 2026-11-24 · 插件系统 v2 战略转向与决策记录
 
-> **状态：源码已切换 protocol: 2 并于 `0.0.2` 完成精简重构与沙箱加固（Wasmtime 切换为 `pulley64` 只读字节码解释执行、主进程零 JIT 可执行内存豁免；协议整数拆分为句柄 `Id` 与数值 `WireU64`；跨平台官方插件字节级确定性复现；移除零调用方的外部工具 BYOB、DASH 与受限 HLS 文本通道，收敛为 `VirtualHls`、`PixelGrid` + `ViewTimer`、`SourceDescriptor.badge` 与 `HostCommand::Log`），于 2026-12-04（A1 + B2）完成主题槽位收口、于 2026-12-06（#141 / #142）完成插件能力与壳层自由度解绑及前向兼容契约，并于 2026-12-10 落地插件接口 `0.0.1` 版本控制、三层版本解耦、单插件单预设奇异化契约与 `iris-plugins` 组织目录收口（见 §4.7 – §4.9 及 [PLUGIN_API_0_0_1_MIGRATION.md](PLUGIN_API_0_0_1_MIGRATION.md)）。** 已实现产品行为以 [PLUGINS.md](PLUGINS.md) 与 [ARCHITECTURE.md](ARCHITECTURE.md) 为准。
+> **状态：源码已切换 protocol: 2 并于 `0.0.2` 完成精简重构与沙箱加固（Wasmtime 切换为 `pulley64` 只读字节码解释执行、主进程零 JIT 可执行内存豁免；协议整数拆分为句柄 `Id` 与数值 `WireU64`；跨平台官方插件字节级确定性复现；移除零调用方的外部工具 BYOB、DASH 与受限 HLS 文本通道，收敛为 `VirtualHls`、`PixelGrid` + `ViewTimer`、`SourceDescriptor.badge` 与 `HostCommand::Log`），现已按零历史兼容准则升级至插件接口 `PLUGIN_API_VERSION = "0.0.2"`（严格 `decode_exact`、正交 `WindowFrame × DockStyle`、必填 `api_version`、单插件单预设，移除历史兼容垫片与旧组织单限，见 §4.10 及 [PLUGIN_API_0_0_1_MIGRATION.md](PLUGIN_API_0_0_1_MIGRATION.md)）。** 已实现产品行为以 [PLUGINS.md](PLUGINS.md) 与 [ARCHITECTURE.md](ARCHITECTURE.md) 为准。
 > 本文记录方向、取舍及复审结论；接口、配额、错误语义、迁移顺序与验收矩阵以 [PLUGIN_V2_ARCHITECTURE.md](PLUGIN_V2_ARCHITECTURE.md) 为准。开发入口的实现和验证记录见 [PLUGIN_V2_IMPLEMENTATION.md](PLUGIN_V2_IMPLEMENTATION.md)；未记录通过的契约仍待验收，性能目标不是实测结果。
 
 ## 一、为何提前建设插件 v2
@@ -17,7 +17,7 @@
 
 1. **远程存储与媒体服务连接器**：WebDAV、OpenList、S3/R2、SMB/SFTP、Emby/Jellyfin/Plex、Immich、云盘与在线音视频服务。
 2. **实用扩展**：字幕搜索/翻译/转写、时间轴弹幕与歌词、审片标记导出、切片、同步观影、观看进度同步。
-3. **外观与壳层扩展（#141 / #142 两层哲学）**：保持本体默认界面的克制与 WCAG AA 品质，同时在插件能力层提供高自由度声明式视觉与壳层表达——保留 `UiThemeSpec`（零家长式配色篡改，仅守 `window_bg |= 0xFF`）并引入 `ChromeStyle::Minimal` + 附加式声明壳层 `UiThemeSpec.shell: Option<UiShellSpec>`（由 `iris-app::EffectiveShellConfig` 按 `用户显式 > Auto + theme.shell > theme.preferred_chrome_style > Standard` 仲裁），继续保持旧版 `Manifest.chrome` / `ChromeLayoutSpec` 退役状态，同时通过奇异化 `Manifest.preset` / `HostCommand::SetPreset` / `HostCommand::ActivatePreset { active }`（`preset_v1`）为每个插件提供单一工作区预设；所有风险收口至真正的主机/数据安全红线、固定 `"graphite"` 渲染的 `HostConsent` 与加固的全局 `ResetAppearance` 逃生网（清空叠层并禁用大面积遮罩循环插件）。新增视觉能力服务于媒体工作流，不开放实时像素管线或任意原生 UI 代码。
+3. **外观与壳层扩展（两层哲学 + 正交壳层）**：保持本体默认界面的克制与 WCAG AA 品质，同时在插件能力层提供高自由度声明式视觉与壳层表达——保留纯视觉 `UiThemeSpec`（零家长式配色篡改，仅守 `window_bg |= 0xFF`）与声明壳层 `UiThemeSpec.shell: Option<UiShellSpec>`；宿主壳层与预设布局统一收口为正交的 `WindowFrame`（`standard` / `frameless`）× `DockStyle`（`standard` / `floating`），由 `iris-app::EffectiveShellConfig` 按单一事实来源仲裁，同时通过奇异化 `Manifest.preset` / `HostCommand::SetPreset` / `HostCommand::ActivatePreset { active }` 为每个插件提供单一工作区预设；所有风险收口至真正的主机/数据安全红线、固定 `"graphite"` 渲染的 `HostConsent` 与加固的全局 `ResetAppearance` 逃生网（清空叠层并禁用大面积遮罩循环插件）。新增视觉能力服务于媒体工作流，不开放实时像素管线或任意原生 UI 代码。
 
 这些是能力方向，不构成对某网站、任意编解码格式或任意硬件的兼容保证。
 
@@ -130,7 +130,9 @@ ABI 明确 wasm32 内存模型、UTF-8 JSON 控制编码、`u64 (ptr, len)` 布�
 1. `scripts/build-official-plugins.py` 将 SHA-256 锁定的 `linux/amd64` 镜像（`rust:1.100.0-slim-bookworm@sha256:5d3170f8660a07782d5ff42abc55601d2df51d49e5397a8f22247341a658e128`）定为唯一规范构建环境：Linux `x86_64` 直接原生构建，macOS（Intel / Apple Silicon）与 Windows 自动调度 Docker/Podman `linux/amd64` 容器（Windows 无容器时自动回退 WSL2 `x86_64`），任何开发主机均可重建出与仓库逐字节一致的 `.irisplugin` 产物。
 2. 移除 `--verify-embedded` 的平台跳过分支：`check.yml` 与 `release-build.yml` 先在锁定 `linux/amd64` 容器内从源码重编并逐字节比对 `Resources/Plugins`，再将重编产物分发至 macOS（ARM64 / Intel）与 Windows 节点执行逐字节归档比对、本机无宿主路径泄漏编译检查及 `pulley64` 运行时自检。
 
-### 4.7 外观主题契约收敛与多插件 UI 槽位护栏（A1 + B2，2026-12-04）
+### 4.7 外观主题契约收敛与多插件 UI 槽位护栏（A1 + B2，2026-12-04，历史演进记录）
+
+> 本节与 §4.8 – §4.9 记录 `0.0.1` 期间的阶段演进；其中旧版外壳枚举、开放键解码、特性位与 `<= v0.0.26` 兼容规则均已在 §4.10（`API 0.0.2` 零兼容收口）统一取代并清理。
 
 为消除插件布局覆写与宿主壳层之间的状态冲突、无边框遮挡及多插件槽位膨胀，外观与 UI 协议在 `protocol: 2` 内收敛如下：
 
@@ -160,18 +162,27 @@ ABI 明确 wasm32 内存模型、UTF-8 JSON 控制编码、`u64 (ptr, len)` 布�
    - **UI 槽位与原语**：宽度响应式 `UiStatus`（`2..=6` + `SetStatuses` ≤ 8/插件 + 可点击 `+N`）与 `UiToolbar`（按归一化宽度取 `2/4/8/12` + `PluginOverflow`）；`SidebarPanel`/`PluginModal` 上限扩至 `64` 分区 / `512` 控件 / 深度 `≤ 4`；新增 `Widget::{Row, Column, Card, Badge, Image}`、`OverlayNode::{Polyline, Circle}`、`CueContent::Text.{opacity, bg}`、可折叠分区、可调尺寸弹窗（`320..=920 × 240..=820`、`hide_footer`）与 `250ms` `ViewTimer`；叠层提升至 `256` 节点 / `2048` 成本 / `256` 柱并对齐验证与渲染边界。
    - **核心运行时与能力闭环**（后于 §4.9 补齐接口版本控制与单预设奇异化）：修复全字段去重 `StateChanged` 广播；将 `StorageExecutor`/`AuthExecutor`/`RequestOrigin` 作用域收口到 `(window, generation.context)` 避免切集误杀；解除 `RequestOrigin` 对 `UiModal` 的多余依赖并放开 `BeginAuth`/`OpenAuth` 为 `NetHttp || UiModal`；开放 `SetVolume 0..=150`、全套类型化播放/音视频/队列/源导航命令、内联 `EnhancementResource::Blob` 字幕、`SourceEntry.actions`/`badge`/`playable_folder`、`Manifest.settings_command_id` 详情页设置入口、`1 MiB / 512 键 / 48 KiB` 状态存储 + `Task::StateList`、`OriginStore` 上限 `64` 及仅限公网 CookieJar 的受限 RFC 6265 子域 Cookie。
 
-### 4.9 插件接口版本控制（`0.0.1`）、三层版本解耦、单插件单预设与 `iris-plugins` 组织收口（2026-12-10）
+### 4.9 插件接口版本控制（`0.0.1`）、三层版本解耦、单插件单预设与组织目录（2026-12-10，历史演进记录）
 
-1. **插件接口版本控制（`PLUGIN_API_VERSION = "0.0.1"`）**：
+1. **插件接口版本控制（首版 `0.0.1`，现已升至 `0.0.2`）**：
    - 在 `iris-api` 新增 `PLUGIN_API_VERSION`、`ApiVersion`、`ApiCompatibility` 与 `check_api_compatibility`（遵循 Cargo SemVer `^P` 语义：`0.0.x` 要求精确匹配，`0.x.y` `x>=1` 同次版本向后兼容，`>=1.0.0` 同主版本向后兼容）。
-   - `Manifest` 新增 `api_version: Option<String>`，`HostEvent::Init` 与 `sdk::client::Init` 同步携带 `api_version: String`。`Manifest::validate()` 仅做语法级检查以便 `read_prior_manifest()` 继续展示并原地更新历史安装；安装、审核、加载与自动更新阶段统一强校验兼容性。
+   - `Manifest` 新增 `api_version` 字段，`HostEvent::Init` 与 `sdk::client::Init` 同步携带 `api_version: String`。早期允许缺失 `api_version` 与跳过校验读取旧清单的做法已于 §4.10 彻底清理。
 2. **三层版本解耦**：
-   - 7 个宿主 crate 保持跟随 `[workspace.package].version`（`0.0.26`）；`iris-api`、`iris-plugin-sdk`（含测试夹具）固定使用接口版本 `0.0.1`；官方插件（`iris.guides` / `iris.webdav`）与示例插件独立采用 `0.1.0`（声明 `"api_version": "0.0.1"`）。
+   - 7 个宿主 crate 保持跟随 `[workspace.package].version`；`iris-api`、`iris-plugin-sdk`（含测试夹具）固定遵循独立接口版本；官方插件（`iris.guides` / `iris.webdav`）与示例插件独立采用 `0.1.0`。
    - `scripts/build-official-plugins.py` 的 `root_cargo_closure()` 在计算确定性哈希时排除 `[workspace.package].version`，确保宿主升级不引发 `Resources/Plugins/` 的 `source_sha256` 漂移与无谓重编。
 3. **单插件单预设（奇异化契约）**：
-   - 将多预设数组 `Manifest.presets: Vec<PresetSpec>`、`MAX_PLUGIN_PRESETS` 与 `PresetSpec.id` 整体简化为单数 `Manifest.preset: Option<PresetSpec>`、`HostCommand::SetPreset { preset: Option<Box<PresetSpec>> }`、`HostCommand::ActivatePreset { active: bool }` 及单元事件 `HostEvent::{PresetActivated, PresetDeactivated}`；`Init.features` 同步更新为 `"preset_v1"`，开放键白名单同步为 `&["theme", "preset"]`，规范预设 ID 收敛为 `plugin:<plugin_id>`（与主题 `plugin:<plugin_id>` 完全对称），彻底消除下拉菜单膨胀与本地/规范 ID 混淆缺陷。
-4. **`iris-plugins` 组织目录收口**：
-   - 新增 `PLUGIN_REGISTRY_ORG = "iris-plugins"`，默认发现目录地址迁至 `https://raw.githubusercontent.com/iris-plugins/.github/main/registry.json`（支持可选 `api_version` 字段）；`parse_registry_json_for` 对非 `iris-plugins` 条目记录告警并跳过。手动 GitHub（`owner/repo`）与本地 `.irisplugin` 安装不受限。仓库内 `examples/registry.json` 保留无 `api_version` 的 `schema_version: 1` 格式以兼容已发布 `<= v0.0.26` 客户端。
+   - 将多预设数组 `Manifest.presets` 与 `PresetSpec.id` 整体简化为单数 `Manifest.preset: Option<PresetSpec>`、`HostCommand::SetPreset { preset: Option<Box<PresetSpec>> }`、`HostCommand::ActivatePreset { active: bool }` 及单元事件 `HostEvent::{PresetActivated, PresetDeactivated}`，规范预设 ID 收敛为 `plugin:<plugin_id>`（与主题 `plugin:<plugin_id>` 完全对称）。
+4. **发现目录演进**：
+   - 早期曾收口至单组织白名单并对仓库 `examples/registry.json` 省略 `api_version` 以兼容旧客户端；该两项限制已分别由 [DECISIONS.md](DECISIONS.md) §4.16 与下方 §4.10 取消。
+
+### 4.10 插件接口 `0.0.2` 零兼容收口、正交壳层与严格解码（2026-12-13）
+
+遵循 `AGENTS.md` §0「零补丁堆叠与零历史兼容铁律」与 [DECISIONS.md](DECISIONS.md) §4.17 / §4.19，`iris-api` 与 `iris-plugin-sdk` 直接升版至 `0.0.2`（`PLUGIN_API_VERSION = "0.0.2"`）以切断旧协议，不保留内部垫片：
+
+1. **严格单一协议解码与接口版本校验**：删除 `decode_exact_with_open_keys`、`Init.features`、`HostCommand::SetStatus`（统一使用 `HostCommand::SetStatuses { badges }`）与旧 `export_plugin!` 宏（统一使用 `iris_plugin_sdk::export_typed_plugin!`）；`Manifest.api_version` 改为必填，所有校验、安装、加载与目录解析阶段统一执行严格 `decode_exact` 与 `check_api_compatibility`（保留 `HostEvent::Unknown` 作为 Guest 侧前向事件安全兜底）。
+2. **正交壳层与主题/预设清理**：彻底删除旧 `ChromeStyle`（含 `DualRow`、`Minimal` 枚举值）、`UiThemeSpec.{density, preferred_chrome_style}`、`theme_suggested_layout` 与 `Manifest.presets`；窗口外框（`WindowFrame::{Standard, Frameless}`）与控制栏样式（`DockStyle::{Standard, Floating}`）在设置、预设与 `EffectiveShellConfig` 中完全正交。
+3. **声明式表单与数据源错误契约增强**：`iris-api 0.0.2` 新增 7 类 `Widget` 的 `visible_when: Option<FieldCondition>`、`PluginModal.{secondary_actions, status}` 与 `HostEvent::ModalSubmit.action`、结构化 `HostCommand::SourceError { request_id, message, kind: SourceErrorKind, focus_field }` 以及 `Manifest.source_provider`（`SourceProviderSpec.short_name`），并将官方 `iris.webdav` 的连接表单全部收口至通用插件声明协议，清除宿主硬编码分支与旧 `v1` 资料/凭据迁移代码。
+4. **取消 `registry.json` 旧客户端特例**：`examples/registry.json` 与外部发现目录的每条记录均必须显式声明与 `PLUGIN_API_VERSION` 一致的 `"api_version": "0.0.2"`，不再对 `<= v0.0.26` 留特例，亦不限制单组织白名单。
 
 ## 五、存量内置插件：二拆一升与原子切换
 

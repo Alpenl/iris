@@ -6,8 +6,8 @@ use iris_api::v2::{Capability, SidebarTab as ApiSidebarTab, source::SourceDescri
 use iris_api::{
     AspectMode as ApiAspectMode, AudioChannelsMode as ApiAudioChannelsMode,
     AudioEqPreset as ApiAudioEqPreset, DeinterlaceMode as ApiDeinterlaceMode, PresetAssOverride,
-    PresetChromeStyle, PresetFitWindow, PresetLayoutSpec, PresetOnEof, PresetOsdAnchor,
-    PresetPhotoDefault, PresetPlaybackSpec, PresetSide, PresetSpec, PresetThemeSpec,
+    PresetDockStyle, PresetLayoutSpec, PresetOnEof, PresetOsdAnchor, PresetPhotoDefault,
+    PresetPlaybackSpec, PresetSide, PresetSpec, PresetThemeSpec, PresetWindowFrame,
 };
 use iris_core::catalog::SidebarMode;
 use iris_core::player::AspectMode;
@@ -21,23 +21,25 @@ use iris_core::settings::{
 };
 use iris_plugin_host::{PluginInfo, WindowSession};
 
-/// Maps the protocol's single `chrome_style` onto the host frame + dock pair. `auto` (follow
-/// the theme) leaves both unchanged: themes no longer decide the window structure.
-fn map_chrome_style(style: PresetChromeStyle) -> Option<(WindowFrame, DockStyle)> {
-    match style {
-        PresetChromeStyle::Auto => None,
-        PresetChromeStyle::Standard => Some((WindowFrame::Standard, DockStyle::Standard)),
-        PresetChromeStyle::Floating => Some((WindowFrame::Frameless, DockStyle::Floating)),
-        PresetChromeStyle::DualRow => Some((WindowFrame::Standard, DockStyle::DualRow)),
-        PresetChromeStyle::Minimal => Some((WindowFrame::Frameless, DockStyle::Standard)),
+fn map_window_frame(frame: PresetWindowFrame) -> WindowFrame {
+    match frame {
+        PresetWindowFrame::Standard => WindowFrame::Standard,
+        PresetWindowFrame::Frameless => WindowFrame::Frameless,
     }
 }
 
-/// `auto` (follow the theme) reads as off: themes no longer resize the window.
-fn map_fit_window(fit: PresetFitWindow) -> FitWindowToVideoPreference {
-    match fit {
-        PresetFitWindow::On => FitWindowToVideoPreference::On,
-        PresetFitWindow::Auto | PresetFitWindow::Off => FitWindowToVideoPreference::Off,
+fn map_dock_style(style: PresetDockStyle) -> DockStyle {
+    match style {
+        PresetDockStyle::Standard => DockStyle::Standard,
+        PresetDockStyle::Floating => DockStyle::Floating,
+    }
+}
+
+fn map_fit_window(fit: bool) -> FitWindowToVideoPreference {
+    if fit {
+        FitWindowToVideoPreference::On
+    } else {
+        FitWindowToVideoPreference::Off
     }
 }
 
@@ -50,10 +52,8 @@ fn map_side(side: PresetSide) -> Side {
 
 fn map_sidebar_tab(tab: ApiSidebarTab) -> SidebarMode {
     match tab {
-        ApiSidebarTab::Files | ApiSidebarTab::Sources | ApiSidebarTab::Plugins => {
-            SidebarMode::Browse
-        }
-        ApiSidebarTab::Queue => SidebarMode::Playlist,
+        ApiSidebarTab::Browse => SidebarMode::Browse,
+        ApiSidebarTab::Playlist => SidebarMode::Playlist,
     }
 }
 
@@ -149,11 +149,10 @@ fn convert_layout_spec(
         }
         _ => None,
     };
-    let frame_dock = spec.chrome_style.and_then(map_chrome_style);
     LayoutPatch {
         theme_id,
-        window_frame: frame_dock.map(|(frame, _)| frame),
-        dock_style: frame_dock.map(|(_, dock)| dock),
+        window_frame: spec.window_frame.map(map_window_frame),
+        dock_style: spec.dock_style.map(map_dock_style),
         fit_window_to_video: spec.fit_window_to_video.map(map_fit_window),
         directory_side: spec.directory_side.map(map_side),
         directory_width: spec.directory_width,
@@ -165,7 +164,6 @@ fn convert_layout_spec(
         photo_filmstrip: spec.photo_filmstrip,
         osd_anchor: spec.osd_anchor.map(map_osd_anchor),
         ui_size: None,
-        ui_font_scale: None,
     }
 }
 

@@ -471,6 +471,34 @@ fn widget_is_card_or_poster(widget: &Widget) -> bool {
     }
 }
 
+fn render_children(
+    ctx: &WidgetCx<'_>,
+    surface: &WidgetSurface<'_>,
+    depth: usize,
+    children: Vec<Widget>,
+    mode: RowMode,
+    missing_thumbs: &mut Vec<(String, RemoteResource)>,
+) -> Vec<AnyElement> {
+    children
+        .into_iter()
+        .enumerate()
+        .map(|(index, child)| {
+            render_widget_node(
+                ctx.model,
+                ctx.pid,
+                format!("{}.{index}", ctx.scope),
+                depth + 1,
+                mode,
+                child,
+                surface,
+                missing_thumbs,
+                ctx.t,
+                ctx.cx,
+            )
+        })
+        .collect()
+}
+
 pub(super) fn render_row(
     ctx: &WidgetCx<'_>,
     surface: &WidgetSurface<'_>,
@@ -492,22 +520,14 @@ pub(super) fn render_row(
     if let Some(cols) =
         sidebar_w.and_then(|w| narrow_poster_row_columns(children.len(), has_poster_or_card, w))
     {
-        let mut rendered = Vec::with_capacity(children.len());
-        for (ci, child) in children.into_iter().enumerate() {
-            let child_scope = format!("{}.{ci}", ctx.scope);
-            rendered.push(render_widget_node(
-                ctx.model,
-                ctx.pid,
-                child_scope,
-                depth + 1,
-                RowMode::Stacked,
-                child,
-                surface,
-                missing_thumbs,
-                ctx.t,
-                ctx.cx,
-            ));
-        }
+        let rendered = render_children(
+            ctx,
+            surface,
+            depth,
+            children,
+            RowMode::Stacked,
+            missing_thumbs,
+        );
         let mut grid_rows = Vec::new();
         let mut iter = rendered.into_iter();
         loop {
@@ -556,22 +576,7 @@ pub(super) fn render_row(
     } else {
         RowMode::Inline
     };
-    let mut rendered = Vec::with_capacity(children.len());
-    for (ci, child) in children.into_iter().enumerate() {
-        let child_scope = format!("{}.{ci}", ctx.scope);
-        rendered.push(render_widget_node(
-            ctx.model,
-            ctx.pid,
-            child_scope,
-            depth + 1,
-            child_mode,
-            child,
-            surface,
-            missing_thumbs,
-            ctx.t,
-            ctx.cx,
-        ));
-    }
+    let rendered = render_children(ctx, surface, depth, children, child_mode, missing_thumbs);
     div()
         .w_full()
         .min_w(px(0.))
@@ -593,22 +598,14 @@ pub(super) fn render_column(
     missing_thumbs: &mut Vec<(String, RemoteResource)>,
 ) -> AnyElement {
     let gap_px = gap.map_or(6., |g| finite_clamp(g, 0., 64.));
-    let mut rendered = Vec::with_capacity(children.len());
-    for (ci, child) in children.into_iter().enumerate() {
-        let child_scope = format!("{}.{ci}", ctx.scope);
-        rendered.push(render_widget_node(
-            ctx.model,
-            ctx.pid,
-            child_scope,
-            depth + 1,
-            RowMode::Stacked,
-            child,
-            surface,
-            missing_thumbs,
-            ctx.t,
-            ctx.cx,
-        ));
-    }
+    let rendered = render_children(
+        ctx,
+        surface,
+        depth,
+        children,
+        RowMode::Stacked,
+        missing_thumbs,
+    );
     vstack(gap_px)
         .w_full()
         .min_w(px(0.))
@@ -637,22 +634,14 @@ pub(super) fn render_card(
         .as_ref()
         .map(|c| resolve_overlay_color(c, 1.0, t))
         .unwrap_or(if accent { t.accent } else { t.line });
-    let mut rendered = Vec::with_capacity(children.len());
-    for (ci, child) in children.into_iter().enumerate() {
-        let child_scope = format!("{}.{ci}", ctx.scope);
-        rendered.push(render_widget_node(
-            ctx.model,
-            ctx.pid,
-            child_scope,
-            depth + 1,
-            RowMode::Stacked,
-            child,
-            surface,
-            missing_thumbs,
-            t,
-            ctx.cx,
-        ));
-    }
+    let rendered = render_children(
+        ctx,
+        surface,
+        depth,
+        children,
+        RowMode::Stacked,
+        missing_thumbs,
+    );
     let narrow_sidebar = match surface {
         WidgetSurface::Sidebar { window, .. } => {
             let m = ctx.model.read(ctx.cx);

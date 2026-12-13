@@ -2,6 +2,7 @@
 //! same-user named pipe helpers.
 
 mod photo;
+pub(super) mod photo_transfer;
 pub(crate) use photo::{PhotoPixels, decode_photo};
 
 use std::collections::HashMap;
@@ -1028,22 +1029,89 @@ pub(super) fn decode_thumbnail_wic(path: &Path, max_dim: u32) -> Option<Arc<Rend
 }
 
 #[cfg(any(debug_assertions, feature = "devtools"))]
+pub(crate) fn synth_key_up(
+    window: &gpui::Window,
+    button: gpui::KeyboardButton,
+) -> Option<Box<dyn FnOnce() -> bool>> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        MAPVK_VK_TO_VSC, MapVirtualKeyW, VK_RETURN, VK_SPACE,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+
+    let hwnd = hwnd(window)?;
+    let key = match button {
+        gpui::KeyboardButton::Enter => VK_RETURN,
+        gpui::KeyboardButton::Space => VK_SPACE,
+    };
+    // SAFETY: Reject a closed or recycled handle. Only the owning thread
+    // can destroy this HWND. Deliver synchronously on that same thread.
+    Some(Box::new(move || unsafe {
+        let mut pid = 0;
+        let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != std::process::id() || tid != GetCurrentThreadId() {
+            return false;
+        }
+        let scan = MapVirtualKeyW(u32::from(key.0), MAPVK_VK_TO_VSC);
+        // One repeat, scan code, previous state down and transition up.
+        let flags = 0xc000_0001 | (scan << 16);
+        let _ = SendMessageW(
+            hwnd,
+            WM_KEYUP,
+            Some(WPARAM(usize::from(key.0))),
+            Some(LPARAM(flags as isize)),
+        );
+        true
+    }))
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
 pub(crate) fn synth_mouse(
     window: &gpui::Window,
     action: super::SyntheticMouse,
     x: f64,
     y: f64,
-) -> Option<Box<dyn FnOnce()>> {
+) -> Option<Box<dyn FnOnce() -> bool>> {
     let handle = hwnd(window)?.0 as isize;
     let scale = window.scale_factor() as f64;
     let pos =
         LPARAM((((y * scale) as i32 & 0xffff) << 16 | ((x * scale) as i32 & 0xffff)) as isize);
     Some(Box::new(move || unsafe {
         let hwnd = HWND(handle as *mut _);
-        let _ = PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), pos);
+        let post = |msg, buttons| PostMessageW(Some(hwnd), msg, WPARAM(buttons), pos).is_ok();
         use super::SyntheticMouse;
+        if !matches!(action, SyntheticMouse::DragMove | SyntheticMouse::DragEnd)
+            && !post(WM_MOUSEMOVE, 0)
+        {
+            return false;
+        }
         match action {
-            SyntheticMouse::Move => {}
+            SyntheticMouse::Move => true,
+            SyntheticMouse::Wheel(ticks) => {
+                // WM_MOUSEWHEEL alone takes screen coordinates. GPUI converts
+                // them back to client space before hit testing the viewport.
+                let mut p = POINT {
+                    x: (x * scale) as i32,
+                    y: (y * scale) as i32,
+                };
+                if !ClientToScreen(hwnd, &mut p).as_bool()
+                    || i16::try_from(p.x).is_err()
+                    || i16::try_from(p.y).is_err()
+                {
+                    return false;
+                }
+                let screen = LPARAM((((p.y & 0xffff) << 16) | (p.x & 0xffff)) as isize);
+                let delta = (i32::from(ticks) * WHEEL_DELTA as i32) as u16;
+                PostMessageW(
+                    Some(hwnd),
+                    WM_MOUSEWHEEL,
+                    WPARAM(usize::from(delta) << 16),
+                    screen,
+                )
+                .is_ok()
+            }
+            SyntheticMouse::DragStart => post(WM_LBUTTONDOWN, 1),
+            SyntheticMouse::DragMove => post(WM_MOUSEMOVE, 1), // MK_LBUTTON
+            SyntheticMouse::DragEnd => post(WM_LBUTTONUP, 0),
             SyntheticMouse::Click | SyntheticMouse::DoubleClick => {
                 // GPUI counts consecutive down messages itself on Windows.
                 let count = if action == SyntheticMouse::DoubleClick {
@@ -1051,15 +1119,9 @@ pub(crate) fn synth_mouse(
                 } else {
                     1
                 };
-                for _ in 0..count {
-                    let _ = PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(1), pos);
-                    let _ = PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), pos);
-                }
+                (0..count).all(|_| post(WM_LBUTTONDOWN, 1) && post(WM_LBUTTONUP, 0))
             }
-            SyntheticMouse::RightClick => {
-                let _ = PostMessageW(Some(hwnd), WM_RBUTTONDOWN, WPARAM(2), pos);
-                let _ = PostMessageW(Some(hwnd), WM_RBUTTONUP, WPARAM(0), pos);
-            }
+            SyntheticMouse::RightClick => post(WM_RBUTTONDOWN, 2) && post(WM_RBUTTONUP, 0),
         }
     }))
 }
@@ -1445,7 +1507,23 @@ pub(crate) fn snapshot_window(window: &gpui::Window, path: &Path) -> anyhow::Res
             p.swap(0, 2);
             p[3] = 255;
         }
-        image::save_buffer(path, &pixels, w as u32, h as u32, image::ColorType::Rgba8)?;
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+        {
+            // A debug-build PNG filter pass can outlast an animation frame.
+            // The harness discards these files after sampling the pixels.
+            let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+            let mut encoder = png::Encoder::new(file, w as u32, h as u32);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::NoCompression);
+            let mut writer = encoder.write_header()?;
+            writer.write_image_data(&pixels)?;
+            writer.finish()?;
+        } else {
+            image::save_buffer(path, &pixels, w as u32, h as u32, image::ColorType::Rgba8)?;
+        }
     }
     Ok(())
 }

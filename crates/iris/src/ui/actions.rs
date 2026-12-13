@@ -81,10 +81,13 @@ actions!(
         NextPhoto,
         PreviousPhoto,
         ComparePhotos,
+        PhotoGallery,
+        ShuffleSlideshow,
         KeepPhotoView,
         PeekPhoto,
         UndoPhotoMark,
         RedoPhotoMark,
+        TogglePhotoRejection,
         NewWindow,
         OpenFile,
         OpenFolder,
@@ -192,11 +195,14 @@ fn push_action_binding(out: &mut Vec<KeyBinding>, action_id: &str, key: &str, ct
         "next_time_marker" => KeyBinding::new(key, NextTimeMarker, Some(ctx)),
         "photo_prev" => KeyBinding::new(key, PreviousPhoto, Some(ctx)),
         "photo_next" => KeyBinding::new(key, NextPhoto, Some(ctx)),
+        "photo_shuffle" => KeyBinding::new(key, ShuffleSlideshow, Some(ctx)),
+        "photo_gallery" => KeyBinding::new(key, PhotoGallery, Some(ctx)),
         "photo_compare" => KeyBinding::new(key, ComparePhotos, Some(ctx)),
         "photo_keep_view" => KeyBinding::new(key, KeepPhotoView, Some(ctx)),
         "photo_peek" => KeyBinding::new(key, PeekPhoto, Some(ctx)),
         "photo_undo" => KeyBinding::new(key, UndoPhotoMark, Some(ctx)),
         "photo_redo" => KeyBinding::new(key, RedoPhotoMark, Some(ctx)),
+        "photo_reject" => KeyBinding::new(key, TogglePhotoRejection, Some(ctx)),
         "open_prev" => KeyBinding::new(key, OpenPreviousMedia, Some(ctx)),
         "open_next" => KeyBinding::new(key, OpenNextMedia, Some(ctx)),
         "toggle_image_size" => KeyBinding::new(key, ToggleImageSize, Some(ctx)),
@@ -241,11 +247,15 @@ fn is_sidebar_grid_nav_reserved_key(canonical_key: &str) -> bool {
     matches!(canonical_key, "left" | "right")
 }
 
-fn with_sidebar_nav_firewall(ctx: &'static str, canonical_key: &str) -> &'static str {
+fn with_navigation_firewall(ctx: &'static str, canonical_key: &str) -> &'static str {
+    if ctx == "Workspace && !TextInput && !Modal" && matches!(canonical_key, "pageup" | "pagedown")
+    {
+        return "Workspace && !TextInput && !Modal && !PhotoGallery";
+    }
     if is_sidebar_grid_nav_reserved_key(canonical_key) {
         return match ctx {
             "Workspace && !TextInput && !Modal" => {
-                "Workspace && !TextInput && !Modal && !SidebarGridNav"
+                "Workspace && !TextInput && !Modal && !SidebarGridNav && !PhotoGallery"
             }
             "Viewport" => "Viewport && !SidebarGridNav",
             "Viewport && media == video" => "Viewport && media == video && !SidebarGridNav",
@@ -258,7 +268,9 @@ fn with_sidebar_nav_firewall(ctx: &'static str, canonical_key: &str) -> &'static
         return ctx;
     }
     match ctx {
-        "Workspace && !TextInput && !Modal" => "Workspace && !TextInput && !Modal && !SidebarNav",
+        "Workspace && !TextInput && !Modal" => {
+            "Workspace && !TextInput && !Modal && !SidebarNav && !PhotoGallery"
+        }
         "Viewport" => "Viewport && !SidebarNav",
         "Viewport && media == video" => "Viewport && media == video && !SidebarNav",
         "Viewport && media == image" => "Viewport && media == image && !SidebarNav",
@@ -303,7 +315,7 @@ pub(super) fn runtime_bindings(keymap: &Keymap) -> Vec<KeyBinding> {
                 &mut bindings,
                 entry.id,
                 &binding,
-                with_sidebar_nav_firewall(ctx, &key),
+                with_navigation_firewall(ctx, &key),
             );
         }
     }
@@ -336,7 +348,7 @@ pub(super) fn runtime_bindings(keymap: &Keymap) -> Vec<KeyBinding> {
                     plugin_id: plugin_id.to_string(),
                     command_id: cmd_id.to_string(),
                 },
-                Some(with_sidebar_nav_firewall(ctx, key)),
+                Some(with_navigation_firewall(ctx, key)),
             ));
         }
     }
@@ -352,7 +364,7 @@ pub(super) fn runtime_bindings(keymap: &Keymap) -> Vec<KeyBinding> {
                 ActivatePreset {
                     id: preset_id.to_string(),
                 },
-                Some(with_sidebar_nav_firewall(ctx, key)),
+                Some(with_navigation_firewall(ctx, key)),
             ));
         }
     }
@@ -363,10 +375,39 @@ pub(super) fn runtime_bindings(keymap: &Keymap) -> Vec<KeyBinding> {
 impl WindowShell {
     /// Returns the live formatted shortcut label for `action_id` under the active `Keymap`.
     pub(in crate::ui) fn key_hint(&self, action_id: &str) -> Option<SharedString> {
+        let action_id = match action_id {
+            "toggle_image_size" if self.space_controls_animation() => return None,
+            "toggle_pause" if self.photo_animated() => {
+                if !self.space_controls_animation() {
+                    return None;
+                }
+                "toggle_image_size"
+            }
+            _ => action_id,
+        };
         self.app
             .workbench()
             .key_hint_string(action_id, platform::IS_MACOS)
             .map(SharedString::from)
+    }
+
+    fn space_controls_animation(&self) -> bool {
+        self.photo_animated() && self.keymap().effective_key("toggle_image_size") == "space"
+    }
+
+    // Only the image context's Space binding changes with animated media.
+    // Explicit 1:1 controls and remapped size shortcuts keep their meaning.
+    fn photo_size_key(
+        &mut self,
+        action: &ToggleImageSize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.space_controls_animation() {
+            self.toggle_photo_animation(cx);
+        } else {
+            self.toggle_image_size(action, window, cx);
+        }
     }
 
     fn ui_size_up(&mut self, _: &UiSizeUp, _: &mut Window, cx: &mut Context<Self>) {
@@ -477,17 +518,18 @@ impl WindowShell {
             "photo_prev" => self.prev_photo(&PreviousPhoto, window, cx),
             "photo_next" => self.next_photo(&NextPhoto, window, cx),
             "photo_compare" => self.toggle_photo_compare(cx),
+            "photo_gallery" => self.toggle_gallery(cx),
+            "photo_shuffle" => self.toggle_slideshow_shuffle(cx),
             "photo_keep_view" => self.toggle_keep_photo_view(cx),
             "photo_peek" => self.toggle_image_size(&ToggleImageSize, window, cx),
             "photo_undo" => self.replay_photo_edit(PhotoHistoryAction::Undo, cx),
             "photo_redo" => self.replay_photo_edit(PhotoHistoryAction::Redo, cx),
+            "photo_reject" => self.toggle_photo_rejection(None, cx),
             "open_prev" => self.prev_item(&OpenPreviousMedia, window, cx),
             "open_next" => self.next_item(&OpenNextMedia, window, cx),
             "open_file" => self.open_file(&OpenFile, window, cx),
             "open_folder" => self.open_folder(&OpenFolder, window, cx),
-            "open_url" | "open_stream_url" => {
-                self.open_stream_url_action(&OpenStreamUrl, window, cx)
-            }
+            "open_url" => self.open_stream_url_action(&OpenStreamUrl, window, cx),
             "new_window" => self.new_window(&NewWindow, window, cx),
             "import_playlist" => self.prompt_import_playlist(window, cx),
             "export_playlist" => self.prompt_export_playlist(window, cx),
@@ -590,7 +632,7 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::add_time_marker))
         .on_action(model_listener(model, WindowShell::prev_time_marker))
         .on_action(model_listener(model, WindowShell::next_time_marker))
-        .on_action(model_listener(model, WindowShell::toggle_image_size))
+        .on_action(model_listener(model, WindowShell::photo_size_key))
         .on_action(model_listener(model, WindowShell::fit_image))
         .on_action(model_listener(model, WindowShell::zoom_in))
         .on_action(model_listener(model, WindowShell::zoom_out))
@@ -605,6 +647,15 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::next_photo))
         .on_action(model_listener(model, WindowShell::prev_photo))
         .on_action(model_listener(model, WindowShell::rate_photo))
+        .on_action(model_listener(
+            model,
+            |this, _: &ShuffleSlideshow, _, cx| {
+                this.toggle_slideshow_shuffle(cx);
+            },
+        ))
+        .on_action(model_listener(model, |this, _: &PhotoGallery, _, cx| {
+            this.toggle_gallery(cx);
+        }))
         .on_action(model_listener(model, |this, _: &ComparePhotos, _, cx| {
             this.toggle_photo_compare(cx);
         }))
@@ -620,6 +671,12 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, |this, _: &RedoPhotoMark, _, cx| {
             this.replay_photo_edit(PhotoHistoryAction::Redo, cx);
         }))
+        .on_action(model_listener(
+            model,
+            |this, _: &TogglePhotoRejection, _, cx| {
+                this.toggle_photo_rejection(None, cx);
+            },
+        ))
         .on_action(model_listener(model, WindowShell::new_window))
         .on_action(model_listener(model, WindowShell::open_file))
         .on_action(model_listener(model, WindowShell::open_folder))

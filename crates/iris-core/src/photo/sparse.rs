@@ -1,11 +1,14 @@
 //! Seekable, byte- and request-limited input for the same parsers used on local files.
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
 
 use iris_base::net::http_client::{self, HttpCancel};
+use iris_base::rt::CancelToken;
 
-use super::{Photo, detect_photo_format, finish_header, run_probe};
+use super::{CaptureTime, FileVersion, Photo, detect_photo_format, finish_header, run_probe};
 
 const PREFIX: usize = 256 << 10;
 const READ_AHEAD: usize = 32 << 10;
@@ -114,6 +117,37 @@ impl<F> Seek for Sparse<'_, F> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid metadata offset"))?;
         Ok(self.pos)
     }
+}
+
+/// Background directory sort only. Use the same bounded parser as remote
+/// headers (16 ranges, 5 MiB total), but start with just 32 KiB. The version
+/// identifies the open file, so a later path replacement can be rejected.
+pub fn probe_capture_time(path: &Path, cancel: &CancelToken) -> Option<(CaptureTime, FileVersion)> {
+    if cancel.is_cancelled()
+        || crate::library::is_slow_network_path(path)
+        || !path.symlink_metadata().ok()?.is_file()
+    {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    let version = FileVersion::from_file(&file, &meta)?;
+    let mut input = Sparse::open(
+        |start, len| {
+            let len = if start == 0 {
+                READ_AHEAD.min(len)
+            } else {
+                file.seek(SeekFrom::Start(start))?;
+                len
+            };
+            let mut bytes = vec![0; (len as u64).min(meta.len().saturating_sub(start)) as usize];
+            file.read_exact(&mut bytes)?;
+            Ok((bytes, Some(meta.len())))
+        },
+        cancel,
+    )?;
+    let fmt = detect_photo_format(&input.windows[0].1, None)?;
+    Some((run_probe(&mut input, fmt).capture_time?, version))
 }
 
 /// Probes remote headers with at most 16 range reads totalling 5 MiB. A server that

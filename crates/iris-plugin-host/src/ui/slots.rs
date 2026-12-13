@@ -160,9 +160,6 @@ impl Slots {
     }
     pub(crate) fn statuses(&self) -> &[StatusBadge] {
         match self.status.as_ref().map(Slot::command) {
-            Some(HostCommand::SetStatus { badge }) => {
-                badge.as_deref().map_or(&[], std::slice::from_ref)
-            }
             Some(HostCommand::SetStatuses { badges }) => badges,
             _ => &[],
         }
@@ -228,13 +225,6 @@ impl Slots {
                 if self.sidebar() != panel.as_deref() {
                     dirty.sidebar = true;
                     self.sidebar = panel.as_ref().map(|_| slot());
-                }
-            }
-            HostCommand::SetStatus { badge } => {
-                let next = badge.as_deref().map_or(&[][..], std::slice::from_ref);
-                if self.statuses() != next {
-                    dirty.status = true;
-                    self.status = badge.as_ref().map(|_| slot());
                 }
             }
             HostCommand::SetStatuses { badges } => {
@@ -391,9 +381,6 @@ fn effective_fill_alpha(color: &Color, opacity: f32) -> f32 {
     let color_alpha = match color {
         Color::Hex(hex) if hex.len() == 9 => {
             u8::from_str_radix(&hex[7..9], 16).map_or(1.0, |a| f32::from(a) / 255.0)
-        }
-        Color::Hex(hex) if hex.len() == 5 => {
-            u8::from_str_radix(&hex[4..5], 16).map_or(1.0, |a| f32::from(a * 17) / 255.0)
         }
         _ => 1.0,
     };

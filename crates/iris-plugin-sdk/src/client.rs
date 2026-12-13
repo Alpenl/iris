@@ -11,7 +11,6 @@ pub struct Init {
     pub api_version: String,
     pub host_version: String,
     pub capabilities: BTreeSet<Capability>,
-    pub features: BTreeSet<String>,
 }
 
 impl Init {
@@ -24,7 +23,6 @@ impl Init {
                 api_version,
                 host_version,
                 capabilities,
-                features,
                 ..
             } => Some(Self {
                 protocol: *protocol,
@@ -32,15 +30,9 @@ impl Init {
                 api_version: api_version.clone(),
                 host_version: host_version.clone(),
                 capabilities: capabilities.clone(),
-                features: features.clone(),
             }),
             _ => None,
         }
-    }
-
-    /// Returns `true` if the host advertised `feature` during `Init`.
-    pub fn has_feature(&self, feature: &str) -> bool {
-        self.features.contains(feature)
     }
 
     /// Returns `true` if the host granted `capability` during `Init`.
@@ -328,22 +320,13 @@ mod tests {
     }
 
     #[test]
-    fn init_parses_features_and_capabilities() {
+    fn init_parses_capabilities_and_api_version() {
         let mut ev = init_event(Role::Control);
-        if let HostEvent::Init {
-            capabilities,
-            features,
-            ..
-        } = &mut ev
-        {
+        if let HostEvent::Init { capabilities, .. } = &mut ev {
             capabilities.insert(Capability::ControlPlayback);
-            features.insert("playback_v2".into());
-            features.insert("settings_command".into());
         }
         let init = Init::from_event(&ev).expect("Init event");
-        assert!(init.has_feature("playback_v2"));
-        assert!(init.has_feature("settings_command"));
-        assert!(!init.has_feature("nonexistent"));
+        assert_eq!(init.api_version, iris_api::PLUGIN_API_VERSION);
         assert!(init.has_capability(Capability::ControlPlayback));
         assert!(!init.has_capability(Capability::NetHttp));
         assert!(Init::from_event(&HostEvent::<serde_json::Value>::Shutdown).is_none());
