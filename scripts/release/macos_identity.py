@@ -76,6 +76,19 @@ def _imported_id(keychain: Path, expected: str) -> str:
     return sha1
 
 
+def _include_in_search_list(keychain: Path) -> None:
+    # macOS 15 codesign needs the private key on the search list even with --keychain.
+    # Append to preserve the existing order. delete-keychain removes just our entry.
+    current = []
+    for line in _run(_SECURITY, "list-keychains", "-d", "user").splitlines():
+        match = re.fullmatch(rb'\s*"(/[^"]+)"\s*', line)
+        if not match:
+            raise RuntimeError("Unexpected macOS keychain search list")
+        current.append(os.fsdecode(match[1]))
+    if str(keychain) not in current:
+        _run(_SECURITY, "list-keychains", "-d", "user", "-s", *current, keychain)
+
+
 @dataclass(repr=False, slots=True)
 class _Identity:
     sha256: str
@@ -99,6 +112,7 @@ class _Identity:
                 sha1 = _imported_id(keychain, self.sha256)
                 _run(_SECURITY, "set-key-partition-list", "-S", "apple-tool:,apple:,codesign:",
                      "-s", "-k", password, keychain)
+                _include_in_search_list(keychain)
                 yield sha1, keychain
             finally:
                 if keychain.exists():
