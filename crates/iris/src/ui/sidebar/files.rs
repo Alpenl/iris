@@ -11,10 +11,10 @@ use gpui::{
     Window, div, prelude::FluentBuilder, px, svg, uniform_list,
 };
 use iris_api::v2::source::SourceEntry;
-use iris_app::sidebar_pages::{
-    SourceErrorRecovery, classify_source_error, is_standalone_location_source,
+use iris_app::sidebar_pages::is_standalone_location_source;
+use iris_app::{
+    ActiveSource, DirRow, PluginSourceView, SourceError, SourceErrorKind, SourceHealth, UiLocale,
 };
-use iris_app::{ActiveSource, DirRow, PluginSourceView, SourceHealth, UiLocale};
 use iris_core::catalog::{CatalogItem, CatalogItemKind, MediaFilter};
 use iris_core::library::{self, Kind};
 use iris_core::media_uri::MediaUri;
@@ -312,10 +312,12 @@ fn source_banner(
     if standalone {
         let (dot_col, status_label) = if ps.loading {
             (t.accent, loc.pick("连接中…", "Connecting…"))
-        } else if let Some(err) = ps.error.as_deref() {
-            let lbl = match classify_source_error(err, configurable) {
-                SourceErrorRecovery::UpdateCredentials => loc.pick("认证失败", "Auth Failed"),
-                _ => loc.pick("连不上", "Offline"),
+        } else if let Some(err) = ps.error.as_ref() {
+            let lbl = match err.kind {
+                SourceErrorKind::Auth => loc.pick("认证失败", "Auth Failed"),
+                SourceErrorKind::Config => loc.pick("配置有误", "Config Error"),
+                SourceErrorKind::NotFound => loc.pick("目录不存在", "Not Found"),
+                SourceErrorKind::Network => loc.pick("连不上", "Offline"),
             };
             (t.danger, lbl)
         } else if ps.has_loaded
@@ -684,12 +686,11 @@ fn source_banner(
 fn source_error_recovery_card(
     model: &Entity<WindowShell>,
     ps: &PluginSourceView,
-    err: &str,
+    err: &SourceError,
     configurable: bool,
     loc: UiLocale,
     t: ThemeTokens,
 ) -> Div {
-    let recovery = classify_source_error(err, configurable);
     let title = match loc {
         UiLocale::ZhHans => format!("连不上{}", ps.source_name),
         UiLocale::En => format!("Couldn't reach {}", ps.source_name),
@@ -699,15 +700,16 @@ fn source_error_recovery_card(
     let pid_edit = ps.plugin_id.clone();
     let sid_edit = ps.source_id.clone();
     let sname_edit = ps.source_name.clone();
+    let focus_field = err.focus_field.clone();
 
     let mut actions = div().w_full().flex().flex_wrap().items_center().gap(px(6.));
-    match recovery {
-        SourceErrorRecovery::UpdateCredentials => {
+    match (err.kind, configurable) {
+        (SourceErrorKind::Auth, true) => {
             actions = actions
                 .child(
                     button(
-                        "src-err-update-pwd",
-                        loc.pick("更新密码", "Update Password"),
+                        "src-err-update-creds",
+                        loc.pick("更新凭据", "Update Credentials"),
                         ButtonVariant::Primary,
                         ButtonSize::Sm,
                         t,
@@ -717,7 +719,7 @@ fn source_error_recovery_card(
                             &pid_edit,
                             &sid_edit,
                             &sname_edit,
-                            Some("secret"),
+                            focus_field.as_deref(),
                             w,
                             cx,
                         );
@@ -736,25 +738,13 @@ fn source_error_recovery_card(
                     })),
                 );
         }
-        SourceErrorRecovery::EditSettings => {
+        (SourceErrorKind::Config, true) => {
             actions = actions
-                .child(
-                    button(
-                        "src-err-retry",
-                        loc.pick("重试", "Retry"),
-                        ButtonVariant::Primary,
-                        ButtonSize::Sm,
-                        t,
-                    )
-                    .on_click(model_listener(model, move |this, _, _, cx| {
-                        this.refresh_plugin_source(&pid_retry, &sid_retry, cx);
-                    })),
-                )
                 .child(
                     button(
                         "src-err-edit",
                         loc.pick("编辑设置", "Edit Settings"),
-                        ButtonVariant::Secondary,
+                        ButtonVariant::Primary,
                         ButtonSize::Sm,
                         t,
                     )
@@ -763,14 +753,26 @@ fn source_error_recovery_card(
                             &pid_edit,
                             &sid_edit,
                             &sname_edit,
-                            None,
+                            focus_field.as_deref(),
                             w,
                             cx,
                         );
                     })),
+                )
+                .child(
+                    button(
+                        "src-err-retry",
+                        loc.pick("重试", "Retry"),
+                        ButtonVariant::Secondary,
+                        ButtonSize::Sm,
+                        t,
+                    )
+                    .on_click(model_listener(model, move |this, _, _, cx| {
+                        this.refresh_plugin_source(&pid_retry, &sid_retry, cx);
+                    })),
                 );
         }
-        SourceErrorRecovery::Retry => {
+        (_, can_edit) => {
             actions = actions.child(
                 button(
                     "src-err-retry",
@@ -783,7 +785,7 @@ fn source_error_recovery_card(
                     this.refresh_plugin_source(&pid_retry, &sid_retry, cx);
                 })),
             );
-            if configurable {
+            if can_edit {
                 actions = actions.child(
                     button(
                         "src-err-edit",
@@ -797,7 +799,7 @@ fn source_error_recovery_card(
                             &pid_edit,
                             &sid_edit,
                             &sname_edit,
-                            None,
+                            focus_field.as_deref(),
                             w,
                             cx,
                         );
@@ -837,7 +839,7 @@ fn source_error_recovery_card(
                     div()
                         .text_size(t.text_xs)
                         .text_color(t.text_muted)
-                        .child(err.to_owned()),
+                        .child(err.message.clone()),
                 )
                 .child(actions),
         )
@@ -1472,7 +1474,7 @@ pub(super) fn render_sidebar_files(
     };
     let error_card = if login.is_none() {
         match m.catalog().active_source() {
-            ActiveSource::Plugin(ps) if !ps.loading => ps.error.as_deref().map(|err| {
+            ActiveSource::Plugin(ps) if !ps.loading => ps.error.as_ref().map(|err| {
                 let configurable =
                     m.plugins().media_sources().into_iter().any(|(p, _, d)| {
                         p == ps.plugin_id && d.id == ps.source_id && d.configurable

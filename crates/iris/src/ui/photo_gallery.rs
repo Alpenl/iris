@@ -473,7 +473,7 @@ pub(super) fn render(
         .flex_col()
         .px(px(12.))
         .when(
-            m.shell_presentation().titlebar == iris_api::TitlebarMode::OverlayHover,
+            m.shell_presentation().titlebar == super::chrome::TitlebarState::OverlayHover,
             |d| d.pt(t.titlebar_h),
         )
         .on_mouse_down(

@@ -372,7 +372,7 @@ impl WindowShell {
                 true
             }
             RootNavLayer::PluginModal if key == "enter" => {
-                self.submit_active_plugin_modal(window, cx);
+                self.submit_active_plugin_modal(None, window, cx);
                 true
             }
             RootNavLayer::BuiltinDialog => match key {

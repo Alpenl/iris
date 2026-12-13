@@ -1,7 +1,6 @@
 //! Window layout shared by rendering, pointer handling and video geometry.
 
 use gpui::Context;
-use iris_api::TitlebarMode;
 use iris_app::{
     EffectiveShellConfig, SidebarLayoutMode, SidebarWidthParams, compute_side_drawer_width,
     resolve_responsive_sidebar_width, resolve_sidebar_layout_mode, sidebar_is_narrow_at,
@@ -11,6 +10,14 @@ use iris_core::settings::{DEFAULT_WINDOW_SIZE, DockStyle, WindowFrame};
 
 use crate::ui::WindowShell;
 use crate::ui::controls::FLOATING_DOCK_MAX_W;
+
+/// Runtime titlebar presentation state derived from [`EffectiveShellConfig`] and live window state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum TitlebarState {
+    Docked,
+    OverlayHover,
+    Hidden,
+}
 
 /// Resolved outer geometry of a floating / hover playback dock overlay.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -27,7 +34,7 @@ pub(in crate::ui) struct FloatingDockGeometry {
 /// live window state (`fullscreen`, `has_media`, `sidebar_docked`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::ui) struct ShellPresentation {
-    pub(in crate::ui) titlebar: TitlebarMode,
+    pub(in crate::ui) titlebar: TitlebarState,
     pub(in crate::ui) has_media: bool,
     pub(in crate::ui) floating_dock: FloatingDockGeometry,
     pub(in crate::ui) viewport_drag_window: bool,
@@ -44,7 +51,7 @@ impl ShellPresentation {
     ) -> f32 {
         if fullscreen {
             crate::theme::FLOAT_GAP + (f32::from(t.control_h_md) + 8.).max(36.)
-        } else if self.titlebar == TitlebarMode::OverlayHover {
+        } else if self.titlebar == TitlebarState::OverlayHover {
             f32::from(t.titlebar_h) + 12.
         } else {
             12.
@@ -87,11 +94,11 @@ pub(in crate::ui) fn resolve_shell_presentation(
     // While browsing, the same header spans the sidebar and the player. Over media
     // alone it is an overlay, so revealing it never changes the video surface.
     let titlebar = if fullscreen {
-        TitlebarMode::Hidden
+        TitlebarState::Hidden
     } else if shell.frame == WindowFrame::Frameless && has_media && !sidebar_docked {
-        TitlebarMode::OverlayHover
+        TitlebarState::OverlayHover
     } else {
-        TitlebarMode::Docked
+        TitlebarState::Docked
     };
     ShellPresentation {
         titlebar,
@@ -115,9 +122,9 @@ pub(super) fn should_poll_titlebar_hover(
 ) -> bool {
     titlebar_hover
         && match presentation.titlebar {
-            TitlebarMode::Docked => crate::platform::IS_MACOS,
-            TitlebarMode::OverlayHover => true,
-            TitlebarMode::Hidden => false,
+            TitlebarState::Docked => crate::platform::IS_MACOS,
+            TitlebarState::OverlayHover => true,
+            TitlebarState::Hidden => false,
         }
 }
 
@@ -314,7 +321,7 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn show_overlay_titlebar(&self) -> bool {
-        self.shell_presentation().titlebar == TitlebarMode::OverlayHover
+        self.shell_presentation().titlebar == TitlebarState::OverlayHover
             && !self.has_active_modal()
             && (self.app_menu_visible()
                 || self.overlays.popover == Some(crate::ui::state::PopoverKind::Presets)
@@ -323,7 +330,7 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn titlebar_visible(&self) -> bool {
-        self.shell_presentation().titlebar == TitlebarMode::Docked || self.show_overlay_titlebar()
+        self.shell_presentation().titlebar == TitlebarState::Docked || self.show_overlay_titlebar()
     }
 
     pub(in crate::ui) fn should_show_macos_traffic_lights(&self) -> bool {
@@ -333,15 +340,15 @@ impl WindowShell {
 
 #[cfg(test)]
 mod tests {
-    use iris_api::{DockMode, SidebarEntryPlacement, TitlebarMode, UiShellSpec, UiThemeSpec};
+    use iris_api::{UiShellSpec, UiThemeSpec};
     use iris_app::{EffectiveShellConfig, SidebarWidthParams, resolve_responsive_sidebar_width};
     use iris_core::settings::{
         DockStyle, FitWindowToVideoPreference, Settings, SidebarRowDensity, WindowFrame,
     };
 
     use super::{
-        FloatingDockGeometry, compute_dock_available_width, resolve_floating_dock_geometry,
-        resolve_shell_presentation, should_poll_titlebar_hover,
+        FloatingDockGeometry, TitlebarState, compute_dock_available_width,
+        resolve_floating_dock_geometry, resolve_shell_presentation, should_poll_titlebar_hover,
     };
     use crate::ui::controls::FLOATING_DOCK_MAX_W;
 
@@ -359,7 +366,7 @@ mod tests {
                 for frame in [WindowFrame::Frameless, WindowFrame::Standard] {
                     let config = EffectiveShellConfig::preset(frame, DockStyle::Floating);
                     let pres = resolve_shell_presentation(config, false, true, open);
-                    let video_y = if pres.titlebar == TitlebarMode::Docked {
+                    let video_y = if pres.titlebar == TitlebarState::Docked {
                         caption_bottom
                     } else {
                         0.
@@ -378,7 +385,7 @@ mod tests {
     #[test]
     fn titlebar_follows_window_and_content_independently_of_dock_style() {
         for frame in [WindowFrame::Standard, WindowFrame::Frameless] {
-            for dock in [DockStyle::Standard, DockStyle::Floating, DockStyle::DualRow] {
+            for dock in [DockStyle::Standard, DockStyle::Floating] {
                 let config = EffectiveShellConfig::preset(frame, dock);
                 for media in [false, true] {
                     for sidebar in [false, true] {
@@ -387,9 +394,9 @@ mod tests {
                         assert_eq!(
                             pres.titlebar,
                             if overlay {
-                                TitlebarMode::OverlayHover
+                                TitlebarState::OverlayHover
                             } else {
-                                TitlebarMode::Docked
+                                TitlebarState::Docked
                             }
                         );
                         assert_eq!(pres.viewport_drag_window, frame == WindowFrame::Frameless);
@@ -401,7 +408,7 @@ mod tests {
                         );
                         assert!(!should_poll_titlebar_hover(pres, false));
                         let fullscreen = resolve_shell_presentation(config, true, media, sidebar);
-                        assert_eq!(fullscreen.titlebar, TitlebarMode::Hidden);
+                        assert_eq!(fullscreen.titlebar, TitlebarState::Hidden);
                         assert!(!fullscreen.viewport_drag_window);
                         assert!(!should_poll_titlebar_hover(fullscreen, true));
                     }
@@ -428,8 +435,6 @@ mod tests {
             FLOATING_DOCK_MAX_W
         );
         // Edge-flush full-width appearance override (`floating_dock_max_width: 0`, `dock_margin: 0`).
-        // Structure fields (`titlebar`, `dock`, `sidebar_entries`, `fit_window_to_video`, `sidebar_width`)
-        // in `theme.shell` are ignored; appearance hints apply to user settings.
         let frameless_settings = Settings {
             window_frame: WindowFrame::Frameless,
             dock_style: DockStyle::Standard,
@@ -438,13 +443,7 @@ mod tests {
         };
         let custom_spec = UiThemeSpec {
             shell: Some(UiShellSpec {
-                titlebar: Some(TitlebarMode::Docked),
-                dock: Some(DockMode::Hidden),
                 hide_dividers: Some(false),
-                sidebar_entries: Some(SidebarEntryPlacement::Top),
-                viewport_drag_window: Some(false),
-                fit_window_to_video: Some(true),
-                sidebar_width: Some(240.0),
                 floating_dock_max_width: Some(0.0),
                 dock_margin: Some(0.0),
             }),
@@ -470,7 +469,6 @@ mod tests {
         // Custom wide capsule (`max_width = 1100`, `margin = 20`).
         let capsule_spec = UiThemeSpec {
             shell: Some(UiShellSpec {
-                dock: Some(DockMode::BottomHover),
                 floating_dock_max_width: Some(1100.0),
                 dock_margin: Some(20.0),
                 ..Default::default()

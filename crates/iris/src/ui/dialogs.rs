@@ -18,8 +18,7 @@ use super::WindowShell;
 use super::kit::form::{checkbox, chip_button};
 use super::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
 use super::kit::text_field::{
-    FormEnterCallback, TextFieldKind, TextFieldSpec, TextInputBuffers, TextInputState,
-    render_text_field,
+    FormEnterCallback, TextFieldKind, TextFieldSpec, TextInputState, render_text_field,
 };
 use super::plugin_runtime::annotations::{COLOR_LABELS, color_label_opt_name};
 use super::state::{AppearanceView, BuiltinDialog, SettingsTab, settings_keys};
@@ -166,19 +165,7 @@ impl WindowShell {
             let Some((pid, modal)) = shell.plugins().active_modal() else {
                 return Vec::new();
             };
-            let auth_val = super::plugin_ui::webdav_modal_auth_value(
-                pid,
-                modal,
-                &shell.text_inputs.form_fields,
-            );
-            let prefix = format!("modal:{pid}:{}:", modal.id);
-            TextInputBuffers::modal_input_targets(pid, modal)
-                .into_iter()
-                .filter(|(key, _)| {
-                    let field_id = key.strip_prefix(&prefix).unwrap_or(key);
-                    super::plugin_ui::is_webdav_field_visible(pid, &modal.id, field_id, &auth_val)
-                })
-                .collect()
+            shell.text_inputs.modal_input_targets(pid, modal)
         };
         let targets: Vec<(String, Option<usize>)> = if self.has_floating_plugin_modal() {
             modal_targets(self)
@@ -284,7 +271,7 @@ impl WindowShell {
                             && self.plugins().url_resolvers(Some(trimmed)).is_empty());
                     if direct_only
                         && matches!(
-                            iris_app::parse_direct_stream_input_for(loc, trimmed, None),
+                            iris_app::parse_direct_stream_input(loc, trimmed, None),
                             iris_app::DirectStreamTarget::Empty
                                 | iris_app::DirectStreamTarget::InvalidScheme
                         )

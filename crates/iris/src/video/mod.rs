@@ -125,42 +125,15 @@ mod windows;
 #[cfg(target_os = "windows")]
 type PlatformVideoSurface = windows::WinVideoSurface;
 
-struct SurfaceAdapter<B: VideoSurfaceBackend>(B);
-
-impl<B: VideoSurfaceBackend> SurfaceAdapter<B> {
-    fn set_loading_cover(&mut self, color: Option<gpui::Rgba>) -> bool {
-        self.0.set_loading_cover(color)
-    }
-
-    fn set_frame(&self, x: f64, y: f64, w: f64, h: f64) {
-        self.0.set_frame(x, y, w, h);
-    }
-
-    fn set_scale(&mut self, scale: f64) {
-        self.0.set_scale(scale);
-    }
-
-    fn set_photos(&mut self, planes: &[PhotoPlane]) -> bool {
-        self.0.set_photos(planes)
-    }
-
-    #[cfg(any(debug_assertions, feature = "devtools"))]
-    fn debug_force_device_reset(&self) -> bool {
-        self.0.debug_force_device_reset()
-    }
-}
-
-pub(crate) struct VideoSurface(SurfaceAdapter<PlatformVideoSurface>);
+pub(crate) struct VideoSurface(PlatformVideoSurface);
 
 impl VideoSurface {
     pub(crate) fn awaiting_photo_present(&self) -> bool {
-        let SurfaceAdapter(backend) = &self.0;
-        backend.awaiting_photo_present()
+        self.0.awaiting_photo_present()
     }
 
     pub(crate) fn request_redraw(&self) {
-        let SurfaceAdapter(backend) = &self.0;
-        backend.request_redraw();
+        self.0.request_redraw();
     }
 
     pub(crate) fn set_loading_cover(&mut self, color: Option<gpui::Rgba>) -> bool {
@@ -170,6 +143,7 @@ impl VideoSurface {
     pub(crate) fn set_photos(&mut self, planes: &[PhotoPlane]) -> bool {
         self.0.set_photos(planes)
     }
+
     pub(crate) fn set_frame(&self, x: f64, y: f64, w: f64, h: f64) {
         self.0.set_frame(x, y, w, h);
     }
@@ -191,7 +165,7 @@ pub(crate) fn attach(
     let session = slot.session();
     let (backend, rx) =
         PlatformVideoSurface::attach(window, session.render_handle(), session.video_recovery())?;
-    Ok((VideoSurface(SurfaceAdapter(backend)), rx))
+    Ok((VideoSurface(backend), rx))
 }
 
 #[cfg(test)]
@@ -206,9 +180,7 @@ mod tests {
     use iris_core::player::VideoRecoveryHandle;
     use iris_mpv::RenderHandle;
 
-    use super::{
-        PhotoPlane, SurfaceAdapter, VideoReset, VideoSurfaceBackend, photo_background_pixels,
-    };
+    use super::{PhotoPlane, VideoReset, VideoSurfaceBackend, photo_background_pixels};
 
     #[test]
     fn backgrounds_share_photo_pixels_and_never_fill_the_letterbox_or_other_pane() {
@@ -311,13 +283,23 @@ mod tests {
 
     #[test]
     fn video_surface_delegates_through_shared_backend_trait() {
-        let mut surface = SurfaceAdapter(MockBackend::default());
-        surface.set_frame(10.0, 20.0, 1280.0, 720.0);
-        surface.set_scale(1.75);
-        assert_eq!(surface.0.frame.get(), [10.0, 20.0, 1280.0, 720.0]);
-        assert_eq!(surface.0.scale, 1.75);
-        assert_eq!(surface.0.redraws.get(), 2);
-        #[cfg(any(debug_assertions, feature = "devtools"))]
-        assert!(surface.debug_force_device_reset());
+        fn exercise<B: VideoSurfaceBackend>(surface: &mut B) -> bool {
+            surface.set_frame(10.0, 20.0, 1280.0, 720.0);
+            surface.set_scale(1.75);
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            {
+                surface.debug_force_device_reset()
+            }
+            #[cfg(not(any(debug_assertions, feature = "devtools")))]
+            {
+                true
+            }
+        }
+
+        let mut backend = MockBackend::default();
+        assert!(exercise(&mut backend));
+        assert_eq!(backend.frame.get(), [10.0, 20.0, 1280.0, 720.0]);
+        assert_eq!(backend.scale, 1.75);
+        assert_eq!(backend.redraws.get(), 2);
     }
 }

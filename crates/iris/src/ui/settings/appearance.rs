@@ -284,24 +284,9 @@ fn window_layout_section(
     model: &Entity<WindowShell>,
     frame: WindowFrame,
     dock: DockStyle,
-    active_theme_name: Option<String>,
-    suggested: Option<(WindowFrame, DockStyle)>,
     loc: UiLocale,
     t: ThemeTokens,
 ) -> AnyElement {
-    // A theme's layout is only offered, never applied: show it when it differs from the current one.
-    let suggestion = suggested
-        .filter(|s| *s != (frame, dock))
-        .zip(active_theme_name)
-        .map(|((f, d), name)| {
-            let layout = s_str::window_layout_label(loc, f, d);
-            (
-                s_str::theme_layout_suggestion_hint(loc, &name, &layout),
-                f,
-                d,
-            )
-        });
-
     bordered_section(t)
         .child(
             vstack(2.)
@@ -348,26 +333,6 @@ fn window_layout_section(
             ),
             t,
         ))
-        .when_some(suggestion, |d, (hint, f, dk)| {
-            d.child(
-                hstack(8.)
-                    .child(div().text_size(t.text_xs).text_color(t.accent).child(hint))
-                    .child(
-                        chip_button(
-                            "apply-theme-layout",
-                            s_str::apply_suggestion_btn(loc),
-                            false,
-                            t,
-                        )
-                        .on_click(model_listener(
-                            model,
-                            move |this, _, w, cx| {
-                                this.set_window_layout_pref(f, dk, Some(w), cx);
-                            },
-                        )),
-                    ),
-            )
-        })
         .into_any_element()
 }
 
@@ -705,8 +670,6 @@ pub(super) fn settings_appearance(
         AppearanceView::ThemeFonts => {
             let has_plugin_theme = m.app.active_plugin_theme().is_some();
             let plugin_themes = m.app.selectable_plugin_themes();
-            let active_theme_name = m.app.active_plugin_theme_name();
-            let suggested_layout = m.app.theme_suggested_layout();
             vstack(14.)
                 .w_full()
                 .child(ui_size_row(model, s.ui_size, loc, t))
@@ -723,8 +686,6 @@ pub(super) fn settings_appearance(
                     model,
                     s.window_frame,
                     s.dock_style,
-                    active_theme_name,
-                    suggested_layout,
                     loc,
                     t,
                 ))
@@ -757,8 +718,6 @@ mod tests {
         for th in BUILTIN_THEMES {
             assert_eq!(active(th.id), [th.id]);
         }
-        assert_eq!(active("nord"), ["glacier"]);
-        assert_eq!(active("warm"), ["studio"]);
         assert_eq!(active("unknown-theme"), ["graphite"]);
         assert!(active("plugin:demo.theme").is_empty());
     }

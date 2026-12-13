@@ -139,7 +139,7 @@ fn sidebar_mode_entry(loc: UiLocale, current: SidebarMode) -> PaletteEntry {
         chrome::sidebar_mode_label(loc, current),
         chrome::sidebar_mode_label(loc, next)
     ))
-    .kw("sidebar mode browse playlist files library sources queue plugins 浏览 播放列表 文件 媒体库 队列 插件 cl meitiku sjy")
+    .kw("sidebar mode browse playlist files library sources queue 浏览 播放列表 文件 媒体库 队列 cl meitiku sjy")
 }
 
 fn palette_action_entry(
@@ -1034,9 +1034,11 @@ mod tests {
             assert_eq!(entry.title, loc.pick("切换侧栏视图", "Cycle Sidebar View"));
             assert_eq!(entry.subtitle.as_deref(), Some(transition));
             assert!(matches!(entry.target, PaletteTarget::SidebarMode(mode) if mode == target));
-            for alias in ["files", "library", "queue", "plugins", "媒体库", "队列"] {
+            for alias in ["files", "library", "queue", "媒体库", "队列"] {
                 assert!(palette_matches_query(&entry, &[alias.into()]));
             }
+            assert!(!palette_matches_query(&entry, &["plugins".into()]));
+            assert!(!palette_matches_query(&entry, &["插件".into()]));
         }
     }
 

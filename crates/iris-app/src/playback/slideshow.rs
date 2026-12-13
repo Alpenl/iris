@@ -37,11 +37,7 @@ impl SlideshowInterval {
         }
     }
 
-    pub const fn label(self) -> &'static str {
-        self.label_for(UiLocale::ZhHans)
-    }
-
-    pub const fn label_for(self, locale: UiLocale) -> &'static str {
+    pub const fn label(self, locale: UiLocale) -> &'static str {
         match self {
             Self::Sec3 => locale.pick("3 秒", "3s"),
             Self::Sec5 => locale.pick("5 秒", "5s"),

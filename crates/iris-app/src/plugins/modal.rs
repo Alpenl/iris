@@ -179,6 +179,8 @@ mod tests {
             subtitle: None,
             submit_label: None,
             cancel_label: None,
+            secondary_actions: Vec::new(),
+            status: None,
             widgets: Vec::new(),
             timer: None,
             width: None,

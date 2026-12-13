@@ -214,15 +214,15 @@ pub(in crate::ui) const fn plugin_contrib_sources_title(loc: UiLocale) -> &'stat
 
 pub(in crate::ui) fn plugin_sources_desc(loc: UiLocale, count: usize) -> String {
     match (loc, count) {
-        (UiLocale::ZhHans, 0) => "可在侧栏「媒体库」中添加并浏览".to_owned(),
-        (UiLocale::ZhHans, n) => format!("已添加 {n} 个数据源，可在侧栏「媒体库」中浏览"),
-        (UiLocale::En, 0) => "Add and browse sources from the Library sidebar".to_owned(),
-        (UiLocale::En, n) => format!("{n} source(s) added; browse them in the Library sidebar"),
+        (UiLocale::ZhHans, 0) => "可在侧栏「浏览」中添加并浏览".to_owned(),
+        (UiLocale::ZhHans, n) => format!("已添加 {n} 个数据源，可在侧栏「浏览」中浏览"),
+        (UiLocale::En, 0) => "Add and browse sources from the Browse sidebar".to_owned(),
+        (UiLocale::En, n) => format!("{n} source(s) added; browse them in the Browse sidebar"),
     }
 }
 
 pub(in crate::ui) const fn plugin_open_sources_btn(loc: UiLocale) -> &'static str {
-    loc.pick("媒体库侧栏管理 →", "Library Sidebar →")
+    loc.pick("浏览侧栏管理 →", "Browse Sidebar →")
 }
 
 pub(in crate::ui) const fn plugin_contrib_commands_title(loc: UiLocale) -> &'static str {
@@ -346,36 +346,6 @@ pub(in crate::ui) const fn diagnostic_source_label(
         DiagnosticSource::HostError => loc.pick("宿主错误", "Host Error"),
         DiagnosticSource::QuotaDenied => loc.pick("配额受限", "Quota Denied"),
         DiagnosticSource::Lifecycle => loc.pick("生命周期", "Lifecycle"),
-    }
-}
-
-pub(in crate::ui) fn quota_item_label(loc: UiLocale, raw_name: &'static str) -> &'static str {
-    if loc.is_zh() {
-        return raw_name;
-    }
-    match raw_name {
-        "Wasm 内存" => "Wasm Memory",
-        "宿主内存" => "Host Memory",
-        "临时磁盘" => "Temp Disk",
-        "叠层内存" => "Overlay Memory",
-        "控制实例" => "Control Stores",
-        "流实例" => "Stream Stores",
-        "异步任务" => "Async Tasks",
-        "活跃句柄" => "Active Handles",
-        "HTTP 连接" => "HTTP Conns",
-        "控制 HTTP" => "Control HTTP",
-        "WebSocket" => "WebSocket",
-        "TCP 连接" => "TCP Conns",
-        "流读取" => "Stream Reads",
-        "文件校验" => "File Hashes",
-        "DNS 解析" => "DNS Lookups",
-        "认证回调" => "Auth Callbacks",
-        "播放会话" => "Play Sessions",
-        "流清单条目" => "Stream Entries",
-        "中继线程" => "Relay Workers",
-        "弹幕/叠层条数" => "Overlay Cues",
-        "外挂轨道" => "Extra Tracks",
-        _ => raw_name,
     }
 }
 

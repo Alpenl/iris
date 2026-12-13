@@ -16,13 +16,11 @@ use iris_core::media_uri::MediaUri;
 use iris_core::player::TrackKind;
 use iris_core::store::Store;
 use iris_plugin_host::{
-    ActionKind, Event as PluginEvent, Notice, PollReport, RequestTarget, WindowAction,
+    ActionKind, Event as PluginEvent, Notice, PollReport, RequestTarget, SourceError, WindowAction,
 };
 
 use super::enhance::{EnhancementStep, apply_ready_effect_step, execute_enhancement_step};
-use super::ports::{
-    DEFAULT_PLUGIN_MEDIA_TITLE, PluginBatchOutcome, PluginContext, PluginSideEffect, SessionPort,
-};
+use super::ports::{PluginBatchOutcome, PluginContext, PluginSideEffect, SessionPort};
 use super::sources::{
     ActiveSource, ActiveStreamMeta, StreamReply, prefer_fresh_stream_variants,
     resolve_playlist_current, save_player_progress_sync, should_fallback_error_toast,
@@ -663,11 +661,10 @@ impl PluginController {
                 else {
                     return out;
                 };
-                if playback.title.trim().is_empty() || playback.title == DEFAULT_PLUGIN_MEDIA_TITLE
-                {
+                if crate::i18n::is_default_plugin_media_title(&playback.title) {
                     let loc = self.locale;
                     playback.title = fallback_title
-                        .filter(|t| !t.trim().is_empty())
+                        .filter(|t| !crate::i18n::is_default_plugin_media_title(t))
                         .unwrap_or_else(|| crate::i18n::default_plugin_media_title(loc).into());
                 }
                 let requested_target = match &ticket.target {
@@ -852,6 +849,25 @@ impl PluginController {
                     }
                 }
             }
+            Notice::SourceError {
+                plugin,
+                request,
+                error,
+            } => {
+                log::warn!(
+                    "plugin source error ({plugin}, req={request:?}, kind={:?}, focus={:?}): {}",
+                    error.kind,
+                    error.focus_field,
+                    error.message
+                );
+                let detail = error.message.clone();
+                let (matched_source, err_out) =
+                    self.handle_source_error(ctx.active_source, &plugin, request, error);
+                out.merge(err_out);
+                if !matched_source {
+                    out.push_toast(format!("{plugin} · {detail}"), false);
+                }
+            }
             Notice::Error {
                 plugin,
                 request,
@@ -884,8 +900,16 @@ impl PluginController {
                 let detail = message
                     .unwrap_or_else(|| crate::i18n::error_code_label(self.locale, code).to_owned());
                 let matched_source = if let (Some(pid), Some(id)) = (plugin.as_deref(), request) {
-                    let (matched, err_out) =
-                        self.handle_source_error(ctx.active_source, pid, id, detail.clone());
+                    let (matched, err_out) = self.handle_source_error(
+                        ctx.active_source,
+                        pid,
+                        id,
+                        SourceError {
+                            message: detail.clone(),
+                            kind: iris_api::SourceErrorKind::Network,
+                            focus_field: None,
+                        },
+                    );
                     out.merge(err_out);
                     matched
                 } else {
@@ -1338,8 +1362,8 @@ pub(super) fn convert_owned_queue_items(
 
 fn map_sidebar_mode_to_api(mode: SidebarMode) -> ApiSidebarTab {
     match mode {
-        SidebarMode::Browse => ApiSidebarTab::Files,
-        SidebarMode::Playlist => ApiSidebarTab::Queue,
+        SidebarMode::Browse => ApiSidebarTab::Browse,
+        SidebarMode::Playlist => ApiSidebarTab::Playlist,
     }
 }
 

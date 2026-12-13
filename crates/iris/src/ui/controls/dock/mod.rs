@@ -85,7 +85,6 @@ pub(in crate::ui) enum DockOverflowControl {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui) struct DockVisibility {
     pub(in crate::ui) compact: bool,
-    pub(in crate::ui) show_dual_extras: bool,
     pub(in crate::ui) show_subtitles: bool,
     pub(in crate::ui) show_audio_track: bool,
     pub(in crate::ui) show_audio_lang: bool,
@@ -160,15 +159,12 @@ impl DockVisibility {
             0.
         };
         let floating = style == DockStyle::Floating;
-        let dual_row = style == DockStyle::DualRow;
         // Gate plugin toolbar/status strictly on true geometric width (`raw_w`) so empty slots
         // never self-bootstrap plugin buttons onto a narrow dock and clip `More`/`Fullscreen`.
         let (show_plugin_status, show_plugin_toolbar) = match kind {
             Kind::Video => (
                 if floating {
                     raw_w >= 660.
-                } else if dual_row {
-                    raw_w >= 900.
                 } else {
                     raw_w >= 760.
                 },
@@ -215,15 +211,14 @@ impl DockVisibility {
         match kind {
             Kind::Video => Self {
                 compact,
-                show_dual_extras: dual_row && raw_w >= 780.,
                 show_subtitles: w >= 520.,
                 show_audio_track: w >= 560.,
-                show_audio_lang: w >= if dual_row { 920. } else { 860. } && !floating,
+                show_audio_lang: w >= 860. && !floating,
                 show_speed: w >= 600.,
                 show_loop: w >= 680.,
                 show_volume_bars: w >= 640.,
-                show_favorite: w >= if dual_row { 840. } else { 760. },
-                show_info: w >= if dual_row { 960. } else { 900. },
+                show_favorite: w >= 760.,
+                show_info: w >= 900.,
                 show_plugin_status,
                 show_plugin_toolbar,
                 show_stream_variant: w >= 560.,
@@ -237,7 +232,6 @@ impl DockVisibility {
             },
             Kind::Audio => Self {
                 compact,
-                show_dual_extras: false,
                 show_subtitles: false,
                 show_audio_track: w >= 520.,
                 show_audio_lang: false,
@@ -259,7 +253,6 @@ impl DockVisibility {
             },
             Kind::Photo => Self {
                 compact,
-                show_dual_extras: false,
                 show_subtitles: false,
                 show_audio_track: false,
                 show_audio_lang: false,

@@ -13,8 +13,8 @@ use iris_core::store::{AnnotationEdit, AnnotationSnapshot, ProgressFlush, QueueS
 
 use super::CatalogController;
 use crate::plugins::{
-    DEFAULT_PLUGIN_MEDIA_TITLE, PendingHostAnnotation, PlayerProgress, PluginBatchOutcome,
-    PluginController, SessionPort, should_record_progress,
+    PendingHostAnnotation, PlayerProgress, PluginBatchOutcome, PluginController, SessionPort,
+    should_record_progress,
 };
 
 /// Interval between periodic background progress flushes during active playback.
@@ -325,7 +325,7 @@ impl CatalogController {
                     MediaUri::Local(_) => None,
                     MediaUri::Plugin { .. } | MediaUri::HttpUrl(_) => current_title
                         .map(str::trim)
-                        .filter(|t| !t.is_empty() && *t != DEFAULT_PLUGIN_MEDIA_TITLE)
+                        .filter(|t| !crate::i18n::is_default_plugin_media_title(t))
                         .map(str::to_owned),
                 };
                 self.store.push_recent_with_title(&uri, title.as_deref());

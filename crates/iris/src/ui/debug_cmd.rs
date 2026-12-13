@@ -1,17 +1,19 @@
 //! Handler for the local `IRIS_CONTROL` debug / devtools pipe commands,
 //! delegating headless diagnostic snapshots & debug commands to [`iris_app::AppModel`].
 
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use gpui::{Bounds, Context, Pixels, Window, px, size};
-use iris_api::TitlebarMode;
-use iris_app::EffectiveShellConfig;
+use iris_app::{
+    DebugBoundsJson, DebugColorsJson, DebugPluginsJson, DebugRect, DebugShellJson, DebugSizesJson,
+    DebugToolbarButtonJson, DebugUiJson, DebugWindowSize, EffectiveShellConfig, debug_json_rect,
+    debug_json_string,
+};
 use iris_core::catalog::SidebarMode;
 use iris_core::settings::{DockStyle, WindowFrame};
 
 use super::WindowShell;
-use super::chrome::ToolbarButtonProbe;
+use super::chrome::{TitlebarState, ToolbarButtonProbe};
 use super::controls::visible_toolbar_count_for_width;
 use crate::platform;
 use crate::theme::{BUILTIN_THEMES, ThemeTokens, rgba_to_hex};
@@ -116,7 +118,6 @@ fn parse_dock_style(raw: &str) -> Option<DockStyle> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "standard" => Some(DockStyle::Standard),
         "floating" => Some(DockStyle::Floating),
-        "dual_row" | "dual-row" => Some(DockStyle::DualRow),
         _ => None,
     }
 }
@@ -132,36 +133,14 @@ fn dock_style_str(style: DockStyle) -> &'static str {
     match style {
         DockStyle::Standard => "standard",
         DockStyle::Floating => "floating",
-        DockStyle::DualRow => "dual_row",
     }
 }
 
-fn titlebar_mode_str(mode: TitlebarMode) -> &'static str {
+fn titlebar_mode_str(mode: TitlebarState) -> &'static str {
     match mode {
-        TitlebarMode::Docked => "docked",
-        TitlebarMode::OverlayHover => "overlay_hover",
-        TitlebarMode::Hidden => "hidden",
-    }
-}
-
-fn dock_mode_str(style: DockStyle) -> &'static str {
-    match style {
-        DockStyle::Floating => "floating_auto_hide",
-        DockStyle::Standard | DockStyle::DualRow => "bottom_hover",
-    }
-}
-
-fn json_opt_f32(val: Option<f32>) -> String {
-    match val {
-        Some(v) if v.is_finite() => format!("{v:.2}"),
-        _ => "null".to_owned(),
-    }
-}
-
-fn sidebar_mode_str(mode: SidebarMode) -> &'static str {
-    match mode {
-        SidebarMode::Playlist => "playlist",
-        SidebarMode::Browse => "browse",
+        TitlebarState::Docked => "docked",
+        TitlebarState::OverlayHover => "overlay_hover",
+        TitlebarState::Hidden => "hidden",
     }
 }
 
@@ -180,52 +159,30 @@ fn normalize_debug_theme_arg(arg: &str) -> Option<String> {
     Some(format!("plugin:{clean}"))
 }
 
-fn json_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 2);
-    out.push('"');
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+fn to_debug_rect(rect: Option<Bounds<Pixels>>) -> Option<DebugRect> {
+    let b = rect?;
+    DebugRect::new(
+        f32::from(b.origin.x),
+        f32::from(b.origin.y),
+        f32::from(b.size.width),
+        f32::from(b.size.height),
+    )
 }
 
 fn json_bounds(rect: Option<Bounds<Pixels>>) -> String {
-    let Some(b) = rect else {
-        return "null".to_owned();
-    };
-    let [x, y, w, h] = [b.origin.x, b.origin.y, b.size.width, b.size.height].map(f32::from);
-    if ![x, y, w, h].into_iter().all(f32::is_finite) {
-        return "null".to_owned();
-    }
-    // Keep the exact f32 width: rounding can move a dock across a toolbar breakpoint.
-    format!(r#"{{"x":{x:.2},"y":{y:.2},"w":{w},"h":{h:.2}}}"#)
+    debug_json_rect(to_debug_rect(rect))
 }
 
-fn json_toolbar_buttons(buttons: &[ToolbarButtonProbe]) -> String {
+fn to_toolbar_buttons<'a>(buttons: &'a [ToolbarButtonProbe]) -> Vec<DebugToolbarButtonJson<'a>> {
     buttons
         .iter()
-        .map(|button| {
-            format!(
-                r#"{{"plugin_id":{},"id":{},"action_id":{},"bounds":{}}}"#,
-                json_escape(&button.plugin_id),
-                json_escape(&button.id),
-                json_escape(&button.action_id),
-                json_bounds(Some(button.bounds)),
-            )
+        .map(|button| DebugToolbarButtonJson {
+            plugin_id: &button.plugin_id,
+            id: &button.id,
+            action_id: &button.action_id,
+            bounds: to_debug_rect(Some(button.bounds)),
         })
-        .collect::<Vec<_>>()
-        .join(",")
+        .collect()
 }
 
 struct UiJsonInput<'a> {
@@ -233,11 +190,11 @@ struct UiJsonInput<'a> {
     ui_size: iris_core::settings::UiSize,
     active_plugin_theme_loaded: bool,
     shell: EffectiveShellConfig,
-    titlebar_mode: TitlebarMode,
+    titlebar_mode: TitlebarState,
     titlebar_visible: bool,
+    viewport_drag_window: bool,
     effective_sidebar_width: f32,
     directory_open: bool,
-    sidebar_tabs: &'a [SidebarMode],
     dock_visible: bool,
     chrome_visible: bool,
     consent_open: bool,
@@ -270,115 +227,86 @@ fn format_ui_json(input: &UiJsonInput<'_>) -> String {
         .theme_id
         .strip_prefix("plugin:")
         .unwrap_or(input.theme_id);
-    let tabs_json = input
-        .sidebar_tabs
-        .iter()
-        .map(|tab| json_escape(sidebar_mode_str(*tab)))
-        .collect::<Vec<_>>()
-        .join(",");
-    let installed_plugins_json = input
-        .installed_plugins
-        .iter()
-        .map(String::as_str)
-        .map(json_escape)
-        .collect::<Vec<_>>()
-        .join(",");
     let t = input.tokens;
     let s = input.shell;
-    let frameless = s.frame == WindowFrame::Frameless;
-    let mut json = format!(
-        concat!(
-            r#"{{"theme_id":{},"active_plugin_theme_loaded":{},"window_frame":{},"dock_style":{},"#,
-            r#""directory_open":{},"sidebar_tabs":[{}],"dock_visible":{},"chrome_visible":{},"#,
-            r#""consent_open":{},"installed_plugins":[{}],"renders":{},"window":{{"w":{:.2},"h":{:.2}}},"#,
-            r#""shell":{{"frameless":{},"titlebar_mode":{},"titlebar_hidden":{},"titlebar_visible":{},"#,
-            r#""dock_mode":{},"hide_dividers":{},"viewport_drag_window":{},"#,
-            r#""fit_window_to_video":{},"effective_sidebar_width":{:.2},"floating_dock_max_width":{},"dock_margin":{}}},"#,
-            r#""colors":{{"window_bg":{},"dock_bg":{},"text":{},"text_muted":{},"text_dim":{},"text_faint":{},"#,
-            r#""accent":{},"accent_text":{},"danger":{},"line":{},"line_strong":{}}},"#,
-            r#""bounds":{{"settings":{},"frame_toggle":{},"presets":{},"sidebar_toggle":{},"dock":{},"more_menu":{},"plugin_overflow":{},"info":{},"app_menu":{}}},"#,
-            r#""plugins":{{"toolbar_total":{},"toolbar_visible":{},"toolbar_inline":{},"#,
-            r#""toolbar_buttons":[{}],"toolbar_overflow_buttons":[{}],"status_total":{},"overlay_nodes":{},"timed_cues":{}}},"#,
-            r#""ui_size":{},"layout_scale":{},"sizes":{{"#,
-        ),
-        json_escape(public_theme_id),
-        input.active_plugin_theme_loaded,
-        json_escape(window_frame_str(s.frame)),
-        json_escape(dock_style_str(s.dock_style)),
-        input.directory_open,
-        tabs_json,
-        input.dock_visible,
-        input.chrome_visible,
-        input.consent_open,
-        installed_plugins_json,
-        input.renders,
-        input.window_w,
-        input.window_h,
-        frameless,
-        json_escape(titlebar_mode_str(input.titlebar_mode)),
-        !input.titlebar_visible,
-        input.titlebar_visible,
-        json_escape(dock_mode_str(s.dock_style)),
-        s.hide_dividers,
-        frameless && input.titlebar_mode != TitlebarMode::Hidden,
-        s.fit_window_to_video,
-        input.effective_sidebar_width,
-        json_opt_f32(s.floating_dock_max_width),
-        json_opt_f32(s.dock_margin),
-        json_escape(&rgba_to_hex(t.window_bg)),
-        json_escape(&rgba_to_hex(t.dock_bg)),
-        json_escape(&rgba_to_hex(t.text)),
-        json_escape(&rgba_to_hex(t.text_muted)),
-        json_escape(&rgba_to_hex(t.text_dim)),
-        json_escape(&rgba_to_hex(t.text_faint)),
-        json_escape(&rgba_to_hex(t.accent)),
-        json_escape(&rgba_to_hex(t.accent_text)),
-        json_escape(&rgba_to_hex(t.danger)),
-        json_escape(&rgba_to_hex(t.line)),
-        json_escape(&rgba_to_hex(t.line_strong)),
-        json_bounds(input.bounds_settings),
-        json_bounds(input.bounds_frame_toggle),
-        json_bounds(input.bounds_presets),
-        json_bounds(input.bounds_sidebar_toggle),
-        json_bounds(input.bounds_dock),
-        json_bounds(input.bounds_more_menu),
-        json_bounds(input.bounds_plugin_overflow),
-        json_bounds(input.bounds_info),
-        json_bounds(input.bounds_app_menu),
-        input.toolbar_total,
-        input.toolbar_visible,
-        input.toolbar_inline,
-        json_toolbar_buttons(input.toolbar_buttons),
-        json_toolbar_buttons(input.toolbar_overflow_buttons),
-        input.status_total,
-        input.overlay_nodes,
-        input.timed_cues,
-        json_escape(input.ui_size.as_str()),
-        input.ui_size.layout_scale(),
-    );
-    let sizes = [
-        ("text_xs", t.text_xs),
-        ("text_sm", t.text_sm),
-        ("text_md", t.text_md),
-        ("text_lg", t.text_lg),
-        ("icon_sm", t.icon_sm),
-        ("icon_md", t.icon_md),
-        ("icon_lg", t.icon_lg),
-        ("control_h_sm", t.control_h_sm),
-        ("control_h_md", t.control_h_md),
-        ("row_h", t.row_h),
-        ("dock_h", t.dock_h),
-        ("titlebar_h", t.titlebar_h),
-    ];
-    json.push_str(
-        &sizes
-            .into_iter()
-            .map(|(name, value)| format!("\"{name}\":{}", f32::from(value)))
-            .collect::<Vec<_>>()
-            .join(","),
-    );
-    json.push_str("}}");
-    json
+    DebugUiJson {
+        theme_id: public_theme_id,
+        active_plugin_theme_loaded: input.active_plugin_theme_loaded,
+        window_frame: window_frame_str(s.frame),
+        dock_style: dock_style_str(s.dock_style),
+        directory_open: input.directory_open,
+        dock_visible: input.dock_visible,
+        chrome_visible: input.chrome_visible,
+        consent_open: input.consent_open,
+        installed_plugins: input.installed_plugins,
+        renders: input.renders,
+        window: DebugWindowSize {
+            w: input.window_w,
+            h: input.window_h,
+        },
+        shell: DebugShellJson {
+            frameless: s.frame == WindowFrame::Frameless,
+            titlebar_mode: titlebar_mode_str(input.titlebar_mode),
+            titlebar_visible: input.titlebar_visible,
+            hide_dividers: s.hide_dividers,
+            viewport_drag_window: input.viewport_drag_window,
+            fit_window_to_video: s.fit_window_to_video,
+            effective_sidebar_width: input.effective_sidebar_width,
+            floating_dock_max_width: s.floating_dock_max_width.filter(|v| v.is_finite()),
+            dock_margin: s.dock_margin.filter(|v| v.is_finite()),
+        },
+        colors: DebugColorsJson {
+            window_bg: rgba_to_hex(t.window_bg),
+            dock_bg: rgba_to_hex(t.dock_bg),
+            text: rgba_to_hex(t.text),
+            text_muted: rgba_to_hex(t.text_muted),
+            text_dim: rgba_to_hex(t.text_dim),
+            text_faint: rgba_to_hex(t.text_faint),
+            accent: rgba_to_hex(t.accent),
+            accent_text: rgba_to_hex(t.accent_text),
+            danger: rgba_to_hex(t.danger),
+            line: rgba_to_hex(t.line),
+            line_strong: rgba_to_hex(t.line_strong),
+        },
+        bounds: DebugBoundsJson {
+            settings: to_debug_rect(input.bounds_settings),
+            frame_toggle: to_debug_rect(input.bounds_frame_toggle),
+            presets: to_debug_rect(input.bounds_presets),
+            sidebar_toggle: to_debug_rect(input.bounds_sidebar_toggle),
+            dock: to_debug_rect(input.bounds_dock),
+            more_menu: to_debug_rect(input.bounds_more_menu),
+            plugin_overflow: to_debug_rect(input.bounds_plugin_overflow),
+            info: to_debug_rect(input.bounds_info),
+            app_menu: to_debug_rect(input.bounds_app_menu),
+        },
+        plugins: DebugPluginsJson {
+            toolbar_total: input.toolbar_total,
+            toolbar_visible: input.toolbar_visible,
+            toolbar_inline: input.toolbar_inline,
+            toolbar_buttons: to_toolbar_buttons(input.toolbar_buttons),
+            toolbar_overflow_buttons: to_toolbar_buttons(input.toolbar_overflow_buttons),
+            status_total: input.status_total,
+            overlay_nodes: input.overlay_nodes,
+            timed_cues: input.timed_cues,
+        },
+        ui_size: input.ui_size.as_str(),
+        layout_scale: input.ui_size.layout_scale(),
+        sizes: DebugSizesJson {
+            text_xs: f32::from(t.text_xs),
+            text_sm: f32::from(t.text_sm),
+            text_md: f32::from(t.text_md),
+            text_lg: f32::from(t.text_lg),
+            icon_sm: f32::from(t.icon_sm),
+            icon_md: f32::from(t.icon_md),
+            icon_lg: f32::from(t.icon_lg),
+            control_h_sm: f32::from(t.control_h_sm),
+            control_h_md: f32::from(t.control_h_md),
+            row_h: f32::from(t.row_h),
+            dock_h: f32::from(t.dock_h),
+            titlebar_h: f32::from(t.titlebar_h),
+        },
+    }
+    .to_json_string()
 }
 
 impl WindowShell {
@@ -512,11 +440,10 @@ impl WindowShell {
                 let snap = self.app.debug_ui_snapshot();
                 let shell = self.effective_shell_config();
                 eprintln!(
-                    "[iris/control] ui frame={:?} dock_style={:?} tb_mode={:?} dock_mode={} hide_div={} dir_open={} seek_step={:.1} top={} filmstrip={} thumbs={} sb_mode={:?} rows={} queue={} search_open={} search_q={:?} palette={} palette_q={:?} scheme={:?} theme={} tb_hover={} ctx_menu={} modal={} consent={} sources={} osd={:?} toast={:?}",
+                    "[iris/control] ui frame={:?} dock_style={:?} tb_mode={:?} hide_div={} dir_open={} seek_step={:.1} top={} filmstrip={} thumbs={} sb_mode={:?} rows={} queue={} search_open={} search_q={:?} palette={} palette_q={:?} scheme={:?} theme={} tb_hover={} ctx_menu={} modal={} consent={} sources={} osd={:?} toast={:?}",
                     snap.window_frame,
                     snap.dock_style,
                     self.shell_presentation().titlebar,
-                    dock_mode_str(shell.dock_style),
                     shell.hide_dividers,
                     snap.directory_open,
                     snap.seek_step,
@@ -622,7 +549,7 @@ impl WindowShell {
                 };
                 let zoom_label =
                     if self.playback_view().kind() == Some(iris_core::library::Kind::Photo) {
-                        json_escape(&self.photo_zoom_label(f64::from(window.scale_factor())))
+                        debug_json_string(&self.photo_zoom_label(f64::from(window.scale_factor())))
                     } else {
                         "null".to_owned()
                     };
@@ -756,10 +683,10 @@ impl WindowShell {
                     shell,
                     titlebar_mode: pres.titlebar,
                     titlebar_visible: self.titlebar_visible(),
+                    viewport_drag_window: pres.viewport_drag_window,
                     effective_sidebar_width: self
                         .effective_sidebar_content_width(f32::from(vp_size.width)),
                     directory_open: snap.directory_open,
-                    sidebar_tabs: &snap.sidebar_tabs,
                     dock_visible,
                     chrome_visible: self.chrome.dock_revealed,
                     consent_open: snap.consent_open,
@@ -952,11 +879,10 @@ mod tests {
     }
 
     use gpui::{Bounds, point, px, size};
-    use iris_api::TitlebarMode;
     use iris_app::EffectiveShellConfig;
-    use iris_core::catalog::SidebarMode;
     use iris_core::settings::{DockStyle, WindowFrame};
 
+    use super::super::chrome::TitlebarState;
     use super::{
         UiJsonInput, format_ui_json, normalize_debug_theme_arg, parse_dock_style,
         parse_window_frame,
@@ -1002,8 +928,8 @@ mod tests {
         assert_eq!(parse_window_frame("bogus"), None);
         assert_eq!(parse_dock_style("standard"), Some(DockStyle::Standard));
         assert_eq!(parse_dock_style("floating"), Some(DockStyle::Floating));
-        assert_eq!(parse_dock_style("dual_row"), Some(DockStyle::DualRow));
-        assert_eq!(parse_dock_style("dual-row"), Some(DockStyle::DualRow));
+        assert_eq!(parse_dock_style("dual_row"), None);
+        assert_eq!(parse_dock_style("dual-row"), None);
         assert_eq!(parse_dock_style("bogus"), None);
     }
 
@@ -1024,9 +950,45 @@ mod tests {
                 action_id: "action\n1".into(),
                 bounds,
             });
-            let item = super::json_toolbar_buttons(&group.borrow());
-            assert!(item.contains(r#""id":"button\"1","action_id":"action\n1""#));
-            assert!(!item.contains('\n'));
+            let json = format_ui_json(&UiJsonInput {
+                theme_id: "graphite",
+                ui_size: iris_core::settings::UiSize::Standard,
+                active_plugin_theme_loaded: false,
+                shell: EffectiveShellConfig::preset(WindowFrame::Standard, DockStyle::Standard),
+                titlebar_mode: TitlebarState::Docked,
+                titlebar_visible: true,
+                viewport_drag_window: false,
+                effective_sidebar_width: 280.0,
+                directory_open: false,
+                dock_visible: true,
+                chrome_visible: true,
+                consent_open: false,
+                installed_plugins: &[],
+                renders: 1,
+                window_w: 1280.0,
+                window_h: 800.0,
+                tokens: ThemeTokens::default(),
+                bounds_settings: None,
+                bounds_frame_toggle: None,
+                bounds_presets: None,
+                bounds_sidebar_toggle: None,
+                bounds_dock: None,
+                bounds_more_menu: None,
+                bounds_plugin_overflow: None,
+                bounds_info: None,
+                bounds_app_menu: None,
+                toolbar_total: 1,
+                toolbar_visible: 1,
+                toolbar_inline: true,
+                toolbar_buttons: &group.borrow(),
+                toolbar_overflow_buttons: &[],
+                status_total: 0,
+                overlay_nodes: 0,
+                timed_cues: 0,
+            });
+            assert!(json.contains(r#""id":"button\"1","action_id":"action\n1""#));
+            assert!(json.contains("\"w\":1119.9999"));
+            assert!(!json.contains('\n'));
         }
         probes.reset_frame_anchors();
         assert!(probes.anchor_plugin_overflow.get().is_none());
@@ -1041,8 +1003,9 @@ mod tests {
             ui_size: iris_core::settings::UiSize::Standard,
             active_plugin_theme_loaded: true,
             shell: EffectiveShellConfig::preset(WindowFrame::Standard, DockStyle::Floating),
-            titlebar_mode: TitlebarMode::Docked,
+            titlebar_mode: TitlebarState::Docked,
             titlebar_visible: true,
+            viewport_drag_window: false,
             bounds_frame_toggle: Some(Bounds::new(
                 point(px(1368.), px(4.)),
                 size(px(28.), px(28.)),
@@ -1050,7 +1013,6 @@ mod tests {
             bounds_presets: None,
             effective_sidebar_width: 280.0,
             directory_open: false,
-            sidebar_tabs: &[SidebarMode::Playlist, SidebarMode::Browse],
             dock_visible: false,
             chrome_visible: true,
             consent_open: true,
@@ -1082,14 +1044,16 @@ mod tests {
             timed_cues: 1,
         });
         assert!(!json.contains('\n'));
+        assert!(!json.contains("\"sidebar_tabs\""));
+        assert!(!json.contains("\"titlebar_hidden\""));
+        assert!(!json.contains("\"dock_mode\""));
         assert!(json.contains("\"ui_size\":\"standard\""));
-        assert!(json.contains("\"text_md\":13"));
-        assert!(json.contains("\"icon_sm\":14"));
+        assert!(json.contains("\"text_md\":13.0"));
+        assert!(json.contains("\"icon_sm\":14.0"));
         assert!(json.contains("\"theme_id\":\"example.cinema-ui\""));
         assert!(json.contains("\"active_plugin_theme_loaded\":true"));
         assert!(json.contains("\"window_frame\":\"standard\""));
         assert!(json.contains("\"dock_style\":\"floating\""));
-        assert!(json.contains("\"sidebar_tabs\":[\"playlist\",\"browse\"]"));
         assert!(json.contains("\"consent_open\":true"));
         assert!(json.contains("\"installed_plugins\":[\"example.cinema-ui\",\"iris.guides\"]"));
         assert!(json.contains("\"dock\":null"));
@@ -1100,20 +1064,21 @@ mod tests {
         assert!(json.contains("\"layout_scale\":1.08333"));
         assert!(json.contains("\"frameless\":false"));
         assert!(json.contains("\"titlebar_mode\":\"docked\""));
-        assert!(json.contains("\"dock_mode\":\"floating_auto_hide\""));
+        assert!(json.contains("\"titlebar_visible\":true"));
+        assert!(json.contains("\"viewport_drag_window\":false"));
 
         let min_json = format_ui_json(&UiJsonInput {
             theme_id: "graphite",
             ui_size: iris_core::settings::UiSize::Standard,
             active_plugin_theme_loaded: false,
             shell: EffectiveShellConfig::preset(WindowFrame::Frameless, DockStyle::Standard),
-            titlebar_mode: TitlebarMode::OverlayHover,
+            titlebar_mode: TitlebarState::OverlayHover,
             titlebar_visible: false,
+            viewport_drag_window: true,
             bounds_frame_toggle: None,
             bounds_presets: None,
             effective_sidebar_width: 240.0,
             directory_open: false,
-            sidebar_tabs: &[SidebarMode::Playlist, SidebarMode::Browse],
             dock_visible: false,
             chrome_visible: false,
             consent_open: false,
@@ -1139,6 +1104,9 @@ mod tests {
             timed_cues: 0,
         });
         assert!(!min_json.contains('\n'));
+        assert!(!min_json.contains("\"sidebar_tabs\""));
+        assert!(!min_json.contains("\"titlebar_hidden\""));
+        assert!(!min_json.contains("\"dock_mode\""));
         assert!(min_json.contains("\"active_plugin_theme_loaded\":false"));
         assert!(min_json.contains("\"consent_open\":false"));
         assert!(min_json.contains("\"installed_plugins\":[]"));
@@ -1146,12 +1114,12 @@ mod tests {
         assert!(min_json.contains("\"dock_style\":\"standard\""));
         assert!(min_json.contains("\"frameless\":true"));
         assert!(min_json.contains("\"titlebar_mode\":\"overlay_hover\""));
-        assert!(min_json.contains("\"titlebar_hidden\":true"));
-        assert!(min_json.contains("\"dock_mode\":\"bottom_hover\""));
+        assert!(min_json.contains("\"titlebar_visible\":false"));
+        assert!(min_json.contains("\"viewport_drag_window\":true"));
         assert!(min_json.contains("\"hide_dividers\":true"));
         assert!(min_json.contains("\"fit_window_to_video\":false"));
         assert!(min_json.contains("\"frame_toggle\":null"));
-        assert!(min_json.contains("\"effective_sidebar_width\":240.00"));
+        assert!(min_json.contains("\"effective_sidebar_width\":240.0"));
         assert!(min_json.contains("\"app_menu\":null"));
     }
 }

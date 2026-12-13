@@ -18,8 +18,7 @@ use super::{
     WindowStateSnapshot, WorkbenchController, WorkbenchDomainChanges, compute_auto_sidebar_width,
     compute_bottom_drawer_height, compute_side_drawer_width, initial_window_size,
     initial_window_state, max_sidebar_width, resolve_responsive_sidebar_width,
-    resolve_sidebar_layout_mode, sidebar_compact_height_at, sidebar_floats_at,
-    sidebar_is_narrow_at,
+    resolve_sidebar_layout_mode, sidebar_compact_height_at, sidebar_is_narrow_at,
 };
 
 struct TempWorkbenchDir {
@@ -105,17 +104,17 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     assert!(wb.set_docked_directory_open(true).is_none());
     let _ = wb.set_seek_step(15.0);
 
-    let style_changes = wb.set_dock_style(DockStyle::DualRow);
+    let style_changes = wb.set_dock_style(DockStyle::Floating);
     assert!(style_changes.changed && style_changes.layout_changed);
     assert!(!style_changes.theme_changed);
-    assert_eq!(wb.settings().dock_style, DockStyle::DualRow);
+    assert_eq!(wb.settings().dock_style, DockStyle::Floating);
     assert_eq!(wb.settings().theme_id, "nord");
     assert_eq!(wb.settings().osd_anchor, OsdAnchor::BottomCenter);
     assert!(wb.settings().directory_open);
     assert_eq!(wb.settings().seek_step, 15.0);
 
     let disk_after_style = Settings::load_from(&settings_file);
-    assert_eq!(disk_after_style.dock_style, DockStyle::DualRow);
+    assert_eq!(disk_after_style.dock_style, DockStyle::Floating);
     assert_eq!(disk_after_style.theme_id, "nord");
 
     // Mutate all appearance fields, then run `reset_appearance()` and verify exact defaults.
@@ -449,12 +448,9 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
     );
 
     // 5. Scheme switch & reset update effective keys across macOS and Windows display formats.
+    assert_eq!(wb.key_hint_string("open_url", true).as_deref(), Some("⌘U"));
     assert_eq!(
-        wb.key_hint_string("open_stream_url", true).as_deref(),
-        Some("⌘U")
-    );
-    assert_eq!(
-        wb.key_hint_string("open_stream_url", false).as_deref(),
+        wb.key_hint_string("open_url", false).as_deref(),
         Some("Ctrl+U")
     );
     let scheme_changes = wb.set_keymap_scheme(KeymapScheme::MpvClassic);
@@ -634,12 +630,12 @@ fn responsive_sidebar_width_solver_covers_breakpoints_scales_density_and_fit_to_
     assert_eq!(max_sidebar_width(200.0, true), 180.0);
 
     // 1b. Windows narrower than 824 float the sidebar over the video.
-    assert!(sidebar_floats_at(760.0));
-    assert!(sidebar_floats_at(823.9));
-    assert!(!sidebar_floats_at(824.0));
-    assert!(!sidebar_floats_at(1280.0));
-    assert!(!sidebar_floats_at(0.0));
-    assert!(!sidebar_floats_at(f32::NAN));
+    assert!(resolve_sidebar_layout_mode(760.0, 600.0, false).is_floating());
+    assert!(resolve_sidebar_layout_mode(823.9, 600.0, false).is_floating());
+    assert!(!resolve_sidebar_layout_mode(824.0, 600.0, false).is_floating());
+    assert!(!resolve_sidebar_layout_mode(1280.0, 800.0, false).is_floating());
+    assert!(!resolve_sidebar_layout_mode(0.0, 0.0, false).is_floating());
+    assert!(!resolve_sidebar_layout_mode(f32::NAN, f32::NAN, false).is_floating());
 
     // 2. `compute_auto_sidebar_width` across breakpoints at 1.0x (Compact vs Comfortable).
     let compact_cases = [
@@ -986,12 +982,12 @@ fn responsive_sidebar_layout_mode_bottom_drawer_compact_and_narrow_breakpoints()
 }
 
 #[test]
-fn retired_minimal_active_preset_migrates_to_frameless_without_clobbering_custom_minimal() {
+fn missing_active_preset_falls_back_to_default_without_clobbering_custom_or_corrupt() {
     use iris_core::settings::WindowFrame;
 
-    // 1. Legacy `active_preset = minimal` with no custom preset named `minimal` migrates
-    //    cleanly to `default` + `WindowFrame::Frameless` and preserves frameless on save.
-    let dir = TempWorkbenchDir::new("retired-minimal-preset");
+    // 1. Missing `active_preset = minimal` with no custom preset named `minimal` falls back
+    //    to `default` without changing `window_frame`.
+    let dir = TempWorkbenchDir::new("missing-preset");
     let settings_file = dir.join("settings.conf");
     let keymap_file = dir.join("keymap.json");
     let presets_file = dir.join("presets.json");
@@ -1007,14 +1003,14 @@ fn retired_minimal_active_preset_migrates_to_frameless_without_clobbering_custom
     )
     .workbench;
     assert_eq!(wb.settings().active_preset, "default");
-    assert_eq!(wb.settings().window_frame, WindowFrame::Frameless);
+    assert_eq!(wb.settings().window_frame, WindowFrame::Standard);
     assert_eq!(wb.baseline_settings().active_preset, "default");
-    assert_eq!(wb.baseline_settings().window_frame, WindowFrame::Frameless);
-    // Persisting another setting writes the migrated state cleanly.
-    let _ = wb.set_theme_id("nord");
+    assert_eq!(wb.baseline_settings().window_frame, WindowFrame::Standard);
+    // Persisting another setting writes the normalized state cleanly.
+    let _ = wb.set_theme_id("glacier");
     let reloaded = Settings::load_from(&settings_file);
     assert_eq!(reloaded.active_preset, "default");
-    assert_eq!(reloaded.window_frame, WindowFrame::Frameless);
+    assert_eq!(reloaded.window_frame, WindowFrame::Standard);
 
     // 2. If the user created a custom preset whose id is `minimal`, startup keeps it intact.
     let custom_dir = TempWorkbenchDir::new("custom-minimal-preset");
@@ -1028,18 +1024,18 @@ fn retired_minimal_active_preset_migrates_to_frameless_without_clobbering_custom
     .unwrap();
     std::fs::write(
         &custom_presets,
-        r#"[{"id":"minimal","name":"My Minimal","layout":{"theme_id":"nord"}}]"#,
+        r#"[{"id":"minimal","name":"My Minimal","layout":{"theme_id":"glacier"}}]"#,
     )
     .unwrap();
     let custom_wb =
         StartupWorkbench::from_paths_with_presets(custom_settings, custom_keymap, custom_presets)
             .workbench;
     assert_eq!(custom_wb.settings().active_preset, "minimal");
-    assert_eq!(custom_wb.settings().theme_id, "nord");
+    assert_eq!(custom_wb.settings().theme_id, "glacier");
     assert_eq!(custom_wb.settings().window_frame, WindowFrame::Standard);
 
     // 3. When `presets.json` is corrupt/write-blocked, startup must NOT rewrite `active_preset`
-    //    (whether `"minimal"` or any custom slug) or clobber `window_frame`.
+    //    or clobber `window_frame`.
     let corrupt_dir = TempWorkbenchDir::new("corrupt-presets-minimal");
     let corrupt_settings = corrupt_dir.join("settings.conf");
     let corrupt_keymap = corrupt_dir.join("keymap.json");
@@ -1194,8 +1190,8 @@ fn shutdown_retries_unsaved_changes_but_never_overwrites_incompatible_data() {
     assert!(!wb.settings_save_pending());
 
     let mut peer = wb.clone_for_secondary_window().workbench;
-    let unsupported = "privacy_mode = true\nui_size = future\n";
-    std::fs::write(&path, unsupported).unwrap();
+    let corrupt = "privacy_mode = true\ncorrupt line without equals\n";
+    std::fs::write(&path, corrupt).unwrap();
     wb.set_privacy_mode(false);
     assert!(wb.is_settings_write_blocked());
     assert!(!wb.settings_save_pending());
@@ -1203,7 +1199,7 @@ fn shutdown_retries_unsaved_changes_but_never_overwrites_incompatible_data() {
     peer.apply_sync_snapshot(&wb.export_sync_snapshot());
     assert!(peer.is_settings_write_blocked());
     peer.persist_shutdown_baseline(48., 1.0, None);
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), unsupported);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
 }
 
 #[test]

@@ -1,5 +1,5 @@
 //! Calm host playback dock (`render_dock`): hidden on empty state, typed media transport
-//! bound cleanly to [`DockStyle`] (`Standard`, `DualRow`, `Floating`), plus volume bar.
+//! bound cleanly to [`DockStyle`] (`Standard`, `Floating`), plus volume bar.
 
 mod dock;
 mod fields;

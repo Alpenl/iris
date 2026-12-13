@@ -12,7 +12,7 @@ use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use iris_app::playback::deinterlace_label_for;
+use iris_app::playback::deinterlace_label;
 use iris_app::{
     EqChannel, PlaybackActionOutcome, SlideshowContext, SlideshowInterval, SlideshowTick, UiLocale,
 };
@@ -368,16 +368,10 @@ fn aspect_options(loc: UiLocale) -> [(&'static str, AspectMode); 5] {
 
 fn slideshow_options(loc: UiLocale) -> [(&'static str, SlideshowInterval); 3] {
     [
+        (SlideshowInterval::Sec3.label(loc), SlideshowInterval::Sec3),
+        (SlideshowInterval::Sec5.label(loc), SlideshowInterval::Sec5),
         (
-            SlideshowInterval::Sec3.label_for(loc),
-            SlideshowInterval::Sec3,
-        ),
-        (
-            SlideshowInterval::Sec5.label_for(loc),
-            SlideshowInterval::Sec5,
-        ),
-        (
-            SlideshowInterval::Sec10.label_for(loc),
+            SlideshowInterval::Sec10.label(loc),
             SlideshowInterval::Sec10,
         ),
     ]
@@ -386,15 +380,15 @@ fn slideshow_options(loc: UiLocale) -> [(&'static str, SlideshowInterval); 3] {
 fn deinterlace_options(loc: UiLocale) -> [(&'static str, DeinterlaceMode); 3] {
     [
         (
-            deinterlace_label_for(loc, DeinterlaceMode::Auto),
+            deinterlace_label(loc, DeinterlaceMode::Auto),
             DeinterlaceMode::Auto,
         ),
         (
-            deinterlace_label_for(loc, DeinterlaceMode::Yes),
+            deinterlace_label(loc, DeinterlaceMode::Yes),
             DeinterlaceMode::Yes,
         ),
         (
-            deinterlace_label_for(loc, DeinterlaceMode::No),
+            deinterlace_label(loc, DeinterlaceMode::No),
             DeinterlaceMode::No,
         ),
     ]
@@ -476,7 +470,7 @@ impl WindowShell {
         if active && self.active().image.zoomed() {
             self.fit_image(&FitImage, window, cx);
         }
-        let interval = self.catalog_ui.slideshow.interval().label_for(loc);
+        let interval = self.catalog_ui.slideshow.interval().label(loc);
         self.reschedule_slideshow_timer(cx);
         let msg = if active {
             match loc {
@@ -506,7 +500,7 @@ impl WindowShell {
             format!(
                 "{} · {}",
                 loc.pick("幻灯片间隔", "Slideshow Interval"),
-                interval.label_for(loc)
+                interval.label(loc)
             ),
             cx,
         );

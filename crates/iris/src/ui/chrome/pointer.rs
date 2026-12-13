@@ -457,7 +457,7 @@ impl WindowShell {
             && ev.position.y <= px(hot_h);
         if in_hot != self.chrome.titlebar_hover {
             self.chrome.titlebar_hover = in_hot;
-            if self.shell_presentation().titlebar != iris_api::TitlebarMode::Docked {
+            if self.shell_presentation().titlebar != super::TitlebarState::Docked {
                 self.notify_ui(cx);
             }
         }

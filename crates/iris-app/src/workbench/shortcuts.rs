@@ -30,11 +30,7 @@ pub enum ShortcutRecordOutcome {
 impl WorkbenchController {
     /// Returns the formatted display label for `action_id` under the active `Keymap`, if bound.
     pub fn key_hint_string(&self, action_id: &str, is_macos: bool) -> Option<String> {
-        let canonical = match action_id {
-            "open_stream_url" => "open_url",
-            other => other,
-        };
-        let raw = self.keymap.effective_key(canonical);
+        let raw = self.keymap.effective_key(action_id);
         if raw.is_empty() {
             return None;
         }

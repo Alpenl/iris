@@ -518,6 +518,7 @@ pub(super) fn render_widget_node(
             color,
             size,
             bold,
+            ..
         } => {
             let col = color
                 .as_ref()
@@ -709,6 +710,7 @@ pub(super) fn render_widget_node(
             placeholder,
             secret,
             action_id,
+            ..
         } => {
             let spec = controls::InputSpec {
                 id,
@@ -734,6 +736,7 @@ pub(super) fn render_widget_node(
             label,
             checked,
             action_id,
+            ..
         } => ctx.toggle(id, label, checked, action_id),
 
         Widget::Select {
@@ -742,6 +745,7 @@ pub(super) fn render_widget_node(
             selected,
             options,
             action_id,
+            ..
         } => ctx.select(id, label, selected, options, action_id),
 
         Widget::ListItem {
@@ -822,9 +826,10 @@ pub(super) fn render_widget_node(
             children,
             gap,
             wrap,
+            ..
         } => layout::render_row(&ctx, surface, depth, children, gap, wrap, missing_thumbs),
 
-        Widget::Column { children, gap } => {
+        Widget::Column { children, gap, .. } => {
             layout::render_column(&ctx, surface, depth, children, gap, missing_thumbs)
         }
 
@@ -834,6 +839,7 @@ pub(super) fn render_widget_node(
             bg,
             border,
             accent,
+            ..
         } => layout::render_card(
             &ctx,
             surface,

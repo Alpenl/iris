@@ -3,44 +3,14 @@
 
 use std::collections::BTreeSet;
 
+use iris_api::UiThemeSpec;
 use iris_api::v2::{Capability, Manifest};
-use iris_api::{ChromeStyle, DockMode, TitlebarMode, UiShellSpec, UiThemeSpec};
 use iris_core::locale::UiLocale;
-use iris_core::settings::{DockStyle, WindowFrame};
 use iris_plugin_host::{PluginInfo, PluginRegistry, RegistryEntry, RegistryKind};
 
 use super::PluginController;
 use super::ports::PluginBatchOutcome;
-
-/// Window layout a plugin theme recommends through its legacy `preferred_chrome_style` /
-/// `shell` structure fields. Themes no longer apply these; the appearance page only offers
-/// them as a one-click suggestion. `None` when the theme declares no structure.
-pub fn theme_suggested_layout(
-    preferred: Option<ChromeStyle>,
-    shell: Option<&UiShellSpec>,
-) -> Option<(WindowFrame, DockStyle)> {
-    let mut layout = preferred.map(|style| match style {
-        ChromeStyle::Standard => (WindowFrame::Standard, DockStyle::Standard),
-        ChromeStyle::Floating => (WindowFrame::Frameless, DockStyle::Floating),
-        ChromeStyle::DualRow => (WindowFrame::Standard, DockStyle::DualRow),
-        ChromeStyle::Minimal => (WindowFrame::Frameless, DockStyle::Standard),
-    });
-    if let Some(shell) = shell {
-        if let Some(titlebar) = shell.titlebar {
-            let frame = match titlebar {
-                TitlebarMode::Docked => WindowFrame::Standard,
-                TitlebarMode::OverlayHover | TitlebarMode::Hidden => WindowFrame::Frameless,
-            };
-            layout.get_or_insert((frame, DockStyle::Standard)).0 = frame;
-        }
-        if shell.dock == Some(DockMode::FloatingAutoHide) {
-            layout
-                .get_or_insert((WindowFrame::Standard, DockStyle::Floating))
-                .1 = DockStyle::Floating;
-        }
-    }
-    layout
-}
+use crate::text_match::CaseInsensitiveNeedle;
 
 /// Selectable plugin theme entry exposed to Settings -> Appearance and Command Palette.
 ///
@@ -196,90 +166,30 @@ pub struct PluginDirectoryState {
     pub category_filter: Option<RegistryKind>,
 }
 
-struct SearchToken {
-    lower: String,
-    is_ascii: bool,
-    may_fold_non_ascii: bool,
-}
-
-fn contains_ascii_ignore_case_raw(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    let nlen = needle_lower.len();
-    if nlen == 0 {
-        return true;
-    }
-    if nlen > haystack.len() {
-        return false;
-    }
-    let first = needle_lower[0];
-    let first_upper = first.to_ascii_uppercase();
-    let last = haystack.len() - nlen;
-    let mut i = 0;
-    while i <= last {
-        let b = haystack[i];
-        if (b == first || b == first_upper)
-            && haystack[i..i + nlen].eq_ignore_ascii_case(needle_lower)
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Case-insensitive substring check that avoids UTF-8 decoding and heap allocations for ASCII
-/// needles (even across CJK/mixed UTF-8 haystacks) while preserving exact Unicode parity with
-/// `haystack.to_lowercase().contains(needle_lower)`.
-fn contains_ignore_case(haystack: &str, token: &SearchToken, scratch: &mut String) -> bool {
-    let needle_lower = token.lower.as_str();
-    if needle_lower.is_empty() {
-        return true;
-    }
-    if token.is_ascii {
-        if contains_ascii_ignore_case_raw(haystack.as_bytes(), needle_lower.as_bytes()) {
-            return true;
-        }
-        // Only U+0130 ('İ' -> "i\u{0307}") and U+212A ('K' -> "k") lowercase from non-ASCII to ASCII.
-        if haystack.is_ascii()
-            || !token.may_fold_non_ascii
-            || (!haystack.contains('\u{0130}') && !haystack.contains('\u{212A}'))
-        {
-            return false;
-        }
-    } else if haystack.is_ascii() {
-        return false;
-    }
-    if haystack.contains('\u{03A3}') {
-        return haystack.to_lowercase().contains(needle_lower);
-    }
-    scratch.clear();
-    for ch in haystack.chars() {
-        for lc in ch.to_lowercase() {
-            scratch.push(lc);
-        }
-    }
-    scratch.contains(needle_lower)
-}
-
-fn entry_matches_token(entry: &RegistryEntry, token: &SearchToken, scratch: &mut String) -> bool {
-    contains_ignore_case(&entry.id, token, scratch)
-        || contains_ignore_case(&entry.name, token, scratch)
+fn entry_matches_token(
+    entry: &RegistryEntry,
+    token: &CaseInsensitiveNeedle,
+    scratch: &mut String,
+) -> bool {
+    token.matches_with_scratch(&entry.id, scratch)
+        || token.matches_with_scratch(&entry.name, scratch)
         || entry
             .name_en
             .as_deref()
-            .is_some_and(|s| contains_ignore_case(s, token, scratch))
+            .is_some_and(|s| token.matches_with_scratch(s, scratch))
         || entry
             .tags
             .iter()
-            .any(|tag| contains_ignore_case(tag, token, scratch))
+            .any(|tag| token.matches_with_scratch(tag, scratch))
         || entry
             .author
             .as_deref()
-            .is_some_and(|s| contains_ignore_case(s, token, scratch))
-        || contains_ignore_case(&entry.summary, token, scratch)
+            .is_some_and(|s| token.matches_with_scratch(s, scratch))
+        || token.matches_with_scratch(&entry.summary, scratch)
         || entry
             .summary_en
             .as_deref()
-            .is_some_and(|s| contains_ignore_case(s, token, scratch))
+            .is_some_and(|s| token.matches_with_scratch(s, scratch))
 }
 
 /// Filters `registry.entries` by optional category and case-insensitive whitespace tokens
@@ -289,20 +199,10 @@ pub fn filtered_registry_entries<'a>(
     category: Option<RegistryKind>,
     query: &str,
 ) -> Vec<&'a RegistryEntry> {
-    let tokens: Vec<SearchToken> = query
+    let tokens: Vec<CaseInsensitiveNeedle> = query
         .split_whitespace()
-        .map(str::to_lowercase)
+        .map(CaseInsensitiveNeedle::new)
         .filter(|t| !t.is_empty())
-        .map(|lower| {
-            let is_ascii = lower.is_ascii();
-            let may_fold_non_ascii =
-                is_ascii && lower.as_bytes().iter().any(|&b| b == b'i' || b == b'k');
-            SearchToken {
-                lower,
-                is_ascii,
-                may_fold_non_ascii,
-            }
-        })
         .collect();
     let mut scratch = String::new();
     registry
@@ -535,7 +435,7 @@ mod tests {
                     tags: vec!["light".into(), "svg".into()],
                     homepage: None,
                     min_iris_version: Some("0.0.10".into()),
-                    api_version: Some("0.0.1".into()),
+                    api_version: Some(iris_api::PLUGIN_API_VERSION.into()),
                     permissions_hint: vec![Capability::UiTheme],
                 },
                 RegistryEntry {
@@ -575,7 +475,10 @@ mod tests {
         assert!(reg.entries[0].is_compatible_with_host("0.0.11"));
         assert!(!reg.entries[0].is_compatible_with_host("0.0.9"));
         assert!(reg.entries[0].api_compatibility().is_compatible());
-        assert!(reg.entries[1].api_compatibility().is_compatible());
+        assert_eq!(
+            reg.entries[1].api_compatibility(),
+            iris_api::ApiCompatibility::MissingApiVersion
+        );
         assert_eq!(
             reg.entries[0].github_owner().as_deref(),
             Some("iris-plugins")
@@ -729,8 +632,7 @@ mod tests {
             });
             if has_theme {
                 m_val["theme"] = serde_json::json!({
-                    "name": format!("Theme {id}"),
-                    "preferred_chrome_style": "floating"
+                    "name": format!("Theme {id}")
                 });
             }
             let manifest: Manifest = serde_json::from_value(m_val).expect("valid Manifest");
@@ -848,34 +750,5 @@ mod tests {
                 .collect();
             assert_eq!(actual, expected, "mismatch for query `{query}`");
         }
-    }
-
-    #[test]
-    fn theme_layout_hints_become_suggestions_not_structure() {
-        use iris_api::{ChromeStyle, DockMode, TitlebarMode, UiShellSpec};
-        use iris_core::settings::{DockStyle, WindowFrame};
-
-        assert_eq!(super::theme_suggested_layout(None, None), None);
-        assert_eq!(
-            super::theme_suggested_layout(Some(ChromeStyle::Minimal), None),
-            Some((WindowFrame::Frameless, DockStyle::Standard))
-        );
-        let shell = UiShellSpec {
-            titlebar: Some(TitlebarMode::OverlayHover),
-            dock: Some(DockMode::FloatingAutoHide),
-            ..UiShellSpec::default()
-        };
-        assert_eq!(
-            super::theme_suggested_layout(None, Some(&shell)),
-            Some((WindowFrame::Frameless, DockStyle::Floating))
-        );
-        let visual_only = UiShellSpec {
-            hide_dividers: Some(true),
-            ..UiShellSpec::default()
-        };
-        assert_eq!(
-            super::theme_suggested_layout(None, Some(&visual_only)),
-            None
-        );
     }
 }

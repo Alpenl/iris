@@ -80,13 +80,46 @@ pub(super) fn sub_view_strip_container(t: ThemeTokens) -> gpui::Div {
         .bg(t.window_bg)
 }
 
-pub(in crate::ui) fn matching_settings_entries(
-    query: &str,
-) -> Vec<(SettingsTab, &'static str, String)> {
-    matching_settings_entries_for(UiLocale::ZhHans, query)
+fn settings_entry_matches(entry: &SettingsSearchEntry, tokens: &[String]) -> bool {
+    let sub_zh = entry
+        .sub_view
+        .map_or("", |sv| s_str::sub_view_label(UiLocale::ZhHans, sv));
+    let sub_en = entry
+        .sub_view
+        .map_or("", |sv| s_str::sub_view_label(UiLocale::En, sv));
+    let fields = [
+        entry.title_zh,
+        entry.title_en,
+        entry.keywords,
+        s_str::tab_label(UiLocale::ZhHans, entry.tab),
+        s_str::tab_label(UiLocale::En, entry.tab),
+        sub_zh,
+        sub_en,
+    ];
+    super::fields_match_query_tokens(tokens, &fields)
 }
 
-pub(in crate::ui) fn matching_settings_entries_for(
+fn parse_search_tokens(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn matching_settings_entries_count(query: &str) -> usize {
+    let tokens = parse_search_tokens(query);
+    if tokens.is_empty() {
+        return 0;
+    }
+    s_str::SETTINGS_SEARCH_INDEX
+        .iter()
+        .filter(|entry| settings_entry_matches(entry, &tokens))
+        .count()
+}
+
+#[cfg(test)]
+pub(in crate::ui) fn matching_settings_entries(
     loc: UiLocale,
     query: &str,
 ) -> Vec<(SettingsTab, &'static str, String)> {
@@ -100,34 +133,13 @@ fn matching_settings_entries_with_target(
     loc: UiLocale,
     query: &str,
 ) -> Vec<(&'static SettingsSearchEntry, String)> {
-    let tokens: Vec<String> = query
-        .split_whitespace()
-        .map(str::to_lowercase)
-        .filter(|s| !s.is_empty())
-        .collect();
+    let tokens = parse_search_tokens(query);
     if tokens.is_empty() {
         return Vec::new();
     }
     s_str::SETTINGS_SEARCH_INDEX
         .iter()
-        .filter(|entry| {
-            let sub_zh = entry
-                .sub_view
-                .map_or("", |sv| s_str::sub_view_label(UiLocale::ZhHans, sv));
-            let sub_en = entry
-                .sub_view
-                .map_or("", |sv| s_str::sub_view_label(UiLocale::En, sv));
-            let fields = [
-                entry.title_zh,
-                entry.title_en,
-                entry.keywords,
-                s_str::tab_label(UiLocale::ZhHans, entry.tab),
-                s_str::tab_label(UiLocale::En, entry.tab),
-                sub_zh,
-                sub_en,
-            ];
-            super::fields_match_query_tokens(&tokens, &fields)
-        })
+        .filter(|entry| settings_entry_matches(entry, &tokens))
         .map(|entry| {
             (
                 entry,
@@ -449,7 +461,7 @@ impl WindowShell {
             .form_value(settings_keys::GLOBAL_SEARCH)
             .trim()
             .to_string();
-        let len = matching_settings_entries(&query).len();
+        let len = matching_settings_entries_count(&query);
         let Some(next) = ListCursor::move_by(self.overlays.settings_search_index, delta, len)
         else {
             return false;
@@ -517,7 +529,7 @@ impl WindowShell {
                     .form_value(settings_keys::GLOBAL_SEARCH)
                     .trim()
                     .to_string();
-                let len = matching_settings_entries(&query).len();
+                let len = matching_settings_entries_count(&query);
                 let Some(next) = ListCursor::edge(key == "end", len) else {
                     return false;
                 };
@@ -753,6 +765,7 @@ pub(in crate::ui) fn render_settings(
             title: s_str::modal_title(loc).into(),
             header_hint,
             error: None,
+            status: None,
             width: modal_w,
             fixed_height: Some(modal_h),
             max_height: modal_h,

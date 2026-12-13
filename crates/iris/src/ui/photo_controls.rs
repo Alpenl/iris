@@ -64,25 +64,6 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
-    pub(super) fn toggle_native_photos(&mut self, cx: &mut Context<Self>) {
-        if self.media_load_pending() || self.playback_view().kind() != Some(Kind::Photo) {
-            return;
-        }
-        let enable = !self.photos.enabled();
-        self.photos.prefer_native = Some(enable);
-        if !enable {
-            self.photos.reference = None;
-        }
-        if !self.native_photo_required()
-            && enable != self.playback_view().native_photo_rotation().is_some()
-        {
-            self.switch_photo_backend(enable, cx);
-        } else {
-            self.sync_viewport_effects(cx);
-            self.notify_ui(cx);
-        }
-    }
-
     pub(super) fn can_compare_photos(&self) -> bool {
         self.comparison_target().is_some()
     }
@@ -104,15 +85,6 @@ impl WindowShell {
     pub(super) fn toggle_photo_compare(&mut self, cx: &mut Context<Self>) {
         if self.photos.reference.take().is_some() {
             self.photos.cancel();
-            if !self.native_photo_required() && !self.photos.enabled() {
-                if let Some(pending) = self.playback().pending_path().map(ToOwned::to_owned) {
-                    self.open_path(&pending, cx);
-                } else if !self.media_load_pending()
-                    && self.playback_view().native_photo_rotation().is_some()
-                {
-                    self.switch_photo_backend(false, cx);
-                }
-            }
             self.sync_viewport_effects(cx);
             self.notify_ui(cx);
             return;
@@ -135,11 +107,14 @@ impl WindowShell {
             self.photos.reference = Some(reference);
             self.photos.direction = 1;
             self.apply_step_action(target, true, cx);
-        } else if self.playback_view().native_photo_rotation().is_none() {
-            // A compare request on the standard viewer first decodes the
-            // actual reference. Superseding this open must also cancel pinning.
-            self.switch_photo_backend(true, cx);
-            self.photos.compare_pending = Some(self.playback().load_generation());
+        } else {
+            self.show_toast(
+                self.ui_locale().pick(
+                    "此照片不支持并排比较",
+                    "Comparison unavailable for this photo",
+                ),
+                cx,
+            );
         }
     }
 

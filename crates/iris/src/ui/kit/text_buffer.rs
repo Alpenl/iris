@@ -818,7 +818,47 @@ impl TextInputBuffers {
         }
     }
 
-    pub(in crate::ui) fn modal_has_input_key(pid: &str, modal: &PluginModal, key: &str) -> bool {
+    fn current_modal_field_values(
+        &self,
+        pid: &str,
+        modal: &PluginModal,
+    ) -> BTreeMap<String, String> {
+        let mut values = BTreeMap::new();
+        visit_modal_widgets(&modal.widgets, 0, &mut |widget| {
+            let (id, fallback) = match widget {
+                Widget::Input { id, value, .. } => (id, value.clone()),
+                Widget::Toggle { id, checked, .. } => (id, checked.to_string()),
+                Widget::Select { id, selected, .. } => (id, selected.clone()),
+                Widget::Slider {
+                    id, value, step, ..
+                } => (id, format_slider_value(*value, *step)),
+                _ => return,
+            };
+            let key = format!("modal:{pid}:{}:{id}", modal.id);
+            let val = self
+                .form_fields
+                .get(&key)
+                .map_or(fallback, |s| s.text().to_string());
+            values.insert(id.clone(), val);
+        });
+        values
+    }
+
+    pub(in crate::ui) fn filter_visible_modal_widgets(
+        &self,
+        pid: &str,
+        modal: &PluginModal,
+    ) -> Vec<Widget> {
+        let values = self.current_modal_field_values(pid, modal);
+        filter_widgets(&modal.widgets, 0, &values)
+    }
+
+    pub(in crate::ui) fn modal_has_visible_input_key(
+        &self,
+        pid: &str,
+        modal: &PluginModal,
+        key: &str,
+    ) -> bool {
         let Some(rest) = key.strip_prefix("modal:") else {
             return false;
         };
@@ -826,8 +866,9 @@ impl TextInputBuffers {
         let Some(input_id) = rest.strip_prefix(&prefix) else {
             return false;
         };
+        let values = self.current_modal_field_values(pid, modal);
         let mut found = false;
-        visit_modal_widgets(&modal.widgets, 0, &mut |w| {
+        visit_visible_modal_widgets(&modal.widgets, 0, &values, &mut |w| {
             if matches!(w, Widget::Input { id, .. } if id == input_id) {
                 found = true;
             }
@@ -835,9 +876,11 @@ impl TextInputBuffers {
         found
     }
 
-    /// Returns `(form_key, top_level_scroll_child_ix)` in visual order for every `Widget::Input`
-    /// inside `modal` (including inputs nested inside `Row`/`Column`/`Card` up to depth 4).
+    /// Returns `(form_key, top_level_scroll_child_ix)` in visual order for every visible
+    /// `Widget::Input` inside `modal` (including inputs nested inside visible
+    /// `Row`/`Column`/`Card` containers up to depth 4).
     pub(in crate::ui) fn modal_input_targets(
+        &self,
         pid: &str,
         modal: &PluginModal,
     ) -> Vec<(String, Option<usize>)> {
@@ -847,10 +890,16 @@ impl TextInputBuffers {
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty()),
         );
+        let values = self.current_modal_field_values(pid, modal);
         let mut targets = Vec::new();
-        for (top_wi, top_widget) in modal.widgets.iter().enumerate() {
-            let scroll_ix = Some(subtitle_offset + top_wi);
-            visit_modal_widgets(std::slice::from_ref(top_widget), 0, &mut |w| {
+        let mut visible_top_wi = 0usize;
+        for top_widget in &modal.widgets {
+            if !widget_is_visible(top_widget, &values) {
+                continue;
+            }
+            let scroll_ix = Some(subtitle_offset + visible_top_wi);
+            visible_top_wi += 1;
+            visit_visible_modal_widgets(std::slice::from_ref(top_widget), 0, &values, &mut |w| {
                 if let Widget::Input { id, .. } = w {
                     targets.push((format!("modal:{pid}:{}:{id}", modal.id), scroll_ix));
                 }
@@ -875,10 +924,7 @@ impl TextInputBuffers {
             self.form_fields.retain(|k, _| !k.starts_with("modal:"));
             self.active_modal_tag = Some((pid.to_string(), modal.id.clone()));
         }
-        let mut first_input = None;
-        let mut active_input_still_live = false;
         let mut live_keys = BTreeSet::new();
-        let active_key_ref = self.active_form_key.as_deref();
         let form_fields = &mut self.form_fields;
         visit_modal_widgets(&modal.widgets, 0, &mut |w| {
             let field_key = |id: &str| format!("modal:{pid}:{}:{id}", modal.id);
@@ -888,10 +934,6 @@ impl TextInputBuffers {
                 } => {
                     let key = field_key(id);
                     live_keys.insert(key.clone());
-                    if active_key_ref == Some(key.as_str()) {
-                        active_input_still_live = true;
-                    }
-                    first_input.get_or_insert_with(|| key.clone());
                     let state = form_fields
                         .entry(key)
                         .or_insert_with(|| TextInputState::with_text(value.as_str()));
@@ -930,6 +972,19 @@ impl TextInputBuffers {
             self.form_fields
                 .retain(|k, _| !k.starts_with(&modal_prefix) || live_keys.contains(k));
         }
+        let values = self.current_modal_field_values(pid, modal);
+        let active_key_ref = self.active_form_key.as_deref();
+        let mut first_input = None;
+        let mut active_input_still_live = false;
+        visit_visible_modal_widgets(&modal.widgets, 0, &values, &mut |w| {
+            if let Widget::Input { id, .. } = w {
+                let key = format!("modal:{pid}:{}:{id}", modal.id);
+                if active_key_ref == Some(key.as_str()) {
+                    active_input_still_live = true;
+                }
+                first_input.get_or_insert(key);
+            }
+        });
         if !same || !active_input_still_live {
             self.active_form_key = first_input;
             return self.active_form_key.is_some();
@@ -942,29 +997,88 @@ impl TextInputBuffers {
         pid: &str,
         modal: &PluginModal,
     ) -> BTreeMap<String, String> {
+        let current = self.current_modal_field_values(pid, modal);
         let mut values = BTreeMap::new();
-        visit_modal_widgets(&modal.widgets, 0, &mut |widget| {
-            let (id, fallback) = match widget {
-                Widget::Input { id, value, .. } => (id, value.clone()),
-                Widget::Toggle { id, checked, .. } => (id, checked.to_string()),
-                Widget::Select { id, selected, .. } => (id, selected.clone()),
-                Widget::Slider {
-                    id, value, step, ..
-                } => (id, format_slider_value(*value, *step)),
+        visit_visible_modal_widgets(&modal.widgets, 0, &current, &mut |widget| {
+            let id = match widget {
+                Widget::Input { id, .. }
+                | Widget::Toggle { id, .. }
+                | Widget::Select { id, .. }
+                | Widget::Slider { id, .. } => id,
                 _ => return,
             };
-            let key = format!("modal:{pid}:{}:{id}", modal.id);
-            let val = self
-                .form_fields
-                .get(&key)
-                .map_or(fallback, |s| s.text().to_string());
-            values.insert(id.clone(), val);
+            if let Some(val) = current.get(id) {
+                values.insert(id.clone(), val.clone());
+            }
         });
         values
     }
 }
 
 const MAX_MODAL_WIDGET_DEPTH: usize = 4;
+
+fn widget_is_visible(widget: &Widget, values: &BTreeMap<String, String>) -> bool {
+    widget.visible_when().is_none_or(|cond| {
+        let current = values.get(&cond.field).map_or("", String::as_str);
+        cond.matches(current)
+    })
+}
+
+fn filter_widgets(
+    widgets: &[Widget],
+    depth: usize,
+    values: &BTreeMap<String, String>,
+) -> Vec<Widget> {
+    if depth > MAX_MODAL_WIDGET_DEPTH {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(widgets.len());
+    for widget in widgets {
+        if !widget_is_visible(widget, values) {
+            continue;
+        }
+        let filtered = match widget {
+            Widget::Row {
+                children,
+                gap,
+                wrap,
+                visible_when,
+            } => Widget::Row {
+                children: filter_widgets(children, depth + 1, values),
+                gap: *gap,
+                wrap: *wrap,
+                visible_when: visible_when.clone(),
+            },
+            Widget::Column {
+                children,
+                gap,
+                visible_when,
+            } => Widget::Column {
+                children: filter_widgets(children, depth + 1, values),
+                gap: *gap,
+                visible_when: visible_when.clone(),
+            },
+            Widget::Card {
+                title,
+                children,
+                bg,
+                border,
+                accent,
+                visible_when,
+            } => Widget::Card {
+                title: title.clone(),
+                children: filter_widgets(children, depth + 1, values),
+                bg: bg.clone(),
+                border: border.clone(),
+                accent: *accent,
+                visible_when: visible_when.clone(),
+            },
+            other => other.clone(),
+        };
+        out.push(filtered);
+    }
+    out
+}
 
 fn visit_modal_widgets<'a>(
     widgets: &'a [Widget],
@@ -981,6 +1095,31 @@ fn visit_modal_widgets<'a>(
             | Widget::Column { children, .. }
             | Widget::Card { children, .. } => {
                 visit_modal_widgets(children, depth + 1, visit);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn visit_visible_modal_widgets<'a>(
+    widgets: &'a [Widget],
+    depth: usize,
+    values: &BTreeMap<String, String>,
+    visit: &mut impl FnMut(&'a Widget),
+) {
+    if depth > MAX_MODAL_WIDGET_DEPTH {
+        return;
+    }
+    for widget in widgets {
+        if !widget_is_visible(widget, values) {
+            continue;
+        }
+        visit(widget);
+        match widget {
+            Widget::Row { children, .. }
+            | Widget::Column { children, .. }
+            | Widget::Card { children, .. } => {
+                visit_visible_modal_widgets(children, depth + 1, values, visit);
             }
             _ => {}
         }
@@ -1137,6 +1276,8 @@ mod tests {
             subtitle: None,
             submit_label: None,
             cancel_label: None,
+            secondary_actions: Vec::new(),
+            status: None,
             timer: None,
             widgets: vec![Widget::Input {
                 id: "password".into(),
@@ -1145,6 +1286,7 @@ mod tests {
                 placeholder: String::new(),
                 secret: true,
                 action_id: None,
+                visible_when: None,
             }],
             width: None,
             max_height: None,
@@ -1187,6 +1329,8 @@ mod tests {
             widgets,
             submit_label: None,
             cancel_label: None,
+            secondary_actions: Vec::new(),
+            status: None,
             timer: None,
             width: None,
             max_height: None,
@@ -1199,6 +1343,7 @@ mod tests {
             placeholder: String::new(),
             secret: false,
             action_id: None,
+            visible_when: None,
         };
 
         let mut buffers = TextInputBuffers::default();
@@ -1208,19 +1353,11 @@ mod tests {
             buffers.active_form_key.as_deref(),
             Some("modal:demo:wizard:phone")
         );
-        assert!(TextInputBuffers::modal_has_input_key(
-            "demo",
-            &step1,
-            "modal:demo:wizard:phone",
-        ));
+        assert!(buffers.modal_has_visible_input_key("demo", &step1, "modal:demo:wizard:phone"));
 
         // Replacing the input ID within the same modal.id switches focus to the new live input.
         let step2 = make_modal(vec![input("otp")]);
-        assert!(!TextInputBuffers::modal_has_input_key(
-            "demo",
-            &step2,
-            "modal:demo:wizard:phone",
-        ));
+        assert!(!buffers.modal_has_visible_input_key("demo", &step2, "modal:demo:wizard:phone"));
         assert!(buffers.sync_plugin_modal(Some(("demo", &step2))));
         assert_eq!(
             buffers.active_form_key.as_deref(),
@@ -1235,6 +1372,7 @@ mod tests {
             color: None,
             size: None,
             bold: false,
+            visible_when: None,
         }]);
         assert!(!buffers.sync_plugin_modal(Some(("demo", &step3))));
         assert_eq!(buffers.active_form_key, None);
@@ -1411,6 +1549,8 @@ mod tests {
             widgets,
             submit_label: None,
             cancel_label: None,
+            secondary_actions: Vec::new(),
+            status: None,
             timer: None,
             width: None,
             max_height: None,
@@ -1425,12 +1565,14 @@ mod tests {
                 placeholder: String::new(),
                 secret: false,
                 action_id: None,
+                visible_when: None,
             },
             Widget::Toggle {
                 id: "tls".into(),
                 label: "TLS".into(),
                 checked: true,
                 action_id: None,
+                visible_when: None,
             },
         ]);
         assert!(buffers.sync_plugin_modal(Some(("p", &initial))));
@@ -1449,6 +1591,7 @@ mod tests {
             placeholder: String::new(),
             secret: false,
             action_id: None,
+            visible_when: None,
         }]);
         buffers.sync_plugin_modal(Some(("p", &refreshed)));
         assert_eq!(
@@ -1466,6 +1609,7 @@ mod tests {
         let wrap_col = |child: Widget| Widget::Column {
             children: vec![child],
             gap: None,
+            visible_when: None,
         };
         let depth_five_input = wrap_col(wrap_col(wrap_col(wrap_col(wrap_col(Widget::Input {
             id: "too_deep".into(),
@@ -1474,6 +1618,7 @@ mod tests {
             placeholder: String::new(),
             secret: false,
             action_id: None,
+            visible_when: None,
         })))));
 
         let modal = PluginModal {
@@ -1492,6 +1637,7 @@ mod tests {
                                 placeholder: String::new(),
                                 secret: false,
                                 action_id: None,
+                                visible_when: None,
                             },
                             Widget::Input {
                                 id: "token".into(),
@@ -1500,14 +1646,17 @@ mod tests {
                                 placeholder: String::new(),
                                 secret: true,
                                 action_id: None,
+                                visible_when: None,
                             },
                         ],
                         gap: Some(6.),
                         wrap: false,
+                        visible_when: None,
                     }],
                     bg: None,
                     border: None,
                     accent: false,
+                    visible_when: None,
                 },
                 Widget::Column {
                     children: vec![
@@ -1516,6 +1665,7 @@ mod tests {
                             label: "Verify TLS".into(),
                             checked: true,
                             action_id: None,
+                            visible_when: None,
                         },
                         Widget::Select {
                             id: "proto".into(),
@@ -1526,6 +1676,7 @@ mod tests {
                                 label: "HTTPS".into(),
                             }],
                             action_id: None,
+                            visible_when: None,
                         },
                         Widget::Slider {
                             id: "retries".into(),
@@ -1539,11 +1690,14 @@ mod tests {
                         },
                     ],
                     gap: Some(4.),
+                    visible_when: None,
                 },
                 depth_five_input,
             ],
             submit_label: None,
             cancel_label: None,
+            secondary_actions: Vec::new(),
+            status: None,
             timer: None,
             width: Some(640.),
             max_height: None,
@@ -1556,19 +1710,11 @@ mod tests {
             buffers.active_form_key.as_deref(),
             Some("modal:p:conn:host")
         );
-        assert!(TextInputBuffers::modal_has_input_key(
-            "p",
-            &modal,
-            "modal:p:conn:token",
-        ));
-        assert!(!TextInputBuffers::modal_has_input_key(
-            "p",
-            &modal,
-            "modal:p:conn:too_deep",
-        ));
+        assert!(buffers.modal_has_visible_input_key("p", &modal, "modal:p:conn:token"));
+        assert!(!buffers.modal_has_visible_input_key("p", &modal, "modal:p:conn:too_deep"));
         // Subtitle occupies child index 0, so top-level Card at index 0 maps to scroll child 1.
         assert_eq!(
-            TextInputBuffers::modal_input_targets("p", &modal),
+            buffers.modal_input_targets("p", &modal),
             vec![
                 ("modal:p:conn:host".to_string(), Some(1)),
                 ("modal:p:conn:token".to_string(), Some(1)),
@@ -1590,5 +1736,171 @@ mod tests {
         assert_eq!(values["proto"], "https");
         assert_eq!(values["retries"], "3");
         assert!(!values.contains_key("too_deep"));
+    }
+
+    #[test]
+    fn visible_when_drives_filtering_focus_targets_and_submitted_values() {
+        use super::{PluginModal, TextInputBuffers, Widget};
+        use iris_api::{FieldCondition, SelectOption};
+
+        let cond = |field: &str, vals: &[&str]| {
+            Some(FieldCondition {
+                field: field.into(),
+                equals_any: vals.iter().map(|s| (*s).to_owned()).collect(),
+            })
+        };
+        let modal = PluginModal {
+            id: "connect".into(),
+            title: "Connect".into(),
+            subtitle: None,
+            widgets: vec![
+                Widget::Select {
+                    id: "auth".into(),
+                    label: Some("Auth".into()),
+                    selected: "basic".into(),
+                    options: vec![
+                        SelectOption {
+                            value: "basic".into(),
+                            label: "Basic".into(),
+                        },
+                        SelectOption {
+                            value: "token".into(),
+                            label: "Token".into(),
+                        },
+                        SelectOption {
+                            value: "none".into(),
+                            label: "None".into(),
+                        },
+                    ],
+                    action_id: None,
+                    visible_when: None,
+                },
+                Widget::Input {
+                    id: "username".into(),
+                    label: Some("User".into()),
+                    value: "alice".into(),
+                    placeholder: String::new(),
+                    secret: false,
+                    action_id: None,
+                    visible_when: cond("auth", &["basic"]),
+                },
+                Widget::Input {
+                    id: "password".into(),
+                    label: Some("Pass".into()),
+                    value: "pw".into(),
+                    placeholder: String::new(),
+                    secret: true,
+                    action_id: None,
+                    visible_when: cond("auth", &["basic"]),
+                },
+                Widget::Input {
+                    id: "token".into(),
+                    label: Some("Token".into()),
+                    value: "tok".into(),
+                    placeholder: String::new(),
+                    secret: true,
+                    action_id: None,
+                    visible_when: cond("auth", &["token"]),
+                },
+                Widget::Label {
+                    text: "Stored in OS keychain".into(),
+                    muted: true,
+                    mono: false,
+                    color: None,
+                    size: None,
+                    bold: false,
+                    visible_when: cond("auth", &["basic", "token"]),
+                },
+            ],
+            submit_label: None,
+            cancel_label: None,
+            secondary_actions: Vec::new(),
+            status: None,
+            timer: None,
+            width: None,
+            max_height: None,
+            hide_footer: false,
+        };
+
+        let mut buffers = TextInputBuffers::default();
+        assert!(buffers.sync_plugin_modal(Some(("demo.src", &modal))));
+        assert_eq!(
+            buffers.active_form_key.as_deref(),
+            Some("modal:demo.src:connect:username")
+        );
+        assert!(buffers.modal_has_visible_input_key(
+            "demo.src",
+            &modal,
+            "modal:demo.src:connect:password"
+        ));
+        assert!(!buffers.modal_has_visible_input_key(
+            "demo.src",
+            &modal,
+            "modal:demo.src:connect:token"
+        ));
+        assert_eq!(
+            buffers
+                .filter_visible_modal_widgets("demo.src", &modal)
+                .len(),
+            4
+        );
+        assert_eq!(
+            buffers.modal_input_targets("demo.src", &modal),
+            vec![
+                ("modal:demo.src:connect:username".into(), Some(1)),
+                ("modal:demo.src:connect:password".into(), Some(2)),
+            ]
+        );
+        let basic_vals = buffers.collect_modal_values("demo.src", &modal);
+        assert_eq!(basic_vals.get("auth").map(String::as_str), Some("basic"));
+        assert_eq!(
+            basic_vals.get("username").map(String::as_str),
+            Some("alice")
+        );
+        assert_eq!(basic_vals.get("password").map(String::as_str), Some("pw"));
+        assert!(!basic_vals.contains_key("token"));
+
+        // Switch auth -> token: token becomes visible, username/password hidden and omitted on submit.
+        buffers.form_fields.insert(
+            "modal:demo.src:connect:auth".into(),
+            TextInputState::with_text("token"),
+        );
+        assert!(buffers.sync_plugin_modal(Some(("demo.src", &modal))));
+        assert_eq!(
+            buffers.active_form_key.as_deref(),
+            Some("modal:demo.src:connect:token")
+        );
+        assert_eq!(
+            buffers
+                .filter_visible_modal_widgets("demo.src", &modal)
+                .len(),
+            3
+        );
+        assert_eq!(
+            buffers.modal_input_targets("demo.src", &modal),
+            vec![("modal:demo.src:connect:token".into(), Some(1))]
+        );
+        let token_vals = buffers.collect_modal_values("demo.src", &modal);
+        assert_eq!(token_vals.get("token").map(String::as_str), Some("tok"));
+        assert!(!token_vals.contains_key("username"));
+        assert!(!token_vals.contains_key("password"));
+
+        // Switch auth -> none: only the Select widget remains visible.
+        buffers.form_fields.insert(
+            "modal:demo.src:connect:auth".into(),
+            TextInputState::with_text("none"),
+        );
+        assert!(!buffers.sync_plugin_modal(Some(("demo.src", &modal))));
+        assert_eq!(buffers.active_form_key, None);
+        assert_eq!(
+            buffers
+                .filter_visible_modal_widgets("demo.src", &modal)
+                .len(),
+            1
+        );
+        assert!(buffers.modal_input_targets("demo.src", &modal).is_empty());
+        let none_vals = buffers.collect_modal_values("demo.src", &modal);
+        assert_eq!(none_vals.len(), 1);
+        assert_eq!(none_vals.get("auth").map(String::as_str), Some("none"));
     }
 }

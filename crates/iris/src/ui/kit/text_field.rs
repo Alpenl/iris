@@ -926,19 +926,8 @@ impl WindowShell {
             !self.has_host_consent()
                 && !blocked_by_overlay
                 && self.plugins().active_modal().is_some_and(|(pid, modal)| {
-                    if !TextInputBuffers::modal_has_input_key(pid, modal, key) {
-                        return false;
-                    }
-                    let prefix = format!("modal:{pid}:{}:", modal.id);
-                    let field_id = key.strip_prefix(&prefix).unwrap_or(key);
-                    let auth_val = super::super::plugin_ui::webdav_modal_auth_value(
-                        pid,
-                        modal,
-                        &self.text_inputs.form_fields,
-                    );
-                    super::super::plugin_ui::is_webdav_field_visible(
-                        pid, &modal.id, field_id, &auth_val,
-                    )
+                    self.text_inputs
+                        .modal_has_visible_input_key(pid, modal, key)
                 })
         } else if key.starts_with("sb:") {
             self.visible_plugin_panel().is_some()

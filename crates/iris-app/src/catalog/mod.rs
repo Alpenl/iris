@@ -34,8 +34,7 @@ use crate::plugins::{ActiveSource, PluginController};
 
 pub use navigation::{
     BookmarkAction, DirectStreamTarget, OpenBatchPlan, OpenMediaBatchAction, StepAction,
-    can_step_queue, parse_direct_stream_input, parse_direct_stream_input_for, plan_open_paths,
-    resolve_queue_paths,
+    can_step_queue, parse_direct_stream_input, plan_open_paths, resolve_queue_paths,
 };
 pub use persistence::{SAVE_EVERY, StoreFlushIntent, StoreFlushReceipt};
 pub use photo_filter::{PhotoColorFilter, PhotoFilter, PhotoRatingFilter};

@@ -6,7 +6,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 use iris_app::UiLocale;
-use iris_app::playback::{audio_channels_label_for, audio_eq_preset_label_for};
+use iris_app::playback::{audio_channels_label, audio_eq_preset_label};
 use iris_core::player::TrackKind;
 use iris_core::settings::{AudioChannelsMode, AudioEqPreset, DEFAULT_SUB_POS, DEFAULT_SUB_SCALE};
 
@@ -72,15 +72,15 @@ pub(super) enum AudioAction {
 fn audio_channels_options(loc: UiLocale) -> [(&'static str, AudioChannelsMode); 3] {
     [
         (
-            audio_channels_label_for(loc, AudioChannelsMode::AutoSafe),
+            audio_channels_label(loc, AudioChannelsMode::AutoSafe),
             AudioChannelsMode::AutoSafe,
         ),
         (
-            audio_channels_label_for(loc, AudioChannelsMode::Stereo),
+            audio_channels_label(loc, AudioChannelsMode::Stereo),
             AudioChannelsMode::Stereo,
         ),
         (
-            audio_channels_label_for(loc, AudioChannelsMode::Mono),
+            audio_channels_label(loc, AudioChannelsMode::Mono),
             AudioChannelsMode::Mono,
         ),
     ]
@@ -544,7 +544,7 @@ pub(super) fn render_audio_popover(
                             let active = audio_eq == preset;
                             chip_button(
                                 ("audio-eq", i),
-                                audio_eq_preset_label_for(loc, preset),
+                                audio_eq_preset_label(loc, preset),
                                 active,
                                 t,
                             )

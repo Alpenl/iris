@@ -104,12 +104,17 @@ pub(crate) const fn reveal_in_file_manager_label(locale: UiLocale) -> &'static s
     }
 }
 
+#[cfg(any(test, debug_assertions, feature = "devtools"))]
+fn is_disposable_devtools_profile(has: impl Fn(&str) -> bool) -> bool {
+    has("IRIS_CONTROL") && has("IRIS_TEST_VAULT") && has("IRIS_SETTINGS")
+}
+
 fn interactive_startup(test: bool, has: impl Fn(&str) -> bool) -> bool {
     if test || has("CI") || has("IRIS_HEADLESS") || has("SSH_CONNECTION") {
         return false;
     }
     #[cfg(any(test, debug_assertions, feature = "devtools"))]
-    if has("IRIS_CONTROL") && has("IRIS_TEST_VAULT") && has("IRIS_SETTINGS") {
+    if is_disposable_devtools_profile(has) {
         return false;
     }
     true
@@ -135,10 +140,7 @@ pub(crate) fn show_profile_error(message: &'static str) {
 pub(crate) fn clear_os_recent_documents() {
     // A disposable devtools profile must not clear the user's OS recent list.
     #[cfg(any(debug_assertions, feature = "devtools"))]
-    if std::env::var_os("IRIS_CONTROL").is_some()
-        && std::env::var_os("IRIS_TEST_VAULT").is_some()
-        && std::env::var_os("IRIS_SETTINGS").is_some()
-    {
+    if is_disposable_devtools_profile(|key| std::env::var_os(key).is_some()) {
         return;
     }
     #[cfg(target_os = "macos")]

@@ -127,7 +127,7 @@ fn cancel_while_a_reference_sharpens_allows_the_next_page_to_retry() {
 }
 
 #[test]
-fn animated_queue_starts_with_native_stills_disabled_and_never_reuses_a_frame() {
+fn animated_queue_never_reuses_a_frame_and_stills_decode_natively() {
     let album = Album::new("motion");
     let animation = album.0.join("motion.gif");
     {
@@ -148,16 +148,17 @@ fn animated_queue_starts_with_native_stills_disabled_and_never_reuses_a_frame() 
     let mut queue =
         iris_core::player::prepare_queue(vec![animation.clone(), still.clone()]).unwrap();
     let pending = photos.request(&animation);
-    let decoded = block_on(photos.request(&animation).decode_open(&queue, false)).unwrap();
+    let decoded = block_on(photos.request(&animation).decode_open(&queue)).unwrap();
     assert!(decoded.frame.animated && decoded.frame.select(&mut queue));
     photos.install((decoded.frame, false), true);
     assert!(photos.request(&animation).cached.is_none());
     photos.cancel();
-    assert!(block_on(pending.decode_open(&queue, true)).is_none());
+    assert!(block_on(pending.decode_open(&queue)).is_none());
     photos.install(load(&photos, &still), true);
     assert!(photos.cached.is_empty());
     let prepared = iris_core::player::prepare(&still, None).unwrap();
-    assert!(block_on(photos.request(&still).decode_open(&prepared, false)).is_none());
+    let still_decoded = block_on(photos.request(&still).decode_open(&prepared)).unwrap();
+    assert!(!still_decoded.frame.animated);
 }
 
 #[test]
@@ -191,7 +192,7 @@ fn a_hundred_superseded_requests_and_window_drop_fence_queued_decodes() {
 }
 
 #[test]
-fn verified_previews_work_without_experimental_stills_but_never_accept_renamed_photos() {
+fn verified_previews_decode_natively_and_never_accept_renamed_photos() {
     let album = Album::new("previews");
     let photos = NativePhotos::default();
     for (name, source) in [("plain.jxl", (192, 128)), ("right.dng", (256, 384))] {
@@ -201,7 +202,7 @@ fn verified_previews_work_without_experimental_stills_but_never_accept_renamed_p
             .join(name);
         fs::copy(fixture, &path).unwrap();
         let mut queue = iris_core::player::prepare_queue(vec![path.clone()]).unwrap();
-        let decoded = block_on(photos.request(&path).decode_open(&queue, false)).unwrap();
+        let decoded = block_on(photos.request(&path).decode_open(&queue)).unwrap();
         assert_eq!(decoded.frame.pixels.source, source);
         assert!(!decoded.frame.animated);
         assert!(decoded.frame.select(&mut queue));
@@ -209,12 +210,12 @@ fn verified_previews_work_without_experimental_stills_but_never_accept_renamed_p
         assert!(!queue.select_preview((2, 1), 6, (2, 1)));
         assert!(decoded.frame.select(&mut queue));
         fs::write(&path, b"damaged").unwrap();
-        assert!(block_on(photos.request(&path).decode_open(&queue, true)).is_none());
+        assert!(block_on(photos.request(&path).decode_open(&queue)).is_none());
     }
     for name in ["fake.JXL", "fake.DNG", "fake.CR2", "fake.NEF", "fake.ARW"] {
         let path = album.add(name, 100);
         let mut item = iris_core::player::prepare(&path, None).unwrap();
-        assert!(block_on(photos.request(&path).decode_open(&item, true)).is_none());
+        assert!(block_on(photos.request(&path).decode_open(&item)).is_none());
         assert!(platform::decode_thumbnail(&path, 64).is_none());
         assert!(!item.select_native_photo((2, 1)));
     }

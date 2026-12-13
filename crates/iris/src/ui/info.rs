@@ -324,7 +324,7 @@ pub(super) fn render_info_overlay(
     let side_margin = if fullscreen { FLOAT_GAP } else { 12. };
     let sidebar_w = m.docked_sidebar_width(f32::from(vp.width));
     let video_w = (f32::from(vp.width) - sidebar_w).max(0.);
-    let docked_tb_h = if pres.titlebar == iris_api::TitlebarMode::Docked {
+    let docked_tb_h = if pres.titlebar == super::chrome::TitlebarState::Docked {
         f32::from(t.titlebar_h)
     } else {
         0.

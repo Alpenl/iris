@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    ParentElement, Rgba, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled,
     Window, div, prelude::FluentBuilder, px,
 };
 
@@ -25,6 +25,7 @@ pub(in crate::ui) struct ModalFooterSpec<V> {
     pub(in crate::ui) submit_label: SharedString,
     pub(in crate::ui) submit_disabled: bool,
     pub(in crate::ui) submit_danger: bool,
+    pub(in crate::ui) secondary_actions: Vec<(SharedString, ModalCallback<V>)>,
     pub(in crate::ui) on_submit: ModalCallback<V>,
 }
 
@@ -33,6 +34,7 @@ pub(in crate::ui) struct ModalShellSpec<V> {
     pub(in crate::ui) title: SharedString,
     pub(in crate::ui) header_hint: Option<SharedString>,
     pub(in crate::ui) error: Option<SharedString>,
+    pub(in crate::ui) status: Option<(SharedString, Option<Rgba>)>,
     pub(in crate::ui) width: f32,
     pub(in crate::ui) fixed_height: Option<f32>,
     pub(in crate::ui) max_height: f32,
@@ -65,6 +67,7 @@ impl<V> ModalShellSpec<V> {
             title: title.into(),
             header_hint: None,
             error: None,
+            status: None,
             width,
             fixed_height: None,
             max_height,
@@ -81,6 +84,7 @@ impl<V> ModalShellSpec<V> {
                 submit_label: submit_label.into(),
                 submit_disabled: false,
                 submit_danger: false,
+                secondary_actions: Vec::new(),
                 on_submit,
             }),
         }
@@ -88,6 +92,24 @@ impl<V> ModalShellSpec<V> {
 
     pub(in crate::ui) fn with_error(mut self, error: Option<SharedString>) -> Self {
         self.error = error;
+        self
+    }
+
+    pub(in crate::ui) fn with_status(
+        mut self,
+        status: Option<(SharedString, Option<Rgba>)>,
+    ) -> Self {
+        self.status = status;
+        self
+    }
+
+    pub(in crate::ui) fn with_secondary_actions(
+        mut self,
+        actions: Vec<(SharedString, ModalCallback<V>)>,
+    ) -> Self {
+        if let Some(footer) = &mut self.footer {
+            footer.secondary_actions = actions;
+        }
         self
     }
 
@@ -174,6 +196,26 @@ pub(in crate::ui) fn modal_shell(
             )
     });
 
+    let status_banner = if error_banner.is_none() {
+        spec.status
+            .filter(|(msg, _)| !msg.trim().is_empty())
+            .map(|(msg, color)| {
+                div()
+                    .w_full()
+                    .flex_none()
+                    .px(px(14.))
+                    .py(px(6.))
+                    .bg(t.window_bg)
+                    .border_t_1()
+                    .border_color(t.line)
+                    .text_size(t.text_xs)
+                    .text_color(color.unwrap_or(t.text_dim))
+                    .child(msg)
+            })
+    } else {
+        None
+    };
+
     let footer = spec.footer.map(|f| {
         let submit_btn = f.on_submit;
         let weak_sub = weak.clone();
@@ -183,6 +225,33 @@ pub(in crate::ui) fn modal_shell(
         } else {
             ButtonVariant::Primary
         };
+        let secondary_els = f
+            .secondary_actions
+            .into_iter()
+            .enumerate()
+            .map(|(ix, (label, cb))| {
+                if f.submit_disabled {
+                    button_disabled(
+                        (spec.id_prefix, 100usize + ix),
+                        label,
+                        ButtonVariant::Secondary,
+                        ButtonSize::Md,
+                        t,
+                    )
+                } else {
+                    let weak_sec = weak.clone();
+                    button(
+                        (spec.id_prefix, 100usize + ix),
+                        label,
+                        ButtonVariant::Secondary,
+                        ButtonSize::Md,
+                        t,
+                    )
+                    .on_click(move |_, w, cx| {
+                        let _ = weak_sec.update(cx, |this, cx| cb(this, w, cx));
+                    })
+                }
+            });
         let submit_el = if f.submit_disabled {
             button_disabled(
                 (spec.id_prefix, 5usize),
@@ -210,12 +279,14 @@ pub(in crate::ui) fn modal_shell(
             .flex_none()
             .px(px(14.))
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_end()
             .gap(px(8.))
             .bg(t.window_bg)
             .border_t_1()
             .border_color(t.line)
+            .children(secondary_els)
             .child(
                 bordered_button((spec.id_prefix, 4usize), f.cancel_label, false, t).on_click(
                     move |_, w, cx| {
@@ -332,6 +403,7 @@ pub(in crate::ui) fn modal_shell(
                 .child(header)
                 .child(body_wrap)
                 .children(error_banner)
+                .children(status_banner)
                 .children(footer),
         )
         .into_any_element()

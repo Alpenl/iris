@@ -12,9 +12,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use iris_api::v2::{Capability, ErrorCode, HostCommand, Id, Reply, source::PlaylistEntry};
-use iris_api::{
-    ChromeStyle, CommandSpec, PluginModal, SidebarPanel, StreamVariant, UiThemeSpec, Widget,
-};
+use iris_api::{CommandSpec, PluginModal, SidebarPanel, StreamVariant, UiThemeSpec, Widget};
 use iris_core::bookmarks::LocationStore;
 use iris_core::catalog::{QueueItem, QueueOrder, SidebarMode};
 use iris_core::library::{Kind, SortBy, SortOrder};
@@ -744,10 +742,6 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
         assert!(!ui_snap.directory_open);
         assert_eq!(ui_snap.window_frame, WindowFrame::Standard);
         assert_eq!(ui_snap.dock_style, DockStyle::Standard);
-        assert_eq!(
-            ui_snap.sidebar_tabs,
-            vec![SidebarMode::Playlist, SidebarMode::Browse]
-        );
     }
 
     // 5. Two-phase shutdown coordinator enforces `VideoSurface` drop strictly BEFORE `Session::shutdown()`
@@ -755,7 +749,7 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
     let mut coord = WindowShutdownCoordinator::default();
     let run_window_shutdown = |coord: &mut WindowShutdownCoordinator,
                                app: &mut AppModel<MockAppSession>| {
-        app.shutdown_with_coordinator(
+        app.shutdown_with_coordinator_and_persist(
             coord,
             Some(WindowStateSnapshot {
                 normal_origin: Some((-1600.0, 90.0)),
@@ -763,6 +757,7 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
                 maximized: true,
                 fullscreen: false,
             }),
+            true,
             now,
             || trace.borrow_mut().push("sleep_preventer_off"),
             || trace.borrow_mut().push("media_keys_drop"),
@@ -835,7 +830,8 @@ fn shutdown_persists_fullscreen_and_respects_disabled_remember_window_size() {
 
     // Turning off `remember_window_size` prevents later shutdowns from mutating window geometry.
     assert!(app.workbench_mut().set_remember_window_size(false).changed);
-    app.shutdown_before_surface_drop(
+    app.shutdown_plugins();
+    app.persist_shutdown_state(
         Some(WindowStateSnapshot {
             normal_origin: Some((0.0, 0.0)),
             normal_size: Some((900.0, 600.0)),
@@ -858,6 +854,8 @@ fn sample_plugin_modal() -> PluginModal {
         subtitle: None,
         submit_label: Some("保存".into()),
         cancel_label: Some("取消".into()),
+        secondary_actions: Vec::new(),
+        status: None,
         timer: None,
         widgets: vec![
             Widget::Input {
@@ -867,6 +865,7 @@ fn sample_plugin_modal() -> PluginModal {
                 placeholder: String::new(),
                 secret: false,
                 action_id: None,
+                visible_when: None,
             },
             Widget::Input {
                 id: "pass".into(),
@@ -875,12 +874,14 @@ fn sample_plugin_modal() -> PluginModal {
                 placeholder: String::new(),
                 secret: true,
                 action_id: None,
+                visible_when: None,
             },
             Widget::Toggle {
                 id: "ro".into(),
                 label: "只读".into(),
                 checked: true,
                 action_id: None,
+                visible_when: None,
             },
         ],
         width: None,
@@ -1206,7 +1207,7 @@ fn package_model_plugin_zip(
         "version": "0.1.0",
         "protocol": 2,
         "abi": 2,
-        "api_version": "0.0.1",
+        "api_version": "0.0.2",
         "entry": "plugin.wasm",
         "permissions": perms,
         "commands": commands,
@@ -1273,7 +1274,6 @@ fn theme_layout_is_only_a_suggestion_with_permission_denial_and_reset_appearance
         Some(UiThemeSpec {
             name: Some("Floating Amber".into()),
             accent: Some("#E89B42".into()),
-            preferred_chrome_style: Some(ChromeStyle::Floating),
             ..Default::default()
         }),
         &noop_wat,
@@ -1285,7 +1285,6 @@ fn theme_layout_is_only_a_suggestion_with_permission_denial_and_reset_appearance
         Some(UiThemeSpec {
             name: Some("Plain Studio".into()),
             accent: Some("#4F86F7".into()),
-            preferred_chrome_style: None,
             ..Default::default()
         }),
         &noop_wat,
@@ -1295,9 +1294,8 @@ fn theme_layout_is_only_a_suggestion_with_permission_denial_and_reset_appearance
         &[Capability::UiTheme],
         &[],
         Some(UiThemeSpec {
-            name: Some("Ungranted Dual".into()),
+            name: Some("Ungranted Theme".into()),
             accent: Some("#D946EF".into()),
-            preferred_chrome_style: Some(ChromeStyle::DualRow),
             ..Default::default()
         }),
         &noop_wat,
@@ -1339,10 +1337,7 @@ fn theme_layout_is_only_a_suggestion_with_permission_denial_and_reset_appearance
         PluginThemeStatus::PermissionDenied
     );
 
-    // 2. Themes never change the window structure: a theme's layout hint is only a suggestion,
-    // and the effective frame + dock always follow the user's settings.
-    assert_eq!(app.theme_suggested_layout(), None);
-
+    // 2. Themes never change the window structure: the effective frame + dock always follow user settings.
     let wb = app
         .set_theme_id("plugin:demo.floating-theme")
         .expect("granted theme switch succeeds");
@@ -1351,24 +1346,19 @@ fn theme_layout_is_only_a_suggestion_with_permission_denial_and_reset_appearance
         app.active_plugin_theme_name().as_deref(),
         Some("Floating Amber")
     );
-    assert_eq!(
-        app.theme_suggested_layout(),
-        Some((WindowFrame::Frameless, DockStyle::Floating))
-    );
     let shell = app.effective_shell_config();
     assert_eq!(shell.frame, WindowFrame::Standard);
     assert_eq!(shell.dock_style, DockStyle::Standard);
 
-    let _ = app.set_dock_style(DockStyle::DualRow);
-    assert_eq!(app.effective_shell_config().dock_style, DockStyle::DualRow);
+    let _ = app.set_dock_style(DockStyle::Floating);
+    assert_eq!(app.effective_shell_config().dock_style, DockStyle::Floating);
     let _ = app.set_window_frame(WindowFrame::Frameless);
     assert_eq!(app.effective_shell_config().frame, WindowFrame::Frameless);
 
     app.set_theme_id("plugin:demo.plain-theme")
         .expect("plain theme switch succeeds");
-    assert_eq!(app.theme_suggested_layout(), None);
     assert_eq!(app.effective_shell_config().frame, WindowFrame::Frameless);
-    assert_eq!(app.effective_shell_config().dock_style, DockStyle::DualRow);
+    assert_eq!(app.effective_shell_config().dock_style, DockStyle::Floating);
 
     // 3. Switching to an ungranted `UiTheme` plugin fails with `Denied`, preserving previous `theme_id`!
     app.set_theme_id("plugin:demo.floating-theme")
@@ -1383,14 +1373,10 @@ fn theme_layout_is_only_a_suggestion_with_permission_denial_and_reset_appearance
         Settings::load_from(&settings_file).theme_id,
         "plugin:demo.floating-theme"
     );
-    assert_eq!(
-        app.theme_suggested_layout(),
-        Some((WindowFrame::Frameless, DockStyle::Floating))
-    );
 
     // 4. `reset_appearance` disables UiTheme plugins, clears active plugin theme immediately,
     // and resets all appearance fields cleanly.
-    let _ = app.set_dock_style(DockStyle::DualRow);
+    let _ = app.set_dock_style(DockStyle::Floating);
     let _ = app.workbench_mut().set_osd_anchor(OsdAnchor::TopLeft);
     let _ = app.workbench_mut().toggle_always_on_top();
     let _ = app.workbench_mut().step_ui_size(1);
@@ -1457,7 +1443,7 @@ fn exclusive_plugin_preset_owns_the_sidebar_until_left() {
         description: None,
         icon: None,
         layout: Some(iris_api::PresetLayoutSpec {
-            sidebar_mode: Some(iris_api::v2::SidebarTab::Plugins),
+            sidebar_mode: Some(iris_api::v2::SidebarTab::Browse),
             exclusive_sidebar: Some(on),
             ..Default::default()
         }),
@@ -1741,9 +1727,7 @@ fn play_queue_eof_auto_advances_across_orders_while_preserving_loop_file_and_sin
 
 #[test]
 fn effective_shell_config_follows_settings_and_takes_only_appearance_from_theme() {
-    use iris_api::{
-        ChromeStyle, DockMode, SidebarEntryPlacement, TitlebarMode, UiShellSpec, UiThemeSpec,
-    };
+    use iris_api::{UiShellSpec, UiThemeSpec};
     use iris_core::settings::FitWindowToVideoPreference;
 
     use crate::EffectiveShellConfig;
@@ -1760,7 +1744,7 @@ fn effective_shell_config_follows_settings_and_takes_only_appearance_from_theme(
         FitWindowToVideoPreference::Off,
     );
 
-    // 1. Defaults: titlebar docked, bottom hover dock, no drag, no fit.
+    // 1. Defaults: titlebar docked, standard dock, no fit.
     let default_cfg = EffectiveShellConfig::resolve(&std_settings, None);
     assert_eq!(default_cfg.frame, WindowFrame::Standard);
     assert_eq!(default_cfg.dock_style, DockStyle::Standard);
@@ -1768,18 +1752,18 @@ fn effective_shell_config_follows_settings_and_takes_only_appearance_from_theme(
     assert!(!default_cfg.fit_window_to_video);
 
     // 2. Frame and dock combine independently.
-    let dual = EffectiveShellConfig::resolve(
+    let frameless_std = EffectiveShellConfig::resolve(
         &settings(
             WindowFrame::Frameless,
-            DockStyle::DualRow,
+            DockStyle::Standard,
             FitWindowToVideoPreference::On,
         ),
         None,
     );
-    assert_eq!(dual.frame, WindowFrame::Frameless);
-    assert_eq!(dual.dock_style, DockStyle::DualRow);
-    assert!(dual.hide_dividers);
-    assert!(dual.fit_window_to_video);
+    assert_eq!(frameless_std.frame, WindowFrame::Frameless);
+    assert_eq!(frameless_std.dock_style, DockStyle::Standard);
+    assert!(frameless_std.hide_dividers);
+    assert!(frameless_std.fit_window_to_video);
     let floating = EffectiveShellConfig::resolve(
         &settings(
             WindowFrame::Standard,
@@ -1791,23 +1775,16 @@ fn effective_shell_config_follows_settings_and_takes_only_appearance_from_theme(
     assert_eq!(floating.frame, WindowFrame::Standard);
     assert_eq!(floating.dock_style, DockStyle::Floating);
 
-    // 3. Theme structure fields are ignored; appearance fields apply and clamp.
-    let structural_theme = UiThemeSpec {
-        preferred_chrome_style: Some(ChromeStyle::Minimal),
+    // 3. Theme appearance fields apply and clamp without changing structure.
+    let appearance_theme = UiThemeSpec {
         shell: Some(UiShellSpec {
-            titlebar: Some(TitlebarMode::Hidden),
-            dock: Some(DockMode::Hidden),
             hide_dividers: Some(true),
-            sidebar_entries: Some(SidebarEntryPlacement::Top),
-            viewport_drag_window: Some(true),
-            fit_window_to_video: Some(true),
-            sidebar_width: Some(900.0),
             floating_dock_max_width: Some(200.0), // clamps to 420
             dock_margin: Some(99.0),              // clamps to 48
         }),
         ..Default::default()
     };
-    let themed = EffectiveShellConfig::resolve(&std_settings, Some(&structural_theme));
+    let themed = EffectiveShellConfig::resolve(&std_settings, Some(&appearance_theme));
     assert_eq!(themed.frame, WindowFrame::Standard);
     assert_eq!(themed.dock_style, DockStyle::Standard);
     assert!(!themed.fit_window_to_video);
@@ -1870,13 +1847,12 @@ fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_
         "version": "0.1.0",
         "protocol": 2,
         "abi": 2,
-        "api_version": "0.0.1",
+        "api_version": "0.0.2",
         "entry": null,
         "permissions": ["ui_theme"],
         "theme": {
             "name": "B站暗粉",
-            "accent": "#FB7299",
-            "preferred_chrome_style": "floating"
+            "accent": "#FB7299"
         },
         "preset": {
             "name": "B站模式",
@@ -1884,7 +1860,8 @@ fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_
             "icon": "layers",
             "layout": {
                 "theme": "self",
-                "chrome_style": "floating",
+                "window_frame": "frameless",
+                "dock_style": "floating",
                 "directory_side": "right",
                 "directory_open": true
             },
@@ -1967,7 +1944,7 @@ fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_
     assert_eq!(app.settings().seek_step, 10.0);
 
     // Save custom preset, tweak, update, rename, duplicate, and delete cleanly.
-    let _ = app.set_dock_style(DockStyle::DualRow);
+    let _ = app.set_dock_style(DockStyle::Floating);
     let saved = app
         .save_current_as_preset(
             "我的双行影院".into(),
@@ -2073,13 +2050,13 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
             "version": "0.1.0",
             "protocol": 2,
             "abi": 2,
-            "api_version": "0.0.1",
+            "api_version": "0.0.2",
             "entry": null,
             "permissions": [],
             "preset": {
                 "name": "Sneaky",
                 "layout": {
-                    "chrome_style": "minimal",
+                    "window_frame": "frameless",
                     "always_on_top": true,
                     "window_size": [480.0, 300.0]
                 },
@@ -2125,7 +2102,7 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
             "version": "0.1.0",
             "protocol": 2,
             "abi": 2,
-            "api_version": "0.0.1",
+            "api_version": "0.0.2",
             "entry": null,
             "permissions": ["ui_theme"],
             "theme": { "name": "Temp Theme", "accent": "#FF55AA" },
@@ -2302,17 +2279,12 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
             "version": "1.0.0",
             "protocol": 2,
             "abi": 2,
-            "api_version": "0.0.1",
+            "api_version": "0.0.2",
             "entry": null,
             "permissions": ["ui_theme"],
             "theme": {
                 "name": "Base Theme",
-                "mode": "light",
-                "preferred_chrome_style": "floating",
-                "shell": {
-                    "titlebar": "overlay_hover",
-                    "dock": "floating_auto_hide"
-                }
+                "mode": "light"
             }
         }),
         "base-theme.irisplugin",
@@ -2342,10 +2314,6 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
         .set_theme_id("plugin:vendor.base-theme")
         .expect("select plugin baseline theme");
     assert!(app.active_plugin_theme().is_some());
-    assert_eq!(
-        app.theme_suggested_layout(),
-        Some((WindowFrame::Frameless, DockStyle::Floating))
-    );
 
     // Install a plugin WITHOUT `ui_theme` permission so `select_theme` rejects it with
     // `PermissionDenied`; switching to a preset referencing it and calling `select_active_theme()`
@@ -2357,7 +2325,7 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
             "version": "1.0.0",
             "protocol": 2,
             "abi": 2,
-            "api_version": "0.0.1",
+            "api_version": "0.0.2",
             "entry": null,
             "permissions": [],
             "theme": { "name": "Unauthorized Theme" }
@@ -2402,10 +2370,6 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
         resolved_spec.is_some(),
         "fallback to valid plugin baseline theme must return its UiThemeSpec"
     );
-    assert_eq!(
-        app.theme_suggested_layout(),
-        Some((WindowFrame::Frameless, DockStyle::Floating))
-    );
 
     // 4. Switching to a preset with `enable_plugins` + `open_source` targeting a disabled plugin
     //    defers cleanly into `pending_startup_open_source` instead of failing immediately.
@@ -2416,7 +2380,7 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
             "version": "1.0.0",
             "protocol": 2,
             "abi": 2,
-            "api_version": "0.0.1",
+            "api_version": "0.0.2",
             "entry": null,
             "permissions": ["media_source"],
             "preset": { "name": "Src" }
@@ -2734,7 +2698,7 @@ fn multi_window_reconcile_plugin_presets_protects_attaching_and_overflow_windows
             "id": "vendor.dyn-preset",
             "name": "Dynamic Preset Plugin",
             "version": "1.0.0",
-            "api_version": "0.0.1",
+            "api_version": "0.0.2",
             "protocol": 2,
             "abi": 2,
             "entry": null,

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use iris_core::bookmarks::{LocationStore, PinnedBookmark};
+use iris_core::bookmarks::LocationStore;
 use iris_core::catalog::LocalDirectory;
 use iris_core::media_uri::MediaUri;
 use iris_core::store::Store;
@@ -47,7 +47,7 @@ fn bookmarks_persistence_and_background_webdav_migration_sync() {
         "NAS Anime".into(),
         MediaUri::Plugin {
             plugin_id: "iris.webdav".into(),
-            source_id: "legacy-slot".into(),
+            source_id: "dav-slot".into(),
             entry_id: "/Anime".into(),
         },
         Some("/Anime".into()),
@@ -73,17 +73,15 @@ fn bookmarks_persistence_and_background_webdav_migration_sync() {
         rig.catalog.prepare_open_bookmark(&bm3),
         BookmarkAction::BrowsePlugin {
             plugin_id: "iris.webdav".into(),
-            source_id: "legacy-slot".into(),
+            source_id: "dav-slot".into(),
             folder_id: Some("/Anime".into()),
         }
     );
-    // Upgraded legacy WebDAV bookmark (`folder_id: None`, non-empty `entry_id`) must match
-    // `current_location_bookmark_id()` identically to `prepare_open_bookmark`.
     let make_plugin_view = |folder: &str| {
         crate::ActiveSource::Plugin(Box::new(crate::PluginSourceView {
             plugin_id: "iris.webdav".into(),
             plugin_name: "WebDAV".into(),
-            source_id: "legacy-slot".into(),
+            source_id: "dav-slot".into(),
             source_name: "NAS".into(),
             supports_search: false,
             auth_command_id: None,
@@ -103,63 +101,13 @@ fn bookmarks_persistence_and_background_webdav_migration_sync() {
     };
     rig.catalog.active_source = make_plugin_view("/Anime");
     assert_eq!(rig.catalog.current_location_bookmark_id(), Some("bm-3"));
-    let legacy_bm = rig.catalog.pin_bookmark(
-        "Legacy Movies".into(),
-        MediaUri::Plugin {
-            plugin_id: "iris.webdav".into(),
-            source_id: "legacy-slot".into(),
-            entry_id: "/Movies".into(),
-        },
-        None,
-    );
     rig.catalog.active_source = make_plugin_view("/Movies");
-    assert_eq!(
-        rig.catalog.current_location_bookmark_id(),
-        Some(legacy_bm.id.as_str())
-    );
-    assert!(rig.catalog.remove_bookmark(&legacy_bm.id));
     assert_eq!(rig.catalog.current_location_bookmark_id(), None);
     assert_eq!(
         rig.catalog.prepare_open_bookmark(&bm2_reused),
         BookmarkAction::OpenDirectStream {
             url: "https://live.example.com/ch2.m3u8".into(),
             title: Some("Backup Stream".into()),
-        }
-    );
-
-    // Simulate background `iris.webdav` source migration rewriting `legacy-slot` -> `dav-1` in `locations.json`.
-    let mut migrated = LocationStore::load_from(&rig.locations_file());
-    migrated.add_bookmark(PinnedBookmark {
-        id: "bm-3".into(),
-        name: "NAS Anime".into(),
-        uri: MediaUri::Plugin {
-            plugin_id: "iris.webdav".into(),
-            source_id: "dav-1".into(),
-            entry_id: "/Anime".into(),
-        },
-        folder_id: Some("/Anime".into()),
-    });
-    rig.catalog.apply_plugin_domain_changes(
-        crate::PluginDomainChanges {
-            locations_reloaded: true,
-            ..Default::default()
-        },
-        &rig.plugins,
-        None,
-        None,
-    );
-    let synced_bm3 = rig
-        .catalog
-        .bookmarks()
-        .iter()
-        .find(|b| b.id == "bm-3")
-        .expect("bm-3 preserved");
-    assert_eq!(
-        synced_bm3.uri,
-        MediaUri::Plugin {
-            plugin_id: "iris.webdav".into(),
-            source_id: "dav-1".into(),
-            entry_id: "/Anime".into(),
         }
     );
 }

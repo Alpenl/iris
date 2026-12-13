@@ -14,7 +14,9 @@ use iris_api::v2::{
 use iris_base::net::http_client::validate_stream_url;
 use iris_core::media_uri::MediaUri;
 use iris_core::store::Store;
-use iris_plugin_host::{AcceptedPage, Binding, BrowseTarget, PluginStatus, WindowSession};
+use iris_plugin_host::{
+    AcceptedPage, Binding, BrowseTarget, PluginStatus, SourceError, WindowSession,
+};
 
 use super::ports::{
     OpenUrlOutcome, PlayerProgress, PluginBatchOutcome, PluginSideEffect, SessionPort,
@@ -39,7 +41,7 @@ pub struct PluginSourceView {
     pub authenticated: bool,
     pub auth_hint: Option<String>,
     pub loading: bool,
-    pub error: Option<String>,
+    pub error: Option<SourceError>,
     /// True once at least one page loaded cleanly for this source view.
     pub has_loaded: bool,
     /// True when `error` is set and the displayed rows are preserved from the last-seen listing.
@@ -106,7 +108,7 @@ pub struct PendingResolveRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SourceErrorKind {
+pub(super) enum PendingSourceErrorTarget {
     Browse { source_id: String },
     Resolve,
 }
@@ -176,14 +178,14 @@ impl BrowseState {
         active_source: &mut ActiveSource,
         plugin_id: &str,
         req_id: Id,
-    ) -> Option<SourceErrorKind> {
+    ) -> Option<PendingSourceErrorTarget> {
         if self
             .pending_resolve
             .as_ref()
             .is_some_and(|r| r.plugin_id == plugin_id && r.req_id == req_id)
         {
             self.pending_resolve = None;
-            return Some(SourceErrorKind::Resolve);
+            return Some(PendingSourceErrorTarget::Resolve);
         }
         if self
             .pending_browse
@@ -191,7 +193,7 @@ impl BrowseState {
             .is_some_and(|b| b.plugin_id == plugin_id && b.req_id == req_id)
         {
             let pending = self.cancel_browse(active_source)?;
-            return Some(SourceErrorKind::Browse {
+            return Some(PendingSourceErrorTarget::Browse {
                 source_id: pending.source_id,
             });
         }

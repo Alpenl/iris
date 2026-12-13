@@ -218,17 +218,6 @@ impl WindowShell {
         self.apply_workbench_changes(wb, window, cx);
     }
 
-    pub(in crate::ui) fn set_window_layout_pref(
-        &mut self,
-        frame: WindowFrame,
-        style: DockStyle,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        let wb = self.app.set_window_layout(frame, style);
-        self.apply_workbench_changes(wb, window, cx);
-    }
-
     pub(in crate::ui) fn set_fit_window_to_video_pref(
         &mut self,
         pref: FitWindowToVideoPreference,
