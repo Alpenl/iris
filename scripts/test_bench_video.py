@@ -46,8 +46,11 @@ class Window:
     def sleep(self, delay):
         self.now += delay
 
+    reveal_dock = b.ui["IrisHarnessSession"].reveal_dock
+
     def query_ui_json(self):
-        return dict(renders=1, window=dict(w=1200, h=660))
+        return dict(renders=1, window=dict(w=1200, h=660),
+                    dock_visible=True, bounds=dict(dock=[0, 590, 1200, 70]))
 
     def send(self, command):
         verb, _, args = command.partition(" ")

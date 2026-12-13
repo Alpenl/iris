@@ -58,7 +58,7 @@ def remaining(start):
 
 
 def timeline(session):
-    ui["reveal_dock"](session)
+    session.reveal_dock()
     return ui["wait"](lambda: ui["interaction"](session)["timeline"],
                       lambda r: r and r["w"] > 100 and r["h"] > 0, "timeline")
 

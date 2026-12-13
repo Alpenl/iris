@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 import zipfile
 import zlib
 
@@ -1120,6 +1120,14 @@ while True:
         elif cmd == "open":
             state["media"] = arg
             state["renders"] += 1
+        elif cmd == "interaction":
+            native = state["media"].endswith(".png")
+            emit("[iris/control] interaction " + json.dumps(dict(
+                media_ready=bool(state["media"]), photo_native=native, photo_upgrading=False, privacy=False,
+            )))
+        elif cmd == "photo-path-matches":
+            matches = Path(arg).resolve() == Path(state["media"]).resolve()
+            emit("[iris/control] photo-path-matches " + str(matches).lower())
         elif cmd == "get":
             if arg == "path" and state["media"]:
                 emit(f"[iris/control] get path = {{state['media']}}")
@@ -1541,6 +1549,56 @@ class _StubHarnessSession:
 
 
 class DirectGuardUnitTests(unittest.TestCase):
+    def test_native_readiness_requires_committed_nonprivate_matching_photo(self):
+        session = object.__new__(harness.IrisHarnessSession)
+        path = Path("an image.png")
+        session.get_prop = Mock(side_effect=AssertionError("stale mpv path"))
+        state = dict(media_ready=True, photo_native=True, photo_upgrading=False, privacy=False)
+        for changed, matches, ready in [
+            ({"media_ready": False}, True, False),
+            ({"photo_upgrading": True}, True, False),
+            ({"privacy": True}, True, False),
+            ({}, False, False),
+            ({}, True, True),
+        ]:
+            with self.subTest(changed=changed, matches=matches):
+                session.send = Mock()
+                replies = iter((state | changed, matches))
+                session.wait_for = lambda prefix: (0, prefix + json.dumps(next(replies)))
+                self.assertIs(session.media_is_ready(path), ready)
+                expected = [call("interaction")]
+                if not changed:
+                    expected.append(call(f"photo-path-matches {path.resolve()}"))
+                self.assertEqual(session.send.call_args_list, expected)
+
+    def test_video_readiness_requires_matching_mpv_path_and_size(self):
+        session = object.__new__(harness.IrisHarnessSession)
+        path = Path("test.mp4")
+        session.send = Mock()
+        state = dict(media_ready=True, photo_native=False)
+        session.wait_for = lambda prefix: (0, prefix + json.dumps(state))
+        for current, width, ready in [("previous.mp4", "10", False), (str(path), None, False),
+                                      (str(path), "1920", True)]:
+            with self.subTest(current=current, width=width):
+                session.get_prop = {"path": current, "video-params/w": width}.get
+                self.assertIs(session.media_is_ready(path), ready)
+
+    def test_reveal_dock_waits_for_visibility_and_layout_together(self):
+        session = object.__new__(harness.IrisHarnessSession)
+        session.timeout = 1
+        session.move_mouse = Mock()
+        measured = {"dock": [0, 500, 960, 40]}
+        painted = dict(dock_visible=True, bounds=measured)
+        session.query_ui_json = Mock(side_effect=[
+            {"window": {"w": 960, "h": 540}},
+            dict(dock_visible=False, bounds=measured),
+            dict(dock_visible=True, bounds={"dock": None}),
+            painted,
+        ])
+        with patch.object(harness.time, "sleep"):
+            self.assertIs(session.reveal_dock(), painted)
+        self.assertEqual(session.move_mouse.call_args_list, [call(468, 530), call(480, 530)])
+
     def test_surface_diagnostic_never_echoes_the_log_or_media_path(self):
         session = object.__new__(harness.IrisHarnessSession)
         session.stderr_tail = ["opening /tmp/private.png", "video surface failed: CGLChoosePixelFormat failed secret"]

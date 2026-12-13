@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drive photo navigation, GPUI controls and real mpv scaling in a disposable profile."""
+"""Exercise photo navigation and scaling with the native renderer and mpv fallback."""
 
 import argparse
 import json
@@ -51,7 +51,7 @@ def rendered_card(s, photo):
 
 
 def photo_annotation(rating):
-    return dict(rating=rating, color="green", markers={
+    return dict(rating=rating, color="green", rejected=False, markers={
         "seed": dict(id="seed", position_ms="0", label="keep", color="orange"),
     })
 
@@ -76,33 +76,36 @@ def info_size(s, private):
 
 def check_zoom_limits(s, dock, fit):
     def zoom_at(expected):
-        wait(lambda: float(s.get_prop("video-zoom") or "nan"),
-             lambda value: abs(value - expected) < 1e-6, f"mpv video-zoom {expected}")
+        wait(lambda: interaction(s)["photo_view"][0],
+             lambda value: abs(value - expected) < 1e-6, f"photo zoom {expected}")
 
-    def click_zoom(stroke, *, wait_for_frame=False):
-        before = s.query_ui_json()["renders"]
+    def click_zoom(stroke):
         box = dock()["photo_zoom"]
-        # mpv can report the new value before GPUI updates the disabled buttons.
-        if wait_for_frame:
-            wait(s.query_ui_json, lambda ui: ui["renders"] > before, "updated zoom controls")
-            box = interaction(s)["photo_zoom"]
         # The square minus/plus buttons flank the measured percentage button.
         x = box["x"] - box["h"] if stroke == "-" else box["x"] + box["w"]
         UI["click"](s, dict(box, x=x, w=box["h"]))
 
+    def change_zoom(action, expected):
+        # Record the frame *before* the input. GPUI can paint updated buttons
+        # before the control channel even acknowledges the new zoom value.
+        before = s.query_ui_json()["renders"]
+        action()
+        zoom_at(expected)
+        wait(s.query_ui_json, lambda ui: ui["renders"] > before, "updated zoom controls")
+
     fit()
     for forward, reverse, limit in (("=", "-", 6), ("-", "=", -4)):
         step = math.copysign(0.25, limit)
-        for n in range(1, int(limit / step) + 1):
+        for n in range(1, int(limit / step)):
             key(s, forward)
             zoom_at(n * step)
-        click_zoom(forward, wait_for_frame=True)
+        change_zoom(lambda: key(s, forward), limit)
+        click_zoom(forward)
         zoom_at(limit)
         key(s, forward)
         zoom_at(limit)
-        click_zoom(reverse)
-        zoom_at(limit - step)
-        click_zoom(forward, wait_for_frame=True)
+        change_zoom(lambda: click_zoom(reverse), limit - step)
+        click_zoom(forward)
         zoom_at(limit)
         key(s, "0")
         fit()
@@ -119,10 +122,9 @@ def private_marks(binary, photo):
         seed = json.dumps({photo.as_uri(): photo_annotation(4)}).encode()
         db.write_bytes(seed)
         with UI["IrisHarnessSession"](binary, timeout=15, profile=profile) as s:
-            s.open_and_wait(photo)
+            UI["open_private_photo"](s, photo)
             reply(s, "focus-window 0")
             s.resize(960, 680)
-            wait(lambda: interaction(s)["media_ready"], bool, "private photo")
             size = info_size(s, True)
             key(s, "5")
             wait(s.query_ui_line, lambda t: "Annotations are unavailable for this photo" in t,
@@ -150,11 +152,11 @@ def anchor_error_source_px(sample):
             raise ValueError("invalid double-click coordinates")
     if min(viewport) < 1 or sample["zoom"] <= 0:
         raise ValueError("expected a zoom in from fit")
-    # GPUI uses logical window units. Each mpv surface dimension can round
+    # GPUI uses logical window units. Each surface dimension can round
     # by one physical pixel, but both axes must share the same backing scale.
     sw, sh = sample["surface"]
     if abs(sw * viewport[1] - sh * viewport[0]) > sum(viewport):
-        raise ValueError("viewport does not match mpv surface")
+        raise ValueError("viewport does not match rendered surface")
     fit = min(viewport[0] / ORIGINAL[0], viewport[1] / ORIGINAL[1])
     factor = 2 ** sample["zoom"]
     errors = []
@@ -170,7 +172,7 @@ def anchor_error_source_px(sample):
 
 
 def verify_observations(data):
-    """Recheck the raw mpv readings independently of the toolbar label."""
+    """Recheck the physical geometry independently of the toolbar label."""
     fields = {"thumbnails", "rating_navigation", "info_size", "private_info_size", "anchor_error_unit",
               "anchor_error_px", "ratings", "manual_to_next_ms", "ready_to_next_ms", "navigation", "frames",
               "preview_width", "preview_height"}
@@ -203,7 +205,7 @@ def verify_observations(data):
         raise ValueError("private photo details did not hide personal controls")
     ratings = data["ratings"]
     if (ratings != [photo_annotation(n) for n in (4, 0)]
-            or any(type(row["rating"]) is not int for row in ratings)):
+            or any(type(row["rating"]) is not int or row["rejected"] is not False for row in ratings)):
         raise ValueError("rating or clearing the photo changed its color label or markers")
     if data["menu"]["surface"] == data["resized"]["surface"]:
         raise ValueError("did not observe a resize")
@@ -232,18 +234,34 @@ def verify_observations(data):
 
 def exercise(s, folder, panorama):
     def opened(path):
-        def at_target():
-            current = s.get_prop("path")
-            return bool(current and Path(current).resolve() == path and interaction(s)["media_ready"])
-        wait(at_target, bool, "expected media")
+        wait(lambda: s.media_is_ready(path), bool, f"expected media {path.name}")
         return path.name
 
     def sample(name, size):
+        # Check the physical canvas independently of the percentage label.
+        # Native images are painted on the GPUI surface. Only the very tall
+        # panorama uses the fallback renderer and its output dimensions.
+        state = reply(s, "state")
+        rect, width = video_rect(state), window_width(state)
+        check(rect and width, "missing photo viewport")
+        if name == "panorama":
+            surface = [int(s.get_prop(f"osd-{axis}") or 0) for axis in ("width", "height")]
+        else:
+            snapshot = s.private_dir / f"surface-{name}.png"
+            check(s.snap(snapshot), "could not measure the photo surface")
+            scale = UI["ui"]["load_image_rgb"](snapshot).width / width
+            surface = [round(v * scale) for v in rect[2:]]
+
         def read():
-            width, height = (int(s.get_prop(f"osd-{axis}") or 0) for axis in ("width", "height"))
-            zoom = float(s.get_prop("video-zoom") or "nan")
-            label = interaction(s)["photo_zoom_label"]
-            return {"surface": [width, height], "zoom": zoom, "label": label}
+            view = interaction(s)
+            if name == "panorama":
+                check(view["photo_stage"] == "fallback", "expected the oversized photo fallback")
+                zoom = float(s.get_prop("video-zoom") or "nan")
+            else:
+                check(view["photo_native"] and view["photo_source_size"] == list(size),
+                      "expected the selected native photo")
+                zoom = view["photo_view"][0]
+            return {"surface": surface, "zoom": zoom, "label": view["photo_zoom_label"]}
 
         def at_scale(row):
             w, h = row["surface"]
@@ -254,14 +272,14 @@ def exercise(s, folder, panorama):
         return wait(read, at_scale, name)
 
     def dock():
-        UI["reveal_dock"](s)
+        s.reveal_dock()
         return wait(lambda: interaction(s), lambda d: d["photo_zoom"] and d["filmstrip"], "photo dock")
 
     def pan():
-        return [float(s.get_prop(f"video-pan-{axis}") or "nan") for axis in "xy"]
+        return interaction(s)["photo_view"][1:]
 
     def fit():
-        wait(lambda: [float(s.get_prop("video-zoom") or "nan"), *pan()],
+        wait(lambda: interaction(s)["photo_view"],
              lambda values: all(abs(v) < 1e-6 for v in values), "centered fit")
 
     a, b, c, d = [folder / f for f in ("01.png", "02.mp4", "03.png", "04.png")]
@@ -276,7 +294,7 @@ def exercise(s, folder, panorama):
 
     s.open_and_wait(a)
     opened(a)
-    reply(s, "focus-window 0")
+    UI["show_test_window"](s)
     s.resize(960, 680)
     dock()
     thumbs = wait(lambda: interaction(s)["photo_thumbnails"], lambda n: n >= 11, "edge thumbnails")
@@ -288,7 +306,7 @@ def exercise(s, folder, panorama):
     key(s, "left")
     rating_navigation.append(opened(a))
     frames.append(rendered_card(s, a))
-    wait(lambda: s.get_prop("video-params/w"), lambda w: w == str(ORIGINAL[0]), "original photo restored")
+    check(interaction(s)["photo_source_size"] == list(ORIGINAL), "original photo not restored")
     details = info_size(s, False)
     check_zoom_limits(s, dock, fit)
     UI["click"](s, dock()["photo_zoom"])
@@ -311,7 +329,7 @@ def exercise(s, folder, panorama):
     reply(s, f"double-click {cx} {cy}")
     full = sample("double_click", ORIGINAL)
     full.update(viewport=[w, h], click=[cx - x, cy - y],
-                pan=wait(pan, lambda values: all(0 < abs(v) < 0.5 for v in values), "two-axis mpv pan"))
+                pan=wait(pan, lambda values: all(0 < abs(v) < 0.5 for v in values), "two-axis photo pan"))
     observed["double_click"] = full
     observed["anchor_error_unit"] = "source_px"
     observed["anchor_error_px"] = anchor_error_source_px(full)
@@ -340,12 +358,12 @@ def exercise(s, folder, panorama):
     # Deliberately press Left one second into a five-second slide. The old
     # timer must not shorten the manual selection to the remaining four.
     time.sleep(1)
-    check(Path(s.get_prop("path")).resolve() == c, "slideshow already left its first photo")
+    check(s.media_is_ready(c), "slideshow already left its first photo")
     manual_at = time.monotonic()
     key(s, "left")
     opened(a)
     ready_at = time.monotonic()
-    wait(lambda: Path(s.get_prop("path") or "").name, lambda n: n != a.name and n, "next slide", timeout=9)
+    wait(lambda: s.media_is_ready(c), bool, "next slide", timeout=9)
     next_at = time.monotonic()
     observed["manual_to_next_ms"] = round((next_at - manual_at) * 1000)
     observed["ready_to_next_ms"] = round((next_at - ready_at) * 1000)
@@ -362,7 +380,8 @@ def exercise(s, folder, panorama):
                              ("panorama", panorama, PANORAMA)):
         s.open_and_wait(path)
         opened(path)
-        wait(lambda: s.get_prop("video-params/h"), lambda v: v == str(size[1]), "new photo dimensions")
+        if name == "panorama":
+            wait(lambda: s.get_prop("video-params/h"), lambda v: v == str(size[1]), "panorama dimensions")
         key(s, "space")
         observed[name] = sample(name, size)
     observed["preview_width"], observed["preview_height"] = wait(

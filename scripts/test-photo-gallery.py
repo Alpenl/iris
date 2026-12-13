@@ -137,7 +137,7 @@ def exercise(s, photos):
     def capture(name, grid):
         observations["sheets"].append(capture_sheet(s, grid, name))
 
-    reply(s, "focus-window 0")
+    UI["show_test_window"](s)
     s.resize(970, 690)
     PIPE["opened"](s, photos[0])
 
@@ -239,7 +239,7 @@ def exercise(s, photos):
     capture("home", settled(cursor=0))
     key(s, "escape")
     wait(read, lambda g: not g["open"], "gallery closed")
-    UI["reveal_dock"](s)
+    s.reveal_dock()
     wait(read, lambda g: g["filmstrip"], "filmstrip restored")
     check("filmstrip=true" in s.query_ui_line(), "gallery changed the filmstrip preference")
     return observations

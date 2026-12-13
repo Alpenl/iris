@@ -433,19 +433,19 @@ class Reports(unittest.TestCase):
         window, db = Mock(), Mock()
         state = dict(media_ready=True, photo_culling=dict(busy=False))
         window.wait_for.side_effect = lambda prefix: (0, prefix + json.dumps(state))
-        legacy = mark(2, "green")
-        rejected = dict(legacy, rejected=True)
-        for expected, saved in [(False, legacy), (True, rejected)]:
+        unflagged = mark(2, "green")
+        rejected = dict(unflagged, rejected=True)
+        for expected, saved in [(False, unflagged), (True, rejected)]:
             db.read_text.return_value = json.dumps({"a": saved})
             self.assertEqual(read(window, db, {}, "a", 2, "green", rejected=expected), (saved, None))
-        for broken in [legacy, dict(rejected, rejected=1), dict(rejected, rejected="private-data"),
+        for broken in [unflagged, dict(rejected, rejected=1), dict(rejected, rejected="private-data"),
                        dict(rejected, markers={}), dict(rejected, rating=0), dict(rejected, color=None)]:
             db.read_text.return_value = json.dumps({"a": broken})
             with self.assertRaises(AssertionError) as failure:
                 read(window, db, {}, "a", 2, "green", rejected=True)
             self.assertNotIn("private-data", str(failure.exception))
 
-    def test_photo_report_compares_toolbar_to_mpv_and_does_not_grant_plugin_credit(self):
+    def test_photo_report_checks_physical_scaling_and_does_not_grant_plugin_credit(self):
         path = self.target / "v2-contracts/photo-mode.json"
         red, green, blue, yellow = [237, 38, 40], [40, 223, 76], [34, 59, 237], [237, 214, 40]
         first = [red, green, blue, yellow]
@@ -456,7 +456,7 @@ class Reports(unittest.TestCase):
                         manual_to_next_ms=5170, ready_to_next_ms=5020,
                         frames=[first, second, first, last],
                         info_size=[328, 336], private_info_size=[328, 268],
-                        ratings=[dict(rating=n, color="green", markers={
+                        ratings=[dict(rating=n, color="green", rejected=False, markers={
                             "seed": dict(id="seed", position_ms="0", label="keep", color="orange"),
                         }) for n in (4, 0)],
                         thumbnails=13, anchor_error_px=0.25, anchor_error_unit="source_px",
@@ -470,7 +470,7 @@ class Reports(unittest.TestCase):
         ]:
             observed[name] = dict(surface=surface, zoom=zoom, label=label)
         # At 2x backing scale this click is (440, -304) source pixels from
-        # center at fit. At 1:1 mpv pan restores X exactly and misses Y by 0.25.
+        # center at fit. At 1:1 pan restores X exactly and misses Y by 0.25.
         click = observed["double_click"]
         pan_x, pan_y = -330 / 3600, 228.25 / 2400
         click.update(viewport=[450, 300], click=[280, 112], pan=[pan_x, pan_y])

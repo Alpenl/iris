@@ -1628,6 +1628,22 @@ class IrisHarnessSession:
         self.send(f"move {x:.1f} {y:.1f}")
         self.wait_for("[iris/control] move ")
 
+    def reveal_dock(self) -> dict[str, Any]:
+        """Wait for the bottom hover to produce a measured, visible control bar."""
+        # Media fit and the desktop can both change the requested window size.
+        width, height = normalize_window_size(self.query_ui_json()["window"])
+        self.move_mouse(width / 2 - 12, height - 10)
+        self.move_mouse(width / 2, height - 10)
+        deadline = time.perf_counter() + self.timeout
+        while True:
+            snap = self.query_ui_json()
+            if snap["dock_visible"] and snap["bounds"]["dock"] is not None:
+                return snap
+            if time.perf_counter() >= deadline:
+                raise TimeoutError(f"dock did not render at {width}x{height}, "
+                                   f"visible={snap['dock_visible']}, bounds={snap['bounds']['dock']}")
+            time.sleep(0.02)
+
     def resize(self, width: int, height: int, settle_s: float = 0.25) -> dict[str, Any]:
         self.send(f"resize {width} {height}")
         self.wait_for("[iris/control] resize ")
@@ -1677,17 +1693,30 @@ class IrisHarnessSession:
         _, line = self.wait_for("[iris/control] snap")
         return line.endswith("ok") and path.is_file()
 
+    def media_is_ready(self, media_path: Path) -> bool:
+        """Match the committed image or video, never a previous decoder's cached path."""
+        self.send("interaction")
+        prefix = "[iris/control] interaction "
+        state = json.loads(self.wait_for(prefix)[1][len(prefix):])
+        if not state["media_ready"]:
+            return False
+        if state["photo_native"]:
+            if state["photo_upgrading"] or state["privacy"]:
+                return False
+            self.send(f"photo-path-matches {media_path.resolve()}")
+            prefix = "[iris/control] photo-path-matches "
+            return self.wait_for(prefix)[1] == prefix + "true"
+        current = self.get_prop("path")
+        return (current is not None and normalized_media_path(current) == normalized_media_path(media_path)
+                and self.get_prop("video-params/w") is not None)
+
     def open_and_wait(self, media_path: Path, timeout: float | None = None) -> float:
         deadline = time.perf_counter() + (self.timeout if timeout is None else timeout)
         t0 = time.perf_counter()
         self.send(f"open {media_path}")
-        wanted = normalized_media_path(media_path)
         while time.perf_counter() < deadline:
-            current = self.get_prop("path")
-            if current is not None and normalized_media_path(current) == wanted:
-                vw = self.get_prop("video-params/w")
-                if vw is not None:
-                    return time.perf_counter() - t0
+            if self.media_is_ready(media_path):
+                return time.perf_counter() - t0
             time.sleep(0.05)
         raise TimeoutError(f"media failed to load within timeout: {media_path}")
 
@@ -1987,25 +2016,7 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         iris.pause_playback()
         if settle_s > 0:
             time.sleep(min(0.3, settle_s * 2.5))
-        initial_snap = iris.query_ui_json()
-        win_info = initial_snap.get("window") if isinstance(initial_snap, dict) else None
-        init_w = (
-            float(win_info["w"])
-            if isinstance(win_info, dict) and isinstance(win_info.get("w"), (int, float))
-            else 1280.0
-        )
-        init_h = (
-            float(win_info["h"])
-            if isinstance(win_info, dict) and isinstance(win_info.get("h"), (int, float))
-            else 800.0
-        )
-        cx_init = max(20.0, init_w / 2.0)
-        cy_init = max(20.0, init_h - 10.0)
-        iris.move_mouse(max(20.0, cx_init - 12.0), cy_init)
-        iris.move_mouse(cx_init, cy_init)
-        if settle_s > 0:
-            time.sleep(settle_s)
-        playback_snap = iris.query_ui_json()
+        playback_snap = iris.reveal_dock()
         playback_errors = validate_ui_snapshot(
             playback_snap,
             expect_dock_visible=True,
@@ -2031,15 +2042,8 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             # clamped baseline size and show the same chrome after toasts expire.
             iris.resize(round(baseline_w), round(baseline_h), settle_s=resize_settle_s)
             iris.wait_for_toast_clear(max_wait=4.0)
-            iris.move_mouse(baseline_w / 2 - 12, baseline_h - 10)
-            iris.move_mouse(baseline_w / 2, baseline_h - 10)
-            deadline = time.perf_counter() + args.timeout
-            while time.perf_counter() < deadline:
-                snap = iris.query_ui_json()
-                if snap["dock_visible"] and snap["bounds"]["dock"] is not None:
-                    return iris.snap(path)
-                time.sleep(0.05)
-            return False
+            iris.reveal_dock()
+            return iris.snap(path)
 
         baseline_img: ImageBuffer | None = None
         changed_img: ImageBuffer | None = None
@@ -2152,17 +2156,7 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                         cell_errors.append(f"set_window_frame {frame!r} rejected: {reply_frame}")
                     if not ok_dock:
                         cell_errors.append(f"set_dock_style {dock_style!r} rejected: {reply_dock}")
-                    # Wake bottom-hover / floating dock inside the bottom reveal zone with >2px travel.
-                    # Frame changes may fit a video to its aspect ratio, and the OS
-                    # may clamp the requested size to the visible desktop.
-                    win_w, win_h = normalize_window_size(iris.query_ui_json()["window"])
-                    cx = max(20.0, win_w / 2.0)
-                    cy_bot = max(20.0, win_h - 10.0)
-                    iris.move_mouse(max(20.0, cx - 12.0), cy_bot)
-                    iris.move_mouse(cx, cy_bot)
-                    if settle_s > 0:
-                        time.sleep(settle_s)
-                    snap = iris.query_ui_json()
+                    snap = iris.reveal_dock()
                     cell_errors.extend(
                         validate_ui_snapshot(
                             snap,
@@ -2245,12 +2239,14 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             if sidebar:
                 iris.send_key("tab")
                 time.sleep(settle_s)
-            win_w, win_h = normalize_window_size(iris.query_ui_json()["window"])
-            y = 8.0 if top else win_h - 10
-            iris.move_mouse(win_w / 2 - 12, y)
-            iris.move_mouse(win_w / 2, y)
-            time.sleep(settle_s)
-            snap = iris.query_ui_json()
+            if top:
+                win_w, _ = normalize_window_size(iris.query_ui_json()["window"])
+                iris.move_mouse(win_w / 2 - 12, 8)
+                iris.move_mouse(win_w / 2, 8)
+                time.sleep(settle_s)
+                snap = iris.query_ui_json()
+            else:
+                snap = iris.reveal_dock()
             frameless_errors.extend(validate_ui_snapshot(
                 snap,
                 expect_dock_visible=None if top else True,
@@ -2315,12 +2311,7 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         handled_reset = iris.send_key("secondary-alt-shift-r")
         if resize_settle_s > 0:
             time.sleep(resize_settle_s)
-        win_w, win_h = normalize_window_size(iris.query_ui_json()["window"])
-        iris.move_mouse(win_w / 2 - 12, win_h - 10)
-        iris.move_mouse(win_w / 2, win_h - 10)
-        if settle_s > 0:
-            time.sleep(settle_s)
-        restored_snap = iris.query_ui_json()
+        restored_snap = iris.reveal_dock()
         if not handled_reset:
             reset_errors.append("key 'secondary-alt-shift-r' (reset_appearance) was not handled")
         reset_errors.extend(
@@ -2356,20 +2347,12 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         # Stage 6: Plugin counts & hidden-panel redraw-storm check (2s idle renders delta == 0).
         iris.set_window_frame("standard", settle_s=0.0)
         iris.set_dock_style("standard", settle_s=settle_s)
-        win_w, win_h = normalize_window_size(iris.query_ui_json()["window"])
-        iris.move_mouse(win_w / 2 - 12, win_h - 10)
-        iris.move_mouse(win_w / 2, win_h - 10)
-        if settle_s > 0:
-            time.sleep(settle_s)
-        plugin_check_snap = iris.query_ui_json()
-        if plugin_check_snap.get("directory_open") is True:
+        plugin_check_snap = iris.reveal_dock()
+        if plugin_check_snap["directory_open"]:
             iris.send_key("tab")
             time.sleep(0.25)
-            iris.move_mouse(win_w / 2 - 12, win_h - 10)
-            iris.move_mouse(win_w / 2, win_h - 10)
-            if settle_s > 0:
-                time.sleep(settle_s)
-            plugin_check_snap = iris.query_ui_json()
+            plugin_check_snap = iris.reveal_dock()
+        win_w, win_h = normalize_window_size(plugin_check_snap["window"])
 
         plugin_errors = validate_ui_snapshot(
             plugin_check_snap,

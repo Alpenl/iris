@@ -56,6 +56,29 @@ def interaction(session):
     return json.loads(reply(session, "interaction"))
 
 
+def open_private_photo(session, path):
+    # A private profile deliberately refuses path queries. Start with an empty
+    # window and observe completion of its one new load instead.
+    initial = interaction(session)
+    check(initial["privacy"] and not initial["media_ready"], "expected an empty private window")
+    session.send(f"open {path}")
+    wait(lambda: interaction(session), lambda state: (
+        state["photo_generation"] > initial["photo_generation"] and state["media_ready"]
+        and state["privacy"] and state["photo_native"] and not state["photo_upgrading"]
+    ), "private photo")
+    check(reply(session, f"photo-path-matches {path}") == "false", "private path exposed")
+
+
+def show_test_window(session):
+    # An occluded macOS window can change model state without painting a new frame.
+    reply(session, "focus-window 0")
+    wait(lambda: reply(session, "window-visibility"), lambda v: v in ("visible", "shown"),
+         "visible test window")
+    if " top=true " not in session.query_ui_line():
+        key(session, "t")
+    check(" top=true " in session.query_ui_line(), "test window is not pinned")
+
+
 def read_photo_marks(session, path):
     # A Python reader can deny the atomic replacement on Windows, and can
     # itself be denied access mid-replacement. Observe the writer's completion
@@ -268,11 +291,6 @@ def check_inline_focus(session):
             "right_click_preserved_focus": True, "popover_switch": True}
 
 
-def reveal_dock(session):
-    size = session.query_ui_json()["window"]
-    session.move_mouse(size["w"] * 0.45, size["h"] - 10)
-
-
 def click(session, bounds):
     check(bounds and min(bounds["w"], bounds["h"]) > 0, f"missing hit target {bounds}")
     x = bounds["x"] + bounds["w"] / 2
@@ -338,10 +356,12 @@ def check_frameless(session):
     # A manual resize must remain free. A floating drawer must consume no video space.
     small = session.resize(480, 320)
     check(abs(small["window"]["h"] - 320) <= 1, small["window"])
-    key(session, "tab")
-    wait(lambda: reply(session, "state"), lambda r: "popup=true" in r, "bottom drawer")
-    key(session, "tab")
-    wait(lambda: reply(session, "state"), lambda r: "popup=false" in r, "dismiss bottom drawer")
+    for popup in ("true", "false"):
+        before = session.query_ui_json()["renders"]
+        key(session, "tab")
+        wait(lambda: reply(session, "state"), lambda r: f"popup={popup}" in r, f"drawer open={popup}")
+        # The popup backdrop intercepts pointer events until the next paint.
+        wait(session.query_ui_json, lambda s: s["renders"] > before, f"painted drawer open={popup}")
     session.move_mouse(200, 8)
     compact = header("overlay_hover")
     check(compact["window"] == small["window"], compact["window"])
@@ -360,8 +380,8 @@ def check_toolbar(session):
 
     def visible_dock():
         snap = session.query_ui_json()
-        if not snap["bounds"]["dock"]:
-            reveal_dock(session)
+        if not snap["dock_visible"] or not snap["bounds"]["dock"]:
+            return session.reveal_dock()
         return snap
 
     # Equal physical width, different effective layout width. The final case
@@ -373,7 +393,7 @@ def check_toolbar(session):
     ]:
         before = session.resize(width, 700)["renders"]
         key(session, f"{MOD}-{shortcut}")
-        reveal_dock(session)
+        session.reveal_dock()
         snap = wait(visible_dock, lambda s: (
             s["renders"] > before and s["ui_size"] == size
             and abs(s["window"]["w"] - width) <= 2
@@ -415,7 +435,7 @@ def hover(session, second):
             raise AssertionError(f"preview at {second}s was not painted, last observation {state}")
         bounds = state["timeline"]
         if not bounds:
-            reveal_dock(session)
+            session.reveal_dock()
             target = None
         else:
             point = (bounds["x"] + bounds["w"] * (second + 0.5) / DURATION,
@@ -763,11 +783,7 @@ def main():
         session.open_and_wait(movie)
         check(session.pause_playback(), "pause failed")
         wait(lambda: session.get_prop("pause"), lambda value: value == "yes", "initial pause")
-        # The macOS display link stops entirely when the window is occluded.
-        # Keep only the disposable player visible for frame-dependent checks.
-        reply(session, "focus-window 0")
-        key(session, "t")
-        check(" top=true " in session.query_ui_line(), "test window is not pinned")
+        show_test_window(session)
         session.resize(1200, 660)
         if args.sweep:
             report = {"timeline": sweep(session, args.sweep)}

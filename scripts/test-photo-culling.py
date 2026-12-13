@@ -16,11 +16,8 @@ MOD = UI["MOD"]
 
 
 def marks(stars, color, *, rejected=False):
-    row = {"rating": stars, "color": color,
-           "markers": {"seed": {"id": "seed", "position_ms": "0", "label": "keep", "color": "orange"}}}
-    if rejected:
-        row["rejected"] = True
-    return row
+    return {"rating": stars, "color": color, "rejected": rejected,
+            "markers": {"seed": {"id": "seed", "position_ms": "0", "label": "keep", "color": "orange"}}}
 
 
 def mark_summary(records, expected, target):
@@ -36,7 +33,7 @@ def mark_summary(records, expected, target):
         if color not in (None, "red", "orange", "yellow", "green", "blue", "purple", "gray"):
             color = "invalid"
         same_markers = row.get("markers") == expected[target]["markers"]
-        rejected = row.get("rejected", False)
+        rejected = row.get("rejected")
         if type(rejected) is not bool:
             rejected = "invalid"
         details = (f"rating={rating}, color={color}, markers_match={same_markers}, "
@@ -65,7 +62,7 @@ def read_saved_mark(s, db, seed, target, stars, color, *, rejected=False, after_
 
     records = UI["read_photo_marks"](s, db)
     expected = {**seed, target: marks(stars, color, rejected=rejected)}
-    if records != expected or any(type(row["rating"]) is not int or type(row.get("rejected", False)) is not bool
+    if records != expected or any(type(row["rating"]) is not int or type(row.get("rejected")) is not bool
                                   for row in records.values()):
         step = after_click[0] if after_click else "annotation check"
         raise AssertionError(f"{step}: expected {stars} stars, {color}, rejected={bool(rejected)} "
@@ -109,10 +106,8 @@ def press(s, name):
 
 
 def at(s, path):
-    def current():
-        media = s.get_prop("path")
-        return Path(media).resolve() if media and ready(s) else None
-    return wait(current, lambda p: p == path, f"ready photo {path.name}").name
+    wait(lambda: s.media_is_ready(path) and ready(s), bool, f"ready photo {path.name}")
+    return path.name
 
 
 def exercise(s, photos, db, seed):
@@ -128,7 +123,7 @@ def exercise(s, photos, db, seed):
         return ui
 
     def saved(stars, color, *, record_rating=False, record_label=False, rejected=None, after_click=None):
-        row, count = read_saved_mark(s, db, seed, a.as_uri(), stars, color, rejected=rejected, after_click=after_click)
+        row, count = read_saved_mark(s, db, seed, a.as_uri(), stars, color, rejected=bool(rejected), after_click=after_click)
         if count is not None:
             counts.append(count)
         if record_rating:
@@ -136,7 +131,7 @@ def exercise(s, photos, db, seed):
         if record_label:
             labels.append(row["color"])
         if rejected is not None:
-            rejections.append(row.get("rejected", False))
+            rejections.append(row.get("rejected"))
 
     s.open_and_wait(a)
     reply(s, "focus-window 0")
@@ -283,9 +278,8 @@ def private_controls(binary, photo, seed):
         db = root / "annotations.json"
         db.write_bytes(original)
         with UI["IrisHarnessSession"](binary, timeout=15, profile=profile) as s:
-            s.open_and_wait(photo)
+            UI["open_private_photo"](s, photo)
             reply(s, "focus-window 0")
-            wait(lambda: interaction(s), lambda row: row["privacy"] and row["media_ready"], "private photo")
             key(s, "i")
             wait(s.query_ui_json, lambda view: view["bounds"]["info"], "private details")
             for stroke in (f"{MOD}-z", f"{MOD}-shift-z", "shift-x", "5"):

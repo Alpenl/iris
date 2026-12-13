@@ -107,7 +107,7 @@ def failed(s, index, previous):
 def long_image(s, path):
     initial = PIPE["opened"](s, path, native=None)
     check(not initial["photo_fit_width"], "long images must not implicitly change the fit mode")
-    UI["reveal_dock"](s)
+    s.reveal_dock()
     click(s, wait(lambda: interaction(s), lambda r: r["photo_zoom"], "zoom button")["photo_zoom"])
     row = wait(lambda: interaction(s), lambda r: r["photo_width_index"] is not None, "width option")
     for stroke in ["home"] + ["down"] * row["photo_width_index"] + ["enter"]:
