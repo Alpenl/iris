@@ -6,9 +6,11 @@ All notable changes to Iris are documented in this file.
 
 ---
 
-## [v0.0.40] — 2026-12-13
+## [v0.0.41] — 2026-12-13
 
-**Iris now requires plugin API `0.0.2`.** Third-party plugins and themes built for `0.0.1` need an update before Iris can load them. WebDAV and Guides ship with this release and already use the new API. Plugin authors can follow the [migration guide](https://github.com/Alpenl/iris/blob/v0.0.40/docs/PLUGIN_API_0_0_1_MIGRATION.md).
+**Iris now requires plugin API `0.0.2`.** Third-party plugins and themes built for `0.0.1` need an update before Iris can load them. WebDAV and Guides ship with this release and already use the new API. Plugin authors can follow the [migration guide](https://github.com/Alpenl/iris/blob/v0.0.41/docs/PLUGIN_API_0_0_1_MIGRATION.md).
+
+You can update directly from v0.0.39. The v0.0.40 build stopped before publication because the macOS signing tool could not find the temporary keychain.
 
 ### Photos and playback
 
@@ -26,6 +28,12 @@ All notable changes to Iris are documented in this file.
 - The two-row control bar has been retired. If Iris cannot read a preset, it keeps the original file, loads the readable presets and blocks incomplete exports. You can still restore settings separately.
 - Importing a full settings backup as a shortcut file leaves your shortcuts intact.
 - Iris checks the staged app again before installing an update. On macOS, the first update to a persistent self-signed certificate may prompt for Keychain access. Later updates signed with the same certificate can usually reuse that permission.
+
+---
+
+## [v0.0.40] — 2026-12-13 (unpublished)
+
+The macOS signing step failed before publication. All changes are included in v0.0.41.
 
 ---
 

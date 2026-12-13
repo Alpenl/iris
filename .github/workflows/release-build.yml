@@ -8,7 +8,7 @@ on:
       version:
         description: Authorized workspace version (0.0.x)
         required: true
-        default: '0.0.40'
+        default: '0.0.41'
       mode:
         description: Local skips Apple notarization and Windows signing. Release requires official signing credentials.
         type: choice
