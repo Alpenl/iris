@@ -28,6 +28,10 @@ sys.path.insert(0, str(RELEASE_DIR))
 import package  # noqa: E402
 from release_notes import changes_for_version  # noqa: E402
 
+_payload_spec = spec_from_file_location("verify_payload", RELEASE_DIR / "verify_payload.py")
+verify_payload = module_from_spec(_payload_spec)
+_payload_spec.loader.exec_module(verify_payload)
+
 _verify_spec = spec_from_file_location("verify_media", RELEASE_DIR / "verify-media.py")
 verify_media = module_from_spec(_verify_spec)
 _verify_spec.loader.exec_module(verify_media)
@@ -509,6 +513,52 @@ class PluginRuntimeTests(unittest.TestCase):
             with patch.object(package, "run", return_value=rogue_plist):
                 with self.assertRaisesRegex(RuntimeError, "entitlements"):
                     package.sign_payload(root, root / "iris", frameworks, root, {}, "macos-arm64", "local", "0.0.1", False, root)
+
+
+class MacContinuityTests(unittest.TestCase):
+    def test_credentials_are_rejected_before_preparation_or_other_signing_modes(self):
+        base = ["package.py", "--sdk", "sdk", "--output", "out", "--version", "0.0.1"]
+        for platform, mode, phase in (
+            ("darwin", "local", ["--prepare-only"]),
+            ("darwin", "local", ["--resume", "--finalize-unsigned"]),
+            ("darwin", "local", ["--package-only"]),
+            ("darwin", "release", ["--resume", "--package-only"]),
+            ("win32", "local", ["--resume", "--package-only"]),
+            ("linux", "local", ["--resume", "--package-only"]),
+        ):
+            with (self.subTest(platform=platform, mode=mode, phase=phase),
+                  patch.dict(os.environ, {"IRIS_MAC_CONTINUITY_PASSWORD": "fixture"}, clear=True),
+                  patch.object(sys, "platform", platform),
+                  patch.object(sys, "argv", [*base, "--mode", mode, *phase]),
+                  patch.object(package.subprocess, "run") as run,
+                  patch.object(package.macos_identity, "take_identity",
+                               wraps=package.macos_identity.take_identity) as take):
+                with self.assertRaises(RuntimeError):
+                    package.main()
+                take.assert_called_once_with(allowed=False)
+                self.assertFalse(set(os.environ).intersection(package.macos_identity.ENV_NAMES))
+                run.assert_not_called()
+
+    def test_dmg_pin_is_checked_after_zip_comparison_and_failure_detaches(self):
+        pin = "ab" * 32
+        steps = []
+        with (patch.dict(os.environ, {"IRIS_MAC_CONTINUITY_SHA256": pin.upper()}, clear=True),
+              patch.object(verify_payload.subprocess, "run",
+                           side_effect=lambda cmd, **kw: steps.append(cmd)) as run,
+              patch.object(Path, "is_mount", return_value=True),
+              patch.object(verify_payload, "verify_installed",
+                           side_effect=lambda *a, **kw: steps.append(["zip", "compare"])),
+              patch.object(verify_payload.macos_identity, "verify_identity",
+                           side_effect=RuntimeError("wrong certificate")) as verify):
+            with self.assertRaisesRegex(RuntimeError, "wrong certificate"):
+                verify_payload.verify_dmg(Path("image.dmg"), Path("portable.zip"))
+            self.assertEqual([cmd[1] for cmd in steps], ["verify", "attach", "compare", "detach"])
+            verify.assert_called_once_with(steps[-1][-1] / "Iris.app", pin)
+            run.reset_mock()
+            for invalid in ({"IRIS_MAC_CONTINUITY_SHA256": "abc"}, {"IRIS_MAC_CONTINUITY_PASSWORD": "fixture"}):
+                with patch.dict(os.environ, invalid), self.assertRaises(RuntimeError):
+                    verify_payload.verify_dmg(Path("image.dmg"), Path("portable.zip"))
+                run.assert_not_called()
 
 
 class WindowsSigningTests(unittest.TestCase):
@@ -3401,6 +3451,123 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             (no_notices / "package-checkpoint.json").write_text(json.dumps(cp3), encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "completed Rust notices"):
                 package.reuse_rust(no_notices, {"identity": {"application": dict(app_hashes)}}, notices, archive_dir)
+
+    def test_local_macos_identity_signs_after_preparation_and_pins_resumed_payload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory).resolve()
+            root = tmp / "repo"
+            root.mkdir()
+            lock_path, lock = self._make_fake_workspace(root)
+            sdk = self._make_fake_sdk(tmp / "sdk", lock)
+            (root / "Resources/AppIcon.icns").write_bytes(b"icon")
+            entitlements = (package.ROOT / "Resources/Iris.entitlements").read_text(encoding="utf-8")
+            (root / "Resources/Iris.entitlements").write_text(entitlements, encoding="utf-8")
+            dist = tmp / "dist"
+            app = dist / "stage/Iris.app"
+            pin = "ab" * 32
+            credentials = {"IRIS_MAC_CONTINUITY_P12_BASE64": "YWJj",
+                           "IRIS_MAC_CONTINUITY_PASSWORD": "test-password",
+                           "IRIS_MAC_CONTINUITY_SHA256": pin.upper()}
+            with patch.dict(os.environ, credentials, clear=True):
+                identity_type = type(package.macos_identity.take_identity(allowed=True))
+            keychain = tmp / "fixture.keychain-db"
+            sha1 = "1" * 40
+            events, signed = [], []
+
+            @contextlib.contextmanager
+            def signer(identity):
+                events.append("open")
+                try:
+                    yield sha1, keychain
+                finally:
+                    events.append("closed")
+
+            def dependencies(executable, prefix, manifest, frameworks, arch):
+                for name in ("a.dylib", "b.dylib"):
+                    (frameworks / name).write_bytes(b"library")
+                return {}
+
+            def run(args, cwd=None, env=None):
+                self.assertFalse(set(os.environ).intersection(package.macos_identity.ENV_NAMES))
+                if args[:2] == ["cargo", "build"]:
+                    target = args[args.index("--target") + 1]
+                    binary = Path(env["CARGO_TARGET_DIR"]) / target / "release/iris"
+                    binary.parent.mkdir(parents=True)
+                    binary.write_bytes(b"host")
+                elif args[:2] == ["codesign", "--force"]:
+                    signed.append(args)
+                elif args[:3] == ["codesign", "--display", "--entitlements"]:
+                    return entitlements
+                elif args[0] in ("ditto", "hdiutil"):
+                    args[-1].write_bytes(b"distribution")
+                return ""
+
+            def invoke(output, *phase, material=None):
+                argv = ["package.py", "--sdk", str(sdk), "--output", str(output), "--version", "0.0.14",
+                        "--mode", "local", *phase]
+                with patch.dict(os.environ, material or {}, clear=True), patch.object(sys, "argv", argv):
+                    package.main()
+
+            with (patch.object(package, "ROOT", root), patch.object(package._media, "LOCK", lock_path),
+                  patch.object(sys, "platform", "darwin"), patch.object(package, "run", side_effect=run),
+                  patch.object(package.subprocess, "run", side_effect=self._fake_cargo_subprocess),
+                  patch.object(package, "verify_official_plugins"), patch.object(package, "mac_dependencies", dependencies),
+                  patch.object(identity_type, "signer", signer),
+                  patch.object(package.macos_identity, "verify_identity",
+                               side_effect=lambda *a: events.append("verify")) as verify,
+                  patch.object(package, "check_plugin_runtime", side_effect=lambda *a: events.append("smoke"))):
+                invoke(dist, "--prepare-only")
+                phase = ("--resume", "--package-only")
+                fallback = tmp / "fallback"
+                shutil.copytree(dist, fallback)
+                invoke(fallback, *phase)
+                self.assertEqual(events, ["smoke"])
+                self.assertEqual([cmd[2:4] for cmd in signed], [["--sign", "-"]] * 3)
+                with self.assertRaisesRegex(RuntimeError, "signing identity changed"):
+                    invoke(fallback, *phase, material=credentials)
+
+                events.clear()
+                signed.clear()
+                with (patch.object(package, "run", side_effect=RuntimeError("signing failed")),
+                      self.assertRaisesRegex(RuntimeError, "signing failed")):
+                    invoke(dist, *phase, material=credentials)
+                self.assertEqual(events, ["open", "closed"])
+                events.clear()
+                invoke(dist, *phase, material=credentials)
+                self.assertEqual(events, ["open", "closed", "verify", "smoke"])
+                verify.assert_called_once_with(app, pin)
+                self.assertEqual([cmd[-1].name for cmd in signed], ["a.dylib", "b.dylib", "Iris.app"])
+                for cmd in signed:
+                    self.assertEqual(cmd[2:7], ["--keychain", keychain, "--timestamp=none", "-s", sha1])
+                checkpoint = dist / "package-checkpoint.json"
+                state = json.loads(checkpoint.read_text(encoding="utf-8"))
+                manifests = [app / "Contents/Resources/compliance/package-manifest.json",
+                             *dist.glob("*.build-manifest.json")]
+                self.assertEqual(len(manifests), 3)
+                for path in [checkpoint, *manifests]:
+                    raw = path.read_text(encoding="utf-8")
+                    self.assertNotIn("test-password", raw)
+                    self.assertNotIn("YWJj", raw)
+                    record = state["manifest"] if path == checkpoint else json.loads(raw)
+                    self.assertEqual(record["signing"], "self-signed-keychain-continuity")
+                    self.assertEqual(record["signing_certificate_sha256"], pin)
+                    self.assertEqual(record["notarization"], "not-requested")
+
+                events.clear()
+                invoke(dist, *phase, material=credentials)
+                self.assertEqual(events, ["verify", "smoke"])
+                events.clear()
+                for changed in (None, {**credentials, "IRIS_MAC_CONTINUITY_SHA256": "cd" * 32}):
+                    with self.assertRaisesRegex(RuntimeError, "signing identity changed"):
+                        invoke(dist, *phase, material=changed)
+                with (patch.object(package.macos_identity, "verify_identity", side_effect=RuntimeError("bad signature")),
+                      self.assertRaisesRegex(RuntimeError, "bad signature")):
+                    invoke(dist, *phase, material=credentials)
+                state["manifest"]["version"] = "0.0.13"
+                package.save_checkpoint(checkpoint, state)
+                with self.assertRaisesRegex(RuntimeError, "manifest differs"):
+                    invoke(dist, *phase, material=credentials)
+                self.assertFalse(events)
 
     def test_defer_media_verify_and_verify_media_only_fail_closed_lifecycle(self):
         with tempfile.TemporaryDirectory() as directory:

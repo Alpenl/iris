@@ -12,7 +12,7 @@ cargo deny --locked check         # RustSec、许可证、依赖选型和来源�
 
 libmpv 可通过 `MPV_LIB_DIR` 指定。Windows x64 MSVC 默认查找工作区 `target/deps/mpv/mpv.lib`。验证自建 SDK 时，把 `prefix/lib` 设为 `MPV_LIB_DIR`，并将 `prefix/bin` 加入 `PATH`。
 
-发行工作流在编译作业运行 `package.py --prepare-only`。签名作业在独立 runner 接收产物，导入签名凭据后运行 `package.py --resume --package-only`。用同一输出目录和参数可继续已完成准备的打包任务。默认将许可和对应源码作为发行附件；本地流程可通过 `--mode local` 运行。
+发行工作流在编译作业运行 `package.py --prepare-only`。独立打包 runner 先运行 `--resume --finalize-unsigned`，完成校验后才向 `--resume --package-only` 提供适用的签名凭据。用同一输出目录和参数可继续已完成准备的打包任务。默认将许可和对应源码作为发行附件。本地流程可通过 `--mode local` 运行。
 
 更新 Rust 依赖时，`Release recipe policy` 在 `cargo deny` 之后调用打包流程的 `rust_notices`，逐个核对锁定依赖的许可文件。打标签前确认该检查通过。`alloc-stdlib 0.2.4` 的发布包缺少仓库根目录的许可证，打包时从同仓库的 `alloc-no-stdlib 2.0.4` 读取原文并核对固定摘要。缺失、内容变化或未经核对的新版本都不能沿用这份补充文件。
 
@@ -101,6 +101,7 @@ python3 -B scripts/release/verify_upgrade.py replay --repo Alpenl/iris \
 - Windows Checks 复用插件测试生成的 `target/debug/iris.exe`，用打包脚本递归检查普通和延迟加载的 DLL。仅调试主程序允许动态导入 `VCRUNTIME140.dll`，此例外不适用于媒体 DLL 和静态链接 CRT 的发行包。新增系统库时对照实际导入的 Windows API 核实来源，媒体 DLL 必须匹配锁定的 SDK 摘要。正式打包会对 release 可执行文件再检查一次。
 - 打包作业分别挂载只读 DMG、在干净的 Windows runner 静默安装并卸载。要求实际安装目录与对应 ZIP 相符，Windows 只排除安装器生成的 `unins000.exe` 和 `unins000.dat`。核对源码附件摘要、媒体锁及 Iris 源码内容。
 - 选择 `mode=local`、`publish_release=false` 时，工作流回放最近两个签名发行版。候选包只执行本机打包检查，不签署新的更新清单。正式发布会把旧客户端校验放在签署候选清单之后、发布之前。旧版本或基础包不可用时停止。
+- macOS 的 `local` 试跑不接收固定签名凭据。发布时若配置[钥匙串连续性签名](MACOS-SIGNING.md)，`verify_payload.py` 只接收公开的证书指纹，在只读 DMG 中复核应用签名、叶证书和指定要求。发布前还要核对两种架构的 DMG 和 ZIP 构建清单，签名方式或指纹不一致即停止。
 - 重试发布时已存在的附件必须与本次暂存结果一致。草稿绑定整套附件摘要，公开版本必须已有可验证的清单和签名，才能补传有证据的缺项。内容冲突时保留原件，禁止以同一版本替换不同内容。
 
 ## 测试素材

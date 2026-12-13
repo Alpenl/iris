@@ -3,13 +3,18 @@
 
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import macos_identity
 
 
 def sha256(path: Path) -> str:
@@ -77,6 +82,12 @@ def verify_installed(archive: Path, folder: Path, *, windows: bool) -> None:
 
 
 def verify_dmg(dmg: Path, archive: Path) -> None:
+    pin = "IRIS_MAC_CONTINUITY_SHA256"
+    if any(os.environ.get(name) for name in macos_identity.ENV_NAMES if name != pin):
+        raise RuntimeError("Disk image verification must not receive signing credentials")
+    expected = os.environ.get(pin, "")
+    if expected and not re.fullmatch(r"[0-9a-fA-F]{64}", expected):
+        raise RuntimeError("Expected the macOS signing certificate SHA-256 fingerprint")
     subprocess.run(["hdiutil", "verify", dmg], check=True)
     # Never recursively delete a mountpoint, including if detach itself fails.
     mount = Path(tempfile.mkdtemp(prefix="iris-verify-dmg-"))
@@ -85,7 +96,10 @@ def verify_dmg(dmg: Path, archive: Path) -> None:
                         "-mountpoint", mount, dmg], check=True)
         app = mount / "Iris.app"
         verify_installed(archive, app, windows=False)
-        subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
+        if expected:
+            macos_identity.verify_identity(app, expected.lower())
+        else:
+            subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
     finally:
         if mount.is_mount():
             subprocess.run(["hdiutil", "detach", mount], check=True)

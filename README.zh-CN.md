@@ -32,7 +32,9 @@ Iris 可以播放视频和音频，也可以看照片。[libmpv](https://mpv.io)
 | macOS Intel | `Iris-<版本>-macos-x86_64.dmg` |
 | Windows x86_64 | `Iris-<版本>-windows-x86_64-setup.exe`，或者免安装的 `.zip` |
 
-安装包还没有签名和公证，第一次打开会被系统拦截，处理方法见[安装 Iris](https://iris-plugins.github.io/iris-website/guide/install/#首次打开)。之后 Iris 会自己更新。暂不支持 Linux。
+第一次打开时系统可能会提示风险，处理方法见[安装 Iris](https://iris-plugins.github.io/iris-website/guide/install/#首次打开)。之后 Iris 可以自动更新。暂不支持 Linux。
+
+macOS 版的签名方式见发行说明。首次升级到使用固定自签证书的版本时，钥匙串可能再次请求授权。确认请求来自可信的 Iris 后，可选择**始终允许**。后续使用同一证书签名的更新通常可沿用授权。这些自签版本未经 Apple 公证。
 
 ## 界面
 

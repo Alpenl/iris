@@ -145,7 +145,7 @@
 | 8.8 | `MediaId` 用“文件大小 + 头尾各 64 KB 哈希”做主键，“不到 0.1 ms” | 只在 SSD 且已缓存时成立；改 EXIF 或旋转照片 ID 就变。改为路径主键（3.4）。|
 | 8.9 | 内核里定义 `MediaBackend` trait | 抽象层级不对：以后图片不走 mpv 时，要换的是底层画面层，不是内核里的后端接口。不写假想接口。|
 | 8.10 | 一个窗口对应一个会话 | 应挂在视口上（3.1）。|
-| 8.11 | 打包用 `codesign --deep -s -` | 只是本机自签名，过不了 Gatekeeper，Apple 也不推荐 `--deep`。分发要 Developer ID 签名、开 hardened runtime、逐个签 dylib、公证。|
+| 8.11 | 打包用 `codesign --deep -s -` | 这种临时签名无法稳定沿用钥匙串授权。先逐个签 dylib，再签应用。固定自签证书只用于维持身份，Apple 认可的分发仍需 Developer ID、hardened runtime 和公证。|
 | 8.12 | “Windows 方案有 90% 以上把握” | 是估出来的数字。缩放不同步只能上机验证（ARCHITECTURE.md 第 4 节）。|
 | 8.13 | 放弃 Intel Mac、最低 Win10 1903、商业模式走 Open-Core | 未拍板，列入待决。|
 | 8.14 | 长期照片主视图用系统解码后当 GPUI 纹理上屏 | GPUI 图片元素是 8 位 sRGB、无色彩管理。主视图应改用原生图层（6.6）；GPUI 图片元素仅可用于低成本缩略图底条预览。|
@@ -164,7 +164,7 @@
 - **双平台新功能实机走查**：Windows 11 双屏实体机曾于 2026-11-23 完成历史 72 项测试、原生 D3D11（含连续 3 次设备丢失重置自愈并恢复 `d3d11va` 硬解与看图状态）/跨屏 ICC/WIC 缩略图/窗口控制与 `WM_CLOSE` 落盘/单实例转发及 `iris.webdav` 实测核销（见 `TESTING.md`）；A1 + B2 及 #141 / #142 的初版无边框布局（现行行为见 1.8）以及 macOS 触控板双指捏合、系统媒体键仍待在实体 Mac / Windows 设备上人工点验。
 - **最低系统版本**：打包脚本当前以 macOS 11 为构建目标；实际支持下限仍需对应系统验证。
 - **商业模式**：是否走 Open-Core，仍未决定。
-- **正式分发签名**：`scripts/release/package.py` 与发行工作流已实现未签名本地包（`--mode local`）及正式签名发布模式（`--mode release`：macOS Developer ID 逐项签名与 `notarytool` 公证装订、Windows Authenticode 签名）；实际产出已签名发行包需提供对应发行证书凭据。
+- **正式分发签名**（`--mode release`）需要正式凭据，macOS 使用 Developer ID 和 `notarytool` 公证装订，Windows 使用 Authenticode。`--mode local` 下 Windows 不签名，macOS 默认临时签名。通过门禁的 macOS 发布可选用[固定自签证书](MACOS-SIGNING.md)保持跨版本钥匙串身份，不改变 Apple 信任或公证状态。更新清单继续使用独立的 Ed25519 签名。
 - **跨显示器**：窗口移到另一块屏幕时刷新率和任意多屏 ICC 组合尚未完整验证。
 - **控制协议边界**：仅 debug 或显式 `devtools` 构建启用，限定同用户；普通 release 不监听。
 - **未复现的问题**：早期一次全新启动后先开图片黑屏的历史记录，此后未能复现。

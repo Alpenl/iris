@@ -32,7 +32,9 @@ Iris plays video and audio and shows photos on macOS and Windows. [libmpv](https
 | macOS, Intel | `Iris-<version>-macos-x86_64.dmg` |
 | Windows, x86_64 | `Iris-<version>-windows-x86_64-setup.exe`, or the `.zip` to run without installing |
 
-The packages aren't signed or notarized yet, so the system blocks the first launch. [Install Iris](https://iris-plugins.github.io/iris-website/en/guide/install/#first-launch) shows how to open it. After that Iris updates itself. Linux isn't supported.
+Your system may warn you on first launch. See [Install Iris](https://iris-plugins.github.io/iris-website/en/guide/install/#first-launch) for help. Iris can then update itself. Linux isn't supported.
+
+On macOS, check the release notes for the signing method. When you first switch to a build with a persistent self-signed certificate, Keychain may ask for access again. Choose **Always Allow** only if you trust the copy of Iris making the request. Updates signed with the same certificate can usually reuse that permission. Apple does not notarize these self-signed builds.
 
 ## What it looks like
 

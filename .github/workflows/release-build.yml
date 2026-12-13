@@ -10,7 +10,7 @@ on:
         required: true
         default: '0.0.39'
       mode:
-        description: Local is unsigned; release requires signing and macOS notarization secrets
+        description: Local skips Apple notarization and Windows signing. Release requires official signing credentials.
         type: choice
         options: [local, release]
         default: local
@@ -353,7 +353,10 @@ jobs:
       runner: macos-15
       version: ${{ needs.resolve.outputs.version }}
       mode: ${{ needs.resolve.outputs.mode }}
+      mac_continuity_sha256: ${{ needs.resolve.outputs.publish == 'true' && needs.resolve.outputs.mode == 'local' && vars.IRIS_MAC_CONTINUITY_SHA256 || '' }}
     secrets:
+      IRIS_MAC_CONTINUITY_P12_BASE64: ${{ needs.resolve.outputs.publish == 'true' && needs.resolve.outputs.mode == 'local' && secrets.IRIS_MAC_CONTINUITY_P12_BASE64 || '' }}
+      IRIS_MAC_CONTINUITY_PASSWORD: ${{ needs.resolve.outputs.publish == 'true' && needs.resolve.outputs.mode == 'local' && secrets.IRIS_MAC_CONTINUITY_PASSWORD || '' }}
       IRIS_MAC_P12_BASE64: ${{ secrets.IRIS_MAC_P12_BASE64 }}
       IRIS_MAC_P12_PASSWORD: ${{ secrets.IRIS_MAC_P12_PASSWORD }}
       IRIS_MAC_KEYCHAIN_PASSWORD: ${{ secrets.IRIS_MAC_KEYCHAIN_PASSWORD }}
@@ -369,7 +372,10 @@ jobs:
       runner: macos-15-intel
       version: ${{ needs.resolve.outputs.version }}
       mode: ${{ needs.resolve.outputs.mode }}
+      mac_continuity_sha256: ${{ needs.resolve.outputs.publish == 'true' && needs.resolve.outputs.mode == 'local' && vars.IRIS_MAC_CONTINUITY_SHA256 || '' }}
     secrets:
+      IRIS_MAC_CONTINUITY_P12_BASE64: ${{ needs.resolve.outputs.publish == 'true' && needs.resolve.outputs.mode == 'local' && secrets.IRIS_MAC_CONTINUITY_P12_BASE64 || '' }}
+      IRIS_MAC_CONTINUITY_PASSWORD: ${{ needs.resolve.outputs.publish == 'true' && needs.resolve.outputs.mode == 'local' && secrets.IRIS_MAC_CONTINUITY_PASSWORD || '' }}
       IRIS_MAC_P12_BASE64: ${{ secrets.IRIS_MAC_P12_BASE64 }}
       IRIS_MAC_P12_PASSWORD: ${{ secrets.IRIS_MAC_P12_PASSWORD }}
       IRIS_MAC_KEYCHAIN_PASSWORD: ${{ secrets.IRIS_MAC_KEYCHAIN_PASSWORD }}
@@ -431,6 +437,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IRIS_MAC_CONTINUITY_SHA256: ${{ needs.resolve.outputs.mode == 'local' && vars.IRIS_MAC_CONTINUITY_SHA256 || '' }}
         run: |
           set -euo pipefail
           ASSETS="$RUNNER_TEMP/release-assets"
@@ -511,7 +518,7 @@ jobs:
             if [[ "$IRIS_MODE" == "local" ]]; then
               echo ""
               echo "> [!NOTE]"
-              echo "> 当前发行包为无付费代码签名构建（macOS 采用 Ad-hoc 签名）。macOS 首次拖入 \`/Applications\` 打开若提示未验证开发者，请执行：\`xattr -cr /Applications/Iris.app\`（后续应用内自动更新会自动清除隔离属性，无需再次执行）。"
+              python3 -B scripts/release/release_notes.py "$IRIS_VERSION" --macos-local-note "$RUNNER_TEMP/release-downloads"
             fi
           } > "$NOTES"
           DELTAS_META="$RUNNER_TEMP/deltas-meta.json"
