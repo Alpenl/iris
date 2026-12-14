@@ -17,8 +17,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     io::{ErrorKind, Read},
-    path::PathBuf,
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -39,28 +42,92 @@ struct Record {
 pub(crate) struct Storage {
     owner: String,
     path: PathBuf,
+    staged_path: PathBuf,
+    staged_mode: AtomicBool,
     vault: CredentialVault,
     ledger: Ledger,
     serial: Arc<serial::Serial>,
 }
 impl Storage {
+    #[cfg(test)]
     pub(crate) fn new(
         root: PathBuf,
         installation: String,
         vault: CredentialVault,
         ledger: Ledger,
     ) -> Result<Self, ErrorCode> {
+        Self::new_with_staging(root, installation, vault, ledger, false)
+    }
+
+    pub(crate) fn new_with_staging(
+        root: PathBuf,
+        installation: String,
+        vault: CredentialVault,
+        ledger: Ledger,
+        staged: bool,
+    ) -> Result<Self, ErrorCode> {
         if !valid_identity(&installation) {
             return Err(ErrorCode::InvalidArgument);
         }
+        let staged_path = root.join(format!("{installation}.staged.json"));
+        if staged {
+            let _ = std::fs::remove_file(&staged_path);
+        }
         Ok(Self {
             path: root.join(format!("{installation}.json")),
+            staged_path,
+            staged_mode: AtomicBool::new(staged),
             owner: installation,
             vault,
             ledger,
             serial: Arc::new(serial::Serial::default()),
         })
     }
+
+    /// Atomically commits any staged candidate init writes (`<inst_id>.staged.json`)
+    /// into the confirmed state file (`<inst_id>.json`) and exits staging mode.
+    pub(crate) fn commit_staged(&self) -> Result<(), ErrorCode> {
+        let _lock =
+            fs_util::lock_file_with_timeout(&self.path.with_extension("lock"), STATE_LOCK_TIMEOUT)
+                .map_err(|e| {
+                    if e.kind() == ErrorKind::WouldBlock {
+                        ErrorCode::Backpressure
+                    } else {
+                        ErrorCode::IoError
+                    }
+                })?;
+        if !self.staged_mode.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if self.staged_path.try_exists().unwrap_or(false) {
+            let record = self.read_from(&self.staged_path)?;
+            let bytes = bounded_json::encode(&record, STATE_BYTES).map_err(json_error)?;
+            fs_util::atomic_write_private(&self.path, bytes).map_err(|_| ErrorCode::IoError)?;
+            if let Err(err) = std::fs::remove_file(&self.staged_path)
+                && err.kind() != ErrorKind::NotFound
+            {
+                return Err(ErrorCode::IoError);
+            }
+        }
+        self.staged_mode.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// Discards staged candidate init state (`<inst_id>.staged.json`) without
+    /// touching the confirmed state file (`<inst_id>.json`).
+    pub(crate) fn discard_staged_files(root: &Path, installation: &str) -> Result<(), ErrorCode> {
+        if !valid_identity(installation) {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        let staged = root.join(format!("{installation}.staged.json"));
+        if let Err(err) = std::fs::remove_file(&staged)
+            && err.kind() != ErrorKind::NotFound
+        {
+            return Err(ErrorCode::IoError);
+        }
+        Ok(())
+    }
+
     pub(crate) fn owner(&self) -> &str {
         &self.owner
     }
@@ -68,7 +135,18 @@ impl Storage {
         format!("plugin-v2.{}", self.owner)
     }
     fn read(&self) -> Result<Record, ErrorCode> {
-        let file = match fs_util::retry_sharing_violation(|| std::fs::File::open(&self.path)) {
+        if self.staged_mode.load(Ordering::Acquire) {
+            match fs_util::retry_sharing_violation(|| std::fs::File::open(&self.staged_path)) {
+                Ok(file) => return self.decode_record(file),
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(_) => return Err(ErrorCode::IoError),
+            }
+        }
+        self.read_from(&self.path)
+    }
+
+    fn read_from(&self, path: &Path) -> Result<Record, ErrorCode> {
+        let file = match fs_util::retry_sharing_violation(|| std::fs::File::open(path)) {
             Ok(file) => file,
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 return Ok(Record {
@@ -80,6 +158,10 @@ impl Storage {
             }
             Err(_) => return Err(ErrorCode::IoError),
         };
+        self.decode_record(file)
+    }
+
+    fn decode_record(&self, file: std::fs::File) -> Result<Record, ErrorCode> {
         let initial_cap = file
             .metadata()
             .ok()
@@ -194,7 +276,12 @@ impl Storage {
             .ok_or(ErrorCode::QuotaExceeded)?);
         let bytes = bounded_json::encode(&record, STATE_BYTES).map_err(json_error)?;
         check(cancel)?;
-        fs_util::atomic_write_private(&self.path, bytes).map_err(|_| ErrorCode::IoError)?;
+        let target = if self.staged_mode.load(Ordering::Acquire) {
+            &self.staged_path
+        } else {
+            &self.path
+        };
+        fs_util::atomic_write_private(target, bytes).map_err(|_| ErrorCode::IoError)?;
         // A cancel racing the atomic commit cannot undo a committed write.
         // The caller can read the current revision before retrying an edit.
         Ok(record.revision)

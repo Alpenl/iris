@@ -76,9 +76,13 @@ pub(super) fn filter(
         {
             return Ok(None);
         }
-        HostEvent::MediaOpened { .. }
-        | HostEvent::StateChanged { .. }
-        | HostEvent::MediaClosed { .. }
+        HostEvent::MediaOpened { snapshot, .. } | HostEvent::StateChanged { snapshot, .. } => {
+            if !grants.contains(&Capability::ReadChapters) {
+                snapshot.chapters.clear();
+            }
+            None
+        }
+        HostEvent::MediaClosed { .. }
         | HostEvent::MediaEnded { .. }
         | HostEvent::Seeked { .. }
         | HostEvent::WorkspaceChanged { .. }
@@ -86,6 +90,10 @@ pub(super) fn filter(
         HostEvent::Command { snapshot, .. } | HostEvent::Action { snapshot, .. } => {
             if !read {
                 *snapshot = None;
+            } else if !grants.contains(&Capability::ReadChapters)
+                && let Some(snap) = snapshot
+            {
+                snap.chapters.clear();
             }
             None
         }
@@ -133,6 +141,27 @@ pub(super) fn filter(
             }
             None
         }
+        HostEvent::WorkbenchRegionRequest {
+            region_id,
+            width,
+            height,
+            duration,
+            ..
+        } => {
+            crate::validation::identifier(region_id)?;
+            if !width.is_finite()
+                || !height.is_finite()
+                || *width <= 0.0
+                || *height <= 0.0
+                || !duration.is_finite()
+                || *duration < 0.0
+            {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            None
+        }
+        HostEvent::SubtitleTranslateRequest { .. }
+        | HostEvent::SubtitleTransferCompleted { .. } => Some(Capability::SubtitleTranslate),
         HostEvent::StreamRefreshRequested { .. }
         | HostEvent::StreamStatus { .. }
         | HostEvent::RequestCancelled { .. } => {
@@ -159,6 +188,7 @@ pub(super) fn global_command(command: &HostCommand) -> bool {
             | HostCommand::SetOverlay { .. }
             | HostCommand::SetTheme { .. }
             | HostCommand::SetPreset { .. }
+            | HostCommand::PublishSourceSummaries { .. }
             | HostCommand::Log { .. }
     )
 }

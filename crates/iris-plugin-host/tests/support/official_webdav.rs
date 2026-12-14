@@ -310,6 +310,14 @@ fn official_webdav_wasm_requires_host_consent_and_preserves_sources_across_reope
     wait(|| fixture.host.control_stores_used() == 0);
     let mut reopened = fixture.open_window();
     wait(|| {
+        check_errors(&reopened.poll().notices);
+        reopened
+            .list()
+            .iter()
+            .any(|p| p.id == "iris.webdav" && p.enabled)
+    });
+    reopened.activate_plugin("iris.webdav").unwrap();
+    wait(|| {
         let ready = reopened.is_ready("iris.webdav");
         check_errors(&reopened.poll().notices);
         ready

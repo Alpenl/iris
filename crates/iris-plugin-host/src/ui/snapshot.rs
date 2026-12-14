@@ -120,6 +120,8 @@ mod tests {
                 codec: "ass".into(),
                 selected: true,
                 external: true,
+                external_path: None,
+                is_text_codec: true,
             }],
             video_size: (1920, 1080),
             hwdec: "videotoolbox".into(),

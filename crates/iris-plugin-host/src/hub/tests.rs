@@ -155,6 +155,19 @@ fn ready(client: &Client, id: &str) -> bool {
         .iter()
         .any(|p| p.id == id && p.status == PluginStatus::Ready)
 }
+fn activate(client: &Client, id: &str) {
+    wait(|| {
+        client.catalog().plugins.iter().any(|p| {
+            p.id == id
+                && p.enabled
+                && matches!(
+                    p.status,
+                    PluginStatus::Dormant | PluginStatus::Loading | PluginStatus::Ready
+                )
+        })
+    });
+    client.activate_plugin(id, true).unwrap();
+}
 fn client_inbox(client: &Client) -> &Arc<Inbox> {
     match &client.state {
         client::ClientState::Connected { inbox, .. } => inbox,
@@ -199,6 +212,8 @@ fn multi_window_supports_four_concurrent_windows_and_enforces_cap() {
         hub.open_window(Generation::default(), None),
         Err(ErrorCode::QuotaExceeded)
     ));
+    activate(&first, "test.windows");
+    activate(&second, "test.windows");
     wait(|| toast(&first));
     wait(|| toast(&second));
     assert!(ready(&first, "test.windows"));
@@ -219,6 +234,7 @@ fn multi_window_supports_four_concurrent_windows_and_enforces_cap() {
     ping(&second, "test.windows");
     wait(|| toast(&second));
     let (fifth, _) = hub.open_window(Generation::default(), None).unwrap();
+    activate(&fifth, "test.windows");
     wait(|| toast(&fifth));
     ping(&fifth, "test.windows");
     wait(|| toast(&fifth));
@@ -251,6 +267,7 @@ fn saturated_window_revokes_the_offender_and_keeps_failure_visible() {
     f.install("test.flood");
     let hub = f.hub();
     let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    activate(&client, "test.flood");
     wait(|| toast(&client));
     let binding = client.catalog().plugins[0].binding.clone().unwrap();
     for _ in 0..40 {
@@ -330,6 +347,7 @@ fn review_approval_is_window_bound_and_installs_the_reviewed_bytes() {
         f.installer.record("test.review").unwrap().unwrap().digest,
         summary.as_ref().unwrap().digest
     );
+    activate(&second, "test.review");
     wait(|| toast(&second));
     drop((first, second, summary, hub));
     wait(|| f.resources.ledger.used(None, Resource::HostBytes) == 0);
@@ -341,6 +359,7 @@ fn stale_batches_cannot_cross_media_generations() {
     f.install("test.generation");
     let hub = f.hub();
     let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    activate(&client, "test.generation");
     wait(|| toast(&client));
     ping(&client, "test.generation");
     wait(|| !client_inbox(&client).lock().notices.is_empty());
@@ -370,6 +389,7 @@ fn origin_consent_cannot_be_approved_by_reopened_window_or_after_close() {
     let record = f.install_bytes(&bytes);
     let hub = f.hub();
     let (first, _) = hub.open_window(Generation::default(), None).unwrap();
+    activate(&first, "test.origin");
     let mut review = None;
     wait(|| {
         for notice in first.poll() {
@@ -439,6 +459,7 @@ fn presentation_slots_keep_accounting_and_only_dirty_changed_values() {
     let hub = f.hub();
     let (client, _) = hub.open_window(Generation::default(), None).unwrap();
     let mut ui = WindowSession::new(client, None);
+    activate(ui.client(), "test.presentation");
     wait(|| {
         ui.poll();
         !ui.sidebar_panels().is_empty()
@@ -478,6 +499,8 @@ fn two_isolated_plugin_hosts_do_not_share_state_and_inbox_snapshot_is_consistent
     let host2 = PluginHost::from_parts(f2.resources.clone(), f2.hub());
     let (mut m1, _) = host1.open_window(&[], "dark");
     let (mut m2, _) = host2.open_window(&[], "dark");
+    activate(m1.client(), "test.host_a");
+    activate(m2.client(), "test.host_b");
     wait(|| {
         m1.poll();
         m2.poll();
@@ -520,6 +543,8 @@ fn media_lifecycle_coalesces_past_a_full_ordinary_queue() {
             plugins: Vec::new(),
         })),
         ledger,
+        assets: crate::package::AssetStore::default(),
+        subtitle_transfers: crate::subtitle_transfer::SubtitleTransferRegistry::default(),
         _lease: lease,
     });
     let hub = Hub(Arc::new(Connection(shared.clone())));
@@ -584,6 +609,7 @@ fn uninstall_supports_full_wipe_and_optional_credential_retention_with_opt_in_re
 
     let hub = f.hub();
     let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    activate(&client, "test.uninstall");
     wait(|| ready(&client, "test.uninstall"));
     let binding = client.catalog().plugins[0].binding.clone().unwrap();
 
@@ -646,6 +672,7 @@ fn uninstall_supports_full_wipe_and_optional_credential_retention_with_opt_in_re
     client
         .approve(review_id, BTreeSet::from([Capability::Notifications]), true)
         .unwrap();
+    activate(&client, "test.uninstall");
     wait(|| ready(&client, "test.uninstall"));
     let restored = f.installer.record("test.uninstall").unwrap().unwrap();
     assert_eq!(restored.installation_id, record.installation_id);
@@ -719,6 +746,7 @@ fn uninstall_supports_full_wipe_and_optional_credential_retention_with_opt_in_re
     client
         .approve(retry, BTreeSet::from([Capability::Notifications]), false)
         .unwrap();
+    activate(&client, "test.uninstall");
     wait(|| ready(&client, "test.uninstall"));
     let fresh = f.installer.record("test.uninstall").unwrap().unwrap();
     assert_ne!(fresh.installation_id, record.installation_id);
@@ -829,6 +857,7 @@ fn uninstall_partial_wipe_reports_failure_and_retries_the_same_identity() {
     std::fs::write(&origins, b"{}").unwrap();
     let hub = f.hub();
     let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    activate(&client, id);
     wait(|| ready(&client, id));
     let lock = iris_core::fs_util::lock_file(&origins.with_extension("lock")).unwrap();
     client
@@ -850,6 +879,7 @@ fn uninstall_partial_wipe_reports_failure_and_retries_the_same_identity() {
         Some("saved")
     );
     drop(lock);
+    activate(&client, id);
     wait(|| ready(&client, id));
     client
         .uninstall(id, &record.installation_id, false)
@@ -880,6 +910,7 @@ fn uninstall_notice_cannot_clear_a_sibling_reinstallation() {
     let hub = f.hub();
     let (a, _) = hub.open_window(Generation::default(), None).unwrap();
     let (b, _) = hub.open_window(Generation::default(), None).unwrap();
+    activate(&a, id);
     wait(|| ready(&a, id));
     a.uninstall(id, &original.installation_id, false).unwrap();
     wait(|| {
@@ -897,6 +928,8 @@ fn uninstall_notice_cannot_clear_a_sibling_reinstallation() {
     });
     b.approve(review, BTreeSet::from([Capability::Notifications]), false)
         .unwrap();
+    activate(&b, id);
+    activate(&a, id);
     wait(|| ready(&b, id));
     assert_ne!(
         f.installer.record(id).unwrap().unwrap().installation_id,
@@ -957,6 +990,7 @@ fn websocket_only_plugin_can_request_and_receive_ws_origin_consent() {
     let record = f.install_bytes(&bytes);
     let hub = f.hub();
     let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    activate(&client, "test.ws_origin");
     let mut review = None;
     wait(|| {
         for notice in client.poll() {
@@ -1031,6 +1065,7 @@ fn overwrite_reinstall_without_keep_identity_scrubs_prior_data_and_object() {
 
     let hub = f.hub();
     let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    activate(&client, "test.overwrite");
     wait(|| ready(&client, "test.overwrite"));
     let review_id = client.review(v2_path).unwrap();
     wait(|| {
@@ -1066,6 +1101,7 @@ fn reload_with_snapshot_respects_updated_disabled_set() {
     let hub = f.hub();
     let (client, _) = hub.open_window(Generation::default(), None).unwrap();
     let mut ui = WindowSession::new(client, None);
+    activate(ui.client(), "test.toggle");
     wait(|| {
         ui.poll();
         ui.client()
@@ -1084,6 +1120,7 @@ fn reload_with_snapshot_respects_updated_disabled_set() {
             .any(|p| p.id == "test.toggle" && p.status == PluginStatus::Disabled)
     });
     ui.reload_with_snapshot(&[], PlaybackSnapshot::default());
+    activate(ui.client(), "test.toggle");
     wait(|| {
         ui.poll();
         ui.client()
@@ -1146,6 +1183,7 @@ fn official_upgrade_with_expanded_capabilities_routes_through_hub_review() {
     })
     .unwrap();
     let (c1, _) = hub1.open_window(Generation::default(), None).unwrap();
+    activate(&c1, "iris.expand");
     wait(|| ready(&c1, "iris.expand"));
     let v1_id = i1.record("iris.expand").unwrap().unwrap().installation_id;
     drop((c1, hub1));
@@ -1187,6 +1225,7 @@ fn official_upgrade_with_expanded_capabilities_routes_through_hub_review() {
         true,
     )
     .unwrap();
+    activate(&c2, "iris.expand");
     wait(|| ready(&c2, "iris.expand"));
     let v2 = i2.record("iris.expand").unwrap().unwrap();
     assert_eq!(v2.installation_id, v1_id);
@@ -1201,6 +1240,7 @@ fn inbox_reserves_lifecycle_slots_and_tracks_overflow() {
     f.install("test.inbox");
     let hub = f.hub();
     let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    activate(&client, "test.inbox");
     wait(|| ready(&client, "test.inbox"));
     let _ = client.poll();
     let binding = client.catalog().plugins[0].binding.clone().unwrap();

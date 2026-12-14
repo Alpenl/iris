@@ -33,34 +33,53 @@ pub(crate) enum DevReloadDecision {
     },
 }
 
+#[cfg(test)]
 pub(crate) fn load_dev_candidate(
     path: &Path,
     ledger: &Ledger,
 ) -> Result<(Package, Vec<u8>, Reservation), ErrorCode> {
-    let meta = std::fs::symlink_metadata(path).map_err(|_| ErrorCode::IoError)?;
+    load_dev_candidate_detailed(path, ledger).map_err(|(err, _)| err)
+}
+
+pub(crate) type LoadedDevCandidate = (Package, Vec<u8>, Reservation);
+pub(crate) type DetailedLoadError = (ErrorCode, Option<String>);
+
+pub(crate) fn load_dev_candidate_detailed(
+    path: &Path,
+    ledger: &Ledger,
+) -> Result<LoadedDevCandidate, DetailedLoadError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| (ErrorCode::IoError, None))?;
     if is_symlink_or_reparse(&meta) {
-        return Err(ErrorCode::Unsupported);
+        return Err((ErrorCode::Unsupported, None));
     }
-    let owner = format!("dev-candidate-{}", next_id()?);
-    let mut lease = ledger.reserve(
-        &owner,
-        &[(Resource::HostBytes, (EXPANDED_LIMIT + PACKAGE_LIMIT) as u64)],
-    )?;
+    let owner = format!("dev-candidate-{}", next_id().map_err(|e| (e, None))?);
+    let mut lease = ledger
+        .reserve(
+            &owner,
+            &[(Resource::HostBytes, (EXPANDED_LIMIT + PACKAGE_LIMIT) as u64)],
+        )
+        .map_err(|e| (e, None))?;
     if meta.is_dir() {
-        let package = Package::from_dev_dir(path)?;
-        let bytes = package.to_stored_zip()?;
-        lease.replace(&[(Resource::HostBytes, (bytes.capacity() as u64).max(4096))])?;
-        let package = package.account(ledger, &owner)?;
+        let package =
+            Package::from_dev_dir_detailed(path).map_err(|err| (err.code, err.format_summary()))?;
+        let bytes = package.to_stored_zip().map_err(|e| (e, None))?;
+        lease
+            .replace(&[(Resource::HostBytes, (bytes.capacity() as u64).max(4096))])
+            .map_err(|e| (e, None))?;
+        let package = package.account(ledger, &owner).map_err(|e| (e, None))?;
         Ok((package, bytes, lease))
     } else if meta.is_file() {
-        let file = open_regular_nofollow(path)?;
-        let bytes = read_bounded(file, PACKAGE_LIMIT)?;
-        let package = Package::from_zip(&bytes, Provenance::User)?;
-        lease.replace(&[(Resource::HostBytes, (bytes.capacity() as u64).max(4096))])?;
-        let package = package.account(ledger, &owner)?;
+        let file = open_regular_nofollow(path).map_err(|e| (e, None))?;
+        let bytes = read_bounded(file, PACKAGE_LIMIT).map_err(|e| (e, None))?;
+        let package = Package::from_zip_detailed(&bytes, Provenance::User)
+            .map_err(|err| (err.code, err.format_summary()))?;
+        lease
+            .replace(&[(Resource::HostBytes, (bytes.capacity() as u64).max(4096))])
+            .map_err(|e| (e, None))?;
+        let package = package.account(ledger, &owner).map_err(|e| (e, None))?;
         Ok((package, bytes, lease))
     } else {
-        Err(ErrorCode::Unsupported)
+        Err((ErrorCode::Unsupported, None))
     }
 }
 
@@ -87,8 +106,7 @@ impl Installer {
         if cancel.is_cancelled() {
             return Err((ErrorCode::Cancelled, None));
         }
-        let (package, bytes, _lease) =
-            load_dev_candidate(path, &resources.ledger).map_err(|err| (err, None))?;
+        let (package, bytes, _lease) = load_dev_candidate_detailed(path, &resources.ledger)?;
         super::review::check_manifest_api_compat(&package.manifest)?;
         drop(package);
         Review::from_bytes_detailed(bytes, None, self, resources, cancel, false)
@@ -126,8 +144,7 @@ impl Installer {
         if self.is_bundled(expected_plugin_id) {
             return Err((ErrorCode::Denied, None));
         }
-        let (package, bytes, _lease) =
-            load_dev_candidate(path, &resources.ledger).map_err(|err| (err, None))?;
+        let (package, bytes, _lease) = load_dev_candidate_detailed(path, &resources.ledger)?;
         let plugin_id = package.manifest.id.clone();
         if plugin_id != expected_plugin_id {
             return Err((ErrorCode::InvalidArgument, None));

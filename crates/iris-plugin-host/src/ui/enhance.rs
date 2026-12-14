@@ -18,6 +18,7 @@ use crate::{
         SelectionGrants, annotation_error_code, edit_to_store, error_code_to_annotation,
         page_to_api, transact_annotations,
     },
+    subtitle_transfer::SubtitleBindingContext,
 };
 use iris_api::v2::{
     Capability, ErrorCode, Generation, GuestError, HostCommand, HostEvent, Id, Reply,
@@ -46,6 +47,7 @@ struct QueuedReady {
     job_id: Id,
     binding: Arc<Binding>,
     generation: Generation,
+    seek_tolerant: bool,
     outcome: Result<BackgroundResult<WorkerPayload>, ErrorCode>,
 }
 
@@ -146,7 +148,13 @@ impl WindowSession {
                 if !self.enhance.finish_job(&item.key, item.job_id) {
                     continue;
                 }
-                if !item.binding.is_live() || item.generation != current {
+                let gen_ok = if item.seek_tolerant {
+                    item.generation.media == current.media
+                        && item.generation.context == current.context
+                } else {
+                    item.generation == current
+                };
+                if !item.binding.is_live() || !gen_ok {
                     continue;
                 }
                 let plugin_id = item.binding.installed.plugin_id.clone();
@@ -350,7 +358,17 @@ impl WindowSession {
         if !request.binding.is_live() || request.update.is_cancelled() {
             return Err((ErrorCode::Cancelled, false));
         }
-        if request.update.generation != current_gen {
+        let is_translated_sub = matches!(
+            request.command(),
+            HostCommand::SubmitTranslatedSubtitle { .. }
+        );
+        let gen_ok = if is_translated_sub {
+            request.update.generation.media == current_gen.media
+                && request.update.generation.context == current_gen.context
+        } else {
+            request.update.generation == current_gen
+        };
+        if !gen_ok {
             return Err((ErrorCode::StaleHandle, false));
         }
         let access = self
@@ -659,6 +677,96 @@ impl WindowSession {
                 )
                 .map(|()| None)
                 .map_err(|e| (e, false)),
+            HostCommand::SubmitTranslatedSubtitle {
+                request_id,
+                media,
+                generation,
+                label,
+                lang,
+                format,
+                subtitle_blob,
+            } => {
+                if !media_loaded {
+                    return Err((ErrorCode::BadState, false));
+                }
+                let blob = request
+                    .update
+                    .blobs
+                    .get(subtitle_blob)
+                    .ok_or((ErrorCode::StaleHandle, false))?
+                    .data
+                    .clone();
+                let registry = self
+                    .client
+                    .subtitle_transfers()
+                    .ok_or((ErrorCode::Cancelled, false))?;
+                let diagnostics = self.client.diagnostics_store();
+                let grant_meta = registry.get_grant(*request_id);
+                let (track_id, workbench_alive) = match grant_meta {
+                    Some(g) => (
+                        g.track_id,
+                        g.workbench_instance_id.is_none_or(|wb| {
+                            self.alive_workbenches.contains(&wb)
+                                && !self.closed_workbenches.contains(&wb)
+                        }),
+                    ),
+                    None => (self.active_subtitle_track_id.unwrap_or(0), true),
+                };
+                let track_revision = self
+                    .subtitle_track_revisions
+                    .get(&track_id)
+                    .copied()
+                    .unwrap_or(0);
+                let ctx = SubtitleBindingContext {
+                    session_id: self.subtitle_session_id,
+                    media_id: current_gen.media,
+                    media_generation: current_gen.media,
+                    track_id,
+                    track_revision,
+                    installation_id: request.binding.installed.installation_id.clone(),
+                    content_digest: request.binding.installed.digest,
+                    workbench_alive,
+                };
+                registry
+                    .verify_and_consume_submission(
+                        &request.binding.installed.plugin_id,
+                        *request_id,
+                        *media,
+                        *generation,
+                        *format,
+                        &blob.bytes,
+                        &ctx,
+                        diagnostics.as_ref(),
+                    )
+                    .map_err(|code| (code, false))?;
+                let (gen_val, fmt_val, blob_id, req_id) =
+                    (*generation, *format, *subtitle_blob, *request_id);
+                let (label_owned, lang_owned) = (label.clone(), lang.clone());
+                self.submit_enhancement_job_scoped(
+                    request,
+                    access,
+                    format!("translated-sub:{}", req_id.0),
+                    true,
+                    move |access| {
+                        let track = access.prepare_translated_subtitle_for(
+                            gen_val,
+                            AttachmentSpec {
+                                id: format!("translated-{}", req_id.0),
+                                label: label_owned,
+                                lang: Some(lang_owned),
+                                subtitle: Some(fmt_val),
+                                resource: iris_api::v2::enhance::EnhancementResource::Blob {
+                                    blob: blob_id,
+                                },
+                                inline_blob: Some(blob),
+                            },
+                        )?;
+                        Ok(WorkerPayload::Attachment(track))
+                    },
+                )
+                .map(|()| None)
+                .map_err(|e| (e, false))
+            }
             _ => Err((ErrorCode::BadState, false)),
         }
     }
@@ -747,6 +855,17 @@ impl WindowSession {
         key: String,
         work: impl FnOnce(WindowAccess) -> Result<WorkerPayload, ErrorCode> + Send + 'static,
     ) -> Result<(), ErrorCode> {
+        self.submit_enhancement_job_scoped(request, access, key, false, work)
+    }
+
+    fn submit_enhancement_job_scoped(
+        &mut self,
+        request: &EnhancementRequest,
+        access: WindowAccess,
+        key: String,
+        seek_tolerant: bool,
+        work: impl FnOnce(WindowAccess) -> Result<WorkerPayload, ErrorCode> + Send + 'static,
+    ) -> Result<(), ErrorCode> {
         let key = (access.owner.clone(), key);
         if self.enhance.pending.len() >= 32 && !self.enhance.pending.contains_key(&key) {
             return Err(ErrorCode::Backpressure);
@@ -771,7 +890,13 @@ impl WindowSession {
         access.background_with(work, move |outcome| {
             let should_wake = {
                 let mut guard = ready.lock().unwrap_or_else(PoisonError::into_inner);
-                if guard.closed || guard.generation != generation || !binding.is_live() {
+                let gen_ok = if seek_tolerant {
+                    guard.generation.media == generation.media
+                        && guard.generation.context == generation.context
+                } else {
+                    guard.generation == generation
+                };
+                if guard.closed || !gen_ok || !binding.is_live() {
                     false
                 } else {
                     guard.items.push_back(QueuedReady {
@@ -779,6 +904,7 @@ impl WindowSession {
                         job_id,
                         binding,
                         generation,
+                        seek_tolerant,
                         outcome,
                     });
                     true

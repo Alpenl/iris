@@ -12,6 +12,18 @@ fn embedded_distribution_bootstraps_before_window_start_and_respects_disabled_pl
         PluginHost::open_in(root.path(), CredentialVault::in_memory(), &disabled, true).unwrap();
     let (mut ui, _) = host.open_window(&disabled, "dark");
     wait(|| {
+        ui.poll();
+        ui.list()
+            .iter()
+            .any(|p| p.id == "iris.guides" && p.enabled && p.status == PluginStatus::Dormant)
+            && ui
+                .list()
+                .iter()
+                .any(|p| p.id == "iris.webdav" && !p.enabled && p.status == PluginStatus::Disabled)
+    });
+    assert_eq!(host.control_stores_used(), 0);
+    ui.activate_plugin("iris.guides").unwrap();
+    wait(|| {
         let ready = ui.is_ready("iris.guides");
         ui.poll();
         ready
@@ -42,6 +54,13 @@ fn embedded_distribution_bootstraps_before_window_start_and_respects_disabled_pl
     });
 
     ui.set_enabled_with_snapshot("iris.webdav", true, PlaybackSnapshot::default());
+    wait(|| {
+        ui.poll();
+        ui.list()
+            .iter()
+            .any(|p| p.id == "iris.webdav" && p.enabled && p.status == PluginStatus::Dormant)
+    });
+    ui.activate_plugin("iris.webdav").unwrap();
     wait(|| {
         let ready = ui.is_ready("iris.webdav");
         ui.poll();

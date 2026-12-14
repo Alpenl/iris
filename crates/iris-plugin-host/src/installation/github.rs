@@ -100,7 +100,8 @@ impl Installer {
         if !github.validate() {
             return Err((ErrorCode::InvalidArgument, None));
         }
-        let package = Package::from_zip(&bytes, Provenance::User).map_err(|err| (err, None))?;
+        let package = Package::from_zip_detailed(&bytes, Provenance::User)
+            .map_err(|err| (err.code, err.format_summary()))?;
         let plugin_id = package.manifest.id.clone();
         if self.is_bundled(&plugin_id) {
             return Err((ErrorCode::Denied, None));

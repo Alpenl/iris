@@ -652,6 +652,8 @@ fn control_load_rejects_incompatible_api_version_with_diagnostic() {
         grants: BTreeSet::new(),
         network: NetworkDeclaration::default(),
         github: None,
+        commit_state: crate::installation::UpdateCommitState::Confirmed,
+        previous_good: None,
     };
     std::fs::write(
         root.join("packages/installed/fixture.legacy_presets.json"),

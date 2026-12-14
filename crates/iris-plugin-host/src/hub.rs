@@ -12,15 +12,18 @@ use super::{
     diagnostics::{DiagnosticsStore, PluginDiagnosticsSnapshot},
     github::GithubSourceRecord,
     installation::{ArchivedIdentity, Installed, Installer},
+    instance::Blob,
     ledger::{Reservation, Resource},
+    package::{AssetStore, ValidatedWorkbenchBundle},
     requests::{AcceptedPage, RequestTicket, SourceRequests},
     runtime::{Control, Setup},
     stream::prepare::Playback,
+    subtitle_transfer::SubtitleTransferRegistry,
 };
 pub(crate) use client::Client;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use iris_api::v2::{
-    Capability, ErrorCode, Generation, HostEvent, Id, Manifest,
+    Capability, ErrorCode, Generation, HostEvent, Id, Manifest, SourceEntrySummary,
     enhance::{Chapter, HeatRange, SkipRange},
     source::{PlaybackSnapshot, PlaylistEntry, SourceDescriptor},
 };
@@ -32,7 +35,11 @@ use std::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
+
+/// Host-controlled standby eviction timeout (never configurable by plugin authors).
+pub const STANDBY_TTL: Duration = Duration::from_secs(30);
 
 pub(crate) struct Config {
     pub installer: Installer,
@@ -47,12 +54,81 @@ pub enum PluginStatus {
     Ready,
     Disabled,
     Stopping,
+    FaultSuspended,
     Failed(ErrorCode),
 }
+
+/// Active runtime dependency reasons keeping a Wasm plugin instance alive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuntimeReason {
+    ActiveUi(usize),
+    Streaming(usize),
+    InFlightRequests(usize),
+    BackgroundTasks(usize),
+}
+
+/// Breakdown of live host-tracked dependencies for a running Wasm plugin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RuntimeDependency {
+    pub active_ui_windows: usize,
+    pub active_streams: usize,
+    pub in_flight_requests: usize,
+    pub background_tasks: usize,
+}
+
+impl RuntimeDependency {
+    pub const fn is_idle(self) -> bool {
+        self.active_ui_windows == 0
+            && self.active_streams == 0
+            && self.in_flight_requests == 0
+            && self.background_tasks == 0
+    }
+
+    pub fn reasons(self) -> Vec<RuntimeReason> {
+        let mut out = Vec::new();
+        if self.active_ui_windows > 0 {
+            out.push(RuntimeReason::ActiveUi(self.active_ui_windows));
+        }
+        if self.active_streams > 0 {
+            out.push(RuntimeReason::Streaming(self.active_streams));
+        }
+        if self.in_flight_requests > 0 {
+            out.push(RuntimeReason::InFlightRequests(self.in_flight_requests));
+        }
+        if self.background_tasks > 0 {
+            out.push(RuntimeReason::BackgroundTasks(self.background_tasks));
+        }
+        out
+    }
+}
+
+/// Structured lifecycle state surfaced on [`PluginInfo`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuntimeState {
+    DeclarativeApplied,
+    Dormant,
+    Loading,
+    Running {
+        reasons: Vec<RuntimeReason>,
+    },
+    Standby {
+        since_ms: u64,
+    },
+    FaultSuspended {
+        consecutive_init_failures: u32,
+        last_error: Option<i32>,
+    },
+    SecurityBlocked {
+        code: ErrorCode,
+    },
+    Disabled,
+}
+
 /// Revocation is observable even after a batch left the coordinator/UI queue.
 pub struct Binding {
     pub installed: Installed,
     pub manifest: Arc<Manifest>,
+    pub workbench: Option<Arc<ValidatedWorkbenchBundle>>,
     alive: AtomicBool,
     _lease: Reservation,
 }
@@ -66,10 +142,14 @@ pub struct PluginInfo {
     pub id: String,
     pub enabled: bool,
     pub status: PluginStatus,
+    pub runtime_state: RuntimeState,
+    pub runtime_auto_paused: bool,
     pub installed: Option<Installed>,
     pub manifest: Option<Arc<Manifest>>,
+    pub workbench: Option<Arc<ValidatedWorkbenchBundle>>,
     pub binding: Option<Arc<Binding>>,
     pub sources: Option<Arc<SourceSnapshot>>,
+    pub source_summaries: BTreeMap<String, Vec<SourceEntrySummary>>,
 }
 impl PluginInfo {
     /// Returns whether the installed or live binding for this plugin currently holds `capability`.
@@ -332,7 +412,32 @@ enum Command {
         generation: Generation,
         request: Option<Arc<RequestTicket>>,
         user_initiated: bool,
+        wake_if_dormant: bool,
+        attachment: Option<(Id, Arc<Blob>)>,
     },
+    Activate {
+        window: Id,
+        plugin: String,
+        hold_ui: bool,
+    },
+    ReleaseUi {
+        window: Id,
+        plugin: String,
+    },
+    RetrySuspended {
+        window: Id,
+        plugin: String,
+    },
+    SyncSubtitleWindow {
+        window: Id,
+        session_id: Id,
+        media_id: Id,
+        track_id: Option<i64>,
+        track_revisions: BTreeMap<i64, u64>,
+        alive_workbenches: BTreeSet<Id>,
+    },
+    #[cfg(test)]
+    SetStandbyTtl(Duration),
     Enabled {
         plugin: String,
         enabled: bool,
@@ -416,6 +521,8 @@ struct Shared {
     changed: Condvar,
     catalog: Mutex<Arc<Catalog>>,
     ledger: super::ledger::Ledger,
+    assets: AssetStore,
+    subtitle_transfers: SubtitleTransferRegistry,
     _lease: Reservation,
 }
 
@@ -457,6 +564,7 @@ impl Hub {
     pub(crate) fn new(mut config: Config) -> Result<Self, ErrorCode> {
         let ledger = config.runtime.resources.ledger.clone();
         let diagnostics = config.runtime.resources.diagnostics.clone();
+        let assets = AssetStore::new(Some(config.installer.root().join("objects")));
         let lease = ledger.reserve("host-coordinator", &[(Resource::HostBytes, 32 << 20)])?;
         let shared = Arc::new(Shared {
             gate: Mutex::new(Gate {
@@ -469,6 +577,8 @@ impl Hub {
                 plugins: Vec::new(),
             })),
             ledger,
+            assets,
+            subtitle_transfers: SubtitleTransferRegistry::default(),
             _lease: lease,
         });
         let weak = Arc::downgrade(&shared);
@@ -549,6 +659,27 @@ impl Hub {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub(crate) fn load_package_asset(
+        &self,
+        installation_id: &str,
+        content_digest: [u8; 32],
+        normalized_path: &str,
+    ) -> Option<Arc<[u8]>> {
+        self.0
+            .0
+            .assets
+            .load(installation_id, content_digest, normalized_path)
+    }
+
+    pub(crate) fn subtitle_transfers(&self) -> SubtitleTransferRegistry {
+        self.0.0.subtitle_transfers.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_standby_ttl(&self, ttl: Duration) -> Result<(), ErrorCode> {
+        self.0.0.enqueue(Command::SetStandbyTtl(ttl))
     }
 }
 

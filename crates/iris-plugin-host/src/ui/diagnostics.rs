@@ -30,6 +30,7 @@ impl WindowSession {
                 PluginStatus::Ready => "Running".to_owned(),
                 PluginStatus::Disabled => "Disabled".to_owned(),
                 PluginStatus::Stopping => "Stopping".to_owned(),
+                PluginStatus::FaultSuspended => "FaultSuspended".to_owned(),
                 PluginStatus::Failed(code) => format!("Failed ({})", error_code_display(code)),
             })
             .unwrap_or_else(|| "Unknown".to_owned());
