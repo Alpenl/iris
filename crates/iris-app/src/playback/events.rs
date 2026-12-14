@@ -14,7 +14,8 @@ use super::ports::{
 };
 use super::state::{
     NOW_PLAYING_MIN_INTERVAL, PlaybackOrchestrator, STATS_REFRESH_INTERVAL, VOLUME_ANNOUNCE_WINDOW,
-    compute_now_playing, should_prevent_display_sleep, should_recover_after_gpu_reset,
+    compute_now_playing, is_actively_playing, should_prevent_display_sleep,
+    should_recover_after_gpu_reset,
 };
 
 impl<S: SessionPort> PlaybackOrchestrator<S> {
@@ -30,6 +31,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         now: Instant,
     ) -> PlaybackEventReport {
         let batch = S::coalesce_updates(batch);
+        let was_actively_playing = is_actively_playing(self.session.kind(), self.session.state());
         let was_ended = self.session.state().ended;
         let was_paused = self.session.state().paused;
         let was_live = self.session.state().is_live;
@@ -37,6 +39,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         let mut saw_position: Option<f64> = None;
         let mut clock_changed = false;
         let mut saw_ended_now = false;
+        let mut saw_paused_true = false;
         let mut saw_unpaused_now = false;
         let mut saw_cache_duration = false;
         let mut last_error: Option<i32> = None;
@@ -75,7 +78,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 }
                 SessionEvent::Paused(p) => {
                     changes.pause_or_speed_changed = true;
-                    if !*p {
+                    if *p {
+                        saw_paused_true = true;
+                    } else {
                         saw_unpaused_now = true;
                     }
                 }
@@ -112,6 +117,17 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
         let kind = self.session.kind();
         changes.media_kind = kind;
+        if changes.loaded_or_reconfigured
+            && !media_load_pending
+            && self.yielded_load_generation == Some(self.load_generation)
+            && self.is_timed_media()
+            && !self.session.state().paused
+            && !self.yielded
+            && self.session.execute(Command::SetPaused(true)).is_ok()
+        {
+            self.unpause_pending = false;
+            self.yielded = !self.session.state().paused;
+        }
         if self.loading_visible
             && !media_load_pending
             && (last_error.is_some() || !self.view().photo_decode_pending())
@@ -249,9 +265,28 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             && !scoped_released
         {
             self.pending_subtitles.clear();
+            self.yielded = false;
+            self.yielded_load_generation = None;
+            self.unpause_pending = false;
             now_playing_updated = self.poll_now_playing(true, now);
             changes.error_surfaced = true;
             error_code = Some(code);
+        }
+
+        let now_actively_playing = is_actively_playing(kind, self.session.state());
+        let became_actively_playing = !was_actively_playing
+            && now_actively_playing
+            && !media_load_pending
+            && !self.is_yielded();
+        if saw_unpaused_now && !paused {
+            self.unpause_pending = false;
+        }
+        if saw_ended_now && ended {
+            self.unpause_pending = false;
+        }
+        if saw_paused_true && paused {
+            self.yielded = false;
+            self.yielded_load_generation = None;
         }
 
         PlaybackEventReport {
@@ -263,6 +298,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             ended,
             cache_end,
             clock_changed,
+            became_actively_playing,
             should_flush_subtitles,
             sleep_prevent_active,
             now_playing_updated,
@@ -278,6 +314,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.load_generation += 1;
         self.pending_path = pending_path;
         self.loading_visible = false;
+        self.yielded_load_generation = None;
         self.load_generation
     }
 
@@ -287,6 +324,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.failed_photo = None;
         self.pending_path = None;
         self.loading_visible = true;
+        self.yielded_load_generation = None;
         self.load_generation
     }
 
@@ -297,6 +335,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.pending_path = None;
         self.loading_visible = true;
         self.pending_subtitles.clear();
+        self.yielded_load_generation = None;
         self.load_generation
     }
 
@@ -307,6 +346,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             self.load_generation += 1;
             self.loading_visible = false;
             self.pending_subtitles.clear();
+            self.yielded_load_generation = None;
             return true;
         }
         false
@@ -336,19 +376,22 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     /// Commits a synchronous media open (e.g. admitted plugin `ScopedPlayback`), advancing
-    /// `load_generation` and carrying forward any matching `PendingSubtitles`.
+    /// `load_generation` and carrying forward any matching `PendingSubtitles` and yield mark.
     pub fn commit_media_open_generation(&mut self) -> u64 {
         self.failed_photo = None;
         self.pending_path = None;
         let prev = self.load_generation;
         self.load_generation += 1;
         self.pending_subtitles.advance(prev, self.load_generation);
+        self.yielded_load_generation =
+            (self.yielded_load_generation == Some(prev)).then_some(self.load_generation);
         self.loading_visible = false;
         self.load_generation
     }
 
     /// Resets per-media cached stats, transient OSD/ramp state, and arms `pending_photo_actual`
-    /// when a new media open succeeds.
+    /// when a new media open succeeds. If this load generation was yielded while preparing,
+    /// immediately pauses timed media so it never hijacks active playback from a sibling window.
     pub fn on_media_open_succeeded(&mut self, photo_default: PhotoDefault) {
         self.forget_folder_skip();
         self.failed_photo = None;
@@ -360,6 +403,21 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.speed_ramp = None;
         self.scrub_seek_pending = false;
         self.frame_step_pending = false;
+        self.unpause_pending = false;
+        if self.yielded_load_generation == Some(self.load_generation) {
+            if self.is_timed_media() {
+                if !self.session.state().paused {
+                    let _ = self.session.execute(Command::SetPaused(true));
+                }
+                self.yielded = !self.session.state().paused;
+            } else {
+                self.yielded = false;
+                self.yielded_load_generation = None;
+            }
+        } else {
+            self.yielded = false;
+            self.yielded_load_generation = None;
+        }
     }
 
     /// Clears deferred subtitles, transient OSD/ramp state, and forces a NowPlaying refresh
@@ -368,6 +426,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.forget_folder_skip();
         self.loading_visible = false;
         self.pending_subtitles.clear();
+        self.yielded_load_generation = None;
         self.announce_audio = false;
         self.announce_sub = false;
         self.speed_ramp = None;
@@ -476,6 +535,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         }
         self.session
             .recover_unloaded_after_gpu_reset(settings, zoom, pan);
+        if self.is_yielded() && self.is_timed_media() && !self.session.state().paused {
+            let _ = self.session.execute(Command::SetPaused(true));
+        }
         true
     }
 }

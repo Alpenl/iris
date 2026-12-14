@@ -78,6 +78,7 @@ struct MockAppSession {
     title: Option<String>,
     private_identity: bool,
     has_scoped: bool,
+    async_pause: bool,
     commands: Vec<String>,
     trace: Rc<RefCell<Vec<&'static str>>>,
     shutdown_count: Cell<usize>,
@@ -101,6 +102,7 @@ impl MockAppSession {
             title: Some("Sample Clip".into()),
             private_identity: false,
             has_scoped: false,
+            async_pause: false,
             commands: Vec::new(),
             trace,
             shutdown_count: Cell::new(0),
@@ -170,8 +172,14 @@ impl SessionPort for MockAppSession {
     fn refresh_dynamic_stats(&self, _stats: &mut MediaStats) {}
 
     fn apply_update<'a>(&mut self, update: &'a SessionEvent) -> Option<&'a SessionEvent> {
-        if let SessionEvent::Ended(ended) = update {
-            self.state.ended = *ended;
+        match update {
+            SessionEvent::Loaded => {
+                self.state.loaded = true;
+                self.state.ended = false;
+            }
+            SessionEvent::Paused(paused) => self.state.paused = *paused,
+            SessionEvent::Ended(ended) => self.state.ended = *ended,
+            _ => {}
         }
         Some(update)
     }
@@ -196,10 +204,19 @@ impl SessionPort for MockAppSession {
                 self.state.loop_file = *on;
                 format!("SetLoop({on})")
             }
-            Command::SetPaused(p) => {
-                self.state.paused = *p;
-                if !*p {
+            Command::TogglePlayback => {
+                if !self.async_pause {
+                    self.state.paused = !self.state.paused;
                     self.state.ended = false;
+                }
+                "TogglePlayback".into()
+            }
+            Command::SetPaused(p) => {
+                if !self.async_pause {
+                    self.state.paused = *p;
+                    if !*p {
+                        self.state.ended = false;
+                    }
                 }
                 format!("SetPaused({p})")
             }
@@ -3507,5 +3524,260 @@ fn folder_skip_single_and_batch_preserve_resume_until_a_real_eof() {
             .eof_outcome,
         EofOutcome::None
     );
+    app.shutdown_plugins();
+}
+
+#[test]
+fn exclusive_playback_coordinates_two_windows_across_opens_photos_and_slow_loads() {
+    use crate::plugins::PluginSideEffect;
+
+    let now = Instant::now();
+    let dir1 = TempAppDir::new("exclusive-w1");
+    let dir2 = TempAppDir::new("exclusive-w2");
+    let (mut w1, _, _, media1) = build_test_app_model(&dir1, Rc::default());
+    let (mut w2, _, _, _) = build_test_app_model(&dir2, Rc::default());
+    w1.playback.session_mut().async_pause = true;
+    w2.playback.session_mut().async_pause = true;
+    w1.playback.session_mut().commands.clear();
+    w2.playback.session_mut().commands.clear();
+
+    // 1. Window 1 is actively playing Video; Window 2 opens a Photo -> never claims or yields Window 1.
+    assert!(w1.holds_active_playback_claim());
+    let photo_gen = w2.begin_local_open(Some(dir2.join("still.jpg")));
+    assert!(w2.playback.accept_prepared_load(photo_gen));
+    w2.playback.session_mut().kind = Some(Kind::Photo);
+    w2.playback.session_mut().state.loaded = true;
+    w2.playback.session_mut().state.paused = false;
+    w2.finish_media_open();
+    assert!(!w2.should_claim_playback_after_open());
+    assert!(!w2.holds_active_playback_claim());
+    assert!(w1.playback.session().commands.is_empty());
+
+    // 2. Window 2 opens a Video unpaused -> claims playback and silently yields Window 1.
+    let vid2_gen = w2.begin_local_open(Some(dir2.join("cut-in.mp4")));
+    assert!(w2.playback.accept_prepared_load(vid2_gen));
+    w2.playback.session_mut().kind = Some(Kind::Video);
+    w2.playback.session_mut().state.loaded = false;
+    w2.playback.session_mut().state.paused = false;
+    w2.finish_media_open();
+    assert!(w2.should_claim_playback_after_open());
+    assert!(w2.holds_active_playback_claim());
+    assert!(w1.yield_playback_to_sibling());
+    assert_eq!(w1.playback.session().commands, ["SetPaused(true)"]);
+    assert!(!w1.holds_active_playback_claim());
+    // Yielding a photo window is a no-op.
+    w1.playback.session_mut().kind = Some(Kind::Photo);
+    assert!(!w1.yield_playback_to_sibling());
+    w1.playback.session_mut().kind = Some(Kind::Video);
+    let _ = w1.process_session_updates(vec![SessionEvent::Paused(true)], false, now);
+
+    // 3. Slow remote load on Window 1 yielded while probing stays paused on completion.
+    w1.playback.session_mut().commands.clear();
+    let (remote_gen, _cancel, _slot) = w1.begin_remote_stream_open();
+    assert!(w1.has_media_load_pending());
+    assert!(w1.yield_playback_to_sibling());
+    assert!(w1.playback.accept_prepared_load(remote_gen));
+    w1.cancel_remote_media_load();
+    // Simulate `open_remote` resetting the session to `Opening` unpaused before `finish_media_open`.
+    let (remote_gen2, _cancel2, _slot2) = w1.begin_remote_stream_open();
+    assert!(w1.yield_playback_to_sibling());
+    assert!(w1.playback.accept_prepared_load(remote_gen2));
+    w1.catalog.cancel_remote_load();
+    w1.playback.session_mut().kind = Some(Kind::Video);
+    w1.playback.session_mut().state.loaded = false;
+    w1.playback.session_mut().state.paused = false;
+    w1.finish_media_open();
+    assert_eq!(w1.playback.session().commands, ["SetPaused(true)"]);
+    assert!(!w1.should_claim_playback_after_open());
+    assert!(!w1.holds_active_playback_claim());
+    assert!(
+        !w1.process_session_updates(vec![SessionEvent::Loaded], false, now)
+            .became_actively_playing
+    );
+    let _ = w1.process_session_updates(vec![SessionEvent::Paused(true)], false, now);
+
+    // 4. Slow plugin resolve on Window 1 yielded while resolving stays paused on `MediaOpenSucceeded`.
+    w1.playback.session_mut().commands.clear();
+    let _ = w1.apply_plugin_media_side_effect(&PluginSideEffect::MediaResolveStarted, now);
+    // Simulate `has_media_load_pending()` being true during plugin resolve by passing `true` through
+    // `begin_local_open` / `playback.yield_playback(true)`.
+    assert!(w1.playback.yield_playback(true));
+    w1.playback.session_mut().kind = Some(Kind::Audio);
+    w1.playback.session_mut().state.loaded = false;
+    w1.playback.session_mut().state.paused = false;
+    let _ = w1.apply_plugin_media_side_effect(&PluginSideEffect::MediaOpenSucceeded, now);
+    assert_eq!(w1.playback.session().commands, ["SetPaused(true)"]);
+    assert!(!w1.should_claim_playback_after_open());
+    assert!(
+        !w1.process_session_updates(vec![SessionEvent::Loaded], false, now)
+            .became_actively_playing
+    );
+    let _ = w1.process_session_updates(vec![SessionEvent::Paused(true)], false, now);
+
+    // 5. Explicit new local open on Window 1 clears prior yield state and reclaims playback.
+    w1.playback.session_mut().commands.clear();
+    let fresh_gen = w1.begin_local_open(Some(media1));
+    assert!(w1.playback.accept_prepared_load(fresh_gen));
+    w1.playback.session_mut().kind = Some(Kind::Video);
+    w1.playback.session_mut().state.loaded = false;
+    w1.playback.session_mut().state.paused = false;
+    w1.finish_media_open();
+    assert!(w1.playback.session().commands.is_empty());
+    assert!(w1.should_claim_playback_after_open());
+    assert!(w1.holds_active_playback_claim());
+
+    w1.shutdown_plugins();
+    w2.shutdown_plugins();
+}
+
+#[test]
+fn exclusive_playback_propagates_plugin_resume_pause_toggle_and_stop_claims() {
+    let dir = TempAppDir::new("exclusive-plugin");
+    let (mut app, _, _, _) = build_test_app_model(&dir, Rc::default());
+    app.playback.session_mut().async_pause = true;
+    app.playback.session_mut().state.paused = true;
+
+    let cmd_spec = |id: &str| CommandSpec {
+        id: id.into(),
+        title: id.into(),
+        subtitle: None,
+        shortcut_hint: None,
+        context_menu: false,
+    };
+    let empty_reply = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: vec![] }).unwrap();
+    let resume_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetPaused { paused: false }],
+    })
+    .unwrap();
+    let pause_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetPaused { paused: true }],
+    })
+    .unwrap();
+    let toggle_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::TogglePlayback],
+    })
+    .unwrap();
+    let resume_then_pause_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![
+            HostCommand::SetPaused { paused: false },
+            HostCommand::SetPaused { paused: true },
+        ],
+    })
+    .unwrap();
+    let stop_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::StopPlayback],
+    })
+    .unwrap();
+
+    let wat = build_simple_routed_wat(
+        &[
+            (b"cmd_resm", &resume_reply),
+            (b"cmd_paus", &pause_reply),
+            (b"cmd_togl", &toggle_reply),
+            (b"cmd_both", &resume_then_pause_reply),
+            (b"cmd_stop", &stop_reply),
+        ],
+        &empty_reply,
+    );
+    let zip = package_model_plugin_zip(
+        "demo.ctrl",
+        &[Capability::ControlPlayback],
+        &[
+            cmd_spec("cmd_resm"),
+            cmd_spec("cmd_paus"),
+            cmd_spec("cmd_togl"),
+            cmd_spec("cmd_both"),
+            cmd_spec("cmd_stop"),
+        ],
+        None,
+        &wat,
+    );
+    install_plugin_with_grants(
+        &mut app,
+        &dir,
+        "demo.ctrl",
+        &zip,
+        BTreeSet::from([Capability::ControlPlayback]),
+    );
+
+    let run_cmd = |app: &mut AppModel<MockAppSession>, cmd: &str| -> crate::PluginBatchOutcome {
+        app.playback.session_mut().commands.clear();
+        let mut combined = app.invoke_plugin_command("demo.ctrl", cmd, Instant::now());
+        wait_until_app(cmd, || {
+            let (out, _) = app.poll_plugins(Instant::now());
+            let changed = out.domain.playback_changed || !out.effects.is_empty();
+            combined.merge(out);
+            changed
+        });
+        combined
+    };
+
+    // 1. Plugin `SetPaused(false)` on paused Video claims playback and marks unpause pending.
+    let res = run_cmd(&mut app, "cmd_resm");
+    assert!(res.claimed_playback);
+    assert!(app.holds_active_playback_claim());
+    assert_eq!(app.playback.session().commands, ["SetPaused(false)"]);
+
+    // 2. Sibling yield during async unpause still pauses; stale `Paused(false)` is suppressed.
+    assert!(app.yield_playback_to_sibling());
+    assert!(!app.holds_active_playback_claim());
+    assert!(
+        !app.process_session_updates(vec![SessionEvent::Paused(false)], false, Instant::now())
+            .became_actively_playing
+    );
+    let _ = app.process_session_updates(vec![SessionEvent::Paused(true)], false, Instant::now());
+
+    // 3. Plugin `TogglePlayback` while paused claims playback; `SetPaused(true)` does not.
+    let tog = run_cmd(&mut app, "cmd_togl");
+    assert!(tog.claimed_playback);
+    assert!(app.holds_active_playback_claim());
+    let pau = run_cmd(&mut app, "cmd_paus");
+    assert!(!pau.claimed_playback);
+    assert!(!app.holds_active_playback_claim());
+    let _ = app.process_session_updates(
+        vec![SessionEvent::Paused(false), SessionEvent::Paused(true)],
+        false,
+        Instant::now(),
+    );
+
+    // 3b. Plugin `TogglePlayback` mid-yield (while `SetPaused(true)` is still in flight)
+    //     unpauses in mpv and claims playback cleanly.
+    let _ = app.process_session_updates(vec![SessionEvent::Paused(false)], false, Instant::now());
+    assert!(app.yield_playback_to_sibling());
+    assert!(!app.holds_active_playback_claim());
+    let tog_mid_yield = run_cmd(&mut app, "cmd_togl");
+    assert!(tog_mid_yield.claimed_playback);
+    assert!(app.holds_active_playback_claim());
+    let _ = app.process_session_updates(
+        vec![SessionEvent::Paused(true), SessionEvent::Paused(false)],
+        false,
+        Instant::now(),
+    );
+    let _ = app.process_session_updates(vec![SessionEvent::Paused(true)], false, Instant::now());
+
+    // 4. Same-batch `[SetPaused(false), SetPaused(true)]` never claims and suppresses stale ack.
+    let both = run_cmd(&mut app, "cmd_both");
+    assert!(!both.claimed_playback);
+    assert!(!app.holds_active_playback_claim());
+    assert!(
+        !app.process_session_updates(vec![SessionEvent::Paused(false)], false, Instant::now())
+            .became_actively_playing
+    );
+    let _ = app.process_session_updates(vec![SessionEvent::Paused(true)], false, Instant::now());
+
+    // 5. Plugin `SetPaused(false)` on a still Photo never claims playback.
+    app.playback.session_mut().kind = Some(Kind::Photo);
+    let photo_res = run_cmd(&mut app, "cmd_resm");
+    assert!(!photo_res.claimed_playback);
+    assert!(!app.holds_active_playback_claim());
+
+    // 6. Plugin `StopPlayback` clears any pending yield/unpause claim.
+    app.playback.session_mut().kind = Some(Kind::Video);
+    let _ = run_cmd(&mut app, "cmd_resm");
+    assert!(app.holds_active_playback_claim());
+    let stop = run_cmd(&mut app, "cmd_stop");
+    assert!(!stop.claimed_playback);
+    assert!(!app.holds_active_playback_claim());
+
     app.shutdown_plugins();
 }

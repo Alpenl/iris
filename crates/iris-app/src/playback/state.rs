@@ -102,6 +102,12 @@ pub const fn should_recover_after_gpu_reset(
     }
 }
 
+/// Pure predicate identifying active timed (`Video` / `Audio`) playback.
+/// Still photos, unloaded/opening media, paused items, and EOF-settled items return `false`.
+pub const fn is_actively_playing(kind: Option<Kind>, state: &PlaybackState) -> bool {
+    matches!(kind, Some(Kind::Video | Kind::Audio)) && state.loaded && !state.paused && !state.ended
+}
+
 /// Pure target-state calculation for the platform display sleep preventer (`IOPMAssertion` / `SetThreadExecutionState`).
 pub const fn should_prevent_display_sleep(kind: Option<Kind>, state: &PlaybackState) -> bool {
     matches!(kind, Some(Kind::Video)) && state.loaded && !state.paused && !state.ended
@@ -159,6 +165,16 @@ pub struct PlaybackOrchestrator<S = Session> {
     /// Armed by forward `frame_step` so stepping onto the final frame never auto-advances.
     pub(super) frame_step_pending: bool,
     pub(super) folder_playback: Option<super::folder_skip::FolderPlayback>,
+    /// Set when this window yielded timed playback to a sibling (or cancelled an in-flight
+    /// unpause) until mpv acknowledges `SessionEvent::Paused(true)` or this window explicitly
+    /// resumes/starts timed playback. Suppresses stale `Paused(false)` / `Loaded` bounce-backs.
+    pub(super) yielded: bool,
+    /// Load generation of an in-flight timed media prepare/open that was yielded to a sibling
+    /// before playback settled, so completion stays paused without claiming playback.
+    pub(super) yielded_load_generation: Option<u64>,
+    /// Set when an explicit unpause was sent while `state.paused || state.ended || yielded`
+    /// remained true asynchronously, so a sibling yield before mpv's ack still sends `SetPaused(true)`.
+    pub(super) unpause_pending: bool,
 }
 
 impl PlaybackOrchestrator<Session> {
@@ -218,6 +234,9 @@ impl<S> PlaybackOrchestrator<S> {
             scrub_seek_pending: false,
             frame_step_pending: false,
             folder_playback: None,
+            yielded: false,
+            yielded_load_generation: None,
+            unpause_pending: false,
         }
     }
 
@@ -280,6 +299,20 @@ impl<S> PlaybackOrchestrator<S> {
     pub fn cached_stats(&self) -> Option<&MediaStats> {
         self.cached_stats.as_ref()
     }
+
+    pub(crate) fn on_playback_stopped(&mut self) {
+        self.yielded = false;
+        self.yielded_load_generation = None;
+        self.unpause_pending = false;
+    }
+
+    pub(super) const fn is_yielded(&self) -> bool {
+        self.yielded
+            || match self.yielded_load_generation {
+                Some(generation) => generation == self.load_generation,
+                None => false,
+            }
+    }
 }
 
 impl<S: SessionPort> PlaybackOrchestrator<S> {
@@ -304,6 +337,35 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// Target state for the platform display sleep preventer.
     pub fn should_prevent_sleep(&self) -> bool {
         should_prevent_display_sleep(self.session.kind(), self.session.state())
+    }
+
+    /// Returns `true` when this orchestrator is actively playing timed (`Video` / `Audio`) media.
+    pub fn is_actively_playing(&self) -> bool {
+        is_actively_playing(self.session.kind(), self.session.state())
+    }
+
+    pub(super) fn is_timed_media(&self) -> bool {
+        matches!(self.session.kind(), Some(Kind::Video | Kind::Audio)) && !self.session.is_failed()
+    }
+
+    /// Returns `true` right after a media open commits iff this window opened timed (`Video` /
+    /// `Audio`) media unpaused and was not yielded to a sibling while preparing.
+    pub fn should_claim_playback_after_open(&self, media_load_pending: bool) -> bool {
+        if media_load_pending || !self.is_timed_media() || self.is_yielded() {
+            return false;
+        }
+        let st = self.session.state();
+        !st.paused && !st.ended
+    }
+
+    /// Returns `true` when this window currently holds a non-yielded active, opening-unpaused,
+    /// or unpausing timed playback claim (guards deferred cross-window claim tasks against races).
+    pub fn holds_active_playback_claim(&self) -> bool {
+        if !self.is_timed_media() || self.is_yielded() {
+            return false;
+        }
+        let st = self.session.state();
+        (!st.paused && !st.ended) || self.unpause_pending
     }
 
     /// Concise media badge string (`LIVE · 1920×1080 · 硬解 videotoolbox`, colour profile, or `音频`).

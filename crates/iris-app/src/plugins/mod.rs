@@ -56,6 +56,7 @@ pub use iris_plugin_host::{
     RegistryEntry, RegistryKind, SourceError,
 };
 pub use modal::{PluginModalState, ViewTimerSlot, run_view_timer};
+pub(crate) use ports::PluginPlaybackMutation;
 pub use ports::{
     OpenUrlOutcome, PlayerProgress, PluginBatchOutcome, PluginContext, PluginDomainChanges,
     PluginSideEffect, SessionPort,

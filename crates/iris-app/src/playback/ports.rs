@@ -419,6 +419,9 @@ pub struct PlaybackEventReport {
     pub ended: bool,
     pub cache_end: Option<f64>,
     pub clock_changed: bool,
+    /// Edge-triggered (`!was_actively_playing && now_actively_playing`) for timed (`Video` /
+    /// `Audio`) playback, suppressed while a media load is pending or this window yielded.
+    pub became_actively_playing: bool,
     pub should_flush_subtitles: bool,
     pub sleep_prevent_active: bool,
     /// `Some(Some(info))` updates OS Now Playing, `Some(None)` clears it, `None` keeps prior state (throttled).
@@ -438,6 +441,8 @@ pub struct PlaybackActionOutcome {
     pub error: Option<anyhow::Error>,
     pub reset_image_view: bool,
     pub flip_pan_axis: Option<usize>,
+    /// `true` when this action explicitly resumed timed (`Video` / `Audio`) playback.
+    pub claimed_playback: bool,
 }
 
 /// Normalized hardware/system media key input routed into [`super::PlaybackOrchestrator`].
@@ -455,7 +460,7 @@ pub enum MediaKeyInput {
 #[derive(Debug)]
 pub enum MediaKeyOutcome {
     Ignored,
-    Executed,
+    Executed { claimed_playback: bool },
     StepQueue { delta: isize },
     Failed(anyhow::Error),
 }

@@ -44,7 +44,7 @@ pub use playback::{
     PlaybackOrchestrator, PlaybackView, PlayerProgress, SessionPort, SlideshowContext,
     SlideshowInterval, SlideshowState, SlideshowTick, SubtitleFlushOutcome, VideoAttachSlot,
     WindowShutdownCoordinator, aspect_label, audio_channels_label, audio_eq_preset_label,
-    compute_now_playing, deinterlace_label, player_action_error_label,
+    compute_now_playing, deinterlace_label, is_actively_playing, player_action_error_label,
     should_prevent_display_sleep, should_recover_after_gpu_reset, split_open_paths, track_label,
     video_eq_profile_label,
 };

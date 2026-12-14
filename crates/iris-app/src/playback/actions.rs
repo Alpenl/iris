@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use iris_core::library::{self, Kind};
 use iris_core::player::{
     AspectMode, Command, TrackKind, format_time, step_speed, step_speed_by_cents,
 };
@@ -100,15 +101,105 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.execute_with_osd(Command::ClearAbLoop, Some(osd.into()))
     }
 
+    pub(crate) fn note_explicit_unpause_sent(&mut self, was_yielded: bool) -> bool {
+        self.yielded = false;
+        self.yielded_load_generation = None;
+        if !self.is_timed_media() {
+            self.unpause_pending = false;
+            return false;
+        }
+        let st = self.session.state();
+        self.unpause_pending = st.paused || st.ended || was_yielded;
+        true
+    }
+
+    pub(crate) fn note_explicit_pause_sent(&mut self, superseded_unpause: bool) {
+        let had_unpause_in_flight =
+            std::mem::replace(&mut self.unpause_pending, false) || superseded_unpause;
+        if had_unpause_in_flight && self.is_timed_media() {
+            // Suppress any stale `Paused(false)` ack from the superseded unpause until
+            // mpv delivers `Paused(true)` for this pause command.
+            self.yielded = true;
+        }
+    }
+
+    pub(crate) fn reconcile_plugin_resume(&mut self) -> bool {
+        let was_yielded = self.yielded;
+        self.note_explicit_unpause_sent(was_yielded)
+    }
+
+    pub(crate) fn reconcile_plugin_toggle(&mut self, was_paused_or_ended: bool) -> bool {
+        let was_yielded = self.yielded;
+        let effectively_paused = (was_paused_or_ended && !self.unpause_pending) || was_yielded;
+        if effectively_paused {
+            self.note_explicit_unpause_sent(was_yielded)
+        } else {
+            self.note_explicit_pause_sent(false);
+            false
+        }
+    }
+
+    /// Silently yields active, opening, or pending timed (`Video` / `Audio`) playback to a
+    /// sibling window without showing any OSD.
+    ///
+    /// Returns `true` when this window paused an active/opening/unpausing timed session or
+    /// marked an in-flight timed media load to open paused; returns `false` and does nothing
+    /// for still photos, idle/failed/ended sessions, or already-paused/already-yielded windows.
+    pub fn yield_playback(&mut self, media_load_pending: bool) -> bool {
+        let mut yielded_any = false;
+        if media_load_pending
+            && !self
+                .pending_path
+                .as_deref()
+                .is_some_and(|p| library::kind_of(p) == Some(Kind::Photo))
+            && self.yielded_load_generation != Some(self.load_generation)
+        {
+            self.yielded_load_generation = Some(self.load_generation);
+            yielded_any = true;
+        }
+        if self.is_timed_media() {
+            let st = self.session.state();
+            let active_or_starting =
+                (!st.paused && !st.ended && !self.yielded) || self.unpause_pending;
+            if active_or_starting {
+                let was_loaded = st.loaded;
+                if self.session.execute(Command::SetPaused(true)).is_ok() {
+                    self.unpause_pending = false;
+                    self.yielded = true;
+                    if !was_loaded {
+                        self.yielded_load_generation = Some(self.load_generation);
+                    }
+                    yielded_any = true;
+                }
+            }
+        }
+        yielded_any
+    }
+
     pub fn toggle_pause(&mut self) -> PlaybackActionOutcome {
         let st = self.session.state();
-        let next_paused = !st.paused && !st.ended;
+        let was_yielded = self.yielded;
+        let effectively_paused = (st.paused && !self.unpause_pending) || st.ended || was_yielded;
+        let next_paused = !effectively_paused;
         let label = if next_paused {
             self.locale.pick("暂停", "Paused")
         } else {
             self.locale.pick("播放", "Playing")
         };
-        self.execute_with_osd(Command::TogglePlayback, Some(label.into()))
+        let cmd = if was_yielded || self.unpause_pending {
+            Command::SetPaused(next_paused)
+        } else {
+            Command::TogglePlayback
+        };
+        let mut out = self.execute_with_osd(cmd, Some(label.into()));
+        if out.error.is_none() {
+            if next_paused {
+                self.note_explicit_pause_sent(false);
+            } else {
+                out.claimed_playback = self.note_explicit_unpause_sent(was_yielded);
+            }
+        }
+        out
     }
 
     pub fn seek_relative_step(&mut self, step: f64, forward: bool) -> PlaybackActionOutcome {
@@ -142,23 +233,23 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// Replays the active track from `0` without reopening the stream.
     pub fn replay_current(&mut self) -> PlaybackActionOutcome {
         let st = self.session.state();
-        if !st.loaded
-            || st.is_live
-            || !matches!(
-                self.session.kind(),
-                Some(iris_core::library::Kind::Video | iris_core::library::Kind::Audio)
-            )
-        {
+        if !st.loaded || st.is_live || !self.is_timed_media() {
             return PlaybackActionOutcome::default();
         }
         self.scrub_seek_pending = false;
         self.frame_step_pending = false;
-        let cmd = if st.ended {
+        let was_ended = st.ended;
+        let was_yielded = self.yielded;
+        let cmd = if was_ended {
             Command::SetPaused(false)
         } else {
             Command::SeekAbsolute(0.0)
         };
-        self.execute_with_osd(cmd, None)
+        let mut out = self.execute_with_osd(cmd, None);
+        if out.error.is_none() && was_ended {
+            out.claimed_playback = self.note_explicit_unpause_sent(was_yielded);
+        }
+        out
     }
 
     pub fn frame_step(&mut self, forward: bool) -> PlaybackActionOutcome {
@@ -736,21 +827,56 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// Resolves a platform [`MediaKeyInput`] against current session state.
     pub fn handle_media_key(&mut self, key: MediaKeyInput) -> MediaKeyOutcome {
         let state = self.session.state();
-        let cmd = match key {
-            MediaKeyInput::Play if state.paused || state.ended => Some(Command::TogglePlayback),
-            MediaKeyInput::Play => None,
-            MediaKeyInput::Pause if !state.paused && !state.ended => Some(Command::TogglePlayback),
-            MediaKeyInput::Pause => None,
-            MediaKeyInput::Toggle => Some(Command::TogglePlayback),
+        let was_yielded = self.yielded;
+        let effectively_paused =
+            (state.paused && !self.unpause_pending) || state.ended || was_yielded;
+        let (cmd, pause_intent) = match key {
+            MediaKeyInput::Play if effectively_paused => {
+                let cmd = if was_yielded || self.unpause_pending {
+                    Command::SetPaused(false)
+                } else {
+                    Command::TogglePlayback
+                };
+                (Some(cmd), Some(false))
+            }
+            MediaKeyInput::Play => (None, None),
+            MediaKeyInput::Pause if !effectively_paused => {
+                let cmd = if self.unpause_pending {
+                    Command::SetPaused(true)
+                } else {
+                    Command::TogglePlayback
+                };
+                (Some(cmd), Some(true))
+            }
+            MediaKeyInput::Pause => (None, None),
+            MediaKeyInput::Toggle => {
+                let next_paused = !effectively_paused;
+                let cmd = if was_yielded || self.unpause_pending {
+                    Command::SetPaused(next_paused)
+                } else {
+                    Command::TogglePlayback
+                };
+                (Some(cmd), Some(next_paused))
+            }
             MediaKeyInput::Next => return MediaKeyOutcome::StepQueue { delta: 1 },
             MediaKeyInput::Prev => return MediaKeyOutcome::StepQueue { delta: -1 },
-            MediaKeyInput::Seek(seconds) => Some(Command::SeekAbsolute(seconds)),
+            MediaKeyInput::Seek(seconds) => (Some(Command::SeekAbsolute(seconds)), None),
         };
         let Some(command) = cmd else {
             return MediaKeyOutcome::Ignored;
         };
         match self.execute_transport(command) {
-            Ok(()) => MediaKeyOutcome::Executed,
+            Ok(()) => {
+                let claimed_playback = match pause_intent {
+                    Some(false) => self.note_explicit_unpause_sent(was_yielded),
+                    Some(true) => {
+                        self.note_explicit_pause_sent(false);
+                        false
+                    }
+                    None => false,
+                };
+                MediaKeyOutcome::Executed { claimed_playback }
+            }
             Err(err) => MediaKeyOutcome::Failed(err),
         }
     }

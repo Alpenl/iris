@@ -71,6 +71,9 @@ impl WindowShell {
         }
 
         self.sleep_preventer.set_active(report.sleep_prevent_active);
+        if report.became_actively_playing {
+            WindowManager::defer_claim_active_playback(self.window_id, cx);
+        }
         if self.catalog().last_save().elapsed() >= SAVE_EVERY {
             self.save_progress_periodic(cx);
         }
@@ -278,9 +281,12 @@ impl WindowShell {
         self.scan_visible_favorites(cx);
         self.scroll_directory_to_current();
         self.sync_photo_load_ui(cx);
+        let wid = self.window_id;
+        if self.app.should_claim_playback_after_open() {
+            WindowManager::defer_claim_active_playback(wid, cx);
+        }
         self.sync_now_playing(true, cx);
         self.announce_plugin_media_if_loaded(cx);
-        let wid = self.window_id;
         cx.defer(move |cx| {
             WindowManager::broadcast_store_sync(wid, cx);
             WindowManager::maybe_flush_deferred_github_updates(cx);

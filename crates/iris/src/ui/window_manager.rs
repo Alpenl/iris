@@ -5,6 +5,7 @@
 //! - singleton `Arc<PluginUpdaterHandle>` (`ThreadRole::PluginUpdater`) with deterministic initiating/MRU modal routing
 //! - singleton `UpdaterController` (`ThreadRole::AppUpdater`, cap = 1) mirrored into every window's titlebar & Settings UI
 //! - single app-level macOS `MediaKeyBridge` (`MPRemoteCommandCenter` / `MPNowPlayingInfoCenter`) with active/playing arbitration
+//! - process-wide exclusive active timed playback (`Video | Audio` yield coordination across sibling windows)
 //! - single `debug::control_channel()` (`ThreadRole::ControlPipe`, cap = 1)
 //!
 //! ## Borrow & Re-entrancy Rule
@@ -88,6 +89,7 @@ pub(crate) struct WindowManager {
     updater: UpdaterController,
     media_keys: Option<platform::MediaKeyBridge>,
     now_playing_owner: Option<u64>,
+    pending_playback_claims: Vec<u64>,
     shutting_down_app: bool,
     syncing_workbench: bool,
     syncing_stores: bool,
@@ -255,6 +257,19 @@ pub(crate) fn select_macos_now_playing_owner(
         .map(|&(id, _, _)| id)
 }
 
+/// Picks the newest claimant in chronological order that is still alive and
+/// holds an active timed-media playback claim.
+fn resolve_playback_claim_winner(
+    claimants: &[u64],
+    mut still_claiming: impl FnMut(u64) -> bool,
+) -> Option<u64> {
+    claimants
+        .iter()
+        .rev()
+        .copied()
+        .find(|&id| still_claiming(id))
+}
+
 impl WindowManager {
     /// Initializes app-level singletons, spawns background coordinators, and opens the first window.
     pub(crate) fn bootstrap(
@@ -298,6 +313,7 @@ impl WindowManager {
             updater,
             media_keys,
             now_playing_owner: None,
+            pending_playback_claims: Vec::new(),
             shutting_down_app: false,
             syncing_workbench: false,
             syncing_stores: false,
@@ -819,6 +835,7 @@ impl WindowManager {
             if mgr.now_playing_owner == Some(window_id) {
                 mgr.now_playing_owner = None;
             }
+            mgr.pending_playback_claims.retain(|&id| id != window_id);
             mgr.windows.is_empty()
         };
         if became_empty {
@@ -889,6 +906,7 @@ impl WindowManager {
         mgr.github_updater.shutdown();
         mgr.media_keys.take();
         mgr.now_playing_owner = None;
+        mgr.pending_playback_claims.clear();
         mgr.plugin_host.shutdown();
     }
 
@@ -1402,7 +1420,98 @@ impl WindowManager {
         Self::mirror_app_updater_state(None, cx);
     }
 
-    // ---- App-level macOS MediaKeyBridge & Now Playing arbitration ----
+    // ---- Process-wide exclusive active playback & macOS Now Playing arbitration ----
+
+    /// Schedules deferred cross-window exclusive active playback coordination for
+    /// `active_window_id`. Multiple claims queued in the same GPUI turn are resolved
+    /// once in reverse chronological order (newest live still-claiming window wins),
+    /// so an earlier claim never pauses a newer claimant and a closed/paused claimant
+    /// falls back cleanly to the previous live claimant.
+    pub(super) fn defer_claim_active_playback(active_window_id: u64, cx: &mut App) {
+        if !cx.has_global::<Self>() {
+            return;
+        }
+        let schedule = {
+            let mgr = cx.global_mut::<Self>();
+            if mgr.shutting_down_app {
+                return;
+            }
+            let was_empty = mgr.pending_playback_claims.is_empty();
+            mgr.pending_playback_claims
+                .retain(|&id| id != active_window_id);
+            mgr.pending_playback_claims.push(active_window_id);
+            was_empty
+        };
+        if schedule {
+            cx.defer(Self::flush_playback_claims);
+        }
+    }
+
+    fn flush_playback_claims(cx: &mut App) {
+        if !cx.has_global::<Self>() {
+            return;
+        }
+        let claimants = {
+            let mgr = cx.global_mut::<Self>();
+            if mgr.shutting_down_app {
+                mgr.pending_playback_claims.clear();
+                return;
+            }
+            std::mem::take(&mut mgr.pending_playback_claims)
+        };
+        if claimants.is_empty() {
+            return;
+        }
+        let windows = Self::live_windows(cx);
+        let winner = resolve_playback_claim_winner(&claimants, |id| {
+            windows
+                .iter()
+                .find(|w| w.id == id)
+                .and_then(|w| w.shell.upgrade())
+                .is_some_and(|shell| shell.read(cx).app.holds_active_playback_claim())
+        });
+        if let Some(winner_id) = winner {
+            Self::claim_active_playback(winner_id, cx);
+        }
+    }
+
+    /// Enforces process-wide exclusive active timed playback (`Kind::Video | Kind::Audio`):
+    /// when `active_window_id` still holds an active playback claim, silently pauses every
+    /// sibling window (and marks in-flight non-photo sibling loads to open paused) without
+    /// showing a background pause OSD, then refreshes macOS Now Playing focus.
+    pub(super) fn claim_active_playback(active_window_id: u64, cx: &mut App) {
+        if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
+            return;
+        }
+        let windows = Self::live_windows(cx);
+        let still_claiming = windows
+            .iter()
+            .find(|w| w.id == active_window_id)
+            .and_then(|w| w.shell.upgrade())
+            .is_some_and(|shell| shell.read(cx).app.holds_active_playback_claim());
+        if !still_claiming {
+            return;
+        }
+        for win in &windows {
+            if win.id == active_window_id {
+                continue;
+            }
+            if let Some(shell) = win.shell.upgrade() {
+                shell.update(cx, |shell, cx| {
+                    if shell.app.yield_playback_to_sibling() {
+                        shell.notify_ui(cx);
+                    }
+                });
+            }
+        }
+        if platform::IS_MACOS && cx.has_global::<Self>() {
+            let mgr = cx.global_mut::<Self>();
+            if !mgr.shutting_down_app {
+                mgr.now_playing_owner = Some(active_window_id);
+            }
+        }
+        Self::refresh_macos_now_playing(cx);
+    }
 
     pub(super) fn refresh_macos_now_playing(cx: &mut App) {
         if !platform::IS_MACOS
@@ -1422,7 +1531,7 @@ impl WindowManager {
                 let np = m.app.current_now_playing_snapshot();
                 let st = m.playback_view().state().clone();
                 let has_media = np.is_some();
-                let playing = has_media && st.loaded && !st.paused && !st.ended;
+                let playing = has_media && m.app.holds_active_playback_claim();
                 candidates.push((w.id, has_media, playing));
                 snapshots.push((w.id, np, st));
             }
@@ -1626,7 +1735,10 @@ impl WindowManager {
 mod tests {
     use gpui::{Bounds, point, px, size};
 
-    use super::{CASCADE_STEP_PX, cascade_window_bounds, select_macos_now_playing_owner};
+    use super::{
+        CASCADE_STEP_PX, cascade_window_bounds, resolve_playback_claim_winner,
+        select_macos_now_playing_owner,
+    };
 
     #[test]
     fn cascade_window_bounds_offsets_and_wraps_cleanly_within_display() {
@@ -1687,5 +1799,37 @@ mod tests {
             select_macos_now_playing_owner(Some(1), &[(2, false, false)]),
             None
         );
+        // Yielding focused Window 1 while background Window 2 claims playback hands off immediately.
+        assert_eq!(
+            select_macos_now_playing_owner(Some(1), &[(1, true, false), (2, true, true)]),
+            Some(2)
+        );
+        // Focused photo window + transiently paused windows preserve newly claimed owner (Window 2).
+        assert_eq!(
+            select_macos_now_playing_owner(
+                Some(2),
+                &[(3, false, false), (1, true, false), (2, true, false)]
+            ),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn playback_claim_winner_prefers_newest_live_claimant_and_falls_back_on_stale() {
+        // Single active claimant wins.
+        assert_eq!(resolve_playback_claim_winner(&[1], |id| id == 1), Some(1));
+        // Multiple claimants in the same turn: newest claimant wins so older never yields newer.
+        assert_eq!(
+            resolve_playback_claim_winner(&[1, 2], |id| id == 1 || id == 2),
+            Some(2)
+        );
+        // If newest claimant paused/closed before flush, fall back cleanly to earlier live claimant.
+        assert_eq!(
+            resolve_playback_claim_winner(&[1, 2], |id| id == 1),
+            Some(1)
+        );
+        // If no claimant still holds an active claim, yield nothing.
+        assert_eq!(resolve_playback_claim_winner(&[1, 2], |_| false), None);
+        assert_eq!(resolve_playback_claim_winner(&[], |_| true), None);
     }
 }

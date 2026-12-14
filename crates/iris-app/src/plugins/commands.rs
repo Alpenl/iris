@@ -10,7 +10,8 @@ use iris_plugin_host::SourceError;
 
 use super::PluginController;
 use super::ports::{
-    OpenUrlOutcome, PluginBatchOutcome, PluginContext, PluginSideEffect, SessionPort,
+    OpenUrlOutcome, PluginBatchOutcome, PluginContext, PluginPlaybackMutation, PluginSideEffect,
+    SessionPort,
 };
 use super::sources::{
     ActiveSource, PendingBrowseRequest, PendingResolveRequest, PendingSourceErrorTarget,
@@ -683,6 +684,8 @@ impl PluginController {
             self.stream.clear_resolved_timeline();
             self.clear_last_state_snapshot();
             out.merge(self.reset_timed_overlays());
+            out.playback_mutation = Some(PluginPlaybackMutation::Stopped);
+            out.claimed_playback = false;
             out.domain.stream_meta_cleared = true;
             out.domain.playback_changed = true;
             out.effects.push(PluginSideEffect::PlaybackStopped);

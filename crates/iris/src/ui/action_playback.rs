@@ -18,6 +18,7 @@ use super::actions::{
     SubDelayReset, SubSeekNext, SubSeekPrev, ToggleLoop, ToggleMute, TogglePause, ToggleSubs,
     VolumeDown, VolumeUp,
 };
+use super::window_manager::WindowManager;
 
 impl WindowShell {
     pub(in crate::ui) fn apply_playback_action(
@@ -30,6 +31,9 @@ impl WindowShell {
             let loc = self.ui_locale();
             self.show_error_toast(super::strings::errors::player_action_error(loc, &error), cx);
             return;
+        }
+        if outcome.claimed_playback {
+            WindowManager::defer_claim_active_playback(self.window_id, cx);
         }
         if outcome.reset_image_view {
             self.app.playback_mut().take_pending_photo_actual();

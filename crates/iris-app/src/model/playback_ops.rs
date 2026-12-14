@@ -421,4 +421,23 @@ impl<S: SessionPort> AppModel<S> {
         }
         report
     }
+
+    /// Silently yields active, opening, or pending timed (`Video` / `Audio`) playback in this
+    /// window to a sibling window that claimed playback (no OSD).
+    pub fn yield_playback_to_sibling(&mut self) -> bool {
+        self.playback.yield_playback(self.has_media_load_pending())
+    }
+
+    /// Returns `true` right after a media open commits iff this window opened timed (`Video` /
+    /// `Audio`) media unpaused and was not yielded to a sibling while preparing.
+    pub fn should_claim_playback_after_open(&self) -> bool {
+        self.playback
+            .should_claim_playback_after_open(self.has_media_load_pending())
+    }
+
+    /// Returns `true` when this window currently holds a non-yielded active, opening-unpaused,
+    /// or unpausing timed playback claim (guards deferred cross-window claim tasks against races).
+    pub fn holds_active_playback_claim(&self) -> bool {
+        self.playback.holds_active_playback_claim()
+    }
 }

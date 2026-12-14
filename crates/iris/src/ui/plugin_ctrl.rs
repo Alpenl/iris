@@ -145,6 +145,9 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let d = outcome.domain;
+        if outcome.claimed_playback {
+            WindowManager::defer_claim_active_playback(self.window_id, cx);
+        }
 
         let sidebar_plugins_visible = self.visible_plugin_panel().is_some();
         let mut dirty = should_repaint_plugin_outcome(
@@ -516,6 +519,7 @@ impl WindowShell {
         if state_dirty {
             let state_out = self.app.broadcast_plugin_state_changed(now);
             if state_out.status_changed
+                || state_out.claimed_playback
                 || state_out.dirty_slots != Default::default()
                 || state_out.domain != Default::default()
                 || !state_out.effects.is_empty()
@@ -562,6 +566,7 @@ impl WindowShell {
     ) {
         let out = self.app.broadcast_plugin_workspace_changed(Instant::now());
         if out.status_changed
+            || out.claimed_playback
             || out.dirty_slots != Default::default()
             || out.domain != Default::default()
             || !out.effects.is_empty()
@@ -577,6 +582,7 @@ impl WindowShell {
     ) {
         let out = self.app.broadcast_plugin_queue_changed(Instant::now());
         if out.status_changed
+            || out.claimed_playback
             || out.dirty_slots != Default::default()
             || out.domain != Default::default()
             || !out.effects.is_empty()
