@@ -458,6 +458,38 @@ cargo test --release --locked -p iris-plugin-host --lib stream::tests::bench::lo
 
 以上调试构建的结果不用于评估性能。GPUI 0.3.0 和 0.2.2 的发布构建仍待同机对照测量。
 
+### 插件生态与工作台契约验证（Issue #269 / API 0.0.3）
+
+基于 `gpui-0.3.0` 分支推进 Issue #269（API `0.0.3`）。本节严格区分**Linux 无头环境已覆盖的自动化契约测试**与**尚待 macOS / Windows CI 及实体机验证的原生平台项**；精确全仓测试计数将在 Wave 4 UI 集成合入后的最终整合树上统一跑通并定稿。
+
+#### 7 项关闭条件映射
+
+| 关闭条件 | 核心契约与验证套件 | Linux 无头自动化状态 | 原生平台 / 实机状态 |
+|---|---|---|---|
+| 1. API `0.0.3` 声明式工作台、本地化与规范校验一致 | `iris-api`（`workbench_view`、`i18n`、`v2/{manifest,wire,source,enhance}`）、`iris-plugin-sdk`（`workbench_view` 构建器与 `examples/validate-manifest.rs`）、`scripts/test_iris_plugin_cli.py`（`check`/`pack`/`preview`/`--template workbench` 与 `UNVERIFIED` 语义）、`scripts/build-official-plugins.py --check --output Resources/Plugins`、4 个新示例包（`example.amber-dial`、`example.amber-dial-marks`、`example.deep-cinema`、`example.subtitle-translator`） | 已落地并由单测与 CLI 套件覆盖 | 需 macOS / Windows CI 全量重跑 |
+| 2. 安全模式零插件运行与单实例 / Fail-Closed 保护 | `iris-core::safe_mode`（`StartupHealthStore` 2 次崩溃循环、零 PII、Fail-Closed 损坏保护）、`iris-plugin-host::tests::lifecycle_and_safe_mode`（零 `Hub`/`RuntimeEngine`/`IoPool`/`PluginCoordinator`/Wasm 断言、只读 `SafeModeInventory`、安全卸载与 `begin_host_annotation` 可用性）；Wave 3 `iris-app` 安全模式编排与 `iris` 平台 Shift/原生弹窗/单实例冲突守卫 | 核心与宿主已覆盖；应用与平台接入随 Wave 3 合入复验 | 需 macOS (`NSAlert`/`CGEventSourceFlagsState`) 与 Windows (`MessageBoxW`/`GetAsyncKeyState`/命名管道互斥) 实机点验 |
+| 3. 按需懒激活、多插件零编译启动与 30s 待机安全回收 | `iris-plugin-host::tests::lifecycle_and_safe_mode`（50 个启用 Wasm 插件静态发现零编译/实例化、多窗并发激活合并、依赖归零后 `STANDBY_TTL` 回收且保留 `Module` 缓存、活跃流与增强附件存在时绝不回收） | 已落地并覆盖 | 需 macOS / Windows CI 全量重跑 |
+| 4. 可归因故障隔离与 `PendingFirstUse` 更新提交边界 | `iris-plugin-host::tests::lifecycle_and_safe_mode`（版本+摘要 2 次可归因初始化失败持久化挂起、非可归因失败不计次、多窗共享失败计 1 次、更新候选 `PendingFirstUse` 1 次失败丢弃暂存数据并仅合规回滚、不覆写新确认数据、不复活已撤销权限） | 已落地并覆盖 | 需 macOS / Windows CI 全量重跑 |
+| 5. 宿主中介受限字幕翻译防火墙 | `iris-core`（`Track::is_readable_text_subtitle()` 排除位图字幕与有界 `sub-text` 观测）、`iris-plugin-host::tests::subtitle_transfer_e2e`（`SubtitleTranslate` 与原始网络能力互斥、`LocalOnly`/`HostMediated` 回环验证、固定 Server A 单次投递且 Server B 接收 0 字节、普通 seek 容忍、轨道修订变更/切集/撤销/重放/摘要变更均 0 交付、日志与诊断零明文） | 已落地并覆盖 | 需 macOS / Windows CI 与真实媒体字幕轨联调 |
+| 6. 每窗工作台隔离、多页虚拟化目录与播放状态所有权仲裁 | `iris-core::ownership`（`SessionOwnership` 同值手动接管与冲突仲裁）；Wave 3 `iris-app`（窗口本地自定义工作台与基线隔离、`CatalogVisitManager` 10,000 项虚拟化/列重排焦点恢复/跨源同 ID 隔离/2 页失效游标重查/单飞 `play_entry` 与历史防重放、`ScopedPendingIntent` 与预设活跃流保护）及 `iris/assets.rs` 内容寻址 `plugin-assets/` 防串读 | 核心所有权已覆盖；应用编排与资产表随 Wave 3 合入复验 | 需真实网络 WebDAV 大目录分页基准与实窗交互复验 |
+| 7. 工作台实窗渲染、AccessKit 无障碍接入与双平台闭环 | Wave 4 `crates/iris` 自定义工作台渲染器（`ArcSpec` 拖动、`GridMetrics`、`Viewport`、辅助窗）与 GPUI 0.3.0 AccessKit 语义映射 | 待 Wave 4 落地后补齐无头契约与实窗脚本 | 待 macOS / Windows CI 与实体机验收 |
+
+#### Linux 无头自动化套件清单（Wave 4 整合后定稿精确计数）
+
+- **协议、SDK 与核心 crate**：`iris-api`、`iris-plugin-sdk`（含 `validate-manifest` 规范校验器）、`iris-core`（`safe_mode`、`ownership`、`player` 可读文本字幕与有界 `sub-text`）。
+- **插件宿主与公式化契约**：`iris-plugin-host`（单元测试含 `tests::lifecycle_and_safe_mode`、`tests::subtitle_transfer_e2e`；集成测试含 `plugin_v2_contracts`、`plugin_v2_official`、`plugin_v2_examples`）。
+- **应用编排层**：`iris-app`（安全模式、窗口本地自定义工作台、`CatalogVisitManager`、`SessionOwnership`、`ScopedPendingIntent` 与预设活跃流守卫，随 Wave 3 整合树统一跑通）。
+- **官方插件、示例与 CLI**：`iris-plugin-guides`、`iris-plugin-webdav`、4 个 API `0.0.3` 示例插件（`amber-dial`、`amber-dial-marks`、`deep-cinema`、`subtitle-translator`）、`python3 -B -m unittest scripts/test_iris_plugin_cli.py`、`python3 -B scripts/build-official-plugins.py --check --output Resources/Plugins` 及 `python3 -B scripts/check-project.py`。
+- **最终汇总计数（待 Wave 4 整合树完成全量运行后由协调回填）**：`[待定稿：最终整合树提交 SHA、各套件通过/跳过数与全仓 clippy/fmt/check-project 证据]`。
+
+#### 未验证项（待 macOS / Windows CI 与实体设备验收，未验证前不得宣称通过）
+
+1. **GPUI `0.2.2` vs `0.3.0` 发布构建性能对照**：同机 `--release` 下启动延迟、播放期 CPU/GPU、空闲重绘率与工作台渲染帧时间对照测量。
+2. **真实屏幕阅读器无障碍实测**：macOS VoiceOver 与 Windows Narrator 下对主窗口、自定义工作台（弧形 `Range`、圆形 `Button`、虚拟化 `Grid`、多页 `Pages` 与辅助窗）及原生安全模式恢复弹窗的焦点朗读、角色/值播报与键盘可达性验证。
+3. **双平台原生视频合成、多窗口与显示拓扑实测**：Windows D3D11 / DirectComposition（`WinVideoUnderlay`）与 macOS `NSView` / `CAOpenGLLayer` 下的双窗口并发播放、自定义工作台主/辅窗交互、跨 DPI 拖拽与显示器热拔插/断开恢复。
+4. **真实网络 WebDAV 大目录基准**：真实 NAS / 公网 WebDAV 环境下大目录分页吞吐、游标失效后的 2 页有界重查体验与懒激活唤醒延迟实测。
+5. **双平台完整构建与 `libmpv` 链接验收**：本机 Linux 环境无法编译 `crates/iris` 的 macOS / Windows 原生图形层，也未覆盖真实硬件解码器；最终编译、严格 Clippy（`--features iris/devtools`）与全工作区测试验收一律以 GitHub Actions 的 macOS / Windows 全量 CI 及实体机点验结果为准。
+
 ### 对抗式代码审查回归（Windows x64）
 
 - 使用自建 LGPL libmpv 运行 `cargo test --locked --workspace --future-incompat-report`，157 项通过，包括认证 HLS 原生播放、HTTP 截断处理、插件进程与 IPC 背压、凭据和历史记录迁移、预设回退及单实例确认。
