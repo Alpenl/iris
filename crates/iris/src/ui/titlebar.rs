@@ -176,7 +176,7 @@ pub(super) fn render_titlebar(
                 div()
                     .absolute()
                     .inset_0()
-                    .top(if platform::is_window_maximized(window) {
+                    .top(if window.is_maximized() {
                         px(0.)
                     } else {
                         px(4.)
@@ -538,7 +538,7 @@ pub(super) fn render_app_menu(
                 cx.stop_propagation();
             }),
         )
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(
             menu_panel("app-menu", menu_w, max_h, &m.overlays.menu_scroll, t)
                 .left(px(6.))
@@ -939,7 +939,7 @@ fn render_title_breadcrumb(
             .when(show_folder, |d| {
                 d.child(
                     ellipsis_text(folder)
-                        .flex_shrink()
+                        .flex_shrink_1()
                         .max_w(px(folder_cap))
                         .text_color(if remote_badge { t.accent } else { t.text_dim }),
                 )
@@ -1009,7 +1009,7 @@ fn render_preset_pill(
         t,
     )
     .selected(open)
-    .flex_shrink()
+    .flex_shrink_1()
     .min_w(px(0.))
     .max_w(px(if compact {
         (52. * scale).round()
@@ -1070,7 +1070,7 @@ fn render_preset_pill(
 
     div()
         .relative()
-        .flex_shrink()
+        .flex_shrink_1()
         .min_w(px(0.))
         .child(pill)
         .child(
@@ -1222,7 +1222,7 @@ fn render_update_pill(
             t,
         )
         .selected(highlight)
-        .flex_shrink()
+        .flex_shrink_1()
         .min_w(px(0.))
         .max_w(px(if compact { 40. } else { 168. }))
         .h(px(
@@ -1323,7 +1323,7 @@ fn win_controls(
     t: ThemeTokens,
 ) -> impl IntoElement {
     let loc = m.ui_locale();
-    let maximized = platform::is_window_maximized(window);
+    let maximized = window.is_maximized();
     let rest_fg = if window.is_window_active() {
         t.text_muted
     } else {

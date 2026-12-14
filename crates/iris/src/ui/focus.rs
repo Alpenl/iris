@@ -1,7 +1,7 @@
 //! Keyboard focus lent to blocking overlays. OverlayState remains the sole source
 //! of which surface is open and which one Esc dismisses.
 
-use gpui::{Context, Window};
+use gpui::{App, Context, Window};
 use iris_core::catalog::SidebarMode;
 
 use super::WindowShell;
@@ -86,7 +86,7 @@ impl FocusTarget {
 impl WindowShell {
     // Called before assigning a new dialog's field key. Ordinary menus do not
     // assign a field, so reconcile_input_focus can do this at their open sites.
-    pub(super) fn begin_overlay_focus(&mut self, window: &mut Window) {
+    pub(super) fn begin_overlay_focus(&mut self, window: &mut Window, cx: &mut App) {
         let ti = &mut self.text_inputs;
         self.overlays.focus.capture(
             &mut ti.buffers,
@@ -94,7 +94,7 @@ impl WindowShell {
             ti.form_focus.is_focused(window),
         );
         ti.reset_text_interaction();
-        ti.overlay_focus.focus(window);
+        ti.overlay_focus.focus(window, cx);
     }
 
     pub(super) fn search_visible(&self) -> bool {
@@ -105,11 +105,11 @@ impl WindowShell {
             && !self.has_blocking_overlay()
     }
 
-    pub(super) fn focus_surface(&self, window: &mut Window) {
+    pub(super) fn focus_surface(&self, window: &mut Window, cx: &mut App) {
         if self.has_blocking_overlay() {
-            self.text_inputs.overlay_focus.focus(window);
+            self.text_inputs.overlay_focus.focus(window, cx);
         } else {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
     }
 
@@ -120,7 +120,7 @@ impl WindowShell {
     ) {
         let blocking = self.has_blocking_overlay();
         if blocking && !self.overlays.focus.active() {
-            self.begin_overlay_focus(window);
+            self.begin_overlay_focus(window, cx);
         }
         let ti = &self.text_inputs;
         let form_focused = ti.form_focus.is_focused(window);
@@ -160,12 +160,12 @@ impl WindowShell {
                     self.is_form_key_visible(key)
                 })
             }) {
-                Some(FocusTarget::Search) => self.text_inputs.search_focus.focus(window),
+                Some(FocusTarget::Search) => self.text_inputs.search_focus.focus(window, cx),
                 Some(FocusTarget::Form(key)) => {
                     self.text_inputs.active_form_key = Some(key);
-                    self.text_inputs.form_focus.focus(window);
+                    self.text_inputs.form_focus.focus(window, cx);
                 }
-                _ => self.focus_surface(window),
+                _ => self.focus_surface(window, cx),
             }
             dirty = true;
         }

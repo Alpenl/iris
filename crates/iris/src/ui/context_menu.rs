@@ -197,7 +197,7 @@ pub(super) fn render_context_menu(
         m,
         &menu.target,
         cx.can_select_mixed_files_and_dirs(),
-        platform::is_window_maximized(window),
+        window.is_maximized(),
         window.scale_factor() as f64,
     );
     let focused_ix = m
@@ -273,7 +273,7 @@ pub(super) fn render_context_menu(
                 this.notify_ui(cx);
             }),
         )
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(
             menu_panel("context-menu", menu_w, max_h, &m.overlays.menu_scroll, t)
                 .left(px(x))
@@ -1157,7 +1157,7 @@ impl WindowShell {
             self,
             &menu.target,
             cx.can_select_mixed_files_and_dirs(),
-            platform::is_window_maximized(window),
+            window.is_maximized(),
             window.scale_factor() as f64,
         );
         let Some(ContextEntry::Item { action, .. }) = entries.get(index) else {
@@ -1193,7 +1193,7 @@ impl WindowShell {
             self,
             &menu.target,
             can_select_mixed,
-            platform::is_window_maximized(window),
+            window.is_maximized(),
             window.scale_factor() as f64,
         );
         let len = entries.len();

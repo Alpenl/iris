@@ -1385,7 +1385,7 @@ pub(super) fn render_sidebar_files(
     let favorites_loading = filter == MediaFilter::FavoritesOnly
         && m.catalog().favorite_items().is_empty()
         && favorite_count > 0;
-    let dir_scroll = m.catalog_ui.dir_scroll.clone();
+    let dir_scroll = &m.catalog_ui.dir_scroll;
     let has_source_filters = !m.plugins().source_filters().is_empty();
     let hide_dividers = m.hide_shell_dividers();
 
@@ -1441,7 +1441,7 @@ pub(super) fn render_sidebar_files(
     let weak_scroll = model.downgrade();
     let scrollbar = interactive_scrollbar(
         "files-vscroll",
-        &dir_scroll,
+        dir_scroll,
         dragging_scroll,
         scrollbar_right_inset,
         t,

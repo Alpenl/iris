@@ -7,8 +7,8 @@ use std::rc::Rc;
 
 use gpui::{
     App, Context, CursorStyle, Div, Entity, InteractiveElement, IntoElement, KeyContext,
-    MouseButton, MouseDownEvent, NavigationDirection, ParentElement, Pixels, Point,
-    ScrollWheelEvent, Styled, Window, canvas, div, prelude::FluentBuilder, px,
+    MouseButton, MouseDownEvent, NavigationDirection, ParentElement, Pixels, Point, ScrollEvent,
+    Styled, Window, canvas, div, prelude::FluentBuilder, px,
 };
 use iris_core::geometry::ImageView;
 use iris_core::input::{self, InputContext, PointerCommand, PointerInput};
@@ -40,8 +40,8 @@ impl VideoRect {
         ]
     }
 
-    // Native pinch recognizers receive events from the entire window, bypassing
-    // GPUI's hit testing and the controls that stop wheel propagation.
+    // Window-level pinch events are handled globally on the root canvas so keyboard
+    // shortcuts never suppress hit-testing, bypassing controls that stop wheel propagation.
     fn accepts_photo_pinch(
         self,
         point: Point<Pixels>,
@@ -511,12 +511,7 @@ impl WindowShell {
         }
     }
 
-    fn on_viewport_wheel(
-        &mut self,
-        ev: &ScrollWheelEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_viewport_wheel(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let raw_y = f32::from(ev.delta.pixel_delta(px(20.)).y) as f64;
         if raw_y == 0. {
             return;
@@ -646,7 +641,7 @@ impl WindowShell {
         }
         if !self.is_fullscreen()
             && !self.has_blocking_overlay()
-            && (ev.modifiers.alt || ev.modifiers.secondary())
+            && (ev.modifiers.alt || ev.modifiers.secondary(cx))
         {
             self.chrome.scrub.click_seq += 1;
             let vp = self.active_mut();
@@ -835,7 +830,7 @@ fn floating_dock_bar(geom: FloatingDockGeometry, dock_h: f32, dock: impl IntoEle
         .h(px(dock_h))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(dock);
     if let Some(max_w) = geom.max_width {
         inner = inner.max_w(px(max_w));
@@ -872,7 +867,7 @@ fn side_dir_drawer(
         .bottom(px(dock_h))
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(super::sidebar::render_sidebar(
             model, true, false, window, cx,
         ));
@@ -918,7 +913,7 @@ fn bottom_dir_drawer(
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(super::sidebar::render_sidebar(
             model, true, true, window, cx,
         ))
@@ -1067,7 +1062,7 @@ pub(in crate::ui) fn render_viewport(
         .child(probe)
         .key_context(kc)
         .track_focus(&focus)
-        .on_scroll_wheel(model_listener(model, WindowShell::on_viewport_wheel))
+        .on_scroll(model_listener(model, WindowShell::on_viewport_wheel))
         .on_mouse_down(
             MouseButton::Right,
             model_listener(model, WindowShell::on_viewport_right_down),
@@ -1210,7 +1205,7 @@ pub(in crate::ui) fn render_viewport(
                         .absolute()
                         .inset_0()
                         .bg(t.scrim)
-                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Left, model_listener(model, dismiss))
                         .on_mouse_down(MouseButton::Right, model_listener(model, dismiss)),
                 )

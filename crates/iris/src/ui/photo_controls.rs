@@ -128,9 +128,10 @@ impl WindowShell {
         {
             return;
         }
+        let os = cx.platform_info().os;
         let Some(binding) =
             iris_core::keymap::gpui_binding(&self.keymap().effective_key("photo_peek"))
-                .and_then(|binding| gpui::Keystroke::parse(&binding).ok())
+                .and_then(|binding| gpui::Keystroke::parse_with_os(&binding, os).ok())
         else {
             return;
         };

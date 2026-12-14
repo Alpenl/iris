@@ -1048,11 +1048,11 @@ fn render_shortcut_recorder_row(
                             {
                                 this.stop_recording_shortcut(w, cx);
                             } else {
-                                this.begin_overlay_focus(w);
+                                this.begin_overlay_focus(w, cx);
                                 this.overlays.shortcut_conflict = None;
                                 this.overlays.recording_shortcut =
                                     Some((id_rec.clone(), context_pred.clone()));
-                                this.text_inputs.recorder_focus.focus(w);
+                                this.text_inputs.recorder_focus.focus(w, cx);
                             }
                             this.notify_ui(cx);
                         }))

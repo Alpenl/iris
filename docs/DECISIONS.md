@@ -1,6 +1,6 @@
 # 决策记录与路线图
 
-来源：2026-11-20 的长期规划讨论稿、对其逐条复核（对照本机 mpv 0.42 头文件、GPUI 0.2.2 源码、仓库代码和 `Cargo.lock`）、2026-11-22 的播放器体验完善与控制面插件系统落地、2026-12-04 的宿主 UI 壳层收口（A1 + B2），以及 2026-12-06 的插件能力与壳层自由度解绑（#141 / #142）。这里只记录复核后成立、或明确拍板的结论；**每次决议背后的核心考量、候选方案对比与为什么这样取舍详见 [DISCUSSIONS.md](DISCUSSIONS.md)**；被复核否定的说法单独列在第 8 节，避免以后再被当成依据。
+来源：2026-11-20 的长期规划讨论稿、对其逐条复核（对照本机 mpv 0.42 头文件、GPUI 源码、仓库代码和 `Cargo.lock`）、2026-11-22 的播放器体验完善与控制面插件系统落地、2026-12-04 的宿主 UI 壳层收口（A1 + B2）、2026-12-06 的插件能力与壳层自由度解绑（#141 / #142），以及 2026-12-14 的 GPUI 0.3.0 升级与原生能力收口。这里只记录复核后成立、或明确拍板的结论；**每次决议背后的核心考量、候选方案对比与为什么这样取舍详见 [DISCUSSIONS.md](DISCUSSIONS.md)**；被复核否定的说法单独列在第 8 节，避免以后再被当成依据。
 
 状态：**已完成** / **进行中** / **计划**（已同意，未开始）/ **待决**（需要用户决定）。
 
@@ -21,12 +21,12 @@
 
 | # | 结论 | 状态 |
 |---|---|---|
-| 2.1 | 保留 GPUI，`gpui = "=0.2.2"` 锁死版本，主动升级，不跟上游 main。 | 已完成 |
+| 2.1 | 保留 GPUI，精确锁定 crates.io 的 `gpui` / `gpui_platform_macos` / `gpui_platform_windows = "=0.3.0"`（均 `default-features = false`，禁用默认 `gpui/windows-manifest` 以免与 `crates/iris/app.manifest` 冲突），主动升级，不跟上游 main。 | 已完成 |
 | 2.2 | 不引第三方 GPUI 组件库（如 gpui-component），控件全部手写（含设置弹窗、右键菜单、命令面板、锚定浮层、虚拟目录滚动条）。 | 已遵守 |
 | 2.3 | 保留手写的 `iris-mpv`，不换社区 libmpv crate，不用 bindgen。 | 已完成 |
-| 2.4 | macOS 继续用 `cocoa` / `objc`，**暂不迁移 objc2**：GPUI 0.2.2 内部用的是旧库，迁移后类型不互通。警告已用 check-cfg 压住（`crates/iris/Cargo.toml`）。 | 已定 |
-| 2.5 | Windows 使用微软 `windows` crate 管理图形／窗口 COM 与防休眠（`Win32_System_Power`），命名管道使用 `windows-sys`。 | 已完成 |
-| 2.6 | Iris 自己不直接引 tokio，用 GPUI 自带的 executor。注：GPUI 0.2.2 经 `gpui_http_client` → `zed-reqwest` 间接带入 tokio，这不归 Iris 管。 | 已遵守 |
+| 2.4 | macOS 自身非 GPUI 的媒体/系统 FFI 暂留 `cocoa` / `objc` / `block`：GPUI 0.3.0 已迁至 `objc2`/`block2`，类型互通阻断已解除；待 GPUI 0.3.0 双端 CI 验收后作为独立后续任务迁至 `objc2`/`block2` 并拆除 `Cargo.toml` 的 `cargo-clippy` check-cfg 与 `block@0.1.6` 例外。 | 已更新（待后续独立迁移） |
+| 2.5 | Windows 使用微软 `windows` crate 管理图形／窗口 COM 与防休眠（`Win32_System_Power`），命名管道使用 `windows-sys`（Iris 侧维持 `0.61`，与 GPUI 0.3.0 内部 `windows 0.62` 并存）。 | 已完成 |
+| 2.6 | Iris 自己不直接引 tokio，用 GPUI 自带执行器（`gpui_scheduler`）。注：升级至 GPUI 0.3.0 后 `Cargo.lock` 中已彻底无 `tokio`、`bindgen`、`gpui_media` 与 `proc-macro-error2`。 | 已遵守 |
 | 2.7 | 设置文件继续用手写的 `key = value`（原子替换写回）；插件清单 `plugin.json` 与 stdio 协议使用 `serde` / `serde_json`（已在依赖树中，MIT/Apache-2.0）。 | 已遵守 |
 | 2.8 | 文件对话框用 GPUI 自带的 `prompt_for_paths`。 | 已遵守 |
 | 2.9 | 目录按自然顺序排序（`ep2` 在 `ep10` 前），手写比较器、不加依赖，并支持按修改时间与文件大小升降序切换。 | 已完成（`library.rs`，含单元测试）|
@@ -54,9 +54,8 @@
 - GPUI 的 `KeyBinding` 只管键盘。滚轮、拖拽、单击、双击、双指捏合统一由 `resolve_pointer_input(event, context) -> Option<PointerCommand>` 解析；触控板像素滚动增加阻尼与累加，避免滑过头。
 - 侧栏、浮层、设置弹窗、右键菜单、命令面板和缩略图条均阻断滚轮与点击冒泡，避免误触发画布缩放或单击暂停。
 - 动作按意图命名，不按按键命名；跨平台快捷键用 GPUI 的 `secondary-*` 修饰符（macOS 是 ⌘，Windows 是 Ctrl）。
-- 复核补充的约束与落实：
-  - GPUI 0.2.2 没有原生双指捏合（magnify）事件，已在 `crates/iris/src/platform/macos.rs` 通过 macOS `NSMagnificationGestureRecognizer`（`PinchMonitor`）原生接入。
-  - `start_window_move()` 在 macOS / Windows 上是空函数，窗口拖动继续用 `platform/` 自己的实现。
+- 复核补充的约束与落实（GPUI 0.3.0 收口）：
+  - **原生能力取代旧绕过**：GPUI 0.3.0 在 macOS（`magnifyWithEvent:`）与 Windows（`IDirectManipulationManager`）均原生提供 `PinchEvent`（已删除双端 `PinchMonitor`）；macOS 窗口拖动启用 `WindowOptions.app_owns_titlebar_drag = true` 并删除 GPUI 0.2.2 伪造 `NSLeftMouseUp` 绕过，但 `begin_window_drag` 仍直接以事件类型/窗口守卫调用 `-[NSWindow performWindowDragWithEvent:]`（不持有 `MacWindow` 互斥锁）以规避 `gpui_platform_macos-0.3.0/src/window.rs:2460-2472` 中 `start_window_move` 持非重入 `parking_lot::Mutex` 在 `windowDidMove:` 回调死锁的上游缺陷（Windows 仍保留最小 Win32 回退）；macOS 红绿灯显隐/定位与深浅色已迁至 `window.set_native_titlebar_visibility` / `set_traffic_light_position` / `cx.set_window_appearance`；显示器工作区与最大化状态已迁至 `display.visible_bounds()` / `window.is_maximized()`；末窗关闭退出、文件拖出清理、空闲隐藏光标（配合 `CursorHideMode::Never`）、文本省略截断（删除 `EllipsisText` 与 `clippy.toml` DirectWrite 禁令）与 SVG BGRA 光栅化均已迁至 GPUI 0.3.0 原生接口（`QuitMode::LastWindowClosed`、`on_file_drop_exit`、`Platform::hide_cursor_until_mouse_moves`、`.truncate()` / `.text_ellipsis().line_clamp(...)`、`SvgRenderer::render_parsed`）。
   - **焦点纪律**：工具栏、标题栏、浮层按钮点击后不保留键盘焦点，焦点回到视口；仅目录搜索栏（`search_focus`）和命令面板（`palette_focus`）在激活时持有文本输入焦点。
   - 单击视频暂停采用 200ms 延迟触发并在双击全屏到达时自动取消，消除单击/双击冲突。
 
@@ -137,9 +136,9 @@
 | # | 讨论稿的说法 | 复核结论 |
 |---|---|---|
 | 8.1 | D3D11 渲染要设 `MPV_RENDER_PARAM_BACKEND = "gpu-next"`，且 libplacebo ≥ 7.387 | `render.h` 没有 BACKEND 参数，是编的。真正要注意的是不恢复设备状态、不能用 SINGLETHREADED。|
-| 8.2 | 用 GPUI 的 `window.start_window_move()` 拖窗口 | 0.2.2 在 macOS / Windows 上是空函数。|
-| 8.3 | GPUI 视口层自带双指捏合缩放 | GPUI 0.2.2 没有 magnify 事件；已在 `platform/macos.rs` 通过原生 `NSMagnificationGestureRecognizer` 自行桥接。|
-| 8.4 | 立刻从 cocoa / objc 迁到 objc2 | GPUI 0.2.2 自己用旧库，迁移后类型不互通；不是当前的事。|
+| 8.2 | 用 GPUI 的 `window.start_window_move()` 拖窗口 | 0.2.2 双端均为空函数；GPUI 0.3.0 在 Windows 仍为空函数，在 macOS 虽已实现但 `gpui_platform_macos-0.3.0/src/window.rs:2460-2472` 持有非重入 `parking_lot::Mutex` 调用 `performWindowDragWithEvent:` 会在 `windowDidMove:` 触发主线程死锁且缺少事件类型/窗口守卫。现启用 `app_owns_titlebar_drag = true` 并删除 0.2.2 伪造 `NSLeftMouseUp` 绕过，macOS 侧经最小带守卫的直接 `-[NSWindow performWindowDragWithEvent:]` 触发拖动（不持有 `MacWindow` 锁），Windows 保留最小 Win32 回退。|
+| 8.3 | GPUI 视口层自带双指捏合缩放 | 0.2.2 无原生捏合（曾以 `PinchMonitor` 桥接）；GPUI 0.3.0 已在 macOS/Windows 双端原生提供 `PinchEvent`，现已删除 `PinchMonitor` 改用原生事件。|
+| 8.4 | 立刻从 cocoa / objc 迁到 objc2 | 0.2.2 阶段因上游用旧库导致类型不互通而暂缓；GPUI 0.3.0 已迁至 `objc2`，阻断已解除，Iris 剩余非 GPUI FFI 留作 0.3.0 验收后的独立后续迁移（见 2.4）。|
 | 8.5 | `deny.toml` 只放行 MIT / Apache / BSD / ISC / Zlib / Unicode | 现有依赖树会直接报红，必须加 MPL-2.0 等。|
 | 8.6 | 用 `target-colorspace-hint` 透传 HDR 和色彩空间 | render API 下管不到 Iris 的图层。|
 | 8.7 | IINA 漏洞编号是 CVE-2026-5433 | IINA 的是 CVE-2026-47114。漏洞教训本身成立（外源输入与插件消息绝不拼接为 mpv 参数）。|

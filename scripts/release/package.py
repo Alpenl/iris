@@ -83,16 +83,19 @@ def create_macos_dmg(stage: Path, dmg_path: Path, *, runner=None, sleeper=None):
 # notice file. Match by crate name and resolve locked versions from Cargo.lock
 # rather than hardcoding brittle crate versions.
 METADATA_LICENSE_CRATES = frozenset("""
-block convert_case cranelift-assembler-x64 cranelift-assembler-x64-meta
-cranelift-bitset cranelift-isle cranelift-srcgen dtor dtor-proc-macro
-dwrote gloo-timers hexf-parse leak leaky-cow lyon
-lyon_algorithms lyon_geom lyon_path lyon_tessellation mac malloc_buf
-naga pathfinder_geometry pathfinder_simd profiling profiling-procmacros
-pulley-interpreter pulley-macros r-efi seahash simd_helpers
-stacksafe stacksafe-macro svg_fmt taffy wasmtime-internal-component-util
-wasmtime-internal-core wasmtime-internal-jit-debug wasmtime-internal-jit-icache-coherence
-wasmtime-internal-versioned-export-macros winapi-i686-pc-windows-gnu winapi-x86_64-pc-windows-gnu
-zune-inflate
+accesskit accesskit_consumer accesskit_macos accesskit_windows block block2
+cranelift-assembler-x64 cranelift-assembler-x64-meta cranelift-bitset
+cranelift-isle cranelift-srcgen dispatch2 dwrote lyon_geom lyon_path
+malloc_buf objc-sys objc2 objc2-app-kit objc2-core-data
+objc2-core-foundation objc2-core-graphics objc2-core-image objc2-core-text
+objc2-core-video objc2-encode objc2-io-surface objc2-metal objc2-quartz-core
+objc2-security objc2-uniform-type-identifiers objc2-user-notifications
+pathfinder_geometry pathfinder_simd profiling profiling-procmacros
+pulley-interpreter pulley-macros r-efi seahash simd_helpers svg_fmt taffy
+wasmtime-internal-component-util wasmtime-internal-core
+wasmtime-internal-jit-debug wasmtime-internal-jit-icache-coherence
+wasmtime-internal-versioned-export-macros winapi-i686-pc-windows-gnu
+winapi-x86_64-pc-windows-gnu zune-inflate
 """.split())
 
 # alloc-stdlib 0.2.4 omits the workspace license from its published subdirectory.

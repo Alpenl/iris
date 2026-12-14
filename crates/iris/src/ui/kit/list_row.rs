@@ -96,7 +96,7 @@ pub(in crate::ui) fn middle_ellipsis_title(title: SharedString, text_size: gpui:
             .flex()
             .items_center()
             .text_size(text_size)
-            .child(ellipsis_text(prefix_str).flex_shrink())
+            .child(ellipsis_text(prefix_str).flex_shrink_1())
             .child(div().flex_none().whitespace_nowrap().child(tail_str))
     } else {
         ellipsis_text(title).flex_1().text_size(text_size)
@@ -288,7 +288,7 @@ pub(in crate::ui) fn folder_row(
             .when_some(sub_text, |d, sub| {
                 d.child(
                     ellipsis_text(sub)
-                        .flex_shrink()
+                        .flex_shrink_1()
                         .max_w(px(110.))
                         .font_family(mono_font)
                         .text_size(t.text_xs)
@@ -513,7 +513,7 @@ pub(in crate::ui) fn media_row(
                 |d, meta| {
                     d.child(
                         ellipsis_text(meta)
-                            .flex_shrink()
+                            .flex_shrink_1()
                             .max_w(px(110.))
                             .font_family(mono_font)
                             .text_size(t.text_xs)
@@ -621,7 +621,7 @@ pub(in crate::ui) fn interactive_scrollbar(
 ) -> Option<Stateful<Div>> {
     let (top, thumb_h) = {
         let state = handle.0.borrow();
-        let max_y = f32::from(state.base_handle.max_offset().height);
+        let max_y = f32::from(state.base_handle.max_offset().y);
         let offset = f32::from(state.base_handle.offset().y);
         let view_h = f32::from(state.base_handle.bounds().size.height);
         scrollbar_geometry(view_h, max_y, offset)?
@@ -644,7 +644,7 @@ pub(in crate::ui) fn interactive_scrollbar(
                 (
                     f32::from(b.origin.y),
                     f32::from(b.size.height),
-                    f32::from(st.base_handle.max_offset().height),
+                    f32::from(st.base_handle.max_offset().y),
                     f32::from(off.y),
                     off.x,
                 )
@@ -725,7 +725,7 @@ pub(in crate::ui) fn scroll_indicator(
             let view = scroll.bounds();
             if let Some((top, height)) = scrollbar_geometry(
                 f32::from(view.size.height),
-                f32::from(scroll.max_offset().height),
+                f32::from(scroll.max_offset().y),
                 f32::from(scroll.offset().y),
             ) {
                 let thumb = gpui::Bounds::new(

@@ -275,7 +275,7 @@ impl WindowShell {
             (
                 f32::from(b.origin.y),
                 f32::from(b.size.height),
-                f32::from(st.base_handle.max_offset().height),
+                f32::from(st.base_handle.max_offset().y),
                 st.base_handle.offset().x,
             )
         };
@@ -445,14 +445,9 @@ impl WindowShell {
             return;
         };
         self.catalog_ui.dir_focus_index = Some(next);
-        let strategy = if next == 0 {
-            ScrollStrategy::Top
-        } else if next + 1 == len || delta > 0 {
-            ScrollStrategy::Bottom
-        } else {
-            ScrollStrategy::Top
-        };
-        self.catalog_ui.dir_scroll.scroll_to_item(next, strategy);
+        self.catalog_ui
+            .dir_scroll
+            .scroll_to_item(next, ScrollStrategy::Nearest);
         self.notify_ui(cx);
     }
 
@@ -592,13 +587,7 @@ impl WindowShell {
             return;
         };
         self.catalog_ui.playlist_focus = Some(next);
-        let strategy = match nav_key {
-            PlaylistNavKey::Home | PlaylistNavKey::Up | PlaylistNavKey::Left => ScrollStrategy::Top,
-            PlaylistNavKey::End | PlaylistNavKey::Down | PlaylistNavKey::Right => {
-                ScrollStrategy::Bottom
-            }
-        };
-        self.scroll_playlist_to_target(next, strategy);
+        self.scroll_playlist_to_target(next, ScrollStrategy::Nearest);
         self.notify_ui(cx);
     }
 

@@ -633,8 +633,6 @@ fn render_detail_header(
     let loc = m.ui_locale();
     let mono_font = ThemeFonts::of(cx).mono;
     let enabled = f.info.enabled;
-    // One truncating line: GPUI only ellipsizes reliably for a `flex_1` child of a
-    // full-width row, so the id and author share a single text run.
     let id_line = match f
         .manifest
         .map(|mf| mf.author.trim())

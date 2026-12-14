@@ -154,34 +154,36 @@ fn photo_ratings_only_dispatch_in_an_unblocked_photo_viewport() {
     use iris_core::keymap::{Keymap, KeymapScheme, PHOTO_RATING_ACTIONS};
     use iris_core::library::Kind;
 
-    for &scheme in KeymapScheme::ALL {
-        let mut keymap = Keymap::default();
-        keymap.scheme = scheme;
-        let bindings = runtime_bindings(&keymap);
-        let verify = |action: &dyn Action, id: &str| {
-            let binding = bindings
-                .iter()
-                .find(|b| action.partial_eq(b.action()))
-                .unwrap();
-            let matches = |blocked, popup, text, kind| {
-                let viewport = build_viewport_key_context(blocked, popup, text, kind, true);
-                binding.predicate().unwrap().depth_of(&[viewport]).is_some()
+    crate::with_test_app(|cx| {
+        for &scheme in KeymapScheme::ALL {
+            let mut keymap = Keymap::default();
+            keymap.scheme = scheme;
+            let bindings = runtime_bindings(&keymap, cx);
+            let verify = |action: &dyn Action, id: &str| {
+                let binding = bindings
+                    .iter()
+                    .find(|b| action.partial_eq(b.action()))
+                    .unwrap();
+                let matches = |blocked, popup, text, kind| {
+                    let viewport = build_viewport_key_context(blocked, popup, text, kind, true);
+                    binding.predicate().unwrap().depth_of(&[viewport]).is_some()
+                };
+                assert!(matches(false, false, false, Some(Kind::Photo)), "{id}");
+                assert!(!matches(true, false, false, Some(Kind::Photo)));
+                assert!(!matches(false, true, false, Some(Kind::Photo)));
+                assert!(!matches(false, false, true, Some(Kind::Photo)));
+                for kind in [None, Some(Kind::Audio), Some(Kind::Video)] {
+                    assert!(!matches(false, false, false, kind), "{id} {kind:?}");
+                }
             };
-            assert!(matches(false, false, false, Some(Kind::Photo)), "{id}");
-            assert!(!matches(true, false, false, Some(Kind::Photo)));
-            assert!(!matches(false, true, false, Some(Kind::Photo)));
-            assert!(!matches(false, false, true, Some(Kind::Photo)));
-            for kind in [None, Some(Kind::Audio), Some(Kind::Video)] {
-                assert!(!matches(false, false, false, kind), "{id} {kind:?}");
+            for (rating, id) in PHOTO_RATING_ACTIONS.iter().enumerate() {
+                verify(&RatePhoto(rating as u8), id);
             }
-        };
-        for (rating, id) in PHOTO_RATING_ACTIONS.iter().enumerate() {
-            verify(&RatePhoto(rating as u8), id);
+            verify(&UndoPhotoMark, "photo_undo");
+            verify(&RedoPhotoMark, "photo_redo");
+            verify(&TogglePhotoRejection, "photo_reject");
         }
-        verify(&UndoPhotoMark, "photo_undo");
-        verify(&RedoPhotoMark, "photo_redo");
-        verify(&TogglePhotoRejection, "photo_reject");
-    }
+    });
 }
 
 #[test]
@@ -224,10 +226,15 @@ fn platform_primary_workspace_keys_preserve_text_editing() {
 
     use super::actions::{Quit, TakeScreenshot, runtime_bindings};
 
-    let bindings = runtime_bindings(&Keymap::default());
     let mut classic = Keymap::default();
     classic.scheme = KeymapScheme::MpvClassic;
-    let classic_bindings = runtime_bindings(&classic);
+    let (os, bindings, classic_bindings) = crate::with_test_app(|cx| {
+        (
+            cx.platform_info().os,
+            runtime_bindings(&Keymap::default(), cx),
+            runtime_bindings(&classic, cx),
+        )
+    });
     let typing = [
         KeyContext::parse("Workspace").unwrap(),
         KeyContext::parse("TextInput").unwrap(),
@@ -237,7 +244,7 @@ fn platform_primary_workspace_keys_preserve_text_editing() {
         ("take_screenshot", &TakeScreenshot),
     ] {
         let entry = find_action(id).unwrap();
-        let typed = Keystroke::parse(entry.default_key).unwrap();
+        let typed = Keystroke::parse_with_os(entry.default_key, os).unwrap();
         let binding = bindings
             .iter()
             .find(|binding| action.partial_eq(binding.action()))
@@ -248,7 +255,7 @@ fn platform_primary_workspace_keys_preserve_text_editing() {
             .iter()
             .find(|binding| action.partial_eq(binding.action()))
             .unwrap();
-        let typed = Keystroke::parse(&classic.effective_key(id)).unwrap();
+        let typed = Keystroke::parse_with_os(&classic.effective_key(id), os).unwrap();
         assert_eq!(classic_binding.match_keystrokes(&[typed]), Some(false));
         assert!(
             classic_binding
@@ -353,7 +360,8 @@ fn recorded_shifted_symbols_match_runtime_bindings() {
         ("take_screenshot".into(), "secondary-shift-/".into()),
         ("plugin:demo:command".into(), "secondary-shift--".into()),
     ]);
-    let bindings = runtime_bindings(&keymap);
+    let (os, bindings) =
+        crate::with_test_app(|cx| (cx.platform_info().os, runtime_bindings(&keymap, cx)));
     let plugin = TriggerPluginCommand {
         plugin_id: "demo".into(),
         command_id: "command".into(),
@@ -363,7 +371,7 @@ fn recorded_shifted_symbols_match_runtime_bindings() {
         (&plugin, "_", "-"),
     ] {
         // GPUI reports the shifted glyph with Shift cleared on all supported platforms.
-        let typed = Keystroke::parse(&format!("secondary-{glyph}")).unwrap();
+        let typed = Keystroke::parse_with_os(&format!("secondary-{glyph}"), os).unwrap();
         let recorded = normalize_gpui_keystroke(
             &typed.key,
             typed.modifiers.platform,
@@ -386,7 +394,7 @@ fn recorded_shifted_symbols_match_runtime_bindings() {
             .find(|binding| action.partial_eq(binding.action()))
             .unwrap();
         assert_eq!(binding.match_keystrokes(&[typed]), Some(false));
-        let unshifted = Keystroke::parse(&format!("secondary-{base}")).unwrap();
+        let unshifted = Keystroke::parse_with_os(&format!("secondary-{base}"), os).unwrap();
         assert_eq!(binding.match_keystrokes(&[unshifted]), None);
     }
 }
@@ -664,7 +672,7 @@ fn five_layer_input_priority_stack_enforces_recorder_text_modal_workspace_and_fu
     use super::build_root_key_context;
     use super::viewport::build_viewport_key_context;
 
-    let bindings = runtime_bindings(&Keymap::default());
+    let bindings = crate::with_test_app(|cx| runtime_bindings(&Keymap::default(), cx));
     let matches_ctx = |action: &dyn Action, ctx: &[KeyContext]| {
         bindings
             .iter()
@@ -1786,37 +1794,39 @@ fn dock_slot_reclamation_popover_clamping_and_sidebar_nav_firewall_hold_under_sc
             false,
         ),
     ];
-    for scheme in [KeymapScheme::IrisDefault, KeymapScheme::PotPlayer] {
-        let mut km = Keymap::default();
-        km.scheme = scheme;
-        let bindings = runtime_bindings(&km);
-        let matches_ctx = |action: &dyn Action, ctx: &[KeyContext]| {
-            bindings
-                .iter()
-                .filter(|b| action.partial_eq(b.action()))
-                .any(|b| b.predicate().is_none_or(|p| p.depth_of(ctx).is_some()))
-        };
-        assert!(matches_ctx(&TogglePause, &sidebar_nav_ctx));
-        assert!(matches_ctx(&SeekForwardExact, &sidebar_nav_ctx));
-        assert!(matches_ctx(&ToggleMute, &sidebar_nav_ctx));
-        assert!(matches_ctx(&ToggleSubs, &sidebar_nav_ctx));
-        assert!(matches_ctx(&RotateCw, &sidebar_nav_ctx));
-        assert!(!matches_ctx(&VolumeUp, &sidebar_nav_ctx));
-        if scheme == KeymapScheme::IrisDefault {
-            assert!(!matches_ctx(&CycleWindowSize, &sidebar_nav_ctx));
-            assert!(!matches_ctx(&SpeedDown, &sidebar_nav_ctx));
-            assert!(matches_ctx(&ToggleDirectory, &sidebar_nav_ctx));
-            assert!(matches_ctx(&ToggleFullscreen, &sidebar_nav_ctx));
-        } else {
-            // PotPlayer binds `Enter` to `ToggleFullscreen` and `F7` to `ToggleDirectory`.
-            assert!(!matches_ctx(&ToggleFullscreen, &sidebar_nav_ctx));
-            assert!(matches_ctx(&ToggleDirectory, &sidebar_nav_ctx));
+    crate::with_test_app(|cx| {
+        for scheme in [KeymapScheme::IrisDefault, KeymapScheme::PotPlayer] {
+            let mut km = Keymap::default();
+            km.scheme = scheme;
+            let bindings = runtime_bindings(&km, cx);
+            let matches_ctx = |action: &dyn Action, ctx: &[KeyContext]| {
+                bindings
+                    .iter()
+                    .filter(|b| action.partial_eq(b.action()))
+                    .any(|b| b.predicate().is_none_or(|p| p.depth_of(ctx).is_some()))
+            };
+            assert!(matches_ctx(&TogglePause, &sidebar_nav_ctx));
+            assert!(matches_ctx(&SeekForwardExact, &sidebar_nav_ctx));
+            assert!(matches_ctx(&ToggleMute, &sidebar_nav_ctx));
+            assert!(matches_ctx(&ToggleSubs, &sidebar_nav_ctx));
+            assert!(matches_ctx(&RotateCw, &sidebar_nav_ctx));
+            assert!(!matches_ctx(&VolumeUp, &sidebar_nav_ctx));
+            if scheme == KeymapScheme::IrisDefault {
+                assert!(!matches_ctx(&CycleWindowSize, &sidebar_nav_ctx));
+                assert!(!matches_ctx(&SpeedDown, &sidebar_nav_ctx));
+                assert!(matches_ctx(&ToggleDirectory, &sidebar_nav_ctx));
+                assert!(matches_ctx(&ToggleFullscreen, &sidebar_nav_ctx));
+            } else {
+                // PotPlayer binds `Enter` to `ToggleFullscreen` and `F7` to `ToggleDirectory`.
+                assert!(!matches_ctx(&ToggleFullscreen, &sidebar_nav_ctx));
+                assert!(matches_ctx(&ToggleDirectory, &sidebar_nav_ctx));
+            }
+            assert!(matches_ctx(&OpenCommandPalette, &sidebar_nav_ctx));
+            assert!(matches_ctx(&ToggleSearch, &sidebar_nav_ctx));
+            assert!(matches_ctx(&OpenFile, &sidebar_nav_ctx));
+            assert!(matches_ctx(&ExitFullscreen, &sidebar_nav_ctx));
         }
-        assert!(matches_ctx(&OpenCommandPalette, &sidebar_nav_ctx));
-        assert!(matches_ctx(&ToggleSearch, &sidebar_nav_ctx));
-        assert!(matches_ctx(&OpenFile, &sidebar_nav_ctx));
-        assert!(matches_ctx(&ExitFullscreen, &sidebar_nav_ctx));
-    }
+    });
 }
 
 #[test]
@@ -1838,7 +1848,7 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
     let mut km = Keymap::default();
     km.overrides.insert("preset:cinema".into(), "alt-1".into());
     km.overrides.insert("preset:compact".into(), "enter".into());
-    let bindings = runtime_bindings(&km);
+    let bindings = crate::with_test_app(|cx| runtime_bindings(&km, cx));
 
     let cycle_binding = bindings
         .iter()
@@ -2034,7 +2044,7 @@ fn privacy_mode_action_binding_search_and_sync_contracts() {
     use super::state::SettingsTab;
 
     let keymap = Keymap::default();
-    let bindings = runtime_bindings(&keymap);
+    let bindings = crate::with_test_app(|cx| runtime_bindings(&keymap, cx));
     assert!(
         bindings
             .iter()

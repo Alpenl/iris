@@ -1,4 +1,5 @@
-//! Independent D3D11 device, composed below GPUI on the same HWND.
+//! Independent D3D11 device, composed on a click-through underlay HWND synced
+//! immediately behind GPUI's transparent `WS_EX_NOREDIRECTIONBITMAP` window.
 //! Only the render worker touches its immediate context and mpv render API.
 
 mod photo;
@@ -9,12 +10,11 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::{VideoReset, VideoSurfaceBackend};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use iris_core::logging::{self, EventLevel};
 use iris_core::player::{ActiveVideoTrack, VideoRecoveryHandle};
 use iris_mpv::render::{RenderContext, RenderHandle};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
     Foundation::{HMODULE, HWND, RECT},
     Graphics::{
@@ -72,6 +72,7 @@ pub(super) struct WinVideoSurface {
     photos: Arc<Mutex<photo::Requests>>,
     wake: mpsc::SyncSender<()>,
     worker: Option<JoinHandle<()>>,
+    underlay: Option<crate::platform::WinVideoUnderlay>,
     scale: Cell<f64>,
     last_monitor_check: Instant,
 }
@@ -82,17 +83,16 @@ impl VideoSurfaceBackend for WinVideoSurface {
         mpv: RenderHandle,
         recovery: VideoRecoveryHandle,
     ) -> Result<(Self, UnboundedReceiver<VideoReset>)> {
-        let hwnd = match HasWindowHandle::window_handle(window)
-            .map_err(|e| anyhow!("{e:?}"))?
-            .as_raw()
-        {
-            RawWindowHandle::Win32(h) => h.hwnd.get(),
-            h => return Err(anyhow!("unexpected window handle {h:?}")),
-        };
+        // GPUI 0.3.0 binds `CreateTargetForHwnd(top_hwnd, false)`, so Iris hosts its own
+        // DComp target on an unowned click-through underlay HWND synced behind `top_hwnd`.
+        let underlay = crate::platform::WinVideoUnderlay::create(window)
+            .context("creating Windows video underlay")?;
+        let top_hwnd_raw = underlay.top_hwnd();
+        let video_hwnd_raw = underlay.video_hwnd();
         // SDR output; use the monitor's ICC when one is installed. HDR/EDR is
         // intentionally not inferred from a 10-bit source or an HDR desktop.
         mpv.set_display_color_target("bt.709", "srgb")?;
-        let initial_monitor = monitor_of(HWND(hwnd as *mut _));
+        let initial_monitor = monitor_of(HWND(top_hwnd_raw as *mut _));
         let mut profile = DisplayProfile::default();
         profile.refresh(initial_monitor, &mpv);
         let render_mpv = mpv.clone();
@@ -121,9 +121,16 @@ impl VideoSurfaceBackend for WinVideoSurface {
             iris_base::rt::spawn_thread(iris_base::rt::ThreadRole::VideoSurface, move || {
                 // COM and every D3D/render resource remain on this thread.
                 let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-                let raw_hwnd = HWND(hwnd as *mut _);
-                let renderer =
-                    unsafe { Renderer::new(raw_hwnd, render_mpv.clone(), callback_wake.clone()) };
+                let top_hwnd = HWND(top_hwnd_raw as *mut _);
+                let video_hwnd = HWND(video_hwnd_raw as *mut _);
+                let renderer = unsafe {
+                    Renderer::new(
+                        top_hwnd,
+                        video_hwnd,
+                        render_mpv.clone(),
+                        callback_wake.clone(),
+                    )
+                };
                 match renderer {
                     Ok(initial_renderer) => {
                         let _ = ready_tx.send(Ok(()));
@@ -166,11 +173,12 @@ impl VideoSurfaceBackend for WinVideoSurface {
                             if layout.stopped {
                                 break;
                             }
-                            minimized = unsafe { IsIconic(raw_hwnd).as_bool() };
+                            // Check minimized state on GPUI's top-level HWND, never the popup underlay.
+                            minimized = unsafe { IsIconic(top_hwnd).as_bool() };
                             let due = checked.elapsed() >= MONITOR_POLL_INTERVAL;
                             if layout.monitor_check != last_check_gen || (due && photo_visible) {
                                 last_check_gen = layout.monitor_check;
-                                let monitor = monitor_of(raw_hwnd);
+                                let monitor = monitor_of(top_hwnd);
                                 if due || monitor != current_monitor {
                                     current_monitor = monitor;
                                     profile.refresh(monitor, &render_mpv);
@@ -229,7 +237,8 @@ impl VideoSurfaceBackend for WinVideoSurface {
                                     );
                                     drop(renderer);
                                     let Some(rebuilt) = rebuild_renderer(
-                                        raw_hwnd,
+                                        top_hwnd,
+                                        video_hwnd,
                                         &render_mpv,
                                         &callback_wake,
                                         &shared,
@@ -237,7 +246,7 @@ impl VideoSurfaceBackend for WinVideoSurface {
                                     ) else {
                                         break;
                                     };
-                                    current_monitor = monitor_of(raw_hwnd);
+                                    current_monitor = monitor_of(top_hwnd);
                                     profile.queued = None;
                                     profile.refresh(current_monitor, &render_mpv);
                                     checked = Instant::now();
@@ -304,6 +313,7 @@ impl VideoSurfaceBackend for WinVideoSurface {
                     photos,
                     wake,
                     worker: Some(worker),
+                    underlay: Some(underlay),
                     scale: Cell::new(scale),
                     last_monitor_check: Instant::now(),
                 },
@@ -311,6 +321,7 @@ impl VideoSurfaceBackend for WinVideoSurface {
             )),
             Err(e) => {
                 let _ = worker.join();
+                drop(underlay);
                 Err(e)
             }
         }
@@ -411,6 +422,8 @@ impl WinVideoSurface {
                 log::error!("video worker panicked");
             }
         }
+        // Release the underlay HWND strictly AFTER the worker exits and drops its DComp target.
+        self.underlay.take();
     }
 }
 
@@ -476,7 +489,8 @@ fn skip_render_update(render: &RenderContext) -> iris_mpv::Result<bool> {
 }
 
 fn rebuild_renderer(
-    hwnd: HWND,
+    top_hwnd: HWND,
+    video_hwnd: HWND,
     mpv: &RenderHandle,
     wake: &mpsc::SyncSender<()>,
     layout: &Mutex<Layout>,
@@ -507,7 +521,7 @@ fn rebuild_renderer(
         {
             return None;
         }
-        match unsafe { Renderer::new(hwnd, mpv.clone(), wake.clone()) } {
+        match unsafe { Renderer::new(top_hwnd, video_hwnd, mpv.clone(), wake.clone()) } {
             Ok(renderer) => return Some(renderer),
             Err(e) => log::warn!("recreating D3D11 surface failed: {e:#}"),
         }
@@ -537,6 +551,7 @@ fn monitor_of(hwnd: HWND) -> isize {
 }
 
 struct Renderer {
+    // Top-level GPUI HWND used for client pixel size queries; the DComp target binds to `video_hwnd`.
     hwnd: HWND,
     render: RenderContext,
     swap: IDXGISwapChain1,
@@ -557,7 +572,12 @@ struct Renderer {
 }
 
 impl Renderer {
-    unsafe fn new(hwnd: HWND, mpv: RenderHandle, wake: mpsc::SyncSender<()>) -> Result<Self> {
+    unsafe fn new(
+        top_hwnd: HWND,
+        video_hwnd: HWND,
+        mpv: RenderHandle,
+        wake: mpsc::SyncSender<()>,
+    ) -> Result<Self> {
         let (mut device, mut context) = (None, None);
         unsafe {
             D3D11CreateDevice(
@@ -604,7 +624,7 @@ impl Renderer {
             unsafe { factory.CreateSwapChainForComposition(&device, &backdrop_desc, None)? };
         unsafe { clear_swap_black(&device, &context, &backdrop_swap)? };
         let comp: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi)? };
-        let target = unsafe { comp.CreateTargetForHwnd(hwnd, false)? };
+        let target = unsafe { comp.CreateTargetForHwnd(video_hwnd, false)? };
         let root_visual = unsafe { comp.CreateVisual()? };
         let backdrop_visual = unsafe { comp.CreateVisual()? };
         let backdrop_scale = unsafe { comp.CreateScaleTransform()? };
@@ -637,7 +657,7 @@ impl Renderer {
             &[("backend", "d3d11")],
         );
         Ok(Self {
-            hwnd,
+            hwnd: top_hwnd,
             render,
             swap,
             comp,

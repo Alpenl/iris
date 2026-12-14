@@ -358,7 +358,7 @@ impl WidgetCx<'_> {
             this.invoke_plugin_widget_action(&pid_owned, &target_act, Some(val), w, cx);
             if had_modal || this.plugins().active_modal().is_none() {
                 this.text_inputs.active_form_key = None;
-                this.focus.focus(w);
+                this.focus.focus(w, cx);
             }
             this.notify_ui(cx);
         });

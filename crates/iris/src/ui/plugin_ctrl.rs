@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::{ClipboardItem, Context, Window};
+use gpui::{App, ClipboardItem, Context, Window};
 use iris_api::v2::Id;
 use iris_app::{PluginBatchOutcome, PluginSideEffect};
 use iris_core::catalog::SidebarMode;
@@ -535,7 +535,7 @@ impl WindowShell {
         if let Some(window) = window {
             self.chrome.pending_focus_reconcile = false;
             if needs_modal_sync {
-                self.sync_plugin_modal_focus(window);
+                self.sync_plugin_modal_focus(window, cx);
             }
             if needs_focus_reconcile {
                 self.reconcile_input_focus(window, cx);
@@ -596,11 +596,11 @@ impl WindowShell {
         }
     }
 
-    pub(super) fn sync_plugin_modal_focus(&mut self, window: &mut Window) {
+    pub(super) fn sync_plugin_modal_focus(&mut self, window: &mut Window, cx: &mut App) {
         if self.has_host_consent() {
             self.overlays.close_app_menu();
             if !self.text_inputs.overlay_focus.is_focused(window) {
-                self.begin_overlay_focus(window);
+                self.begin_overlay_focus(window, cx);
             }
             return;
         }
@@ -637,7 +637,7 @@ impl WindowShell {
                     .and_then(|f| f.focus_field.take())
             }
             Some(_) => {
-                self.begin_overlay_focus(window);
+                self.begin_overlay_focus(window, cx);
                 self.overlays.close_all();
                 None
             }
@@ -672,7 +672,7 @@ impl WindowShell {
                 .as_deref()
                 .is_some_and(|key| self.is_form_key_visible(key))
         {
-            self.text_inputs.form_focus.focus(window);
+            self.text_inputs.form_focus.focus(window, cx);
             self.text_inputs.reveal_modal_input(pid, modal);
         }
     }

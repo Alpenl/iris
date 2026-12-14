@@ -79,11 +79,10 @@ impl WindowShell {
             self.reveal_dock(cx);
         }
         self.reconcile_app_menu();
-        if platform::IS_MACOS {
-            self.chrome.traffic_lights_epoch = self.chrome.traffic_lights_epoch.wrapping_add(1);
-            if let Some(w) = window.as_deref() {
-                self.sync_macos_traffic_lights(w, cx);
-            }
+        if platform::IS_MACOS
+            && let Some(w) = window.as_deref()
+        {
+            self.sync_macos_traffic_lights(w, cx);
         }
         if self.titlebar_hover_poll_active() {
             self.arm_chrome_hide(cx);
@@ -351,7 +350,7 @@ impl WindowShell {
         self.catalog_ui.sidebar_kb_active = false;
         self.text_inputs.active_form_key = None;
         settings_keys::clear_all(&mut self.text_inputs);
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         let outcome = self.app.reset_appearance(Instant::now());
         for pid in &outcome.cleared_sidebar_plugins {
             self.clear_plugin_sidebar_runtime(pid);
@@ -433,7 +432,7 @@ impl WindowShell {
     ) -> Option<(f32, f32)> {
         if let Some(w) = window
             && !w.is_fullscreen()
-            && !platform::is_window_maximized(w)
+            && !w.is_maximized()
         {
             let b = w.bounds();
             let (width, height) = (f32::from(b.size.width), f32::from(b.size.height));

@@ -334,7 +334,7 @@ pub(in crate::ui) fn modal_shell(
             cx.stop_propagation();
         })
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .id((spec.id_prefix, 1usize))
@@ -343,7 +343,7 @@ pub(in crate::ui) fn modal_shell(
                 .when_some(spec.fixed_height, |d, h| d.h(px(h)))
                 .when(spec.fixed_height.is_some(), |d| d.max_h(gpui::relative(1.)))
                 .when(spec.fixed_height.is_none(), |d| {
-                    d.flex_shrink().min_h(px(0.)).max_h(px(spec.max_height))
+                    d.flex_shrink_1().min_h(px(0.)).max_h(px(spec.max_height))
                 })
                 .flex()
                 .flex_col()

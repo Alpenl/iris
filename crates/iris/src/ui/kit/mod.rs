@@ -3,7 +3,6 @@
 
 mod button;
 pub(super) mod copy;
-mod ellipsis;
 pub(super) mod form;
 pub(super) mod list_row;
 pub(super) mod modal;
@@ -13,7 +12,6 @@ pub(super) mod text_field;
 pub(in crate::ui) use button::{
     Button, ButtonSize, ButtonVariant, bordered_button, icon_on_ghost, text_button,
 };
-pub(in crate::ui) use ellipsis::{ellipsis_text, ellipsis_text_lines};
 
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, Context, Div, ElementId, FontWeight,
@@ -23,6 +21,75 @@ use gpui::{
 
 use crate::assets::Icon;
 use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
+
+#[inline]
+fn is_line_break_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\n' | '\r' | '\x0B' | '\x0C' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+/// Flattens embedded line breaks into single spaces so external metadata labels
+/// and titles never split onto unexpected lines or hit platform line-break quirks.
+fn normalize_single_line(text: SharedString) -> SharedString {
+    // Fast byte scan: almost all UI labels contain none of these lead bytes,
+    // avoiding UTF-8 decoding and any heap allocation.
+    let has_candidate = text
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'\n' | b'\r' | 0x0B | 0x0C | 0xC2 | 0xE2));
+    if !has_candidate || !text.contains(is_line_break_char) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            c if is_line_break_char(c) => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    SharedString::from(out)
+}
+
+/// Returns a shrink-safe (`min_w(0)` + `overflow_hidden`) single-line text
+/// container using native GPUI truncation (`"…"`).
+///
+/// Callers may chain layout and text styling (`.flex_1()`, `.w_full()`,
+/// `.max_w(...)`, `.text_size(...)`, `.text_color(...)`, `.font_family(...)`,
+/// `.text_right()`, etc.) directly on the returned [`Div`].
+pub(in crate::ui) fn ellipsis_text(text: impl Into<SharedString>) -> Div {
+    ellipsis_text_lines(text, 1)
+}
+
+/// Returns a shrink-safe (`min_w(0)` + `overflow_hidden`) single- or multi-line
+/// text container using native GPUI truncation (`"…"`).
+///
+/// Single-line (`max_lines <= 1`) uses `.truncate()` (`whitespace_nowrap` +
+/// `text_ellipsis`). Multi-line (`max_lines >= 2`) keeps default wrapping
+/// (`WhiteSpace::Normal`) with `.text_ellipsis().line_clamp(max_lines)` — never
+/// chaining `.truncate()`, which sets `whitespace_nowrap` and disables
+/// `truncate_wrapped_line`.
+pub(in crate::ui) fn ellipsis_text_lines(text: impl Into<SharedString>, max_lines: usize) -> Div {
+    let text = normalize_single_line(text.into());
+    if max_lines <= 1 {
+        div().min_w(px(0.)).overflow_hidden().truncate().child(text)
+    } else {
+        div()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .text_ellipsis()
+            .line_clamp(max_lines)
+            .child(text)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(in crate::ui) enum IconSize {
@@ -270,5 +337,78 @@ fn build_tip(
             key: key_hint.clone(),
         })
         .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Overflow, SharedString, Styled, TextOverflow, WhiteSpace, px};
+
+    use super::{ellipsis_text, ellipsis_text_lines, normalize_single_line};
+
+    #[test]
+    fn normalize_single_line_flattens_crlf_lf_cr_unicode_breaks_and_borrows_clean_text() {
+        let clean = SharedString::from("3 秒精细快退快进、1.15× 字幕缩放");
+        let clean_out = normalize_single_line(clean.clone());
+        assert_eq!(clean_out, clean);
+        assert!(std::ptr::eq(clean_out.as_ptr(), clean.as_ptr()));
+
+        let clean_with_ellipsis = SharedString::from("管理与发现插件…");
+        let clean_ellipsis_out = normalize_single_line(clean_with_ellipsis.clone());
+        assert_eq!(clean_ellipsis_out, clean_with_ellipsis);
+        assert!(std::ptr::eq(
+            clean_ellipsis_out.as_ptr(),
+            clean_with_ellipsis.as_ptr()
+        ));
+
+        let empty = SharedString::from("");
+        assert_eq!(normalize_single_line(empty.clone()), empty);
+
+        assert_eq!(
+            normalize_single_line(SharedString::from("a\nb\r\nc\rd")).as_ref(),
+            "a b c d"
+        );
+        assert_eq!(
+            normalize_single_line(SharedString::from("a\x0Bb\x0Cc\u{0085}d\u{2028}e\u{2029}f"))
+                .as_ref(),
+            "a b c d e f"
+        );
+        assert_eq!(
+            normalize_single_line(SharedString::from("\r\n\r\n")).as_ref(),
+            "  "
+        );
+    }
+
+    #[test]
+    fn ellipsis_helpers_configure_native_single_and_multi_line_truncation() {
+        for mut single in [
+            ellipsis_text("title"),
+            ellipsis_text_lines("title", 0),
+            ellipsis_text_lines("title", 1),
+        ] {
+            let style = single.style();
+            assert_eq!(style.min_size.width, Some(px(0.).into()));
+            assert_eq!(style.overflow.x, Some(Overflow::Hidden));
+            assert_eq!(style.overflow.y, Some(Overflow::Hidden));
+            assert_eq!(style.text.white_space, Some(WhiteSpace::Nowrap));
+            assert_eq!(
+                style.text.text_overflow,
+                Some(TextOverflow::Truncate(SharedString::new_static("…")))
+            );
+            assert_eq!(style.text.line_clamp, None);
+        }
+
+        let mut two_line = ellipsis_text_lines("line 1\nline 2", 2);
+        let style = two_line.style();
+        assert_eq!(style.min_size.width, Some(px(0.).into()));
+        assert_eq!(style.overflow.x, Some(Overflow::Hidden));
+        assert_eq!(style.overflow.y, Some(Overflow::Hidden));
+        // Multi-line clamp must keep default WhiteSpace::Normal so GPUI runs truncate_wrapped_line.
+        assert_eq!(style.text.white_space, None);
+        assert_eq!(
+            style.text.text_overflow,
+            Some(TextOverflow::Truncate(SharedString::new_static("…")))
+        );
+        assert_eq!(style.text.line_clamp, Some(2));
     }
 }

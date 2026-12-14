@@ -513,8 +513,6 @@ pub(super) struct WindowChromeState {
     pub(super) last_pointer_pos: Option<Point<Pixels>>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(in crate::ui) synth_pointer_active: bool,
-    pub(super) traffic_lights_epoch: u64,
-    pub(super) _traffic_lights_resync: Option<gpui::Task<()>>,
     pub(super) pending_focus_reconcile: bool,
     pub(in crate::ui) last_viewport_w: f32,
     pub(in crate::ui) last_viewport_h: f32,
@@ -556,8 +554,6 @@ impl WindowChromeState {
             last_pointer_pos: None,
             #[cfg(any(debug_assertions, feature = "devtools"))]
             synth_pointer_active: false,
-            traffic_lights_epoch: 0,
-            _traffic_lights_resync: None,
             pending_focus_reconcile: false,
             last_viewport_w,
             last_viewport_h,
@@ -793,7 +789,7 @@ impl WindowShell {
         };
         let fs = window.is_fullscreen();
         let max = !fs
-            && (platform::is_window_maximized(window)
+            && (window.is_maximized()
                 || matches!(window.window_bounds(), gpui::WindowBounds::Maximized(_)));
         let input = PresetResizeInput {
             desired,
@@ -827,7 +823,7 @@ impl WindowShell {
     pub(in crate::ui) fn sync_window_fit(&mut self, window: &Window, cx: &mut Context<Self>) {
         let fs = window.is_fullscreen();
         let max = !fs
-            && (platform::is_window_maximized(window)
+            && (window.is_maximized()
                 || matches!(window.window_bounds(), gpui::WindowBounds::Maximized(_)));
         let insets = self.fit_insets_resolver(cx);
         let size = window.viewport_size();
@@ -874,7 +870,7 @@ impl WindowShell {
         let (chrome_w, chrome_h) = self.fit_chrome_insets(window, cx);
         if !enabled
             || window.is_fullscreen()
-            || platform::is_window_maximized(window)
+            || window.is_maximized()
             || (chrome_w <= 0.5 && chrome_h <= 0.5)
             || self.active_video_display_size().is_none()
         {
@@ -891,7 +887,7 @@ impl WindowShell {
                     this.chrome.geometry.clear_settle_task();
                     if !this.fit_window_to_video_active()
                         || window.is_fullscreen()
-                        || platform::is_window_maximized(window)
+                        || window.is_maximized()
                         || this.chrome.resizing_dir.is_some()
                     {
                         return;
@@ -988,7 +984,7 @@ impl WindowShell {
         let fs = window.is_fullscreen();
         let input = WindowCycleInput {
             fullscreen: fs,
-            maximized: !fs && platform::is_window_maximized(window),
+            maximized: !fs && window.is_maximized(),
             bounds: bounds_to_window_rect(window.bounds()),
             raw_display: active_display_work_bounds(window, cx),
             fit_enabled: self.fit_window_to_video_active(),
@@ -1017,9 +1013,7 @@ impl WindowShell {
     pub(super) fn snapshot_window_state(&mut self, window: &Window, cx: &App) -> bool {
         let wb = window.window_bounds();
         let fs = window.is_fullscreen();
-        let max = !fs
-            && (platform::is_window_maximized(window)
-                || matches!(wb, gpui::WindowBounds::Maximized(_)));
+        let max = !fs && (window.is_maximized() || matches!(wb, gpui::WindowBounds::Maximized(_)));
         let input = WindowSnapshotInput {
             fullscreen: fs,
             maximized: max,
@@ -1058,7 +1052,7 @@ impl WindowShell {
         self.chrome.mouse_pos = Some(pos);
         self.chrome.last_pointer_pos = Some(pos);
         if !self.sidebar_is_visible() && self.text_inputs.search_focus.is_focused(window) {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         self.overlays.close_menus();
         let t = ThemeTokens::of(cx);
@@ -1080,7 +1074,6 @@ impl WindowShell {
         self.chrome.last_cursor_activity = now;
         platform::sync_fullscreen_shell(window, fs, self.settings().always_on_top);
         if platform::IS_MACOS {
-            self.chrome.traffic_lights_epoch = self.chrome.traffic_lights_epoch.wrapping_add(1);
             self.sync_macos_traffic_lights(window, cx);
         }
         let fit_enabled = self.fit_window_to_video_active();
@@ -1397,22 +1390,33 @@ impl WindowShell {
     }
 }
 
-fn active_display_work_bounds(window: &Window, cx: &App) -> platform::DisplayWorkBounds {
-    if let Some(bounds) = platform::active_display_bounds(window) {
-        return bounds;
+fn display_work_bounds(
+    full: Bounds<Pixels>,
+    visible: Bounds<Pixels>,
+) -> platform::DisplayWorkBounds {
+    let x = f32::from(full.origin.x);
+    let y = f32::from(full.origin.y);
+    let w = f32::from(full.size.width);
+    let h = f32::from(full.size.height);
+    let vx = f32::from(visible.origin.x);
+    let vy = f32::from(visible.origin.y);
+    let vw = f32::from(visible.size.width);
+    let vh = f32::from(visible.size.height);
+    platform::DisplayWorkBounds {
+        x,
+        y,
+        w,
+        h,
+        top_inset: (vy - y).max(0.),
+        left_inset: (vx - x).max(0.),
+        right_inset: ((x + w) - (vx + vw)).max(0.),
+        bottom_inset: ((y + h) - (vy + vh)).max(0.),
     }
+}
+
+fn active_display_work_bounds(window: &Window, cx: &App) -> platform::DisplayWorkBounds {
     if let Some(display) = window.display(cx) {
-        let b = display.bounds();
-        return platform::DisplayWorkBounds {
-            x: f32::from(b.origin.x),
-            y: f32::from(b.origin.y),
-            w: f32::from(b.size.width),
-            h: f32::from(b.size.height),
-            top_inset: 0.,
-            left_inset: 0.,
-            right_inset: 0.,
-            bottom_inset: 0.,
-        };
+        return display_work_bounds(display.bounds(), display.visible_bounds());
     }
     platform::DisplayWorkBounds {
         x: 0.,
@@ -1441,7 +1445,7 @@ mod tests {
 
     use super::{
         DOCK_REVEAL_MARGIN, DirectoryPopup, DirectoryZone, DockRevealZoneInput, FeedbackState,
-        RenderThrottleState, pointer_in_dock_reveal_zone, should_wake_chrome,
+        RenderThrottleState, display_work_bounds, pointer_in_dock_reveal_zone, should_wake_chrome,
     };
 
     #[test]
@@ -1677,5 +1681,57 @@ mod tests {
             t0 + Duration::from_millis(125),
             min_interval
         ));
+    }
+
+    #[test]
+    fn display_work_bounds_extracts_system_insets_on_macos_and_windows() {
+        let mac_full = Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(1470.), px(956.)));
+        let mac_visible = Bounds::new(
+            gpui::point(px(64.), px(34.)),
+            gpui::size(px(1406.), px(846.)),
+        );
+        let mac = display_work_bounds(mac_full, mac_visible);
+        assert_eq!(mac.x, 0.);
+        assert_eq!(mac.y, 0.);
+        assert_eq!(mac.w, 1470.);
+        assert_eq!(mac.h, 956.);
+        assert_eq!(mac.left_inset, 64.);
+        assert_eq!(mac.top_inset, 34.);
+        assert_eq!(mac.right_inset, 0.);
+        assert_eq!(mac.bottom_inset, 76.);
+        assert_eq!(
+            mac.usable_work_rect(),
+            iris_app::WorkRect {
+                x: 64.,
+                y: 34.,
+                w: 1406.,
+                h: 846.,
+            }
+        );
+
+        let win_full = Bounds::new(
+            gpui::point(px(-1920.), px(0.)),
+            gpui::size(px(1920.), px(1080.)),
+        );
+        let win_visible = Bounds::new(
+            gpui::point(px(-1920.), px(0.)),
+            gpui::size(px(1860.), px(1032.)),
+        );
+        let win = display_work_bounds(win_full, win_visible);
+        assert_eq!(win.x, -1920.);
+        assert_eq!(win.y, 0.);
+        assert_eq!(win.left_inset, 0.);
+        assert_eq!(win.top_inset, 0.);
+        assert_eq!(win.right_inset, 60.);
+        assert_eq!(win.bottom_inset, 48.);
+        assert_eq!(
+            win.usable_work_rect(),
+            iris_app::WorkRect {
+                x: -1920.,
+                y: 0.,
+                w: 1860.,
+                h: 1032.,
+            }
+        );
     }
 }

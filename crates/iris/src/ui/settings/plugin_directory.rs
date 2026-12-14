@@ -440,8 +440,6 @@ pub(super) fn render_plugin_directory(
                     .text_color(t.text_dim)
                     .child(summary),
             )
-            // A `flex_1` row child is laid out at its final width; GPUI never re-measures
-            // `truncate()` (no-wrap) text, so long specs would be clipped mid-glyph.
             .child(
                 hstack(0.).w_full().child(
                     ellipsis_text(entry.github_spec)

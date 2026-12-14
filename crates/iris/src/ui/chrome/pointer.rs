@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, MouseButton,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, ScrollWheelEvent, SharedString,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, ScrollEvent, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_core::library::Kind;
@@ -280,7 +280,7 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
-    pub(in crate::ui) fn damped_volume_delta(&mut self, ev: &ScrollWheelEvent) -> f64 {
+    pub(in crate::ui) fn damped_volume_delta(&mut self, ev: &ScrollEvent) -> f64 {
         let raw_y = f32::from(ev.delta.pixel_delta(px(20.)).y) as f64;
         if ev.delta.precise() {
             self.chrome.scrub.wheel_accum += raw_y * 0.14;
@@ -296,11 +296,7 @@ impl WindowShell {
         }
     }
 
-    pub(in crate::ui) fn damped_wheel_steps(
-        &mut self,
-        ev: &ScrollWheelEvent,
-        threshold: f64,
-    ) -> isize {
+    pub(in crate::ui) fn damped_wheel_steps(&mut self, ev: &ScrollEvent, threshold: f64) -> isize {
         let raw_y = f32::from(ev.delta.pixel_delta(px(20.)).y) as f64;
         if ev.delta.precise() {
             self.chrome.scrub.wheel_accum += raw_y;

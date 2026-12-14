@@ -21,7 +21,7 @@ crates/
 
 依赖方向严格单向：`iris` → `iris-app` → `iris-plugin-host` → `iris-core` → `iris-base`（`iris-app` 同时直接依赖 `iris-core`、`iris-base`、`iris-api` 与 `iris-updater`，`iris-updater` → `iris-base`），`iris-core` → `iris-mpv`，且 `iris` / `iris-app` / `iris-plugin-host` → `iris-api`；`iris-plugin-sdk` 仅由 Wasm Guest 插件（含 `iris-plugin-guides`、`iris-plugin-webdav` 及 `examples/plugins/*`）引用，宿主零反向依赖（`iris` 仅在 `src/video/` 中通过 `clippy.toml` 豁免使用窄能力 `iris_mpv::RenderHandle` 与 `Session::video_recovery`，业务与 UI 代码由编译器强制禁止触碰 `iris_mpv` 或构造 `RenderHandle`）。`scripts/check-project.py` 与 `clippy` 自动检查：
 
-1. Cargo 依赖图强制隔离：`iris-base` 零领域依赖，`iris-core` 不依赖 GPUI、`iris-plugin-host`、`iris-app`、`iris-api` 或 `wasmtime`，`iris-plugin-host` 不依赖 GPUI、`iris-app`、`iris-updater` 或 `iris-mpv`，`iris-updater` 不依赖 GPUI、`iris-core`、`iris-plugin-host`、`iris-app`、`iris-api`、`wasmtime` 或 `iris-mpv`，`iris-app` 直接依赖禁止 `iris-mpv` 且全目标传递依赖零 `gpui`；
+1. Cargo 依赖图强制隔离：`iris-base` 零领域依赖，`iris-core` 不依赖 GPUI、`iris-plugin-host`、`iris-app`、`iris-api` 或 `wasmtime`，`iris-plugin-host` 不依赖 GPUI、`iris-app`、`iris-updater` 或 `iris-mpv`，`iris-updater` 不依赖 GPUI、`iris-core`、`iris-plugin-host`、`iris-app`、`iris-api`、`wasmtime` 或 `iris-mpv`，`iris-app` 直接依赖禁止 `iris-mpv` 且全目标传递依赖零 `gpui` / `gpui-macros` / `gpui_*`（无头 crate 直接依赖同样全量禁止所有 `gpui_*` 拆分 crate）；
 2. `iris-api` 常规依赖仅限 `serde`（不依赖 GPUI 或 `iris-mpv`）；
 3. `crates/iris/clippy.toml`、`crates/iris-app/clippy.toml`、`crates/iris-core/clippy.toml` 与 `crates/iris-plugin-host/clippy.toml` 通过 `disallowed-types` / `disallowed-methods` 强制约束 `iris_mpv::*`、`Session` 与 `RenderHandle::new` / `Session::{render_handle, video_recovery}` 的调用边界（UI 拿不到 `&Session`，只经 `AppModel::playback_view()` 读取 `iris_app::PlaybackView` 中已缓存在内存里的状态，音频设备列表由 `SessionEvent::AudioDevices` 推送并缓存在 `PlaybackOrchestrator`），`scripts/check-project.py` 扫描全仓 `crates/*` 的 `src/` 与 `tests/` 禁止越权 `allow/expect(clippy::disallowed_*)`（以及宽泛的 `clippy::style` / `clippy::all` 豁免；仅显式豁免 `crates/iris/src/video/` 与 `crates/iris-core/src/player/mod.rs` 的 `render_handle` / `video_recovery` 两处，`iris-app` 与 `iris-plugin-host` 零豁免）；
 4. `scripts/check-project.py` 禁止 `crates/iris/src/ui/` 散落 `target_os` 条件编译（架构约定同时保持播放写操作经 `AppModel` / `PlaybackOrchestrator` 下发而非直接构造 `iris_core::player::Command`；通用组件库 `crates/iris/src/ui/kit/` 不引用根窗口 `IrisWindow` 或直接持有 `AppModel`，输入/弹窗原语按 `AGENTS.md` §1.1 直接绑定 `WindowShell` 而不构造单实现包装接口）；
@@ -61,7 +61,7 @@ crates/
 - `ui/controls/{mod,dock/{mod,rows},fields,timeline}.rs` 与 `ui/popover/more/{mod,sections}.rs` 负责媒体控制栏和窄窗溢出。控制栏样式（标准 / 悬浮）独立于窗口模式，音视频和照片共用收藏、详情、插件、更多及全屏入口。`UiStatus` 按宽度显示 2 至 6 项并提供可点击的 `+N`，`UiToolbar` 最多显示 2、4、8 或 12 项，其余归入 `PluginOverflow`。
 - 窗口还包含 7 标签设置中心（`ui/settings/{general,appearance,playback,tracks,shortcuts,plugins,about}.rs` 含独立的「窗口」与「控制栏」开关、`settings_command_id` 快捷按钮与插件诊断抽屉 `ui/settings/plugin_diagnostics.rs`）、插件控件树与矢量叠层渲染（`ui/plugin_ui/{mod,overlay,widgets/{mod,layout}}.rs` 与 `ui/plugin_runtime/{mod,overlay}.rs`：零特定插件硬编码，通用解析 7 类控件 `visible_when` 条件显隐、`PluginModal.secondary_actions` 次级提交与 `PluginModal.status` 页脚状态行、递归渲染 `Row`/`Column`/`Card`/`Badge`/`Image`、可折叠分区、可调尺寸弹窗、`OverlayNode::{Polyline, Circle}`、`CueContent::Text.{opacity, bg}` 与 `250ms` `ViewTimer`；`HostConsent` 固定内置 `"graphite"` 隔离渲染）及单根视图 `IrisWindow` 构建的零副作用渲染树——每帧经 `LayoutProbes::reset_frame_anchors()` 清零陈旧锚点坐标，1–4Hz 播放进度与插件批处理更新经 `views.rs` 的纯布尔谓词过滤掉隐藏态无效帧后再经 `notify_ui` 通知根视图重绘。
 - `crates/iris/src/instance.rs`：Windows 单实例，见第 9 节。macOS 由系统把打开请求发给已运行进程，经 GPUI `on_open_urls` 进来，只接受 `file://`。
-- `crates/iris/src/platform/{mod.rs,macos/{mod,imageio}.rs,windows.rs}`：按 OS 拆分的原生系统桥接——自实现窗口拖动、窗口置顶、播放期防休眠 `SleepPreventer`、双指捏合缩放 `PinchMonitor`（macOS 触控板 `NSEvent` / Windows `WM_GESTURE` `GID_ZOOM` 安全子类化）、媒体键与系统播放中心桥接 `MediaKeyBridge`（macOS `MediaPlayer.framework` / Windows WinRT `SystemMediaTransportControls`，Windows 统一使用 `windows 0.61` 绑定）、默认截图目录与照片内存缩略图解码 `decode_thumbnail`。
+- `crates/iris/src/platform/{mod.rs,macos/{mod,imageio}.rs,windows.rs}`：按 OS 拆分的原生系统桥接——GPUI 0.3.0 平台初始化 `platform::application()`（`gpui_platform_macos` / `gpui_platform_windows`，并持有主线程 `Weak<dyn Platform>` 供原生 `hide_cursor_until_mouse_moves` 空闲隐藏光标调用）、透明底层准备 `prepare_transparent_underlay` 与 Windows 无主视频底层窗口 `WinVideoUnderlay`、macOS 原生 `set_native_titlebar_visibility` / `set_traffic_light_position` / `set_window_appearance` 适配，以及配合 `WindowOptions.app_owns_titlebar_drag = true` 的最小 `-[NSWindow performWindowDragWithEvent:]` 拖动封装（已删除 0.2.2 伪造 `NSLeftMouseUp` 绕过；不直接调用 `window.start_window_move()` 以规避 `gpui_platform_macos-0.3.0/src/window.rs:2460-2472` 持非重入 `parking_lot::Mutex` 触发 `windowDidMove:` 死锁且缺少事件类型/窗口守卫的上游缺陷；Windows 保留最小 Win32 窗口拖动、最大化切换、DWM 深浅色与 `WM_SETICON` 适配）、窗口置顶、播放期显示防休眠 `SleepPreventer`、媒体键与系统播放中心桥接 `MediaKeyBridge`（macOS `MediaPlayer.framework` / Windows WinRT `SystemMediaTransportControls`，Iris 自身 Windows FFI 统一使用 `windows 0.61` 绑定）、默认截图目录与照片内存缩略图解码 `decode_thumbnail`（双指捏合缩放已由 GPUI 0.3.0 双端原生 `PinchEvent` 接管，不再手写 `PinchMonitor`）。
 - `crates/iris/src/debug.rs`：调试控制管道（`IRIS_CONTROL`），见第 8 节。
 
 ### 控件与窗口状态
@@ -94,7 +94,7 @@ crates/
 
 - 隐私模式的两个切换方向都要让旧预览失效。本地开关、备份导入和接收其他窗口的设置共用同一清理入口。隐私模式仍可以为当前媒体生成新预览。清除历史只在最近记录成功清空后通知其他窗口丢弃旧的待写记录和本窗预览，保留书签和播放进度。
 - 视频工作线程负责解码和有界队列。取任务和交付结果在同一把锁内核对请求代次，解码在锁外。换片只使悬停请求失效，保留目录封面工作。隐私切换或清空历史使两类请求都失效，并允许同一地址立即重新请求。过期的成功、失败和延迟批次都不能改变新请求的结果。
-- `VideoPreviewUiState`、`ThumbCache` 和 `InlineSvgCache` 分别持有视频预览、照片缩略图和插件 SVG。`IrisWindow` 按图像 ID 对上次和本次使用的缓存取差集。替代画面绘制后，下一帧仅在所属窗口调用一次 `Window::drop_image`。同一图像还用于最近预览、封面或相片列表时继续保留。插件重载后，迟到的旧回调不能移除同键的新请求。缓存项数、图集纹理和进程物理内存是三种不同的测量。
+- `VideoPreviewUiState`、`ThumbCache` 和 `InlineSvgCache` 分别持有视频预览、照片缩略图和插件 SVG（GPUI 0.3.0 `SvgRenderer::render_parsed` 已原生输出 BGRA，宿主不再手工交换 RGBA→BGRA 通道）。`IrisWindow` 按图像 ID 对上次和本次使用的缓存取差集，在渲染时直接调用 `Window::drop_image`（GPUI 0.3.0 `WindowImageAtlasCache` 已原生延迟驱逐至前后端帧均不再引用为止）。同一图像还用于最近预览、封面或相片列表时继续保留。插件重载后，迟到的旧回调不能移除同键的新请求。缓存项数、图集纹理和进程物理内存是三种不同的测量。
 
 ### 播放器加载、切换与挂载状态机
 
@@ -150,12 +150,13 @@ NSWindow contentView
 
 代码在 `crates/iris/src/video/mac.rs`（实现 `VideoSurfaceBackend`）。
 
+- 窗口采用 `WindowBackgroundAppearance::Transparent`（GPUI 0.3.0 的 Metal 渲染器在 `Opaque` 下会以 `alpha = 1.0` 清屏并设 `CAMetalLayer.opaque = YES`，改用 `Transparent` 后以 `alpha = 0.0` 清屏并以 `sRGB(0,0,0,0.0001)` 保留原生窗口阴影；不启用 `use_display_p3` 以免 sRGB UI 主题色在 P3 屏过饱和）。
 - 视频视图用 `addSubview:positioned:NSWindowBelow relativeTo:gpui_view` 插在 GPUI 视图下面。视频帧不经过 GPUI，界面重绘也不影响视频。
 - 视频视图的 frame 等于 GPUI 布局里量出来的视频区矩形（canvas 探针），并设置宽高自动伸缩以跟随实时缩放。字幕和 OSD 因此永远落在画面内。曾试过用 `video-margin-ratio-*` 定位视频，结果字幕跑到目录栏下面，已放弃。
 - mpv 的 render 更新回调通过容量 1 的有界通道唤醒 `iris-video` 渲染线程，绘制循环包在 `autoreleasepool` 中避免 60fps 长期播放泄漏 Objective-C 临时对象；关闭时严格按“释放 render context → join 渲染线程 → 清空 ivar 并移除视图”顺序执行，消除关窗数据竞争。
 - advanced control 模式下，渲染线程在窗口不可绘制时仍服务 mpv 更新。Windows 和 macOS 恢复显示时会重新绘制当前帧。
 - 时间显示按秒变或进度条像素步进触发重绘（短视频上限 4 Hz，长视频降至 1 Hz，全屏隐藏工具栏与空状态为 0 Hz）。
-- GPUI 0.2.2 的 `surface()` 只接受 NV12 的 CVPixelBuffer，所以没有走“把帧交给 GPUI 画”的方案。
+- GPUI 0.3.0 的 `surface()` 仍只接受 `CVPixelBuffer`（且 `NativeView` 会接管命中测试与输入焦点且仅支持 macOS），所以继续保留原生下层视图方案。
 
 **尚未人工验证**：拖动窗口边缘实时缩放时，视频层和界面会不会错位几帧。程序模拟不出真实拖动，需要人手动测。这和 Windows 的同步风险是同一类问题。
 
@@ -229,13 +230,14 @@ NSWindow contentView
 
 `crates/iris/src/video/windows.rs`（实现 `VideoSurfaceBackend`）已实现 D3D11 + DirectComposition。独立渲染线程拥有 D3D immediate context 和 mpv render context；设备丢失恢复时的活跃视频轨追踪由 `iris_core::player::VideoRecoveryHandle` 维护；UI 只更新合并后的布局并唤醒线程，视频帧不经 CPU 或 GPUI。实机已验证 `d3d11va`、设备重置恢复、透明控件叠加、窗口／最大化／全屏、鼠标实时缩放及正常退出；不能由此保证所有 GPU 和系统版本。
 
-### GPUI 0.2.2 在 Windows 上的事实（`gpui-0.2.2/src/platform/windows/`）
+### GPUI 0.3.0 在 Windows 上的事实（`gpui_platform_windows-0.3.0` + `gpui_renderer_d3d11-0.3.0`）
 
-- 窗口带 `WS_EX_NOREDIRECTIONBITMAP`（`window.rs:410`）。
-- 交换链用 `CreateSwapChainForComposition`，alpha 为 PREMULTIPLIED（`directx_renderer.rs:1044`）；合成目标是 `CreateTargetForHwnd(hwnd, true)`，即 topmost 槽位（`directx_renderer.rs:793`）。
-- 每帧把背景清成全透明（`directx_renderer.rs:189`）。
-- 设了环境变量 `GPUI_DISABLE_DIRECT_COMPOSITION`（`directx_renderer.rs:29`）时，GPUI 改走不透明的普通交换链，下面的视频层就透不出来。
-- `WindowBackgroundAppearance::Transparent` 会调用 `set_window_composition_attribute(hwnd, None, 2)`（`window.rs:768`），在 Windows 11 上会垫一层跟随系统强调色的底色（Zed issue #65402，仍未关闭）。
+- 窗口仍带 `WS_EX_NOREDIRECTIONBITMAP`（`gpui_platform_windows-0.3.0/src/window.rs:522`），交换链用 `CreateSwapChainForComposition`（`DXGI_ALPHA_MODE_PREMULTIPLIED`）。
+- 与 0.2.2 的两处关键变更：
+  1. `gpui_renderer_d3d11-0.3.0/src/directx_renderer.rs:1085` 改为 `CreateTargetForHwnd(hwnd, false)`（占用了顶层 HWND 的 `topmost = false` 槽位，同一 HWND 上不能再创建第二个 `topmost = false` 目标）。
+  2. `directx_renderer.rs:424-428` 在 `WindowBackgroundAppearance::Opaque` 下改为清成不透明白色 `[1.0; 4]`，仅 `Transparent` 等非不透明外观清成 `[0.0; 4]`。
+- 设了环境变量 `GPUI_DISABLE_DIRECT_COMPOSITION`（`gpui_platform_windows-0.3.0/src/platform.rs:255`）时，GPUI 仍会改走不透明的普通交换链，下面的视频层透不出来。
+- `WindowBackgroundAppearance::Transparent` 建窗时仍会调用 `SetWindowCompositionAttribute(ACCENT_ENABLE_TRANSPARENTGRADIENT, accent_flags = 2)`（Windows 11 系统强调色染色，Zed #65402）；Iris 在建窗后立即经 `platform::prepare_transparent_underlay` 重置为 `ACCENT_DISABLED (state = 0)`，保持 GPUI 内部 `Transparent` 透明清屏 `[0.0; 4]` 同时消除 Win11 强调色底色。
 
 ### mpv render API 的 D3D11 事实（mpv 0.42，`/opt/homebrew/include/mpv/render_d3d11.h`）
 
@@ -243,20 +245,21 @@ NSWindow contentView
 - mpv 用设备的 immediate context 渲染，**不恢复**设备上下文状态。
 - 用 `D3D11_CREATE_DEVICE_SINGLETHREADED` 创建的设备不支持 d3d11va 直接硬解（只能 copy-back）。
 
-### 实现：同一个 HWND 上的两个 DirectComposition 目标
+### 实现：无主点击穿透底层 HWND（`WinVideoUnderlay`）承载独立 DirectComposition 目标
 
-- 每个 HWND 有两个合成目标槽位：topmost = true 和 topmost = false，false 永远在 true 下面。GPUI 占了 true。
-- Iris 用**自己的** D3D11 设备（不带 SINGLETHREADED）和自己的 DComp 设备，在同一个 HWND 上建 `CreateTargetForHwnd(hwnd, false)`，放 mpv 渲染的交换链。不碰 GPUI 私有的视觉树。
-- DComp 视觉树不截获鼠标和键盘，输入仍全部落在 GPUI 窗口上，和 macOS 一致。
-- 绑定统一使用微软 `windows` / `windows-sys` `0.61` 同代绑定，COM 引用自动管理；关闭时先停止并 join 视频线程、释放 render context，再退出 mpv。
-- `crates/iris/app.manifest` 启用 Common Controls v6 与 PerMonitorV2。缺少 v6 时 GPUI 导入的 `TaskDialogIndirect` 会令进程在 `main` 前失败，首次 Windows 上机已发现并修复。
+- 因 GPUI 0.3.0 已占用宿主 `top_hwnd` 的 `topmost = false` 槽位（且 `WS_CHILD` 或 owned popup 在 DWM 中都会浮于宿主 `topmost = false` 目标之上），`platform::WinVideoUnderlay` 在 UI 线程创建一个**无主**（`hwndParent = None`）的底层窗口：`WS_POPUP` + `WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW`（不进任务栏/Alt-Tab、点击穿透、永不抢焦点）。
+- `video/windows.rs` 用**自己的** D3D11 设备（不带 `SINGLETHREADED`）和 DComp 设备在 `video_hwnd` 上建 `CreateTargetForHwnd(video_hwnd, false)`，承载 mpv 交换链、不透明黑底与原生照片视觉树；`IsIconic`、显示器检测与客户区像素尺寸仍读取 `top_hwnd`。
+- `platform/windows.rs` 在 `top_hwnd` 的 `GWLP_WNDPROC` 子类中同步响应 `WM_WINDOWPOSCHANGED` / `WM_SHOWWINDOW` / `WM_SIZE` / `WM_DPICHANGED` / `WM_DESTROY`：宿主最小化、隐藏或被 DWM cloak 时隐藏 `video_hwnd`，其余时刻用 `SetWindowPos(video_hwnd, top_hwnd, ..., SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW)` 对齐 `client_screen_rect(top_hwnd)` 并紧贴 `top_hwnd` 下方；退出置顶时先对 `video_hwnd` 执行 `HWND_NOTOPMOST` 防止滞留置顶层。
+- DComp 视觉树与底层窗口均不截获鼠标和键盘，输入仍全部落在 GPUI 窗口上，和 macOS 一致。
+- Iris 自身 Win32/COM 绑定继续统一使用微软 `windows` / `windows-sys` `0.61`（与 `gpui_platform_windows 0.3.0` 内部的 `windows 0.62` 共存）；关闭时严格先停止并 join `iris-video` 线程、释放 DComp 目标与 render context，再 `DestroyWindow(video_hwnd)` 并退出 mpv。
+- `crates/iris/app.manifest` 启用 Common Controls v6、PerMonitorV2 与 `longPathAware`；通过直连 `gpui_platform_windows`（禁用默认 `gpui/windows-manifest`）避免与 GPUI 内置 `gpui.rc` 产生 MSVC `CVT1100` 重复 `RT_MANIFEST` 冲突。
 
 ### 已验证边界与剩余风险
 
-1. **独立提交仍存在理论帧差**：窗口边框实拖过程中截图未见明显错位，最大化、全屏前后也正常；未用高速摄影证明每帧严格同步，不承诺零帧差。
-2. **透明背景**：当前 `Opaque` 下 GPUI 仍清透明，视频透出；本机没有观察到系统强调色染色。保留平台行为说明，不增加猜测性的底层补丁。
+1. **独立提交与双窗口同步帧差**：GPUI 0.3.0 切换至 `WinVideoUnderlay` 无主底层窗口后，需在 Windows 实体机复核边框拖拽缩放、最大化/还原、全屏、置顶切换与 Alt-Tab Z 序同步；未用高速摄影证明每帧严格同步，不承诺零帧差。
+2. **透明背景**：GPUI 0.3.0 改用 `WindowBackgroundAppearance::Transparent` 并在建窗后立即经 `SetWindowCompositionAttribute(ACCENT_DISABLED)` 清除 Win11 强调色底色，待 Windows 实机复核无染色且视频与照片正常透出。
 3. **环境变量**：`main` 在创建线程前清掉 `GPUI_DISABLE_DIRECT_COMPOSITION`，避免环境把 GPUI 切换成不透明普通交换链。
-4. **截图**：Windows 调试 `snap` 捕获窗口所在桌面矩形，可看见两个 DComp 目标；要求窗口可见、未被遮挡，不是离屏／后台窗口截图。macOS 仍为只截本窗口。
+4. **截图**：Windows 调试 `snap` 捕获 `top_hwnd` 所在可见桌面矩形，可同时看到 GPUI 与底层 `video_hwnd` 合成结果；要求窗口可见、未被遮挡，不是离屏／后台窗口截图。macOS 仍为只截本窗口。
 5. **调试流**：Windows 当前用户 SID 的保护 DACL、拒绝远程命名管道；macOS Unix socket 权限 0600 并检查 peer uid。单行 16 KiB、待处理队列最多 256 条。普通 release 不创建监听。
 6. **SDR 色彩**：D3D 目标为 BGRA8；读取所在显示器的系统 ICC 交给 mpv / Little CMS，移动到另一显示器后更新。无配置文件时使用 SDR sRGB。HDR/EDR、任意 ICC 与 Windows ACM 全组合未验证，不宣称 HDR 支持。
 
@@ -326,15 +329,15 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 
 | 依赖 | 用途 | 规则 |
 |---|---|---|
-| `gpui = "=0.2.2"` | UI | crates.io 版，`default-features = false, features = ["font-kit", "runtime_shaders"]`，只需 Command Line Tools。锁死版本，主动升级。不引第三方 GPUI 组件库。|
+| `gpui = "=0.3.0"` + `gpui_platform_macos` / `gpui_platform_windows` (`"=0.3.0"`) | UI | crates.io 版，全部 `default-features = false`：macOS 启用 `gpui_platform_macos` 的 `["font-kit", "runtime_shaders"]`（只需 Command Line Tools），Windows 启用 `gpui_platform_windows` 的 `["d3d11"]`（不经由 `gpui_platform` 避免激活 `gpui/windows-manifest` 与 `crates/iris/app.manifest` 冲突）。锁死版本，主动升级，不引第三方 GPUI 组件库。|
 | `iris-mpv`（本仓库） | libmpv FFI | 手写声明，零常规依赖，不用 bindgen。|
 | `iris-api`（本仓库） | 插件协议 | 仅依赖 `serde`（测试用 `serde_json`），零 UI/媒体依赖。|
 | `iris-base`（本仓库） | 并发与网络底座 | `rt` 并发原语 + `net` 网络协议，仅依赖网络/TLS/同步基础库，零领域依赖。|
 | `iris-plugin-host`（本仓库） | Wasm 插件宿主 | 依赖 `wasmtime`（仅开 `pulley` 字节码解释器）、`iris-core` 与 `iris-api`，不依赖 GPUI、`iris-app` 或 `iris-mpv`，零 `Session` 引用。|
-| `iris-app`（本仓库） | 无头应用编排层 | 依赖 `iris-base`、`iris-core`、`iris-plugin-host` 门面与 `iris-api`，直接依赖禁止 `iris-mpv` 且全目标传递依赖零 `gpui`。|
-| `windows = "0.61"` / `windows-sys = "0.61"` | Windows 原生绑定 | 全仓统一为 `0.61` 同代绑定，避免双代 Win32/COM crate 并存编译。|
-| `objc 0.2`、`cocoa =0.26.0` | macOS 原生调用 | GPUI 0.2.2 内部也用这两个，迁到 objc2 后类型不互通，暂不迁移。|
-| `futures` | 通道 | 用 GPUI 自带的 executor；Iris 自己不直接引 tokio（GPUI 的 HTTP 客户端会间接带进来，这不归 Iris 管）。|
+| `iris-app`（本仓库） | 无头应用编排层 | 依赖 `iris-base`、`iris-core`、`iris-plugin-host` 门面与 `iris-api`，直接依赖禁止 `iris-mpv` 且全目标传递依赖零 `gpui` / `gpui-macros` / `gpui_*`。|
+| `windows = "0.61"` / `windows-sys = "0.61"` | Windows 原生绑定 | Iris 自身 Win32/COM 绑定统一使用 `0.61`（与 `gpui_platform_windows 0.3.0` 内部的 `windows 0.62` 共存，`deny.toml` 已允许 `multiple-versions`）。|
+| `objc 0.2`、`cocoa =0.26.0`、`block 0.1.6` | macOS 原生调用 | GPUI 0.3.0 已迁至 `objc2`/`block2`；Iris 仅余非 GPUI 的媒体/系统桥接暂留旧绑定，待 GPUI 0.3.0 双端验收后再独立迁至 `objc2`/`block2`。|
+| `futures` | 通道 | 用 GPUI 自带执行器（`gpui_scheduler`）；升级至 GPUI 0.3.0 后 `Cargo.lock` 已彻底零 `tokio`、零 `bindgen`（`deny.toml` 全图禁用 `bindgen`）、零 `gpui_media` 与零 `proc-macro-error2`。|
 
 `deny.toml` 约束 RustSec 公告、许可证、依赖选型和来源。C 媒体库配方另外检查锁定源码的 HTTPS 来源、摘要和 SPDX 许可。
 

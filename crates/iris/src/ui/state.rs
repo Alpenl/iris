@@ -1140,9 +1140,10 @@ impl VideoPreviewUiState {
     }
 }
 
-/// The renderer needs an image handle for the last frame even after the decoder
-/// caches evict it. Keep one per ID in this window, including shared fallback
-/// images. Replaying a retired ID or dropping it twice is unsafe on GPUI 0.2.2.
+/// Tracks the set of live `RenderImage` IDs presented by this window across its
+/// decoder caches so each evicted image calls `Window::drop_image` once per window
+/// (GPUI 0.3.0's `WindowImageAtlasCache` defers atlas removal until neither the
+/// rendered frame nor the next frame references the image).
 #[derive(Default)]
 pub(super) struct PresentedImages {
     ticks: (u64, u64, u64),

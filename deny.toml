@@ -42,8 +42,8 @@ ignore = true
 [bans]
 multiple-versions = "allow"
 deny = [
-    # GPUI's published builds generate native bindings; local crates are also checked directly.
-    { name = "bindgen", wrappers = ["gpui", "gpui_media"] },
+    # GPUI 0.3.0 dropped bindgen; keep it banned across the entire dependency tree.
+    { name = "bindgen" },
 ]
 
 [sources]

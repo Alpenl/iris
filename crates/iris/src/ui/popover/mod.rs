@@ -865,7 +865,7 @@ pub(super) fn render_popover(
         .border_color(t.line_strong)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(content)
         .when_some(kb_bar, |d, (ix, total, label)| {
             d.child(
@@ -943,7 +943,7 @@ pub(super) fn render_popover(
                 this.notify_ui(cx);
             }),
         )
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(panel)
 }
 

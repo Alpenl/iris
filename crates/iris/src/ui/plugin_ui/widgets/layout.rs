@@ -65,9 +65,7 @@ impl ParsedInlineSvg {
 struct PreparedInlineSvg {
     trimmed_svg: String,
     normalized_svg: String,
-    #[cfg(test)]
     raster_w: u32,
-    #[cfg(test)]
     raster_h: u32,
 }
 
@@ -398,9 +396,7 @@ fn prepare_normalized_svg(
     Some(PreparedInlineSvg {
         trimmed_svg: trimmed.to_owned(),
         normalized_svg: normalized,
-        #[cfg(test)]
         raster_w,
-        #[cfg(test)]
         raster_h,
     })
 }
@@ -839,6 +835,8 @@ pub(super) fn render_image(
                             normalized_svg: prep.normalized_svg,
                             width: target_w,
                             height: target_h,
+                            raster_w: prep.raster_w,
+                            raster_h: prep.raster_h,
                         };
                         window.on_next_frame(move |_window, cx| {
                             let _ = weak.update(cx, |this, cx| {

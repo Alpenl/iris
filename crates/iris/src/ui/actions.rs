@@ -1,9 +1,11 @@
 //! GPUI action declarations, runtime `Keymap` binding with `!TextInput` firewall,
 //! dynamic `key_hint` lookup, and `#root` action listener registration.
 
+use std::rc::Rc;
+
 use gpui::{
-    Action, App, Context, Div, Entity, InteractiveElement, KeyBinding, Menu, MenuItem, OsAction,
-    SharedString, Stateful, SystemMenuType, Window, actions,
+    Action, App, Context, Div, Entity, InteractiveElement, KeyBinding, KeyBindingContextPredicate,
+    Menu, MenuItem, OsAction, SharedString, Stateful, SystemMenuType, Window, actions,
 };
 use iris_app::{PhotoHistoryAction, WorkbenchDomainChanges};
 use iris_core::keymap::{self, Keymap};
@@ -135,105 +137,124 @@ impl RatePhoto {
     }
 }
 
-fn push_action_binding(out: &mut Vec<KeyBinding>, action_id: &str, key: &str, ctx: &'static str) {
-    if key.is_empty() {
+fn action_for_id(action_id: &str) -> Option<Box<dyn Action>> {
+    Some(match action_id {
+        "toggle_pause" => Box::new(TogglePause),
+        "seek_back" => Box::new(SeekBackwardExact),
+        "seek_forward" => Box::new(SeekForwardExact),
+        "seek_back_large" => Box::new(SeekBackwardLarge),
+        "seek_forward_large" => Box::new(SeekForwardLarge),
+        "frame_back" => Box::new(FrameBack),
+        "frame_forward" => Box::new(FrameForward),
+        "volume_up" => Box::new(VolumeUp),
+        "volume_down" => Box::new(VolumeDown),
+        "toggle_mute" => Box::new(ToggleMute),
+        "speed_down" => Box::new(SpeedDown),
+        "speed_up" => Box::new(SpeedUp),
+        "reset_speed" => Box::new(ResetSpeed),
+        "toggle_loop" => Box::new(ToggleLoop),
+        "cycle_playback_mode" => Box::new(CyclePlaybackMode),
+        "cycle_ab_loop" => Box::new(CycleAbLoop),
+        "clear_ab_loop" => Box::new(ClearAbLoop),
+        "toggle_directory" => Box::new(ToggleDirectory),
+        "toggle_search" => Box::new(ToggleSearch),
+        "refresh_directory" => Box::new(RefreshDirectory),
+        "toggle_fullscreen" => Box::new(ToggleFullscreen),
+        "cycle_window_size" => Box::new(CycleWindowSize),
+        "open_settings" => Box::new(OpenSettings),
+        "open_palette" => Box::new(OpenCommandPalette),
+        "toggle_always_on_top" => Box::new(ToggleAlwaysOnTop),
+        "toggle_window_frame" => Box::new(ToggleWindowFrame),
+        "toggle_info" => Box::new(ToggleInfo),
+        "cycle_preset" => Box::new(CyclePreset),
+        "toggle_privacy_mode" => Box::new(TogglePrivacyMode),
+        "take_screenshot" => Box::new(TakeScreenshot),
+        "cycle_aspect" => Box::new(CycleAspect),
+        "toggle_subs" => Box::new(ToggleSubs),
+        "cycle_sub" => Box::new(CycleSub),
+        "sub_seek_prev" => Box::new(SubSeekPrev),
+        "sub_seek_next" => Box::new(SubSeekNext),
+        "sub_delay_back" => Box::new(SubDelayBack),
+        "sub_delay_forward" => Box::new(SubDelayForward),
+        "sub_delay_reset" => Box::new(SubDelayReset),
+        "cycle_audio" => Box::new(CycleAudio),
+        "audio_delay_back" => Box::new(AudioDelayBack),
+        "audio_delay_forward" => Box::new(AudioDelayForward),
+        "audio_delay_reset" => Box::new(AudioDelayReset),
+        "load_subtitle" => Box::new(LoadSubtitle),
+        "prev_chapter" => Box::new(PrevChapter),
+        "next_chapter" => Box::new(NextChapter),
+        "jump_to_time" => Box::new(JumpToTime),
+        "add_time_marker" => Box::new(AddTimeMarker),
+        "prev_time_marker" => Box::new(PrevTimeMarker),
+        "next_time_marker" => Box::new(NextTimeMarker),
+        "photo_prev" => Box::new(PreviousPhoto),
+        "photo_next" => Box::new(NextPhoto),
+        "photo_shuffle" => Box::new(ShuffleSlideshow),
+        "photo_gallery" => Box::new(PhotoGallery),
+        "photo_compare" => Box::new(ComparePhotos),
+        "photo_keep_view" => Box::new(KeepPhotoView),
+        "photo_peek" => Box::new(PeekPhoto),
+        "photo_undo" => Box::new(UndoPhotoMark),
+        "photo_redo" => Box::new(RedoPhotoMark),
+        "photo_reject" => Box::new(TogglePhotoRejection),
+        "open_prev" => Box::new(OpenPreviousMedia),
+        "open_next" => Box::new(OpenNextMedia),
+        "toggle_image_size" => Box::new(ToggleImageSize),
+        "fit_image" => Box::new(FitImage),
+        "zoom_in" => Box::new(ZoomIn),
+        "zoom_out" => Box::new(ZoomOut),
+        "rotate_cw" => Box::new(RotateCw),
+        "rotate_ccw" => Box::new(RotateCcw),
+        "toggle_hflip" => Box::new(ToggleHFlip),
+        "toggle_vflip" => Box::new(ToggleVFlip),
+        "toggle_filmstrip" => Box::new(ToggleFilmstrip),
+        "toggle_slideshow" => Box::new(ToggleSlideshow),
+        "open_file" => Box::new(OpenFile),
+        "open_folder" => Box::new(OpenFolder),
+        "open_url" => Box::new(OpenStreamUrl),
+        "new_window" => Box::new(NewWindow),
+        "toggle_favorite" => Box::new(ToggleFavorite),
+        "quit" => Box::new(Quit),
+        "exit_fullscreen" => Box::new(ExitFullscreen),
+        "ui_size_up" => Box::new(UiSizeUp),
+        "ui_size_down" => Box::new(UiSizeDown),
+        "ui_size_reset" => Box::new(UiSizeReset),
+        "reset_appearance" => Box::new(ResetAppearance),
+        _ => Box::new(RatePhoto::from_id(action_id)?),
+    })
+}
+
+fn push_dynamic_binding(
+    out: &mut Vec<KeyBinding>,
+    key: &str,
+    action: Box<dyn Action>,
+    ctx: &'static str,
+    label: &str,
+    cx: &App,
+) {
+    if key.trim().is_empty() {
         return;
     }
-    if gpui::Keystroke::parse(key).is_err() {
-        log::warn!("skipping invalid keystroke '{key}' for action '{action_id}'");
-        return;
+    let predicate =
+        KeyBindingContextPredicate::parse(ctx).expect("valid static key context predicate");
+    match KeyBinding::load(key, action, Some(Rc::new(predicate)), false, None, cx) {
+        Ok(binding) => out.push(binding),
+        Err(_) => log::warn!("skipping invalid keystroke '{key}' for action '{label}'"),
     }
-    let b = match action_id {
-        "toggle_pause" => KeyBinding::new(key, TogglePause, Some(ctx)),
-        "seek_back" => KeyBinding::new(key, SeekBackwardExact, Some(ctx)),
-        "seek_forward" => KeyBinding::new(key, SeekForwardExact, Some(ctx)),
-        "seek_back_large" => KeyBinding::new(key, SeekBackwardLarge, Some(ctx)),
-        "seek_forward_large" => KeyBinding::new(key, SeekForwardLarge, Some(ctx)),
-        "frame_back" => KeyBinding::new(key, FrameBack, Some(ctx)),
-        "frame_forward" => KeyBinding::new(key, FrameForward, Some(ctx)),
-        "volume_up" => KeyBinding::new(key, VolumeUp, Some(ctx)),
-        "volume_down" => KeyBinding::new(key, VolumeDown, Some(ctx)),
-        "toggle_mute" => KeyBinding::new(key, ToggleMute, Some(ctx)),
-        "speed_down" => KeyBinding::new(key, SpeedDown, Some(ctx)),
-        "speed_up" => KeyBinding::new(key, SpeedUp, Some(ctx)),
-        "reset_speed" => KeyBinding::new(key, ResetSpeed, Some(ctx)),
-        "toggle_loop" => KeyBinding::new(key, ToggleLoop, Some(ctx)),
-        "cycle_playback_mode" => KeyBinding::new(key, CyclePlaybackMode, Some(ctx)),
-        "cycle_ab_loop" => KeyBinding::new(key, CycleAbLoop, Some(ctx)),
-        "clear_ab_loop" => KeyBinding::new(key, ClearAbLoop, Some(ctx)),
-        "toggle_directory" => KeyBinding::new(key, ToggleDirectory, Some(ctx)),
-        "toggle_search" => KeyBinding::new(key, ToggleSearch, Some(ctx)),
-        "refresh_directory" => KeyBinding::new(key, RefreshDirectory, Some(ctx)),
-        "toggle_fullscreen" => KeyBinding::new(key, ToggleFullscreen, Some(ctx)),
-        "cycle_window_size" => KeyBinding::new(key, CycleWindowSize, Some(ctx)),
-        "open_settings" => KeyBinding::new(key, OpenSettings, Some(ctx)),
-        "open_palette" => KeyBinding::new(key, OpenCommandPalette, Some(ctx)),
-        "toggle_always_on_top" => KeyBinding::new(key, ToggleAlwaysOnTop, Some(ctx)),
-        "toggle_window_frame" => KeyBinding::new(key, ToggleWindowFrame, Some(ctx)),
-        "toggle_info" => KeyBinding::new(key, ToggleInfo, Some(ctx)),
-        "cycle_preset" => KeyBinding::new(key, CyclePreset, Some(ctx)),
-        "toggle_privacy_mode" => KeyBinding::new(key, TogglePrivacyMode, Some(ctx)),
-        "take_screenshot" => KeyBinding::new(key, TakeScreenshot, Some(ctx)),
-        "cycle_aspect" => KeyBinding::new(key, CycleAspect, Some(ctx)),
-        "toggle_subs" => KeyBinding::new(key, ToggleSubs, Some(ctx)),
-        "cycle_sub" => KeyBinding::new(key, CycleSub, Some(ctx)),
-        "sub_seek_prev" => KeyBinding::new(key, SubSeekPrev, Some(ctx)),
-        "sub_seek_next" => KeyBinding::new(key, SubSeekNext, Some(ctx)),
-        "sub_delay_back" => KeyBinding::new(key, SubDelayBack, Some(ctx)),
-        "sub_delay_forward" => KeyBinding::new(key, SubDelayForward, Some(ctx)),
-        "sub_delay_reset" => KeyBinding::new(key, SubDelayReset, Some(ctx)),
-        "cycle_audio" => KeyBinding::new(key, CycleAudio, Some(ctx)),
-        "audio_delay_back" => KeyBinding::new(key, AudioDelayBack, Some(ctx)),
-        "audio_delay_forward" => KeyBinding::new(key, AudioDelayForward, Some(ctx)),
-        "audio_delay_reset" => KeyBinding::new(key, AudioDelayReset, Some(ctx)),
-        "load_subtitle" => KeyBinding::new(key, LoadSubtitle, Some(ctx)),
-        "prev_chapter" => KeyBinding::new(key, PrevChapter, Some(ctx)),
-        "next_chapter" => KeyBinding::new(key, NextChapter, Some(ctx)),
-        "jump_to_time" => KeyBinding::new(key, JumpToTime, Some(ctx)),
-        "add_time_marker" => KeyBinding::new(key, AddTimeMarker, Some(ctx)),
-        "prev_time_marker" => KeyBinding::new(key, PrevTimeMarker, Some(ctx)),
-        "next_time_marker" => KeyBinding::new(key, NextTimeMarker, Some(ctx)),
-        "photo_prev" => KeyBinding::new(key, PreviousPhoto, Some(ctx)),
-        "photo_next" => KeyBinding::new(key, NextPhoto, Some(ctx)),
-        "photo_shuffle" => KeyBinding::new(key, ShuffleSlideshow, Some(ctx)),
-        "photo_gallery" => KeyBinding::new(key, PhotoGallery, Some(ctx)),
-        "photo_compare" => KeyBinding::new(key, ComparePhotos, Some(ctx)),
-        "photo_keep_view" => KeyBinding::new(key, KeepPhotoView, Some(ctx)),
-        "photo_peek" => KeyBinding::new(key, PeekPhoto, Some(ctx)),
-        "photo_undo" => KeyBinding::new(key, UndoPhotoMark, Some(ctx)),
-        "photo_redo" => KeyBinding::new(key, RedoPhotoMark, Some(ctx)),
-        "photo_reject" => KeyBinding::new(key, TogglePhotoRejection, Some(ctx)),
-        "open_prev" => KeyBinding::new(key, OpenPreviousMedia, Some(ctx)),
-        "open_next" => KeyBinding::new(key, OpenNextMedia, Some(ctx)),
-        "toggle_image_size" => KeyBinding::new(key, ToggleImageSize, Some(ctx)),
-        "fit_image" => KeyBinding::new(key, FitImage, Some(ctx)),
-        "zoom_in" => KeyBinding::new(key, ZoomIn, Some(ctx)),
-        "zoom_out" => KeyBinding::new(key, ZoomOut, Some(ctx)),
-        "rotate_cw" => KeyBinding::new(key, RotateCw, Some(ctx)),
-        "rotate_ccw" => KeyBinding::new(key, RotateCcw, Some(ctx)),
-        "toggle_hflip" => KeyBinding::new(key, ToggleHFlip, Some(ctx)),
-        "toggle_vflip" => KeyBinding::new(key, ToggleVFlip, Some(ctx)),
-        "toggle_filmstrip" => KeyBinding::new(key, ToggleFilmstrip, Some(ctx)),
-        "toggle_slideshow" => KeyBinding::new(key, ToggleSlideshow, Some(ctx)),
-        "open_file" => KeyBinding::new(key, OpenFile, Some(ctx)),
-        "open_folder" => KeyBinding::new(key, OpenFolder, Some(ctx)),
-        "open_url" => KeyBinding::new(key, OpenStreamUrl, Some(ctx)),
-        "new_window" => KeyBinding::new(key, NewWindow, Some(ctx)),
-        "toggle_favorite" => KeyBinding::new(key, ToggleFavorite, Some(ctx)),
-        "quit" => KeyBinding::new(key, Quit, Some(ctx)),
-        "exit_fullscreen" => KeyBinding::new(key, ExitFullscreen, Some(ctx)),
-        "ui_size_up" => KeyBinding::new(key, UiSizeUp, Some(ctx)),
-        "ui_size_down" => KeyBinding::new(key, UiSizeDown, Some(ctx)),
-        "ui_size_reset" => KeyBinding::new(key, UiSizeReset, Some(ctx)),
-        "reset_appearance" => KeyBinding::new(key, ResetAppearance, Some(ctx)),
-        _ => {
-            let Some(rating) = RatePhoto::from_id(action_id) else {
-                return;
-            };
-            KeyBinding::new(key, rating, Some(ctx))
-        }
+}
+
+fn push_action_binding(
+    out: &mut Vec<KeyBinding>,
+    action_id: &str,
+    key: &str,
+    ctx: &'static str,
+    cx: &App,
+) {
+    let Some(action) = action_for_id(action_id) else {
+        return;
     };
-    out.push(b);
+    push_dynamic_binding(out, key, action, ctx, action_id, cx);
 }
 
 fn is_sidebar_nav_reserved_key(canonical_key: &str) -> bool {
@@ -282,10 +303,11 @@ fn with_navigation_firewall(ctx: &'static str, canonical_key: &str) -> &'static 
 /// Clears and re-applies all active keyboard bindings from `keymap` at runtime.
 pub(crate) fn rebind_keys(cx: &mut App, keymap: &Keymap) {
     cx.clear_key_bindings();
-    cx.bind_keys(runtime_bindings(keymap));
+    let bindings = runtime_bindings(keymap, cx);
+    cx.bind_keys(bindings);
 }
 
-pub(super) fn runtime_bindings(keymap: &Keymap) -> Vec<KeyBinding> {
+pub(super) fn runtime_bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
     let mut bindings = Vec::with_capacity(104);
 
     if platform::IS_MACOS {
@@ -316,6 +338,7 @@ pub(super) fn runtime_bindings(keymap: &Keymap) -> Vec<KeyBinding> {
                 entry.id,
                 &binding,
                 with_navigation_firewall(ctx, &key),
+                cx,
             );
         }
     }
@@ -333,39 +356,43 @@ pub(super) fn runtime_bindings(keymap: &Keymap) -> Vec<KeyBinding> {
             "open_palette" => "Workspace && !Modal",
             _ => "Workspace && !Modal",
         };
-        push_action_binding(&mut bindings, action, key, context);
+        push_action_binding(&mut bindings, action, key, context, cx);
     }
 
     for (plugin_id, cmd_id, key) in keymap.plugin_bindings() {
         if keymap::reserved_shortcut(key).is_none()
             && let Some(binding) = keymap::gpui_binding(key)
-            && gpui::Keystroke::parse(&binding).is_ok()
             && let Some(ctx) = keymap::effective_gpui_context("Workspace", key)
         {
-            bindings.push(KeyBinding::new(
+            push_dynamic_binding(
+                &mut bindings,
                 &binding,
-                TriggerPluginCommand {
+                Box::new(TriggerPluginCommand {
                     plugin_id: plugin_id.to_string(),
                     command_id: cmd_id.to_string(),
-                },
-                Some(with_navigation_firewall(ctx, key)),
-            ));
+                }),
+                with_navigation_firewall(ctx, key),
+                cmd_id,
+                cx,
+            );
         }
     }
 
     for (preset_id, key) in keymap.preset_bindings() {
         if keymap::reserved_shortcut(key).is_none()
             && let Some(binding) = keymap::gpui_binding(key)
-            && gpui::Keystroke::parse(&binding).is_ok()
             && let Some(ctx) = keymap::effective_gpui_context("Workspace", key)
         {
-            bindings.push(KeyBinding::new(
+            push_dynamic_binding(
+                &mut bindings,
                 &binding,
-                ActivatePreset {
+                Box::new(ActivatePreset {
                     id: preset_id.to_string(),
-                },
-                Some(with_navigation_firewall(ctx, key)),
-            ));
+                }),
+                with_navigation_firewall(ctx, key),
+                preset_id,
+                cx,
+            );
         }
     }
 
@@ -754,51 +781,39 @@ pub(crate) fn app_menus(locale: UiLocale) -> Vec<Menu> {
     }
 
     let mut menus = vec![
-        Menu {
-            name: "Iris".into(),
-            items: app_items,
-        },
-        Menu {
-            name: locale.pick("文件", "File").into(),
-            items: file_items,
-        },
+        Menu::new("Iris").items(app_items),
+        Menu::new(locale.pick("文件", "File")).items(file_items),
     ];
 
     if platform::IS_MACOS {
-        menus.push(Menu {
-            name: locale.pick("编辑", "Edit").into(),
-            items: vec![
-                MenuItem::os_action(locale.pick("剪切", "Cut"), OsCut, OsAction::Cut),
-                MenuItem::os_action(locale.pick("拷贝", "Copy"), OsCopy, OsAction::Copy),
-                MenuItem::os_action(locale.pick("粘贴", "Paste"), OsPaste, OsAction::Paste),
-                MenuItem::separator(),
-                MenuItem::os_action(
-                    locale.pick("全选", "Select All"),
-                    OsSelectAll,
-                    OsAction::SelectAll,
-                ),
-            ],
-        });
+        menus.push(Menu::new(locale.pick("编辑", "Edit")).items([
+            MenuItem::os_action(locale.pick("剪切", "Cut"), OsCut, OsAction::Cut),
+            MenuItem::os_action(locale.pick("拷贝", "Copy"), OsCopy, OsAction::Copy),
+            MenuItem::os_action(locale.pick("粘贴", "Paste"), OsPaste, OsAction::Paste),
+            MenuItem::separator(),
+            MenuItem::os_action(
+                locale.pick("全选", "Select All"),
+                OsSelectAll,
+                OsAction::SelectAll,
+            ),
+        ]));
     }
 
-    menus.push(Menu {
-        name: locale.pick("播放", "Playback").into(),
-        items: vec![
-            MenuItem::action(action_title(locale, "toggle_pause"), TogglePause),
-            MenuItem::action(action_title(locale, "toggle_mute"), ToggleMute),
-            MenuItem::action(action_title(locale, "toggle_loop"), ToggleLoop),
-            MenuItem::action(
-                action_title(locale, "cycle_playback_mode"),
-                CyclePlaybackMode,
-            ),
-            MenuItem::separator(),
-            MenuItem::action(action_title(locale, "prev_chapter"), PrevChapter),
-            MenuItem::action(action_title(locale, "next_chapter"), NextChapter),
-            MenuItem::separator(),
-            MenuItem::action(action_title(locale, "open_prev"), OpenPreviousMedia),
-            MenuItem::action(action_title(locale, "open_next"), OpenNextMedia),
-        ],
-    });
+    menus.push(Menu::new(locale.pick("播放", "Playback")).items([
+        MenuItem::action(action_title(locale, "toggle_pause"), TogglePause),
+        MenuItem::action(action_title(locale, "toggle_mute"), ToggleMute),
+        MenuItem::action(action_title(locale, "toggle_loop"), ToggleLoop),
+        MenuItem::action(
+            action_title(locale, "cycle_playback_mode"),
+            CyclePlaybackMode,
+        ),
+        MenuItem::separator(),
+        MenuItem::action(action_title(locale, "prev_chapter"), PrevChapter),
+        MenuItem::action(action_title(locale, "next_chapter"), NextChapter),
+        MenuItem::separator(),
+        MenuItem::action(action_title(locale, "open_prev"), OpenPreviousMedia),
+        MenuItem::action(action_title(locale, "open_next"), OpenNextMedia),
+    ]));
 
     let mut view_items = vec![
         MenuItem::action(action_title(locale, "open_palette"), OpenCommandPalette),
@@ -829,29 +844,23 @@ pub(crate) fn app_menus(locale: UiLocale) -> Vec<Menu> {
             ToggleFullscreen,
         ));
     }
-    menus.push(Menu {
-        name: locale.pick("视图", "View").into(),
-        items: view_items,
-    });
+    menus.push(Menu::new(locale.pick("视图", "View")).items(view_items));
 
     if platform::IS_MACOS {
-        menus.push(Menu {
-            name: locale.pick("窗口", "Window").into(),
-            items: vec![
-                MenuItem::action(locale.pick("最小化", "Minimize"), MinimizeWindow),
-                MenuItem::action(locale.pick("缩放", "Zoom"), ZoomWindow),
-                MenuItem::separator(),
-                MenuItem::action(
-                    action_title(locale, "toggle_always_on_top"),
-                    ToggleAlwaysOnTop,
-                ),
-                MenuItem::action(
-                    action_title(locale, "toggle_window_frame"),
-                    ToggleWindowFrame,
-                ),
-                MenuItem::action(action_title(locale, "toggle_fullscreen"), ToggleFullscreen),
-            ],
-        });
+        menus.push(Menu::new(locale.pick("窗口", "Window")).items([
+            MenuItem::action(locale.pick("最小化", "Minimize"), MinimizeWindow),
+            MenuItem::action(locale.pick("缩放", "Zoom"), ZoomWindow),
+            MenuItem::separator(),
+            MenuItem::action(
+                action_title(locale, "toggle_always_on_top"),
+                ToggleAlwaysOnTop,
+            ),
+            MenuItem::action(
+                action_title(locale, "toggle_window_frame"),
+                ToggleWindowFrame,
+            ),
+            MenuItem::action(action_title(locale, "toggle_fullscreen"), ToggleFullscreen),
+        ]));
     }
 
     menus
@@ -864,28 +873,32 @@ mod tests {
 
     #[test]
     fn catalog_actions_bind_and_supply_localized_titles_and_search_terms() {
-        for action in keymap::actions() {
-            let id = action.id;
-            let mut bindings = Vec::new();
-            push_action_binding(&mut bindings, id, "a", "Workspace");
-            assert_eq!(bindings.len(), 1, "{id}");
-            assert!(!action_search_keywords(id).is_empty(), "{id}");
-            for loc in [UiLocale::ZhHans, UiLocale::En] {
-                assert_ne!(action_title(loc, id), action_title(loc, ""), "{id}");
+        crate::with_test_app(|cx| {
+            for action in keymap::actions() {
+                let id = action.id;
+                let mut bindings = Vec::new();
+                push_action_binding(&mut bindings, id, "a", "Workspace", cx);
+                assert_eq!(bindings.len(), 1, "{id}");
+                assert!(!action_search_keywords(id).is_empty(), "{id}");
+                for loc in [UiLocale::ZhHans, UiLocale::En] {
+                    assert_ne!(action_title(loc, id), action_title(loc, ""), "{id}");
+                }
             }
-        }
+        });
     }
 
     #[test]
     fn size_bindings_select_the_corresponding_actions() {
-        for (id, expected) in [
-            ("ui_size_up", &UiSizeUp as &dyn Action),
-            ("ui_size_down", &UiSizeDown),
-            ("ui_size_reset", &UiSizeReset),
-        ] {
-            let mut bindings = Vec::new();
-            push_action_binding(&mut bindings, id, "a", "Workspace");
-            assert!(expected.partial_eq(bindings[0].action()), "{id}");
-        }
+        crate::with_test_app(|cx| {
+            for (id, expected) in [
+                ("ui_size_up", &UiSizeUp as &dyn Action),
+                ("ui_size_down", &UiSizeDown),
+                ("ui_size_reset", &UiSizeReset),
+            ] {
+                let mut bindings = Vec::new();
+                push_action_binding(&mut bindings, id, "a", "Workspace", cx);
+                assert!(expected.partial_eq(bindings[0].action()), "{id}");
+            }
+        });
     }
 }

@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use futures::StreamExt;
-use gpui::{App, Application};
+use gpui::{App, CursorHideMode, QuitMode};
 use iris_app::StartupWorkbench;
 use iris_core::locale::{AppLocale, UiLocale, resolve_locale};
 use iris_core::{logging, media_uri::MediaUri};
@@ -240,7 +240,9 @@ fn run(initial: Vec<PathBuf>, cli_locale: UiLocale) -> ExitCode {
     };
     // Native file URLs delivered by the application backend (e.g. Finder).
     let (open_tx, mut open_rx) = futures::channel::mpsc::unbounded::<Vec<PathBuf>>();
-    let app = Application::new().with_assets(assets::Assets);
+    let app = platform::application()
+        .with_assets(assets::Assets)
+        .with_quit_mode(QuitMode::LastWindowClosed);
     app.on_open_urls(move |urls| {
         let paths: Vec<_> = urls
             .iter()
@@ -254,6 +256,10 @@ fn run(initial: Vec<PathBuf>, cli_locale: UiLocale) -> ExitCode {
         ui::WindowManager::activate_or_reopen(cx);
     });
     app.run(move |cx: &mut App| {
+        // Prevent GPUI 0.3.0's default `OnTypingAndAction` from hiding the mouse
+        // cursor on playback shortcuts (Space, arrows, etc.); Iris manages
+        // fullscreen idle cursor hiding explicitly.
+        cx.set_cursor_hide_mode(CursorHideMode::Never);
         if let Err(e) = cx.text_system().add_fonts(vec![
             Cow::Borrowed(include_bytes!(
                 "../../../Resources/Fonts/SpaceGrotesk-VariableFont_wght.ttf"
@@ -294,36 +300,6 @@ fn run(initial: Vec<PathBuf>, cli_locale: UiLocale) -> ExitCode {
             None,
         ));
 
-        if let Err(e) = ui::WindowManager::bootstrap(startup, initial, cx) {
-            log::error!("opening initial window: {e:#}");
-            cx.quit();
-            return;
-        }
-        cx.spawn(async move |cx| {
-            while let Some(paths) = open_rx.next().await {
-                if cx
-                    .update(|cx| ui::WindowManager::route_external_open(paths, cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
-        #[cfg(target_os = "windows")]
-        cx.spawn(async move |cx| {
-            while let Some(request) = instance_rx.next().await {
-                let forwarded = cx.update(|cx| {
-                    if request.ack.send(()).is_ok() {
-                        ui::WindowManager::route_external_open(request.paths, cx);
-                    }
-                });
-                if forwarded.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
         cx.on_app_quit(|cx| {
             ui::WindowManager::shutdown_all_for_quit(cx);
             // AppKit may terminate without returning from Application::run.
@@ -331,16 +307,274 @@ fn run(initial: Vec<PathBuf>, cli_locale: UiLocale) -> ExitCode {
             async {}
         })
         .detach();
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
+
+        let initial_window = ui::WindowManager::bootstrap(startup, initial, cx);
+        cx.spawn(async move |cx| {
+            if let Err(e) = initial_window.await {
+                log::error!("opening initial window: {e:#}");
+                cx.update(|cx| cx.quit());
+                return;
             }
+            cx.update(|cx| {
+                cx.spawn(async move |cx| {
+                    while let Some(paths) = open_rx.next().await {
+                        let pending =
+                            cx.update(|cx| ui::WindowManager::route_external_open(paths, cx));
+                        if let Some(task) = pending {
+                            task.await;
+                        }
+                    }
+                })
+                .detach();
+                #[cfg(target_os = "windows")]
+                cx.spawn(async move |cx| {
+                    while let Some(request) = instance_rx.next().await {
+                        let pending = cx.update(|cx| {
+                            if request.ack.send(()).is_ok() {
+                                ui::WindowManager::route_external_open(request.paths, cx)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(task) = pending {
+                            task.await;
+                        }
+                    }
+                })
+                .detach();
+            });
         })
         .detach();
         cx.activate(true);
     });
     logging::shutdown();
     ExitCode::SUCCESS
+}
+
+/// Runs `f` with a minimal headless `gpui::App` on any test worker thread (no AppKit main-thread
+/// or Win32 OLE/WindowServer dependency) so unit tests can exercise `KeyBinding::load` and
+/// `cx.platform_info()` without enabling `gpui/test-support`.
+#[cfg(test)]
+pub(crate) fn with_test_app<R>(f: impl FnOnce(&mut App) -> R) -> R {
+    use std::path::Path;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use futures::channel::oneshot;
+    use gpui::{
+        Action, ActivityGuard, AnyWindowHandle, Application, BackgroundExecutor, ClipboardItem,
+        CursorStyle, DummyKeyboardMapper, ForegroundExecutor, Menu, MenuItem, NoopTextSystem,
+        OperatingSystem, PathPromptOptions, Platform, PlatformDispatcher, PlatformDisplay,
+        PlatformInfo, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTarget,
+        PlatformTextSystem, PlatformWindow, Priority, RunnableVariant, Task, ThermalState,
+        WindowAppearance, WindowParams,
+    };
+
+    struct NoopDispatcher;
+
+    impl PlatformDispatcher for NoopDispatcher {
+        fn is_main_thread(&self) -> bool {
+            true
+        }
+
+        fn dispatch(&self, _: RunnableVariant, _: Priority) {}
+        fn dispatch_on_main_thread(&self, _: RunnableVariant, _: Priority) {}
+        fn dispatch_after(&self, _: Duration, _: RunnableVariant) {}
+        fn spawn_realtime(&self, _: Box<dyn FnOnce() + Send>) {}
+    }
+
+    struct NoopKeyboardLayout;
+
+    impl PlatformKeyboardLayout for NoopKeyboardLayout {
+        fn id(&self) -> &str {
+            "iris.test"
+        }
+
+        fn name(&self) -> &str {
+            "iris.test"
+        }
+    }
+
+    struct TestStubPlatform;
+
+    impl Platform for TestStubPlatform {
+        fn platform_info(&self) -> PlatformInfo {
+            PlatformInfo {
+                os: if cfg!(target_os = "macos") {
+                    OperatingSystem::Mac
+                } else if cfg!(target_os = "windows") {
+                    OperatingSystem::Windows
+                } else {
+                    OperatingSystem::Linux
+                },
+                target: PlatformTarget::Native,
+            }
+        }
+
+        fn background_executor(&self) -> BackgroundExecutor {
+            BackgroundExecutor::new(Arc::new(NoopDispatcher))
+        }
+
+        fn foreground_executor(&self) -> ForegroundExecutor {
+            ForegroundExecutor::new(Arc::new(NoopDispatcher))
+        }
+
+        fn text_system(&self) -> Arc<dyn PlatformTextSystem> {
+            Arc::new(NoopTextSystem::new())
+        }
+
+        fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
+            on_finish_launching();
+        }
+
+        fn quit(&self) {}
+        fn restart(&self, _: Option<PathBuf>, _: Vec<OsString>) {}
+        fn activate(&self, _: bool) {}
+        fn hide(&self) {}
+        fn hide_other_apps(&self) {}
+        fn unhide_other_apps(&self) {}
+
+        fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
+            Vec::new()
+        }
+
+        fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
+            None
+        }
+
+        fn on_displays_changed(&self, _: Box<dyn FnMut()>) {}
+
+        fn active_window(&self) -> Option<AnyWindowHandle> {
+            None
+        }
+
+        fn open_window(
+            &self,
+            _: AnyWindowHandle,
+            _: WindowParams,
+        ) -> anyhow::Result<Box<dyn PlatformWindow>> {
+            anyhow::bail!("test stub platform does not open windows")
+        }
+
+        fn window_appearance(&self) -> WindowAppearance {
+            WindowAppearance::Dark
+        }
+
+        fn open_url(&self, _: &str) {}
+        fn on_open_urls(&self, _: Box<dyn FnMut(Vec<String>)>) {}
+
+        fn register_url_scheme(&self, _: &str) -> Task<anyhow::Result<()>> {
+            Task::ready(Ok(()))
+        }
+
+        fn prompt_for_paths(
+            &self,
+            _: PathPromptOptions,
+        ) -> oneshot::Receiver<anyhow::Result<Option<Vec<PathBuf>>>> {
+            oneshot::channel().1
+        }
+
+        fn prompt_for_new_path(
+            &self,
+            _: &Path,
+            _: Option<&str>,
+        ) -> oneshot::Receiver<anyhow::Result<Option<PathBuf>>> {
+            oneshot::channel().1
+        }
+
+        fn can_select_mixed_files_and_dirs(&self) -> bool {
+            false
+        }
+
+        fn reveal_path(&self, _: &Path) {}
+        fn open_with_system(&self, _: &Path) {}
+        fn on_quit(&self, _: Box<dyn FnMut() -> bool>) {}
+        fn on_reopen(&self, _: Box<dyn FnMut()>) {}
+        fn on_system_sleep(&self, _: Box<dyn FnMut()>) {}
+        fn on_system_wake(&self, _: Box<dyn FnMut()>) {}
+        fn set_menus(&self, _: Vec<Menu>, _: &gpui::Keymap) {}
+        fn set_dock_menu(&self, _: Vec<MenuItem>, _: &gpui::Keymap) {}
+        fn on_app_menu_action(&self, _: Box<dyn FnMut(&dyn Action)>) {}
+        fn on_will_open_app_menu(&self, _: Box<dyn FnMut()>) {}
+        fn on_validate_app_menu_command(&self, _: Box<dyn FnMut(&dyn Action) -> bool>) {}
+
+        fn thermal_state(&self) -> ThermalState {
+            ThermalState::Nominal
+        }
+
+        fn on_thermal_state_change(&self, _: Box<dyn FnMut()>) {}
+
+        fn prevent_idle_sleep(&self, _: &str) -> Task<anyhow::Result<ActivityGuard>> {
+            Task::ready(Ok(ActivityGuard::noop()))
+        }
+
+        fn app_path(&self) -> anyhow::Result<PathBuf> {
+            anyhow::bail!("test stub platform has no app path")
+        }
+
+        fn path_for_auxiliary_executable(&self, _: &str) -> anyhow::Result<PathBuf> {
+            anyhow::bail!("test stub platform has no auxiliary executable")
+        }
+
+        fn set_cursor_style(&self, _: CursorStyle) {}
+        fn hide_cursor_until_mouse_moves(&self) {}
+
+        fn is_cursor_visible(&self) -> bool {
+            true
+        }
+
+        fn should_auto_hide_scrollbars(&self) -> bool {
+            false
+        }
+
+        fn read_from_clipboard(&self) -> Option<ClipboardItem> {
+            None
+        }
+
+        fn write_to_clipboard(&self, _: ClipboardItem) {}
+
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        fn read_from_primary(&self) -> Option<ClipboardItem> {
+            None
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        fn write_to_primary(&self, _: ClipboardItem) {}
+
+        #[cfg(target_os = "macos")]
+        fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> {
+            None
+        }
+
+        #[cfg(target_os = "macos")]
+        fn write_to_find_pasteboard(&self, _: ClipboardItem) {}
+
+        fn write_credentials(&self, _: &str, _: &str, _: &[u8]) -> Task<anyhow::Result<()>> {
+            Task::ready(Ok(()))
+        }
+
+        fn read_credentials(&self, _: &str) -> Task<anyhow::Result<Option<(String, Vec<u8>)>>> {
+            Task::ready(Ok(None))
+        }
+
+        fn delete_credentials(&self, _: &str) -> Task<anyhow::Result<()>> {
+            Task::ready(Ok(()))
+        }
+
+        fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
+            Box::new(NoopKeyboardLayout)
+        }
+
+        fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
+            Rc::new(DummyKeyboardMapper)
+        }
+
+        fn on_keyboard_layout_change(&self, _: Box<dyn FnMut()>) {}
+    }
+
+    let handle = Application::with_platform(Rc::new(TestStubPlatform)).run_embedded(|_| {});
+    handle.update(f)
 }
 
 #[cfg(test)]

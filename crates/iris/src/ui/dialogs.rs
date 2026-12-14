@@ -91,7 +91,7 @@ impl WindowShell {
             return;
         }
         self.cancel_inline_plugin_form(Some(window), cx);
-        self.begin_overlay_focus(window);
+        self.begin_overlay_focus(window, cx);
         let initial_field = match &dialog {
             BuiltinDialog::OpenUrl => {
                 self.set_form_value("url", "");
@@ -145,7 +145,7 @@ impl WindowShell {
         }
         self.text_inputs.active_form_key = initial_field.map(str::to_owned);
         if initial_field.is_some() {
-            self.text_inputs.form_focus.focus(window);
+            self.text_inputs.form_focus.focus(window, cx);
         }
         self.notify_ui(cx);
     }
@@ -235,7 +235,7 @@ impl WindowShell {
         };
         let (key, scroll_ix) = &targets[next];
         self.text_inputs.active_form_key = Some(key.clone());
-        self.text_inputs.form_focus.focus(window);
+        self.text_inputs.form_focus.focus(window, cx);
         if let Some(ix) = *scroll_ix {
             self.text_inputs.modal_scroll.scroll_to_item(ix);
         }
@@ -547,7 +547,7 @@ impl DialogCx<'_> {
                         this.set_form_value("jump_time", spec);
                         this.overlays.dialog_error = None;
                         this.text_inputs.active_form_key = Some("jump_time".into());
-                        this.text_inputs.form_focus.focus(w);
+                        this.text_inputs.form_focus.focus(w, cx);
                         this.notify_ui(cx);
                     },
                 ))
@@ -614,7 +614,7 @@ impl DialogCx<'_> {
                         });
                         this.overlays.dialog_error = None;
                         this.text_inputs.active_form_key = Some("marker_label".into());
-                        this.text_inputs.form_focus.focus(w);
+                        this.text_inputs.form_focus.focus(w, cx);
                         this.notify_ui(cx);
                     }),
                 )
@@ -728,7 +728,7 @@ impl DialogCx<'_> {
                             this.set_form_value("github_plugin_spec", spec.clone());
                             this.overlays.dialog_error = None;
                             this.text_inputs.active_form_key = Some("github_plugin_spec".into());
-                            this.text_inputs.form_focus.focus(w);
+                            this.text_inputs.form_focus.focus(w, cx);
                             this.notify_ui(cx);
                         }),
                     )

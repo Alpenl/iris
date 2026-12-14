@@ -163,7 +163,7 @@ dependencies = ["dep 2.0.0 (registry+https://github.com/rust-lang/crates.io-inde
             rust_version="1.100",
             extra_members='"crates/iris", "crates/iris-plugin-host"',
             default_members='"crates/iris"',
-            host_deps='gpui = { version = "=0.2.2", default-features = false }\n',
+            host_deps='gpui = { version = "=0.3.0", default-features = false }\n',
             anyhow_spec='"1"',
             lints='[workspace.lints.clippy]\ndbg_macro = "deny"\n',
             dev_profile='[profile.dev]\ndebug = 0\n',
@@ -236,7 +236,7 @@ dependencies = ["dep 2.0.0 (registry+https://github.com/rust-lang/crates.io-inde
                 version="0.0.26",
                 extra_members='"crates/iris-base", "crates/iris-app", "crates/iris"',
                 default_members='"crates/iris", "crates/iris-app"',
-                host_deps='gpui = "=0.2.2"\nwasmtime = "=51.0.0"\nlog = "0.4"\n',
+                host_deps='gpui = "=0.3.0"\nwasmtime = "=51.0.0"\nlog = "0.4"\n',
                 lints='[workspace.lints.clippy]\ntodo = "deny"\nallow_attributes = "warn"\n',
                 dev_profile='[profile.dev]\ndebug = 2\n',
                 comment="# Host-side workspace refactor comment\n",
@@ -1741,12 +1741,12 @@ class CheckProjectHelperTests(unittest.TestCase):
                 report.write_text(json.dumps({"version": 0, "reports": [{"id": 1, "per_package": per_package}]}), encoding="utf-8")
                 check_project.check_future_incompatibilities(report)
 
-        check({"block@0.1.6": block, "proc-macro-error2@2.0.1": proc_macro})
+        check({"block@0.1.6": block})
         for bad in (
+            {"proc-macro-error2@2.0.1": proc_macro},
             {"block@0.1.7": block},
             {"block@0.1.6": block + "> warning: another lint\n"},
             {"block@0.1.6": proc_macro},
-            {"proc-macro-error2@2.0.1": "nothing parsed\n"},
         ):
             with self.assertRaisesRegex(RuntimeError, "Unexpected Cargo future incompatibility"):
                 check(bad)
@@ -1783,15 +1783,16 @@ class CheckProjectHelperTests(unittest.TestCase):
             "    └── gpui-tools v1.0.0\n"
         )
         check_project.check_no_transitive_gpui(tree)
-        with self.assertRaises(AssertionError) as ctx:
-            check_project.check_no_transitive_gpui(tree + "        └── gpui v0.2.2 (*)\n")
-        self.assertIn("iris-app -> iris-plugin-host -> gpui-tools -> gpui", str(ctx.exception))
-        self.assertNotIn("safe", str(ctx.exception))
-        self.assertNotIn("iris-core", str(ctx.exception))
+        for forbidden_crate in ("gpui", "gpui_platform_macos", "gpui_platform_windows", "gpui-macros"):
+            with self.subTest(crate=forbidden_crate), self.assertRaises(AssertionError) as ctx:
+                check_project.check_no_transitive_gpui(tree + f"        └── {forbidden_crate} v0.3.0 (*)\n")
+            self.assertIn(f"iris-app -> iris-plugin-host -> gpui-tools -> {forbidden_crate}", str(ctx.exception))
+            self.assertNotIn("safe", str(ctx.exception))
+            self.assertNotIn("iris-core", str(ctx.exception))
         with self.assertRaisesRegex(AssertionError, "iris-app -> gpui"):
-            check_project.check_no_transitive_gpui("iris-app v0.0.2\n└── gpui v0.2.2\n")
+            check_project.check_no_transitive_gpui("iris-app v0.0.2\n└── gpui v0.3.0\n")
         with self.assertRaisesRegex(AssertionError, "gpui"):
-            check_project.check_no_transitive_gpui("unknown prefix gpui v0.2.2\n")
+            check_project.check_no_transitive_gpui("unknown prefix gpui v0.3.0\n")
 
     def test_gpui_gate_tracks_renames_and_target_specific_dev_and_build_edges(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -1,4 +1,4 @@
-//! Small native window, power, gesture, media-key and thumbnail helpers,
+//! Small native window, power, media-key and thumbnail helpers,
 //! isolated by operating system.
 
 mod file_associations;
@@ -37,12 +37,12 @@ pub(crate) use file_associations::{
 
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{
-    MediaKeyBridge, PinchMonitor, SleepPreventer, active_display_bounds, begin_window_drag,
-    exit_fullscreen_unmaximized, is_cursor_inside_window, is_window_maximized,
-    mark_app_menus_dirty, next_traffic_light_slot, prepare_set_window_bounds, set_always_on_top,
-    sync_app_menus, sync_fullscreen_shell, sync_pin_hover, sync_traffic_lights,
-    sync_window_appearance, sync_window_aspect_lock, sync_window_icon, titlebar_double_click,
-    toggle_fullscreen, toggle_maximize,
+    MediaKeyBridge, SleepPreventer, begin_window_drag, exit_fullscreen_unmaximized,
+    is_cursor_inside_window, mark_app_menus_dirty, next_traffic_light_slot,
+    prepare_set_window_bounds, prepare_transparent_underlay, set_always_on_top, sync_app_menus,
+    sync_fullscreen_shell, sync_pin_hover, sync_traffic_lights, sync_window_appearance,
+    sync_window_aspect_lock, sync_window_icon, titlebar_double_click, toggle_fullscreen,
+    toggle_maximize,
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[cfg(target_os = "macos")]
@@ -51,9 +51,9 @@ pub(crate) use macos::{
 };
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{
-    MediaKeyBridge, PinchMonitor, SleepPreventer, active_display_bounds, begin_window_drag,
-    exit_fullscreen_unmaximized, is_cursor_inside_window, is_window_maximized,
-    mark_app_menus_dirty, next_traffic_light_slot, pipe, prepare_set_window_bounds,
+    MediaKeyBridge, SleepPreventer, WinVideoUnderlay, begin_window_drag,
+    exit_fullscreen_unmaximized, is_cursor_inside_window, mark_app_menus_dirty,
+    next_traffic_light_slot, pipe, prepare_set_window_bounds, prepare_transparent_underlay,
     set_always_on_top, sync_app_menus, sync_fullscreen_shell, sync_pin_hover, sync_traffic_lights,
     sync_window_appearance, sync_window_aspect_lock, sync_window_icon, titlebar_double_click,
     toggle_fullscreen, toggle_maximize,
@@ -76,13 +76,62 @@ pub(crate) fn snapshot_window(
     reply(path, windows::snapshot_window(window, path));
 }
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gpui::RenderImage;
 use image::ImageDecoder as _;
 use iris_core::locale::UiLocale;
+
+thread_local! {
+    static PLATFORM: RefCell<Option<Weak<dyn gpui::Platform>>> = const { RefCell::new(None) };
+}
+
+/// Instantiates GPUI's native platform backend directly (bypassing `gpui_platform` so Windows
+/// avoids GPUI's duplicate `RT_MANIFEST` collision with `build.rs`), stashes a main-thread
+/// `Weak<dyn gpui::Platform>` for native idle-cursor hiding, and returns [`gpui::Application`].
+pub(crate) fn application() -> gpui::Application {
+    #[cfg(target_os = "macos")]
+    let platform: Rc<dyn gpui::Platform> = Rc::new(gpui_platform_macos::MacPlatform::new(false));
+    #[cfg(target_os = "windows")]
+    let platform: Rc<dyn gpui::Platform> = Rc::new(
+        gpui_platform_windows::WindowsPlatform::new(false)
+            .expect("failed to initialize Windows platform"),
+    );
+    PLATFORM.with(|slot| {
+        *slot.borrow_mut() = Some(Rc::downgrade(&platform));
+    });
+    gpui::Application::with_platform(platform)
+}
+
+/// Hides the OS cursor until the pointer moves via GPUI 0.3.0's native `Platform` hook.
+pub(crate) fn hide_cursor_until_mouse_moves() {
+    PLATFORM.with(|slot| {
+        if let Some(platform) = slot.borrow().as_ref().and_then(Weak::upgrade) {
+            platform.hide_cursor_until_mouse_moves();
+        }
+    });
+    #[cfg(target_os = "macos")]
+    macos::after_hide_cursor_until_mouse_moves();
+}
+
+/// Restores a cursor hidden via [`hide_cursor_until_mouse_moves`] when idle-hide clears
+/// programmatically without mouse movement (e.g. Escape or opening a modal).
+pub(crate) fn restore_cursor_if_hidden() {
+    let visible = PLATFORM.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_none_or(|platform| platform.is_cursor_visible())
+    });
+    #[cfg(target_os = "macos")]
+    macos::restore_cursor_if_hidden(visible);
+    #[cfg(target_os = "windows")]
+    let _ = visible;
+}
 
 /// Native traffic-light slot right after the zoom button, in window points (top-left origin).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -313,12 +362,6 @@ pub(super) fn win32_outer_rect_for_client(
         (target_cli_w + w_off).max(1),
         (target_cli_h + h_off).max(1),
     )
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PinchEvent {
-    pub(crate) delta: f64,
-    pub(crate) position: [f64; 2],
 }
 
 #[allow(dead_code)]
@@ -811,5 +854,11 @@ mod tests {
         let sz = img.size(0);
         assert_eq!((i32::from(sz.width), i32::from(sz.height)), (2, 1));
         assert_eq!(img.as_bytes(0).expect("bgra bytes"), bgra.as_slice());
+    }
+
+    #[test]
+    fn cursor_hide_and_restore_noop_safely_without_initialized_platform() {
+        super::hide_cursor_until_mouse_moves();
+        super::restore_cursor_if_hidden();
     }
 }

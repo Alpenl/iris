@@ -200,13 +200,8 @@ impl WindowShell {
         let grid = &mut self.catalog_ui.gallery;
         let page = grid.visible.len().saturating_sub(1);
         if let Some(next) = moved(key, grid.cursor, grid.paths.len(), grid.columns, page) {
-            let strategy = if next < grid.cursor {
-                ScrollStrategy::Top
-            } else {
-                ScrollStrategy::Bottom
-            };
             grid.cursor = next;
-            grid.reveal(strategy);
+            grid.reveal(ScrollStrategy::Nearest);
             self.notify_ui(cx);
             return true;
         }
@@ -313,7 +308,7 @@ fn gallery_row(
                             let same = gallery.cursor == index;
                             gallery.cursor = index;
                             this.catalog_ui.sidebar_kb_active = false;
-                            this.focus.focus(window);
+                            this.focus.focus(window, cx);
                             if same && ev.click_count() >= 2 {
                                 this.view_gallery_photo(cx);
                             } else {
@@ -381,7 +376,7 @@ pub(super) fn render(
                 .collect()
         }),
     )
-    .track_scroll(grid.scroll.clone())
+    .track_scroll(&grid.scroll)
     .with_decoration(ThumbnailWindow {
         model: model.downgrade(),
         revision: grid.revision,
@@ -480,12 +475,12 @@ pub(super) fn render(
             MouseButton::Left,
             model_listener(model, |this, _, window, cx| {
                 this.catalog_ui.sidebar_kb_active = false;
-                this.focus.focus(window);
+                this.focus.focus(window, cx);
                 cx.stop_propagation();
             }),
         )
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_scroll_wheel(move |ev, _, cx| {
+        .on_scroll(move |ev, _, cx| {
             // A key may have queued a reveal for the next layout. A later
             // wheel gesture must win even if both arrive in the same frame.
             let mut state = scroll.0.borrow_mut();

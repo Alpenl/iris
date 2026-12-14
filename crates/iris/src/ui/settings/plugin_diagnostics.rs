@@ -42,8 +42,8 @@ impl RenderOnce for DiagLogScroll {
             .w_full()
             .max_h(px(180.))
             .overflow_y_scroll()
-            .on_scroll_wheel(move |_, _, cx| {
-                if handle.max_offset().height > px(0.) {
+            .on_scroll(move |_, _, cx| {
+                if handle.max_offset().y > px(0.) {
                     cx.stop_propagation();
                 }
             })

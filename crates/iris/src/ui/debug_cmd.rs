@@ -329,9 +329,9 @@ impl WindowShell {
                 let state = self.preview_command(arg, window, cx);
                 eprintln!("[iris/control] preview {state}");
             }
-            // GPUI's public keystroke dispatch covers key-down only. Exercise
-            // our release handler directly, without synthesizing OS input.
-            "key-up" => match gpui::Keystroke::parse(arg) {
+            // Exercise our release handler directly without synthesizing OS input
+            // (avoiding re-entrant `window.dispatch_event` while `WindowShell` is borrowed).
+            "key-up" => match gpui::Keystroke::parse_with_os(arg, cx.platform_info().os) {
                 Ok(keystroke) => {
                     self.handle_root_key_up(&gpui::KeyUpEvent { keystroke }, window, cx);
                     eprintln!("[iris/control] key-up ok");
@@ -370,7 +370,7 @@ impl WindowShell {
             "scroll-info-end" => {
                 if self.overlays.info_open {
                     let scroll = &self.overlays.info_scroll;
-                    scroll.set_offset(gpui::point(px(0.), -scroll.max_offset().height));
+                    scroll.set_offset(gpui::point(px(0.), -scroll.max_offset().y));
                     self.notify_ui(cx);
                 }
                 eprintln!("[iris/control] scroll-info-end {}", self.overlays.info_open);

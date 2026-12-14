@@ -546,7 +546,7 @@ pub(super) fn render_playlist_page(
         });
 
     let page = Rc::new(page);
-    let queue_scroll = m.catalog_ui.queue_scroll.clone();
+    let queue_scroll = &m.catalog_ui.queue_scroll;
     let dragging_scroll = m
         .chrome
         .scrub
@@ -555,7 +555,7 @@ pub(super) fn render_playlist_page(
     let weak_scroll = model.downgrade();
     let scrollbar = interactive_scrollbar(
         "playlist-vscroll",
-        &queue_scroll,
+        queue_scroll,
         dragging_scroll,
         scrollbar_right_inset,
         t,

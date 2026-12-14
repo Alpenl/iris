@@ -1,5 +1,4 @@
-//! macOS native window, sleep prevention, trackpad pinch, media key,
-//! and debug synthetic input helpers.
+//! macOS native window, sleep prevention, media key, and debug synthetic input helpers.
 
 mod imageio;
 pub(super) mod photo_transfer;
@@ -20,7 +19,38 @@ use objc::runtime::{Class, Object, Sel};
 use objc::{class, msg_send, sel, sel_impl};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use super::{MediaKey, NativeLightSlot, NowPlaying, PinchEvent};
+use super::{MediaKey, NativeLightSlot, NowPlaying};
+
+thread_local! {
+    static CURSOR_FORCE_RESTORED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// No-op on macOS: GPUI 0.3.0's `WindowBackgroundAppearance::Transparent` natively configures
+/// `CAMetalLayer.opaque = false`, `MTLClearColor.alpha = 0.0`, and `NSWindow.backgroundColor =
+/// sRGB(0, 0, 0, 0.0001)` (preserving native window shadows).
+pub(crate) fn prepare_transparent_underlay(_window: &gpui::Window) {}
+
+/// Re-asserts `[NSCursor setHiddenUntilMouseMoves:YES]` when [`restore_cursor_if_hidden`]
+/// unhid the cursor without mouse movement while GPUI's `cursor_visible` atomic stayed `false`.
+pub(super) fn after_hide_cursor_until_mouse_moves() {
+    if CURSOR_FORCE_RESTORED.with(|flag| flag.replace(false)) {
+        // SAFETY: Runs on AppKit's main thread; `setHiddenUntilMouseMoves:` is idempotent.
+        unsafe {
+            let _: () = msg_send![class!(NSCursor), setHiddenUntilMouseMoves: YES];
+        }
+    }
+}
+
+/// Immediately unhides the cursor on macOS when idle-hide clears without mouse movement.
+pub(super) fn restore_cursor_if_hidden(is_cursor_visible: bool) {
+    if !is_cursor_visible {
+        CURSOR_FORCE_RESTORED.with(|flag| flag.set(true));
+        // SAFETY: Runs on AppKit's main thread; `setHiddenUntilMouseMoves:` is idempotent.
+        unsafe {
+            let _: () = msg_send![class!(NSCursor), setHiddenUntilMouseMoves: NO];
+        }
+    }
+}
 
 pub(super) use imageio::decode_thumbnail_imageio;
 pub(crate) use imageio::{PhotoPixels, decode_photo, photo_from_bgra};
@@ -127,27 +157,6 @@ pub(crate) fn window_visibility(window: &gpui::Window) -> &'static str {
             "visible"
         } else {
             "occluded"
-        }
-    }
-}
-
-#[link(name = "AppKit", kind = "framework")]
-unsafe extern "C" {
-    static NSAppearanceNameAqua: id;
-    static NSAppearanceNameDarkAqua: id;
-}
-
-fn set_traffic_lights_hidden(win: id, hidden: bool) {
-    let want: BOOL = if hidden { YES } else { NO };
-    for kind in 0u64..3 {
-        unsafe {
-            let button: id = msg_send![win, standardWindowButton: kind];
-            if button != nil {
-                let current: BOOL = msg_send![button, isHidden];
-                if current != want {
-                    let _: () = msg_send![button, setHidden: want];
-                }
-            }
         }
     }
 }
@@ -285,73 +294,21 @@ pub(crate) fn sync_pin_hover(window: &gpui::Window, inside: bool) {
     }
 }
 
-fn traffic_light_y(native_tb_h: f64, btn_h: f64, titlebar_h: f32) -> f64 {
-    let max_y = (native_tb_h - btn_h).max(0.0);
-    let top_inset = ((f64::from(titlebar_h) - btn_h) * 0.5).max(4.0);
-    (native_tb_h - top_inset - btn_h).clamp(0.0, max_y)
-}
-
 /// Shows or hides native macOS traffic-light buttons and vertically centers them
-/// within `titlebar_h` when windowed (never repositioning inside native fullscreen).
+/// within `titlebar_h` when windowed via GPUI 0.3.0's native titlebar APIs.
 pub(crate) fn sync_traffic_lights(window: &gpui::Window, visible: bool, titlebar_h: f32) {
-    let Some(win) = ns_window(window) else { return };
     let fullscreen = window.is_fullscreen();
-    set_traffic_lights_hidden(win, !visible && !fullscreen);
-    if fullscreen || !visible {
-        return;
-    }
-    unsafe {
-        let frame: NSRect = msg_send![win, frame];
-        let content_layout: NSRect = msg_send![win, contentLayoutRect];
-        let native_tb_h = frame.size.height - content_layout.size.height;
-        if !native_tb_h.is_finite() || native_tb_h <= 0.0 {
-            return;
-        }
-        let close_btn: id = msg_send![win, standardWindowButton: 0u64];
-        let min_btn: id = msg_send![win, standardWindowButton: 1u64];
-        let zoom_btn: id = msg_send![win, standardWindowButton: 2u64];
-        if close_btn == nil || min_btn == nil || zoom_btn == nil {
-            return;
-        }
-        let mut close_f: NSRect = msg_send![close_btn, frame];
-        let mut min_f: NSRect = msg_send![min_btn, frame];
-        let mut zoom_f: NSRect = msg_send![zoom_btn, frame];
-        let spacing = (min_f.origin.x - close_f.origin.x).max(16.0);
-        let y = traffic_light_y(native_tb_h, close_f.size.height, titlebar_h);
-        let x0 = 12.0;
-        if (close_f.origin.x - x0).abs() > 0.5 || (close_f.origin.y - y).abs() > 0.5 {
-            close_f.origin = NSPoint::new(x0, y);
-            min_f.origin = NSPoint::new(x0 + spacing, y);
-            zoom_f.origin = NSPoint::new(x0 + spacing * 2.0, y);
-            let _: () = msg_send![close_btn, setFrame: close_f];
-            let _: () = msg_send![min_btn, setFrame: min_f];
-            let _: () = msg_send![zoom_btn, setFrame: zoom_f];
-            let bar: id = msg_send![close_btn, superview];
-            if bar != nil {
-                let _: () = msg_send![bar, updateTrackingAreas];
-            }
-        }
+    window.set_native_titlebar_visibility(visible || fullscreen);
+    if !fullscreen && visible && titlebar_h.is_finite() {
+        let top_inset = ((titlebar_h - 16.0) * 0.5).max(4.0);
+        window.set_traffic_light_position(gpui::point(gpui::px(12.0), gpui::px(top_inset)));
     }
 }
 
-/// Returns whether the global cursor (`[NSEvent mouseLocation]`) currently lies
-/// within `window`'s screen frame (AppKit bottom-left screen coordinates).
+/// GPUI 0.3.0 installs a native `NSTrackingArea` on macOS `NSView` so `.on_mouse_exit(...)`
+/// tracks live cursor departure directly; fall back to `window.is_window_hovered()` here.
 pub(crate) fn is_cursor_inside_window(window: &gpui::Window) -> bool {
-    let Some(win) = ns_window(window) else {
-        return false;
-    };
-    unsafe {
-        let visible: BOOL = msg_send![win, isVisible];
-        if visible == NO {
-            return false;
-        }
-        let mouse: NSPoint = msg_send![class!(NSEvent), mouseLocation];
-        let frame: NSRect = msg_send![win, frame];
-        mouse.x >= frame.origin.x
-            && mouse.x <= frame.origin.x + frame.size.width
-            && mouse.y >= frame.origin.y
-            && mouse.y <= frame.origin.y + frame.size.height
-    }
+    window.is_window_hovered()
 }
 
 fn should_strip_menu_key_equivalent(key_equiv: &str, modifier_mask: usize) -> bool {
@@ -404,9 +361,13 @@ pub(crate) fn mark_app_menus_dirty() {
     APP_MENUS_SYNC_NEEDED.store(true, std::sync::atomic::Ordering::Release);
 }
 
-/// Polishes `[NSApp mainMenu]` after GPUI `set_menus`: registers the localized `"窗口"`/`"Window"`
-/// menu with AppKit (`setWindowsMenu:`), strips unmodified (`modifierMask == 0`) and literal
-/// multi-char (`"tab"`/`"enter"`) `keyEquivalent`s set by GPUI `0.2.2`, and keeps `⌘Q` on Quit.
+/// Polishes `[NSApp mainMenu]` after GPUI `set_menus` for gaps still present in
+/// `gpui_platform_macos` 0.3.0 (which now handles `setAllowsAutomaticKeyEquivalentLocalization`,
+/// `checked`, `disabled`, and English `"Window"` natively):
+/// - registers the localized `"窗口"` menu with AppKit (`setWindowsMenu:`),
+/// - strips unmodified (`modifierMask == 0`) and literal multi-char (`"tab"`/`"enter"`)
+///   `keyEquivalent`s that `create_menu_item` still attaches, and
+/// - keeps `⌘Q` on Quit when a keymap scheme binds unmodified `q` before `cmd-q`.
 pub(crate) fn sync_app_menus() {
     if !APP_MENUS_SYNC_NEEDED.load(std::sync::atomic::Ordering::Acquire) {
         return;
@@ -447,7 +408,7 @@ pub(crate) fn sync_app_menus() {
             }
             let title_id: id = msg_send![submenu, title];
             if let Some(title) = nsstring_to_string(title_id)
-                && (title == "Window" || title == "窗口")
+                && title == "窗口"
             {
                 let _: () = msg_send![app, setWindowsMenu: submenu];
             }
@@ -496,23 +457,15 @@ pub(super) fn clear_os_recent_documents() {
     });
 }
 
-/// Syncs `NSWindow.appearance` to the active Iris theme polarity (keeping opaque window backing).
-pub(crate) fn sync_window_appearance(window: &gpui::Window, dark: bool) {
-    let Some(win) = ns_window(window) else { return };
-    objc::rc::autoreleasepool(|| unsafe {
-        let name = if dark {
-            NSAppearanceNameDarkAqua
-        } else {
-            NSAppearanceNameAqua
-        };
-        let target: id = msg_send![class!(NSAppearance), appearanceNamed: name];
-        if target != nil {
-            let current: id = msg_send![win, appearance];
-            if current != target {
-                let _: () = msg_send![win, setAppearance: target];
-            }
-        }
-    });
+/// Syncs `NSApplication.appearance` to the active Iris theme polarity via GPUI 0.3.0's
+/// native `App::set_window_appearance`.
+pub(crate) fn sync_window_appearance(_window: &gpui::Window, dark: bool, cx: &gpui::App) {
+    let appearance = if dark {
+        gpui::WindowAppearance::Dark
+    } else {
+        gpui::WindowAppearance::Light
+    };
+    cx.set_window_appearance(Some(appearance));
 }
 
 unsafe extern "C" {
@@ -659,105 +612,6 @@ impl SleepPreventer {
 impl Drop for SleepPreventer {
     fn drop(&mut self) {
         self.set_active(false);
-    }
-}
-
-// ---- native trackpad pinch (NSMagnificationGestureRecognizer) ----
-
-struct PinchTargetState {
-    tx: UnboundedSender<PinchEvent>,
-    view: id,
-}
-
-extern "C" fn on_magnify(this: &Object, _: Sel, recognizer: id) {
-    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| unsafe {
-        let p: *mut c_void = *this.get_ivar("irisPinch");
-        if p.is_null() {
-            return;
-        }
-        let state = &*(p as *const PinchTargetState);
-        let mag: f64 = msg_send![recognizer, magnification];
-        let _: () = msg_send![recognizer, setMagnification: 0.0f64];
-        if !mag.is_finite() || mag.abs() < 1e-4 {
-            return;
-        }
-        let loc: NSPoint = msg_send![recognizer, locationInView: state.view];
-        let bounds: NSRect = msg_send![state.view, bounds];
-        let flipped: cocoa::base::BOOL = msg_send![state.view, isFlipped];
-        let y = if flipped == YES {
-            loc.y
-        } else {
-            bounds.size.height - loc.y
-        };
-        let _ = state.tx.unbounded_send(PinchEvent {
-            delta: mag * 1.6,
-            position: [loc.x, y],
-        });
-    })) {
-        std::mem::forget(payload);
-    }
-}
-
-fn pinch_target_class() -> &'static Class {
-    static REGISTER: Once = Once::new();
-    REGISTER.call_once(|| {
-        let mut decl =
-            ClassDecl::new("IrisPinchTarget", class!(NSObject)).expect("IrisPinchTarget class");
-        decl.add_ivar::<*mut c_void>("irisPinch");
-        unsafe {
-            decl.add_method(
-                sel!(onMagnify:),
-                on_magnify as extern "C" fn(&Object, Sel, id),
-            );
-        }
-        decl.register();
-    });
-    Class::get("IrisPinchTarget").expect("IrisPinchTarget")
-}
-
-pub(crate) struct PinchMonitor {
-    view: id,
-    recognizer: id,
-    target: id,
-    state: *mut PinchTargetState,
-}
-
-impl PinchMonitor {
-    pub(crate) fn attach(window: &gpui::Window) -> Option<(Self, UnboundedReceiver<PinchEvent>)> {
-        let view = ns_view(window)?;
-        let (tx, rx) = unbounded();
-        let state = Box::into_raw(Box::new(PinchTargetState { tx, view }));
-        unsafe {
-            // Retain the NSView so Drop never messages a deallocated view during window close.
-            let _: id = msg_send![view, retain];
-            let target: id = msg_send![pinch_target_class(), new];
-            (*target).set_ivar("irisPinch", state as *mut c_void);
-            let rec: id = msg_send![class!(NSMagnificationGestureRecognizer), alloc];
-            let rec: id = msg_send![rec, initWithTarget: target action: sel!(onMagnify:)];
-            let _: () = msg_send![view, addGestureRecognizer: rec];
-            Some((
-                Self {
-                    view,
-                    recognizer: rec,
-                    target,
-                    state,
-                },
-                rx,
-            ))
-        }
-    }
-}
-
-impl Drop for PinchMonitor {
-    fn drop(&mut self) {
-        unsafe {
-            let _: () = msg_send![self.view, removeGestureRecognizer: self.recognizer];
-            (*self.target).set_ivar("irisPinch", ptr::null_mut::<c_void>());
-            let _: () = msg_send![self.recognizer, release];
-            let _: () = msg_send![self.target, release];
-            let _: () = msg_send![self.view, release];
-            drop(Box::from_raw(self.state));
-        }
     }
 }
 
@@ -1019,13 +873,23 @@ impl Drop for MediaKeyBridge {
     }
 }
 
-/// Starts a native window drag from the current mouse-down / mouse-dragged event.
+/// Starts a native window drag directly via `-[NSWindow performWindowDragWithEvent:]`.
+///
+/// Upstream `gpui_platform_macos-0.3.0/src/window.rs:2460-2472` (`MacWindow::start_window_move`)
+/// holds its non-reentrant `parking_lot::Mutex` across `performWindowDragWithEvent:`, which
+/// deadlocks the main thread as soon as AppKit's modal drag loop fires `windowDidMove:`
+/// (`:3469-3471`), and omits the left-mouse-down/drag event guard. Calling AppKit directly
+/// avoids holding GPUI's mutex while requiring no synthetic `mouseUp:` hack (`synthetic_drag`
+/// now self-terminates via `NSEvent::pressedMouseButtons` at `:4197-4201`).
 pub(crate) fn begin_window_drag(window: &gpui::Window) {
-    let Some(view) = ns_view(window) else { return };
-    let win: id = unsafe { msg_send![view, window] };
-    if win == nil {
+    if window.is_fullscreen() {
         return;
     }
+    let Some(win) = ns_window(window) else { return };
+    // SAFETY: Runs on AppKit's main thread without holding GPUI's `MacWindow` mutex.
+    // `StrongPtr::retain` keeps `win` alive across AppKit's nested modal drag loop, and
+    // restricting to `NSLeftMouseDown` (1) / `NSLeftMouseDragged` (6) on `win` avoids
+    // `NSInternalInconsistencyException`.
     unsafe {
         let app: id = msg_send![class!(NSApplication), sharedApplication];
         let event: id = msg_send![app, currentEvent];
@@ -1033,43 +897,11 @@ pub(crate) fn begin_window_drag(window: &gpui::Window) {
             let event_type: usize = msg_send![event, type];
             let source_window: id = msg_send![event, window];
             if matches!(event_type, 1 | 6) && source_window == win {
-                let retained_view = objc::rc::StrongPtr::retain(view);
                 let retained_win = objc::rc::StrongPtr::retain(win);
-                let (view, win) = (*retained_view, *retained_win);
-                let _: () = msg_send![win, performWindowDragWithEvent: event];
-                // AppKit's modal `performWindowDragWithEvent:` consumes the terminating
-                // `NSLeftMouseUp`, leaving GPUI's 60Hz `synthetic_drag` timer running forever.
-                // Dispatch a synthetic off-window `NSLeftMouseUp` (`(-1, -1)`) to `GPUIView` so
-                // GPUI increments `synthetic_drag_counter` without hovering any hitbox or clicking.
-                objc::rc::autoreleasepool(|| {
-                    let current_win: id = msg_send![view, window];
-                    if current_win != win {
-                        return;
-                    }
-                    let number: isize = msg_send![win, windowNumber];
-                    let synthetic_up: id = msg_send![
-                        class!(NSEvent),
-                        mouseEventWithType: 2u64
-                        location: NSPoint::new(-1.0, -1.0)
-                        modifierFlags: 0u64
-                        timestamp: 0.0f64
-                        windowNumber: number
-                        context: nil
-                        eventNumber: 0isize
-                        clickCount: 0isize
-                        pressure: 0.0f32
-                    ];
-                    if synthetic_up != nil {
-                        let _: () = msg_send![view, mouseUp: synthetic_up];
-                    }
-                });
+                let _: () = msg_send![*retained_win, performWindowDragWithEvent: event];
             }
         }
     }
-}
-
-pub(crate) fn is_window_maximized(window: &gpui::Window) -> bool {
-    !window.is_fullscreen() && window.is_maximized()
 }
 
 pub(crate) fn toggle_maximize(window: &gpui::Window) {
@@ -1120,41 +952,6 @@ pub(crate) fn sync_window_aspect_lock(
 pub(crate) fn exit_fullscreen_unmaximized(window: &gpui::Window) {
     if window.is_fullscreen() {
         window.toggle_fullscreen();
-    }
-}
-
-/// Returns the active display's dimensions in GPUI macOS screen-local coordinates `(0, 0, w, h)`
-/// plus the menu-bar top inset from `NSScreen.visibleFrame`.
-pub(crate) fn active_display_bounds(window: &gpui::Window) -> Option<super::DisplayWorkBounds> {
-    let win = ns_window(window)?;
-    unsafe {
-        let mut screen: id = msg_send![win, screen];
-        if screen == nil {
-            screen = msg_send![class!(NSScreen), mainScreen];
-        }
-        if screen == nil {
-            return None;
-        }
-        let frame: NSRect = msg_send![screen, frame];
-        let visible: NSRect = msg_send![screen, visibleFrame];
-        let top_inset = ((frame.origin.y + frame.size.height)
-            - (visible.origin.y + visible.size.height))
-            .max(0.0) as f32;
-        let bottom_inset = (visible.origin.y - frame.origin.y).max(0.0) as f32;
-        let left_inset = (visible.origin.x - frame.origin.x).max(0.0) as f32;
-        let right_inset = ((frame.origin.x + frame.size.width)
-            - (visible.origin.x + visible.size.width))
-            .max(0.0) as f32;
-        Some(super::DisplayWorkBounds {
-            x: 0.0,
-            y: 0.0,
-            w: frame.size.width as f32,
-            h: frame.size.height as f32,
-            top_inset,
-            left_inset,
-            right_inset,
-            bottom_inset,
-        })
     }
 }
 
@@ -1219,9 +1016,7 @@ pub(crate) fn prepare_set_window_bounds(
 
 pub(crate) fn sync_fullscreen_shell(window: &gpui::Window, fullscreen: bool, always_on_top: bool) {
     if fullscreen {
-        if let Some(win) = ns_window(window) {
-            set_traffic_lights_hidden(win, false);
-        }
+        window.set_native_titlebar_visibility(true);
     } else if always_on_top {
         set_always_on_top(window, true);
     }
@@ -1375,7 +1170,7 @@ pub(crate) fn synth_mouse(
 
 #[cfg(test)]
 mod tests {
-    use super::{floating_collection_behavior, should_strip_menu_key_equivalent, traffic_light_y};
+    use super::{floating_collection_behavior, should_strip_menu_key_equivalent};
 
     #[test]
     fn rollover_matches_only_the_native_three_button_tracking_area() {
@@ -1407,17 +1202,6 @@ mod tests {
             assert_eq!(floating, stationary | 1 | (1 << 8));
             assert_eq!(floating_collection_behavior(floating), floating);
         }
-    }
-
-    #[test]
-    fn traffic_light_y_clamps_within_native_titlebar_at_high_scales() {
-        assert!((traffic_light_y(28.0, 16.0, 36.0) - 2.0).abs() < 1e-6);
-        assert!((traffic_light_y(28.0, 16.0, 31.0) - 4.5).abs() < 1e-6);
-        assert_eq!(traffic_light_y(28.0, 16.0, 41.0), 0.0);
-        assert_eq!(traffic_light_y(28.0, 16.0, 49.0), 0.0);
-        assert_eq!(traffic_light_y(28.0, 16.0, 79.0), 0.0);
-        assert_eq!(traffic_light_y(28.0, 16.0, 20.0), 8.0);
-        assert_eq!(traffic_light_y(14.0, 16.0, 36.0), 0.0);
     }
 
     #[test]

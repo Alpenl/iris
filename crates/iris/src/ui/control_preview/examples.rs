@@ -87,7 +87,7 @@ impl Preview {
                             .get("menu")
                             .is_some_and(|b| b.contains(&ev.position))
                     {
-                        p.dismiss_menu(w);
+                        p.dismiss_menu(w, cx);
                         shell.notify_ui(cx);
                     }
                 }),
@@ -651,7 +651,7 @@ impl Preview {
                                     && let Some(p) = &mut shell.control_preview
                                     && let Some(index) = p.menu.as_ref().map(|menu| menu.index)
                                 {
-                                    p.choose(index, w);
+                                    p.choose(index, w, cx);
                                     cx.stop_propagation();
                                     shell.notify_ui(cx);
                                 }
@@ -672,7 +672,7 @@ impl Preview {
                                         .child(self.marker(ITEMS[i]))
                                         .on_click(model_listener(model, move |shell, _, w, cx| {
                                             if let Some(p) = &mut shell.control_preview {
-                                                p.choose(i, w);
+                                                p.choose(i, w, cx);
                                                 shell.notify_ui(cx);
                                             }
                                         }))
