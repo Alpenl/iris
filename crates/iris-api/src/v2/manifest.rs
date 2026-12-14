@@ -1,4 +1,10 @@
+pub use super::enhance::{SubtitleTransferMode, SubtitleTransferSpec};
 use super::source::SourceDescriptor;
+use crate::i18n::PluginLocalesSpec;
+use crate::manifest::{
+    has_disallowed_single_line_char, has_disallowed_text_char, is_safe_asset_path,
+};
+use crate::workbench_view::WorkbenchSpec;
 use crate::{CommandSpec, PresetSpec, SourceProviderSpec, UiThemeSpec};
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +28,44 @@ pub enum Capability {
     NetHttp,
     NetWs,
     NetTcp,
+    ReadChapters,
+    SubtitleTranslate,
+}
+
+/// Declares a declarative UI component contribution targeting a workbench `ViewNode::Slot`
+/// whose `accept` contract matches [`Self::slot_kind`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentSlotSpec {
+    pub id: String,
+    pub slot_kind: String,
+    pub view: String,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+/// Playback state keys that a plugin automation rule may target under host ownership arbitration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoRuleStateKey {
+    PlaybackSpeed,
+    AspectRatio,
+    SubtitleSelection,
+    Deinterlace,
+    AudioEq,
+}
+
+/// Declares a playback automation rule for host consent disclosure and per-session ownership arbitration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoRuleSpec {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub controls: Vec<AutoRuleStateKey>,
+    #[serde(default)]
+    pub default_enabled: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +131,21 @@ pub struct Manifest {
     /// Optional declarative workspace preset contributed by this plugin (at most one).
     #[serde(default)]
     pub preset: Option<PresetSpec>,
+    /// Optional declarative custom workbench specification (`assets/*.json` views, icons, auxiliary windows).
+    #[serde(default)]
+    pub workbench: Option<WorkbenchSpec>,
+    /// Optional packaged localization catalogs (`assets/*.json`) with BCP-47 fallback.
+    #[serde(default)]
+    pub locales: Option<PluginLocalesSpec>,
+    /// Subtitle translation transfer boundary (required when requesting `Capability::SubtitleTranslate`).
+    #[serde(default)]
+    pub subtitle_transfer: Option<SubtitleTransferSpec>,
+    /// Optional declarative component contributions mounted inside workbench `ViewNode::Slot` nodes.
+    #[serde(default)]
+    pub component_slots: Vec<ComponentSlotSpec>,
+    /// Optional playback automation rules subject to host per-session ownership & manual takeover arbitration.
+    #[serde(default)]
+    pub auto_rules: Vec<AutoRuleSpec>,
 }
 
 impl Manifest {
@@ -119,8 +178,13 @@ impl Manifest {
         {
             return Err("entry must be plugin.wasm");
         }
-        if self.entry.is_none() && self.theme.is_none() && self.preset.is_none() {
-            return Err("missing module, declarative theme, or preset");
+        if self.entry.is_none()
+            && self.theme.is_none()
+            && self.preset.is_none()
+            && self.workbench.is_none()
+            && self.component_slots.is_empty()
+        {
+            return Err("missing module, declarative theme, preset, workbench, or component_slots");
         }
         let unique: std::collections::BTreeSet<_> = self.permissions.iter().collect();
         if unique.len() != self.permissions.len() {
@@ -192,6 +256,80 @@ impl Manifest {
         }
         if let Some(preset) = &self.preset {
             preset.validate()?;
+        }
+        if let Some(workbench) = &self.workbench {
+            workbench.validate()?;
+        }
+        if let Some(locales) = &self.locales {
+            locales.validate()?;
+        }
+        let has_sub_translate = unique.contains(&&Capability::SubtitleTranslate);
+        let has_raw_net = unique.contains(&&Capability::NetHttp)
+            || unique.contains(&&Capability::NetWs)
+            || unique.contains(&&Capability::NetTcp);
+        match (&self.subtitle_transfer, has_sub_translate) {
+            (Some(_), false) => {
+                return Err("subtitle_transfer requires subtitle_translate capability");
+            }
+            (None, true) => {
+                return Err("subtitle_translate capability requires subtitle_transfer spec");
+            }
+            (Some(transfer), true) => {
+                transfer.validate()?;
+                if has_raw_net {
+                    return Err(
+                        "subtitle_translate cannot be combined with raw network capabilities",
+                    );
+                }
+            }
+            (None, false) => {}
+        }
+        if self.component_slots.len() > 16 {
+            return Err("too many component slots");
+        }
+        let mut slot_ids = std::collections::BTreeSet::new();
+        for slot in &self.component_slots {
+            if !crate::is_valid_id(&slot.id)
+                || !slot_ids.insert(slot.id.as_str())
+                || !crate::is_valid_id(&slot.slot_kind)
+                || !is_safe_asset_path(&slot.view, ".json")
+                || slot.title.as_ref().is_some_and(|t| {
+                    t.trim().is_empty() || t.len() > 128 || has_disallowed_single_line_char(t)
+                })
+            {
+                return Err("invalid component slot");
+            }
+        }
+        if self.auto_rules.len() > 16 {
+            return Err("too many auto rules");
+        }
+        if !self.auto_rules.is_empty() {
+            if self.entry.is_none() {
+                return Err("auto_rules requires a Wasm entry");
+            }
+            if !unique.contains(&&Capability::ControlPlayback) {
+                return Err("auto_rules requires control_playback capability");
+            }
+        }
+        let mut rule_ids = std::collections::BTreeSet::new();
+        for rule in &self.auto_rules {
+            if !crate::is_valid_id(&rule.id)
+                || !rule_ids.insert(rule.id.as_str())
+                || rule.title.trim().is_empty()
+                || rule.title.len() > 128
+                || has_disallowed_single_line_char(&rule.title)
+                || rule
+                    .description
+                    .as_ref()
+                    .is_some_and(|d| d.len() > 256 || has_disallowed_text_char(d))
+                || rule.controls.is_empty()
+            {
+                return Err("invalid auto rule");
+            }
+            let unique_controls: std::collections::BTreeSet<_> = rule.controls.iter().collect();
+            if unique_controls.len() != rule.controls.len() {
+                return Err("duplicate control key in auto rule");
+            }
         }
         Ok(())
     }
@@ -384,5 +522,137 @@ mod tests {
 
         m.api_version = Some("invalid".into());
         assert!(m.validate().is_err());
+    }
+
+    #[test]
+    fn manifest_validates_workbench_locales_subtitle_transfer_slots_and_auto_rules() {
+        // Pure declarative workbench with entry: null is valid.
+        let wb_manifest: Manifest = serde_json::from_str(
+            r#"{
+                "id": "community.turntable",
+                "name": "Turntable",
+                "version": "0.1.0",
+                "protocol": 2,
+                "abi": 2,
+                "api_version": "0.0.3",
+                "entry": null,
+                "workbench": {
+                    "view": "assets/dial.json",
+                    "window": { "frame": "frameless", "initial_size": [240, 240] },
+                    "icons": { "play": "assets/play.svg" },
+                    "auxiliary": [
+                        { "id": "lyrics", "view": "assets/lyrics.json", "initial_size": [320, 480] }
+                    ]
+                },
+                "locales": {
+                    "default_locale": "en",
+                    "files": {
+                        "en": "assets/locales/en.json",
+                        "zh-Hans": "assets/locales/zh-Hans.json"
+                    }
+                },
+                "component_slots": [
+                    {
+                        "id": "lyrics_card",
+                        "slot_kind": "lyrics",
+                        "view": "assets/slot.json",
+                        "title": "Lyrics"
+                    }
+                ],
+                "auto_rules": []
+            }"#,
+        )
+        .unwrap();
+        assert!(wb_manifest.validate().is_ok());
+        // Verify decode_exact parity: all new defaulted fields serialize even when empty/null.
+        let serialized = serde_json::to_value(&wb_manifest).unwrap();
+        assert!(serialized.get("workbench").is_some());
+        assert!(serialized.get("locales").is_some());
+        assert_eq!(
+            serialized.get("subtitle_transfer"),
+            Some(&serde_json::Value::Null)
+        );
+        assert!(serialized.get("component_slots").is_some());
+        assert_eq!(serialized.get("auto_rules"), Some(&serde_json::json!([])));
+
+        // HostMediated subtitle_translate manifest validates and rejects raw network capabilities.
+        let mut sub_manifest: Manifest = serde_json::from_str(
+            r#"{
+                "id": "community.subtrans",
+                "name": "Subtitle Translator",
+                "version": "0.1.0",
+                "protocol": 2,
+                "abi": 2,
+                "api_version": "0.0.3",
+                "entry": "plugin.wasm",
+                "permissions": ["subtitle_translate", "read_chapters"],
+                "subtitle_transfer": {
+                    "mode": "host_mediated",
+                    "endpoints": ["https://translate.example.com/v1/subtitles"],
+                    "max_payload_bytes": 262144,
+                    "disclosure": "Sends selected subtitle track text to translate.example.com"
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(sub_manifest.validate().is_ok());
+
+        // Combining subtitle_translate with NetHttp is strictly forbidden (exfiltration firewall).
+        sub_manifest.permissions.push(super::Capability::NetHttp);
+        assert!(sub_manifest.validate().is_err());
+        sub_manifest.permissions.pop();
+
+        // Missing subtitle_transfer when SubtitleTranslate is requested is rejected.
+        let saved_transfer = sub_manifest.subtitle_transfer.take();
+        assert!(sub_manifest.validate().is_err());
+        sub_manifest.subtitle_transfer = saved_transfer;
+
+        // LocalOnly with non-empty endpoints is rejected; LocalOnly with empty endpoints passes.
+        sub_manifest.subtitle_transfer = Some(super::SubtitleTransferSpec {
+            mode: super::SubtitleTransferMode::LocalOnly,
+            endpoints: vec!["https://translate.example.com".into()],
+            max_payload_bytes: None,
+            disclosure: None,
+        });
+        assert!(sub_manifest.validate().is_err());
+        sub_manifest
+            .subtitle_transfer
+            .as_mut()
+            .unwrap()
+            .endpoints
+            .clear();
+        assert!(sub_manifest.validate().is_ok());
+
+        // Non-HTTPS host_mediated endpoint rejected.
+        sub_manifest.subtitle_transfer = Some(super::SubtitleTransferSpec {
+            mode: super::SubtitleTransferMode::HostMediated,
+            endpoints: vec!["http://insecure.example.com/api".into()],
+            max_payload_bytes: None,
+            disclosure: None,
+        });
+        assert!(sub_manifest.validate().is_err());
+
+        // AutoRuleSpec requires ControlPlayback + Wasm entry + unique controls.
+        let mut rule_manifest = sample_manifest();
+        rule_manifest.permissions = vec![super::Capability::ControlPlayback];
+        rule_manifest.auto_rules = vec![super::AutoRuleSpec {
+            id: "anime_speed".into(),
+            title: "Anime 1.25x".into(),
+            description: Some("Sets 1.25x playback speed for anime folders".into()),
+            controls: vec![super::AutoRuleStateKey::PlaybackSpeed],
+            default_enabled: false,
+        }];
+        assert!(rule_manifest.validate().is_ok());
+
+        // Duplicate control key in auto rule rejected.
+        rule_manifest.auto_rules[0]
+            .controls
+            .push(super::AutoRuleStateKey::PlaybackSpeed);
+        assert!(rule_manifest.validate().is_err());
+
+        // Missing ControlPlayback capability rejected.
+        rule_manifest.auto_rules[0].controls.pop();
+        rule_manifest.permissions.clear();
+        assert!(rule_manifest.validate().is_err());
     }
 }
