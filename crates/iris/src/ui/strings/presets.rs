@@ -38,8 +38,8 @@ pub(in crate::ui) fn preset_display_description(loc: UiLocale, preset: &Workspac
             .to_owned(),
         "study" => loc
             .pick(
-                "3 秒精细快退快进、1.15× 字幕缩放、变速音调校正与目录展开",
-                "3s seek step, 1.15× subtitle scale, pitch correction, sidebar open",
+                "控制栏逐帧与 A-B 按钮、3 秒精细快退快进、1.15× 字幕缩放、变速音调校正",
+                "Frame-step & A-B dock buttons, 3s seek step, 1.15× subtitle scale, pitch correction",
             )
             .to_owned(),
         "compact" => loc
@@ -348,6 +348,12 @@ pub(in crate::ui) fn preset_summary_tags(loc: UiLocale, preset: &WorkspacePreset
                     DockStyle::Floating => loc.pick("悬浮胶囊", "Floating Controls"),
                 }
                 .to_owned(),
+            );
+        }
+        if layout.dock_precision_controls == Some(true) {
+            tags.push(
+                loc.pick("控制栏精修工具", "Dock Precision Controls")
+                    .to_owned(),
             );
         }
         if let Some(size) = layout.ui_size {
@@ -764,8 +770,12 @@ mod tests {
             let desc_en = preset_display_description(UiLocale::En, &preset);
             assert!(!name_en.is_empty() && !has_cjk(&name_en));
             assert!(!desc_en.is_empty() && !has_cjk(&desc_en));
-            for tag in preset_summary_tags(UiLocale::En, &preset) {
-                assert!(!has_cjk(&tag), "unexpected CJK in EN tag: {tag}");
+            let tags_en = preset_summary_tags(UiLocale::En, &preset);
+            for tag in &tags_en {
+                assert!(!has_cjk(tag), "unexpected CJK in EN tag: {tag}");
+            }
+            if preset.id == "study" {
+                assert!(tags_en.contains(&"Dock Precision Controls".to_owned()));
             }
         }
 

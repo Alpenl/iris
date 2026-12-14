@@ -259,6 +259,7 @@ pub fn apply_appearance_reset_defaults(settings: &mut Settings) {
     settings.theme_id = "graphite".into();
     settings.window_frame = WindowFrame::Standard;
     settings.dock_style = DockStyle::Standard;
+    settings.dock_precision_controls = false;
     settings.fit_window_to_video = FitWindowToVideoPreference::Off;
     settings.osd_anchor = OsdAnchor::TopCenter;
     settings.always_on_top = false;
@@ -296,6 +297,16 @@ impl WorkbenchController {
         WorkbenchDomainChanges::layout()
     }
 
+    /// Updates persisted `settings.dock_precision_controls`.
+    pub fn set_dock_precision_controls(&mut self, enabled: bool) -> WorkbenchDomainChanges {
+        if self.settings.dock_precision_controls == enabled {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings.dock_precision_controls = enabled;
+        self.save_settings();
+        WorkbenchDomainChanges::layout()
+    }
+
     /// Atomically updates persisted `settings.window_frame` and `settings.dock_style`.
     pub fn set_window_layout(
         &mut self,
@@ -325,7 +336,8 @@ impl WorkbenchController {
     }
 
     /// Resets all appearance fields (`theme_id`, `window_frame`, `dock_style`,
-    /// `fit_window_to_video`, `osd_anchor`, `always_on_top`, `ui_size`, `ui_font`, `mono_font`)
+    /// `dock_precision_controls`, `fit_window_to_video`, `osd_anchor`, `always_on_top`,
+    /// `ui_size`, `ui_font`, `mono_font`)
     /// back to Graphite defaults, resets `active_preset` to `"default"`, and persists `settings.conf`.
     pub fn reset_appearance(&mut self) -> WorkbenchDomainChanges {
         self.finish_appearance_reset(None)

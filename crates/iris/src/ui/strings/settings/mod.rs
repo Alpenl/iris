@@ -158,6 +158,13 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
         sub_view: Some(SettingsSubView::Appearance(AppearanceView::ThemeFonts)),
+        title_zh: "控制栏精修工具（逐帧步进与 A-B 循环）",
+        title_en: "Dock Precision Controls (Frame-Step & A-B Loop)",
+        keywords: "逐帧 上一帧 下一帧 ab A-B 循环 精修 工作台 控制栏 frame step loop precision dock",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Appearance,
+        sub_view: Some(SettingsSubView::Appearance(AppearanceView::ThemeFonts)),
         title_zh: "界面大小与自定义字体",
         title_en: "Interface Size & Custom Fonts",
         keywords: concat!(
@@ -462,6 +469,17 @@ pub(in crate::ui) const fn window_frame_label(loc: UiLocale) -> &'static str {
 
 pub(in crate::ui) const fn dock_style_label(loc: UiLocale) -> &'static str {
     loc.pick("控制栏", "Controls")
+}
+
+pub(in crate::ui) const fn dock_precision_controls_label(loc: UiLocale) -> &'static str {
+    loc.pick("控制栏精修工具", "Dock Precision Controls")
+}
+
+pub(in crate::ui) const fn dock_precision_controls_hint(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "在底部控制栏显示逐帧步进（-1f / +1f）与 A-B 循环按钮",
+        "Show frame-step (-1f / +1f) and A-B loop buttons on the dock",
+    )
 }
 
 pub(in crate::ui) const fn window_frame_options(loc: UiLocale) -> [(&'static str, WindowFrame); 2] {
@@ -842,13 +860,14 @@ mod tests {
     use super::{
         AppearanceView, GeneralView, LANGUAGE_ROW_TITLE, SETTINGS_SEARCH_INDEX, SettingsSubView,
         appearance_view_label, auto_update_options, auto_update_policy_hint,
-        config_paths_section_label, dock_style_options, fit_window_to_video_hint,
-        fit_window_to_video_options, general_view_label, history_cleanup_section_label,
-        language_row_desc, locale_switched_toast, media, osd_anchor_options, prune_missing_btn,
-        pruned_missing_toast, search_target_badge, side_options, sidebar_row_density_hint,
-        sidebar_row_density_options, sidebar_row_density_title, sidebar_width_auto_label,
-        sidebar_width_hint, sub_view_label, tab_label, update_idle_desc, window_frame_options,
-        window_startup_copy, window_startup_options, workspace,
+        config_paths_section_label, dock_precision_controls_hint, dock_precision_controls_label,
+        dock_style_options, fit_window_to_video_hint, fit_window_to_video_options,
+        general_view_label, history_cleanup_section_label, language_row_desc,
+        locale_switched_toast, media, osd_anchor_options, prune_missing_btn, pruned_missing_toast,
+        search_target_badge, side_options, sidebar_row_density_hint, sidebar_row_density_options,
+        sidebar_row_density_title, sidebar_width_auto_label, sidebar_width_hint, sub_view_label,
+        tab_label, update_idle_desc, window_frame_options, window_startup_copy,
+        window_startup_options, workspace,
     };
     use crate::ui::settings::SETTINGS_TABS;
     use crate::ui::state::SettingsTab;
@@ -1089,6 +1108,8 @@ mod tests {
             sidebar_row_density_title(UiLocale::En),
             sidebar_row_density_hint(UiLocale::En),
             fit_window_to_video_hint(UiLocale::En),
+            dock_precision_controls_label(UiLocale::En),
+            dock_precision_controls_hint(UiLocale::En),
             workspace::shortcut_filter_all(UiLocale::En),
             workspace::plugin_dir_fetching_btn(UiLocale::En),
         ] {

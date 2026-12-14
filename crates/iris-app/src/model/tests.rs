@@ -2038,13 +2038,16 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
     let _ = app
         .switch_preset("study", Some((1280., 800.)), now)
         .expect("switch to study");
+    assert!(app.settings().dock_precision_controls);
     assert_eq!(app.settings().seek_step, 3.0);
     assert_eq!(app.settings().on_eof, OnEof::Pause);
+    assert!(!app.workbench().baseline_settings().dock_precision_controls);
     assert_eq!(app.workbench().baseline_settings().seek_step, 12.0);
 
     let reset = app.reset_appearance(now);
     assert_eq!(app.settings().active_preset, "default");
     assert_eq!(app.settings().theme_id, "graphite");
+    assert!(!app.settings().dock_precision_controls);
     assert_eq!(app.settings().seek_step, 12.0);
     assert_eq!(app.settings().on_eof, OnEof::Next);
     assert_eq!(app.workbench().baseline_settings().seek_step, 12.0);

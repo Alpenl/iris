@@ -20,9 +20,9 @@ use iris_core::settings::{OnEof, Side};
 
 use super::WindowShell;
 use super::actions::{
-    AddTimeMarker, ClearAbLoop, CycleAbLoop, FitImage, JumpToTime, RotateCw, TakeScreenshot,
-    ToggleFavorite, ToggleFilmstrip, ToggleHFlip, ToggleImageSize, ToggleInfo, ToggleMute,
-    ToggleSlideshow, ToggleVFlip,
+    AddTimeMarker, ClearAbLoop, CycleAbLoop, FitImage, FrameBack, FrameForward, JumpToTime,
+    RotateCw, TakeScreenshot, ToggleFavorite, ToggleFilmstrip, ToggleHFlip, ToggleImageSize,
+    ToggleInfo, ToggleMute, ToggleSlideshow, ToggleVFlip,
 };
 use super::controls::playback_mode_icon;
 use super::kit::list_row::{select_row, with_kb_focus_ring};
@@ -77,6 +77,8 @@ pub(super) enum PopoverAction {
     AddTimeMarker,
     CycleAbLoop,
     ClearAbLoop,
+    FrameBack,
+    FrameForward,
     TakeScreenshot,
     ToggleInfo,
     SelectChapter(usize),
@@ -1118,6 +1120,16 @@ impl WindowShell {
             PopoverAction::ClearAbLoop => {
                 self.dismiss_popover(cx);
                 self.clear_ab_loop(&ClearAbLoop, window, cx);
+                self.notify_ui(cx);
+            }
+            PopoverAction::FrameBack => {
+                self.dismiss_popover(cx);
+                self.frame_back(&FrameBack, window, cx);
+                self.notify_ui(cx);
+            }
+            PopoverAction::FrameForward => {
+                self.dismiss_popover(cx);
+                self.frame_forward(&FrameForward, window, cx);
                 self.notify_ui(cx);
             }
             PopoverAction::TakeScreenshot => {

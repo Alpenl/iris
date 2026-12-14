@@ -87,6 +87,7 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     );
     assert_eq!(startup.settings().window_frame, WindowFrame::Standard);
     assert_eq!(startup.settings().dock_style, DockStyle::Standard);
+    assert!(!startup.settings().dock_precision_controls);
     assert_eq!(startup.settings().osd_anchor, OsdAnchor::TopCenter);
 
     let mut wb = startup.workbench;
@@ -113,8 +114,18 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     assert!(wb.settings().directory_open);
     assert_eq!(wb.settings().seek_step, 15.0);
 
+    assert_eq!(
+        wb.set_dock_precision_controls(false),
+        WorkbenchDomainChanges::empty()
+    );
+    let precision_changes = wb.set_dock_precision_controls(true);
+    assert!(precision_changes.changed && precision_changes.layout_changed);
+    assert!(!precision_changes.theme_changed);
+    assert!(wb.settings().dock_precision_controls);
+
     let disk_after_style = Settings::load_from(&settings_file);
     assert_eq!(disk_after_style.dock_style, DockStyle::Floating);
+    assert!(disk_after_style.dock_precision_controls);
     assert_eq!(disk_after_style.theme_id, "nord");
 
     // Mutate all appearance fields, then run `reset_appearance()` and verify exact defaults.
@@ -138,6 +149,7 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     assert_eq!(wb.settings().theme_id, "graphite");
     assert_eq!(wb.settings().window_frame, WindowFrame::Standard);
     assert_eq!(wb.settings().dock_style, DockStyle::Standard);
+    assert!(!wb.settings().dock_precision_controls);
     assert_eq!(wb.settings().osd_anchor, OsdAnchor::TopCenter);
     assert!(!wb.settings().always_on_top);
     assert_eq!(wb.settings().ui_size, UiSize::Standard);

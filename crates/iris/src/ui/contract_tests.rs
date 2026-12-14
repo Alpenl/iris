@@ -2195,3 +2195,95 @@ fn video_preview_ui_state_evicts_caches_and_skips_slow_network_paths() {
     preview.shutdown();
     assert!(preview.cached_thumbnail(&local_video).is_none());
 }
+
+#[test]
+fn dock_precision_controls_scale_cleanly_across_media_kinds_and_widths() {
+    use iris_core::library::Kind;
+    use iris_core::settings::DockStyle;
+
+    use super::controls::{DockSlotOccupancy, DockVisibility, FLOATING_DOCK_MAX_W};
+
+    let empty_slots = DockSlotOccupancy {
+        toolbar_buttons: 0,
+        status_badges: 0,
+        has_stream_variant: false,
+    };
+
+    // 1. Default (`precision_controls = false`) never surfaces `-1f`/`+1f` or idle `A-B`.
+    for width in [500.0_f32, FLOATING_DOCK_MAX_W, 1280.0] {
+        for style in [DockStyle::Standard, DockStyle::Floating] {
+            for kind in [Kind::Video, Kind::Audio, Kind::Photo] {
+                let vis = DockVisibility::for_width_with_precision(
+                    width,
+                    kind,
+                    style,
+                    empty_slots,
+                    false,
+                );
+                assert!(!vis.show_frame_step);
+                assert!(!vis.show_idle_ab_loop);
+            }
+        }
+    }
+
+    // 2. Floating dock (`760px`) with idle plugin slots surfaces `-1f`, `+1f`, idle `A-B`,
+    //    `Loop`, and `Favorite`, while overflowing `MediaInfo` cleanly into `More`.
+    let floating_video = DockVisibility::for_width_with_precision(
+        FLOATING_DOCK_MAX_W,
+        Kind::Video,
+        DockStyle::Floating,
+        empty_slots,
+        true,
+    );
+    assert!(floating_video.show_frame_step);
+    assert!(floating_video.show_idle_ab_loop);
+    assert!(floating_video.show_loop);
+    assert!(floating_video.show_favorite);
+    assert!(!floating_video.show_info);
+
+    // 3. Wide Standard dock (`1280px`) keeps precision controls alongside worst-case slots & info.
+    let wide_standard = DockVisibility::for_width_with_precision(
+        1280.0,
+        Kind::Video,
+        DockStyle::Standard,
+        DockSlotOccupancy::WORST_CASE,
+        true,
+    );
+    assert!(wide_standard.show_frame_step);
+    assert!(wide_standard.show_idle_ab_loop);
+    assert!(wide_standard.show_info);
+    assert!(wide_standard.status_inline.is_some());
+
+    // 4. Narrow dock (`500px`) backs off both precision controls cleanly.
+    let narrow_video = DockVisibility::for_width_with_precision(
+        500.0,
+        Kind::Video,
+        DockStyle::Standard,
+        empty_slots,
+        true,
+    );
+    assert!(!narrow_video.show_frame_step);
+    assert!(!narrow_video.show_idle_ab_loop);
+
+    // 5. Audio exposes idle `A-B` (with `Loop`) without video frame-step; Photo exposes neither.
+    let wide_audio = DockVisibility::for_width_with_precision(
+        FLOATING_DOCK_MAX_W,
+        Kind::Audio,
+        DockStyle::Floating,
+        empty_slots,
+        true,
+    );
+    assert!(!wide_audio.show_frame_step);
+    assert!(wide_audio.show_idle_ab_loop);
+    assert!(wide_audio.show_loop);
+
+    let wide_photo = DockVisibility::for_width_with_precision(
+        1280.0,
+        Kind::Photo,
+        DockStyle::Standard,
+        empty_slots,
+        true,
+    );
+    assert!(!wide_photo.show_frame_step);
+    assert!(!wide_photo.show_idle_ab_loop);
+}

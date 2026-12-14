@@ -18,7 +18,9 @@ use iris_core::settings::{
 };
 
 use super::super::WindowShell;
-use super::super::kit::form::{StepAvailability, chip_button, segmented, setting_row, stepper_for};
+use super::super::kit::form::{
+    StepAvailability, chip_button, segmented, setting_row, stepper_for, toggle,
+};
 use super::super::kit::text_field::{
     FormEnterCallback, TextFieldKind, TextFieldSpec, render_text_field,
 };
@@ -285,6 +287,7 @@ fn window_layout_section(
     model: &Entity<WindowShell>,
     frame: WindowFrame,
     dock: DockStyle,
+    precision_controls: bool,
     loc: UiLocale,
     t: ThemeTokens,
 ) -> AnyElement {
@@ -331,6 +334,20 @@ fn window_layout_section(
                 t,
                 model,
                 |this, val, w, cx| this.set_dock_style_pref(val, Some(w), cx),
+            ),
+            t,
+        ))
+        .child(setting_row(
+            s_str::dock_precision_controls_label(loc),
+            s_str::dock_precision_controls_hint(loc),
+            toggle(
+                "set-dock-precision-controls",
+                precision_controls,
+                t,
+                None,
+                model_listener(model, |this, next: &bool, w, cx| {
+                    this.set_dock_precision_controls_pref(*next, Some(w), cx);
+                }),
             ),
             t,
         ))
@@ -687,6 +704,7 @@ pub(super) fn settings_appearance(
                     model,
                     s.window_frame,
                     s.dock_style,
+                    s.dock_precision_controls,
                     loc,
                     t,
                 ))

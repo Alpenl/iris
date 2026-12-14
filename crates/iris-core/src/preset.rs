@@ -96,6 +96,7 @@ pub struct LayoutPatch {
     pub theme_id: Option<String>,
     pub window_frame: Option<WindowFrame>,
     pub dock_style: Option<DockStyle>,
+    pub dock_precision_controls: Option<bool>,
     pub fit_window_to_video: Option<FitWindowToVideoPreference>,
     pub directory_side: Option<Side>,
     pub directory_width: Option<f32>,
@@ -281,6 +282,7 @@ def_preset_bits! {
     (26, PHOTO_DEFAULT, |a, b| a.photo_default == b.photo_default, |d, s| d.photo_default = s.photo_default),
     (27, SINGLE_CLICK_PAUSE, |a, b| a.single_click_pause == b.single_click_pause, |d, s| d.single_click_pause = s.single_click_pause),
     (28, DOCK_STYLE, |a, b| a.dock_style == b.dock_style, |d, s| d.dock_style = s.dock_style),
+    (29, DOCK_PRECISION_CONTROLS, |a, b| a.dock_precision_controls == b.dock_precision_controls, |d, s| d.dock_precision_controls = s.dock_precision_controls),
 }
 
 pub(super) fn set_plugin_disabled(list: &mut Vec<String>, id: &str, disabled: bool) {
@@ -520,9 +522,12 @@ impl PresetManager {
             WorkspacePreset {
                 id: "study".into(),
                 name: "精听学习".into(),
-                description: "3 秒快进步长 · 放大字幕 · 变速不变调".into(),
+                description: "控制栏逐帧与 A-B 按钮 · 3 秒快进步长 · 放大字幕 · 变速不变调".into(),
                 origin: PresetOrigin::Builtin,
-                layout: None,
+                layout: Some(LayoutPatch {
+                    dock_precision_controls: Some(true),
+                    ..Default::default()
+                }),
                 playback: Some(PlaybackPatch {
                     seek_step: Some(3.0),
                     on_eof: Some(OnEof::Pause),
@@ -626,6 +631,7 @@ impl PresetManager {
                 lp.theme_id = Some(active.theme_id.clone());
                 lp.window_frame = Some(active.window_frame);
                 lp.dock_style = Some(active.dock_style);
+                lp.dock_precision_controls = Some(active.dock_precision_controls);
                 lp.fit_window_to_video = Some(active.fit_window_to_video);
                 lp.directory_side = Some(active.directory_side);
                 lp.directory_width = (!active.directory_width_auto).then(|| {
@@ -1418,5 +1424,41 @@ mod tests {
         rt.switch_to_preset("default", None, &mut settings, PresetLayout::default());
         assert_eq!(settings.on_eof, OnEof::Next);
         assert_eq!(Settings::load_from(&settings_path).on_eof, OnEof::Next);
+    }
+
+    #[test]
+    fn study_preset_toggles_dock_precision_controls_with_baseline_isolation_and_capture() {
+        let dir = TestDir::new("presets-study-precision");
+        let settings_path = dir.join("settings.conf");
+        let mut settings = Settings::default();
+        settings.save_to(&settings_path).unwrap();
+
+        let mgr = PresetManager::in_memory();
+        let study = mgr.get("study").expect("builtin study preset");
+        let mut rt = PresetRuntime::new(settings.clone(), Some(settings_path.clone()), false);
+
+        rt.switch_to_preset("study", Some(study), &mut settings, PresetLayout::default());
+        assert!(settings.dock_precision_controls);
+        assert!(!rt.is_modified(&settings));
+        assert!(!Settings::load_from(&settings_path).dock_precision_controls);
+
+        let captured = PresetManager::capture_from_current(
+            "",
+            "StudyCopy",
+            String::new(),
+            PresetCaptureScope::default(),
+            &settings,
+            &rt,
+            &PresetLayout::default(),
+            None,
+        );
+        assert_eq!(
+            captured.layout.as_ref().unwrap().dock_precision_controls,
+            Some(true)
+        );
+
+        rt.switch_to_preset("default", None, &mut settings, PresetLayout::default());
+        assert!(!settings.dock_precision_controls);
+        assert!(!Settings::load_from(&settings_path).dock_precision_controls);
     }
 }

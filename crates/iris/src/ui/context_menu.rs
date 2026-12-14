@@ -18,9 +18,10 @@ use iris_core::settings::{OnEof, Side, SidebarRowDensity, WindowFrame};
 
 use super::WindowShell;
 use super::actions::{
-    ClearAbLoop, CycleAbLoop, CycleAspect, CyclePlaybackMode, OpenCommandPalette, OpenFile,
-    OpenFolder, OpenSettings, RefreshDirectory, RotateCw, TakeScreenshot, ToggleAlwaysOnTop,
-    ToggleInfo, ToggleLoop, TogglePause, TogglePrivacyMode, ToggleWindowFrame,
+    ClearAbLoop, CycleAbLoop, CycleAspect, CyclePlaybackMode, FrameBack, FrameForward,
+    OpenCommandPalette, OpenFile, OpenFolder, OpenSettings, RefreshDirectory, RotateCw,
+    TakeScreenshot, ToggleAlwaysOnTop, ToggleInfo, ToggleLoop, TogglePause, TogglePrivacyMode,
+    ToggleWindowFrame,
 };
 use super::controls::playback_mode_icon;
 use super::kit::list_row::with_kb_focus_ring;
@@ -68,6 +69,8 @@ enum ContextAction {
     ToggleLoop,
     CycleAbLoop,
     ClearAbLoop,
+    FrameBack,
+    FrameForward,
     CycleAspect,
     Photo(&'static str),
     CopyPhoto(CopyPhoto, u64),
@@ -570,6 +573,24 @@ fn viewport_context_entries(
                     m.key_hint("clear_ab_loop"),
                     false,
                     ContextAction::ClearAbLoop,
+                ));
+            }
+            if kind == Some(Kind::Video) {
+                out.push(ContextEntry::item(
+                    "cm-vp-frame-back",
+                    None,
+                    super::strings::actions::action_title(loc, "frame_back"),
+                    m.key_hint("frame_back"),
+                    false,
+                    ContextAction::FrameBack,
+                ));
+                out.push(ContextEntry::item(
+                    "cm-vp-frame-forward",
+                    None,
+                    super::strings::actions::action_title(loc, "frame_forward"),
+                    m.key_hint("frame_forward"),
+                    false,
+                    ContextAction::FrameForward,
                 ));
             }
         }
@@ -1245,6 +1266,14 @@ impl WindowShell {
             ContextAction::ClearAbLoop => {
                 self.notify_ui(cx);
                 self.clear_ab_loop(&ClearAbLoop, w, cx);
+            }
+            ContextAction::FrameBack => {
+                self.notify_ui(cx);
+                self.frame_back(&FrameBack, w, cx);
+            }
+            ContextAction::FrameForward => {
+                self.notify_ui(cx);
+                self.frame_forward(&FrameForward, w, cx);
             }
             ContextAction::CycleAspect => {
                 self.notify_ui(cx);

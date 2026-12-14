@@ -117,12 +117,13 @@ impl WindowShell {
         window: &Window,
     ) -> DockVisibility {
         let avail_w = self.dock_available_width(window);
-        DockVisibility::for_scaled_width_with_slots(
+        DockVisibility::for_scaled_width_with_precision(
             avail_w,
             self.settings().ui_size.layout_scale(),
             kind,
             self.effective_shell_config().dock_style,
             self.dock_slot_occupancy(),
+            self.settings().dock_precision_controls,
         )
     }
 

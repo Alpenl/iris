@@ -231,6 +231,16 @@ impl WindowShell {
         self.apply_workbench_changes(wb, window, cx);
     }
 
+    pub(in crate::ui) fn set_dock_precision_controls_pref(
+        &mut self,
+        enabled: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let wb = self.app.set_dock_precision_controls(enabled);
+        self.apply_workbench_changes(wb, window, cx);
+    }
+
     pub(in crate::ui) fn set_fit_window_to_video_pref(
         &mut self,
         pref: FitWindowToVideoPreference,

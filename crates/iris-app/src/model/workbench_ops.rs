@@ -157,6 +157,11 @@ impl<S> AppModel<S> {
         self.workbench.set_dock_style(style)
     }
 
+    /// Updates persisted `settings.dock_precision_controls`.
+    pub fn set_dock_precision_controls(&mut self, enabled: bool) -> WorkbenchDomainChanges {
+        self.workbench.set_dock_precision_controls(enabled)
+    }
+
     /// Atomically updates persisted `settings.window_frame` and `settings.dock_style`.
     pub fn set_window_layout(
         &mut self,
