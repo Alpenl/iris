@@ -375,6 +375,11 @@ impl Session {
         }
         self.machine.state.ab_start = f64_prop("ab-loop-a").filter(|v| *v >= 0.);
         self.machine.state.ab_end = f64_prop("ab-loop-b").filter(|v| *v >= 0.);
+        self.machine.state.current_sub_text = self
+            .mpv
+            .get_property_string("sub-text")
+            .ok()
+            .and_then(|s| super::model::bound_sub_text(&s));
         if !self.machine.state.loaded
             && active_id.is_some()
             && (self.machine.state.duration > 0.

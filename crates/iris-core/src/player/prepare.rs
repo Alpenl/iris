@@ -685,6 +685,8 @@ mod tests {
             codec: "flac".into(),
             selected: false,
             external: false,
+            external_path: None,
+            is_text_codec: false,
         }];
         session.apply(&SessionEvent::Audio("1".into()));
         assert!(session.state().tracks[0].selected);

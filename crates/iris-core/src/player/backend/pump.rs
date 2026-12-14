@@ -17,7 +17,7 @@ use crate::player::inspect::{audio_devices_or_auto, parse_audio_device_list_json
 use iris_base::rt::{CancelToken, ThreadRole, spawn_thread};
 
 use super::super::ScopedStream;
-use super::super::model::{SessionEvent, SessionUpdate};
+use super::super::model::{SessionEvent, SessionUpdate, bound_sub_text};
 use super::super::recovery::VideoRecoveryHandle;
 use super::super::relay::Service;
 use super::super::scoped;
@@ -119,6 +119,7 @@ pub(super) mod prop {
     pub const AUDIO_DELAY: u64 = 28;
     pub const SUB_POS: u64 = 29;
     pub const SEEKABLE: u64 = 30;
+    pub const SUB_TEXT: u64 = 31;
 }
 
 pub(in crate::player) struct EventPump {
@@ -634,6 +635,8 @@ impl SessionEvent {
                 (prop::AUDIO_DELAY, Value::Double(v)) => Self::AudioDelay(v),
                 (prop::SUB_POS, Value::Int(v)) => Self::SubPos(v),
                 (prop::SEEKABLE, Value::Flag(v)) => Self::Seekable(v),
+                (prop::SUB_TEXT, Value::Str(v)) => Self::SubTextChanged(bound_sub_text(&v)),
+                (prop::SUB_TEXT, Value::None) => Self::SubTextChanged(None),
                 _ => return None,
             },
             Event::FileLoaded => Self::Loaded,
@@ -735,6 +738,49 @@ mod timing_tests {
             Ok("http://127.0.0.1:9/root.mp4".into()),
             &Ok("http://127.0.0.1:9/root.mp4".into())
         ));
+    }
+
+    #[test]
+    fn sub_text_property_is_trimmed_and_bounded_to_four_kib_utf8() {
+        assert_eq!(
+            SessionEvent::from_backend(Event::PropertyChange {
+                id: prop::SUB_TEXT,
+                name: "sub-text".into(),
+                value: Value::Str("  Hello\nWorld  ".into()),
+            }),
+            Some(SessionEvent::SubTextChanged(Some("Hello\nWorld".into())))
+        );
+        assert_eq!(
+            SessionEvent::from_backend(Event::PropertyChange {
+                id: prop::SUB_TEXT,
+                name: "sub-text".into(),
+                value: Value::Str("   \n\t  ".into()),
+            }),
+            Some(SessionEvent::SubTextChanged(None))
+        );
+        assert_eq!(
+            SessionEvent::from_backend(Event::PropertyChange {
+                id: prop::SUB_TEXT,
+                name: "sub-text".into(),
+                value: Value::None,
+            }),
+            Some(SessionEvent::SubTextChanged(None))
+        );
+
+        // Multi-byte UTF-8 (3 bytes per char): 2000 CJK chars = 6000 bytes > 4096.
+        let giant = "字".repeat(2000);
+        let Some(SessionEvent::SubTextChanged(Some(bounded))) =
+            SessionEvent::from_backend(Event::PropertyChange {
+                id: prop::SUB_TEXT,
+                name: "sub-text".into(),
+                value: Value::Str(giant),
+            })
+        else {
+            panic!("expected bounded SubTextChanged");
+        };
+        assert!(bounded.len() <= crate::player::MAX_SUB_TEXT_BYTES);
+        assert_eq!(bounded.len(), (crate::player::MAX_SUB_TEXT_BYTES / 3) * 3);
+        assert!(bounded.chars().all(|c| c == '字'));
     }
 }
 

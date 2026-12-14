@@ -180,6 +180,7 @@ fn create_with_options(headless: bool, paused: bool) -> Result<Arc<Mpv>> {
         (prop::AUDIO_DELAY, "audio-delay", Format::Double),
         (prop::SUB_POS, "sub-pos", Format::Int),
         (prop::SEEKABLE, "seekable", Format::Flag),
+        (prop::SUB_TEXT, "sub-text", Format::Str),
     ] {
         mpv.observe_property(id, name, format)?;
     }

@@ -428,6 +428,51 @@ impl Session {
     }
 }
 
+fn external_subtitle_extension(path: &str) -> Option<&str> {
+    let without_fragment = path.split('#').next().unwrap_or(path);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    let file_name = without_query.rsplit(['/', '\\']).next()?;
+    let (_, ext) = file_name.rsplit_once('.')?;
+    (!ext.is_empty()).then_some(ext)
+}
+
+fn is_text_subtitle_codec(codec: &str, external: bool, external_path: Option<&str>) -> bool {
+    let norm = codec.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        // Explicit bitmap / image subtitle codecs are never readable as text,
+        // even if attached from an external path.
+        "hdmv_pgs_subtitle" | "pgssub" | "pgs" | "dvd_subtitle" | "dvdsub" | "vobsub"
+        | "dvb_subtitle" | "dvbsub" | "xsub" | "bitmap" => false,
+        "subrip" | "srt" | "webvtt" | "vtt" | "ass" | "ssa" | "mov_text" | "tx3g" | "text"
+        | "utf8" | "utf-8" | "ttml" | "sami" | "smi" | "microdvd" | "subviewer" | "subviewer1"
+        | "mpl2" | "jacosub" | "pjs" | "realtext" | "stl" | "vplayer" | "eia_608" | "cc_dec"
+        | "hdmv_text_subtitle" | "lrc" => true,
+        _ if external => external_path.is_some_and(|path| {
+            path.get(..9)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("memory://"))
+                || external_subtitle_extension(path).is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "srt"
+                            | "vtt"
+                            | "ass"
+                            | "ssa"
+                            | "lrc"
+                            | "ttml"
+                            | "sbv"
+                            | "smi"
+                            | "sami"
+                            | "txt"
+                    )
+                })
+        }),
+        _ => false,
+    }
+}
+
 pub(super) fn parse_track_list_json(raw: &str) -> Vec<Track> {
     let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw) else {
         return Vec::new();
@@ -453,14 +498,25 @@ pub(super) fn parse_track_list_json(raw: &str) -> Vec<Track> {
                 .to_string()
         };
         let bool_field = |k: &str| obj.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+        let codec = str_field("codec");
+        let external = bool_field("external");
+        let external_path = obj
+            .get("external-filename")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let is_text_codec = kind == TrackKind::Sub
+            && is_text_subtitle_codec(&codec, external, external_path.as_deref());
         tracks.push(Track {
             id,
             kind,
             title: str_field("title"),
             lang: str_field("lang"),
-            codec: str_field("codec"),
+            codec,
             selected: bool_field("selected"),
-            external: bool_field("external"),
+            external,
+            external_path,
+            is_text_codec,
         });
     }
     tracks
@@ -619,8 +675,12 @@ mod tests {
         assert_eq!(tracks.len(), 2);
         assert_eq!(tracks[0].kind, TrackKind::Audio);
         assert!(tracks[0].selected);
+        assert!(!tracks[0].is_text_codec);
+        assert!(!tracks[0].is_readable_text_subtitle());
         assert_eq!(tracks[1].kind, TrackKind::Sub);
         assert!(tracks[1].external);
+        assert!(tracks[1].is_text_codec);
+        assert!(tracks[1].is_readable_text_subtitle());
 
         let chapters =
             parse_chapter_list_json(r#"[{"title":"Intro","time":0.0},{"title":"","time":42.5}]"#);
@@ -761,5 +821,67 @@ mod tests {
         );
         assert!(!MediaStats::default().is_video_hdr());
         assert_eq!(MediaStats::default().video_color_summary_text(), None);
+    }
+
+    #[test]
+    fn subtitle_track_readability_distinguishes_text_external_and_bitmap_codecs() {
+        let tracks = parse_track_list_json(
+            r#"[
+                {"id":1,"type":"audio","codec":"aac","selected":true,"external":false},
+                {"id":2,"type":"sub","codec":"hdmv_pgs_subtitle","selected":false,"external":false},
+                {"id":3,"type":"sub","codec":"dvd_subtitle","selected":false,"external":false},
+                {"id":4,"type":"sub","codec":"dvb_subtitle","selected":false,"external":false},
+                {"id":5,"type":"sub","codec":"xsub","selected":false,"external":false},
+                {"id":6,"type":"sub","codec":"vobsub","selected":false,"external":true,"external-filename":"/subs/fake.srt"},
+                {"id":7,"type":"sub","codec":"subrip","selected":true,"external":false},
+                {"id":8,"type":"sub","codec":"webvtt","selected":false,"external":false},
+                {"id":9,"type":"sub","codec":"ASS","selected":false,"external":false},
+                {"id":10,"type":"sub","codec":"ssa","selected":false,"external":false},
+                {"id":11,"type":"sub","codec":"mov_text","selected":false,"external":false},
+                {"id":12,"type":"sub","codec":"srt","selected":false,"external":false},
+                {"id":13,"type":"sub","codec":"text","selected":false,"external":false},
+                {"id":14,"type":"sub","codec":"ttml","selected":false,"external":false},
+                {"id":15,"type":"sub","codec":"","selected":false,"external":true,"external-filename":"/movies/ep01.zh.srt"},
+                {"id":16,"type":"sub","codec":"","selected":false,"external":true,"external-filename":"http://127.0.0.1:9000/sub/ep01.vtt?token=abc"},
+                {"id":17,"type":"sub","codec":"","selected":false,"external":true,"external-filename":"C:\\movies\\ep01.ASS"},
+                {"id":18,"type":"sub","codec":"","selected":false,"external":true,"external-filename":"memory://WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi"},
+                {"id":19,"type":"sub","codec":"","selected":false,"external":true,"external-filename":"/movies/ep01.sup"},
+                {"id":20,"type":"sub","codec":"","selected":false,"external":false}
+            ]"#,
+        );
+        assert_eq!(tracks.len(), 20);
+
+        let by_id = |id: i64| tracks.iter().find(|t| t.id == id).expect("track present");
+
+        // Audio and bitmap subtitle tracks are NOT readable text subtitles.
+        for id in [1, 2, 3, 4, 5, 6, 19, 20] {
+            let t = by_id(id);
+            assert!(
+                !t.is_text_codec && !t.is_readable_text_subtitle(),
+                "track {id} ({}) must not be readable text",
+                t.codec
+            );
+        }
+
+        // Known text codecs and text external tracks ARE readable text subtitles.
+        for id in [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18] {
+            let t = by_id(id);
+            assert!(
+                t.is_text_codec && t.is_readable_text_subtitle(),
+                "track {id} ({}, {:?}) must be readable text",
+                t.codec,
+                t.external_path
+            );
+        }
+
+        assert_eq!(by_id(7).external_path, None);
+        assert_eq!(
+            by_id(15).external_path.as_deref(),
+            Some("/movies/ep01.zh.srt")
+        );
+        assert_eq!(
+            by_id(16).external_path.as_deref(),
+            Some("http://127.0.0.1:9000/sub/ep01.vtt?token=abc")
+        );
     }
 }
