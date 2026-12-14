@@ -3,9 +3,10 @@
 //! (`HostCommand::ExecuteScopedSubtitleTransfer`, `HostCommand::SubmitTranslatedSubtitle`).
 
 use crate::client::Host;
+pub use iris_api::v2::enhance::{SUBTITLE_TEMPLATE_MAX_BYTES, SUBTITLE_TEMPLATE_PLACEHOLDER};
 use iris_api::{
     Color, DecorNode,
-    v2::{CHUNK_LIMIT, ErrorCode, Generation, HostCommand, Id, enhance::SubtitleFormat},
+    v2::{ErrorCode, Generation, HostCommand, Id, MESSAGE_LIMIT, enhance::SubtitleFormat},
 };
 use serde::Serialize;
 
@@ -166,6 +167,17 @@ impl ScopedSubtitleTransferBuilder {
         }
     }
 
+    /// Constructs a `HostMediated` transfer builder directly from
+    /// `HostEvent::SubtitleTranslateRequest { request_id, source_blob, .. }`.
+    ///
+    /// In `HostMediated` mode, subtitle plaintext never enters Wasm memory: `source_blob` is an
+    /// opaque transfer reference ID (do **not** call `host.take_blob(source_blob)`). It is echoed
+    /// back as `transfer_id`, while the payload template (`<= MESSAGE_LIMIT`, 64 KiB) carries
+    /// [`SUBTITLE_TEMPLATE_PLACEHOLDER`] (`"{{subtitle}}"`) for host-side substitution.
+    pub fn host_mediated(request_id: Id, source_blob: Id, endpoint: impl Into<String>) -> Self {
+        Self::new(request_id, source_blob, endpoint)
+    }
+
     pub fn content_type(mut self, content_type: impl Into<String>) -> Self {
         self.content_type = Some(content_type.into());
         self
@@ -176,12 +188,16 @@ impl ScopedSubtitleTransferBuilder {
         self
     }
 
-    /// Allocates a host blob containing `payload` and returns `ExecuteScopedSubtitleTransfer`.
+    /// Allocates a host blob containing the UTF-8 request template (`<= MESSAGE_LIMIT`, 64 KiB)
+    /// and returns `ExecuteScopedSubtitleTransfer`.
     pub fn into_command(
         self,
         host: &mut impl Host,
         payload: &[u8],
     ) -> Result<HostCommand, ErrorCode> {
+        if payload.len() > MESSAGE_LIMIT {
+            return Err(ErrorCode::QuotaExceeded);
+        }
         let payload_blob = host.blob(payload)?;
         Ok(HostCommand::ExecuteScopedSubtitleTransfer {
             request_id: self.request_id,
@@ -193,15 +209,15 @@ impl ScopedSubtitleTransferBuilder {
         })
     }
 
-    /// Encodes `body` as bounded JSON (`<= CHUNK_LIMIT`), sets `"application/json"` if no
-    /// `content_type` was specified, allocates a host blob, and returns
+    /// Encodes `body` as bounded JSON (`<= MESSAGE_LIMIT`, 64 KiB), sets `"application/json"` if
+    /// no `content_type` was specified, allocates a host blob, and returns
     /// `HostCommand::ExecuteScopedSubtitleTransfer`.
     pub fn into_json_command<T: Serialize>(
         mut self,
         host: &mut impl Host,
         body: &T,
     ) -> Result<HostCommand, ErrorCode> {
-        let encoded = crate::json::encode(body, CHUNK_LIMIT)?;
+        let encoded = crate::json::encode(body, MESSAGE_LIMIT)?;
         if self.content_type.is_none() {
             self.content_type = Some("application/json".into());
         }
@@ -209,7 +225,8 @@ impl ScopedSubtitleTransferBuilder {
     }
 }
 
-/// Allocates a payload blob and constructs [`HostCommand::ExecuteScopedSubtitleTransfer`].
+/// Allocates a bounded payload template blob (`<= MESSAGE_LIMIT`, 64 KiB) and constructs
+/// [`HostCommand::ExecuteScopedSubtitleTransfer`].
 #[allow(clippy::too_many_arguments)]
 pub fn execute_scoped_subtitle_transfer(
     host: &mut impl Host,
@@ -220,6 +237,9 @@ pub fn execute_scoped_subtitle_transfer(
     headers: Vec<(String, String)>,
     payload: &[u8],
 ) -> Result<HostCommand, ErrorCode> {
+    if payload.len() > MESSAGE_LIMIT {
+        return Err(ErrorCode::QuotaExceeded);
+    }
     let payload_blob = host.blob(payload)?;
     Ok(HostCommand::ExecuteScopedSubtitleTransfer {
         request_id,
@@ -258,17 +278,20 @@ pub fn submit_translated_subtitle(
 #[cfg(test)]
 mod tests {
     use super::{
-        DecorRegionBuilder, ScopedSubtitleTransferBuilder, clear_workbench_region,
-        submit_translated_subtitle,
+        DecorRegionBuilder, SUBTITLE_TEMPLATE_PLACEHOLDER, ScopedSubtitleTransferBuilder,
+        clear_workbench_region, submit_translated_subtitle,
     };
     use crate::client::Host;
     use crate::testing::{
         MockHost, subtitle_transfer_completed_ok, subtitle_translate_request,
-        workbench_region_request,
+        subtitle_translate_request_host_mediated, workbench_region_request,
     };
     use iris_api::{
         Color,
-        v2::{Generation, HostCommand, HostEvent, Id, enhance::SubtitleFormat},
+        v2::{
+            ErrorCode, Generation, HostCommand, HostEvent, Id, MESSAGE_LIMIT,
+            enhance::SubtitleFormat,
+        },
         validate_decor_nodes,
     };
     use serde_json::json;
@@ -381,5 +404,76 @@ mod tests {
                 .contains("你好")
         );
         assert!(host.blobs.is_empty(), "all blobs must be consumed/detached");
+    }
+
+    #[test]
+    fn host_mediated_transfer_uses_opaque_ref_placeholder_and_64k_template_cap() {
+        let generation = Generation {
+            media: Id(9),
+            seek: Id(1),
+            context: Id(1),
+        };
+        let mut host = MockHost::default();
+        let req_ev = subtitle_translate_request_host_mediated(
+            &mut host,
+            Id(42),
+            Id(9),
+            generation,
+            1,
+            Some("en".into()),
+            "zh-Hans",
+            SubtitleFormat::WebVtt,
+        );
+        let source_blob = match req_ev {
+            HostEvent::SubtitleTranslateRequest { source_blob, .. } => source_blob,
+            other => panic!("unexpected event: {other:?}"),
+        };
+        // HostMediated never exposes source plaintext as a guest-readable blob.
+        assert!(!host.blobs.contains_key(&source_blob));
+
+        // Build the scoped transfer WITHOUT calling take_blob(source_blob).
+        let transfer_cmd = ScopedSubtitleTransferBuilder::host_mediated(
+            Id(42),
+            source_blob,
+            "https://translate.example.com/v1/subtitles",
+        )
+        .header("Accept", "text/vtt")
+        .into_json_command(
+            &mut host,
+            &json!({"target": "zh-Hans", "text": SUBTITLE_TEMPLATE_PLACEHOLDER}),
+        )
+        .unwrap();
+        assert!(!host.taken_blobs.contains(&source_blob));
+        match &transfer_cmd {
+            HostCommand::ExecuteScopedSubtitleTransfer {
+                request_id,
+                transfer_id,
+                content_type,
+                ..
+            } => {
+                assert_eq!(*request_id, Id(42));
+                assert_eq!(*transfer_id, source_blob);
+                assert_eq!(content_type.as_deref(), Some("application/json"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let blobs = host.detach_command_blobs(&[transfer_cmd]).unwrap();
+        assert_eq!(blobs.len(), 1);
+        let template_json: serde_json::Value = serde_json::from_slice(&blobs[0].1).unwrap();
+        assert_eq!(template_json["text"], "{{subtitle}}");
+
+        // Attempting to read the opaque transfer ref fails with StaleHandle, matching host.
+        assert_eq!(host.take_blob(source_blob), Err(ErrorCode::StaleHandle));
+
+        // Templates exceeding MESSAGE_LIMIT (64 KiB) are rejected up front.
+        let oversized = "x".repeat(MESSAGE_LIMIT + 1);
+        let err = ScopedSubtitleTransferBuilder::host_mediated(
+            Id(42),
+            source_blob,
+            "https://translate.example.com/v1/subtitles",
+        )
+        .into_json_command(&mut host, &json!({"text": oversized}))
+        .unwrap_err();
+        assert_eq!(err, ErrorCode::QuotaExceeded);
     }
 }

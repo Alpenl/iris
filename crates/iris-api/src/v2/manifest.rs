@@ -3,10 +3,14 @@ use super::source::SourceDescriptor;
 use crate::i18n::PluginLocalesSpec;
 use crate::manifest::{
     has_disallowed_single_line_char, has_disallowed_text_char, is_safe_asset_path,
+    validate_single_line, validate_text,
 };
+use crate::preset::validate_preset_spec;
+use crate::workbench::validate_theme_spec;
 use crate::workbench_view::WorkbenchSpec;
 use crate::{CommandSpec, PresetSpec, SourceProviderSpec, UiThemeSpec};
 use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -333,6 +337,250 @@ impl Manifest {
         }
         Ok(())
     }
+
+    /// Full canonical manifest validation matching both [`Self::validate`] and the host
+    /// loader's semantic checks (single-line/text control & bidi guards, author/description
+    /// bounds, `theme`, `preset`, `network`, and `url_patterns`).
+    pub fn validate_extended(&self) -> Result<(), &'static str> {
+        self.validate()?;
+        validate_single_line(&self.name, 256).map_err(|_| "invalid plugin name")?;
+        validate_single_line(&self.version, 64).map_err(|_| "invalid plugin version")?;
+        validate_text(&self.author, 256).map_err(|_| "invalid plugin author")?;
+        validate_text(&self.description, 2048).map_err(|_| "invalid plugin description")?;
+        for cmd in &self.commands {
+            validate_single_line(&cmd.title, 256).map_err(|_| "invalid command title")?;
+            if let Some(sub) = &cmd.subtitle {
+                validate_single_line(sub, 512).map_err(|_| "invalid command subtitle")?;
+            }
+            if let Some(hint) = &cmd.shortcut_hint {
+                validate_single_line(hint, 64).map_err(|_| "invalid command shortcut_hint")?;
+            }
+        }
+        if let Some(provider) = &self.source_provider {
+            validate_single_line(&provider.label, 256)
+                .map_err(|_| "invalid source provider label")?;
+            if let Some(short_name) = &provider.short_name {
+                validate_single_line(short_name, 64)
+                    .map_err(|_| "invalid source provider short_name")?;
+                if short_name.trim().is_empty() {
+                    return Err("invalid source provider short_name");
+                }
+            }
+        }
+        if let Some(theme) = &self.theme {
+            validate_theme_spec(theme)?;
+        }
+        if let Some(preset) = &self.preset {
+            validate_preset_spec(preset)?;
+        }
+        validate_network_declaration(&self.network)?;
+        for pattern in &self.url_patterns {
+            validate_url_pattern(pattern)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostKind {
+    Ip,
+    Domain,
+}
+
+fn is_whatwg_numeric_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if label.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if label.len() >= 2 && (label.starts_with("0x") || label.starts_with("0X")) {
+        return label[2..].bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
+fn validate_network_host(raw: &str) -> Result<HostKind, &'static str> {
+    let trimmed = raw.trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err("invalid network host");
+    }
+    if trimmed.parse::<IpAddr>().is_ok() {
+        return Ok(HostKind::Ip);
+    }
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if inner.parse::<Ipv6Addr>().is_ok() {
+            return Ok(HostKind::Ip);
+        }
+        return Err("invalid network IPv6 host");
+    }
+    let mut last_label = "";
+    for label in trimmed.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        {
+            return Err("invalid network host");
+        }
+        last_label = label;
+    }
+    if is_whatwg_numeric_label(last_label) {
+        return Err("invalid network host");
+    }
+    Ok(HostKind::Domain)
+}
+
+fn validate_host_rule(rule: &HostRule, tcp: bool) -> Result<(), &'static str> {
+    let wildcard = rule.host.starts_with("*.");
+    let base = rule.host.strip_prefix("*.").unwrap_or(&rule.host);
+    let kind = validate_network_host(base)?;
+    if wildcard && (tcp || kind == HostKind::Ip) {
+        return Err("invalid network wildcard host");
+    }
+    if rule.ports.is_empty() || rule.ports.len() > 32 || rule.ports.contains(&0) {
+        return Err("invalid network rule ports");
+    }
+    if rule.schemes.is_empty()
+        || rule.schemes.len() > 4
+        || rule.schemes.iter().any(|s| {
+            if tcp {
+                !matches!(s.as_str(), "tcp" | "tls")
+            } else {
+                !matches!(s.as_str(), "http" | "https" | "ws" | "wss")
+            }
+        })
+    {
+        return Err("invalid network rule schemes");
+    }
+    Ok(())
+}
+
+/// Validates a [`NetworkDeclaration`] matching host `url_resolver::validate_declaration`.
+pub fn validate_network_declaration(value: &NetworkDeclaration) -> Result<(), &'static str> {
+    if value.net_hosts.len() > 128
+        || value.tcp_targets.len() > 32
+        || value.public_ports.len() > 32
+        || value.public_ports.contains(&0)
+    {
+        return Err("invalid network declaration");
+    }
+    for rule in &value.net_hosts {
+        validate_host_rule(rule, false)?;
+    }
+    for rule in &value.tcp_targets {
+        validate_host_rule(rule, true)?;
+    }
+    Ok(())
+}
+
+fn validate_optional_url_port(port_str: &str) -> Result<(), &'static str> {
+    if port_str.is_empty() {
+        return Ok(());
+    }
+    if !port_str.bytes().all(|b| b.is_ascii_digit()) || port_str.parse::<u16>().is_err() {
+        return Err("invalid url_pattern port");
+    }
+    Ok(())
+}
+
+/// Validates a single manifest `url_patterns` entry matching host `url_resolver::valid_pattern`.
+pub fn validate_url_pattern(pattern: &str) -> Result<(), &'static str> {
+    if pattern.len() > 2048 {
+        return Err("url_pattern exceeds 2048 bytes");
+    }
+    let Some((scheme, rest)) = pattern.split_once("://") else {
+        return Err("invalid url_pattern scheme");
+    };
+    if !matches!(scheme, "http" | "https" | "*") {
+        return Err("invalid url_pattern scheme");
+    }
+    let Some((authority, raw_path)) = rest.split_once('/') else {
+        return Err("url_pattern must include a path starting with `/`");
+    };
+    let (suffix, authority) = authority
+        .strip_prefix("*.")
+        .map_or((false, authority), |a| (true, a));
+    let wildcard = authority == "*";
+    if (suffix && wildcard) || raw_path.contains(['?', '#']) {
+        return Err("invalid url_pattern wildcard or query/fragment");
+    }
+    let bare_path = raw_path.strip_suffix('*').unwrap_or(raw_path);
+    if bare_path.contains('*')
+        || authority.contains(['@', '\\', '?', '#'])
+        || authority.chars().any(char::is_control)
+    {
+        return Err("invalid url_pattern authority or path wildcard");
+    }
+    if wildcard {
+        return Ok(());
+    }
+    if authority.is_empty() {
+        return Err("url_pattern missing host");
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err("invalid url_pattern IPv6 host");
+        };
+        if ipv6.parse::<Ipv6Addr>().is_err() {
+            return Err("invalid url_pattern IPv6 host");
+        }
+        if !tail.is_empty() {
+            let Some(port_str) = tail.strip_prefix(':') else {
+                return Err("invalid url_pattern port");
+            };
+            validate_optional_url_port(port_str)?;
+        }
+        if suffix {
+            return Err("url_pattern suffix wildcard cannot target an IP address");
+        }
+        return Ok(());
+    }
+    if authority.contains(['[', ']']) {
+        return Err("invalid url_pattern host");
+    }
+    let host_part = match authority.rsplit_once(':') {
+        Some((h, port_str)) => {
+            if h.contains(':') {
+                return Err("invalid url_pattern IPv6 host");
+            }
+            validate_optional_url_port(port_str)?;
+            h
+        }
+        None => authority,
+    };
+    let trimmed = host_part.trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err("invalid url_pattern host");
+    }
+    if trimmed.parse::<Ipv4Addr>().is_ok() {
+        if suffix {
+            return Err("url_pattern suffix wildcard cannot target an IP address");
+        }
+        return Ok(());
+    }
+    let mut last_label = "";
+    for label in trimmed.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err("invalid url_pattern host");
+        }
+        last_label = label;
+    }
+    if is_whatwg_numeric_label(last_label) {
+        return Err("invalid url_pattern host");
+    }
+    if suffix && !trimmed.contains('.') {
+        return Err("url_pattern suffix wildcard requires a multi-label domain");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -654,5 +902,196 @@ mod tests {
         rule_manifest.auto_rules[0].controls.pop();
         rule_manifest.permissions.clear();
         assert!(rule_manifest.validate().is_err());
+    }
+
+    #[test]
+    fn extended_validation_matches_host_theme_preset_network_url_pattern_and_text_rules() {
+        use super::{
+            HostRule, NetworkDeclaration, validate_network_declaration, validate_url_pattern,
+        };
+        use crate::{
+            PresetLayoutSpec, PresetPlaybackSpec, PresetSpec, PresetThemeSpec, UiShellSpec,
+            UiThemeSpec, validate_preset_spec, validate_theme_spec,
+        };
+
+        let mut m = sample_manifest();
+        assert!(m.validate_extended().is_ok());
+
+        // Bidi / control characters and length limits in author / description / name / version.
+        m.author = "Evil\u{202E}Author".into();
+        assert!(m.validate_extended().is_err());
+        m.author = "a".repeat(257);
+        assert!(m.validate_extended().is_err());
+        m.author = "Good Author".into();
+
+        m.description = "d".repeat(2049);
+        assert!(m.validate_extended().is_err());
+        m.description = "Line 1\nLine 2\tOK".into();
+        assert!(m.validate_extended().is_ok());
+        m.description = "CR\rDisallowed".into();
+        assert!(m.validate_extended().is_err());
+        m.description = "Clean description".into();
+
+        m.name = "Bad\u{007F}Name".into();
+        assert!(m.validate_extended().is_err());
+        m.name = "Demo".into();
+
+        // Theme validation: bad hex color, out-of-range metric, unsafe inline SVG, >128 icons.
+        let mut theme = UiThemeSpec {
+            accent: Some("#112233".into()),
+            corner_radius: Some(10.0),
+            shell: Some(UiShellSpec {
+                hide_dividers: Some(true),
+                floating_dock_max_width: Some(800.0),
+                dock_margin: Some(12.0),
+            }),
+            ..Default::default()
+        };
+        assert!(validate_theme_spec(&theme).is_ok());
+        theme.accent = Some("not-a-color".into());
+        assert!(validate_theme_spec(&theme).is_err());
+        theme.accent = Some("#112233".into());
+        theme.corner_radius = Some(600.0);
+        assert!(validate_theme_spec(&theme).is_err());
+        theme.corner_radius = Some(10.0);
+        theme.icons.insert(
+            "bad".into(),
+            r#"<svg width="2048" height="2048"><path d="M0 0"/></svg>"#.into(),
+        );
+        assert!(validate_theme_spec(&theme).is_err());
+        theme.icons.clear();
+        for i in 0..129 {
+            theme.icons.insert(
+                format!("icon_{i}"),
+                r#"<svg viewBox="0 0 24 24"><path d="M0 0"/></svg>"#.into(),
+            );
+        }
+        assert!(validate_theme_spec(&theme).is_err());
+
+        // Preset validation: speed, sub_pos, directory_width, window_size, builtin theme.
+        let mut preset = PresetSpec {
+            name: "Cinema".into(),
+            description: Some("Dark layout".into()),
+            icon: None,
+            layout: Some(PresetLayoutSpec {
+                theme: Some(PresetThemeSpec::Builtin("oled".into())),
+                directory_width: Some(280.0),
+                window_size: Some([1280.0, 720.0]),
+                ..Default::default()
+            }),
+            playback: Some(PresetPlaybackSpec {
+                speed: Some(1.25),
+                sub_pos: Some(90),
+                sub_back_opacity: Some(50),
+                ..Default::default()
+            }),
+            open_source_id: None,
+        };
+        assert!(validate_preset_spec(&preset).is_ok());
+        preset.playback.as_mut().unwrap().speed = Some(100.0);
+        assert!(validate_preset_spec(&preset).is_err());
+        preset.playback.as_mut().unwrap().speed = Some(1.0);
+        preset.playback.as_mut().unwrap().sub_pos = Some(200);
+        assert!(validate_preset_spec(&preset).is_err());
+        preset.playback.as_mut().unwrap().sub_pos = Some(100);
+        preset.layout.as_mut().unwrap().theme = Some(PresetThemeSpec::Builtin("unknown".into()));
+        assert!(validate_preset_spec(&preset).is_err());
+
+        // Network declaration: port 0, invalid scheme, TCP wildcard, wildcard IP.
+        let valid_net = NetworkDeclaration {
+            net_public: false,
+            net_hosts: vec![HostRule {
+                host: "*.example.com".into(),
+                schemes: vec!["https".into()],
+                ports: vec![443],
+            }],
+            public_ports: vec![443],
+            tcp_targets: vec![HostRule {
+                host: "db.example.com".into(),
+                schemes: vec!["tls".into()],
+                ports: vec![5432],
+            }],
+        };
+        assert!(validate_network_declaration(&valid_net).is_ok());
+        for bad_net in [
+            NetworkDeclaration {
+                public_ports: vec![0],
+                ..Default::default()
+            },
+            NetworkDeclaration {
+                net_hosts: vec![HostRule {
+                    host: "example.com".into(),
+                    schemes: vec!["https".into()],
+                    ports: vec![0],
+                }],
+                ..Default::default()
+            },
+            NetworkDeclaration {
+                net_hosts: vec![HostRule {
+                    host: "example.com".into(),
+                    schemes: vec!["ftp".into()],
+                    ports: vec![21],
+                }],
+                ..Default::default()
+            },
+            NetworkDeclaration {
+                net_hosts: vec![HostRule {
+                    host: "*.127.0.0.1".into(),
+                    schemes: vec!["https".into()],
+                    ports: vec![443],
+                }],
+                ..Default::default()
+            },
+            NetworkDeclaration {
+                tcp_targets: vec![HostRule {
+                    host: "*.example.com".into(),
+                    schemes: vec!["tls".into()],
+                    ports: vec![443],
+                }],
+                ..Default::default()
+            },
+            NetworkDeclaration {
+                tcp_targets: vec![HostRule {
+                    host: "example.com".into(),
+                    schemes: vec!["https".into()],
+                    ports: vec![443],
+                }],
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                validate_network_declaration(&bad_net).is_err(),
+                "expected rejection for {bad_net:?}"
+            );
+        }
+
+        // URL patterns matching host `url_resolver::valid_pattern`.
+        for ok in [
+            "https://*.example.com/watch*",
+            "*://example.com:8443/*",
+            "https://*/*",
+            "https://[::1]:8443/stream/*",
+            "http://127.0.0.1:8080/",
+        ] {
+            assert!(validate_url_pattern(ok).is_ok(), "expected ok: {ok}");
+        }
+        for bad in [
+            "ftp://example.com/*",
+            "https://example.com",
+            "https://*.com/*",
+            "https://*.127.0.0.1/*",
+            "https://*.[::1]/*",
+            "https://*.*/*",
+            "https://example.com/*?token=*",
+            "https://example.com/a#frag",
+            "https://example.com/a*b",
+            "https://user:pass@example.com/*",
+            "https://example.com:99999/*",
+            "https://example.com:+80/*",
+            "https://bad host/*",
+            "https:///path",
+        ] {
+            assert!(validate_url_pattern(bad).is_err(), "expected err: {bad}");
+        }
     }
 }

@@ -17,20 +17,21 @@ use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use iris_plugin_sdk::api::{
-    ApiCompatibility, DerivedWorkbenchScope, LocaleCatalog, PLUGIN_API_VERSION,
-    WorkbenchDiagnostic, WorkbenchValidationContext, WorkbenchViewDoc, check_api_compatibility,
-    is_safe_asset_path, v2::Manifest, validate_workbench_view,
+    ApiCompatibility, DerivedWorkbenchScope, ENTRY_LIMIT, EXPANDED_LIMIT, LOCALE_JSON_LIMIT,
+    LocaleCatalog, PLUGIN_API_VERSION, VIEW_JSON_LIMIT, WASM_LIMIT, WorkbenchDiagnostic,
+    WorkbenchValidationContext, WorkbenchViewDoc, check_api_compatibility, is_reserved_official_id,
+    is_safe_asset_path, v2::Manifest, validate_package_path, validate_safe_svg,
+    validate_workbench_view,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 const MANIFEST_LIMIT: usize = iris_plugin_sdk::api::v2::MESSAGE_LIMIT;
-const VIEW_LIMIT: usize = 256 * 1024;
-const LOCALE_LIMIT: usize = 256 * 1024;
-const SVG_LIMIT: usize = 16 * 1024;
-const WASM_LIMIT: u64 = 16 * 1024 * 1024;
+const VIEW_LIMIT: usize = VIEW_JSON_LIMIT;
+const LOCALE_LIMIT: usize = LOCALE_JSON_LIMIT;
+const WASM_MAX_BYTES: u64 = WASM_LIMIT as u64;
+const EXPANDED_MAX_BYTES: u64 = EXPANDED_LIMIT as u64;
 const WASM_HEADER: &[u8; 8] = b"\0asm\x01\0\0\0";
-const MAX_ASSET_ENTRIES: usize = 1024;
 const MAX_ASSET_DEPTH: usize = 16;
 
 #[derive(Serialize)]
@@ -186,39 +187,67 @@ fn report_decode_error(report: &mut Report, file: &str, err: DecodeError) {
     }
 }
 
+enum ReadFileError {
+    TooLarge(String),
+    Other(String),
+}
+
 /// Reads `rel` inside `root`, refusing symlinked components, non-regular files, and oversize files.
-fn read_package_file(root: &Path, rel: &str, limit: u64) -> Result<Vec<u8>, String> {
+fn read_package_file(root: &Path, rel: &str, limit: u64) -> Result<Vec<u8>, ReadFileError> {
     let rel_path = Path::new(rel);
     if rel_path.is_absolute()
         || rel_path
             .components()
             .any(|c| !matches!(c, Component::Normal(_)))
     {
-        return Err(format!("`{rel}` is not a safe relative package path"));
+        return Err(ReadFileError::Other(format!(
+            "`{rel}` is not a safe relative package path"
+        )));
     }
     let mut current = root.to_path_buf();
     for component in rel_path.components() {
         current.push(component);
         let meta = std::fs::symlink_metadata(&current)
-            .map_err(|_| format!("`{rel}` does not exist in the package"))?;
+            .map_err(|_| ReadFileError::Other(format!("`{rel}` does not exist in the package")))?;
         if meta.file_type().is_symlink() {
-            return Err(format!("`{rel}` traverses a symlink"));
+            return Err(ReadFileError::Other(format!("`{rel}` traverses a symlink")));
         }
     }
-    let meta = std::fs::symlink_metadata(&current).map_err(|e| e.to_string())?;
+    let meta =
+        std::fs::symlink_metadata(&current).map_err(|e| ReadFileError::Other(e.to_string()))?;
     if !meta.is_file() {
-        return Err(format!("`{rel}` is not a regular file"));
+        return Err(ReadFileError::Other(format!(
+            "`{rel}` is not a regular file"
+        )));
     }
     if meta.len() > limit {
-        return Err(format!("`{rel}` exceeds {limit} bytes"));
+        return Err(ReadFileError::TooLarge(format!(
+            "`{rel}` exceeds {limit} bytes"
+        )));
     }
-    std::fs::read(&current).map_err(|e| format!("cannot read `{rel}`: {e}"))
+    std::fs::read(&current).map_err(|e| ReadFileError::Other(format!("cannot read `{rel}`: {e}")))
 }
 
-fn collect_assets(root: &Path, report: &mut Report) -> BTreeSet<String> {
-    fn walk(dir: &Path, rel: &str, depth: usize, out: &mut BTreeSet<String>, report: &mut Report) {
+struct AssetWalkState<'a> {
+    seen_lower: &'a mut BTreeSet<String>,
+    entry_count: &'a mut usize,
+    total_bytes: &'a mut u64,
+    reported_entry_limit: bool,
+    reported_expanded_limit: bool,
+    out: BTreeSet<String>,
+    report: &'a mut Report,
+}
+
+fn collect_assets(
+    root: &Path,
+    seen_lower: &mut BTreeSet<String>,
+    entry_count: &mut usize,
+    total_bytes: &mut u64,
+    report: &mut Report,
+) -> BTreeSet<String> {
+    fn walk(dir: &Path, rel: &str, depth: usize, state: &mut AssetWalkState<'_>) {
         if depth > MAX_ASSET_DEPTH {
-            report.push(
+            state.report.push(
                 rel,
                 None,
                 "",
@@ -229,19 +258,83 @@ fn collect_assets(root: &Path, report: &mut Report) -> BTreeSet<String> {
             return;
         }
         let Ok(entries) = std::fs::read_dir(dir) else {
-            report.push(rel, None, "", "asset_io", "cannot list directory", "");
+            state.report.push(
+                rel,
+                None,
+                "",
+                "asset_io",
+                "cannot list directory",
+                "ensure the assets directory is readable",
+            );
             return;
         };
         let mut names: Vec<_> = entries.filter_map(Result::ok).collect();
         names.sort_by_key(|e| e.file_name());
         for entry in names {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let child_rel = format!("{rel}/{name}");
-            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            *state.entry_count = state.entry_count.saturating_add(1);
+            if *state.entry_count > ENTRY_LIMIT {
+                if !state.reported_entry_limit {
+                    state.reported_entry_limit = true;
+                    state.report.push(
+                        rel,
+                        None,
+                        "",
+                        "entry_limit",
+                        format!("package exceeds ENTRY_LIMIT ({ENTRY_LIMIT}) entries"),
+                        "reduce the number of packaged files and directories",
+                    );
+                }
+                return;
+            }
+            let raw_name = entry.file_name();
+            let Some(name) = raw_name.to_str() else {
+                state.report.push(
+                    rel,
+                    None,
+                    "",
+                    "invalid_asset_path",
+                    "asset entry name is not valid UTF-8",
+                    "use ASCII path segments matching [A-Za-z0-9._-]",
+                );
                 continue;
             };
+            let child_rel = format!("{rel}/{name}");
+            if let Err(reason) = validate_package_path(&child_rel) {
+                state.report.push(
+                    &child_rel,
+                    None,
+                    "",
+                    "invalid_asset_path",
+                    format!("`{child_rel}` is not a valid package path: {reason}"),
+                    "use ASCII path segments matching [A-Za-z0-9._-], <= 240 chars, no trailing dots, and no Windows reserved names",
+                );
+            }
+            if !state.seen_lower.insert(child_rel.to_ascii_lowercase()) {
+                state.report.push(
+                    &child_rel,
+                    None,
+                    "",
+                    "duplicate_asset_path",
+                    format!("case-insensitive duplicate package entry `{child_rel}`"),
+                    "give every asset file and directory a case-insensitively unique path",
+                );
+            }
+            let meta = match std::fs::symlink_metadata(entry.path()) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    state.report.push(
+                        &child_rel,
+                        None,
+                        "",
+                        "asset_io",
+                        format!("cannot inspect `{child_rel}`: {err}"),
+                        "ensure every entry in assets/ is a readable regular file or directory",
+                    );
+                    continue;
+                }
+            };
             if meta.file_type().is_symlink() {
-                report.push(
+                state.report.push(
                     &child_rel,
                     None,
                     "",
@@ -250,27 +343,72 @@ fn collect_assets(root: &Path, report: &mut Report) -> BTreeSet<String> {
                     "replace the symlink with a regular file",
                 );
             } else if meta.is_dir() {
-                walk(&entry.path(), &child_rel, depth + 1, out, report);
+                walk(&entry.path(), &child_rel, depth + 1, state);
             } else if meta.is_file() {
-                if out.len() >= MAX_ASSET_ENTRIES {
-                    report.push(
+                *state.total_bytes = state.total_bytes.saturating_add(meta.len());
+                if *state.total_bytes > EXPANDED_MAX_BYTES && !state.reported_expanded_limit {
+                    state.reported_expanded_limit = true;
+                    state.report.push(
                         &child_rel,
                         None,
                         "",
-                        "asset_count",
-                        format!("more than {MAX_ASSET_ENTRIES} asset files"),
-                        "remove unused assets",
+                        "package_too_large",
+                        format!("expanded package size exceeds {EXPANDED_LIMIT} bytes (64 MiB)"),
+                        "shrink or remove large assets so total package size stays within 64 MiB",
                     );
-                    return;
                 }
-                out.insert(child_rel);
+                state.out.insert(child_rel);
+            } else {
+                state.report.push(
+                    &child_rel,
+                    None,
+                    "",
+                    "asset_non_regular",
+                    format!("non-regular filesystem object `{child_rel}` is rejected in packages"),
+                    "remove FIFOs, sockets, and device nodes from assets/",
+                );
             }
         }
     }
-    let mut out = BTreeSet::new();
+
+    // Reject case-colliding root package entries on case-sensitive filesystems
+    // (e.g. `Plugin.json`, `PLUGIN.WASM`, `ASSETS`).
+    if let Ok(entries) = std::fs::read_dir(root) {
+        let mut root_names: Vec<_> = entries.filter_map(Result::ok).collect();
+        root_names.sort_by_key(|e| e.file_name());
+        for entry in root_names {
+            if let Some(name) = entry.file_name().to_str() {
+                let lower = name.to_ascii_lowercase();
+                if matches!(lower.as_str(), "plugin.json" | "plugin.wasm" | "assets")
+                    && name != lower
+                {
+                    report.push(
+                        name,
+                        None,
+                        "",
+                        "duplicate_asset_path",
+                        format!(
+                            "package entry `{name}` collides case-insensitively with `{lower}`"
+                        ),
+                        "use exact lowercase names (`plugin.json`, `plugin.wasm`, `assets`)",
+                    );
+                }
+            }
+        }
+    }
+
+    let mut state = AssetWalkState {
+        seen_lower,
+        entry_count,
+        total_bytes,
+        reported_entry_limit: false,
+        reported_expanded_limit: false,
+        out: BTreeSet::new(),
+        report,
+    };
     let assets = root.join("assets");
     match std::fs::symlink_metadata(&assets) {
-        Ok(meta) if meta.file_type().is_symlink() => report.push(
+        Ok(meta) if meta.file_type().is_symlink() => state.report.push(
             "assets",
             None,
             "",
@@ -278,161 +416,43 @@ fn collect_assets(root: &Path, report: &mut Report) -> BTreeSet<String> {
             "assets/ must not be a symlink",
             "use a real directory",
         ),
-        Ok(meta) if meta.is_dir() => walk(&assets, "assets", 1, &mut out, report),
-        Ok(_) => report.push(
+        Ok(meta) if meta.is_dir() => {
+            *state.entry_count = state.entry_count.saturating_add(1);
+            if *state.entry_count > ENTRY_LIMIT {
+                state.reported_entry_limit = true;
+                state.report.push(
+                    "assets",
+                    None,
+                    "",
+                    "entry_limit",
+                    format!("package exceeds ENTRY_LIMIT ({ENTRY_LIMIT}) entries"),
+                    "reduce the number of packaged files and directories",
+                );
+                return state.out;
+            }
+            if !state.seen_lower.insert("assets".to_owned()) {
+                state.report.push(
+                    "assets",
+                    None,
+                    "",
+                    "duplicate_asset_path",
+                    "case-insensitive duplicate package entry `assets`",
+                    "ensure only one `assets` directory exists",
+                );
+            }
+            walk(&assets, "assets", 1, &mut state);
+        }
+        Ok(_) => state.report.push(
             "assets",
             None,
             "",
-            "asset_io",
+            "asset_non_regular",
             "assets must be a directory",
-            "",
+            "replace `assets` with a directory or remove it",
         ),
         Err(_) => {}
     }
-    out
-}
-
-const ALLOWED_SVG_TAGS: &[&str] = &[
-    "svg", "g", "path", "circle", "ellipse", "rect", "line", "polyline", "polygon",
-];
-
-fn is_forbidden_svg_attr(attr: &str) -> bool {
-    let lower = attr.to_ascii_lowercase();
-    lower.starts_with("on")
-        || lower.ends_with(":href")
-        || matches!(
-            lower.as_str(),
-            "href" | "style" | "filter" | "clip-path" | "mask" | "src"
-        )
-}
-
-/// Basic static-vector SVG safety subset (mirrors the host whitelist): whitelisted tags only,
-/// no scripts/styles/entities/external references/event handlers, bounded intrinsic size.
-fn check_safe_svg(bytes: &[u8]) -> Result<(), String> {
-    if bytes.len() > SVG_LIMIT {
-        return Err(format!("SVG exceeds {SVG_LIMIT} bytes"));
-    }
-    let text = std::str::from_utf8(bytes).map_err(|_| "SVG is not UTF-8".to_owned())?;
-    let svg = text.trim();
-    if svg
-        .chars()
-        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
-    {
-        return Err("SVG contains control characters".into());
-    }
-    if !svg.starts_with("<svg") || !svg.ends_with("</svg>") {
-        return Err("document must be a single root <svg> element".into());
-    }
-    let lower = svg.to_ascii_lowercase();
-    for token in [
-        "<!",
-        "<?",
-        "&#",
-        "javascript:",
-        "vbscript:",
-        "data:",
-        "url(",
-        "@import",
-        "xlink:href",
-        "xmlns:xlink",
-    ] {
-        if lower.contains(token) {
-            return Err(format!("forbidden SVG token `{token}`"));
-        }
-    }
-    let mut rest = svg;
-    let mut tags = 0usize;
-    let mut root_dims = None;
-    while let Some(open) = rest.find('<') {
-        let close = rest[open..]
-            .find('>')
-            .ok_or_else(|| "unterminated SVG tag".to_owned())?
-            + open;
-        let inner = rest[open + 1..close].trim();
-        rest = &rest[close + 1..];
-        let body = inner.trim_start_matches('/').trim_end_matches('/').trim();
-        let name_end = body
-            .find(|c: char| c.is_ascii_whitespace())
-            .unwrap_or(body.len());
-        let name = &body[..name_end];
-        if !ALLOWED_SVG_TAGS.contains(&name) {
-            return Err(format!("SVG element <{name}> is not allowed"));
-        }
-        tags += 1;
-        if tags > 128 {
-            return Err("SVG has more than 128 elements".into());
-        }
-        if inner.starts_with('/') {
-            continue;
-        }
-        let attrs = parse_svg_attrs(&body[name_end..])?;
-        if let Some((bad, _)) = attrs.iter().find(|(k, _)| is_forbidden_svg_attr(k)) {
-            return Err(format!("SVG attribute `{bad}` is not allowed"));
-        }
-        if tags == 1 {
-            let get = |key: &str| attrs.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
-            root_dims = Some((get("viewBox"), get("width"), get("height")));
-        }
-    }
-    match root_dims {
-        Some((Some(viewbox), _, _)) => {
-            let nums: Vec<f64> = viewbox
-                .split(|c: char| c.is_ascii_whitespace() || c == ',')
-                .filter(|s| !s.is_empty())
-                .map(str::parse)
-                .collect::<Result<_, _>>()
-                .map_err(|_| "invalid SVG viewBox".to_owned())?;
-            if nums.len() != 4
-                || !(1.0..=1024.0).contains(&nums[2])
-                || !(1.0..=1024.0).contains(&nums[3])
-            {
-                return Err("SVG viewBox must have 4 numbers with size 1..=1024".into());
-            }
-        }
-        Some((None, Some(_), Some(_))) => {}
-        _ => return Err("root <svg> must declare viewBox or both width and height".into()),
-    }
-    if tags < 2 {
-        return Err("SVG must contain at least one shape".into());
-    }
-    Ok(())
-}
-
-fn parse_svg_attrs(raw: &str) -> Result<Vec<(&str, &str)>, String> {
-    let mut out = Vec::new();
-    let mut rest = raw.trim_start();
-    while !rest.is_empty() {
-        let eq = rest
-            .find('=')
-            .ok_or_else(|| "malformed SVG attribute".to_owned())?;
-        let name = rest[..eq].trim();
-        if name.is_empty()
-            || !name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '-'))
-        {
-            return Err("malformed SVG attribute name".into());
-        }
-        if out
-            .iter()
-            .any(|(k, _): &(&str, &str)| k.eq_ignore_ascii_case(name))
-        {
-            return Err(format!("duplicate SVG attribute `{name}`"));
-        }
-        let after = rest[eq + 1..].trim_start();
-        let quote = after
-            .chars()
-            .next()
-            .filter(|c| matches!(c, '"' | '\''))
-            .ok_or_else(|| "SVG attribute values must be quoted".to_owned())?;
-        let end = after[1..]
-            .find(quote)
-            .ok_or_else(|| "unterminated SVG attribute value".to_owned())?
-            + 1;
-        out.push((name, &after[1..end]));
-        rest = after[end + 1..].trim_start();
-    }
-    Ok(out)
+    state.out
 }
 
 /// Resolves the nearest enclosing node `id` for a canonical validator path such as
@@ -461,6 +481,9 @@ fn resolve_object_id(doc: &Value, path: &str) -> Option<String> {
 fn view_hint(code: &str) -> &'static str {
     match code {
         "duplicate_id" => "give every interactive node a unique `id` within its view or page",
+        "duplicate_region_id" => {
+            "give every workbench `region` a unique `id` across all views and component slots"
+        }
         "duplicate_viewport" => {
             "keep at most one `viewport` visible at a time; split players into separate pages"
         }
@@ -503,15 +526,19 @@ fn manifest_field(message: &str) -> &'static str {
         "unsupported protocol or ABI" => "protocol",
         "invalid api_version" => "api_version",
         "invalid plugin identity" => "id",
+        "invalid plugin name" => "name",
+        "invalid plugin version" => "version",
+        "invalid plugin author" => "author",
+        "invalid plugin description" => "description",
         "entry must be plugin.wasm" => "entry",
         "duplicate permission" => "permissions",
         "invalid subscribe event" => "subscribe_events",
         "invalid sensitive key" => "sensitive_keys",
-        "invalid command" | "too many context menu commands" => "commands",
         "invalid settings command" => "settings_command_id",
-        "invalid source provider" => "source_provider",
         "invalid source descriptor" | "too many sources" => "sources",
         m if m.starts_with("missing module") => "entry",
+        m if m.contains("source provider") => "source_provider",
+        m if m.contains("command") => "commands",
         m if m.contains("subtitle_transfer") || m.contains("subtitle_translate") => {
             "subtitle_transfer"
         }
@@ -520,18 +547,39 @@ fn manifest_field(message: &str) -> &'static str {
         m if m.contains("component slot") => "component_slots",
         m if m.contains("auto rule") || m.contains("auto_rules") => "auto_rules",
         m if m.contains("preset") => "preset",
+        m if m.contains("theme") => "theme",
+        m if m.contains("network") => "network",
+        m if m.contains("url_pattern") => "url_patterns",
         _ => "",
     }
 }
 
 fn manifest_hint(field: &str) -> &'static str {
     match field {
+        "name" | "version" => "use non-empty single-line UTF-8 text without control or bidi chars",
+        "author" | "description" => {
+            "stay within byte limits (author <= 256B, description <= 2048B) without disallowed control or bidi chars"
+        }
         "settings_command_id" => {
             "declare a command with this id in `commands`, or remove `settings_command_id`"
         }
-        "source_provider" => "`source_provider.add_command_id` must name a declared command",
+        "source_provider" => {
+            "`source_provider.add_command_id` must name a declared command and use valid single-line labels"
+        }
         "entry" => {
             "use `\"entry\": \"plugin.wasm\"`, or declare a theme, preset, workbench, or component slot"
+        }
+        "theme" => {
+            "use valid #RRGGBB[AA] colors, finite metrics in range, <= 128 icons, and safe static SVGs"
+        }
+        "preset" => {
+            "use single-line preset metadata, a built-in/self theme, and playback/layout values within host bounds"
+        }
+        "network" => {
+            "use valid hostnames/IPs, non-zero ports (1..=65535), and valid transport schemes without TCP/IP wildcards"
+        }
+        "url_patterns" => {
+            "use `http|https|*://[*.]host[:port]/path[*]` patterns without queries, fragments, or userinfo"
         }
         "subtitle_transfer" => {
             "`subtitle_translate` requires `subtitle_transfer`; host_mediated needs 1..=8 https endpoints and no raw network capabilities"
@@ -571,7 +619,7 @@ struct ScopeUnion {
 }
 
 impl ScopeUnion {
-    fn add(&mut self, file: &str, scope: &DerivedWorkbenchScope) {
+    fn add(&mut self, file: &str, scope: &DerivedWorkbenchScope, report: &mut Report) {
         self.bindings
             .extend(scope.bindings.iter().map(|b| b.as_str().to_owned()));
         self.actions.extend(
@@ -583,7 +631,18 @@ impl ScopeUnion {
         );
         self.auxiliary_targets
             .extend(scope.auxiliary_targets.iter().cloned());
-        self.region_ids.extend(scope.region_ids.iter().cloned());
+        for region_id in &scope.region_ids {
+            if !self.region_ids.insert(region_id.clone()) {
+                report.push(
+                    file,
+                    Some(region_id.clone()),
+                    &format!("region.{region_id}"),
+                    "duplicate_region_id",
+                    format!("duplicate region id `{region_id}` across workbench views"),
+                    view_hint("duplicate_region_id"),
+                );
+            }
+        }
         self.slot_accepts.extend(scope.slot_accepts.iter().cloned());
         self.has_viewport |= scope.has_viewport;
         self.views.insert(file.to_owned(), scope_json(scope));
@@ -629,8 +688,16 @@ impl Validator<'_> {
             );
             return;
         }
-        match read_package_file(self.root, path, SVG_LIMIT as u64) {
-            Err(reason) => self.report.push(
+        match read_package_file(self.root, path, EXPANDED_MAX_BYTES) {
+            Err(ReadFileError::TooLarge(reason)) => self.report.push(
+                path,
+                object_id,
+                field,
+                "too_large",
+                reason,
+                "keep SVG assets compact and within 16 KiB",
+            ),
+            Err(ReadFileError::Other(reason)) => self.report.push(
                 owner_file,
                 object_id,
                 field,
@@ -639,14 +706,14 @@ impl Validator<'_> {
                 "package the SVG file at exactly this path",
             ),
             Ok(bytes) => {
-                if let Err(reason) = check_safe_svg(&bytes) {
+                if let Err(reason) = validate_safe_svg(&bytes) {
                     self.report.push(
                         path,
                         object_id,
                         field,
                         "unsafe_svg",
                         reason,
-                        "use static vector shapes only: no scripts, styles, entities, links, or embedded images",
+                        "use static vector shapes only: no scripts, styles, entities, links, or embedded images, and size in 1..=1024px (aspect <= 64:1)",
                     );
                 }
             }
@@ -660,7 +727,18 @@ impl Validator<'_> {
         }
         let bytes = match read_package_file(self.root, file, VIEW_LIMIT as u64) {
             Ok(bytes) => bytes,
-            Err(reason) => {
+            Err(ReadFileError::TooLarge(reason)) => {
+                self.report.push(
+                    file,
+                    None,
+                    "",
+                    "too_large",
+                    reason,
+                    "split or simplify the workbench view JSON so it stays within 64 KiB",
+                );
+                return;
+            }
+            Err(ReadFileError::Other(reason)) => {
                 self.report.push(
                     file,
                     None,
@@ -687,7 +765,7 @@ impl Validator<'_> {
             }
         }
         match validate_workbench_view(file, &doc.root, ctx) {
-            Ok(scope) => self.scope.add(file, &scope),
+            Ok(scope) => self.scope.add(file, &scope, &mut self.report),
             Err(diagnostics) => {
                 for WorkbenchDiagnostic {
                     file,
@@ -726,11 +804,22 @@ fn collect_svg_decor_assets(value: &Value, out: &mut BTreeSet<(String, Option<St
     }
 }
 
-fn validate_dir(root: &Path) -> Value {
+fn validate_dir(root: &Path, allow_official: bool) -> Value {
     let mut report = Report::default();
     let manifest_bytes = match read_package_file(root, "plugin.json", MANIFEST_LIMIT as u64) {
         Ok(bytes) => bytes,
-        Err(reason) => {
+        Err(ReadFileError::TooLarge(reason)) => {
+            report.push(
+                "plugin.json",
+                None,
+                "",
+                "too_large",
+                reason,
+                "keep plugin.json within 64 KiB",
+            );
+            return finish(report, None, Value::Null);
+        }
+        Err(ReadFileError::Other(reason)) => {
             report.push(
                 "plugin.json",
                 None,
@@ -750,6 +839,23 @@ fn validate_dir(root: &Path) -> Value {
         }
     };
     let plugin_id = Some(manifest.id.clone());
+    let mut seen_lower = BTreeSet::from(["plugin.json".to_owned()]);
+    let mut entry_count = 1usize;
+    let mut total_bytes = manifest_bytes.len() as u64;
+
+    if !allow_official && is_reserved_official_id(&manifest.id) {
+        report.push(
+            "plugin.json",
+            plugin_id.clone(),
+            "id",
+            "reserved_plugin_id",
+            format!(
+                "plugin id `{}` uses reserved official namespace `iris.*`",
+                manifest.id
+            ),
+            "choose a non-iris namespace such as vendor.my-plugin (pass --allow-official for bundled official plugins)",
+        );
+    }
 
     match check_api_compatibility(manifest.api_version.as_deref(), PLUGIN_API_VERSION) {
         ApiCompatibility::Compatible => {}
@@ -765,7 +871,7 @@ fn validate_dir(root: &Path) -> Value {
             format!("declare \"api_version\": \"{PLUGIN_API_VERSION}\""),
         ),
     }
-    if let Err(message) = manifest.validate() {
+    if let Err(message) = manifest.validate_extended() {
         let field = manifest_field(message);
         report.push(
             "plugin.json",
@@ -778,8 +884,16 @@ fn validate_dir(root: &Path) -> Value {
     }
 
     match manifest.entry.as_deref() {
-        Some(entry) => match read_package_file(root, entry, WASM_LIMIT) {
-            Err(reason) => report.push(
+        Some(entry) => match read_package_file(root, entry, WASM_MAX_BYTES) {
+            Err(ReadFileError::TooLarge(reason)) => report.push(
+                entry,
+                plugin_id.clone(),
+                "entry",
+                "too_large",
+                reason,
+                "optimize and strip plugin.wasm so it stays within 16 MiB",
+            ),
+            Err(ReadFileError::Other(reason)) => report.push(
                 entry,
                 plugin_id.clone(),
                 "entry",
@@ -787,15 +901,31 @@ fn validate_dir(root: &Path) -> Value {
                 reason,
                 "build the guest to wasm32-unknown-unknown and place it at plugin.wasm",
             ),
-            Ok(bytes) if !bytes.starts_with(WASM_HEADER) => report.push(
-                entry,
-                plugin_id.clone(),
-                "entry",
-                "wasm_magic",
-                "entry does not start with the Wasm v1 header `\\0asm`",
-                "package the compiled .wasm module, not source or text",
-            ),
-            Ok(_) => {}
+            Ok(bytes) => {
+                entry_count = entry_count.saturating_add(1);
+                seen_lower.insert(entry.to_ascii_lowercase());
+                total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                if total_bytes > EXPANDED_MAX_BYTES {
+                    report.push(
+                        entry,
+                        plugin_id.clone(),
+                        "entry",
+                        "package_too_large",
+                        format!("expanded package size exceeds {EXPANDED_LIMIT} bytes (64 MiB)"),
+                        "shrink plugin.wasm or assets so total package size stays within 64 MiB",
+                    );
+                }
+                if !bytes.starts_with(WASM_HEADER) {
+                    report.push(
+                        entry,
+                        plugin_id.clone(),
+                        "entry",
+                        "wasm_magic",
+                        "entry does not start with the Wasm v1 header `\\0asm`",
+                        "package the compiled .wasm module, not source or text",
+                    );
+                }
+            }
         },
         None => {
             if std::fs::symlink_metadata(root.join("plugin.wasm")).is_ok() {
@@ -811,7 +941,13 @@ fn validate_dir(root: &Path) -> Value {
         }
     }
 
-    let assets = collect_assets(root, &mut report);
+    let assets = collect_assets(
+        root,
+        &mut seen_lower,
+        &mut entry_count,
+        &mut total_bytes,
+        &mut report,
+    );
     let mut validator = Validator {
         root,
         report,
@@ -827,7 +963,18 @@ fn validate_dir(root: &Path) -> Value {
             }
             let bytes = match read_package_file(root, path, LOCALE_LIMIT as u64) {
                 Ok(bytes) => bytes,
-                Err(reason) => {
+                Err(ReadFileError::TooLarge(reason)) => {
+                    validator.report.push(
+                        path,
+                        Some(tag.clone()),
+                        "locales.files",
+                        "too_large",
+                        reason,
+                        "keep each locale catalog JSON within 64 KiB",
+                    );
+                    continue;
+                }
+                Err(ReadFileError::Other(reason)) => {
                     validator.report.push(
                         path,
                         Some(tag.clone()),
@@ -934,21 +1081,23 @@ fn finish(report: Report, manifest: Option<&Manifest>, derived_scope: Value) -> 
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: validate-manifest --dir <plugin-dir>");
+    eprintln!("usage: validate-manifest --dir <plugin-dir> [--allow-official]");
     ExitCode::from(2)
 }
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let mut dir: Option<PathBuf> = None;
+    let mut allow_official = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--dir") => match args.next() {
                 Some(value) => dir = Some(PathBuf::from(value)),
                 None => return usage(),
             },
+            Some("--allow-official") => allow_official = true,
             Some("-h" | "--help") => {
-                println!("usage: validate-manifest --dir <plugin-dir>");
+                println!("usage: validate-manifest --dir <plugin-dir> [--allow-official]");
                 return ExitCode::SUCCESS;
             }
             _ => return usage(),
@@ -964,7 +1113,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     }
-    let report = validate_dir(&dir);
+    let report = validate_dir(&dir, allow_official);
     let ok = report.get("ok").and_then(Value::as_bool) == Some(true);
     match serde_json::to_string_pretty(&report) {
         Ok(text) => println!("{text}"),

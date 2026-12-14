@@ -995,6 +995,12 @@ def _collect_assets(plugin_dir: Path, seen_lower: set[str], total_bytes: int, en
         raise ValueError("assets/ must not be a symlink")
     if not assets_dir.is_dir():
         raise ValueError("assets must be a directory")
+    entry_count += 1
+    if entry_count > ENTRY_LIMIT:
+        raise ValueError(f"package entry count exceeds ENTRY_LIMIT ({ENTRY_LIMIT})")
+    if "assets" in seen_lower:
+        raise ValueError("case-insensitive duplicate archive entry: 'assets'")
+    seen_lower.add("assets")
 
     collected: dict[str, bytes] = {}
 
@@ -1213,15 +1219,34 @@ def extract_archive_safely(archive: Path, dest: Path) -> dict[str, bytes]:
             validate_archive_path(name)
             if info.flag_bits & 0x1:
                 raise ValueError(f"encrypted archive entry rejected: {name!r}")
-            if stat.S_ISLNK(info.external_attr >> 16):
-                raise ValueError(f"symlink rejected in archive: {name!r}")
-            if info.is_dir():
-                continue
+            normalized = name.rstrip("/").lower()
+            if normalized in seen_lower:
+                raise ValueError(f"case-insensitive duplicate archive entry: {name!r}")
+            seen_lower.add(normalized)
             if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
                 raise ValueError(f"unsupported compression for {name!r}")
-            if name.lower() in seen_lower:
-                raise ValueError(f"case-insensitive duplicate archive entry: {name!r}")
-            seen_lower.add(name.lower())
+            file_type = stat.S_IFMT(info.external_attr >> 16)
+            if file_type == stat.S_IFLNK:
+                raise ValueError(f"symlink rejected in archive: {name!r}")
+            if file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
+                raise ValueError(
+                    f"unsupported unix file mode (0o{file_type:o}) rejected in archive: {name!r}"
+                )
+            if info.is_dir():
+                if info.file_size != 0:
+                    raise ValueError(f"directory entry must have zero size: {name!r}")
+                with zf.open(info) as handle:
+                    if handle.read(1):
+                        raise ValueError(f"directory entry must have zero size: {name!r}")
+                continue
+            if file_type == stat.S_IFDIR:
+                raise ValueError(f"directory unix mode on non-directory entry: {name!r}")
+            per_file_limit = (
+                MESSAGE_LIMIT if name == "plugin.json"
+                else (WASM_LIMIT if name == "plugin.wasm" else EXPANDED_LIMIT)
+            )
+            if info.file_size > per_file_limit:
+                raise ValueError(f"archive entry exceeds size limit ({per_file_limit} bytes): {name!r}")
             total += info.file_size
             if total > EXPANDED_LIMIT:
                 raise ValueError(f"expanded package size exceeds EXPANDED_LIMIT ({EXPANDED_LIMIT} bytes)")
@@ -1304,12 +1329,15 @@ def _build_checkout_validator() -> tuple[Path | None, str | None]:
     return None, "canonical validator build failed: " + "; ".join(failures)
 
 
-def _resolve_validator(args: argparse.Namespace) -> tuple[str | None, list[str] | None, str | None]:
+def _resolve_validator(
+    args: argparse.Namespace, *, allow_iris_bin: bool = True
+) -> tuple[str | None, list[str] | None, str | None]:
     """Return (kind, argv, unavailable_reason); kind is `validator` or `iris`."""
     if getattr(args, "no_verify", False):
         return None, None, "canonical validation disabled by --no-verify"
     explicit = getattr(args, "validator", None)
-    iris_bin = getattr(args, "iris_bin", None)
+    use_iris_bin = allow_iris_bin and getattr(args, "subcommand", None) != "preview"
+    iris_bin = getattr(args, "iris_bin", None) if use_iris_bin else None
     env_validator = os.environ.get("IRIS_PLUGIN_VALIDATOR", "").strip()
     for kind, raw in (("validator", explicit), ("iris", iris_bin), ("validator", env_validator or None)):
         if raw:
@@ -1323,8 +1351,10 @@ def _resolve_validator(args: argparse.Namespace) -> tuple[str | None, list[str] 
     return "validator", [str(exe)], None
 
 
-def run_canonical_validation(stage_dir: Path, args: argparse.Namespace) -> Validation:
-    kind, argv, reason = _resolve_validator(args)
+def run_canonical_validation(
+    stage_dir: Path, args: argparse.Namespace, *, allow_iris_bin: bool = True
+) -> Validation:
+    kind, argv, reason = _resolve_validator(args, allow_iris_bin=allow_iris_bin)
     if kind is None or argv is None:
         return Validation(UNVERIFIED, None, None, reason)
     with tempfile.TemporaryDirectory(prefix="iris-plugin-check-") as tmp:
@@ -1336,6 +1366,8 @@ def run_canonical_validation(stage_dir: Path, args: argparse.Namespace) -> Valid
             command = [*argv, "--check-plugin-archive", str(archive)]
         else:
             command = [*argv, "--dir", str(stage_dir)]
+            if getattr(args, "allow_official", False):
+                command.append("--allow-official")
         proc = subprocess.run(command, capture_output=True, text=True, encoding="utf-8")
     report = None
     if proc.returncode in (0, 1):
@@ -1350,11 +1382,13 @@ def run_canonical_validation(stage_dir: Path, args: argparse.Namespace) -> Valid
     return Validation(VERIFIED if report["ok"] else REJECTED, argv[0], report, None)
 
 
-def validate_parts(parts: dict[str, bytes], args: argparse.Namespace) -> Validation:
+def validate_parts(
+    parts: dict[str, bytes], args: argparse.Namespace, *, allow_iris_bin: bool = True
+) -> Validation:
     with tempfile.TemporaryDirectory(prefix="iris-plugin-stage-") as tmp:
         stage = Path(tmp) / "plugin"
         _write_tree(stage, parts)
-        return run_canonical_validation(stage, args)
+        return run_canonical_validation(stage, args, allow_iris_bin=allow_iris_bin)
 
 
 def _enforce_validation(validation: Validation, args: argparse.Namespace, subject: str) -> None:
@@ -1475,7 +1509,7 @@ def preview_environment(profile: Path, *, base_env: dict[str, str] | None = None
 def cmd_preview(args: argparse.Namespace) -> dict:
     plugin_dir = Path(args.dir)
     manifest, parts = collect_package_parts(plugin_dir, release=not args.debug, no_build=args.no_build)
-    validation = validate_parts(parts, args)
+    validation = validate_parts(parts, args, allow_iris_bin=False)
     _enforce_validation(validation, args, str(plugin_dir))
 
     profile = _prepare_preview_profile(args.profile_dir)
