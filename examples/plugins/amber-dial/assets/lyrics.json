@@ -1,0 +1,13 @@
+{
+  "kind": "flow",
+  "id": "lyrics-layout",
+  "direction": "column",
+  "gap": 8.0,
+  "padding": 16.0,
+  "background": "#15110C",
+  "children": [
+    { "kind": "text", "id": "lyrics-heading", "message_key": "lyrics.title", "foreground": "muted", "font_size": 11.0 },
+    { "kind": "text", "id": "lyrics-media", "bind": "media.title", "foreground": "white", "font_size": 14.0 },
+    { "kind": "text", "id": "lyrics-line", "bind": "lyrics.current_line", "foreground": "accent", "font_size": 20.0 }
+  ]
+}

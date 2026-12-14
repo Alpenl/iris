@@ -1078,7 +1078,7 @@ fn stale_probe_seq_completion_preserves_active_probe() {
 }
 
 #[test]
-fn manifest_and_declarative_modal_expose_0_0_2_contracts() {
+fn manifest_and_declarative_modal_expose_0_0_3_contracts() {
     use iris_plugin_sdk::api::{FieldCondition, ModalAction, Widget, v2::Manifest};
 
     let manifest: Manifest = serde_json::from_str(include_str!("../plugin.json")).unwrap();
@@ -1495,5 +1495,162 @@ fn decode_servers_requires_cred_hex_keys_and_rejects_legacy_secret_keys() {
     assert_eq!(
         config::secret_key(&decoded[0]),
         Some("cred.0102030405060708090a0b0c0d0e0f10")
+    );
+}
+
+fn published_summaries(commands: &[HostCommand]) -> Vec<(String, String, Option<String>)> {
+    let summaries: Vec<_> = commands
+        .iter()
+        .filter_map(|c| match c {
+            HostCommand::PublishSourceSummaries {
+                source_id,
+                folder_id,
+                entries,
+            } => {
+                assert_eq!(source_id, modal::SUMMARY_SOURCE_ID);
+                assert_eq!(folder_id, &None);
+                assert!(
+                    iris_plugin_sdk::api::v2::SourceEntrySummary::validate_all(entries).is_ok()
+                );
+                let wire = serde_json::to_string(c).unwrap();
+                for leak in [
+                    "http",
+                    "nas.example",
+                    "5006",
+                    "/dav",
+                    "alice",
+                    "cred.",
+                    "secret",
+                    "password",
+                ] {
+                    assert!(!wire.contains(leak), "summary leaked `{leak}`: {wire}");
+                }
+                Some(entries.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        summaries.len(),
+        1,
+        "exactly one summary command: {commands:?}"
+    );
+    let set_sources = commands
+        .iter()
+        .position(|c| matches!(c, HostCommand::SetSources { .. }))
+        .expect("SetSources accompanies summaries");
+    let publish = commands
+        .iter()
+        .position(|c| matches!(c, HostCommand::PublishSourceSummaries { .. }))
+        .unwrap();
+    assert!(set_sources < publish);
+    summaries[0]
+        .iter()
+        .map(|e| (e.entry_id.clone(), e.display_name.clone(), e.icon.clone()))
+        .collect()
+}
+
+#[test]
+fn source_summaries_publish_only_opaque_connection_identity_on_load_save_and_remove() {
+    let mut plugin = WebDav::default();
+    let mut host = MockHost::with_random_fill(42);
+    plugin.event(init_event(Role::Control), &mut host).unwrap();
+    let (id, _) = host.pop();
+    let servers = json!([{
+        "id": "nas",
+        "name": "家庭 NAS",
+        "endpoint": "https://nas.example:5006/dav/",
+        "base_path": "/secret-movies",
+        "auth": {"kind": "basic", "username": "alice"},
+        "credential_key": FIXTURE_CRED_KEY
+    }])
+    .to_string();
+    let loaded = plugin
+        .event(
+            done(id, json!({"ok":{"store_value":servers,"revision":"1"}})),
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(
+        published_summaries(&loaded),
+        vec![("nas".into(), "家庭 NAS".into(), Some("globe".into()))]
+    );
+    for window in [1, 2] {
+        plugin
+            .event(
+                scoped(window, HostEvent::WindowOpened { snapshot: None }),
+                &mut host,
+            )
+            .unwrap();
+    }
+
+    // Save: adding an anonymous connection re-publishes both connections.
+    plugin
+        .event(
+            scoped(
+                1,
+                HostEvent::ModalSubmit {
+                    id: modal::ADD_MODAL_ID.into(),
+                    values: BTreeMap::from([
+                        ("name".into(), "Office".into()),
+                        ("endpoint".into(), "https://office.example/dav/".into()),
+                        ("auth".into(), "anonymous".into()),
+                    ]),
+                    action: None,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    let probe = complete_probe(
+        &mut plugin,
+        &mut host,
+        1,
+        "https://office.example",
+        "https://office.example/dav/",
+        false,
+    );
+    assert!(probe.is_empty());
+    let (write, _) = host.pop();
+    let saved = plugin
+        .event(
+            scoped(1, done(write, json!({"ok":{"stored":true,"revision":"2"}}))),
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(
+        published_summaries(&saved),
+        vec![
+            ("nas".into(), "家庭 NAS".into(), Some("globe".into())),
+            ("office".into(), "Office".into(), Some("globe".into())),
+        ]
+    );
+
+    // Remove: the summary list shrinks without leaking the removed connection's endpoint.
+    plugin
+        .event(
+            scoped(
+                2,
+                HostEvent::SourceManage {
+                    source_id: "nas".into(),
+                    action: iris_plugin_sdk::api::SourceManageAction::Remove,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    let (remove, _) = host.pop();
+    let removed = plugin
+        .event(
+            scoped(
+                2,
+                done(remove, json!({"ok":{"stored":true,"revision":"3"}})),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(
+        published_summaries(&removed),
+        vec![("office".into(), "Office".into(), Some("globe".into()))]
     );
 }

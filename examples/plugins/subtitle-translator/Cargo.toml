@@ -1,0 +1,16 @@
+[package]
+name = "iris-example-subtitle-translator"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+iris-plugin-sdk = { path = "../../../crates/iris-plugin-sdk" }
+
+[lints]
+workspace = true

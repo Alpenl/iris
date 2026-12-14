@@ -324,9 +324,7 @@ impl WebDav {
                     }
                 }
                 Transaction::cleanup(tx.old_key, host);
-                let mut commands = vec![HostCommand::SetSources {
-                    sources: modal::source_descriptors(&self.servers),
-                }];
+                let mut commands = modal::source_commands(&self.servers);
                 if let Some(id) = tx.modal {
                     if id == modal::EDIT_MODAL_ID {
                         state.editing = None;

@@ -7,6 +7,7 @@ use iris_plugin_sdk::{
         Color, FieldCondition, PluginModal, is_valid_id,
         v2::{HostCommand, source::SourceDescriptor},
     },
+    source::SourceSummariesBuilder,
     ui::{self, ModalBuilder},
 };
 
@@ -17,6 +18,10 @@ use super::protocol::{WebDavAuth, WebDavConnection, normalize_dav_path};
 pub(super) const ADD_MODAL_ID: &str = "webdav.add";
 pub(super) const EDIT_MODAL_ID: &str = "webdav.edit";
 pub(super) const TEST_ACTION_ID: &str = "test";
+/// Provider-level summary key under which configured connections are published, so the
+/// host can list them (e.g. "家庭 NAS") after a restart without waking this plugin.
+pub(super) const SUMMARY_SOURCE_ID: &str = "webdav";
+const CONNECTION_ICON: &str = "globe";
 
 pub(super) fn toast(msg: impl Into<String>) -> Vec<HostCommand> {
     vec![ui::toast(msg)]
@@ -36,6 +41,35 @@ fn clean_descriptor_text(raw: &str, max_bytes: usize) -> String {
     out
 }
 
+fn display_name(c: &WebDavConnection) -> String {
+    let name = clean_descriptor_text(&c.name, 256);
+    if name.trim().is_empty() {
+        c.id.clone()
+    } else {
+        name
+    }
+}
+
+/// Commands re-announcing every configured connection: full descriptors for the live
+/// session plus opaque summaries (id, name, icon only — never endpoints or credentials).
+pub(super) fn source_commands(servers: &[WebDavConnection]) -> Vec<HostCommand> {
+    vec![
+        HostCommand::SetSources {
+            sources: source_descriptors(servers),
+        },
+        source_summaries(servers),
+    ]
+}
+
+pub(super) fn source_summaries(servers: &[WebDavConnection]) -> HostCommand {
+    servers
+        .iter()
+        .fold(SourceSummariesBuilder::new(SUMMARY_SOURCE_ID), |b, c| {
+            b.entry(c.id.clone(), display_name(c), Some(CONNECTION_ICON.into()))
+        })
+        .into_command()
+}
+
 pub(super) fn source_descriptors(servers: &[WebDavConnection]) -> Vec<SourceDescriptor> {
     servers
         .iter()
@@ -45,17 +79,12 @@ pub(super) fn source_descriptors(servers: &[WebDavConnection]) -> Vec<SourceDesc
             } else {
                 format!("{} · {}", c.endpoint, c.base_path)
             };
-            let name = clean_descriptor_text(&c.name, 256);
             let subtitle = clean_descriptor_text(&raw_subtitle, 256);
             SourceDescriptor {
                 id: c.id.clone(),
-                name: if name.trim().is_empty() {
-                    c.id.clone()
-                } else {
-                    name
-                },
+                name: display_name(c),
                 subtitle: (!subtitle.is_empty()).then_some(subtitle),
-                icon: Some("globe".into()),
+                icon: Some(CONNECTION_ICON.into()),
                 badge: Some("WebDAV".into()),
                 supports_search: true,
                 requires_auth: false,

@@ -1,0 +1,8 @@
+{
+  "messages": {
+    "dial.play": "再生 / 一時停止",
+    "dial.seek": "円弧をドラッグして移動",
+    "lyrics.open": "歌詞ウィンドウを開く",
+    "lyrics.title": "歌詞"
+  }
+}
