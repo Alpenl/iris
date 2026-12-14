@@ -63,7 +63,7 @@ fn sample(root: &Path) -> Result<Value> {
     let host = PluginHost::open_in(root, CredentialVault::in_memory(), &[], false)
         .map_err(|e| anyhow!("{e:?}"))?;
     let now = Instant::now();
-    let (plugins, _wake) = PluginController::open_window(host, &[], "graphite", vec![], now);
+    let (plugins, _wake) = PluginController::open_window(host, &[], "graphite", now);
     let mut catalog = CatalogController::with_stores(
         LocationStore::default(),
         Store::load_from_dir(root),

@@ -42,6 +42,7 @@ use crate::workbench::{StartupWorkbench, WindowStateSnapshot};
 
 mod photo_edits;
 mod photo_fallback;
+mod wave3;
 
 struct TempAppDir {
     path: PathBuf,
@@ -155,12 +156,19 @@ impl SessionPort for MockAppSession {
         (false, false)
     }
 
-    fn tracks_of(&self, _kind: TrackKind) -> Vec<&Track> {
-        Vec::new()
+    fn tracks_of(&self, kind: TrackKind) -> Vec<&Track> {
+        self.state
+            .tracks
+            .iter()
+            .filter(|t| t.kind == kind)
+            .collect()
     }
 
-    fn selected_track(&self, _kind: TrackKind) -> Option<&Track> {
-        None
+    fn selected_track(&self, kind: TrackKind) -> Option<&Track> {
+        self.state
+            .tracks
+            .iter()
+            .find(|t| t.kind == kind && t.selected)
     }
 
     fn media_stats(&self) -> MediaStats {
@@ -170,8 +178,14 @@ impl SessionPort for MockAppSession {
     fn refresh_dynamic_stats(&self, _stats: &mut MediaStats) {}
 
     fn apply_update<'a>(&mut self, update: &'a SessionEvent) -> Option<&'a SessionEvent> {
-        if let SessionEvent::Ended(ended) = update {
-            self.state.ended = *ended;
+        match update {
+            SessionEvent::Ended(ended) => {
+                self.state.ended = *ended;
+            }
+            SessionEvent::SubTextChanged(text) => {
+                self.state.current_sub_text = text.clone();
+            }
+            _ => {}
         }
         Some(update)
     }
@@ -327,7 +341,6 @@ fn build_test_app_model(
         host,
         &startup.settings().disabled_plugins,
         &startup.settings().theme_id,
-        Vec::new(),
         now,
     );
     let store = Store::load_from_dir(&store_dir);
@@ -1272,6 +1285,16 @@ fn install_plugin_with_grants(
         .window()
         .approve_review(review_id, grants, false)
         .expect("approve review");
+    wait_until_app("plugin installed", || {
+        let _ = app.poll_plugins(Instant::now());
+        !app.plugins().has_host_consent()
+            && app.plugins().list().iter().any(|p| {
+                p.id == plugin_id && matches!(p.status, PluginStatus::Dormant | PluginStatus::Ready)
+            })
+    });
+    if !app.plugins().is_ready(plugin_id) {
+        let _ = app.activate_plugin(plugin_id);
+    }
     wait_until_app("plugin ready", || {
         let _ = app.poll_plugins(Instant::now());
         !app.plugins().has_host_consent()
@@ -2285,6 +2308,7 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
     wb.persist_shutdown_baseline(
         100.0,
         1.0,
+        false,
         Some(WindowStateSnapshot {
             normal_origin: Some((100.0, 100.0)),
             normal_size: Some((648.0, 370.0)),
@@ -2592,7 +2616,6 @@ fn shared_multi_window_lifecycle_keeps_plugin_host_alive_and_honors_persist_flag
             Arc::clone(&gh_updater),
             &wb.settings().disabled_plugins,
             &wb.settings().theme_id,
-            Vec::new(),
             now,
         );
         let catalog = CatalogController::with_stores(
@@ -2746,7 +2769,6 @@ fn multi_window_reconcile_plugin_presets_protects_attaching_and_overflow_windows
             Arc::clone(&gh_updater),
             &wb.settings().disabled_plugins,
             &wb.settings().theme_id,
-            Vec::new(),
             now,
         );
         let catalog = CatalogController::with_stores(
@@ -3147,7 +3169,6 @@ fn importing_privacy_settings_fences_both_windows_once_and_preserves_the_public_
         Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled()),
         &wb.settings().disabled_plugins,
         &wb.settings().theme_id,
-        Vec::new(),
         now,
     );
     let mut peer = AppModel::from_parts(
@@ -3339,14 +3360,8 @@ fn write_blocked_configs_reports_corrupt_queue_records_recent_and_import_guards_
             .expect("open host"),
     );
     let gh_updater = Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled());
-    let (plugins, _wake) = PluginController::open_shared_window(
-        Arc::clone(&host),
-        gh_updater,
-        &[],
-        "graphite",
-        Vec::new(),
-        now,
-    );
+    let (plugins, _wake) =
+        PluginController::open_shared_window(Arc::clone(&host), gh_updater, &[], "graphite", now);
     let catalog = CatalogController::with_stores(
         LocationStore::load_from(&locations_file),
         Store::load_from_dir(&store_dir),

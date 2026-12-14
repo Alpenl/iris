@@ -4,19 +4,107 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use iris_api::v2::{ErrorCode, HostEvent};
+use iris_api::v2::{
+    Capability, ErrorCode, Generation, HostEvent, Id, enhance::Chapter as ApiChapter,
+};
 use iris_api::{PluginModal, SourceManageAction};
 use iris_core::settings::Settings;
 use iris_core::store::{AnnotationEdit as StoreAnnotationEdit, AnnotationSnapshot, Store};
-use iris_plugin_host::PluginStatus;
+use iris_plugin_host::{
+    BeginSubtitleTranslationParams, PluginInfo, PluginStatus, SubtitleTransferGrant,
+};
 
 use super::PluginController;
 use super::consent::HostConsentState;
 use super::enhance::PendingHostAnnotation;
 use super::ports::{PluginBatchOutcome, PluginContext, PluginSideEffect, SessionPort};
 use super::sources::ActiveSource;
+
+/// Maximum time a [`ScopedPendingIntent`] waits for a `Dormant`/`Loading` plugin to become `Ready`.
+pub const PENDING_INTENT_TTL: Duration = Duration::from_secs(30);
+
+/// Maximum number of queued [`ScopedPendingIntent`] entries retained per window.
+pub const MAX_PENDING_INTENTS: usize = 32;
+
+/// Typed payload carried by a [`ScopedPendingIntent`] while waiting for on-demand plugin activation.
+#[derive(Clone, Debug)]
+pub enum PendingIntentKind {
+    Command {
+        command_id: String,
+    },
+    BrowseSource {
+        source_id: String,
+        folder_id: Option<String>,
+        page: Option<String>,
+        query: Option<String>,
+    },
+    ResolveUrl {
+        url: String,
+    },
+    WorkbenchRegion {
+        region_id: String,
+        canvas_size: [f32; 2],
+        duration_secs: f64,
+        chapters: Vec<ApiChapter>,
+    },
+    SubtitleTranslate {
+        params: BeginSubtitleTranslationParams,
+    },
+}
+
+/// Scoped, generation- and digest-pinned user intent captured when clicking a static
+/// entry of a `Dormant` or `Loading` plugin.
+///
+/// Revalidated against `(installation_id, content_digest, generation, capability, TTL)`
+/// before at-most-once delivery on `Ready`; silently dropped on cancel, media change,
+/// digest change, disable/uninstall, or capability revocation.
+#[derive(Clone, Debug)]
+pub struct ScopedPendingIntent {
+    pub plugin_id: String,
+    pub installation_id: String,
+    pub content_digest: [u8; 32],
+    pub generation: Generation,
+    pub kind: PendingIntentKind,
+    pub created_at: Instant,
+}
+
+fn plugin_security_identity(info: &PluginInfo) -> Option<(&str, [u8; 32])> {
+    let installed = info
+        .binding
+        .as_ref()
+        .filter(|b| b.is_live())
+        .map(|b| &b.installed)
+        .or(info.installed.as_ref())?;
+    Some((installed.installation_id.as_str(), installed.digest))
+}
+
+fn intent_replaces_existing(
+    existing: &ScopedPendingIntent,
+    incoming: &ScopedPendingIntent,
+) -> bool {
+    if existing.plugin_id != incoming.plugin_id {
+        return false;
+    }
+    match (&existing.kind, &incoming.kind) {
+        (
+            PendingIntentKind::Command { command_id: a },
+            PendingIntentKind::Command { command_id: b },
+        ) => a == b,
+        (PendingIntentKind::BrowseSource { .. }, PendingIntentKind::BrowseSource { .. }) => true,
+        (PendingIntentKind::ResolveUrl { .. }, PendingIntentKind::ResolveUrl { .. }) => true,
+        (
+            PendingIntentKind::WorkbenchRegion { region_id: a, .. },
+            PendingIntentKind::WorkbenchRegion { region_id: b, .. },
+        ) => a == b,
+        (
+            PendingIntentKind::SubtitleTranslate { params: a },
+            PendingIntentKind::SubtitleTranslate { params: b },
+        ) => a.track_id == b.track_id,
+        _ => false,
+    }
+}
 
 impl PluginController {
     pub fn review_package_path(&mut self, path: PathBuf) -> PluginBatchOutcome {
@@ -145,6 +233,27 @@ impl PluginController {
         command_id: &str,
         now: Instant,
     ) -> PluginBatchOutcome {
+        if self.safe_mode {
+            return PluginBatchOutcome::default();
+        }
+        if !self.window.is_ready(plugin_id) {
+            if let Some(info) = self.window.list().iter().find(|p| p.id == plugin_id)
+                && info.enabled
+                && matches!(info.status, PluginStatus::Dormant | PluginStatus::Loading)
+                && self
+                    .enqueue_pending_intent_for_plugin(
+                        plugin_id,
+                        PendingIntentKind::Command {
+                            command_id: command_id.to_owned(),
+                        },
+                        now,
+                    )
+                    .is_ok()
+            {
+                let _ = self.window.activate_plugin(plugin_id);
+            }
+            return PluginBatchOutcome::default();
+        }
         let mut out = self.grant_current_annotations_ref(ctx, plugin_id, now);
         let snap = self.playback_snapshot(ctx.player, ctx.store);
         let report = self.window.send_user_event(
@@ -235,14 +344,202 @@ impl PluginController {
         self.apply_poll_report_ref(&mut ctx, report, now)
     }
 
-    pub fn queue_deferred_commands<P: SessionPort>(
+    /// Returns the currently queued [`ScopedPendingIntent`] entries awaiting plugin activation.
+    pub fn pending_intents(&self) -> &[ScopedPendingIntent] {
+        &self.pending_intents
+    }
+
+    /// Enqueues an explicit [`ScopedPendingIntent`] bounded by [`MAX_PENDING_INTENTS`].
+    pub fn enqueue_pending_intent(&mut self, intent: ScopedPendingIntent) {
+        if self.safe_mode {
+            return;
+        }
+        self.pending_intents
+            .retain(|existing| !intent_replaces_existing(existing, &intent));
+        if self.pending_intents.len() >= MAX_PENDING_INTENTS {
+            self.pending_intents.remove(0);
+        }
+        self.pending_intents.push(intent);
+    }
+
+    /// Captures the plugin's current `(installation_id, content_digest, generation)` and enqueues
+    /// a [`ScopedPendingIntent`] for at-most-once delivery once the plugin becomes `Ready`.
+    pub fn enqueue_pending_intent_for_plugin(
         &mut self,
-        mut ctx: PluginContext<'_, P>,
-        commands: Vec<(String, String)>,
+        plugin_id: &str,
+        kind: PendingIntentKind,
         now: Instant,
-    ) -> PluginBatchOutcome {
-        self.deferred.extend(commands);
-        self.run_deferred_commands_ref(&mut ctx, now)
+    ) -> Result<(), ErrorCode> {
+        if self.safe_mode {
+            return Err(ErrorCode::Denied);
+        }
+        let info = self
+            .window
+            .list()
+            .iter()
+            .find(|p| p.id == plugin_id)
+            .ok_or(ErrorCode::StaleHandle)?;
+        if !info.enabled
+            || matches!(
+                info.status,
+                PluginStatus::Disabled | PluginStatus::Failed(_) | PluginStatus::FaultSuspended
+            )
+        {
+            return Err(ErrorCode::Denied);
+        }
+        let (installation_id, content_digest) =
+            plugin_security_identity(info).ok_or(ErrorCode::StaleHandle)?;
+        let intent = ScopedPendingIntent {
+            plugin_id: plugin_id.to_owned(),
+            installation_id: installation_id.to_owned(),
+            content_digest,
+            generation: self.window.generation(),
+            kind,
+            created_at: now,
+        };
+        self.enqueue_pending_intent(intent);
+        Ok(())
+    }
+
+    /// Starts a scoped subtitle translation request immediately if the translator plugin is `Ready`,
+    /// or wakes a `Dormant`/`Loading` translator plugin via a [`ScopedPendingIntent`] that validates
+    /// digest, media generation, track revision, workbench liveness, and capability before delivery.
+    pub fn request_subtitle_translation(
+        &mut self,
+        params: BeginSubtitleTranslationParams,
+        now: Instant,
+    ) -> Result<Option<SubtitleTransferGrant>, ErrorCode> {
+        if self.safe_mode {
+            return Err(ErrorCode::Denied);
+        }
+        let plugin_id = params.plugin_id.clone();
+        let info = self
+            .window
+            .list()
+            .iter()
+            .find(|p| p.id == plugin_id)
+            .ok_or(ErrorCode::StaleHandle)?;
+        if !info.enabled {
+            return Err(ErrorCode::StaleHandle);
+        }
+        if !info.has_capability(Capability::SubtitleTranslate)
+            || info.has_capability(Capability::NetHttp)
+            || info.has_capability(Capability::NetWs)
+            || info.has_capability(Capability::NetTcp)
+        {
+            return Err(ErrorCode::Denied);
+        }
+        if let Some(wb_id) = params.workbench_instance_id
+            && !self.alive_workbench_ids.contains(&wb_id)
+        {
+            return Err(ErrorCode::Denied);
+        }
+        if self.window.is_ready(&plugin_id) {
+            return self.begin_subtitle_translation(params).map(Some);
+        }
+        match info.status {
+            PluginStatus::Dormant | PluginStatus::Loading => {
+                self.subtitle_track_revisions
+                    .insert(params.track_id, params.track_revision);
+                self.enqueue_pending_intent_for_plugin(
+                    &plugin_id,
+                    PendingIntentKind::SubtitleTranslate { params },
+                    now,
+                )?;
+                let _ = self.window.activate_plugin(&plugin_id);
+                Ok(None)
+            }
+            PluginStatus::FaultSuspended => Err(ErrorCode::Denied),
+            PluginStatus::Failed(code) => Err(code),
+            _ => Err(ErrorCode::StaleHandle),
+        }
+    }
+
+    /// Cancels queued pending intents for `plugin_id` (or all plugins when `None`).
+    pub fn cancel_pending_intents(&mut self, plugin_id: Option<&str>) -> usize {
+        let before = self.pending_intents.len();
+        self.pending_intents
+            .retain(|intent| plugin_id.is_some_and(|pid| intent.plugin_id != pid));
+        before - self.pending_intents.len()
+    }
+
+    pub(super) fn cancel_pending_browse_intents(
+        &mut self,
+        pid: Option<&str>,
+        sid: Option<&str>,
+    ) -> bool {
+        let before = self.pending_intents.len();
+        self.pending_intents.retain(|intent| {
+            !matches!(
+                &intent.kind,
+                PendingIntentKind::BrowseSource { source_id, .. }
+                    if pid.is_none_or(|p| p == intent.plugin_id)
+                        && sid.is_none_or(|s| s == source_id)
+            )
+        });
+        self.pending_intents.len() != before
+    }
+
+    pub(super) fn cancel_pending_resolve_intents(&mut self, pid: Option<&str>) -> bool {
+        let before = self.pending_intents.len();
+        self.pending_intents.retain(|intent| {
+            !matches!(
+                &intent.kind,
+                PendingIntentKind::ResolveUrl { .. }
+                    if pid.is_none_or(|p| p == intent.plugin_id)
+            )
+        });
+        self.pending_intents.len() != before
+    }
+
+    pub(super) fn cancel_pending_intents_for_workbench(&mut self, workbench_instance_id: Id) {
+        self.pending_intents.retain(|intent| {
+            !matches!(
+                &intent.kind,
+                PendingIntentKind::SubtitleTranslate { params }
+                    if params.workbench_instance_id == Some(workbench_instance_id)
+            )
+        });
+    }
+
+    pub(super) fn drop_stale_subtitle_translation_intents(&mut self, track_id: i64, revision: u64) {
+        self.pending_intents.retain(|intent| {
+            !matches!(
+                &intent.kind,
+                PendingIntentKind::SubtitleTranslate { params }
+                    if params.track_id == track_id && params.track_revision != revision
+            )
+        });
+    }
+
+    pub(super) fn drop_stale_pending_intents_on_media_change(&mut self) {
+        let cur_media = self.window.generation().media;
+        self.pending_intents.retain(|intent| match intent.kind {
+            PendingIntentKind::BrowseSource { .. } => true,
+            _ => intent.generation.media == cur_media,
+        });
+    }
+
+    pub(super) fn has_pending_resolve_intent(&self) -> bool {
+        self.pending_intents
+            .iter()
+            .any(|intent| matches!(intent.kind, PendingIntentKind::ResolveUrl { .. }))
+    }
+
+    pub(super) fn has_pending_browse_intent(&self) -> bool {
+        self.pending_intents
+            .iter()
+            .any(|intent| matches!(intent.kind, PendingIntentKind::BrowseSource { .. }))
+    }
+
+    pub(super) fn has_pending_browse_intent_for(&self, pid: &str, sid: &str) -> bool {
+        self.pending_intents.iter().any(|intent| {
+            intent.plugin_id == pid
+                && matches!(
+                    &intent.kind,
+                    PendingIntentKind::BrowseSource { source_id, .. } if source_id == sid
+                )
+        })
     }
 
     pub(crate) fn clear_deferred_preset_activation(&mut self) {
@@ -264,11 +561,15 @@ impl PluginController {
         plugin_id: &str,
         now: Instant,
     ) -> PluginBatchOutcome {
+        if self.safe_mode {
+            return PluginBatchOutcome::default();
+        }
         if self.window.is_ready(plugin_id) {
             self.deferred_preset_activation = None;
             let report = self.window.send_preset_activated(plugin_id);
             self.apply_poll_report_ref(&mut ctx, report, now)
         } else {
+            let _ = self.window.activate_plugin(plugin_id);
             self.deferred_preset_activation = Some(plugin_id.to_owned());
             PluginBatchOutcome::default()
         }
@@ -288,12 +589,20 @@ impl PluginController {
         self.apply_poll_report_ref(&mut ctx, report, now)
     }
 
-    pub(super) fn run_deferred_commands_ref<P: SessionPort>(
+    /// Revalidates every queued [`ScopedPendingIntent`] against TTL, generation, digest,
+    /// installation identity, and live capabilities, delivering ready intents AT MOST ONCE
+    /// and silently dropping stale, cancelled, or revoked intents.
+    pub(super) fn drain_pending_intents_ref<P: SessionPort>(
         &mut self,
         ctx: &mut PluginContext<'_, P>,
         now: Instant,
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
+        if self.safe_mode {
+            self.deferred_preset_activation = None;
+            self.pending_intents.clear();
+            return out;
+        }
         if let Some(plugin) = self.deferred_preset_activation.take() {
             if self.window.is_ready(&plugin) {
                 let report = self.window.send_preset_activated(&plugin);
@@ -303,23 +612,175 @@ impl PluginController {
                 .list()
                 .iter()
                 .find(|p| p.id == plugin)
-                .is_none_or(|p| p.enabled && !matches!(p.status, PluginStatus::Failed(_)))
+                .is_none_or(|p| {
+                    p.enabled
+                        && !matches!(
+                            p.status,
+                            PluginStatus::Failed(_) | PluginStatus::FaultSuspended
+                        )
+                })
             {
                 self.deferred_preset_activation = Some(plugin);
             }
         }
-        let pending = std::mem::take(&mut self.deferred);
-        for (plugin, command) in pending {
-            if self.window.is_ready(&plugin) {
-                out.merge(self.invoke_command_ref(ctx, &plugin, &command, now));
-            } else if self
-                .window
-                .list()
-                .iter()
-                .find(|p| p.id == plugin)
-                .is_none_or(|p| p.enabled && !matches!(p.status, PluginStatus::Failed(_)))
+
+        let cur_gen = self.window.generation();
+        let pending = std::mem::take(&mut self.pending_intents);
+        for intent in pending {
+            if now.saturating_duration_since(intent.created_at) >= PENDING_INTENT_TTL {
+                continue;
+            }
+            if intent.generation.context != cur_gen.context {
+                continue;
+            }
+            let media_scoped = !matches!(intent.kind, PendingIntentKind::BrowseSource { .. });
+            if media_scoped && intent.generation.media != cur_gen.media {
+                continue;
+            }
+            let Some(info) = self.window.list().iter().find(|p| p.id == intent.plugin_id) else {
+                continue;
+            };
+            if !info.enabled
+                || matches!(
+                    info.status,
+                    PluginStatus::Disabled | PluginStatus::Failed(_) | PluginStatus::FaultSuspended
+                )
             {
-                self.deferred.push((plugin, command));
+                continue;
+            }
+            let Some((cur_install_id, cur_digest)) = plugin_security_identity(info) else {
+                continue;
+            };
+            if cur_install_id != intent.installation_id || cur_digest != intent.content_digest {
+                continue;
+            }
+
+            let capability_ok = match &intent.kind {
+                PendingIntentKind::Command { command_id } => info
+                    .manifest
+                    .as_deref()
+                    .is_none_or(|m| m.commands.iter().any(|c| c.id == *command_id)),
+                PendingIntentKind::BrowseSource { source_id, .. } => {
+                    info.has_capability(Capability::MediaSource)
+                        && matches!(
+                            &*ctx.active_source,
+                            ActiveSource::Plugin(ps)
+                                if ps.plugin_id == intent.plugin_id && ps.source_id == *source_id
+                        )
+                }
+                PendingIntentKind::ResolveUrl { .. } => {
+                    info.has_capability(Capability::UrlResolver)
+                }
+                PendingIntentKind::WorkbenchRegion {
+                    region_id,
+                    chapters,
+                    ..
+                } => {
+                    (chapters.is_empty() || info.has_capability(Capability::ReadChapters))
+                        && info
+                            .workbench
+                            .as_ref()
+                            .is_some_and(|bundle| bundle.has_region(region_id))
+                }
+                PendingIntentKind::SubtitleTranslate { params } => {
+                    info.has_capability(Capability::SubtitleTranslate)
+                        && !info.has_capability(Capability::NetHttp)
+                        && !info.has_capability(Capability::NetWs)
+                        && !info.has_capability(Capability::NetTcp)
+                        && params
+                            .workbench_instance_id
+                            .is_none_or(|wb_id| self.alive_workbench_ids.contains(&wb_id))
+                        && self
+                            .subtitle_track_revisions
+                            .get(&params.track_id)
+                            .is_none_or(|&rev| rev == params.track_revision)
+                }
+            };
+            if !capability_ok {
+                continue;
+            }
+
+            if !self.window.is_ready(&intent.plugin_id) {
+                self.pending_intents.push(intent);
+                continue;
+            }
+
+            match intent.kind {
+                PendingIntentKind::Command { command_id } => {
+                    out.merge(self.invoke_command_ref(ctx, &intent.plugin_id, &command_id, now));
+                }
+                PendingIntentKind::BrowseSource {
+                    source_id,
+                    folder_id,
+                    page,
+                    query,
+                } => {
+                    let source_published = self
+                        .window
+                        .media_sources()
+                        .iter()
+                        .any(|(pid, _, s)| *pid == intent.plugin_id && s.id == source_id);
+                    if !source_published {
+                        if !self.window.is_synced(&intent.plugin_id)
+                            || self
+                                .find_source_summary(&intent.plugin_id, &source_id)
+                                .is_some()
+                        {
+                            self.pending_intents.push(ScopedPendingIntent {
+                                plugin_id: intent.plugin_id,
+                                installation_id: intent.installation_id,
+                                content_digest: intent.content_digest,
+                                generation: intent.generation,
+                                kind: PendingIntentKind::BrowseSource {
+                                    source_id,
+                                    folder_id,
+                                    page,
+                                    query,
+                                },
+                                created_at: intent.created_at,
+                            });
+                        }
+                        continue;
+                    }
+                    let (_, browse_out) = self.browse_source(
+                        ctx.active_source,
+                        &intent.plugin_id,
+                        &source_id,
+                        folder_id,
+                        page,
+                        query,
+                        now,
+                    );
+                    out.merge(browse_out);
+                }
+                PendingIntentKind::ResolveUrl { url } => {
+                    out.merge(self.dispatch_ready_resolve_url(&intent.plugin_id, &url, now));
+                }
+                PendingIntentKind::WorkbenchRegion {
+                    region_id,
+                    canvas_size,
+                    duration_secs,
+                    chapters,
+                } => {
+                    let _ = self.window.request_workbench_region(
+                        &intent.plugin_id,
+                        &region_id,
+                        canvas_size,
+                        duration_secs,
+                        &chapters,
+                    );
+                }
+                PendingIntentKind::SubtitleTranslate { params } => {
+                    if let Ok(grant) = self.begin_subtitle_translation(params) {
+                        out.effects
+                            .push(PluginSideEffect::SubtitleTranslationStarted {
+                                grant_id: grant.grant_id,
+                                request_id: grant.request_id,
+                                track_id: grant.track_id,
+                                track_revision: grant.track_revision,
+                            });
+                    }
+                }
             }
         }
         out
@@ -334,6 +795,7 @@ impl PluginController {
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
         if !enabled {
+            self.cancel_pending_intents(Some(id));
             out.merge(self.cleanup_playback_ref(&mut ctx, Some(id), None, now));
             push_reset_thumbnails(&mut out);
         }
@@ -374,6 +836,7 @@ impl PluginController {
         disabled_plugins: &[String],
         now: Instant,
     ) -> (Vec<String>, PluginBatchOutcome) {
+        self.cancel_pending_intents(None);
         let mut out = self.cleanup_playback_ref(&mut ctx, None, None, now);
         push_reset_thumbnails(&mut out);
         let snap = self.playback_snapshot(ctx.player, ctx.store);
@@ -461,6 +924,7 @@ impl PluginController {
             }
         }
         for pid in &disable_plugin_ids {
+            self.cancel_pending_intents(Some(pid));
             if !settings.disabled_plugins.iter().any(|d| d == pid) {
                 settings.disabled_plugins.push(pid.clone());
             }
@@ -470,6 +934,7 @@ impl PluginController {
                     store,
                     settings,
                     active_source,
+                    ownership: None,
                 };
                 out.merge(self.cleanup_playback_ref(&mut ctx, Some(pid), None, now));
                 let snap = self.playback_snapshot(ctx.player, ctx.store);

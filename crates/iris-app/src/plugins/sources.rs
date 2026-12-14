@@ -737,11 +737,20 @@ pub(super) fn select_url_resolver(
             ));
         }
         if let Err(error) = window.precheck_capability(&plugin, Capability::UrlResolver) {
-            let prefix = locale.pick("解析请求未能提交", "Resolve request rejected");
-            return Err(OpenUrlOutcome::ValidationError(format!(
-                "{prefix} · {}",
-                crate::i18n::error_code_label(locale, error)
-            )));
+            let can_lazy_activate = error == ErrorCode::Backpressure
+                && window.list().iter().any(|info| {
+                    info.id == plugin
+                        && info.enabled
+                        && matches!(info.status, PluginStatus::Dormant | PluginStatus::Loading)
+                        && info.has_capability(Capability::UrlResolver)
+                });
+            if !can_lazy_activate {
+                let prefix = locale.pick("解析请求未能提交", "Resolve request rejected");
+                return Err(OpenUrlOutcome::ValidationError(format!(
+                    "{prefix} · {}",
+                    crate::i18n::error_code_label(locale, error)
+                )));
+            }
         }
         Ok(Some((plugin, parsed.to_string())))
     } else {

@@ -6,13 +6,17 @@ use std::path::Path;
 use std::time::Instant;
 
 use iris_api::v2::{
-    ErrorCode, HostEvent, Id, QueueOrder as ApiQueueOrder, SidebarTab as ApiSidebarTab,
+    AutoRuleStateKey, ErrorCode, HostEvent, Id, QueueOrder as ApiQueueOrder,
+    SidebarTab as ApiSidebarTab,
     source::{PlaybackSnapshot, PlaylistEntry, SourceDescriptor},
 };
 use iris_api::{MediaKind, SourceEntryKind};
 use iris_core::catalog::{QueueItem, QueueOrder, SidebarMode};
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
+use iris_core::ownership::{
+    AutomationOutcome, AutomationOwner, ControlledStateKey, SessionOwnership,
+};
 use iris_core::player::TrackKind;
 use iris_core::store::Store;
 use iris_plugin_host::{
@@ -45,7 +49,7 @@ impl PluginController {
             out.merge(self.drain_github_updater_events_ref(&mut ctx, None));
         }
         out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
-        out.merge(self.run_deferred_commands_ref(&mut ctx, now));
+        out.merge(self.drain_pending_intents_ref(&mut ctx, now));
         out
     }
 
@@ -300,6 +304,9 @@ impl PluginController {
         if dirty.preset {
             out.domain.presets_changed = true;
         }
+        if dirty.workbench_region {
+            out.domain.workbench_region_changed = true;
+        }
         if dirty.sources {
             out.merge(self.reconcile_active_source(ctx.active_source));
             if !ctx.active_source.is_local() {
@@ -319,6 +326,33 @@ impl PluginController {
         out
     }
 
+    fn resolve_plugin_rule_id(&self, plugin_id: &str, key: ControlledStateKey) -> String {
+        let api_key = map_controlled_state_key_to_api(key);
+        self.window
+            .list()
+            .iter()
+            .find(|info| info.id == plugin_id)
+            .and_then(|info| info.manifest.as_deref())
+            .and_then(|manifest| {
+                manifest
+                    .auto_rules
+                    .iter()
+                    .find(|rule| rule.controls.contains(&api_key))
+                    .map(|rule| rule.id.clone())
+            })
+            .unwrap_or_else(|| "default".to_owned())
+    }
+
+    fn arbitrate_plugin_automation(
+        &self,
+        ownership: &mut SessionOwnership,
+        plugin_id: &str,
+        key: ControlledStateKey,
+    ) -> AutomationOutcome {
+        let rule_id = self.resolve_plugin_rule_id(plugin_id, key);
+        ownership.request_automation(key, AutomationOwner::new(plugin_id, rule_id))
+    }
+
     fn execute_window_action_ref<P: SessionPort>(
         &mut self,
         ctx: &mut PluginContext<'_, P>,
@@ -329,6 +363,37 @@ impl PluginController {
         let pid = action.plugin_id().to_owned();
         match action.kind {
             ActionKind::Player(cmd) => {
+                if let Some(key) = crate::playback::controlled_state_key_for_command(&cmd)
+                    && let Some(ownership) = ctx.ownership.as_deref_mut()
+                {
+                    match self.arbitrate_plugin_automation(ownership, &pid, key) {
+                        AutomationOutcome::Applied => {}
+                        AutomationOutcome::IgnoredManualTakeover
+                        | AutomationOutcome::IgnoredByPreference { .. } => {
+                            return out;
+                        }
+                        AutomationOutcome::ConflictPending {
+                            active_owner,
+                            challenger,
+                        } => {
+                            out.push_toast(
+                                crate::i18n::automation_conflict_notice(
+                                    self.locale,
+                                    key,
+                                    &active_owner,
+                                    &challenger,
+                                ),
+                                false,
+                            );
+                            out.effects.push(PluginSideEffect::AutomationConflict {
+                                key,
+                                active_owner,
+                                challenger,
+                            });
+                            return out;
+                        }
+                    }
+                }
                 out.domain.playback_changed = true;
                 if let Err(err) = ctx.player.execute(cmd) {
                     log::warn!("player command failed: {err:#}");
@@ -381,6 +446,39 @@ impl PluginController {
                 }
             }
             ActionKind::CycleAspect => {
+                if let Some(ownership) = ctx.ownership.as_deref_mut() {
+                    match self.arbitrate_plugin_automation(
+                        ownership,
+                        &pid,
+                        ControlledStateKey::AspectRatio,
+                    ) {
+                        AutomationOutcome::Applied => {}
+                        AutomationOutcome::IgnoredManualTakeover
+                        | AutomationOutcome::IgnoredByPreference { .. } => {
+                            return out;
+                        }
+                        AutomationOutcome::ConflictPending {
+                            active_owner,
+                            challenger,
+                        } => {
+                            out.push_toast(
+                                crate::i18n::automation_conflict_notice(
+                                    self.locale,
+                                    ControlledStateKey::AspectRatio,
+                                    &active_owner,
+                                    &challenger,
+                                ),
+                                false,
+                            );
+                            out.effects.push(PluginSideEffect::AutomationConflict {
+                                key: ControlledStateKey::AspectRatio,
+                                active_owner,
+                                challenger,
+                            });
+                            return out;
+                        }
+                    }
+                }
                 let next = ctx.player.state().aspect.next();
                 out.domain.playback_changed = true;
                 if let Err(err) = ctx
@@ -986,6 +1084,7 @@ impl PluginController {
             }
             Notice::Uninstalled(plugin_id) => {
                 let name = self.display_name(&plugin_id);
+                self.cancel_pending_intents(Some(&plugin_id));
                 self.clear_plugin_github_state(&plugin_id);
                 out.merge(self.cleanup_playback_ref(ctx, Some(&plugin_id), None, now));
                 out.merge(self.reconcile_active_source(ctx.active_source));
@@ -1405,5 +1504,15 @@ fn map_queue_order_to_api(order: QueueOrder) -> ApiQueueOrder {
         QueueOrder::Sequential => ApiQueueOrder::Sequential,
         QueueOrder::RepeatAll => ApiQueueOrder::RepeatAll,
         QueueOrder::Shuffle => ApiQueueOrder::Shuffle,
+    }
+}
+
+fn map_controlled_state_key_to_api(key: ControlledStateKey) -> AutoRuleStateKey {
+    match key {
+        ControlledStateKey::PlaybackSpeed => AutoRuleStateKey::PlaybackSpeed,
+        ControlledStateKey::AspectRatio => AutoRuleStateKey::AspectRatio,
+        ControlledStateKey::SubtitleSelection => AutoRuleStateKey::SubtitleSelection,
+        ControlledStateKey::Deinterlace => AutoRuleStateKey::Deinterlace,
+        ControlledStateKey::AudioEq => AutoRuleStateKey::AudioEq,
     }
 }

@@ -305,6 +305,7 @@ fn initial_window_state_and_shutdown_persistence_cover_modes_origin_and_default_
     wb.persist_shutdown_baseline(
         80.0,
         1.0,
+        false,
         Some(WindowStateSnapshot {
             normal_origin: Some((-1400.0, 80.0)),
             normal_size: Some((1500.0, 880.0)),
@@ -326,6 +327,7 @@ fn initial_window_state_and_shutdown_persistence_cover_modes_origin_and_default_
     wb.persist_shutdown_baseline(
         80.0,
         1.0,
+        false,
         Some(WindowStateSnapshot {
             normal_origin: Some((120.0, 60.0)),
             normal_size: Some((200.0, 150.0)),
@@ -348,6 +350,7 @@ fn initial_window_state_and_shutdown_persistence_cover_modes_origin_and_default_
     wb.persist_shutdown_baseline(
         75.0,
         1.0,
+        false,
         Some(WindowStateSnapshot {
             normal_origin: Some((500.0, 500.0)),
             normal_size: Some((1920.0, 1080.0)),
@@ -958,6 +961,7 @@ fn multi_window_workbench_sync_isolates_window_local_state_and_prevents_shutdown
     win_b.persist_shutdown_baseline(
         65.0,
         1.25,
+        false,
         Some(WindowStateSnapshot {
             normal_origin: Some((120.0, 90.0)),
             normal_size: Some((1024.0, 680.0)),
@@ -1284,7 +1288,7 @@ fn shutdown_retries_unsaved_changes_but_never_overwrites_incompatible_data() {
     assert!(!wb.retry_settings_save());
     peer.apply_sync_snapshot(&wb.export_sync_snapshot());
     assert!(peer.is_settings_write_blocked());
-    peer.persist_shutdown_baseline(48., 1.0, None);
+    peer.persist_shutdown_baseline(48., 1.0, false, None);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
 }
 

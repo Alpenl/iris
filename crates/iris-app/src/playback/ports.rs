@@ -11,6 +11,7 @@ use anyhow::Result;
 use iris_core::library::Kind;
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
+use iris_core::ownership::ControlledStateKey;
 use iris_core::player::{
     Chapter, Command, ExternalTrack, MediaStats, MonitorLutFilter, PlaybackSnapshotInput,
     PlaybackState, ScopedPlayback, Session, SessionEvent, SessionUpdate, Track, TrackKind,
@@ -71,11 +72,18 @@ pub trait SessionPort {
     fn display_flips(&self) -> (bool, bool) {
         (false, false)
     }
-    fn tracks_of(&self, _kind: TrackKind) -> Vec<&Track> {
-        Vec::new()
+    fn tracks_of(&self, kind: TrackKind) -> Vec<&Track> {
+        self.state()
+            .tracks
+            .iter()
+            .filter(|track| track.kind == kind)
+            .collect()
     }
-    fn selected_track(&self, _kind: TrackKind) -> Option<&Track> {
-        None
+    fn selected_track(&self, kind: TrackKind) -> Option<&Track> {
+        self.state()
+            .tracks
+            .iter()
+            .find(|track| track.kind == kind && track.selected)
     }
     fn media_stats(&self) -> MediaStats {
         MediaStats::default()
@@ -356,6 +364,7 @@ pub struct PlaybackDomainChanges {
     pub seeked: bool,
     pub audio_track_changed: bool,
     pub subtitle_track_changed: bool,
+    pub sub_text_changed: bool,
     pub volume_changed: bool,
     pub error_surfaced: bool,
     pub audio_devices_changed: bool,
@@ -509,5 +518,22 @@ impl EqChannel {
             EqChannel::Saturation => state.eq_saturation,
             EqChannel::Gamma => state.eq_gamma,
         }
+    }
+}
+
+/// Maps a player [`Command`] onto its arbitration [`ControlledStateKey`], if governed
+/// by per-session ownership (`SessionOwnership`).
+pub const fn controlled_state_key_for_command(cmd: &Command) -> Option<ControlledStateKey> {
+    match cmd {
+        Command::SetSpeed(_) => Some(ControlledStateKey::PlaybackSpeed),
+        Command::SetAspect(_) => Some(ControlledStateKey::AspectRatio),
+        Command::SelectSubtitle(_)
+        | Command::NextSubtitle
+        | Command::ToggleSubtitles
+        | Command::SelectSecondarySubtitle(_)
+        | Command::ToggleSecondarySubtitles => Some(ControlledStateKey::SubtitleSelection),
+        Command::SetDeinterlace(_) => Some(ControlledStateKey::Deinterlace),
+        Command::SetAudioEqPreset(_) => Some(ControlledStateKey::AudioEq),
+        _ => None,
     }
 }

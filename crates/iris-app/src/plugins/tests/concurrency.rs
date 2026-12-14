@@ -118,7 +118,7 @@ fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_sibl
         &wat,
     );
 
-    let mut rig = AppRig::new("cancel-race", Vec::new());
+    let mut rig = AppRig::new("cancel-race");
     rig.install_zip("demo.race", &zip);
     wait_until("source ready", || {
         let _ = rig.poll(Instant::now());
@@ -191,6 +191,7 @@ fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_sibl
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         "demo.race",
         "emit_old",
@@ -212,6 +213,7 @@ fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_sibl
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         "demo.race",
         "src",
@@ -291,7 +293,7 @@ fn media_generation_fencing_drops_stale_actions_and_effects_while_seek_preserves
         &wat,
     );
 
-    let mut rig = AppRig::new("gen-fence", Vec::new());
+    let mut rig = AppRig::new("gen-fence");
     rig.install_zip("demo.fence", &zip);
     rig.player.ops.clear();
 
@@ -304,6 +306,7 @@ fn media_generation_fencing_drops_stale_actions_and_effects_while_seek_preserves
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         "demo.fence",
         "fire_old",
@@ -337,6 +340,7 @@ fn media_generation_fencing_drops_stale_actions_and_effects_while_seek_preserves
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         Instant::now(),
     );
@@ -406,7 +410,7 @@ fn poll_batch_executes_actions_and_effects_in_strict_deterministic_order() {
         &wat,
     );
 
-    let mut rig = AppRig::new("batch-order", Vec::new());
+    let mut rig = AppRig::new("batch-order");
     rig.install_zip("demo.order", &zip);
     rig.player.ops.clear();
 
@@ -419,6 +423,7 @@ fn poll_batch_executes_actions_and_effects_in_strict_deterministic_order() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         t0,
     );
@@ -429,6 +434,7 @@ fn poll_batch_executes_actions_and_effects_in_strict_deterministic_order() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         t0 + Duration::from_millis(250),
     );
@@ -439,6 +445,7 @@ fn poll_batch_executes_actions_and_effects_in_strict_deterministic_order() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         "demo.order",
         "run_ordr",
@@ -626,7 +633,7 @@ fn monitor_lut_artifact_workflow_delivers_filter_and_rolls_back_on_failure() {
         None,
         &wat,
     );
-    let mut rig = AppRig::new("lut-ctrl", Vec::new());
+    let mut rig = AppRig::new("lut-ctrl");
     rig.install_zip("demo.lutctrl", &zip);
 
     // 1. Failure path: `set_monitor_lut` error does not commit LUT owner.
@@ -637,6 +644,7 @@ fn monitor_lut_artifact_workflow_delivers_filter_and_rolls_back_on_failure() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         "demo.lutctrl",
         "mk_lut_1",
@@ -663,6 +671,7 @@ fn monitor_lut_artifact_workflow_delivers_filter_and_rolls_back_on_failure() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         "demo.lutctrl",
         "mk_lut_1",
@@ -679,6 +688,7 @@ fn monitor_lut_artifact_workflow_delivers_filter_and_rolls_back_on_failure() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         "demo.lutctrl",
         "clr_lut1",

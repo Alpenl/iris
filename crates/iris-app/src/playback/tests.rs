@@ -590,8 +590,9 @@ fn photo_slideshow_holds_through_decode_but_can_pass_a_failed_photo() {
 
     let mut slides = SlideshowState::new();
     assert!(slides.toggle());
+    let empty_revs = std::collections::BTreeMap::new();
     let mut tick = |session: &FakeSession| {
-        let view = super::PlaybackView::new(session, UiLocale::En);
+        let view = super::PlaybackView::new(session, UiLocale::En, false, &empty_revs);
         slides.on_tick(
             slides.generation(),
             SlideshowContext {
@@ -693,6 +694,8 @@ fn explicit_track_speed_volume_and_screenshot_commands_resolve_osd_in_the_app_la
                 codec: "aac".into(),
                 external: false,
                 selected: false,
+                external_path: None,
+                is_text_codec: false,
             },
             Track {
                 id: 3,
@@ -702,6 +705,8 @@ fn explicit_track_speed_volume_and_screenshot_commands_resolve_osd_in_the_app_la
                 codec: "ass".into(),
                 external: true,
                 selected: true,
+                external_path: None,
+                is_text_codec: true,
             },
         ],
         ..Default::default()
@@ -888,6 +893,8 @@ fn fixed_playback_event_sequence_produces_exact_domain_changes_osd_and_sleep_tar
             codec: "aac".into(),
             external: false,
             selected: true,
+            external_path: None,
+            is_text_codec: false,
         },
         Track {
             id: 2,
@@ -897,6 +904,8 @@ fn fixed_playback_event_sequence_produces_exact_domain_changes_osd_and_sleep_tar
             codec: "aac".into(),
             external: false,
             selected: false,
+            external_path: None,
+            is_text_codec: false,
         },
         Track {
             id: 1,
@@ -906,6 +915,8 @@ fn fixed_playback_event_sequence_produces_exact_domain_changes_osd_and_sleep_tar
             codec: "ass".into(),
             external: true,
             selected: false,
+            external_path: None,
+            is_text_codec: true,
         },
     ];
     let mut ctrl = PlaybackOrchestrator::new(session, t0);
@@ -1328,6 +1339,8 @@ fn dual_subtitles_audio_delay_sub_pos_and_audio_fidelity_actions_work_end_to_end
                 codec: "ass".into(),
                 external: false,
                 selected: true,
+                external_path: None,
+                is_text_codec: true,
             },
             Track {
                 id: 2,
@@ -1337,6 +1350,8 @@ fn dual_subtitles_audio_delay_sub_pos_and_audio_fidelity_actions_work_end_to_end
                 codec: "srt".into(),
                 external: true,
                 selected: false,
+                external_path: None,
+                is_text_codec: true,
             },
         ],
         ..Default::default()
@@ -1644,6 +1659,8 @@ fn media_open_clears_stale_track_announcements_and_speed_ramp() {
                 codec: "aac".into(),
                 external: false,
                 selected: true,
+                external_path: None,
+                is_text_codec: false,
             },
             Track {
                 id: 2,
@@ -1653,6 +1670,8 @@ fn media_open_clears_stale_track_announcements_and_speed_ramp() {
                 codec: "aac".into(),
                 external: false,
                 selected: false,
+                external_path: None,
+                is_text_codec: false,
             },
             Track {
                 id: 1,
@@ -1662,6 +1681,8 @@ fn media_open_clears_stale_track_announcements_and_speed_ramp() {
                 codec: "srt".into(),
                 external: false,
                 selected: true,
+                external_path: None,
+                is_text_codec: true,
             },
         ],
         ..Default::default()

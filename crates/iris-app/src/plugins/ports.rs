@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use iris_api::v2::Id;
 use iris_core::catalog::{QueueItem, QueueOrder, SidebarMode};
+use iris_core::ownership::{AutomationOwner, ControlledStateKey, SessionOwnership};
 use iris_core::settings::Settings;
 use iris_core::store::Store;
 use iris_plugin_host::DirtySlots;
@@ -21,6 +22,7 @@ pub struct PluginContext<'a, P: SessionPort> {
     pub store: &'a mut Store,
     pub settings: &'a Settings,
     pub active_source: &'a mut ActiveSource,
+    pub ownership: Option<&'a mut SessionOwnership>,
 }
 
 /// Pure domain change summary produced by [`super::PluginController`].
@@ -46,6 +48,7 @@ pub struct PluginDomainChanges {
     pub overlay_changed: bool,
     pub annotations_changed: bool,
     pub uninstalled_changed: bool,
+    pub workbench_region_changed: bool,
 }
 
 impl PluginDomainChanges {
@@ -68,6 +71,8 @@ impl PluginDomainChanges {
             overlay_changed: self.overlay_changed || other.overlay_changed,
             annotations_changed: self.annotations_changed || other.annotations_changed,
             uninstalled_changed: self.uninstalled_changed || other.uninstalled_changed,
+            workbench_region_changed: self.workbench_region_changed
+                || other.workbench_region_changed,
         }
     }
 }
@@ -161,6 +166,17 @@ pub enum PluginSideEffect {
     ClearOwnerGlyphs(String),
     ClearAllGlyphs,
     ResetThumbnails,
+    AutomationConflict {
+        key: ControlledStateKey,
+        active_owner: AutomationOwner,
+        challenger: AutomationOwner,
+    },
+    SubtitleTranslationStarted {
+        grant_id: Id,
+        request_id: Id,
+        track_id: i64,
+        track_revision: u64,
+    },
 }
 
 /// Complete domain delta and ordered side-effect batch returned by [`super::PluginController`].

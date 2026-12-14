@@ -146,7 +146,7 @@ fn installed_github_demo_with_available_update() -> (AppRig, DemoRelease) {
         }
     });
 
-    let mut rig = AppRig::new("github-e2e", Vec::new());
+    let mut rig = AppRig::new("github-e2e");
     let config = PluginUpdaterConfig {
         github_web_base: base.clone(),
         github_api_base: base,
@@ -427,6 +427,7 @@ fn manual_update_waits_for_every_window_and_remains_manual_after_idle() {
                 store: &mut rig.store,
                 settings: &rig.settings,
                 active_source: &mut rig.active_source,
+                ownership: None,
             },
             &playing,
         );
@@ -495,13 +496,8 @@ fn unparseable_installation_can_fetch_a_verified_update_but_only_recover_by_revi
         false,
     )
     .unwrap();
-    (rig.ctrl, rig.wake_rx) = crate::plugins::PluginController::open_window(
-        host,
-        &[],
-        "graphite",
-        Vec::new(),
-        Instant::now(),
-    );
+    (rig.ctrl, rig.wake_rx) =
+        crate::plugins::PluginController::open_window(host, &[], "graphite", Instant::now());
     rig.ctrl
         .enable_github_updater_with_config(release.config.clone());
     wait_until("broken package quarantined", || {
@@ -599,7 +595,7 @@ fn github_tag_pinning_skips_auto_update_until_unpinned_and_persists_policy() {
         }
     });
 
-    let mut rig = AppRig::new("github-pinning", Vec::new());
+    let mut rig = AppRig::new("github-pinning");
     rig.ctrl
         .enable_github_updater_with_config(PluginUpdaterConfig {
             github_web_base: base.clone(),

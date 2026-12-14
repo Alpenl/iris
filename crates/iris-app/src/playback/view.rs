@@ -6,6 +6,7 @@
 //! Synchronous mpv queries (`media_stats`, `audio_devices`, …) stay behind
 //! [`super::PlaybackOrchestrator`], which keeps their cached results.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use iris_core::library::Kind;
@@ -15,10 +16,20 @@ use iris_core::player::{Chapter, PlaybackState, Session, Track, TrackKind};
 
 use super::SessionPort;
 
+/// Readable text-based subtitle track snapshot paired with its monotonic per-track
+/// `content_revision` bumped on media load or subtitle track update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadableSubtitleTrack {
+    pub track: Track,
+    pub content_revision: u64,
+}
+
 /// Borrowed, non-blocking read access to the current playback session.
 pub struct PlaybackView<'a, S = Session> {
     session: &'a S,
     locale: UiLocale,
+    privacy_mode: bool,
+    subtitle_revisions: &'a BTreeMap<i64, u64>,
 }
 
 impl PlaybackView<'_> {
@@ -44,8 +55,18 @@ impl<S> Clone for PlaybackView<'_, S> {
 impl<S> Copy for PlaybackView<'_, S> {}
 
 impl<'a, S: SessionPort> PlaybackView<'a, S> {
-    pub(crate) const fn new(session: &'a S, locale: UiLocale) -> Self {
-        Self { session, locale }
+    pub(crate) const fn new(
+        session: &'a S,
+        locale: UiLocale,
+        privacy_mode: bool,
+        subtitle_revisions: &'a BTreeMap<i64, u64>,
+    ) -> Self {
+        Self {
+            session,
+            locale,
+            privacy_mode,
+            subtitle_revisions,
+        }
     }
 
     pub fn state(&self) -> &'a PlaybackState {
@@ -129,5 +150,34 @@ impl<'a, S: SessionPort> PlaybackView<'a, S> {
 
     pub fn selected_track(&self, kind: TrackKind) -> Option<&'a Track> {
         self.session.selected_track(kind)
+    }
+
+    /// Returns the live observed subtitle/lyric cue text, strictly redacted to `None`
+    /// while `privacy_mode` is enabled.
+    pub fn current_sub_text(&self) -> Option<&'a str> {
+        if self.privacy_mode {
+            return None;
+        }
+        self.state().current_sub_text.as_deref()
+    }
+
+    /// Returns the monotonic `content_revision` tracked for subtitle track `track_id`
+    /// (bumped on media load and subtitle track reload/change; unaffected by ordinary seeks).
+    pub fn subtitle_track_revision(&self, track_id: i64) -> u64 {
+        self.subtitle_revisions.get(&track_id).copied().unwrap_or(1)
+    }
+
+    /// Lists all text-based subtitle tracks whose cues can be read/translated as text
+    /// (excluding audio tracks and bitmap codecs such as PGS/VobSub/DVD/DVB/XSUB).
+    pub fn readable_subtitle_tracks(&self) -> Vec<ReadableSubtitleTrack> {
+        self.session
+            .tracks_of(TrackKind::Sub)
+            .into_iter()
+            .filter(|track| track.is_readable_text_subtitle())
+            .map(|track| ReadableSubtitleTrack {
+                content_revision: self.subtitle_track_revision(track.id),
+                track: track.clone(),
+            })
+            .collect()
     }
 }
