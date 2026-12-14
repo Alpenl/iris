@@ -242,7 +242,8 @@ fn run(initial: Vec<PathBuf>, cli_locale: UiLocale) -> ExitCode {
     let (open_tx, mut open_rx) = futures::channel::mpsc::unbounded::<Vec<PathBuf>>();
     let app = platform::application()
         .with_assets(assets::Assets)
-        .with_quit_mode(QuitMode::LastWindowClosed);
+        // WindowManager includes queued GPUI opens when deciding whether this was the last window.
+        .with_quit_mode(QuitMode::Explicit);
     app.on_open_urls(move |urls| {
         let paths: Vec<_> = urls
             .iter()
@@ -318,26 +319,19 @@ fn run(initial: Vec<PathBuf>, cli_locale: UiLocale) -> ExitCode {
             cx.update(|cx| {
                 cx.spawn(async move |cx| {
                     while let Some(paths) = open_rx.next().await {
-                        let pending =
-                            cx.update(|cx| ui::WindowManager::route_external_open(paths, cx));
-                        if let Some(task) = pending {
-                            task.await;
-                        }
+                        cx.update(|cx| ui::WindowManager::route_external_open(paths, cx))
+                            .await;
                     }
                 })
                 .detach();
                 #[cfg(target_os = "windows")]
                 cx.spawn(async move |cx| {
                     while let Some(request) = instance_rx.next().await {
-                        let pending = cx.update(|cx| {
-                            if request.ack.send(()).is_ok() {
+                        if request.ack.send(()).is_ok() {
+                            cx.update(|cx| {
                                 ui::WindowManager::route_external_open(request.paths, cx)
-                            } else {
-                                None
-                            }
-                        });
-                        if let Some(task) = pending {
-                            task.await;
+                            })
+                            .await;
                         }
                     }
                 })

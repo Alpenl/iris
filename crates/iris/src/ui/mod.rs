@@ -189,11 +189,6 @@ impl WindowShell {
             Ok((v, rx)) => (Some(v), Some(rx)),
             Err(e) => {
                 log::error!("video surface failed: {e:#}");
-                if WindowManager::has_other_windows(window_id, cx) {
-                    window.remove_window();
-                } else {
-                    cx.quit();
-                }
                 (None, None)
             }
         };
@@ -280,7 +275,6 @@ impl WindowShell {
                 this.snapshot_window_state(window, cx);
                 this.shutdown_with_persist(true);
             });
-            WindowManager::on_window_closed(window_id, cx);
             true
         });
 
@@ -320,6 +314,20 @@ impl WindowShell {
                 this.reconcile_input_focus(window, cx);
             }),
         ];
+
+        if let Some(mut touch) = platform::touchscreen_pinches(window) {
+            cx.spawn_in(window, async move |this, cx| {
+                while let Some(event) = touch.next().await {
+                    if this
+                        .update_in(cx, |this, window, cx| this.handle_pinch(&event, window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
 
         let events = cx.spawn(async move |this, cx| {
             while let Some(first) = rx.next().await {
@@ -825,12 +833,10 @@ impl WindowShell {
     }
 
     /// Captures final window geometry/mode, runs graceful
-    /// shutdown, unregisters from `WindowManager`, and closes only this window.
+    /// shutdown and closes only this window. GPUI reports the actual removal.
     pub(super) fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.snapshot_window_state(window, cx);
         self.shutdown_with_persist(true);
-        let wid = self.window_id;
-        cx.defer(move |cx| WindowManager::on_window_closed(wid, cx));
         window.remove_window();
     }
 
@@ -1018,7 +1024,6 @@ impl IrisWindow {
         plugin_host: Arc<PluginHost>,
         github_updater: Arc<PluginUpdaterHandle>,
         startup: StartupWorkbench,
-        launch_action: WindowLaunchAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1033,11 +1038,8 @@ impl IrisWindow {
                 cx,
             )
         });
-        let root_view = Some(cx.weak_entity());
-        model.update(cx, |m, cx| {
-            m.root_view = root_view;
-            m.finish_startup(launch_action, window, cx);
-        });
+        let root_view = cx.weak_entity();
+        model.update(cx, |m, _| m.root_view = Some(root_view));
         let appearance_subscription = cx.observe_window_appearance(window, |this, window, cx| {
             this.last_window_dark = None;
             if !platform::IS_MACOS {
@@ -1072,11 +1074,7 @@ impl IrisWindow {
             return;
         }
         self.cursor_hidden = hide;
-        if hide {
-            platform::hide_cursor_until_mouse_moves();
-        } else {
-            platform::restore_cursor_if_hidden();
-        }
+        platform::set_cursor_hidden(hide);
     }
 
     pub(in crate::ui) fn shell_entity(&self) -> Entity<WindowShell> {
@@ -1096,9 +1094,7 @@ impl IrisWindow {
 
 impl Drop for IrisWindow {
     fn drop(&mut self) {
-        if self.cursor_hidden {
-            platform::restore_cursor_if_hidden();
-        }
+        self.sync_cursor_hidden(false);
     }
 }
 
@@ -1310,8 +1306,12 @@ impl Render for IrisWindow {
             .text_color(t.text);
 
         let resizing = m.chrome.resizing_dir.is_some();
-        let hide_cursor =
-            fullscreen && window.is_window_active() && !m.cursor_shown() && !m.has_host_consent();
+        let hide_cursor = fullscreen
+            && window.is_window_active()
+            && !m.cursor_shown()
+            && !m.has_host_consent()
+            && !m.has_blocking_overlay()
+            && platform::is_cursor_inside_window(window);
         let dir_open = m.docked_sidebar_open();
         let dir_side = m.settings().directory_side;
         let popover = m.overlays.popover;

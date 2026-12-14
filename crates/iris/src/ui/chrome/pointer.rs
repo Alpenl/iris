@@ -360,6 +360,10 @@ impl WindowShell {
             self.chrome.synth_pointer_active = false;
         }
         self.chrome.mouse_pos = None;
+        if self.is_fullscreen() && !self.chrome.cursor_visible {
+            // Release the window's hide before the pointer reaches a different display.
+            self.wake_cursor(cx);
+        }
         if !self.is_fullscreen() {
             self.chrome.last_pointer_pos = None;
         }

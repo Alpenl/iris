@@ -55,7 +55,9 @@
 - 侧栏、浮层、设置弹窗、右键菜单、命令面板和缩略图条均阻断滚轮与点击冒泡，避免误触发画布缩放或单击暂停。
 - 动作按意图命名，不按按键命名；跨平台快捷键用 GPUI 的 `secondary-*` 修饰符（macOS 是 ⌘，Windows 是 Ctrl）。
 - 复核补充的约束与落实（GPUI 0.3.0 收口）：
-  - **原生能力取代旧绕过**：GPUI 0.3.0 在 macOS（`magnifyWithEvent:`）与 Windows（`IDirectManipulationManager`）均原生提供 `PinchEvent`（已删除双端 `PinchMonitor`）；macOS 窗口拖动启用 `WindowOptions.app_owns_titlebar_drag = true` 并删除 GPUI 0.2.2 伪造 `NSLeftMouseUp` 绕过，但 `begin_window_drag` 仍直接以事件类型/窗口守卫调用 `-[NSWindow performWindowDragWithEvent:]`（不持有 `MacWindow` 互斥锁）以规避 `gpui_platform_macos-0.3.0/src/window.rs:2460-2472` 中 `start_window_move` 持非重入 `parking_lot::Mutex` 在 `windowDidMove:` 回调死锁的上游缺陷（Windows 仍保留最小 Win32 回退）；macOS 红绿灯显隐/定位与深浅色已迁至 `window.set_native_titlebar_visibility` / `set_traffic_light_position` / `cx.set_window_appearance`；显示器工作区与最大化状态已迁至 `display.visible_bounds()` / `window.is_maximized()`；末窗关闭退出、文件拖出清理、空闲隐藏光标（配合 `CursorHideMode::Never`）、文本省略截断（删除 `EllipsisText` 与 `clippy.toml` DirectWrite 禁令）与 SVG BGRA 光栅化均已迁至 GPUI 0.3.0 原生接口（`QuitMode::LastWindowClosed`、`on_file_drop_exit`、`Platform::hide_cursor_until_mouse_moves`、`.truncate()` / `.text_ellipsis().line_clamp(...)`、`SvgRenderer::render_parsed`）。
+  - **窗口与绘制**。使用 GPUI 的标题栏、红绿灯、窗口明暗、显示器工作区、最大化查询、文件拖出清理、文本截断和 SVG BGRA 光栅化接口。macOS 设置 `app_owns_titlebar_drag`。GPUI 0.3.0 的 `start_window_move` 持锁进入 AppKit 拖动循环，`windowDidMove:` 可能重入同一把锁。因此保留校验事件类型及来源窗口后的原生拖动调用。
+  - **全屏光标**。GPUI 0.3.0 的按移动恢复会绕过 Iris 的 2 逻辑像素唤醒阈值，Windows 后端也没有主动恢复接口。设置 `CursorHideMode::Never`，由活动窗口按显隐变化配对调用 AppKit `hide/unhide` 或 Win32 `ShowCursor`。指针离窗、打开模态界面、退出全屏和窗口销毁时释放隐藏状态。
+  - **窗口退出**。使用 `QuitMode::Explicit`，将尚未完成的开窗纳入末窗判断，见[宿主生命周期](ARCHITECTURE.md#5-wasm-插件授权网络与媒体管道)。
   - **焦点纪律**：工具栏、标题栏、浮层按钮点击后不保留键盘焦点，焦点回到视口；仅目录搜索栏（`search_focus`）和命令面板（`palette_focus`）在激活时持有文本输入焦点。
   - 单击视频暂停采用 200ms 延迟触发并在双击全屏到达时自动取消，消除单击/双击冲突。
 
@@ -137,7 +139,7 @@
 |---|---|---|
 | 8.1 | D3D11 渲染要设 `MPV_RENDER_PARAM_BACKEND = "gpu-next"`，且 libplacebo ≥ 7.387 | `render.h` 没有 BACKEND 参数，是编的。真正要注意的是不恢复设备状态、不能用 SINGLETHREADED。|
 | 8.2 | 用 GPUI 的 `window.start_window_move()` 拖窗口 | 0.2.2 双端均为空函数；GPUI 0.3.0 在 Windows 仍为空函数，在 macOS 虽已实现但 `gpui_platform_macos-0.3.0/src/window.rs:2460-2472` 持有非重入 `parking_lot::Mutex` 调用 `performWindowDragWithEvent:` 会在 `windowDidMove:` 触发主线程死锁且缺少事件类型/窗口守卫。现启用 `app_owns_titlebar_drag = true` 并删除 0.2.2 伪造 `NSLeftMouseUp` 绕过，macOS 侧经最小带守卫的直接 `-[NSWindow performWindowDragWithEvent:]` 触发拖动（不持有 `MacWindow` 锁），Windows 保留最小 Win32 回退。|
-| 8.3 | GPUI 视口层自带双指捏合缩放 | 0.2.2 无原生捏合（曾以 `PinchMonitor` 桥接）；GPUI 0.3.0 已在 macOS/Windows 双端原生提供 `PinchEvent`，现已删除 `PinchMonitor` 改用原生事件。|
+| 8.3 | GPUI 视口层自带双指捏合缩放 | GPUI 0.3.0 在 macOS 和 Windows 支持触控板捏合。Windows 的 Direct Manipulation 只登记 `PT_TOUCHPAD`，因此触摸屏由已有的主窗口过程接收 `WM_GESTURE / GID_ZOOM`，换算到本窗逻辑坐标后共用 `PinchEvent` 处理。|
 | 8.4 | 立刻从 cocoa / objc 迁到 objc2 | 0.2.2 阶段因上游用旧库导致类型不互通而暂缓；GPUI 0.3.0 已迁至 `objc2`，阻断已解除，Iris 剩余非 GPUI FFI 留作 0.3.0 验收后的独立后续迁移（见 2.4）。|
 | 8.5 | `deny.toml` 只放行 MIT / Apache / BSD / ISC / Zlib / Unicode | 现有依赖树会直接报红，必须加 MPL-2.0 等。|
 | 8.6 | 用 `target-colorspace-hint` 透传 HDR 和色彩空间 | render API 下管不到 Iris 的图层。|

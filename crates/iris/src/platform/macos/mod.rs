@@ -21,33 +21,15 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::{MediaKey, NativeLightSlot, NowPlaying};
 
-thread_local! {
-    static CURSOR_FORCE_RESTORED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// No-op on macOS: GPUI 0.3.0's `WindowBackgroundAppearance::Transparent` natively configures
-/// `CAMetalLayer.opaque = false`, `MTLClearColor.alpha = 0.0`, and `NSWindow.backgroundColor =
-/// sRGB(0, 0, 0, 0.0001)` (preserving native window shadows).
-pub(crate) fn prepare_transparent_underlay(_window: &gpui::Window) {}
-
-/// Re-asserts `[NSCursor setHiddenUntilMouseMoves:YES]` when [`restore_cursor_if_hidden`]
-/// unhid the cursor without mouse movement while GPUI's `cursor_visible` atomic stayed `false`.
-pub(super) fn after_hide_cursor_until_mouse_moves() {
-    if CURSOR_FORCE_RESTORED.with(|flag| flag.replace(false)) {
-        // SAFETY: Runs on AppKit's main thread; `setHiddenUntilMouseMoves:` is idempotent.
-        unsafe {
-            let _: () = msg_send![class!(NSCursor), setHiddenUntilMouseMoves: YES];
-        }
-    }
-}
-
-/// Immediately unhides the cursor on macOS when idle-hide clears without mouse movement.
-pub(super) fn restore_cursor_if_hidden(is_cursor_visible: bool) {
-    if !is_cursor_visible {
-        CURSOR_FORCE_RESTORED.with(|flag| flag.set(true));
-        // SAFETY: Runs on AppKit's main thread; `setHiddenUntilMouseMoves:` is idempotent.
-        unsafe {
-            let _: () = msg_send![class!(NSCursor), setHiddenUntilMouseMoves: NO];
+/// AppKit's hide-until-movement reveals the pointer even for sub-threshold jitter.
+/// Iris owns the fullscreen wake threshold, so pair each hide with one explicit unhide.
+pub(crate) fn set_cursor_hidden(hidden: bool) {
+    // SAFETY: IrisWindow balances these calls on the AppKit main thread, including on drop.
+    unsafe {
+        if hidden {
+            let _: () = msg_send![class!(NSCursor), hide];
+        } else {
+            let _: () = msg_send![class!(NSCursor), unhide];
         }
     }
 }
@@ -305,10 +287,21 @@ pub(crate) fn sync_traffic_lights(window: &gpui::Window, visible: bool, titlebar
     }
 }
 
-/// GPUI 0.3.0 installs a native `NSTrackingArea` on macOS `NSView` so `.on_mouse_exit(...)`
-/// tracks live cursor departure directly; fall back to `window.is_window_hovered()` here.
+/// GPUI 0.3.0 reports key-window status for is_window_hovered on macOS. A fullscreen
+/// window can stay key while the pointer is on another display.
 pub(crate) fn is_cursor_inside_window(window: &gpui::Window) -> bool {
-    window.is_window_hovered()
+    let Some(win) = ns_window(window) else {
+        return false;
+    };
+    // SAFETY: read AppKit screen coordinates on the window's owning thread.
+    unsafe {
+        let frame: NSRect = msg_send![win, frame];
+        let mouse: NSPoint = msg_send![class!(NSEvent), mouseLocation];
+        mouse.x >= frame.origin.x
+            && mouse.x < frame.origin.x + frame.size.width
+            && mouse.y >= frame.origin.y
+            && mouse.y < frame.origin.y + frame.size.height
+    }
 }
 
 fn should_strip_menu_key_equivalent(key_equiv: &str, modifier_mask: usize) -> bool {

@@ -112,8 +112,8 @@ pub(in crate::ui) fn resolve_shell_presentation(
 /// Returns whether `hide_check` needs to keep polling `platform::is_cursor_inside_window` while
 /// `titlebar_hover` is active in an overlay or the macOS window control group:
 /// - macOS: GPUI 0.3.0 installs an `NSTrackingArea` on `contentView` for live `MouseExitEvent`,
-///   while `platform::is_cursor_inside_window` delegates to `window.is_window_hovered()` so
-///   polling clears hover state if the window deactivates while over the traffic-light/pin group.
+///   while native screen coordinates also cover exits through the traffic-light/pin group
+///   and a pointer on a different display when the fullscreen window remains active.
 /// - Windows: `WindowControlArea` caption buttons are Win32 non-client areas (`HTMINBUTTON` /
 ///   `HTMAXBUTTON` / `HTCLOSE`), and GPUI 0.3.0's `WM_MOUSELEAVE` / `WM_NCMOUSELEAVE` handler
 ///   updates `hovered` without dispatching `MouseExitEvent`, so exiting through the top or right

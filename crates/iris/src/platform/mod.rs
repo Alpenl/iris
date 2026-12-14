@@ -39,7 +39,7 @@ pub(crate) use file_associations::{
 pub(crate) use macos::{
     MediaKeyBridge, SleepPreventer, begin_window_drag, exit_fullscreen_unmaximized,
     is_cursor_inside_window, mark_app_menus_dirty, next_traffic_light_slot,
-    prepare_set_window_bounds, prepare_transparent_underlay, set_always_on_top, sync_app_menus,
+    prepare_set_window_bounds, set_always_on_top, set_cursor_hidden, sync_app_menus,
     sync_fullscreen_shell, sync_pin_hover, sync_traffic_lights, sync_window_appearance,
     sync_window_aspect_lock, sync_window_icon, titlebar_double_click, toggle_fullscreen,
     toggle_maximize,
@@ -53,10 +53,10 @@ pub(crate) use macos::{
 pub(crate) use windows::{
     MediaKeyBridge, SleepPreventer, WinVideoUnderlay, begin_window_drag,
     exit_fullscreen_unmaximized, is_cursor_inside_window, mark_app_menus_dirty,
-    next_traffic_light_slot, pipe, prepare_set_window_bounds, prepare_transparent_underlay,
-    set_always_on_top, sync_app_menus, sync_fullscreen_shell, sync_pin_hover, sync_traffic_lights,
+    next_traffic_light_slot, pipe, prepare_set_window_bounds, set_always_on_top, set_cursor_hidden,
+    sync_app_menus, sync_fullscreen_shell, sync_pin_hover, sync_traffic_lights,
     sync_window_appearance, sync_window_aspect_lock, sync_window_icon, titlebar_double_click,
-    toggle_fullscreen, toggle_maximize,
+    toggle_fullscreen, toggle_maximize, touchscreen_pinches,
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[cfg(target_os = "windows")]
@@ -76,9 +76,8 @@ pub(crate) fn snapshot_window(
     reply(path, windows::snapshot_window(window, path));
 }
 
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -86,13 +85,7 @@ use gpui::RenderImage;
 use image::ImageDecoder as _;
 use iris_core::locale::UiLocale;
 
-thread_local! {
-    static PLATFORM: RefCell<Option<Weak<dyn gpui::Platform>>> = const { RefCell::new(None) };
-}
-
-/// Instantiates GPUI's native platform backend directly (bypassing `gpui_platform` so Windows
-/// avoids GPUI's duplicate `RT_MANIFEST` collision with `build.rs`), stashes a main-thread
-/// `Weak<dyn gpui::Platform>` for native idle-cursor hiding, and returns [`gpui::Application`].
+/// Construct the native backend directly so GPUI does not embed a second Windows manifest.
 pub(crate) fn application() -> gpui::Application {
     #[cfg(target_os = "macos")]
     let platform: Rc<dyn gpui::Platform> = Rc::new(gpui_platform_macos::MacPlatform::new(false));
@@ -101,36 +94,59 @@ pub(crate) fn application() -> gpui::Application {
         gpui_platform_windows::WindowsPlatform::new(false)
             .expect("failed to initialize Windows platform"),
     );
-    PLATFORM.with(|slot| {
-        *slot.borrow_mut() = Some(Rc::downgrade(&platform));
-    });
     gpui::Application::with_platform(platform)
 }
 
-/// Hides the OS cursor until the pointer moves via GPUI 0.3.0's native `Platform` hook.
-pub(crate) fn hide_cursor_until_mouse_moves() {
-    PLATFORM.with(|slot| {
-        if let Some(platform) = slot.borrow().as_ref().and_then(Weak::upgrade) {
-            platform.hide_cursor_until_mouse_moves();
-        }
-    });
-    #[cfg(target_os = "macos")]
-    macos::after_hide_cursor_until_mouse_moves();
+// AppKit already delivers all supported pinch input through GPUI.
+#[cfg(target_os = "macos")]
+pub(crate) fn touchscreen_pinches(
+    _window: &gpui::Window,
+) -> Option<futures::channel::mpsc::Receiver<gpui::PinchEvent>> {
+    None
 }
 
-/// Restores a cursor hidden via [`hide_cursor_until_mouse_moves`] when idle-hide clears
-/// programmatically without mouse movement (e.g. Escape or opening a modal).
-pub(crate) fn restore_cursor_if_hidden() {
-    let visible = PLATFORM.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .is_none_or(|platform| platform.is_cursor_visible())
-    });
-    #[cfg(target_os = "macos")]
-    macos::restore_cursor_if_hidden(visible);
-    #[cfg(target_os = "windows")]
-    let _ = visible;
+/// Win32 touchscreens give absolute finger distance, GPUI consumes per-update scale changes.
+/// Keep the baseline per window and gesture. A dropped sample must not lose the next delta.
+#[cfg(any(target_os = "windows", test))]
+struct TouchZoom {
+    baseline: Option<(u32, u32)>,
+    tx: futures::channel::mpsc::Sender<gpui::PinchEvent>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl TouchZoom {
+    fn sample(
+        &mut self,
+        sequence: u32,
+        distance: u32,
+        phase: gpui::TouchPhase,
+        position: gpui::Point<gpui::Pixels>,
+    ) {
+        let previous = self.baseline.take();
+        if distance == 0 || phase == gpui::TouchPhase::Cancelled {
+            return;
+        }
+        if phase != gpui::TouchPhase::Ended {
+            self.baseline = Some((sequence, distance));
+        }
+        if phase == gpui::TouchPhase::Started {
+            return;
+        }
+        if let Some((id, last)) = previous
+            && id == sequence
+            && last != distance
+        {
+            let event = gpui::PinchEvent {
+                delta: distance as f32 / last as f32 - 1.0,
+                position,
+                phase,
+                ..Default::default()
+            };
+            if self.tx.try_send(event).is_err() && phase != gpui::TouchPhase::Ended {
+                self.baseline = previous;
+            }
+        }
+    }
 }
 
 /// Native traffic-light slot right after the zoom button, in window points (top-left origin).
@@ -857,8 +873,22 @@ mod tests {
     }
 
     #[test]
-    fn cursor_hide_and_restore_noop_safely_without_initialized_platform() {
-        super::hide_cursor_until_mouse_moves();
-        super::restore_cursor_if_hidden();
+    fn touchscreen_pinch_tracks_distance_without_crossing_gestures() {
+        use gpui::TouchPhase::{Ended, Moved, Started};
+        let (tx, mut rx) = futures::channel::mpsc::channel(0);
+        let mut zoom = super::TouchZoom { baseline: None, tx };
+        let at = gpui::point(gpui::px(12.), gpui::px(36.));
+        zoom.sample(1, 120, Started, at);
+        zoom.sample(1, 180, Moved, at);
+        zoom.sample(1, 160, Moved, at); // queue full
+        let first = rx.try_recv().unwrap();
+        assert_eq!((first.position, first.delta), (at, 0.5));
+        zoom.sample(1, 90, Ended, at);
+        assert_eq!(rx.try_recv().unwrap().delta, -0.5);
+        zoom.sample(1, 100, Moved, at);
+        zoom.sample(2, 300, Moved, at);
+        zoom.sample(2, 0, Moved, at);
+        zoom.sample(2, 150, Moved, at);
+        assert!(rx.try_recv().is_err());
     }
 }

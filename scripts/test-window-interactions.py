@@ -216,6 +216,21 @@ def check_search_focus(session):
     return {"search_text": "abcdefg", "pause_commands_typing": 0}
 
 
+def check_rapid_window_turnover(session):
+    """Queue real shortcuts without waiting for the async open between them."""
+    reply(session, "focus-window 0")
+    wait(lambda: interaction(session), lambda s: s["viewport_focus"], "initial keyboard focus")
+    session.send("key cmd-n")
+    session.send("key cmd-w")
+    for stroke in ("cmd-n", "cmd-w"):
+        _, line = session.wait_for(f"[iris/control] key {stroke} ")
+        check("handled=true" in line, line)
+    # Either window can win the race. A missing window or a stopped plugin host is a failure.
+    remaining = wait(lambda: json.loads(reply(session, "windows")), lambda r: len(r) == 1,
+                     "one window after concurrent open and close")
+    return remaining[0]["id"]
+
+
 def check_inline_focus(session):
     """Exercise a real inline plugin form without submitting it or inspecting any field text."""
     reply(session, "focus-window 0")
@@ -872,7 +887,14 @@ def main():
             (Path(folder) / "settings.conf").write_text(
                 "locale=zh-CN\nui_size=standard\nauto_update=off\n", encoding="utf-8")
             with IrisHarnessSession(args.bin.resolve(), profile=profile, log_path=log) as session:
-                report = {"inline_focus": check_inline_focus(session)}
+                report = {}
+                if sys.platform == "darwin":
+                    report["surviving_window"] = check_rapid_window_turnover(session)
+                report["inline_focus"] = check_inline_focus(session)
+                if sys.platform == "darwin":
+                    key(session, "cmd-w")
+                    check(session.proc.wait(timeout=8) == 0, "last window did not exit cleanly")
+                    report["last_window_exit"] = True
         return write_report(report, args.output_report)
 
     with IrisHarnessSession(args.bin.resolve(), log_path=log) as session:

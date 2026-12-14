@@ -76,8 +76,8 @@ enum DebugControlOutcome {
     None,
     DeferNative(Box<dyn FnOnce()>),
     AwaitWindow {
-        task: Task<()>,
-        ok_log: &'static str,
+        task: Task<bool>,
+        command: &'static str,
     },
 }
 
@@ -91,6 +91,8 @@ struct ManagedWindow {
 
 pub(crate) struct WindowManager {
     next_id: u64,
+    /// Opening a window yields to the event loop. A close may arrive before GPUI builds its root.
+    pending_opens: usize,
     /// Open windows in most-recently-focused (MRU) order (`windows[0]` is active/MRU).
     windows: Vec<ManagedWindow>,
     plugin_host: Arc<PluginHost>,
@@ -303,6 +305,7 @@ impl WindowManager {
 
         cx.set_global(Self {
             next_id: 1,
+            pending_opens: 0,
             windows: Vec::new(),
             plugin_host,
             github_updater,
@@ -314,6 +317,8 @@ impl WindowManager {
             syncing_workbench: false,
             syncing_stores: false,
         });
+
+        cx.on_window_closed(Self::on_window_closed).detach();
 
         let open_first = Self::open_window_inner(
             startup,
@@ -384,9 +389,9 @@ impl WindowManager {
                                     // Native input can synchronously re-enter GPUI. Release App first.
                                     send();
                                 }
-                                DebugControlOutcome::AwaitWindow { task, ok_log } => {
-                                    task.await;
-                                    eprintln!("[iris/control] {ok_log}");
+                                DebugControlOutcome::AwaitWindow { task, command } => {
+                                    let status = if task.await { "ok" } else { "failed" };
+                                    eprintln!("[iris/control] {command} {status}");
                                 }
                             }
                         }
@@ -438,7 +443,7 @@ impl WindowManager {
             window_min_size: Some(size(px(480.), px(300.))),
             // GPUI 0.3.0 clears `Opaque` windows to solid white (D3D11) / alpha=1.0 black (Metal),
             // hiding Iris's native video underlay. `Transparent` clears to alpha=0.0; on Windows,
-            // `platform::prepare_transparent_underlay` resets Win11's accent tint right after init.
+            // the video surface resets Win11's accent tint during attachment.
             window_background: WindowBackgroundAppearance::Transparent,
             app_owns_titlebar_drag: true,
             app_id: Some("app.iris.player".into()),
@@ -459,6 +464,7 @@ impl WindowManager {
         };
         let (window_id, plugin_host, github_updater, current_updater_state, initial_gh_mirror) = {
             let mgr = cx.global_mut::<Self>();
+            mgr.pending_opens += 1;
             let id = mgr.next_id;
             mgr.next_id = mgr.next_id.wrapping_add(1).max(1);
             let host = Arc::clone(&mgr.plugin_host);
@@ -507,7 +513,6 @@ impl WindowManager {
 
         let options = Self::build_window_options(window_bounds, display_id, cx);
         let open_task = cx.open_window(options, move |window, cx| {
-            platform::prepare_transparent_underlay(window);
             let view = cx.new(|cx| {
                 IrisWindow::new_shared(
                     window_id,
@@ -515,53 +520,66 @@ impl WindowManager {
                     plugin_host,
                     github_updater,
                     startup,
-                    launch_action,
                     window,
                     cx,
                 )
             });
             let shell = view.read(cx).shell_entity();
+            if cx.global::<Self>().shutting_down_app
+                || shell.read(cx).viewport.video.borrow().is_none()
+            {
+                window.remove_window();
+                return view;
+            }
             shell.update(cx, |m, cx| {
+                m.finish_startup(launch_action, window, cx);
                 let _ = m.app.mirror_updater_state(current_updater_state);
                 if let Some(mirror) = gh_mirror {
                     let _ = m.app.apply_plugin_github_mirror(&mirror);
                 }
                 m.notify_ui(cx);
             });
+            // GPUI paints and runs deferred callbacks before the task resolves. Register the
+            // root now so a peer close, settings broadcast or app quit sees the new shell.
+            let handle = window
+                .window_handle()
+                .downcast::<IrisWindow>()
+                .expect("GPUI created this window with an IrisWindow root");
+            cx.global_mut::<Self>().windows.insert(
+                0,
+                ManagedWindow {
+                    id: window_id,
+                    handle,
+                    shell: shell.downgrade(),
+                    pending_workbench_edits: 0,
+                },
+            );
             view
         });
 
         cx.spawn(async move |cx| {
-            let handle = open_task.await?;
+            let opened = open_task.await;
             cx.update(|cx| {
-                if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
-                    let _ = handle.update(cx, |_, window, _| window.remove_window());
-                    anyhow::bail!("application is shutting down");
-                }
-                let shell_weak = handle
-                    .update(cx, |view, window, _| {
-                        let shell = view.shell_entity();
-                        window.activate_window();
-                        shell.downgrade()
-                    })
-                    .ok();
-
-                if let Some(shell) = shell_weak {
-                    let mgr = cx.global_mut::<Self>();
-                    mgr.windows.retain(|w| w.id != window_id);
-                    mgr.windows.insert(
-                        0,
-                        ManagedWindow {
-                            id: window_id,
-                            handle,
-                            shell,
-                            pending_workbench_edits: 0,
-                        },
+                let mgr = cx.global_mut::<Self>();
+                mgr.pending_opens -= 1;
+                anyhow::ensure!(!mgr.shutting_down_app, "application is shutting down");
+                let result = opened.and_then(|handle| {
+                    anyhow::ensure!(
+                        cx.global::<Self>()
+                            .windows
+                            .iter()
+                            .any(|w| w.handle == handle),
+                        "window was closed or failed to initialize before activation"
                     );
+                    handle.update(cx, |_, window, _| window.activate_window())?;
+                    cx.activate(true);
+                    Self::refresh_macos_now_playing(cx);
+                    Ok(window_id)
+                });
+                if is_secondary && result.is_err() {
+                    Self::quit_if_idle(cx);
                 }
-                cx.activate(true);
-                Self::refresh_macos_now_playing(cx);
-                Ok(window_id)
+                result
             })
         })
     }
@@ -622,23 +640,25 @@ impl WindowManager {
         anchor_id: Option<u64>,
         action: WindowLaunchAction,
         cx: &mut App,
-    ) -> Option<Task<()>> {
+    ) -> Task<bool> {
         if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
-            return None;
+            return Task::ready(false);
         }
         let startup = match Self::secondary_startup_for(anchor_id, cx) {
             Ok(startup) => startup,
             Err(err) => {
                 Self::report_spawn_window_failure(&anyhow::Error::from(err), cx);
-                return None;
+                return Task::ready(false);
             }
         };
         let open_task = Self::open_window_inner(startup, action, anchor_id, true, cx);
-        Some(cx.spawn(async move |cx| {
+        cx.spawn(async move |cx| {
             if let Err(err) = open_task.await {
                 cx.update(|cx| Self::report_spawn_window_failure(&err, cx));
+                return false;
             }
-        }))
+            true
+        })
     }
 
     /// Spawns a new cascaded window executing `action`.
@@ -647,9 +667,7 @@ impl WindowManager {
         action: WindowLaunchAction,
         cx: &mut App,
     ) {
-        if let Some(task) = Self::spawn_window_with_action_task(anchor_id, action, cx) {
-            task.detach();
-        }
+        Self::spawn_window_with_action_task(anchor_id, action, cx).detach();
     }
 
     /// Handles macOS Dock reopen (`on_reopen`): activates the MRU window if one exists.
@@ -678,11 +696,10 @@ impl WindowManager {
 
     /// Routes an external OS open request (macOS Finder/Dock `on_open_urls`, Windows
     /// single-instance IPC) according to the approved multi-window occupancy policy.
-    /// Returns a pending window-creation task when a new window was spawned so sequential
-    /// external requests can await registration before routing the next batch.
-    pub(crate) fn route_external_open(paths: Vec<PathBuf>, cx: &mut App) -> Option<Task<()>> {
+    /// Resolves once routing is complete, including registration for newly opened windows.
+    pub(crate) fn route_external_open(paths: Vec<PathBuf>, cx: &mut App) -> Task<bool> {
         if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
-            return None;
+            return Task::ready(false);
         }
         let target = classify_open_paths(&paths);
         let windows = Self::live_windows(cx);
@@ -707,11 +724,7 @@ impl WindowManager {
         let current_ix = windows.iter().position(|w| w.id == source_id);
         let occupancies = Self::collect_occupancies(&windows, cx);
         let decision = route_open_request(origin, target, current_ix, &occupancies);
-        if let Some(task) =
-            Self::execute_paths_route(decision, Some(source_id), paths, &windows, cx)
-        {
-            task.detach();
-        }
+        Self::execute_paths_route(decision, Some(source_id), paths, &windows, cx).detach();
     }
 
     fn execute_paths_route(
@@ -720,53 +733,38 @@ impl WindowManager {
         paths: Vec<PathBuf>,
         windows: &[ManagedWindow],
         cx: &mut App,
-    ) -> Option<Task<()>> {
-        match decision {
+    ) -> Task<bool> {
+        let target = match decision {
             OpenRouteDecision::ActivateOnly => {
                 Self::activate_or_reopen(cx);
-                None
+                return Task::ready(true);
             }
-            OpenRouteDecision::OpenNewWindow => {
-                Self::spawn_window_with_action_task(anchor_id, WindowLaunchAction::Paths(paths), cx)
-            }
-            OpenRouteDecision::UseCurrentWindow => {
-                let target = anchor_id
-                    .and_then(|id| windows.iter().find(|w| w.id == id))
-                    .or_else(|| windows.first());
-                if let Some(win) = target {
-                    let _ = win.handle.update(cx, |iris, window, cx| {
-                        window.activate_window();
-                        iris.open_paths(paths, window, cx);
-                    });
-                    cx.activate(true);
-                    None
-                } else {
-                    Self::spawn_window_with_action_task(
-                        anchor_id,
-                        WindowLaunchAction::Paths(paths),
-                        cx,
-                    )
-                }
-            }
+            OpenRouteDecision::OpenNewWindow => None,
+            OpenRouteDecision::UseCurrentWindow => anchor_id
+                .and_then(|id| windows.iter().find(|w| w.id == id))
+                .or_else(|| windows.first()),
             OpenRouteDecision::ReuseWindow(ix)
             | OpenRouteDecision::AttachSubtitles(ix)
-            | OpenRouteDecision::ReviewPluginPackage(ix) => {
-                if let Some(win) = windows.get(ix) {
-                    let _ = win.handle.update(cx, |iris, window, cx| {
-                        window.activate_window();
-                        iris.open_paths(paths, window, cx);
-                    });
-                    cx.activate(true);
-                    None
-                } else {
-                    Self::spawn_window_with_action_task(
-                        anchor_id,
-                        WindowLaunchAction::Paths(paths),
-                        cx,
-                    )
-                }
-            }
+            | OpenRouteDecision::ReviewPluginPackage(ix) => windows.get(ix),
+        };
+        let Some(win) = target else {
+            return Self::spawn_window_with_action_task(
+                anchor_id,
+                WindowLaunchAction::Paths(paths),
+                cx,
+            );
+        };
+        let opened = win
+            .handle
+            .update(cx, |iris, window, cx| {
+                window.activate_window();
+                iris.open_paths(paths, window, cx);
+            })
+            .is_ok();
+        if opened {
+            cx.activate(true);
         }
+        Task::ready(opened)
     }
 
     /// Routes an explicit `MediaUri` open (e.g. Sidebar Recent / Command Palette Recent)
@@ -873,27 +871,34 @@ impl WindowManager {
         Self::refresh_macos_now_playing(cx);
     }
 
-    /// Unregisters a closing window, re-arbitrates macOS Now Playing, and tears down
-    /// app-level singletons if it was the last open window.
-    pub(super) fn on_window_closed(window_id: u64, cx: &mut App) {
-        if !cx.has_global::<Self>() {
+    /// Called by GPUI after removal, including windows discarded during initialization.
+    fn on_window_closed(cx: &mut App, closed: gpui::WindowId) {
+        let mgr = cx.global_mut::<Self>();
+        if mgr.shutting_down_app {
             return;
         }
-        let became_empty = {
-            let mgr = cx.global_mut::<Self>();
-            mgr.windows.retain(|w| w.id != window_id);
+        if let Some(index) = mgr
+            .windows
+            .iter()
+            .position(|w| gpui::AnyWindowHandle::from(w.handle).window_id() == closed)
+        {
+            let window_id = mgr.windows.remove(index).id;
             if mgr.plugin_updater_target == Some(window_id) {
                 mgr.plugin_updater_target = None;
             }
             if mgr.now_playing_owner == Some(window_id) {
                 mgr.now_playing_owner = None;
             }
-            mgr.windows.is_empty()
-        };
-        if became_empty {
-            Self::shutdown_app_singletons(cx);
-        } else {
-            Self::refresh_macos_now_playing(cx);
+        }
+        Self::quit_if_idle(cx);
+        Self::refresh_macos_now_playing(cx);
+    }
+
+    fn quit_if_idle(cx: &App) {
+        let mgr = cx.global::<Self>();
+        if mgr.pending_opens == 0 && cx.windows().is_empty() {
+            // Only on_app_quit may tear down the shared host after normal window closure.
+            cx.quit();
         }
     }
 
@@ -946,13 +951,6 @@ impl WindowManager {
             }
         }
 
-        Self::shutdown_app_singletons(cx);
-    }
-
-    fn shutdown_app_singletons(cx: &mut App) {
-        if !cx.has_global::<Self>() {
-            return;
-        }
         let mgr = cx.global_mut::<Self>();
         mgr.updater.shutdown();
         mgr.github_updater.shutdown();
@@ -1555,41 +1553,26 @@ impl WindowManager {
             eprintln!("[iris/control] windows [{}]", entries.join(","));
             return DebugControlOutcome::None;
         }
-        if trimmed == "new-window" {
-            if let Some(task) =
-                Self::spawn_window_with_action_task(None, WindowLaunchAction::Paths(Vec::new()), cx)
-            {
-                return DebugControlOutcome::AwaitWindow {
-                    task,
-                    ok_log: "new-window ok",
-                };
-            }
-            eprintln!("[iris/control] new-window ok");
-            return DebugControlOutcome::None;
-        }
-        if let Some(arg) = trimmed.strip_prefix("new-window ") {
-            let path = PathBuf::from(arg.trim());
-            if let Some(task) =
-                Self::spawn_window_with_action_task(None, WindowLaunchAction::Paths(vec![path]), cx)
-            {
-                return DebugControlOutcome::AwaitWindow {
-                    task,
-                    ok_log: "new-window ok",
-                };
-            }
-            eprintln!("[iris/control] new-window ok");
-            return DebugControlOutcome::None;
+        if trimmed == "new-window" || trimmed.starts_with("new-window ") {
+            let paths = trimmed
+                .strip_prefix("new-window ")
+                .map(|path| PathBuf::from(path.trim()))
+                .into_iter()
+                .collect();
+            return DebugControlOutcome::AwaitWindow {
+                task: Self::spawn_window_with_action_task(
+                    None,
+                    WindowLaunchAction::Paths(paths),
+                    cx,
+                ),
+                command: "new-window",
+            };
         }
         if let Some(arg) = trimmed.strip_prefix("open-external ") {
-            let path = PathBuf::from(arg.trim());
-            if let Some(task) = Self::route_external_open(vec![path], cx) {
-                return DebugControlOutcome::AwaitWindow {
-                    task,
-                    ok_log: "open-external ok",
-                };
-            }
-            eprintln!("[iris/control] open-external ok");
-            return DebugControlOutcome::None;
+            return DebugControlOutcome::AwaitWindow {
+                task: Self::route_external_open(vec![PathBuf::from(arg.trim())], cx),
+                command: "open-external",
+            };
         }
         if let Some(arg) = trimmed.strip_prefix("focus-window ")
             && let Ok(ix) = arg.trim().parse::<usize>()

@@ -29,7 +29,7 @@ use windows::Win32::{
         Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
         Gdi::{
             ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-            MonitorFromWindow,
+            MonitorFromWindow, ScreenToClient,
         },
         Imaging::{
             CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource,
@@ -50,6 +50,9 @@ use windows::Win32::{
     },
     UI::{
         Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, VK_LBUTTON, VK_RBUTTON},
+        Input::Touch::{
+            CloseGestureInfoHandle, GESTUREINFO, GID_ZOOM, GetGestureInfo, HGESTUREINFO,
+        },
         Shell::{ITaskbarList2, TaskbarList},
         WindowsAndMessaging::*,
     },
@@ -269,6 +272,15 @@ fn client_screen_rect(hwnd: HWND) -> Option<RECT> {
     }
 }
 
+/// GPUI 0.3.0's hide-until-movement has no programmatic restore on Windows. Balance
+/// the UI thread's display count once per transition, including keyboard-only exits.
+pub(crate) fn set_cursor_hidden(hidden: bool) {
+    // SAFETY: IrisWindow owns the matching increment on this same UI thread.
+    unsafe {
+        ShowCursor(!hidden);
+    }
+}
+
 /// Returns whether the live Win32 cursor currently lies within `window`'s visible client
 /// bounds (covering the GPUI viewport, `WindowControlArea` caption buttons, and 4px `HTTOP`
 /// edge without invisible DWM shadow margins) and is not obscured by another window.
@@ -381,6 +393,7 @@ struct AccentPolicy {
     animation_id: u32,
 }
 
+/// Remove the Win11 accent tint applied by GPUI Transparent without changing the D3D clear color.
 fn disable_window_composition_accent(hwnd: HWND) {
     type SetWindowCompositionAttributeFn =
         unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
@@ -416,18 +429,6 @@ fn disable_window_composition_accent(hwnd: HWND) {
         };
         let _ = set_attr(hwnd, &mut data);
     }
-}
-
-/// Clears Win11's accent tint applied by GPUI 0.3.0's `WindowBackgroundAppearance::Transparent`
-/// (`ACCENT_ENABLE_TRANSPARENTGRADIENT`, Zed #65402) while preserving GPUI's internal
-/// `background_appearance == Transparent` cell so D3D11 clears its swapchain to `[0.0; 4]`.
-/// Also installs Iris's unified `GWLP_WNDPROC` subclass on `top_hwnd`.
-pub(crate) fn prepare_transparent_underlay(window: &gpui::Window) {
-    let Some(top_hwnd) = hwnd(window) else {
-        return;
-    };
-    disable_window_composition_accent(top_hwnd);
-    ensure_window_subclass(window, top_hwnd);
 }
 
 /// Syncs Win32 `DWMWA_USE_IMMERSIVE_DARK_MODE` to the active Iris theme polarity.
@@ -482,24 +483,7 @@ pub(crate) fn set_always_on_top(window: &gpui::Window, on: bool) {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
-        if let Some(video_hwnd) = registered_underlay_hwnd(top_hwnd.0 as isize) {
-            if !on {
-                // Demote the underlay out of the topmost band before re-stacking behind
-                // `top_hwnd`; Win32 ignores inserting a topmost window after a non-topmost one.
-                unsafe {
-                    let _ = SetWindowPos(
-                        video_hwnd,
-                        Some(HWND_NOTOPMOST),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                    );
-                }
-            }
-            sync_video_underlay(top_hwnd, video_hwnd);
-        }
+        sync_registered_underlay(top_hwnd);
     }
 }
 
@@ -553,6 +537,7 @@ struct WinWindowState {
     restore_maximized: bool,
     aspect_lock: Option<super::WindowAspectLock>,
     underlay_hwnd: Option<isize>,
+    touch_zoom: Option<super::TouchZoom>,
 }
 
 static WIN_WINDOW_STATES: LazyLock<Mutex<HashMap<isize, WinWindowState>>> =
@@ -598,36 +583,32 @@ fn hide_underlay_hwnd(video_hwnd: HWND) {
     }
 }
 
-fn sync_video_underlay(top_hwnd: HWND, video_hwnd: HWND) {
-    // SAFETY: Both HWNDs belong to GPUI's UI thread.
+fn sync_video_underlay(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<()> {
+    // SAFETY: Both HWNDs belong to GPUI's UI thread. Never hold WIN_WINDOW_STATES across
+    // SetWindowPos, which may synchronously re-enter our window procedure.
     unsafe {
-        if !IsWindow(Some(top_hwnd)).as_bool() || !IsWindow(Some(video_hwnd)).as_bool() {
-            return;
-        }
+        anyhow::ensure!(
+            IsWindow(Some(top_hwnd)).as_bool() && IsWindow(Some(video_hwnd)).as_bool(),
+            "video window or its host was destroyed"
+        );
         if IsIconic(top_hwnd).as_bool()
             || !IsWindowVisible(top_hwnd).as_bool()
             || is_window_cloaked(top_hwnd)
         {
             hide_underlay_hwnd(video_hwnd);
-            return;
+            return Ok(());
         }
-        let Some(rect) = client_screen_rect(top_hwnd) else {
-            hide_underlay_hwnd(video_hwnd);
-            return;
-        };
+        let rect = client_screen_rect(top_hwnd)
+            .ok_or_else(|| anyhow::anyhow!("missing video host bounds"))?;
         let w = rect.right - rect.left;
         let h = rect.bottom - rect.top;
         if w <= 0 || h <= 0 {
             hide_underlay_hwnd(video_hwnd);
-            return;
+            return Ok(());
         }
-        // Topmost demotion guard: if `top_hwnd` left `WS_EX_TOPMOST` while `video_hwnd` still
-        // has it, demote `video_hwnd` first so `hwndInsertAfter = top_hwnd` takes effect.
-        let top_is_topmost = (GetWindowLongW(top_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as i32) != 0;
-        let video_is_topmost =
-            (GetWindowLongW(video_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as i32) != 0;
-        if !top_is_topmost && video_is_topmost {
-            let _ = SetWindowPos(
+        let topmost = |hwnd| (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as i32) != 0;
+        if !topmost(top_hwnd) && topmost(video_hwnd) {
+            SetWindowPos(
                 video_hwnd,
                 Some(HWND_NOTOPMOST),
                 0,
@@ -635,9 +616,9 @@ fn sync_video_underlay(top_hwnd: HWND, video_hwnd: HWND) {
                 0,
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-            );
+            )?;
         }
-        let _ = SetWindowPos(
+        SetWindowPos(
             video_hwnd,
             Some(top_hwnd),
             rect.left,
@@ -645,13 +626,18 @@ fn sync_video_underlay(top_hwnd: HWND, video_hwnd: HWND) {
             w,
             h,
             SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
-        );
+        )?;
     }
+    Ok(())
 }
 
 fn sync_registered_underlay(top_hwnd: HWND) {
-    if let Some(video_hwnd) = registered_underlay_hwnd(top_hwnd.0 as isize) {
-        sync_video_underlay(top_hwnd, video_hwnd);
+    if let Some(video_hwnd) = registered_underlay_hwnd(top_hwnd.0 as isize)
+        && let Err(err) = sync_video_underlay(top_hwnd, video_hwnd)
+    {
+        // Never leave the last frame visible at an obsolete desktop position.
+        hide_underlay_hwnd(video_hwnd);
+        log::warn!("could not position video window: {err:#}");
     }
 }
 
@@ -764,6 +750,71 @@ unsafe fn handle_wm_sizing(hwnd: HWND, key: isize, wparam: WPARAM, lparam: LPARA
     }
 }
 
+/// GPUI 0.3.0 Direct Manipulation registers PT_TOUCHPAD contacts only. Route GID_ZOOM
+/// from a touchscreen to the same window's pinch handler outside the native callback.
+pub(crate) fn touchscreen_pinches(
+    window: &gpui::Window,
+) -> Option<futures::channel::mpsc::Receiver<gpui::PinchEvent>> {
+    let key = hwnd(window)?.0 as isize;
+    let (tx, rx) = futures::channel::mpsc::channel(8);
+    let mut states = WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    states.get_mut(&key)?.touch_zoom = Some(super::TouchZoom { baseline: None, tx });
+    Some(rx)
+}
+
+fn handle_touch_zoom(hwnd: HWND, lparam: LPARAM) -> bool {
+    let handle = HGESTUREINFO(lparam.0 as *mut _);
+    let mut info = GESTUREINFO {
+        cbSize: std::mem::size_of::<GESTUREINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: WM_GESTURE carries a valid HGESTUREINFO until consumed or forwarded.
+    // Only close handles we consume. The previous procedure owns all other messages.
+    if unsafe { GetGestureInfo(handle, &mut info) }.is_err() || info.dwID != GID_ZOOM.0 {
+        return false;
+    }
+    let mut point = POINT {
+        x: info.ptsLocation.x.into(),
+        y: info.ptsLocation.y.into(),
+    };
+    if !unsafe { ScreenToClient(hwnd, &mut point) }.as_bool() {
+        return false;
+    }
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let phase = if info.dwFlags & GF_END != 0 {
+        gpui::TouchPhase::Ended
+    } else if info.dwFlags & GF_BEGIN != 0 {
+        gpui::TouchPhase::Started
+    } else {
+        gpui::TouchPhase::Moved
+    };
+    {
+        let mut states = WIN_WINDOW_STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(state) = states.get_mut(&(hwnd.0 as isize)) else {
+            return false;
+        };
+        let Some(zoom) = &mut state.touch_zoom else {
+            return false;
+        };
+        let scale = if dpi == 0 {
+            state.scale_factor as f32
+        } else {
+            dpi as f32 / 96.
+        };
+        let position = gpui::point(
+            gpui::px(point.x as f32 / scale),
+            gpui::px(point.y as f32 / scale),
+        );
+        zoom.sample(info.dwSequenceID, info.ullArguments as u32, phase, position);
+    }
+    let _ = unsafe { CloseGestureInfoHandle(handle) };
+    true
+}
+
 unsafe extern "system" fn window_subclass_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -778,6 +829,12 @@ unsafe extern "system" fn window_subclass_wndproc(
         guard.get(&key).and_then(|s| s.prev_wndproc)
     };
     match msg {
+        WM_GESTURE
+            if catch_unwind(AssertUnwindSafe(|| handle_touch_zoom(hwnd, lparam)))
+                .unwrap_or(false) =>
+        {
+            LRESULT(0)
+        }
         WM_GETMINMAXINFO => {
             let res = unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) };
             let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
@@ -796,7 +853,11 @@ unsafe extern "system" fn window_subclass_wndproc(
                 unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
             }
         }
-        WM_WINDOWPOSCHANGED | WM_DPICHANGED => {
+        WM_WINDOWPOSCHANGED
+        | WM_DPICHANGED
+        | WM_ACTIVATE
+        | WM_DISPLAYCHANGE
+        | WM_DWMCOMPOSITIONCHANGED => {
             let res = unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) };
             let _ = catch_unwind(AssertUnwindSafe(|| sync_registered_underlay(hwnd)));
             res
@@ -872,18 +933,18 @@ unsafe extern "system" fn window_subclass_wndproc(
     }
 }
 
-fn ensure_window_subclass(window: &gpui::Window, top_hwnd: HWND) {
+fn install_window_subclass(
+    top_hwnd: HWND,
+    scale_factor: f64,
+    is_fullscreen: bool,
+) -> anyhow::Result<()> {
     let key = top_hwnd.0 as isize;
     {
         let guard = WIN_WINDOW_STATES
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if guard.contains_key(&key) {
-            return;
-        }
+        anyhow::ensure!(!guard.contains_key(&key), "video host already registered");
     }
-    let scale_factor = f64::from(window.scale_factor()).max(1.0);
-    let is_fullscreen = window.is_fullscreen();
     // SAFETY: Runs on the UI thread owning `top_hwnd`; restored on `WM_NCDESTROY`.
     let prev_raw = unsafe {
         SetWindowLongPtrW(
@@ -893,7 +954,10 @@ fn ensure_window_subclass(window: &gpui::Window, top_hwnd: HWND) {
         )
     };
     if prev_raw == 0 {
-        return;
+        anyhow::bail!(
+            "installing video host window procedure: {}",
+            std::io::Error::last_os_error()
+        );
     }
     let prev_wndproc = unsafe { std::mem::transmute::<isize, WNDPROC>(prev_raw) };
     WIN_WINDOW_STATES
@@ -909,11 +973,13 @@ fn ensure_window_subclass(window: &gpui::Window, top_hwnd: HWND) {
                 restore_maximized: false,
                 aspect_lock: None,
                 underlay_hwnd: None,
+                touch_zoom: None,
             },
         );
     if !is_fullscreen && unsafe { IsZoomed(top_hwnd).as_bool() } {
         fit_maximized_to_work_area(top_hwnd);
     }
+    Ok(())
 }
 
 const UNDERLAY_CLASS_NAME: PCWSTR = windows::core::w!("IrisVideoUnderlay");
@@ -972,7 +1038,11 @@ impl WinVideoUnderlay {
     pub(crate) fn create(window: &gpui::Window) -> anyhow::Result<Self> {
         let top_hwnd = hwnd(window).ok_or_else(|| anyhow::anyhow!("missing Win32 HWND"))?;
         disable_window_composition_accent(top_hwnd);
-        ensure_window_subclass(window, top_hwnd);
+        install_window_subclass(
+            top_hwnd,
+            f64::from(window.scale_factor()).max(1.0),
+            window.is_fullscreen(),
+        )?;
 
         // SAFETY: Runs on GPUI's UI thread; `GetModuleHandleW(null)` yields the executable module.
         let module = unsafe {
@@ -982,17 +1052,7 @@ impl WinVideoUnderlay {
         let hinst = HINSTANCE(module);
         register_underlay_class(hinst)?;
 
-        let (x, y, w, h) = client_screen_rect(top_hwnd)
-            .map(|r| {
-                (
-                    r.left,
-                    r.top,
-                    (r.right - r.left).max(1),
-                    (r.bottom - r.top).max(1),
-                )
-            })
-            .unwrap_or((0, 0, 1, 1));
-
+        // The popup stays hidden until registration and the first successful position update.
         // Unowned (`hwndParent = None`) popup: owned popups and `WS_CHILD` windows always
         // render above their owner/parent, whereas our DComp target must sit strictly behind
         // GPUI 0.3.0's `topmost = false` DComp target on `top_hwnd`.
@@ -1005,31 +1065,36 @@ impl WinVideoUnderlay {
                 UNDERLAY_CLASS_NAME,
                 PCWSTR::null(),
                 WS_POPUP,
-                x,
-                y,
-                w,
-                h,
+                0,
+                0,
+                1,
+                1,
                 None,
                 None,
                 Some(hinst),
                 None,
             )?
         };
-        let top_key = top_hwnd.0 as isize;
-        let video_key = video_hwnd.0 as isize;
+        // Own the popup before any fallible operation. Drop also undoes a partial registration.
+        let underlay = Self {
+            top_hwnd,
+            video_hwnd,
+        };
         {
             let mut guard = WIN_WINDOW_STATES
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if let Some(st) = guard.get_mut(&top_key) {
-                st.underlay_hwnd = Some(video_key);
-            }
+            let state = guard
+                .get_mut(&(top_hwnd.0 as isize))
+                .ok_or_else(|| anyhow::anyhow!("video host closed during popup creation"))?;
+            anyhow::ensure!(
+                state.underlay_hwnd.is_none(),
+                "video host already has a popup"
+            );
+            state.underlay_hwnd = Some(video_hwnd.0 as isize);
         }
-        sync_video_underlay(top_hwnd, video_hwnd);
-        Ok(Self {
-            top_hwnd,
-            video_hwnd,
-        })
+        sync_video_underlay(top_hwnd, video_hwnd)?;
+        Ok(underlay)
     }
 
     pub(crate) fn top_hwnd(&self) -> isize {
@@ -1545,7 +1610,6 @@ pub(crate) fn toggle_fullscreen(window: &gpui::Window, _always_on_top: bool) {
         && let Some(hwnd) = hwnd(window)
         && unsafe { IsZoomed(hwnd).as_bool() }
     {
-        ensure_window_subclass(window, hwnd);
         let key = hwnd.0 as isize;
         if let Some(st) = WIN_WINDOW_STATES
             .lock()
@@ -1584,7 +1648,6 @@ pub(crate) fn sync_window_aspect_lock(
     lock: Option<super::WindowAspectLock>,
 ) {
     let Some(hwnd) = hwnd(window) else { return };
-    ensure_window_subclass(window, hwnd);
     let key = hwnd.0 as isize;
     if let Some(st) = WIN_WINDOW_STATES
         .lock()
@@ -1655,7 +1718,6 @@ pub(crate) fn prepare_set_window_bounds(
 
 pub(crate) fn sync_fullscreen_shell(window: &gpui::Window, fullscreen: bool, always_on_top: bool) {
     let Some(hwnd) = hwnd(window) else { return };
-    ensure_window_subclass(window, hwnd);
     let key = hwnd.0 as isize;
     let restore_maximized = {
         let mut guard = WIN_WINDOW_STATES
@@ -1956,6 +2018,14 @@ pub(crate) mod pipe {
 mod tests {
     use super::{decode_thumbnail_wic, smtc_playback_rate, timeline_ticks};
     use std::path::Path;
+
+    #[test]
+    fn invalid_video_host_cannot_register_a_subclass_or_position_a_popup() {
+        let missing = super::HWND::default();
+        assert!(super::install_window_subclass(missing, 1., false).is_err());
+        assert!(!super::WIN_WINDOW_STATES.lock().unwrap().contains_key(&0));
+        assert!(super::sync_video_underlay(missing, missing).is_err());
+    }
 
     #[test]
     fn smtc_playback_rate_rejects_non_positive_and_non_finite_speeds() {
