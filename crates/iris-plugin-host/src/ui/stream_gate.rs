@@ -166,6 +166,7 @@ impl WindowSession {
     pub fn advance_overlay_seek(&mut self) -> Option<PollReport> {
         let seek = self.enhance.overlay_generation.seek.0.checked_add(1)?;
         self.enhance.overlay_generation.seek = Id(seek);
+        self.enhance.clock.seek();
         self.enhance.reset_overlays();
         self.enhance
             .pending

@@ -123,6 +123,7 @@ impl EnhancementState {
         self.selections.clear();
         self.media_announced = None;
         self.overlay_generation = next_generation;
+        self.clock = OverlayClock::default();
         self.reset_overlays();
         self.pending.clear();
         self.lut_owner = None;

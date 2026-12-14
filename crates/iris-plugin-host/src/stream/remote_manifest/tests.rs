@@ -441,3 +441,61 @@ fn live_refresh_concurrent_opens_wait_for_fresh_snapshot_and_respect_cancel() {
     assert_eq!(ledger.used(None, Resource::HostBytes), 0);
     assert_eq!(ledger.used(None, Resource::PlaybackSession), 0);
 }
+
+#[test]
+fn live_hls_hints_do_not_escape_the_rewritten_playlist() {
+    for (body, resource_count) in [
+        (
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-ALLOW-CACHE:NO\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:12\n\n#EXTINF:3.968,\nfirst.ts?sig=x\n#EXTINF:3.989,\nsecond.ts?sig=y\n",
+            2,
+        ),
+        (
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-START:TIME-OFFSET=0\n#EXT-X-MEDIA-SEQUENCE:12\n#EXT-X-TARGETDURATION:1\n#EXT-X-MAP:URI=\"init.m4s\"\n#EXT-BILI-AUX:a705d0|K|3aa86|ce029485\n#EXTINF:1.00,3aa86|ce029485\nfirst.m4s\n#EXT-BILI-AUX:a70990|N|23299|e1475274\n#EXTINF:1.00,23299|e1475274\nsecond.m4s\n",
+            3,
+        ),
+    ] {
+        let (factory, grant, _) = factory();
+        let (url, rx, thread) = server(vec![response(body)]);
+        let converted = convert(&factory, &resource(&grant, &url), &HttpCancel::default()).unwrap();
+        assert!(converted.live);
+        let output = render(&converted).unwrap();
+        let text = std::str::from_utf8(&output.documents[0].bytes).unwrap();
+        assert_eq!(
+            text.matches("http://127.0.0.1:50123/token/").count(),
+            resource_count
+        );
+        assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:12\n"));
+        assert_eq!(text.matches("#EXTINF:").count(), 2);
+        for removed in [
+            "ALLOW-CACHE",
+            "START:",
+            "AUX:",
+            "ce029485",
+            "sig=",
+            "ENDLIST",
+        ] {
+            assert!(!text.contains(removed));
+        }
+        rx.recv().unwrap();
+        thread.join().unwrap();
+    }
+}
+
+#[test]
+fn live_hls_hints_cannot_introduce_references_or_unknown_extensions() {
+    for hint in [
+        "#EXT-X-ALLOW-CACHE:URI=secret",
+        "#EXT-X-ALLOW-CACHE:YES\n#EXT-X-ALLOW-CACHE:NO",
+        "#EXT-X-START:TIME-OFFSET=NaN",
+        "#EXT-X-START:TIME-OFFSET=0,URI=\"http://example.invalid\"",
+        "#EXT-BILI-AUX:abc|K|123|http://example.invalid",
+        "#EXT-BILI-UNKNOWN:abc|K|123|ef",
+        "#EXT-X-PART:URI=\"unbound.m4s\"",
+    ] {
+        let text = format!("#EXTM3U\n{hint}\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nseg.ts\n");
+        assert!(
+            hls_parse::parse_media(&text, TrackKind::Video, |_, _, _| Ok("seg".into())).is_err(),
+            "{hint}"
+        );
+    }
+}

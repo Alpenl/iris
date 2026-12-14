@@ -139,6 +139,8 @@ pub(crate) fn parse_media(
                 | "#EXT-X-TARGETDURATION"
                 | "#EXT-X-MEDIA-SEQUENCE"
                 | "#EXT-X-DISCONTINUITY-SEQUENCE"
+                | "#EXT-X-ALLOW-CACHE"
+                | "#EXT-X-START"
                 | "#EXT-X-PLAYLIST-TYPE" => {
                     if !seen.insert(name) || !track.segments.is_empty() {
                         return Err(ErrorCode::InvalidArgument);
@@ -148,6 +150,14 @@ pub(crate) fn parse_media(
                         "#EXT-X-VERSION" => {
                             parse_version(value).map_err(map_hls_error)?;
                         }
+                        // These are playback hints. The relay streams segments on demand
+                        // and the player chooses the live edge from the rewritten window.
+                        "#EXT-X-ALLOW-CACHE" => {
+                            if !matches!(value, "YES" | "NO") {
+                                return Err(ErrorCode::InvalidArgument);
+                            }
+                        }
+                        "#EXT-X-START" => validate_start(value)?,
                         "#EXT-X-TARGETDURATION" => {
                             let n = decimal(value)?;
                             if n == 0 || n > 86400 {
@@ -164,6 +174,21 @@ pub(crate) fn parse_media(
                                 return Err(ErrorCode::InvalidArgument);
                             }
                         }
+                    }
+                }
+                // Per-segment diagnostic metadata, never a resource or playback directive.
+                "#EXT-BILI-AUX" => {
+                    let mut fields = value.ok_or(ErrorCode::InvalidArgument)?.split('|');
+                    let hex = |s: &str| {
+                        (1..=16).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+                    };
+                    if !fields.next().is_some_and(hex)
+                        || !matches!(fields.next(), Some("K" | "N"))
+                        || !fields.next().is_some_and(hex)
+                        || !fields.next().is_some_and(hex)
+                        || fields.next().is_some()
+                    {
+                        return Err(ErrorCode::InvalidArgument);
                     }
                 }
                 "#EXTINF" => {
@@ -274,6 +299,26 @@ pub(crate) fn parse_media(
         return Err(ErrorCode::InvalidArgument);
     }
     Ok((track, !ended))
+}
+
+fn validate_start(value: &str) -> Result<(), ErrorCode> {
+    let mut attrs = attributes(value)?;
+    let offset = take(&mut attrs, "TIME-OFFSET", false)?;
+    let unsigned = offset.strip_prefix('-').unwrap_or(&offset);
+    if !unsigned.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || !unsigned.parse::<f64>().is_ok_and(f64::is_finite)
+    {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    if let Some((precise, quoted)) = attrs.remove("PRECISE")
+        && (quoted || !matches!(precise.as_str(), "YES" | "NO"))
+    {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    if !attrs.is_empty() {
+        return Err(ErrorCode::Unsupported);
+    }
+    Ok(())
 }
 
 fn range_end(range: &ByteRange) -> Result<u64, ErrorCode> {

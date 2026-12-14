@@ -176,3 +176,76 @@ fn submit_rejects_unknown_fields_and_charges_bounded_overlay_bytes() {
     drop((bad_blob, good, bank));
     assert_eq!(ledger.used(None, Resource::HostBytes), 0);
 }
+
+#[test]
+fn scrolling_rows_survive_expiry_and_sliding_window_replacement() {
+    let ledger = Ledger::default();
+    let generation = Generation::default();
+    let mut bank = OverlayBank::new(ledger.clone(), Id(1), generation, 30_000);
+    let submit = |bank: &mut OverlayBank, cues: &[TimedCue]| {
+        bank.submit(
+            "a",
+            Id(1),
+            generation,
+            "track",
+            bank.window().revision,
+            &blob(&ledger, "a", cues),
+            false,
+        )
+        .unwrap();
+    };
+    let active = cue(2, 44_500);
+    submit(&mut bank, &[cue(1, 44_000), active.clone()]);
+    let before = bank.frame(44_990, false, 1.).unwrap();
+    assert_ne!(before.cues[0].y, before.cues[1].y);
+    let row = before.cues[1].y;
+    assert_eq!(bank.frame(45_000, false, 1.).unwrap().cues[0].y, row);
+    assert!(bank.advance(Id(1), generation, 45_000).unwrap());
+    submit(&mut bank, &[active, cue(3, 45_000)]);
+    let after = bank.frame(45_010, false, 1.).unwrap();
+    assert_eq!(after.cues[0].y, row);
+    assert_ne!(after.cues[1].y, row);
+    assert!(after.cues[0].progress > before.cues[1].progress);
+}
+
+#[test]
+fn scrolling_clock_advances_evenly_through_jittery_video_timestamps() {
+    let now = Instant::now();
+    let mut clock = OverlayClock::default();
+    clock.update(10., 1., false, false, 20., now);
+    let mut prev = clock.position_ms(now);
+    let mut steps = Vec::new();
+    for i in 1..=120 {
+        let t = now + Duration::from_secs_f64(i as f64 / 120.);
+        if i % 5 == 0 {
+            // A 24 Hz native sample can arrive a display frame early or late.
+            let error = if i % 10 == 0 { 0.009 } else { -0.009 };
+            clock.update(10. + i as f64 / 120. + error, 1., false, false, 20., t);
+        }
+        let pos = clock.position_ms(t);
+        steps.push(pos as i64 - prev as i64);
+        prev = pos;
+    }
+    let range = (*steps.iter().min().unwrap(), *steps.iter().max().unwrap());
+    assert!(range.0 >= 8 && range.1 <= 9, "frame steps in ms: {range:?}");
+    assert!(prev.abs_diff(11_000) < 10);
+    clock.update(3., 1., false, false, 20., now + Duration::from_secs(1));
+    assert_eq!(clock.position_ms(now + Duration::from_secs(1)), 3000);
+}
+
+#[test]
+fn overlay_clock_discards_correction_on_seek_speed_change_and_pause() {
+    let now = Instant::now();
+    let mut clock = OverlayClock::default();
+    clock.update(2., 1., false, false, 20., now);
+    let sample = now + Duration::from_millis(250);
+    clock.update(2.2, 1., false, false, 20., sample);
+    assert_eq!(clock.position_ms(sample), 2250);
+    assert_eq!(clock.position_ms(sample + Duration::from_secs(1)), 3200);
+    clock.seek();
+    assert_eq!(clock.position_ms(sample), 2200);
+    clock.update(2.25, 2., false, false, 20., sample);
+    assert_eq!(clock.position_ms(sample + Duration::from_millis(250)), 2750);
+    clock.update(2.3, 2., true, false, 20., sample);
+    assert_eq!(clock.position_ms(sample + Duration::from_millis(250)), 2300);
+}
