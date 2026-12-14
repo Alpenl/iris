@@ -6,7 +6,8 @@ use std::time::Instant;
 
 use gpui::{Context, Window};
 use iris_app::{
-    EffectiveShellConfig, PresetSwitchOutcome, WorkbenchDomainChanges, WorkbenchSyncSnapshot,
+    GuardedPresetSwitchOutcome, PresetSwitchOutcome, WorkbenchDomainChanges, WorkbenchEnterOutcome,
+    WorkbenchExitReason, WorkbenchSyncSnapshot,
 };
 use iris_core::catalog::SidebarMode;
 use iris_core::library::{SortBy, SortOrder};
@@ -23,11 +24,16 @@ use super::window_manager::{PluginLifecycleBroadcast, WindowManager};
 use crate::platform;
 use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
 
+fn is_normal_window(window: &Window) -> bool {
+    !window.is_fullscreen()
+        && !window.is_maximized()
+        && !matches!(window.window_bounds(), gpui::WindowBounds::Maximized(_))
+}
+
 impl WindowShell {
     pub(super) fn sync_theme_tokens(&mut self, cx: &mut Context<Self>) {
         let (theme_id, plugin_theme, scale) = self.app.select_active_theme();
-        self.chrome.cached_shell_config =
-            EffectiveShellConfig::resolve(self.settings(), plugin_theme.as_ref());
+        self.refresh_cached_shell_config();
         // Never let a newly opening secondary window (before plugin replay) or a disconnected
         // 5th+ native-only window clobber sibling windows' active global plugin theme/icons
         // with a Graphite fallback.
@@ -345,8 +351,16 @@ impl WindowShell {
     /// Guardrail #3: One-click safety escape that disables `UiTheme` plugins, clears
     /// chrome style overrides, and restores the default Graphite appearance.
     pub(super) fn reset_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let restore_wb_size = self
+            .app
+            .active_custom_workbench()
+            .and_then(|wb| wb.pre_enter_normal_size);
+        let had_custom_workbench = self.app.active_custom_workbench().is_some();
         self.overlays.close_all();
         self.overlays.focus = Default::default();
+        self.pending_workbench_consent = None;
+        self.pending_preset_stream_guard = None;
+        self.workbench_assets = None;
         self.catalog_ui.sidebar_kb_active = false;
         self.text_inputs.active_form_key = None;
         settings_keys::clear_all(&mut self.text_inputs);
@@ -358,8 +372,21 @@ impl WindowShell {
         let cleared_ids = outcome.cleared_sidebar_plugins.clone();
         self.apply_plugin_outcome(outcome.plugin_outcome, Some(window), cx);
         self.apply_workbench_changes(outcome.workbench, Some(window), cx);
+        if had_custom_workbench
+            && let Some((w, h)) = restore_wb_size
+            && is_normal_window(window)
+        {
+            self.apply_preset_window_resize(
+                ((w as f32).max(480.), (h as f32).max(300.)),
+                Some(window),
+                cx,
+            );
+        }
         let wid = self.window_id;
         cx.defer(move |cx| {
+            if had_custom_workbench {
+                WindowManager::close_auxiliary_windows_for_parent(wid, cx);
+            }
             WindowManager::broadcast_plugin_lifecycle(
                 wid,
                 PluginLifecycleBroadcast::ResetAppearance(cleared_ids),
@@ -372,6 +399,166 @@ impl WindowShell {
             loc.pick("已恢复默认石墨外观", "Restored default Graphite appearance"),
             cx,
         );
+    }
+
+    fn normal_window_size_u32(&self, window: &Window) -> Option<(u32, u32)> {
+        if !is_normal_window(window) {
+            return None;
+        }
+        let b = window.bounds();
+        let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
+        if w.is_finite() && h.is_finite() && w >= 480. && h >= 300. {
+            Some((w.round() as u32, h.round() as u32))
+        } else {
+            None
+        }
+    }
+
+    fn enter_custom_workbench_inner(
+        &mut self,
+        plugin_id: &str,
+        user_approved: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let normal_size = self.normal_window_size_u32(window);
+        match self
+            .app
+            .select_custom_workbench(plugin_id, normal_size, user_approved)
+        {
+            Ok(WorkbenchEnterOutcome::ConsentRequired(prompt)) => {
+                self.overlays.close_menus();
+                self.pending_workbench_consent = Some(*prompt);
+                self.reconcile_input_focus(window, cx);
+                self.wake_cursor(cx);
+                self.notify_ui(cx);
+            }
+            Ok(WorkbenchEnterOutcome::Entered {
+                initial_size,
+                frame_override,
+                closed_auxiliary,
+                ..
+            }) => {
+                self.pending_workbench_consent = None;
+                self.overlays.close_all();
+                if !closed_auxiliary.is_empty() {
+                    let wid = self.window_id;
+                    cx.defer(move |cx| {
+                        for target_id in closed_auxiliary {
+                            WindowManager::close_auxiliary_window(wid, &target_id, cx);
+                        }
+                    });
+                }
+                self.sync_custom_workbench_assets();
+                // Window-local shell refresh only: NEVER mutate settings.window_frame
+                // and NEVER call `WindowManager::defer_workbench_sync`.
+                self.refresh_cached_shell_config();
+                self.reconcile_app_menu();
+                if platform::IS_MACOS {
+                    self.sync_macos_traffic_lights(window, cx);
+                }
+                if frame_override.is_some() && self.titlebar_hover_poll_active() {
+                    self.arm_chrome_hide(cx);
+                }
+                if let Some((w, h)) = initial_size
+                    && is_normal_window(window)
+                {
+                    self.apply_preset_window_resize(
+                        ((w as f32).max(480.), (h as f32).max(300.)),
+                        Some(window),
+                        cx,
+                    );
+                }
+                self.sync_viewport_effects(cx);
+                self.reconcile_input_focus(window, cx);
+                self.notify_ui(cx);
+            }
+            Err(message) => {
+                self.show_error_toast(message, cx);
+                self.notify_ui(cx);
+            }
+        }
+    }
+
+    /// Switches THIS window into `plugin_id`'s custom workbench, prompting for host-derived
+    /// consent on first entry and applying window-local frame override & one-shot initial size.
+    pub(in crate::ui) fn open_custom_workbench_from_ui(
+        &mut self,
+        plugin_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.enter_custom_workbench_inner(plugin_id, false, window, cx);
+    }
+
+    /// Approves the pending custom workbench consent modal and enters the custom workbench.
+    pub(in crate::ui) fn confirm_custom_workbench_consent(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(prompt) = self.pending_workbench_consent.take() else {
+            return;
+        };
+        self.enter_custom_workbench_inner(&prompt.plugin_id, true, window, cx);
+    }
+
+    /// Dismisses the pending custom workbench consent modal without entering the workbench.
+    pub(in crate::ui) fn cancel_custom_workbench_consent(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_workbench_consent.take().is_some() {
+            self.reconcile_input_focus(window, cx);
+            self.notify_ui(cx);
+        }
+    }
+
+    /// Exits THIS window's custom workbench back to the default host UI, closing child
+    /// auxiliary windows, releasing scoped workbench assets, and restoring `pre_enter_normal_size`
+    /// with zero mutation to sibling windows or shared settings.
+    pub(in crate::ui) fn exit_custom_workbench_from_ui(
+        &mut self,
+        reason: WorkbenchExitReason,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let wid = self.window_id;
+        let outcome = self.app.exit_custom_workbench(reason);
+        self.pending_workbench_consent = None;
+        self.workbench_assets = None;
+        self.overlays.close_menus();
+        cx.defer(move |cx| WindowManager::close_auxiliary_windows_for_parent(wid, cx));
+
+        self.refresh_cached_shell_config();
+        self.sync_theme_tokens(cx);
+        self.reconcile_app_menu();
+        if platform::IS_MACOS {
+            self.sync_macos_traffic_lights(window, cx);
+        }
+        if let Some(out) = outcome {
+            if let Some((w, h)) = out.restore_normal_size
+                && is_normal_window(window)
+            {
+                self.apply_preset_window_resize(
+                    ((w as f32).max(480.), (h as f32).max(300.)),
+                    Some(window),
+                    cx,
+                );
+            }
+            if let Some(notice) = out.fault_notice {
+                self.show_error_toast(notice, cx);
+            }
+        }
+        self.sync_viewport_effects(cx);
+        self.reconcile_input_focus(window, cx);
+        self.notify_ui(cx);
+    }
+
+    /// Cleanly relaunches Iris into normal mode from Safe Mode.
+    pub(in crate::ui) fn relaunch_normal_action(&mut self, cx: &mut Context<Self>) {
+        cx.defer(WindowManager::relaunch_normal_from_safe_mode);
     }
 
     pub(super) fn set_sidebar_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
@@ -451,6 +638,11 @@ impl WindowShell {
         toast: Option<String>,
     ) {
         self.overlays.close_menus();
+        if self.app.active_custom_workbench().is_none() && self.workbench_assets.is_some() {
+            self.workbench_assets = None;
+            let wid = self.window_id;
+            cx.defer(move |cx| WindowManager::close_auxiliary_windows_for_parent(wid, cx));
+        }
         for pid in &outcome.cleared_sidebar_plugins {
             self.clear_plugin_sidebar_runtime(pid);
         }
@@ -478,28 +670,87 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
+    fn activate_preset_inner(
+        &mut self,
+        id: &str,
+        confirmed: bool,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let win_size = self.current_window_size_for_preset(window.as_deref());
+        let peer_streams = WindowManager::peer_active_stream_plugins(self.window_id, cx);
+        match self.app.try_switch_preset_guarded(
+            id,
+            win_size,
+            &peer_streams,
+            confirmed,
+            Instant::now(),
+        ) {
+            GuardedPresetSwitchOutcome::NotFound => {}
+            GuardedPresetSwitchOutcome::NeedsConfirmation {
+                preset_id,
+                affected_plugins,
+            } => {
+                self.overlays.close_menus();
+                self.pending_preset_stream_guard = Some((preset_id, affected_plugins));
+                if let Some(w) = window.as_deref_mut() {
+                    self.reconcile_input_focus(w, cx);
+                } else {
+                    self.chrome.pending_focus_reconcile = true;
+                }
+                self.wake_cursor(cx);
+                self.notify_ui(cx);
+            }
+            GuardedPresetSwitchOutcome::Switched(outcome) => {
+                self.pending_preset_stream_guard = None;
+                let loc = self.ui_locale();
+                let name = self
+                    .app
+                    .find_preset(&outcome.active_preset_id)
+                    .map(|p| p_str::preset_display_name(loc, &p))
+                    .unwrap_or_else(|| outcome.active_preset_name.clone());
+                self.apply_preset_switch_outcome(
+                    *outcome,
+                    window,
+                    cx,
+                    Some(p_str::switched_toast(loc, &name)),
+                );
+            }
+        }
+    }
+
     pub(in crate::ui) fn activate_preset(
         &mut self,
         id: &str,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let win_size = self.current_window_size_for_preset(window.as_deref());
-        let Some(outcome) = self.app.switch_preset(id, win_size, Instant::now()) else {
+        self.activate_preset_inner(id, false, window, cx);
+    }
+
+    /// Confirms a pending global preset switch after warning about actively streaming plugins
+    /// in this or sibling windows.
+    pub(in crate::ui) fn confirm_preset_stream_guard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((preset_id, _)) = self.pending_preset_stream_guard.take() else {
             return;
         };
-        let loc = self.ui_locale();
-        let name = self
-            .app
-            .find_preset(&outcome.active_preset_id)
-            .map(|p| p_str::preset_display_name(loc, &p))
-            .unwrap_or_else(|| outcome.active_preset_name.clone());
-        self.apply_preset_switch_outcome(
-            outcome,
-            window,
-            cx,
-            Some(p_str::switched_toast(loc, &name)),
-        );
+        self.activate_preset_inner(&preset_id, true, Some(window), cx);
+    }
+
+    /// Cancels a pending global preset stream guard without disturbing active streams.
+    pub(in crate::ui) fn cancel_preset_stream_guard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_preset_stream_guard.take().is_some() {
+            self.reconcile_input_focus(window, cx);
+            self.notify_ui(cx);
+        }
     }
 
     pub(in crate::ui) fn cycle_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -509,25 +760,50 @@ impl WindowShell {
 
     pub(in crate::ui) fn reapply_active_preset(
         &mut self,
-        window: Option<&mut Window>,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        let active_id = self.settings().active_preset.clone();
         let win_size = self.current_window_size_for_preset(window.as_deref());
-        let Some(outcome) = self.app.reapply_active_preset(win_size, Instant::now()) else {
-            return;
-        };
-        let loc = self.ui_locale();
-        let name = self
-            .app
-            .find_preset(&outcome.active_preset_id)
-            .map(|p| p_str::preset_display_name(loc, &p))
-            .unwrap_or_else(|| outcome.active_preset_name.clone());
-        self.apply_preset_switch_outcome(
-            outcome,
-            window,
-            cx,
-            Some(p_str::reapplied_toast(loc, &name)),
-        );
+        let peer_streams = WindowManager::peer_active_stream_plugins(self.window_id, cx);
+        match self.app.try_switch_preset_guarded(
+            &active_id,
+            win_size,
+            &peer_streams,
+            false,
+            Instant::now(),
+        ) {
+            GuardedPresetSwitchOutcome::NotFound => {}
+            GuardedPresetSwitchOutcome::NeedsConfirmation {
+                preset_id,
+                affected_plugins,
+            } => {
+                self.overlays.close_menus();
+                self.pending_preset_stream_guard = Some((preset_id, affected_plugins));
+                if let Some(w) = window.as_deref_mut() {
+                    self.reconcile_input_focus(w, cx);
+                } else {
+                    self.chrome.pending_focus_reconcile = true;
+                }
+                self.wake_cursor(cx);
+                self.notify_ui(cx);
+            }
+            GuardedPresetSwitchOutcome::Switched(outcome) => {
+                self.pending_preset_stream_guard = None;
+                let loc = self.ui_locale();
+                let name = self
+                    .app
+                    .find_preset(&outcome.active_preset_id)
+                    .map(|p| p_str::preset_display_name(loc, &p))
+                    .unwrap_or_else(|| outcome.active_preset_name.clone());
+                self.apply_preset_switch_outcome(
+                    *outcome,
+                    window,
+                    cx,
+                    Some(p_str::reapplied_toast(loc, &name)),
+                );
+            }
+        }
     }
 
     pub(in crate::ui) fn update_preset_from_current(

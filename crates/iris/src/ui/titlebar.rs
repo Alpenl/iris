@@ -15,16 +15,19 @@
 //!   compact 40px Win11 caption strip: `[Pin]` + OS trio (`WindowControlArea::{Min, Max, Close}`)
 //!   with shared inactive dimming & `#C42B1C` Close hover
 
+use std::rc::Rc;
+
 use super::kit::icon_px;
 use crate::ui::kit::IconSize;
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, Entity, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, Rgba, Stateful, StatefulInteractiveElement,
-    StyleRefinement, Styled, Window, WindowControlArea, canvas, div, prelude::FluentBuilder, px,
-    rgb,
+    AccessibleAction, AnyElement, App, Context, Div, ElementId, Entity, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Rgba, Role,
+    SharedString, Stateful, StatefulInteractiveElement, StyleRefinement, Styled, Window,
+    WindowControlArea, canvas, div, prelude::FluentBuilder, px, rgb,
 };
-use iris_app::UpdaterState;
+use iris_app::{UpdaterState, WorkbenchExitReason};
 use iris_core::locale::UiLocale;
+use iris_core::safe_mode::SafeModeReason;
 use iris_core::settings::{Side, WindowFrame};
 
 use super::WindowShell;
@@ -206,6 +209,8 @@ pub(super) fn render_titlebar(
         .items_center()
         .gap(px(if mac { 4. } else { 2. }))
         .when(mac, |d| d.pr(px(10.)))
+        .children(render_safe_mode_controls(model, m, modal_open, compact, t))
+        .children(render_workbench_controls(model, m, modal_open, compact, t))
         .children(render_update_pill(model, m, modal_open, compact, t))
         .child(render_preset_pill(model, m, modal_open, compact, t))
         .child(render_frameless_button(model, m, t))
@@ -249,12 +254,16 @@ pub(super) fn render_titlebar(
         })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum AppMenuAction {
     NewWindow,
     OpenFile,
     OpenFolder,
     OpenUrl,
+    ManagePlugins,
+    RelaunchNormal,
+    SelectWorkbench { plugin_id: String, name: String },
+    ExitWorkbench,
     Palette,
     PrivacyMode,
     Shortcuts,
@@ -263,21 +272,46 @@ enum AppMenuAction {
     Quit,
 }
 
-const APP_MENU_LAYOUT: &[Option<AppMenuAction>] = &[
-    Some(AppMenuAction::NewWindow),
-    None,
-    Some(AppMenuAction::OpenFile),
-    Some(AppMenuAction::OpenFolder),
-    Some(AppMenuAction::OpenUrl),
-    None,
-    Some(AppMenuAction::Palette),
-    Some(AppMenuAction::PrivacyMode),
-    Some(AppMenuAction::Shortcuts),
-    Some(AppMenuAction::ResetAppearance),
-    None,
-    Some(AppMenuAction::Settings),
-    Some(AppMenuAction::Quit),
-];
+fn app_menu_layout(m: &WindowShell) -> Vec<Option<AppMenuAction>> {
+    let mut items = vec![
+        Some(AppMenuAction::NewWindow),
+        None,
+        Some(AppMenuAction::OpenFile),
+        Some(AppMenuAction::OpenFolder),
+        Some(AppMenuAction::OpenUrl),
+    ];
+    if m.app.is_safe_mode() {
+        items.push(None);
+        items.push(Some(AppMenuAction::ManagePlugins));
+        items.push(Some(AppMenuAction::RelaunchNormal));
+    } else {
+        let workbenches = m.app.workbenches();
+        let active_workbench = m.app.active_custom_workbench().is_some();
+        if !workbenches.is_empty() || active_workbench {
+            items.push(None);
+            for (plugin_id, name, _) in workbenches {
+                items.push(Some(AppMenuAction::SelectWorkbench {
+                    plugin_id: plugin_id.to_owned(),
+                    name: name.to_owned(),
+                }));
+            }
+            if active_workbench {
+                items.push(Some(AppMenuAction::ExitWorkbench));
+            }
+        }
+    }
+    items.extend([
+        None,
+        Some(AppMenuAction::Palette),
+        Some(AppMenuAction::PrivacyMode),
+        Some(AppMenuAction::Shortcuts),
+        Some(AppMenuAction::ResetAppearance),
+        None,
+        Some(AppMenuAction::Settings),
+        Some(AppMenuAction::Quit),
+    ]);
+    items
+}
 
 impl WindowShell {
     pub(in crate::ui) fn toggle_app_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -320,6 +354,20 @@ impl WindowShell {
                 self.open_stream_url_action(&OpenStreamUrl, window, cx);
                 self.notify_ui(cx);
             }
+            AppMenuAction::ManagePlugins => {
+                self.open_settings_tab(Some(SettingsTab::Plugins), Some(window), cx);
+                self.wake_cursor(cx);
+                self.notify_ui(cx);
+            }
+            AppMenuAction::RelaunchNormal => {
+                self.relaunch_normal_action(cx);
+            }
+            AppMenuAction::SelectWorkbench { plugin_id, .. } => {
+                self.open_custom_workbench_from_ui(&plugin_id, window, cx);
+            }
+            AppMenuAction::ExitWorkbench => {
+                self.exit_custom_workbench_from_ui(WorkbenchExitReason::UserExit, window, cx);
+            }
             AppMenuAction::Palette => {
                 self.open_command_palette(&OpenCommandPalette, window, cx);
             }
@@ -353,7 +401,8 @@ impl WindowShell {
         if !self.app_menu_visible() {
             return false;
         }
-        let len = APP_MENU_LAYOUT.len();
+        let layout = app_menu_layout(self);
+        let len = layout.len();
         let current_idx = self.overlays.app_menu.and_then(|menu| menu.index);
         match key {
             "escape" => {
@@ -363,7 +412,7 @@ impl WindowShell {
             "up" | "down" => {
                 let delta = if key == "down" { 1 } else { -1 };
                 if let Some(idx) = ListCursor::skip_non_selectable(current_idx, delta, len, |i| {
-                    APP_MENU_LAYOUT[i].is_some()
+                    layout[i].is_some()
                 }) {
                     if let Some(menu) = self.overlays.app_menu.as_mut() {
                         menu.index = Some(idx);
@@ -376,7 +425,7 @@ impl WindowShell {
             }
             "home" | "end" => {
                 if let Some(idx) =
-                    ListCursor::edge_selectable(key == "end", len, |i| APP_MENU_LAYOUT[i].is_some())
+                    ListCursor::edge_selectable(key == "end", len, |i| layout[i].is_some())
                 {
                     if let Some(menu) = self.overlays.app_menu.as_mut() {
                         menu.index = Some(idx);
@@ -391,7 +440,7 @@ impl WindowShell {
                 let Some(idx) = current_idx else {
                     return key == "space";
                 };
-                if let Some(Some(action)) = APP_MENU_LAYOUT.get(idx).copied() {
+                if let Some(Some(action)) = layout.get(idx).cloned() {
                     self.execute_app_menu_action(action, window, cx);
                     return true;
                 }
@@ -416,90 +465,136 @@ pub(super) fn render_app_menu(
     let top = f32::from(t.titlebar_h) + 2.;
     let max_h = (f32::from(vp.height) - top - 8.).clamp(96., 420.);
     let focused_idx = m.overlays.app_menu.and_then(|menu| menu.index);
+    let active_wb_plugin = m
+        .app
+        .active_custom_workbench()
+        .map(|wb| wb.plugin_id.as_str());
 
-    let rows: Vec<AnyElement> = APP_MENU_LAYOUT
-        .iter()
-        .copied()
+    let layout = app_menu_layout(m);
+    let rows: Vec<AnyElement> = layout
+        .into_iter()
         .enumerate()
         .map(|(idx, entry)| {
             let Some(action) = entry else {
                 return menu_divider(t).into_any_element();
             };
-            let (id, glyph, label, shortcut, active_accent) = match action {
+            let (id, glyph, label, shortcut, active_accent): (
+                ElementId,
+                Icon,
+                SharedString,
+                Option<SharedString>,
+                bool,
+            ) = match &action {
                 AppMenuAction::NewWindow => (
-                    "app-menu-new-window",
+                    "app-menu-new-window".into(),
                     Icon::Plus,
-                    action_title(loc, "new_window"),
+                    action_title(loc, "new_window").into(),
                     m.key_hint("new_window"),
                     false,
                 ),
                 AppMenuAction::OpenFile => (
-                    "app-menu-open-file",
+                    "app-menu-open-file".into(),
                     Icon::FolderOpen,
-                    action_title(loc, "open_file"),
+                    action_title(loc, "open_file").into(),
                     m.key_hint("open_file"),
                     false,
                 ),
                 AppMenuAction::OpenFolder => (
-                    "app-menu-open-folder",
+                    "app-menu-open-folder".into(),
                     Icon::Folder,
-                    action_title(loc, "open_folder"),
+                    action_title(loc, "open_folder").into(),
                     m.key_hint("open_folder"),
                     false,
                 ),
                 AppMenuAction::OpenUrl => (
-                    "app-menu-open-url",
+                    "app-menu-open-url".into(),
                     Icon::Globe,
-                    chrome::open_stream_label(loc),
+                    chrome::open_stream_label(loc).into(),
                     m.key_hint("open_url"),
                     false,
                 ),
+                AppMenuAction::ManagePlugins => (
+                    "app-menu-manage-plugins".into(),
+                    Icon::Puzzle,
+                    loc.pick("管理插件", "Manage Plugins").into(),
+                    None,
+                    false,
+                ),
+                AppMenuAction::RelaunchNormal => (
+                    "app-menu-relaunch-normal".into(),
+                    Icon::Refresh,
+                    loc.pick("正常重新启动", "Relaunch Normally").into(),
+                    None,
+                    true,
+                ),
+                AppMenuAction::SelectWorkbench { plugin_id, name } => {
+                    let is_active = active_wb_plugin == Some(plugin_id.as_str());
+                    let label = match loc {
+                        UiLocale::ZhHans => format!("工作台：{name}"),
+                        UiLocale::En => format!("Workbench: {name}"),
+                    };
+                    (
+                        ("app-menu-workbench", idx).into(),
+                        if is_active { Icon::Check } else { Icon::Puzzle },
+                        label.into(),
+                        None,
+                        is_active,
+                    )
+                }
+                AppMenuAction::ExitWorkbench => (
+                    "app-menu-exit-workbench".into(),
+                    Icon::Close,
+                    loc.pick("退出工作台", "Exit Workbench").into(),
+                    None,
+                    true,
+                ),
                 AppMenuAction::Palette => (
-                    "app-menu-palette",
+                    "app-menu-palette".into(),
                     Icon::Command,
-                    action_title(loc, "open_palette"),
+                    action_title(loc, "open_palette").into(),
                     m.key_hint("open_palette"),
                     false,
                 ),
                 AppMenuAction::PrivacyMode => {
                     let on = m.settings().privacy_mode;
                     (
-                        "app-menu-privacy-mode",
+                        "app-menu-privacy-mode".into(),
                         if on { Icon::Check } else { Icon::Info },
                         if on {
                             loc.pick("隐私模式（已开启）", "Privacy Mode (On)")
                         } else {
                             loc.pick("隐私模式", "Privacy Mode")
-                        },
+                        }
+                        .into(),
                         m.key_hint("toggle_privacy_mode"),
                         on,
                     )
                 }
                 AppMenuAction::Shortcuts => (
-                    "app-menu-shortcuts",
+                    "app-menu-shortcuts".into(),
                     Icon::Sliders,
-                    loc.pick("快捷键设置…", "Keyboard Shortcuts…"),
+                    loc.pick("快捷键设置…", "Keyboard Shortcuts…").into(),
                     None,
                     false,
                 ),
                 AppMenuAction::ResetAppearance => (
-                    "app-menu-reset-appearance",
+                    "app-menu-reset-appearance".into(),
                     Icon::Refresh,
-                    chrome::reset_appearance_label(loc),
+                    chrome::reset_appearance_label(loc).into(),
                     m.key_hint("reset_appearance"),
                     false,
                 ),
                 AppMenuAction::Settings => (
-                    "app-menu-settings",
+                    "app-menu-settings".into(),
                     Icon::Settings,
-                    action_title(loc, "open_settings"),
+                    action_title(loc, "open_settings").into(),
                     m.key_hint("open_settings"),
                     false,
                 ),
                 AppMenuAction::Quit => (
-                    "app-menu-quit",
+                    "app-menu-quit".into(),
                     Icon::Close,
-                    action_title(loc, "quit"),
+                    action_title(loc, "quit").into(),
                     m.key_hint("quit"),
                     false,
                 ),
@@ -510,7 +605,7 @@ pub(super) fn render_app_menu(
                 t,
             )
             .on_click(model_listener(model, move |this, _, w, cx| {
-                this.execute_app_menu_action(action, w, cx);
+                this.execute_app_menu_action(action.clone(), w, cx);
             }))
             .into_any_element()
         })
@@ -948,6 +1043,302 @@ fn render_title_breadcrumb(
             .child(ellipsis_text(file).flex_1().text_color(t.text))
             .into_any_element(),
     )
+}
+
+fn titlebar_pill_height(t: ThemeTokens) -> gpui::Pixels {
+    px((f32::from(t.control_h_sm) - 2.).max(if platform::IS_MACOS { 22. } else { 20. }))
+}
+
+struct TitlebarActionPill<'a> {
+    id: ElementId,
+    glyph: Icon,
+    label: SharedString,
+    aria_label: SharedString,
+    tooltip_text: SharedString,
+    disabled_tip: &'a str,
+    disabled: bool,
+    highlight: bool,
+    max_w: Option<f32>,
+}
+
+fn render_titlebar_action_pill(
+    model: &Entity<WindowShell>,
+    spec: TitlebarActionPill<'_>,
+    t: ThemeTokens,
+    on_trigger: impl Fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>) + 'static,
+) -> AnyElement {
+    let disabled = spec.disabled;
+    let border_rest = if spec.highlight {
+        t.accent
+    } else {
+        t.line_strong
+    };
+    let icon_color = if spec.highlight { t.accent } else { t.text_dim };
+    let text_color = if spec.highlight { t.text } else { t.text_muted };
+    let tip_text = if disabled {
+        SharedString::from(spec.disabled_tip.to_owned())
+    } else {
+        spec.tooltip_text
+    };
+    let trigger = Rc::new(on_trigger);
+    let trigger_click = Rc::clone(&trigger);
+    let weak_a11y = model.downgrade();
+
+    div()
+        .id(spec.id)
+        .role(Role::Button)
+        .aria_label(spec.aria_label)
+        .flex_none()
+        .h(titlebar_pill_height(t))
+        .when_some(spec.max_w, |d, max_w| d.max_w(px(max_w)))
+        .px(px(7.))
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .rounded(t.radius_md)
+        .border_1()
+        .border_color(border_rest)
+        .bg(t.panel)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .tooltip(tip(tip_text, None))
+        .when(!disabled, |d| {
+            d.cursor_pointer()
+                .hover(move |s| s.bg(t.hover).border_color(t.accent))
+                .active(move |s| s.bg(t.selected))
+                .on_click(model_listener(model, move |this, _, w, cx| {
+                    trigger_click(this, w, cx);
+                }))
+                .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                    let trigger_a11y = Rc::clone(&trigger);
+                    let _ = weak_a11y.update(cx, move |this, cx| {
+                        trigger_a11y(this, window, cx);
+                    });
+                })
+        })
+        .when(disabled, |d| d.cursor_default().opacity(0.45))
+        .child(icon(spec.glyph, IconSize::Sm, icon_color, t))
+        .child(
+            ellipsis_text(spec.label)
+                .text_size(t.text_sm)
+                .text_color(text_color),
+        )
+        .into_any_element()
+}
+
+fn render_safe_mode_controls(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    modal_open: bool,
+    compact: bool,
+    t: ThemeTokens,
+) -> Vec<AnyElement> {
+    if !m.app.is_safe_mode() {
+        return Vec::new();
+    }
+    let loc = m.ui_locale();
+    let badge_label = loc.pick("安全模式", "Safe Mode");
+    let reason_tip = match m.app.launch_mode().safe_mode_reason() {
+        Some(SafeModeReason::CliFlag) => loc.pick(
+            "已通过 --safe-mode 进入安全模式，插件与第三方主题均已禁用",
+            "Running in Safe Mode via --safe-mode; plugins and third-party themes are disabled",
+        ),
+        Some(SafeModeReason::ShiftKey) => loc.pick(
+            "启动时按住 Shift 进入安全模式，插件与第三方主题均已禁用",
+            "Running in Safe Mode (Shift held at launch); plugins and third-party themes are disabled",
+        ),
+        Some(SafeModeReason::CrashLoopPrompt) => loc.pick(
+            "连续启动异常后进入安全模式，可管理插件后正常重新启动",
+            "Entered Safe Mode after repeated startup failures; manage plugins and relaunch normally",
+        ),
+        None => loc.pick(
+            "安全模式已启用，插件与第三方主题均已禁用",
+            "Safe Mode is active; plugins and third-party themes are disabled",
+        ),
+    };
+    let badge = div()
+        .id("tb-safe-mode-badge")
+        .role(Role::Status)
+        .aria_label(badge_label)
+        .flex_none()
+        .h(titlebar_pill_height(t))
+        .px(px(7.))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .rounded(t.radius_md)
+        .border_1()
+        .border_color(t.danger)
+        .bg(t.panel)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .tooltip(tip(reason_tip, None))
+        .child(icon(Icon::Info, IconSize::Sm, t.danger, t))
+        .child(
+            div()
+                .flex_none()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(t.text_sm)
+                .text_color(t.danger)
+                .whitespace_nowrap()
+                .child(badge_label),
+        )
+        .into_any_element();
+
+    let disabled_tip = loc.pick("请先关闭当前对话框", "Close the current dialog first");
+    let manage_btn = render_titlebar_action_pill(
+        model,
+        TitlebarActionPill {
+            id: ("tb-safe-manage-plugins", usize::from(modal_open)).into(),
+            glyph: Icon::Puzzle,
+            label: if compact {
+                loc.pick("插件", "Plugins")
+            } else {
+                loc.pick("管理插件", "Manage Plugins")
+            }
+            .into(),
+            aria_label: loc.pick("管理插件", "Manage Plugins").into(),
+            tooltip_text: loc
+                .pick(
+                    "打开插件设置以禁用或卸载异常插件",
+                    "Open Plugin Settings to disable or uninstall faulty plugins",
+                )
+                .into(),
+            disabled_tip,
+            disabled: modal_open,
+            highlight: false,
+            max_w: None,
+        },
+        t,
+        |this, w, cx| {
+            if !this.has_active_modal() {
+                this.open_settings_tab(Some(SettingsTab::Plugins), Some(w), cx);
+                this.wake_cursor(cx);
+                this.notify_ui(cx);
+            }
+        },
+    );
+
+    let relaunch_btn = render_titlebar_action_pill(
+        model,
+        TitlebarActionPill {
+            id: "tb-safe-relaunch-normal".into(),
+            glyph: Icon::Refresh,
+            label: if compact {
+                loc.pick("正常重启", "Normal")
+            } else {
+                loc.pick("正常重新启动", "Relaunch Normally")
+            }
+            .into(),
+            aria_label: loc.pick("正常重新启动", "Relaunch Normally").into(),
+            tooltip_text: loc
+                .pick(
+                    "退出安全模式并以正常模式重新启动 Iris",
+                    "Exit Safe Mode and relaunch Iris normally",
+                )
+                .into(),
+            disabled_tip,
+            disabled: false,
+            highlight: true,
+            max_w: None,
+        },
+        t,
+        |this, _, cx| {
+            this.relaunch_normal_action(cx);
+        },
+    );
+
+    vec![badge, manage_btn, relaunch_btn]
+}
+
+fn render_workbench_controls(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    modal_open: bool,
+    compact: bool,
+    t: ThemeTokens,
+) -> Vec<AnyElement> {
+    if m.app.is_safe_mode() {
+        return Vec::new();
+    }
+    let loc = m.ui_locale();
+    let disabled_tip = loc.pick("请先关闭当前对话框", "Close the current dialog first");
+
+    if let Some(active) = m.app.active_custom_workbench() {
+        let active_name = m.plugins().display_name(&active.plugin_id);
+        let tip_text = match loc {
+            UiLocale::ZhHans => format!("退出“{active_name}”自定义工作台并恢复默认界面"),
+            UiLocale::En => format!("Exit '{active_name}' custom workbench and restore default UI"),
+        };
+        let exit_btn = render_titlebar_action_pill(
+            model,
+            TitlebarActionPill {
+                id: "tb-exit-custom-workbench".into(),
+                glyph: Icon::Close,
+                label: if compact {
+                    loc.pick("退出", "Exit")
+                } else {
+                    loc.pick("退出工作台", "Exit Workbench")
+                }
+                .into(),
+                aria_label: loc.pick("退出工作台", "Exit Workbench").into(),
+                tooltip_text: tip_text.into(),
+                disabled_tip,
+                // Always reachable even if a plugin or floating modal stalls.
+                disabled: false,
+                highlight: true,
+                max_w: None,
+            },
+            t,
+            |this, w, cx| {
+                this.exit_custom_workbench_from_ui(WorkbenchExitReason::UserExit, w, cx);
+            },
+        );
+        return vec![exit_btn];
+    }
+
+    let max_visible = if compact { 1 } else { 2 };
+    let max_pill_w = if compact {
+        92. * t.ui_scale.max(1.0)
+    } else {
+        136. * t.ui_scale.max(1.0)
+    };
+    m.app
+        .workbenches()
+        .into_iter()
+        .take(max_visible)
+        .enumerate()
+        .map(|(idx, (plugin_id, name, _))| {
+            let pid = plugin_id.to_owned();
+            let aria_label = match loc {
+                UiLocale::ZhHans => format!("打开自定义工作台：{name}"),
+                UiLocale::En => format!("Open custom workbench: {name}"),
+            };
+            let tip_text = match loc {
+                UiLocale::ZhHans => format!("仅在当前窗口切换到“{name}”自定义工作台"),
+                UiLocale::En => format!("Switch this window to '{name}' custom workbench"),
+            };
+            render_titlebar_action_pill(
+                model,
+                TitlebarActionPill {
+                    id: ("tb-enter-custom-workbench", idx).into(),
+                    glyph: Icon::Puzzle,
+                    label: name.to_owned().into(),
+                    aria_label: aria_label.into(),
+                    tooltip_text: tip_text.into(),
+                    disabled_tip,
+                    disabled: modal_open,
+                    highlight: false,
+                    max_w: Some(max_pill_w),
+                },
+                t,
+                move |this, w, cx| {
+                    if !this.has_active_modal() {
+                        this.open_custom_workbench_from_ui(&pid, w, cx);
+                    }
+                },
+            )
+        })
+        .collect()
 }
 
 fn render_preset_pill(
