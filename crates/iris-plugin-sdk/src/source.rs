@@ -8,7 +8,7 @@ use iris_api::{
         enhance::{Chapter, HeatRange, SkipRange},
         source::{
             BreadcrumbItem, EntryActionSpec, PlaylistEntry, ResolvedMedia, SourceEntry,
-            SourceFilter, SourcePage,
+            SourceEntrySummary, SourceFilter, SourcePage,
         },
         stream::{
             Attachment, ByteIdentity, ManifestFormat, StreamContext, StreamSource, StreamSpec,
@@ -28,6 +28,82 @@ pub fn source_error(
         message: message.into(),
         kind,
         focus_field,
+    }
+}
+
+/// Constructs a lightweight [`SourceEntrySummary`] item for declarative workbench views.
+pub fn source_entry_summary(
+    entry_id: impl Into<String>,
+    display_name: impl Into<String>,
+    icon: Option<String>,
+) -> SourceEntrySummary {
+    SourceEntrySummary {
+        entry_id: entry_id.into(),
+        display_name: display_name.into(),
+        icon,
+    }
+}
+
+/// Constructs [`HostCommand::PublishSourceSummaries`] for a plugin's own `MediaSource`.
+pub fn publish_source_summaries(
+    source_id: impl Into<String>,
+    folder_id: Option<String>,
+    entries: Vec<SourceEntrySummary>,
+) -> HostCommand {
+    HostCommand::PublishSourceSummaries {
+        source_id: source_id.into(),
+        folder_id,
+        entries,
+    }
+}
+
+/// Fluent builder for [`HostCommand::PublishSourceSummaries`].
+pub struct SourceSummariesBuilder {
+    source_id: String,
+    folder_id: Option<String>,
+    entries: Vec<SourceEntrySummary>,
+}
+
+impl SourceSummariesBuilder {
+    pub fn new(source_id: impl Into<String>) -> Self {
+        Self {
+            source_id: source_id.into(),
+            folder_id: None,
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn folder_id(mut self, folder_id: Option<String>) -> Self {
+        self.folder_id = folder_id;
+        self
+    }
+
+    pub fn entry(
+        mut self,
+        entry_id: impl Into<String>,
+        display_name: impl Into<String>,
+        icon: Option<String>,
+    ) -> Self {
+        self.entries
+            .push(source_entry_summary(entry_id, display_name, icon));
+        self
+    }
+
+    pub fn push(mut self, summary: SourceEntrySummary) -> Self {
+        self.entries.push(summary);
+        self
+    }
+
+    pub fn build(self) -> Vec<SourceEntrySummary> {
+        self.entries
+    }
+
+    pub fn into_command(self) -> HostCommand {
+        HostCommand::PublishSourceSummaries {
+            source_id: self.source_id,
+            folder_id: self.folder_id,
+            entries: self.entries,
+        }
     }
 }
 
@@ -616,6 +692,20 @@ mod tests {
                 focus_field: Some(ref field),
                 ..
             } if field == "password"
+        ));
+
+        let summaries_cmd = super::SourceSummariesBuilder::new("nas")
+            .folder_id(Some("/movies".into()))
+            .entry("m1", "Movie 1", Some("film".into()))
+            .entry("m2", "Movie 2", None)
+            .into_command();
+        assert!(matches!(
+            summaries_cmd,
+            HostCommand::PublishSourceSummaries {
+                ref source_id,
+                folder_id: Some(ref folder),
+                ref entries,
+            } if source_id == "nas" && folder == "/movies" && entries.len() == 2
         ));
     }
 }

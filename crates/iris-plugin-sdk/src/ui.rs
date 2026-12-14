@@ -1,6 +1,10 @@
 //! Lightweight zero-overhead builders for declarative plugin UI (`PluginModal`,
 //! `SidebarPanel`, `SidebarSection`, `StatusBadge`, `Widget`, and common commands).
 
+pub use crate::workbench_view::{
+    DecorRegionBuilder, ScopedSubtitleTransferBuilder, clear_workbench_region,
+    execute_scoped_subtitle_transfer, set_workbench_region, submit_translated_subtitle,
+};
 use iris_api::{
     ButtonSpec, Color, FieldCondition, ModalAction, ModalStatus, OverlayNode, PluginModal,
     RemoteResource, SelectOption, SidebarPanel, SidebarSection, StatusBadge, TextAlign,
@@ -1415,6 +1419,8 @@ pub mod playback {
     pub fn focus_sidebar(open: Option<bool>, mode: Option<SidebarTab>) -> HostCommand {
         HostCommand::FocusSidebar { open, mode }
     }
+
+    pub use crate::workbench_view::{execute_scoped_subtitle_transfer, submit_translated_subtitle};
 
     pub fn copy_to_clipboard(text: impl Into<String>) -> HostCommand {
         HostCommand::CopyToClipboard { text: text.into() }
