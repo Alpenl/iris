@@ -55,6 +55,7 @@ mod viewport_cards;
 mod views;
 pub(crate) mod window_manager;
 mod workbench_ctrl;
+pub(in crate::ui) mod workbench_view;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -118,6 +119,12 @@ pub(in crate::ui) struct WindowShell {
     text_inputs: TextInputHub,
     chrome: WindowChromeState,
     plugin_ui: plugin_runtime::PluginUiState,
+    pub(in crate::ui) workbench_assets: Option<crate::assets::ScopedAssetLease>,
+    pub(in crate::ui) pending_workbench_consent: Option<iris_app::WorkbenchConsentPrompt>,
+    pub(in crate::ui) pending_preset_stream_guard: Option<(String, Vec<String>)>,
+    pub(in crate::ui) pending_subtitle_transfer:
+        Option<workbench_view::SubtitleTransferPromptState>,
+    pub(in crate::ui) workbench_ui: workbench_view::WorkbenchUiState,
     video_preview: VideoPreviewUiState,
     shutdown: WindowShutdownCoordinator,
     sleep_preventer: SleepPreventer,
@@ -131,6 +138,67 @@ pub(in crate::ui) struct WindowShell {
 }
 
 impl WindowShell {
+    fn handle_root_capture_key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let recorder_focused = self.text_inputs.recorder_focus.is_focused(window);
+        if self.overlays.is_recording(recorder_focused) || self.has_host_consent() {
+            return;
+        }
+        let mods = &event.keystroke.modifiers;
+        if mods.control || mods.alt || mods.platform || mods.shift || mods.function {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                if self.workbench_ui.bar_drag.is_some()
+                    || self
+                        .app
+                        .active_custom_workbench()
+                        .is_some_and(|wb| wb.dial.is_dragging())
+                {
+                    let _ = self
+                        .cancel_workbench_interactions(iris_app::DialCancelReason::EscapeKey, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if self.pending_subtitle_transfer.is_some() {
+                    self.cancel_subtitle_transfer_prompt(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if self.pending_workbench_consent.is_some() {
+                    self.cancel_custom_workbench_consent(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if self.pending_preset_stream_guard.is_some() {
+                    self.cancel_preset_stream_guard(window, cx);
+                    cx.stop_propagation();
+                }
+            }
+            "enter" => {
+                if self.text_inputs.is_any_focused(window) {
+                    return;
+                }
+                if self.pending_subtitle_transfer.is_some() {
+                    self.confirm_subtitle_transfer_prompt(window, cx);
+                    cx.stop_propagation();
+                } else if self.pending_workbench_consent.is_some() {
+                    self.confirm_custom_workbench_consent(window, cx);
+                    cx.stop_propagation();
+                } else if self.pending_preset_stream_guard.is_some() {
+                    self.confirm_preset_stream_guard(window, cx);
+                    cx.stop_propagation();
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn handle_root_key_up(
         &mut self,
         event: &gpui::KeyUpEvent,
@@ -170,6 +238,31 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_mode(
+            window_id,
+            window.window_handle(),
+            session,
+            plugin_host,
+            Some(github_updater),
+            startup,
+            iris_core::safe_mode::LaunchMode::Normal,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::ui) fn new_with_mode(
+        window_id: u64,
+        window_handle: AnyWindowHandle,
+        session: Session,
+        plugin_host: Arc<PluginHost>,
+        plugin_updater: Option<Arc<PluginUpdaterHandle>>,
+        startup: StartupWorkbench,
+        launch_mode: iris_core::safe_mode::LaunchMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let now = Instant::now();
         let initial_window = startup.initial_window_state();
         let has_saved_size = startup.settings().remember_window_size
@@ -177,9 +270,24 @@ impl WindowShell {
             && startup.settings().window_height.is_some();
         let opening_fullscreen = initial_window.mode == InitialWindowMode::Fullscreen;
         let opening_maximized = initial_window.mode == InitialWindowMode::Maximized;
-        let (mut app, mut rx, mut plugin_wake_rx) =
-            AppModel::open_shared_window(session, plugin_host, github_updater, startup, now)
-                .expect("open window app model");
+        let (mut app, mut rx, mut plugin_wake_rx) = match (launch_mode, plugin_updater) {
+            (iris_core::safe_mode::LaunchMode::SafeMode(reason), _) => {
+                AppModel::open_safe_mode_window(session, plugin_host, startup, reason, now)
+                    .expect("open safe mode window app model")
+            }
+            (iris_core::safe_mode::LaunchMode::Normal, Some(github_updater)) => {
+                AppModel::open_shared_window(session, plugin_host, github_updater, startup, now)
+                    .expect("open window app model")
+            }
+            (iris_core::safe_mode::LaunchMode::Normal, None) => AppModel::open_safe_mode_window(
+                session,
+                plugin_host,
+                startup,
+                iris_core::safe_mode::SafeModeReason::CliFlag,
+                now,
+            )
+            .expect("open fallback window app model"),
+        };
         let ui_locale = app.set_system_locale_tag(platform::system_locale_tag());
         cx.set_global(ActiveLocale(ui_locale));
         let attach_slot = app
@@ -270,10 +378,14 @@ impl WindowShell {
         focus.focus(window, cx);
 
         let weak_for_close = cx.weak_entity();
+        let wid_for_close = window_id;
         window.on_window_should_close(cx, move |window, cx| {
             let _ = weak_for_close.update(cx, |this, cx| {
                 this.snapshot_window_state(window, cx);
                 this.shutdown_with_persist(true);
+            });
+            cx.defer(move |cx| {
+                WindowManager::close_auxiliary_windows_for_parent(wid_for_close, cx);
             });
             true
         });
@@ -293,6 +405,8 @@ impl WindowShell {
                     this.end_photo_peek(None, cx);
                     this.photo_transfer.cancel_current();
                     this.app.playback_mut().reset_speed_shortcut_ramp();
+                    let _ = this
+                        .cancel_workbench_interactions(iris_app::DialCancelReason::FocusLost, cx);
                 }
                 this.sync_window_and_viewport(window, cx);
                 this.notify_ui(cx);
@@ -339,7 +453,34 @@ impl WindowShell {
                     }
                 }
                 if this
-                    .update(cx, |this, cx| this.on_events(batch, cx))
+                    .update(cx, |this, cx| {
+                        let wb_before = this.app.active_custom_workbench().is_some().then(|| {
+                            let view = this.playback_view();
+                            let st = view.state();
+                            let sec = if st.time_pos.is_finite() {
+                                st.time_pos.max(0.0).floor() as i64
+                            } else {
+                                -1
+                            };
+                            (sec, view.current_sub_text().map(str::to_owned))
+                        });
+                        this.on_events(batch, cx);
+                        if let Some((prev_sec, prev_sub)) = wb_before
+                            && this.app.active_custom_workbench().is_some()
+                        {
+                            let view = this.playback_view();
+                            let st = view.state();
+                            let cur_sec = if st.time_pos.is_finite() {
+                                st.time_pos.max(0.0).floor() as i64
+                            } else {
+                                -1
+                            };
+                            let sub_changed = view.current_sub_text() != prev_sub.as_deref();
+                            if cur_sec != prev_sec || sub_changed {
+                                this.notify_ui(cx);
+                            }
+                        }
+                    })
                     .is_err()
                 {
                     break;
@@ -380,7 +521,6 @@ impl WindowShell {
         });
 
         let initial_scale = window.scale_factor() as f64;
-        let window_handle = window.window_handle();
 
         Self {
             window_id,
@@ -409,6 +549,11 @@ impl WindowShell {
                 initial_shell,
             ),
             plugin_ui: plugin_runtime::PluginUiState::default(),
+            workbench_assets: None,
+            pending_workbench_consent: None,
+            pending_preset_stream_guard: None,
+            pending_subtitle_transfer: None,
+            workbench_ui: workbench_view::WorkbenchUiState::default(),
             video_preview: VideoPreviewUiState::default(),
             shutdown: WindowShutdownCoordinator::default(),
             sleep_preventer: SleepPreventer::new(),
@@ -482,6 +627,44 @@ impl WindowShell {
         self.execute_launch_action(launch_action, Some(window), cx);
         self.sync_view_timer(cx);
         self.sync_window_and_viewport(window, cx);
+        if !self.app.is_safe_mode() && !self.workbench_ui.startup_settled_notified {
+            let weak = cx.weak_entity();
+            window.on_next_frame(move |_, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.app.mark_startup_settled();
+                    if this.app.is_startup_settled() && !this.workbench_ui.startup_settled_notified
+                    {
+                        this.workbench_ui.startup_settled_notified = true;
+                        cx.defer(WindowManager::notify_first_window_settled);
+                    }
+                });
+            });
+        }
+    }
+
+    /// Rebuilds this window's versioned content-addressed [`crate::assets::ScopedAssetLease`]
+    /// for the active custom workbench (`plugin-assets/{scope}/{digest}/{path}`).
+    /// Dropping any previous lease immediately invalidates old URIs so stale/uninstalled assets
+    /// can never be served.
+    pub(in crate::ui) fn sync_custom_workbench_assets(&mut self) {
+        self.workbench_assets = None;
+        let Some(wb) = self.app.active_custom_workbench() else {
+            self.workbench_ui.reset_on_exit();
+            return;
+        };
+        self.workbench_ui.last_pre_enter_normal_size = wb.pre_enter_normal_size;
+        let scope_prefix = format!("win{}-{}", self.window_id, wb.installation_id);
+        let lease = crate::assets::ScopedAssetLease::unique(&scope_prefix);
+        let digest_hex = crate::assets::format_digest_hex(&wb.content_digest);
+        for (icon_id, svg) in &wb.bundle.icon_svgs {
+            if let Some(asset_path) = wb.spec.icons.get(icon_id) {
+                let _ = lease.register(&digest_hex, asset_path, Arc::<[u8]>::from(svg.as_bytes()));
+            }
+        }
+        for (asset_path, svg) in &wb.bundle.decor_svgs {
+            let _ = lease.register(&digest_hex, asset_path, Arc::<[u8]>::from(svg.as_bytes()));
+        }
+        self.workbench_assets = Some(lease);
     }
 
     fn execute_launch_action(
@@ -837,6 +1020,10 @@ impl WindowShell {
     pub(super) fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.snapshot_window_state(window, cx);
         self.shutdown_with_persist(true);
+        let wid = self.window_id;
+        cx.defer(move |cx| {
+            WindowManager::close_auxiliary_windows_for_parent(wid, cx);
+        });
         window.remove_window();
     }
 
@@ -980,6 +1167,8 @@ impl WindowShell {
         self.photo_transfer.clear();
         self.video_preview.shutdown();
         self.plugin_ui.inline_svgs.clear_all();
+        self.workbench_assets = None;
+        self.workbench_ui.reset_on_exit();
         let window_state_to_save =
             persist_settings.then(|| self.chrome.geometry.shutdown_snapshot());
         let sleep_preventer = &mut self.sleep_preventer;
@@ -1027,13 +1216,39 @@ impl IrisWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_mode(
+            window_id,
+            session,
+            plugin_host,
+            Some(github_updater),
+            startup,
+            iris_core::safe_mode::LaunchMode::Normal,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_mode(
+        window_id: u64,
+        session: Session,
+        plugin_host: Arc<PluginHost>,
+        plugin_updater: Option<Arc<PluginUpdaterHandle>>,
+        startup: StartupWorkbench,
+        launch_mode: iris_core::safe_mode::LaunchMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let window_handle = window.window_handle();
         let model = cx.new(|cx| {
-            WindowShell::new_shared(
+            WindowShell::new_with_mode(
                 window_id,
+                window_handle,
                 session,
                 plugin_host,
-                github_updater,
+                plugin_updater,
                 startup,
+                launch_mode,
                 window,
                 cx,
             )
@@ -1185,19 +1400,28 @@ impl Render for IrisWindow {
         }
 
         let t = ThemeTokens::of(cx);
-        let (updated_title, show_traffic_lights, needs_focus_reconcile) = {
+        let (updated_title, show_traffic_lights, needs_focus_reconcile, needs_viewport_unhide) = {
             let m = self.model.read(cx);
             let show_tl = platform::IS_MACOS && m.should_show_macos_traffic_lights();
+            let has_trusted_modal = m.has_host_consent() || m.has_trusted_workbench_modal();
             let reconcile = m.chrome.pending_focus_reconcile
-                || (!m.has_host_consent() && m.plugins().modal().focus_pending())
-                || (m.has_host_consent() && m.text_inputs.is_any_focused(window))
+                || (!has_trusted_modal && m.plugins().modal().focus_pending())
+                || (has_trusted_modal && m.text_inputs.is_any_focused(window))
                 || m.overlays.focus.active() != m.has_blocking_overlay();
+            let unhide =
+                m.app.active_custom_workbench().is_none() && m.active().is_hidden_for_workbench();
             (
                 m.window_title_if_changed(&self.last_window_title),
                 show_tl,
                 reconcile,
+                unhide,
             )
         };
+        if needs_viewport_unhide {
+            self.model.update(cx, |this, _| {
+                this.active_mut().set_hidden_for_workbench(false);
+            });
+        }
         if needs_focus_reconcile {
             // Some background outcomes carry no Window. Resolve their current
             // ownership before constructing this frame's key contexts.
@@ -1276,6 +1500,10 @@ impl Render for IrisWindow {
                     .size(px(0.))
                     .track_focus(&m.text_inputs.overlay_focus),
             )
+            .capture_key_down(model_listener(
+                &self.model,
+                WindowShell::handle_root_capture_key_down,
+            ))
             .on_key_down(model_listener(
                 &self.model,
                 WindowShell::handle_root_key_down,
@@ -1325,6 +1553,7 @@ impl Render for IrisWindow {
             .set(context_menu.is_some());
         let settings_open = m.overlays.settings_open;
         let palette_open = m.overlays.palette_open;
+        let custom_workbench_active = m.app.active_custom_workbench().is_some();
 
         self.sync_cursor_hidden(hide_cursor);
         let on_pinch = model_listener(&self.model, WindowShell::handle_pinch);
@@ -1363,23 +1592,28 @@ impl Render for IrisWindow {
                 ))
             })
             .child({
-                let sidebar = (!fullscreen && dir_open).then(|| {
-                    sidebar::render_sidebar(&self.model, false, false, window, cx)
-                        .into_any_element()
-                });
-                let player = div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .child(viewport::render_viewport(&self.model, window, cx))
-                    .into_any_element();
-                let row = div().flex_1().min_h(px(0.)).flex();
-                if dir_side == Side::Left {
-                    row.children(sidebar).child(player)
+                if custom_workbench_active {
+                    workbench_view::render_custom_workbench(&self.model, window, cx)
                 } else {
-                    row.child(player).children(sidebar)
+                    let sidebar = (!fullscreen && dir_open).then(|| {
+                        sidebar::render_sidebar(&self.model, false, false, window, cx)
+                            .into_any_element()
+                    });
+                    let player = div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .child(viewport::render_viewport(&self.model, window, cx))
+                        .into_any_element();
+                    let row = div().flex_1().min_h(px(0.)).flex();
+                    if dir_side == Side::Left {
+                        row.children(sidebar).child(player)
+                    } else {
+                        row.child(player).children(sidebar)
+                    }
+                    .into_any_element()
                 }
             })
             // The same titlebar overlays media without resizing its surface.
@@ -1420,6 +1654,11 @@ impl Render for IrisWindow {
             .children(dialogs::render_builtin_dialog(&self.model, window, cx))
             .children(plugin_ui::render_plugin_modal(&self.model, window, cx))
             .children(plugin_runtime::render_host_consent(&self.model, window, cx))
+            .children(workbench_view::render_trusted_workbench_modals(
+                &self.model,
+                window,
+                cx,
+            ))
             // Layer 4: feedback (Toast / OSD / loading pill) always on top
             .children(chrome::render_top_pill(&self.model, fullscreen, t, cx))
             // Drop-target affordance & handler mounted above Layer 1.5 `.occlude()` overlay

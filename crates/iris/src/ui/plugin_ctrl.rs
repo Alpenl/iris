@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{App, ClipboardItem, Context, Window};
 use iris_api::v2::Id;
-use iris_app::{PluginBatchOutcome, PluginSideEffect};
+use iris_app::{
+    ActiveSource, DialCancelReason, PluginBatchOutcome, PluginSideEffect, StaleCursorRecoveryAction,
+};
 use iris_core::catalog::SidebarMode;
 
 use super::WindowShell;
@@ -92,8 +94,15 @@ impl WindowShell {
         }
     }
 
+    pub(in crate::ui) fn has_trusted_workbench_modal(&self) -> bool {
+        self.pending_workbench_consent.is_some()
+            || self.pending_subtitle_transfer.is_some()
+            || self.pending_preset_stream_guard.is_some()
+    }
+
     pub(super) fn has_active_modal(&self) -> bool {
         self.has_host_consent()
+            || self.has_trusted_workbench_modal()
             || self.overlays.settings_open
             || self.overlays.palette_open
             || self.overlays.dialog.is_some()
@@ -153,7 +162,8 @@ impl WindowShell {
             &d,
             self.dock_is_visible(),
             sidebar_plugins_visible,
-        );
+        ) || outcome.dirty_slots.workbench_region
+            || d.workbench_region_changed;
 
         if d.close_overlays {
             if self.catalog_ui.inline_form.is_some() {
@@ -182,8 +192,12 @@ impl WindowShell {
             }
             dirty = true;
         }
-        if self.has_host_consent() || self.has_floating_plugin_modal() {
+        if self.has_host_consent()
+            || self.has_floating_plugin_modal()
+            || self.has_trusted_workbench_modal()
+        {
             self.overlays.close_app_menu();
+            self.cancel_workbench_interactions(DialCancelReason::ModalOpened, cx);
         }
         let clear_slider_drag = should_clear_slider_drag(
             self.plugin_ui.active_slider_drag.as_deref(),
@@ -220,6 +234,9 @@ impl WindowShell {
         // Revealing the playing row would undo the scroll that requested this page.
         if d.catalog_changed && !d.catalog_pagination && self.catalog_ui.sidebar_kb_active {
             self.sync_sidebar_kb_cursor();
+        }
+        if d.catalog_changed && self.app.active_custom_workbench().is_some() {
+            self.sync_custom_workbench_catalog_visit(d.catalog_pagination, cx);
         }
 
         let now = Instant::now();
@@ -400,11 +417,13 @@ impl WindowShell {
                 }
                 PluginSideEffect::MediaLoadCancelled => {
                     self.plugin_ui.resolve_timeout = None;
+                    self.app.catalog_visits_mut().cancel_in_flight_play();
                     dirty = true;
                 }
                 PluginSideEffect::MediaOpenSucceeded => {
                     self.plugin_ui.resolve_timeout = None;
                     self.catalog_ui.remote_load = None;
+                    self.app.catalog_visits_mut().cancel_in_flight_play();
                     self.overlays.close_menus();
                     self.active_mut().image.reset();
                     self.on_media_opened_ui(cx);
@@ -413,6 +432,7 @@ impl WindowShell {
                 PluginSideEffect::MediaOpenFailed { .. } => {
                     self.plugin_ui.resolve_timeout = None;
                     self.catalog_ui.remote_load = None;
+                    self.app.catalog_visits_mut().cancel_in_flight_play();
                     self.overlays.close_menus();
                     self.video_preview.clear_hover();
                     self.on_media_open_failed_ui(cx);
@@ -454,6 +474,7 @@ impl WindowShell {
                 }
                 PluginSideEffect::PluginUninstalled(pid) => {
                     self.clear_plugin_sidebar_runtime(&pid);
+                    self.clear_plugin_workbench_pending(&pid);
                     if self.overlays.plugin_detail.as_deref() == Some(pid.as_str()) {
                         self.overlays.plugin_detail = None;
                         self.overlays.reset_settings_scroll();
@@ -488,6 +509,24 @@ impl WindowShell {
                         dirty = true;
                     }
                 }
+                PluginSideEffect::AutomationConflict {
+                    key,
+                    active_owner,
+                    challenger,
+                } => {
+                    let notice = iris_app::i18n::automation_conflict_notice(
+                        self.ui_locale(),
+                        key,
+                        &active_owner,
+                        &challenger,
+                    );
+                    self.show_toast(notice, cx);
+                    dirty = true;
+                }
+                PluginSideEffect::SubtitleTranslationStarted { track_id, .. } => {
+                    log::info!("subtitle translation started for track {track_id}");
+                    dirty = true;
+                }
             }
         }
         if outcome.dirty_slots.preset
@@ -496,6 +535,13 @@ impl WindowShell {
             || d.presets_changed
         {
             self.reconcile_plugin_presets(window.as_deref_mut(), cx);
+        }
+        if outcome.dirty_slots.workbench_region
+            || d.workbench_region_changed
+            || outcome.status_changed
+            || d.uninstalled_changed
+        {
+            dirty |= self.reconcile_custom_workbench_ui(window.as_deref_mut(), cx);
         }
         if outcome.status_changed
             || outcome.dirty_slots.sidebar
@@ -597,7 +643,7 @@ impl WindowShell {
     }
 
     pub(super) fn sync_plugin_modal_focus(&mut self, window: &mut Window, cx: &mut App) {
-        if self.has_host_consent() {
+        if self.has_host_consent() || self.has_trusted_workbench_modal() {
             self.overlays.close_app_menu();
             if !self.text_inputs.overlay_focus.is_focused(window) {
                 self.begin_overlay_focus(window, cx);
@@ -876,6 +922,164 @@ impl WindowShell {
         }
     }
 
+    fn clear_plugin_workbench_pending(&mut self, plugin_id: &str) {
+        self.app.catalog_visits_mut().clear_for_plugin(plugin_id);
+        if self
+            .pending_workbench_consent
+            .as_ref()
+            .is_some_and(|p| p.plugin_id == plugin_id)
+        {
+            self.pending_workbench_consent = None;
+        }
+        if self
+            .pending_subtitle_transfer
+            .as_ref()
+            .is_some_and(|p| p.provider_plugin_id == plugin_id)
+        {
+            self.pending_subtitle_transfer = None;
+        }
+    }
+
+    fn sync_custom_workbench_catalog_visit(&mut self, pagination: bool, cx: &mut Context<Self>) {
+        let ActiveSource::Plugin(ps) = self.catalog().active_source() else {
+            return;
+        };
+        let plugin_id = ps.plugin_id.clone();
+        let source_id = ps.source_id.clone();
+        let folder_id = ps.folder_id.clone();
+        let next_page = ps.next_page.clone();
+        let loading = ps.loading;
+        let has_loaded = ps.has_loaded;
+        let error = ps.error.clone();
+
+        let matching_visit_id = self
+            .app
+            .catalog_visits()
+            .active_visit()
+            .filter(|v| {
+                v.plugin_id == plugin_id && v.source_id == source_id && v.folder_id == folder_id
+            })
+            .or_else(|| {
+                self.app
+                    .catalog_visits()
+                    .active_visit()
+                    .filter(|v| v.plugin_id == plugin_id && v.source_id == source_id)
+            })
+            .map(|v| v.visit_id);
+        let Some(visit_id) = matching_visit_id else {
+            return;
+        };
+
+        if let Some(err) = error {
+            self.app
+                .catalog_visits_mut()
+                .record_visit_error(visit_id, err.message);
+            return;
+        }
+        if loading || !has_loaded {
+            return;
+        }
+
+        if pagination {
+            let Some(last_entries) = self
+                .plugins()
+                .pages()
+                .last()
+                .filter(|p| p.page.source_id == source_id && p.append)
+                .map(|p| p.page.entries.clone())
+            else {
+                return;
+            };
+            let req_cursor = self
+                .app
+                .catalog_visits()
+                .visit(visit_id)
+                .and_then(|v| v.next_cursor.clone());
+            let _ = self.app.catalog_visits_mut().apply_page(
+                visit_id,
+                req_cursor.as_deref(),
+                last_entries,
+                next_page,
+            );
+        } else {
+            let entries: Vec<_> = self.plugins().source_entries(&source_id).cloned().collect();
+            let _ = self
+                .app
+                .catalog_visits_mut()
+                .apply_page(visit_id, None, entries, next_page);
+        }
+
+        if self
+            .app
+            .catalog_visits()
+            .visit(visit_id)
+            .is_some_and(|v| v.is_stale_requery_in_progress())
+            && let StaleCursorRecoveryAction::FetchFollowUpPage { cursor } = self
+                .app
+                .catalog_visits()
+                .next_stale_requery_action(visit_id)
+        {
+            self.browse_plugin_source(&plugin_id, &source_id, folder_id, Some(cursor), None, cx);
+        }
+    }
+
+    /// Reconciles active custom workbench UI resources with [`AppModel::reconcile_custom_workbench`]:
+    /// auto-tears down scoped asset leases, child auxiliary windows, and hidden native surfaces
+    /// whenever the workbench plugin becomes disabled, uninstalled, updated, or fault-suspended,
+    /// surfacing at most one fault notice without blocking the window.
+    pub(in crate::ui) fn reconcile_custom_workbench_ui(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let exit = self.app.reconcile_custom_workbench();
+        let active_missing = self.app.active_custom_workbench().is_none();
+        let had_ui_state = self.workbench_assets.is_some()
+            || self.active().is_hidden_for_workbench()
+            || self.workbench_ui.last_pre_enter_normal_size.is_some()
+            || self.app.last_workbench_fault_notice().is_some();
+
+        if let Some(wb) = self.app.active_custom_workbench() {
+            self.workbench_ui.last_pre_enter_normal_size = wb.pre_enter_normal_size;
+            if self.workbench_assets.is_none() {
+                self.sync_custom_workbench_assets();
+            }
+            return false;
+        }
+
+        if exit.is_none() && !(active_missing && had_ui_state) {
+            return false;
+        }
+
+        let restore_size = exit
+            .as_ref()
+            .and_then(|e| e.restore_normal_size)
+            .or(self.workbench_ui.last_pre_enter_normal_size);
+        let fault_notice = exit
+            .and_then(|e| e.fault_notice)
+            .or_else(|| self.app.last_workbench_fault_notice().map(str::to_owned));
+
+        self.workbench_assets = None;
+        self.workbench_ui.reset_on_exit();
+        self.active_mut().set_hidden_for_workbench(false);
+        self.refresh_cached_shell_config();
+
+        let wid = self.window_id;
+        cx.defer(move |cx| {
+            WindowManager::close_auxiliary_windows_for_parent(wid, cx);
+        });
+
+        if let Some((w, h)) = restore_size {
+            self.apply_preset_window_resize((w as f32, h as f32), window, cx);
+        }
+        if let Some(notice) = fault_notice {
+            self.app.clear_workbench_fault_notice();
+            self.show_error_toast(notice, cx);
+        }
+        self.sync_viewport_effects(cx);
+        true
+    }
+
     pub(super) fn toggle_plugin_enabled(
         &mut self,
         id: &str,
@@ -884,11 +1088,13 @@ impl WindowShell {
     ) {
         if !enabled {
             self.clear_plugin_sidebar_runtime(id);
+            self.clear_plugin_workbench_pending(id);
         }
         let (out, wb) = self.app.toggle_plugin_enabled(id, enabled, Instant::now());
         self.apply_plugin_outcome(out, None, cx);
         self.apply_workbench_changes(wb, None, cx);
         self.reconcile_plugin_presets(None, cx);
+        self.reconcile_custom_workbench_ui(None, cx);
         if !enabled {
             let wid = self.window_id;
             let pid = id.to_owned();
@@ -914,6 +1120,7 @@ impl WindowShell {
         self.plugin_ui.inline_svgs.clear_all();
         self.apply_plugin_outcome(out, None, cx);
         self.reconcile_plugin_presets(None, cx);
+        self.reconcile_custom_workbench_ui(None, cx);
         self.text_inputs
             .retain_enabled_sidebar_fields(|pid| enabled_ids.iter().any(|id| id == pid));
         let detail_missing = self
@@ -950,10 +1157,12 @@ impl WindowShell {
         match event {
             PluginLifecycleBroadcast::Disabled(pid) => {
                 self.clear_plugin_sidebar_runtime(pid);
+                self.clear_plugin_workbench_pending(pid);
             }
             PluginLifecycleBroadcast::Uninstalled(pid) => {
                 if !self.app.plugins().list().iter().any(|p| p.id == *pid) {
                     self.clear_plugin_sidebar_runtime(pid);
+                    self.clear_plugin_workbench_pending(pid);
                 }
             }
             PluginLifecycleBroadcast::Reloaded(enabled_ids) => {
@@ -979,6 +1188,7 @@ impl WindowShell {
             self.overlays.reset_settings_scroll();
         }
         self.reconcile_plugin_presets(Some(window), cx);
+        self.reconcile_custom_workbench_ui(Some(window), cx);
         self.sync_theme_tokens(cx);
         self.sync_viewport_effects(cx);
         self.notify_ui(cx);
