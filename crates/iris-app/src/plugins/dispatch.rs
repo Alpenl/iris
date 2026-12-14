@@ -632,6 +632,7 @@ impl PluginController {
                         folder_id_saved.as_deref(),
                     );
                     out.domain.catalog_changed = true;
+                    out.domain.catalog_pagination = append;
                 }
             }
             Notice::Playback {

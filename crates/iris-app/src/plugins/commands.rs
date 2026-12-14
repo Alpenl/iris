@@ -61,7 +61,7 @@ impl PluginController {
                 out.effects.push(PluginSideEffect::MediaLoadCancelled);
                 out.domain.playback_changed = true;
             }
-            PendingSourceErrorTarget::Browse { source_id } => {
+            PendingSourceErrorTarget::Browse { source_id, append } => {
                 self.browse.mark_source_failed(plugin_id, &source_id);
                 if let ActiveSource::Plugin(ps) = active_source
                     && ps.plugin_id == plugin_id
@@ -76,6 +76,7 @@ impl PluginController {
                     );
                     ps.stale_listing = has_last_seen;
                     out.domain.catalog_changed = true;
+                    out.domain.catalog_pagination = append;
                 }
             }
         }
@@ -149,6 +150,8 @@ impl PluginController {
                 if ps.plugin_id == pid && ps.source_id == source_id && ps.folder_id == folder_id
         );
         let append = page.is_some() && same_location;
+        out.domain.catalog_changed = true;
+        out.domain.catalog_pagination = append;
         let (preserved_filters, filters) = if same_location {
             (
                 self.browse.source_filters.clone(),
@@ -192,7 +195,6 @@ impl PluginController {
             Ok(id) => id,
             Err(error) => {
                 log::warn!("browse request rejected for {pid}: {error:?}");
-                out.domain.catalog_changed = true;
                 let prefix = self
                     .locale
                     .pick("目录请求未能提交", "Browse request rejected");
@@ -249,7 +251,6 @@ impl PluginController {
                 remote_search_query: query,
             }));
         }
-        out.domain.catalog_changed = true;
         (true, out)
     }
 

@@ -977,6 +977,38 @@ fn photo_queue_filter_does_not_hide_plugin_entries_or_navigation() {
 }
 
 #[test]
+fn plugin_page_timeout_is_a_pagination_update_only_for_the_matching_request() {
+    let mut rig = open_cloud_root("catalog-page-timeout");
+    let (started, out) = rig.catalog.browse_plugin_source(
+        &mut rig.plugins,
+        "demo.cloud",
+        "drive",
+        None,
+        Some("token_p2".into()),
+        None,
+        Instant::now(),
+    );
+    assert!(started);
+    let [crate::PluginSideEffect::ScheduleBrowseTimeout { request_id, .. }] =
+        out.effects.as_slice()
+    else {
+        panic!("expected a page timeout");
+    };
+    let mut timeout = || {
+        rig.plugins.on_source_request_timeout(
+            &mut rig.catalog.active_source,
+            "demo.cloud",
+            *request_id,
+        )
+    };
+    let first = timeout();
+    assert!(first.domain.catalog_changed && first.domain.catalog_pagination);
+    let stale = timeout();
+    assert!(!stale.domain.catalog_changed && !stale.domain.catalog_pagination);
+    assert!(!rig.plugins.has_pending_pagination());
+}
+
+#[test]
 fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local() {
     let mut rig = open_cloud_root("catalog-plugin-browse");
 
@@ -987,7 +1019,7 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
         ("token_p3", 4, Some("token_p4")),
         ("token_p4", 5, None),
     ] {
-        let (started_next, _) = rig.catalog.browse_plugin_source(
+        let (started_next, request) = rig.catalog.browse_plugin_source(
             &mut rig.plugins,
             "demo.cloud",
             "drive",
@@ -997,11 +1029,18 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
             Instant::now(),
         );
         assert!(started_next, "pagination token {token} should start");
+        assert!(request.domain.catalog_changed && request.domain.catalog_pagination);
+        assert!(rig.plugins.has_pending_pagination());
         assert_eq!(rig.catalog.dir_generation(), gen_before_page2);
         wait_until("paginated page appended", || {
-            let _ = rig.poll(Instant::now());
-            rig.catalog.items().len() == expected_items
+            let reply = rig.poll(Instant::now());
+            if rig.catalog.items().len() != expected_items {
+                return false;
+            }
+            assert!(reply.domain.catalog_changed && reply.domain.catalog_pagination);
+            true
         });
+        assert!(!rig.plugins.has_pending_pagination());
         match expected_next {
             Some(next) => assert!(matches!(
                 rig.catalog.rows().last(),
@@ -1081,7 +1120,7 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
     );
 
     // Navigate into plugin subfolder: row 0 becomes `DirRow::Up` with `parent_plugin`.
-    let _ = rig.catalog.browse_plugin_source(
+    let (_, request) = rig.catalog.browse_plugin_source(
         &mut rig.plugins,
         "demo.cloud",
         "drive",
@@ -1090,9 +1129,12 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
         None,
         Instant::now(),
     );
+    assert!(request.domain.catalog_changed && !request.domain.catalog_pagination);
+    assert!(!rig.plugins.has_pending_pagination());
     assert_eq!(rig.catalog.active_sort(), None);
     wait_until("subfolder loaded", || {
-        let _ = rig.poll(Instant::now());
+        let reply = rig.poll(Instant::now());
+        assert!(!reply.domain.catalog_pagination);
         matches!(
             rig.catalog.active_source(),
             ActiveSource::Plugin(ps) if !ps.loading && ps.folder_id.as_deref() == Some("sub1")

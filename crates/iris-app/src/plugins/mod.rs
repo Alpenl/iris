@@ -645,6 +645,13 @@ impl PluginController {
         self.browse.pending_browse.is_some()
     }
 
+    pub fn has_pending_pagination(&self) -> bool {
+        self.browse
+            .pending_browse
+            .as_ref()
+            .is_some_and(|r| r.append)
+    }
+
     pub fn active_stream_meta(&self) -> Option<&ActiveStreamMeta> {
         self.stream.active_stream_meta.as_ref()
     }

@@ -30,6 +30,8 @@ pub struct PluginContext<'a, P: SessionPort> {
 pub struct PluginDomainChanges {
     pub locations_reloaded: bool,
     pub catalog_changed: bool,
+    /// A continuation of the current listing started or finished, including failure.
+    pub catalog_pagination: bool,
     pub favorites_changed: bool,
     pub theme_changed: bool,
     pub presets_changed: bool,
@@ -51,6 +53,7 @@ impl PluginDomainChanges {
         Self {
             locations_reloaded: self.locations_reloaded || other.locations_reloaded,
             catalog_changed: self.catalog_changed || other.catalog_changed,
+            catalog_pagination: self.catalog_pagination || other.catalog_pagination,
             favorites_changed: self.favorites_changed || other.favorites_changed,
             theme_changed: self.theme_changed || other.theme_changed,
             presets_changed: self.presets_changed || other.presets_changed,

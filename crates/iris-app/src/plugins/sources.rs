@@ -109,7 +109,7 @@ pub struct PendingResolveRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PendingSourceErrorTarget {
-    Browse { source_id: String },
+    Browse { source_id: String, append: bool },
     Resolve,
 }
 
@@ -195,6 +195,7 @@ impl BrowseState {
             let pending = self.cancel_browse(active_source)?;
             return Some(PendingSourceErrorTarget::Browse {
                 source_id: pending.source_id,
+                append: pending.append,
             });
         }
         None
