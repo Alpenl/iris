@@ -124,6 +124,11 @@ pub(in crate::ui) struct WindowShell {
     pub(in crate::ui) pending_preset_stream_guard: Option<(String, Vec<String>)>,
     pub(in crate::ui) pending_subtitle_transfer:
         Option<workbench_view::SubtitleTransferPromptState>,
+    pub(in crate::ui) pending_automation_conflict: Option<(
+        iris_core::ownership::ControlledStateKey,
+        iris_core::ownership::AutomationOwner,
+        iris_core::ownership::AutomationOwner,
+    )>,
     pub(in crate::ui) workbench_ui: workbench_view::WorkbenchUiState,
     video_preview: VideoPreviewUiState,
     shutdown: WindowShutdownCoordinator,
@@ -167,6 +172,12 @@ impl WindowShell {
                 }
                 if self.pending_subtitle_transfer.is_some() {
                     self.cancel_subtitle_transfer_prompt(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if self.pending_automation_conflict.take().is_some() {
+                    self.reconcile_input_focus(window, cx);
+                    self.notify_ui(cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -226,29 +237,6 @@ impl WindowShell {
         {
             self.zoom_at(delta, Some(ev.position), cx);
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn new_shared(
-        window_id: u64,
-        session: Session,
-        plugin_host: Arc<PluginHost>,
-        github_updater: Arc<PluginUpdaterHandle>,
-        startup: StartupWorkbench,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::new_with_mode(
-            window_id,
-            window.window_handle(),
-            session,
-            plugin_host,
-            Some(github_updater),
-            startup,
-            iris_core::safe_mode::LaunchMode::Normal,
-            window,
-            cx,
-        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -553,6 +541,7 @@ impl WindowShell {
             pending_workbench_consent: None,
             pending_preset_stream_guard: None,
             pending_subtitle_transfer: None,
+            pending_automation_conflict: None,
             workbench_ui: workbench_view::WorkbenchUiState::default(),
             video_preview: VideoPreviewUiState::default(),
             shutdown: WindowShutdownCoordinator::default(),
@@ -663,6 +652,41 @@ impl WindowShell {
         }
         for (asset_path, svg) in &wb.bundle.decor_svgs {
             let _ = lease.register(&digest_hex, asset_path, Arc::<[u8]>::from(svg.as_bytes()));
+        }
+        // Register active component-slot plugins strictly under EACH slot plugin's own
+        // content digest so slot SVGs resolve cleanly with zero cross-package contamination.
+        let slot_entries: Vec<(String, Arc<iris_plugin_host::ValidatedWorkbenchBundle>)> = self
+            .app
+            .component_slots(None)
+            .into_iter()
+            .map(|(pid, _, bundle)| (pid.to_owned(), bundle))
+            .collect();
+        for (slot_pid, slot_bundle) in slot_entries {
+            let Some(info) = self.plugins().list().iter().find(|p| p.id == slot_pid) else {
+                continue;
+            };
+            let Some(inst) = info.installed.as_ref() else {
+                continue;
+            };
+            let slot_digest_hex = crate::assets::format_digest_hex(&inst.digest);
+            if let Some(wb_spec) = info.manifest.as_ref().and_then(|m| m.workbench.as_ref()) {
+                for (icon_id, svg) in &slot_bundle.icon_svgs {
+                    if let Some(asset_path) = wb_spec.icons.get(icon_id) {
+                        let _ = lease.register(
+                            &slot_digest_hex,
+                            asset_path,
+                            Arc::<[u8]>::from(svg.as_bytes()),
+                        );
+                    }
+                }
+            }
+            for (asset_path, svg) in &slot_bundle.decor_svgs {
+                let _ = lease.register(
+                    &slot_digest_hex,
+                    asset_path,
+                    Arc::<[u8]>::from(svg.as_bytes()),
+                );
+            }
         }
         self.workbench_assets = Some(lease);
     }
@@ -1206,28 +1230,6 @@ pub(crate) struct IrisWindow {
 }
 
 impl IrisWindow {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new_shared(
-        window_id: u64,
-        session: Session,
-        plugin_host: Arc<PluginHost>,
-        github_updater: Arc<PluginUpdaterHandle>,
-        startup: StartupWorkbench,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::new_with_mode(
-            window_id,
-            session,
-            plugin_host,
-            Some(github_updater),
-            startup,
-            iris_core::safe_mode::LaunchMode::Normal,
-            window,
-            cx,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_mode(
         window_id: u64,

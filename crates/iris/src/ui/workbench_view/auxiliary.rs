@@ -9,9 +9,9 @@
 use std::sync::Arc;
 
 use gpui::{
-    AccessibleAction, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity,
-    Window, div, px,
+    AccessibleAction, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    WeakEntity, Window, div, px,
 };
 use iris_plugin_host::ValidatedWorkbenchBundle;
 
@@ -26,6 +26,8 @@ pub(in crate::ui) struct AuxiliaryWorkbenchWindow {
     parent: WeakEntity<IrisWindow>,
     target_id: String,
     bundle: Arc<ValidatedWorkbenchBundle>,
+    focus: FocusHandle,
+    focused_once: bool,
     parent_obs: Option<Subscription>,
     close_hook_installed: bool,
 }
@@ -35,11 +37,14 @@ impl AuxiliaryWorkbenchWindow {
         parent: WeakEntity<IrisWindow>,
         target_id: String,
         bundle: Arc<ValidatedWorkbenchBundle>,
+        cx: &mut Context<Self>,
     ) -> Self {
         Self {
             parent,
             target_id,
             bundle,
+            focus: cx.focus_handle(),
+            focused_once: false,
             parent_obs: None,
             close_hook_installed: false,
         }
@@ -72,6 +77,10 @@ impl Render for AuxiliaryWorkbenchWindow {
 
         if self.parent_obs.is_none() {
             self.parent_obs = Some(cx.observe(&parent_view, |_, _, cx| cx.notify()));
+        }
+        if !self.focused_once {
+            self.focused_once = true;
+            window.focus(&self.focus, cx);
         }
         if !self.close_hook_installed {
             self.close_hook_installed = true;
@@ -145,6 +154,7 @@ impl Render for AuxiliaryWorkbenchWindow {
                 "wb-aux-window-{}",
                 self.target_id
             )))
+            .track_focus(&self.focus)
             .relative()
             .size_full()
             .flex()

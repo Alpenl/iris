@@ -890,16 +890,30 @@ impl WindowGeometryState {
         input: PresetResizeInput,
         now: Instant,
     ) -> WindowFitPlan {
+        self.plan_window_resize_with_min(input, (480., 300.), now)
+    }
+
+    /// Plans a preset or custom-workbench window resize with an explicit minimum size floor
+    /// (standard presets use `480x300`; compact custom workbenches allow down to
+    /// `WORKBENCH_MIN_WIDTH x WORKBENCH_MIN_HEIGHT`).
+    pub(super) fn plan_window_resize_with_min(
+        &mut self,
+        input: PresetResizeInput,
+        min_size: (f32, f32),
+        now: Instant,
+    ) -> WindowFitPlan {
+        let min_w = min_size.0.max(1.0);
+        let min_h = min_size.1.max(1.0);
         let (dw, dh) = input.desired;
-        if !dw.is_finite() || !dh.is_finite() || dw < 480. || dh < 300. {
+        if !dw.is_finite() || !dh.is_finite() || dw < min_w || dh < min_h {
             return WindowFitPlan::noop();
         }
         self.fit.snap_generation = None;
         let display = self.effective_windowed_display(input.raw_display, input.fullscreen, now);
         let work = display.usable_work_rect();
         let (cw, ch) = input.chrome_insets;
-        let w = dw.clamp(480., work.w.max(480.));
-        let h = dh.clamp(300., work.h.max(300.));
+        let w = dw.clamp(min_w, work.w.max(min_w));
+        let h = dh.clamp(min_h, work.h.max(min_h));
         let base_rect =
             if input.fullscreen || input.maximized || !input.bounds.has_positive_geometry() {
                 WindowRect {

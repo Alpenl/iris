@@ -8,7 +8,8 @@ pub(crate) use policy::{
 };
 
 pub(crate) fn valid_pattern(pattern: &str) -> bool {
-    parse_pattern(pattern, "https").is_some()
+    iris_api::v2::manifest::validate_url_pattern(pattern).is_ok()
+        && parse_pattern(pattern, "https").is_some()
 }
 
 struct ParsedPattern<'a> {

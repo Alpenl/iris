@@ -15,10 +15,7 @@ use std::{
     sync::Arc,
 };
 
-pub(crate) const PACKAGE_LIMIT: usize = 32 << 20;
-pub(crate) const EXPANDED_LIMIT: usize = 64 << 20;
-pub(crate) const WASM_LIMIT: usize = 16 << 20;
-pub(crate) const ENTRY_LIMIT: usize = 1024;
+pub(crate) use iris_api::{ENTRY_LIMIT, EXPANDED_LIMIT, PACKAGE_LIMIT, WASM_LIMIT};
 
 #[derive(Clone, Debug)]
 pub(crate) struct PackageError {
@@ -82,39 +79,7 @@ pub(crate) enum Provenance<'a> {
 }
 
 pub(crate) fn validate_path(name: &str) -> Result<(), ErrorCode> {
-    if name.is_empty() || name.len() > 240 || !name.is_ascii() {
-        return Err(ErrorCode::InvalidArgument);
-    }
-    for part in name.trim_end_matches('/').split('/') {
-        let stem = part.split('.').next().unwrap_or("");
-        if part.is_empty()
-            || part == "."
-            || part == ".."
-            || part.ends_with('.')
-            || !part
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-            || !crate::package::valid_stem(stem)
-        {
-            return Err(ErrorCode::InvalidArgument);
-        }
-    }
-    Ok(())
-}
-
-fn valid_stem(stem: &str) -> bool {
-    let bytes = stem.as_bytes();
-    if bytes.len() == 3 {
-        return !(bytes.eq_ignore_ascii_case(b"CON")
-            || bytes.eq_ignore_ascii_case(b"PRN")
-            || bytes.eq_ignore_ascii_case(b"AUX")
-            || bytes.eq_ignore_ascii_case(b"NUL"));
-    }
-    if bytes.len() == 4 && bytes[3].is_ascii_digit() {
-        return !(bytes[..3].eq_ignore_ascii_case(b"COM")
-            || bytes[..3].eq_ignore_ascii_case(b"LPT"));
-    }
-    true
+    iris_api::validate_package_path(name).map_err(|_| ErrorCode::InvalidArgument)
 }
 
 impl Package {
@@ -338,12 +303,12 @@ impl Package {
             Provenance::AssetLookup(expected) if expected == digest => {}
             Provenance::AssetLookup(_) => return Err(PackageError::code_only(ErrorCode::Denied)),
             Provenance::User => {
-                if manifest.id.to_ascii_lowercase().starts_with("iris.") {
+                if iris_api::is_reserved_official_id(&manifest.id) {
                     return Err(PackageError::code_only(ErrorCode::Denied));
                 }
             }
             Provenance::Bundled(index) => {
-                if manifest.id.to_ascii_lowercase().starts_with("iris.")
+                if iris_api::is_reserved_official_id(&manifest.id)
                     && index.get(&manifest.id) != Some(&digest)
                 {
                     return Err(PackageError::code_only(ErrorCode::Denied));
@@ -645,7 +610,8 @@ fn preflight_zip(bytes: &[u8]) -> Result<(), ErrorCode> {
 
 /// Validates a `.irisplugin` archive in memory without instantiating Wasm,
 /// returning structured [`WorkbenchDiagnostic`] items and the derived workbench scope.
-pub fn check_archive_bytes(bytes: &[u8]) -> ArchiveCheckReport {
+/// Rejects reserved `iris.*` IDs unless `allow_official` is `true`.
+pub fn check_archive_bytes_with_options(bytes: &[u8], allow_official: bool) -> ArchiveCheckReport {
     let package = match Package::from_zip_detailed(bytes, Provenance::ArchiveCheck) {
         Ok(pkg) => pkg,
         Err(err) => {
@@ -670,11 +636,34 @@ pub fn check_archive_bytes(bytes: &[u8]) -> ArchiveCheckReport {
             };
         }
     };
+    let mut diagnostics = Vec::new();
+    let mut error_code = None;
+    if !allow_official && iris_api::is_reserved_official_id(&package.manifest.id) {
+        diagnostics.push(WorkbenchDiagnostic {
+            file: "plugin.json".to_owned(),
+            path: "id".to_owned(),
+            code: "reserved_official_id",
+            message: format!(
+                "plugin id `{}` uses the reserved `iris.*` namespace",
+                package.manifest.id
+            ),
+        });
+        error_code = Some(ErrorCode::Denied);
+    }
+    if let Some(wasm) = package.wasm()
+        && !wasm.starts_with(b"\0asm\x01\0\0\0")
+    {
+        diagnostics.push(WorkbenchDiagnostic {
+            file: "plugin.wasm".to_owned(),
+            path: "$".to_owned(),
+            code: "invalid_wasm_magic",
+            message: "plugin.wasm does not start with valid WebAssembly v1 magic header".to_owned(),
+        });
+        error_code.get_or_insert(ErrorCode::InvalidArgument);
+    }
     let compat = package
         .manifest
         .check_api_compatibility(iris_api::PLUGIN_API_VERSION);
-    let mut diagnostics = Vec::new();
-    let mut error_code = None;
     if !compat.is_compatible() {
         diagnostics.push(WorkbenchDiagnostic {
             file: "plugin.json".to_owned(),
@@ -686,7 +675,7 @@ pub fn check_archive_bytes(bytes: &[u8]) -> ArchiveCheckReport {
                 iris_api::PLUGIN_API_VERSION
             ),
         });
-        error_code = Some(ErrorCode::Unsupported);
+        error_code.get_or_insert(ErrorCode::Unsupported);
     }
     let derived_scope = package
         .workbench
@@ -703,8 +692,13 @@ pub fn check_archive_bytes(bytes: &[u8]) -> ArchiveCheckReport {
     }
 }
 
+/// Validates a `.irisplugin` archive in memory without instantiating Wasm (rejecting reserved `iris.*`).
+pub fn check_archive_bytes(bytes: &[u8]) -> ArchiveCheckReport {
+    check_archive_bytes_with_options(bytes, false)
+}
+
 /// Validates a `.irisplugin` archive file on disk without instantiating Wasm.
-pub fn check_archive_path(path: &Path) -> ArchiveCheckReport {
+pub fn check_archive_path_with_options(path: &Path, allow_official: bool) -> ArchiveCheckReport {
     let file = match open_regular_nofollow(path) {
         Ok(file) => file,
         Err(code) => {
@@ -743,7 +737,12 @@ pub fn check_archive_path(path: &Path) -> ArchiveCheckReport {
             };
         }
     };
-    check_archive_bytes(&bytes)
+    check_archive_bytes_with_options(&bytes, allow_official)
+}
+
+/// Validates a `.irisplugin` archive file on disk without instantiating Wasm (rejecting reserved `iris.*`).
+pub fn check_archive_path(path: &Path) -> ArchiveCheckReport {
+    check_archive_path_with_options(path, false)
 }
 
 #[cfg(test)]

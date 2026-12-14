@@ -393,6 +393,7 @@ fn render_safe_mode_plugin_row(
         .on_click(model_listener(model, move |this, _, _, cx| {
             match this.app.safe_mode_disable_plugin(&pid_disable) {
                 Ok(()) => {
+                    super::super::window_manager::WindowManager::defer_workbench_sync(this, cx);
                     let cur = this.ui_locale();
                     this.show_toast(s_ws::safe_mode_disabled_toast(cur, &name_disable), cx);
                 }

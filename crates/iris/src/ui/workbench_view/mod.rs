@@ -21,7 +21,6 @@ pub(in crate::ui) use layout::render_trusted_workbench_modals;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -34,8 +33,8 @@ use iris_api::v2::{
 };
 use iris_api::{Color, TextFormat, TextSpec, ViewAction, ViewBinding, ViewNode};
 use iris_app::{
-    AuxiliaryAction, ButtonMeaning, CatalogEntryKey, CatalogHistorySnapshot, DialCancelReason,
-    DialReleaseOutcome, DialStepOutcome, NewCatalogVisit, PlayEntryGate, WorkbenchExitReason,
+    AuxiliaryAction, ButtonMeaning, CatalogEntryKey, DialCancelReason, DialReleaseOutcome,
+    DialStepOutcome, NewCatalogVisit, PlayEntryGate, WorkbenchExitReason,
     format_workbench_numeric_binding, resolve_workbench_text,
 };
 use iris_core::media_uri::MediaUri;
@@ -58,6 +57,7 @@ pub(in crate::ui) struct SubtitleTransferPromptState {
     pub(in crate::ui) track_id: i64,
     pub(in crate::ui) track_label: String,
     pub(in crate::ui) track_revision: u64,
+    pub(in crate::ui) generation: iris_api::v2::Generation,
     pub(in crate::ui) source_lang: Option<String>,
     pub(in crate::ui) target_lang: String,
     pub(in crate::ui) source_text: String,
@@ -92,7 +92,7 @@ pub(in crate::ui) struct WorkbenchUiState {
     pub(super) decor_effective_secs: Cell<f64>,
     pub(super) decor_last_instant: Cell<Option<Instant>>,
     pub(super) bar_drag: Option<LinearRangeDragState>,
-    pub(super) active_canvas_transform: Rc<Cell<Option<canvas::CanvasTransform>>>,
+    pub(super) last_grid_columns: Cell<Option<usize>>,
 }
 
 impl WorkbenchUiState {
@@ -131,7 +131,7 @@ impl WorkbenchUiState {
         self.last_region_sync = None;
         self.bar_drag = None;
         self.decor_last_instant.set(None);
-        self.active_canvas_transform.set(None);
+        self.last_grid_columns.set(None);
     }
 }
 
@@ -198,7 +198,12 @@ pub(super) fn build_binding_map(
     let media_gen = shell.plugins().generation().media;
     let now = Instant::now();
 
-    let (display_secs, display_ratio) = if let Some(bar) = &shell.workbench_ui.bar_drag {
+    let (display_secs, display_ratio) = if let Some(bar) = shell
+        .workbench_ui
+        .bar_drag
+        .as_ref()
+        .filter(|b| b.media_generation == media_gen)
+    {
         let secs = (bar.preview_ratio * bar.duration_secs).clamp(0.0, bar.duration_secs);
         (secs, bar.preview_ratio.clamp(0.0, 1.0))
     } else if let Some(wb) = shell.app.active_custom_workbench() {
@@ -300,23 +305,33 @@ pub(super) fn resolve_button_icon_uri(
         } else {
             icon_id
         };
-    if let Some(wb) = shell.app.active_custom_workbench()
-        && wb.plugin_id == rctx.plugin_id
-        && let Some(asset_path) = wb.spec.icons.get(effective_id)
-        && let Some(lease) = shell.workbench_assets.as_ref()
-        && let Some(uri) = lease.path(&rctx.digest_hex, asset_path)
-    {
+    let lookup_plugin_icon = |key: &str| -> Option<SharedString> {
+        let lease = shell.workbench_assets.as_ref()?;
+        let asset_path = if let Some(wb) = shell.app.active_custom_workbench()
+            && wb.plugin_id == rctx.plugin_id
+        {
+            wb.spec.icons.get(key).map(String::as_str)
+        } else {
+            shell
+                .plugins()
+                .list()
+                .iter()
+                .find(|p| p.id == rctx.plugin_id)
+                .and_then(|info| info.manifest.as_ref())
+                .and_then(|m| m.workbench.as_ref())
+                .and_then(|w| w.icons.get(key))
+                .map(String::as_str)
+        }?;
+        lease.path(&rctx.digest_hex, asset_path)
+    };
+    if let Some(uri) = lookup_plugin_icon(effective_id) {
         return Some(uri);
     }
     if let Some(path) = crate::assets::custom_icon_path(effective_id) {
         return Some(path);
     }
     if effective_id != icon_id
-        && let Some(wb) = shell.app.active_custom_workbench()
-        && wb.plugin_id == rctx.plugin_id
-        && let Some(asset_path) = wb.spec.icons.get(icon_id)
-        && let Some(lease) = shell.workbench_assets.as_ref()
-        && let Some(uri) = lease.path(&rctx.digest_hex, asset_path)
+        && let Some(uri) = lookup_plugin_icon(icon_id)
     {
         return Some(uri);
     }
@@ -857,15 +872,6 @@ impl WindowShell {
                     sort: None,
                 });
                 let dest_page = target.unwrap_or("catalog").to_owned();
-                self.app
-                    .catalog_visits_mut()
-                    .navigate_to(CatalogHistorySnapshot {
-                        page_id: dest_page.clone(),
-                        visit_id: Some(visit_id),
-                        selected_entry_id: None,
-                        scroll_anchor_entry_id: None,
-                        focus_entry_id: None,
-                    });
                 if let Some(wb) = self.app.active_custom_workbench_mut() {
                     wb.pages.navigate_to(&dest_page, Some(visit_id), None);
                 }
@@ -903,15 +909,6 @@ impl WindowShell {
                         .and_then(|wb| wb.pages.current_page_id())
                         .unwrap_or("catalog")
                         .to_owned();
-                    self.app
-                        .catalog_visits_mut()
-                        .navigate_to(CatalogHistorySnapshot {
-                            page_id: dest_page.clone(),
-                            visit_id: Some(next_vid),
-                            selected_entry_id: None,
-                            scroll_anchor_entry_id: None,
-                            focus_entry_id: None,
-                        });
                     if let Some(wb) = self.app.active_custom_workbench_mut() {
                         wb.pages.navigate_to(&dest_page, Some(next_vid), None);
                     }
@@ -926,15 +923,6 @@ impl WindowShell {
                         );
                     }
                     let dest_page = target.unwrap_or("detail").to_owned();
-                    self.app
-                        .catalog_visits_mut()
-                        .navigate_to(CatalogHistorySnapshot {
-                            page_id: dest_page.clone(),
-                            visit_id: active_vid,
-                            selected_entry_id: Some(key.clone()),
-                            scroll_anchor_entry_id: Some(key.clone()),
-                            focus_entry_id: Some(key.clone()),
-                        });
                     if let Some(wb) = self.app.active_custom_workbench_mut() {
                         wb.pages.navigate_to(&dest_page, active_vid, Some(key));
                     }
@@ -991,15 +979,6 @@ impl WindowShell {
                 }
                 if let Some(dest) = target {
                     let active_vid = self.app.catalog_visits().active_visit_id();
-                    self.app
-                        .catalog_visits_mut()
-                        .navigate_to(CatalogHistorySnapshot {
-                            page_id: dest.to_owned(),
-                            visit_id: active_vid,
-                            selected_entry_id: Some(key.clone()),
-                            scroll_anchor_entry_id: None,
-                            focus_entry_id: None,
-                        });
                     if let Some(wb) = self.app.active_custom_workbench_mut() {
                         wb.pages.navigate_to(dest, active_vid, Some(key.clone()));
                     }
@@ -1047,15 +1026,6 @@ impl WindowShell {
                         .active_custom_workbench()
                         .and_then(|wb| wb.pages.current.as_ref())
                         .and_then(|p| p.selected_entry.clone());
-                    self.app
-                        .catalog_visits_mut()
-                        .navigate_to(CatalogHistorySnapshot {
-                            page_id: dest.to_owned(),
-                            visit_id: active_vid,
-                            selected_entry_id: sel.clone(),
-                            scroll_anchor_entry_id: None,
-                            focus_entry_id: None,
-                        });
                     if let Some(wb) = self.app.active_custom_workbench_mut() {
                         wb.pages.navigate_to(dest, active_vid, sel);
                     }
@@ -1108,16 +1078,21 @@ impl WindowShell {
 
     /// Pure presentation navigation Back (ZERO replayed `play_entry` / `translate_track` side effects).
     pub(super) fn navigate_workbench_back(&mut self, cx: &mut Context<Self>) {
-        let hist_prev = self.app.catalog_visits_mut().navigate_back();
-        if let Some(wb) = self.app.active_custom_workbench_mut() {
-            if let Some(prev) = wb.pages.navigate_back() {
-                if let Some(vid) = prev.visit_id {
-                    self.app.catalog_visits_mut().activate_visit(vid);
+        let restored = self
+            .app
+            .active_custom_workbench_mut()
+            .and_then(|wb| wb.pages.navigate_back());
+        if let Some(prev) = restored {
+            if let Some(vid) = prev.visit_id {
+                self.app.catalog_visits_mut().activate_visit(vid);
+                if let Some(sel) = prev.selected_entry {
+                    self.app.catalog_visits_mut().set_visit_focus(
+                        vid,
+                        Some(sel.clone()),
+                        Some(sel.clone()),
+                        Some(sel),
+                    );
                 }
-            } else if let Some(snap) = hist_prev {
-                let _ = wb
-                    .pages
-                    .navigate_to(&snap.page_id, snap.visit_id, snap.selected_entry_id);
             }
         }
         self.notify_ui(cx);
@@ -1125,16 +1100,21 @@ impl WindowShell {
 
     /// Pure presentation navigation Forward (ZERO replayed `play_entry` / `translate_track` side effects).
     pub(super) fn navigate_workbench_forward(&mut self, cx: &mut Context<Self>) {
-        let hist_next = self.app.catalog_visits_mut().navigate_forward();
-        if let Some(wb) = self.app.active_custom_workbench_mut() {
-            if let Some(next) = wb.pages.navigate_forward() {
-                if let Some(vid) = next.visit_id {
-                    self.app.catalog_visits_mut().activate_visit(vid);
+        let restored = self
+            .app
+            .active_custom_workbench_mut()
+            .and_then(|wb| wb.pages.navigate_forward());
+        if let Some(next) = restored {
+            if let Some(vid) = next.visit_id {
+                self.app.catalog_visits_mut().activate_visit(vid);
+                if let Some(sel) = next.selected_entry {
+                    self.app.catalog_visits_mut().set_visit_focus(
+                        vid,
+                        Some(sel.clone()),
+                        Some(sel.clone()),
+                        Some(sel),
+                    );
                 }
-            } else if let Some(snap) = hist_next {
-                let _ = wb
-                    .pages
-                    .navigate_to(&snap.page_id, snap.visit_id, snap.selected_entry_id);
             }
         }
         self.notify_ui(cx);
@@ -1202,11 +1182,13 @@ impl WindowShell {
             .active_custom_workbench()
             .map(|wb| wb.workbench_instance_id);
 
+        let captured_generation = self.plugins().generation();
         self.cancel_workbench_interactions(DialCancelReason::ModalOpened, cx);
         self.pending_subtitle_transfer = Some(SubtitleTransferPromptState {
             track_id: selected.track.id,
             track_label,
             track_revision: selected.content_revision,
+            generation: captured_generation,
             source_lang,
             target_lang,
             source_text,
@@ -1252,11 +1234,30 @@ impl WindowShell {
         };
         self.reconcile_input_focus(window, cx);
         let loc = self.ui_locale();
+        let live_gen = self.plugins().generation();
+        let live_wb_id = self
+            .app
+            .active_custom_workbench()
+            .map(|wb| wb.workbench_instance_id);
+        if prompt.generation.media != live_gen.media
+            || (prompt.workbench_instance_id.is_some()
+                && prompt.workbench_instance_id != live_wb_id)
+        {
+            self.show_toast(
+                loc.pick(
+                    "媒体或工作台上下文已变更，本次字幕翻译授权已自动取消",
+                    "Media or workbench context changed; subtitle translation grant cancelled",
+                ),
+                cx,
+            );
+            self.notify_ui(cx);
+            return;
+        }
         let params = BeginSubtitleTranslationParams {
             plugin_id: prompt.provider_plugin_id.clone(),
             session_id: Id(0),
-            media_id: self.plugins().generation().media,
-            generation: self.plugins().generation(),
+            media_id: prompt.generation.media,
+            generation: prompt.generation,
             track_id: prompt.track_id,
             track_revision: prompt.track_revision,
             source_lang: prompt.source_lang,

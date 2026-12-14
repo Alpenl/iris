@@ -360,7 +360,11 @@ impl WindowShell {
         self.overlays.focus = Default::default();
         self.pending_workbench_consent = None;
         self.pending_preset_stream_guard = None;
+        self.pending_subtitle_transfer = None;
+        self.pending_automation_conflict = None;
         self.workbench_assets = None;
+        self.workbench_ui.reset_on_exit();
+        self.active_mut().set_hidden_for_workbench(false);
         self.catalog_ui.sidebar_kb_active = false;
         self.text_inputs.active_form_key = None;
         settings_keys::clear_all(&mut self.text_inputs);
@@ -463,8 +467,11 @@ impl WindowShell {
                 if let Some((w, h)) = initial_size
                     && is_normal_window(window)
                 {
-                    self.apply_preset_window_resize(
-                        ((w as f32).max(480.), (h as f32).max(300.)),
+                    let min_w = iris_api::workbench_view::WORKBENCH_MIN_WIDTH as f32;
+                    let min_h = iris_api::workbench_view::WORKBENCH_MIN_HEIGHT as f32;
+                    self.apply_window_resize_with_min(
+                        ((w as f32).max(min_w), (h as f32).max(min_h)),
+                        (min_w, min_h),
                         Some(window),
                         cx,
                     );
@@ -527,7 +534,10 @@ impl WindowShell {
         let wid = self.window_id;
         let outcome = self.app.exit_custom_workbench(reason);
         self.pending_workbench_consent = None;
+        self.pending_subtitle_transfer = None;
         self.workbench_assets = None;
+        self.workbench_ui.reset_on_exit();
+        self.active_mut().set_hidden_for_workbench(false);
         self.overlays.close_menus();
         cx.defer(move |cx| WindowManager::close_auxiliary_windows_for_parent(wid, cx));
 
@@ -638,8 +648,14 @@ impl WindowShell {
         toast: Option<String>,
     ) {
         self.overlays.close_menus();
-        if self.app.active_custom_workbench().is_none() && self.workbench_assets.is_some() {
+        if self.app.active_custom_workbench().is_none()
+            && (self.workbench_assets.is_some()
+                || self.workbench_ui.last_pre_enter_normal_size.is_some())
+        {
             self.workbench_assets = None;
+            self.pending_subtitle_transfer = None;
+            self.workbench_ui.reset_on_exit();
+            self.active_mut().set_hidden_for_workbench(false);
             let wid = self.window_id;
             cx.defer(move |cx| WindowManager::close_auxiliary_windows_for_parent(wid, cx));
         }

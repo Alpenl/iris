@@ -153,7 +153,12 @@ pub(super) fn render_canvas(
             .workbench_ui
             .sample_effective_playback_secs(is_actively_playing, st.speed, now);
 
-    let (display_secs, display_ratio) = if let Some(bar) = &shell.workbench_ui.bar_drag {
+    let (display_secs, display_ratio) = if let Some(bar) = shell
+        .workbench_ui
+        .bar_drag
+        .as_ref()
+        .filter(|b| b.media_generation == media_gen)
+    {
         let secs = (bar.preview_ratio * bar.duration_secs).clamp(0.0, bar.duration_secs);
         (secs, bar.preview_ratio.clamp(0.0, 1.0))
     } else if let Some(wb) = shell.app.active_custom_workbench() {
@@ -172,6 +177,7 @@ pub(super) fn render_canvas(
     let display_w = (lw * fit_scale).max(1.0);
     let display_h = (lh * fit_scale).max(1.0);
 
+    let shared_transform: Rc<Cell<Option<CanvasTransform>>> = Rc::new(Cell::new(None));
     let mut paint_ops = Vec::new();
     let mut overlay_elements: Vec<AnyElement> = Vec::new();
     let mut active_arc_range: Option<(String, ArcSpec, f32)> = None;
@@ -181,6 +187,7 @@ pub(super) fn render_canvas(
             model,
             shell,
             rctx,
+            &shared_transform,
             child,
             idx,
             logical_size,
@@ -196,7 +203,6 @@ pub(super) fn render_canvas(
         );
     }
 
-    let shared_transform = shell.workbench_ui.active_canvas_transform.clone();
     let tx_prepaint = shared_transform.clone();
     let tx_mouse = shared_transform;
     let bg_color = background.map(|c| resolve_view_color(Some(c), t.window_bg, t));
@@ -335,8 +341,9 @@ pub(super) fn render_canvas(
                         track,
                         fill,
                     } => {
-                        let p0 = tx.to_screen(*origin);
-                        let p1 = tx.to_screen([origin[0] + *width, origin[1]]);
+                        let mid_y = origin[1] + *height * 0.5;
+                        let p0 = tx.to_screen([origin[0], mid_y]);
+                        let p1 = tx.to_screen([origin[0] + *width, mid_y]);
                         let stroke_h = (*height * tx.scale).max(2.0);
                         let cap = if *radius > 0.0 {
                             LineCap::Round
@@ -346,7 +353,7 @@ pub(super) fn render_canvas(
                         paint_segment_with_cap(window, p0, p1, stroke_h, *track, cap);
                         if *ratio > 0.001 {
                             let fill_end =
-                                tx.to_screen([origin[0] + *width * (*ratio as f32), origin[1]]);
+                                tx.to_screen([origin[0] + *width * (*ratio as f32), mid_y]);
                             paint_segment_with_cap(window, p0, fill_end, stroke_h, *fill, cap);
                         }
                     }
@@ -441,6 +448,7 @@ fn collect_canvas_child(
     model: &Entity<WindowShell>,
     shell: &WindowShell,
     rctx: &WorkbenchRenderCtx,
+    shared_transform: &Rc<Cell<Option<CanvasTransform>>>,
     node: &ViewNode,
     idx: usize,
     canvas_size: [f32; 2],
@@ -517,6 +525,7 @@ fn collect_canvas_child(
                         model,
                         shell,
                         rctx,
+                        shared_transform,
                         fb,
                         idx * 100 + fb_idx,
                         canvas_size,
@@ -612,7 +621,7 @@ fn collect_canvas_child(
 
                     overlay_elements.push(render_canvas_arc_range_overlay(
                         model,
-                        shell.workbench_ui.active_canvas_transform.clone(),
+                        shared_transform.clone(),
                         rctx.workbench_instance_id,
                         id,
                         arc,
@@ -670,6 +679,7 @@ fn collect_canvas_child(
                 model,
                 shell,
                 rctx,
+                shared_transform.clone(),
                 id,
                 *action,
                 target.as_deref(),
@@ -959,6 +969,7 @@ fn render_canvas_bar_range_overlay(
     let b_probe = bar_bounds.clone();
     let b_down = bar_bounds.clone();
     let b_move = bar_bounds;
+    let weak_bar_capture = model.downgrade();
 
     div()
         .id(elem_id)
@@ -981,8 +992,64 @@ fn render_canvas_bar_range_overlay(
         ))
         .child(
             canvas(
-                move |bounds, _, _| b_probe.set(Some(bounds)),
-                |_, _, _, _| {},
+                move |bounds, _, _| {
+                    b_probe.set(Some(bounds));
+                    bounds
+                },
+                move |_, _, window, _| {
+                    let weak_move = weak_bar_capture.clone();
+                    let b_cap = b_move.clone();
+                    let id_cap_move = id_move.clone();
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                        if !phase.capture() {
+                            return;
+                        }
+                        let Some(bounds) = b_cap.get() else { return };
+                        let bw = f32::from(bounds.size.width);
+                        if bw <= 0.0 {
+                            return;
+                        }
+                        let _ = weak_move.update(cx, |shell, cx| {
+                            let matches_this = shell
+                                .workbench_ui
+                                .bar_drag
+                                .as_ref()
+                                .is_some_and(|d| d.target_id == id_cap_move);
+                            if !matches_this {
+                                return;
+                            }
+                            if ev.pressed_button == Some(MouseButton::Left) {
+                                if let Some(drag) = shell.workbench_ui.bar_drag.as_mut() {
+                                    drag.preview_ratio =
+                                        (f64::from(f32::from(ev.position.x - bounds.origin.x))
+                                            / f64::from(bw))
+                                        .clamp(0.0, 1.0);
+                                    shell.notify_ui(cx);
+                                }
+                            } else if let Some(drag) = shell.workbench_ui.bar_drag.take() {
+                                commit_bar_drag_release(shell, wb_id, drag, cx);
+                            }
+                        });
+                    });
+
+                    let weak_up = weak_bar_capture.clone();
+                    let id_cap_up = id_up.clone();
+                    window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                        if !phase.capture() || ev.button != MouseButton::Left {
+                            return;
+                        }
+                        let _ = weak_up.update(cx, |shell, cx| {
+                            let matches_this = shell
+                                .workbench_ui
+                                .bar_drag
+                                .as_ref()
+                                .is_some_and(|d| d.target_id == id_cap_up);
+                            if matches_this && let Some(drag) = shell.workbench_ui.bar_drag.take() {
+                                commit_bar_drag_release(shell, wb_id, drag, cx);
+                            }
+                        });
+                    });
+                },
             )
             .absolute()
             .inset_0()
@@ -1023,54 +1090,6 @@ fn render_canvas_bar_range_overlay(
                 });
                 cx.stop_propagation();
                 shell.notify_ui(cx);
-            }),
-        )
-        .on_mouse_move(model_listener(
-            model,
-            move |shell, ev: &MouseMoveEvent, _, cx| {
-                let Some(bounds) = b_move.get() else { return };
-                let bw = f32::from(bounds.size.width);
-                if bw <= 0.0 {
-                    return;
-                }
-                if ev.pressed_button == Some(MouseButton::Left)
-                    && let Some(drag) = shell.workbench_ui.bar_drag.as_mut()
-                    && drag.target_id == id_move
-                {
-                    drag.preview_ratio = (f64::from(f32::from(ev.position.x - bounds.origin.x))
-                        / f64::from(bw))
-                    .clamp(0.0, 1.0);
-                    shell.notify_ui(cx);
-                }
-            },
-        ))
-        .on_mouse_up(
-            MouseButton::Left,
-            model_listener(model, move |shell, _, _, cx| {
-                let Some(drag) = shell.workbench_ui.bar_drag.take() else {
-                    return;
-                };
-                if drag.target_id != id_up {
-                    return;
-                }
-                let st = shell.playback_view().state();
-                let media_gen = shell.plugins().generation().media;
-                let live_wb = shell
-                    .app
-                    .active_custom_workbench()
-                    .is_some_and(|wb| wb.workbench_instance_id == wb_id);
-                if live_wb
-                    && drag.media_generation == media_gen
-                    && st.loaded
-                    && !st.is_live
-                    && st.duration.is_finite()
-                    && st.duration > 0.0
-                {
-                    let target_secs = (drag.preview_ratio * st.duration).clamp(0.0, st.duration);
-                    shell.commit_workbench_seek(target_secs, cx);
-                } else {
-                    shell.notify_ui(cx);
-                }
             }),
         )
         .on_key_down(model_listener(
@@ -1154,6 +1173,32 @@ pub(super) fn render_flow_range(
     )
 }
 
+fn commit_bar_drag_release(
+    shell: &mut WindowShell,
+    wb_id: Id,
+    drag: LinearRangeDragState,
+    cx: &mut gpui::Context<WindowShell>,
+) {
+    let st = shell.playback_view().state();
+    let media_gen = shell.plugins().generation().media;
+    let live_wb = shell
+        .app
+        .active_custom_workbench()
+        .is_some_and(|wb| wb.workbench_instance_id == wb_id);
+    if live_wb
+        && drag.media_generation == media_gen
+        && st.loaded
+        && !st.is_live
+        && st.duration.is_finite()
+        && st.duration > 0.0
+    {
+        let target_secs = (drag.preview_ratio * st.duration).clamp(0.0, st.duration);
+        shell.commit_workbench_seek(target_secs, cx);
+    } else {
+        shell.notify_ui(cx);
+    }
+}
+
 /// Renders a positioned `ViewNode::Button` (`Circle` or `Rect`) inside a `Canvas` with
 /// `WorkbenchButtonState` press/release meaning verification and GPUI 0.3.0 AccessKit.
 #[allow(clippy::too_many_arguments)]
@@ -1161,6 +1206,7 @@ fn render_canvas_button(
     model: &Entity<WindowShell>,
     shell: &WindowShell,
     rctx: &WorkbenchRenderCtx,
+    shared_tx: Rc<Cell<Option<CanvasTransform>>>,
     node_id: &str,
     action: ViewAction,
     target: Option<&str>,
@@ -1186,7 +1232,6 @@ fn render_canvas_button(
     let bg = resolve_view_color(fill, t.accent, t);
     let fg = resolve_view_color(foreground, t.accent_text, t);
     let icon_uri = icon.and_then(|ic| resolve_button_icon_uri(shell, rctx, ic, action));
-    let shared_tx = shell.workbench_ui.active_canvas_transform.clone();
 
     let (left_rel, top_rel, w_rel, h_rel, is_circle, corner_radius, circle_geom) = match shape {
         Some(ButtonShape::Circle { center, radius }) => {

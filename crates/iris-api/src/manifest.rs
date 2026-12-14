@@ -80,7 +80,7 @@ pub fn validate_package_path(name: &str) -> Result<(), &'static str> {
     if name.is_empty() || name.len() > 240 || !name.is_ascii() {
         return Err("invalid package path");
     }
-    for part in name.trim_end_matches('/').split('/') {
+    for part in name.strip_suffix('/').unwrap_or(name).split('/') {
         let stem = part.split('.').next().unwrap_or("");
         if part.is_empty()
             || part == "."

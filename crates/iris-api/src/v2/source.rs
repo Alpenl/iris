@@ -37,15 +37,16 @@ impl SourceDescriptor {
             if !crate::is_valid_id(&source.id)
                 || source.name.trim().is_empty()
                 || source.name.len() > 256
-                || source.name.chars().any(char::is_control)
+                || crate::manifest::has_disallowed_single_line_char(&source.name)
                 || !ids.insert(&source.id)
-                || source
-                    .subtitle
-                    .as_ref()
-                    .is_some_and(|s| s.len() > 256 || s.chars().any(char::is_control))
+                || source.subtitle.as_ref().is_some_and(|s| {
+                    s.len() > 256 || crate::manifest::has_disallowed_single_line_char(s)
+                })
                 || source.icon.as_ref().is_some_and(|i| !crate::is_valid_id(i))
                 || source.badge.as_ref().is_some_and(|b| {
-                    b.trim().is_empty() || b.len() > 24 || b.chars().any(char::is_control)
+                    b.trim().is_empty()
+                        || b.len() > 24
+                        || crate::manifest::has_disallowed_single_line_char(b)
                 })
                 || source
                     .auth_command_id

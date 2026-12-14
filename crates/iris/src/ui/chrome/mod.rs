@@ -716,7 +716,9 @@ impl WindowShell {
     /// never teleports the OS window or sidebar under the pointer; closing the sidebar resumes it.
     #[inline]
     fn fit_window_to_video_active(&self) -> bool {
-        self.effective_shell_config().fit_window_to_video && !self.docked_sidebar_open()
+        self.effective_shell_config().fit_window_to_video
+            && !self.docked_sidebar_open()
+            && self.app.active_custom_workbench().is_none()
     }
 
     fn fit_insets_resolver(&self, cx: &App) -> impl Fn(f32, f32) -> (f32, f32) + use<> {
@@ -771,7 +773,22 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if !desired.0.is_finite() || !desired.1.is_finite() || desired.0 < 480. || desired.1 < 300.
+        self.apply_window_resize_with_min(desired, (480., 300.), window, cx);
+    }
+
+    pub(in crate::ui) fn apply_window_resize_with_min(
+        &mut self,
+        desired: (f32, f32),
+        min_size: (f32, f32),
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let min_w = min_size.0.max(1.0);
+        let min_h = min_size.1.max(1.0);
+        if !desired.0.is_finite()
+            || !desired.1.is_finite()
+            || desired.0 < min_w
+            || desired.1 < min_h
         {
             return;
         }
@@ -780,7 +797,7 @@ impl WindowShell {
             cx.spawn(async move |this, cx| {
                 let _ = window_handle.update(cx, |_, window, app| {
                     let _ = this.update(app, |this, cx| {
-                        this.apply_preset_window_resize(desired, Some(window), cx);
+                        this.apply_window_resize_with_min(desired, min_size, Some(window), cx);
                     });
                 });
             })
@@ -801,10 +818,10 @@ impl WindowShell {
             active_video: self.active_video_with_key(),
             chrome_insets: self.fit_chrome_insets(window, cx),
         };
-        let plan = self
-            .chrome
-            .geometry
-            .plan_preset_resize(input, Instant::now());
+        let plan =
+            self.chrome
+                .geometry
+                .plan_window_resize_with_min(input, (min_w, min_h), Instant::now());
         if let Some(lock) = plan.aspect_lock {
             platform::sync_window_aspect_lock(window, lock);
         }

@@ -98,6 +98,7 @@ impl WindowShell {
         self.pending_workbench_consent.is_some()
             || self.pending_subtitle_transfer.is_some()
             || self.pending_preset_stream_guard.is_some()
+            || self.pending_automation_conflict.is_some()
     }
 
     pub(super) fn has_active_modal(&self) -> bool {
@@ -520,6 +521,7 @@ impl WindowShell {
                         &active_owner,
                         &challenger,
                     );
+                    self.pending_automation_conflict = Some((key, active_owner, challenger));
                     self.show_toast(notice, cx);
                     dirty = true;
                 }
@@ -535,6 +537,9 @@ impl WindowShell {
             || d.presets_changed
         {
             self.reconcile_plugin_presets(window.as_deref_mut(), cx);
+        }
+        if outcome.status_changed && self.app.active_custom_workbench().is_some() {
+            self.sync_custom_workbench_assets();
         }
         if outcome.dirty_slots.workbench_region
             || d.workbench_region_changed
@@ -971,6 +976,31 @@ impl WindowShell {
         };
 
         if let Some(err) = error {
+            let stale_cursor = pagination
+                && (matches!(
+                    err.kind,
+                    iris_api::SourceErrorKind::NotFound | iris_api::SourceErrorKind::Config
+                ) || err.message.to_ascii_lowercase().contains("cursor")
+                    || err.message.to_ascii_lowercase().contains("expired")
+                    || err.message.to_ascii_lowercase().contains("stale"));
+            if stale_cursor {
+                let already_recovering = self
+                    .app
+                    .catalog_visits()
+                    .visit(visit_id)
+                    .is_some_and(|v| v.is_stale_requery_in_progress());
+                if !already_recovering
+                    && matches!(
+                        self.app
+                            .catalog_visits_mut()
+                            .on_stale_cursor_evicted(visit_id),
+                        StaleCursorRecoveryAction::FetchInitialPage
+                    )
+                {
+                    self.browse_plugin_source(&plugin_id, &source_id, folder_id, None, None, cx);
+                    return;
+                }
+            }
             self.app
                 .catalog_visits_mut()
                 .record_visit_error(visit_id, err.message);
@@ -1060,6 +1090,7 @@ impl WindowShell {
             .or_else(|| self.app.last_workbench_fault_notice().map(str::to_owned));
 
         self.workbench_assets = None;
+        self.pending_subtitle_transfer = None;
         self.workbench_ui.reset_on_exit();
         self.active_mut().set_hidden_for_workbench(false);
         self.refresh_cached_shell_config();
@@ -1069,8 +1100,19 @@ impl WindowShell {
             WindowManager::close_auxiliary_windows_for_parent(wid, cx);
         });
 
-        if let Some((w, h)) = restore_size {
-            self.apply_preset_window_resize((w as f32, h as f32), window, cx);
+        let normal_win = window.as_deref().is_none_or(|w| {
+            !w.is_fullscreen()
+                && !w.is_maximized()
+                && !matches!(w.window_bounds(), gpui::WindowBounds::Maximized(_))
+        });
+        if let Some((w, h)) = restore_size
+            && normal_win
+        {
+            self.apply_preset_window_resize(
+                ((w as f32).max(480.), (h as f32).max(300.)),
+                window,
+                cx,
+            );
         }
         if let Some(notice) = fault_notice {
             self.app.clear_workbench_fault_notice();

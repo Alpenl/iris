@@ -376,15 +376,6 @@ impl PluginController {
                             active_owner,
                             challenger,
                         } => {
-                            out.push_toast(
-                                crate::i18n::automation_conflict_notice(
-                                    self.locale,
-                                    key,
-                                    &active_owner,
-                                    &challenger,
-                                ),
-                                false,
-                            );
                             out.effects.push(PluginSideEffect::AutomationConflict {
                                 key,
                                 active_owner,
@@ -461,15 +452,6 @@ impl PluginController {
                             active_owner,
                             challenger,
                         } => {
-                            out.push_toast(
-                                crate::i18n::automation_conflict_notice(
-                                    self.locale,
-                                    ControlledStateKey::AspectRatio,
-                                    &active_owner,
-                                    &challenger,
-                                ),
-                                false,
-                            );
                             out.effects.push(PluginSideEffect::AutomationConflict {
                                 key: ControlledStateKey::AspectRatio,
                                 active_owner,

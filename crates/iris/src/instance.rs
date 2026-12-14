@@ -303,6 +303,32 @@ mod imp {
         *slot = None;
     }
 
+    /// Stops any active Windows single-instance IPC pipe listener while keeping the
+    /// primary single-instance mutex held (used when the crash-loop prompt enters Safe Mode).
+    #[allow(dead_code)]
+    pub(crate) fn stop_windows_ipc_listener() {
+        let pipe_stop = {
+            let mut slot = PRIMARY_WINDOWS_INSTANCE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            slot.as_mut().and_then(|held| held.pipe_stop.take())
+        };
+        if let Some((stop, done, endpoint)) = pipe_stop {
+            stop.store(true, Ordering::Release);
+            let _ = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(SECURITY_SQOS_PRESENT)
+                .open(&endpoint);
+            for _ in 0..50 {
+                if done.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
     /// Holds the per-session mutex for the life of the primary instance.
     pub(crate) struct Guard {
         primary_token: Option<u64>,
@@ -347,15 +373,6 @@ mod imp {
         }
     }
 
-    pub(crate) enum Claim {
-        /// This process is the primary instance; keep the guard alive.
-        Primary(Guard),
-        /// The path went to the running instance; this process should exit.
-        Forwarded,
-        /// The primary instance could not accept this request.
-        Rejected,
-    }
-
     #[allow(dead_code)]
     pub(crate) enum InstanceOutcome {
         /// This process is the primary instance; keep the guard alive.
@@ -376,17 +393,6 @@ mod imp {
             return Err(io::Error::last_os_error());
         }
         Ok(session)
-    }
-
-    /// Becomes the primary instance or hands `initial` to the existing one.
-    /// Files later sent by other processes arrive on `opened`. Isolated test
-    /// instances (`IRIS_SETTINGS`) never take part.
-    pub(crate) fn claim(initial: &[PathBuf], opened: Sender<OpenRequest>) -> Claim {
-        match claim_with_mode(initial, opened, false) {
-            InstanceOutcome::Primary(guard) => Claim::Primary(guard),
-            InstanceOutcome::Forwarded => Claim::Forwarded,
-            InstanceOutcome::SafeModeConflict | InstanceOutcome::Rejected => Claim::Rejected,
-        }
     }
 
     /// Mode-aware single-instance claim.
@@ -762,7 +768,9 @@ pub(crate) fn release_primary_instance_lock() {
 
 #[cfg(target_os = "windows")]
 #[allow(unused_imports)]
-pub(crate) use imp::{Claim, Guard, InstanceOutcome, OpenRequest, claim, claim_with_mode};
+pub(crate) use imp::{
+    Guard, InstanceOutcome, OpenRequest, claim_with_mode, stop_windows_ipc_listener,
+};
 
 #[cfg(test)]
 mod tests {

@@ -53,8 +53,8 @@
 ```text
 rustup target add wasm32-unknown-unknown
 python3 -B scripts/iris-plugin.py init ./my-plugin --id vendor.demo --name "示例插件" --template basic   # 支持 basic | source | theme | workbench
-python3 -B scripts/iris-plugin.py check ./my-plugin                # 调用规范 Rust 校验器（validate-manifest）
-python3 -B scripts/iris-plugin.py pack ./my-plugin --dev-dir ./my-plugin/dist/dev
+python3 -B scripts/iris-plugin.py check ./my-plugin                # 调用规范 Rust 校验器（validate-manifest；支持 --iris-bin 与 --allow-official）
+python3 -B scripts/iris-plugin.py pack ./my-plugin --dev-dir ./my-plugin/dist/dev  # 支持 --iris-bin / --validator / --require-verified
 python3 -B scripts/iris-plugin.py preview ./my-plugin              # 在一次性隔离配置目录中启动预览（默认离线）
 python3 -B scripts/iris-plugin.py open ./my-plugin/dist/dev        # 需 debug / devtools 构建与 IRIS_CONTROL；正式版用「开发者模式」里的按钮
 python3 -B scripts/iris-plugin.py reload vendor.demo ./my-plugin/dist/dev
@@ -66,7 +66,7 @@ python3 -B scripts/test-plugin-v2-examples.py --release            # 默认即�
 
 零第三方依赖 CLI `scripts/iris-plugin.py` 提供：
 - **项目脚手架（`init`）**：支持 `--template basic | source | theme | workbench`，内置 `MockHost` 单测、`rust-toolchain.toml` 与 GitHub Release 打包工作流；
-- **统一规范校验（`check` 与 `pack`）**：直接调用与宿主加载器共享同一套 `iris-api` 契约的 Rust 规范校验器（`crates/iris-plugin-sdk/examples/validate-manifest.rs`，校验 `Manifest`、`WorkbenchViewDoc`、`LocaleCatalog`、安全 SVG 与资源路径）。校验结果为 `VERIFIED` / `REJECTED` / `UNVERIFIED`——若通过 `--no-verify` 关闭或本地缺少校验器/Cargo 环境，CLI 必须显式输出 `UNVERIFIED` 告警而绝不静默伪装通过，传入 `--require-verified` 时任何 `UNVERIFIED` 直接失败；
+- **统一规范校验（`check` 与 `pack`）**：直接调用与宿主加载器共享同一套 `iris-api` 契约的 Rust 规范校验器（默认 `crates/iris-plugin-sdk/examples/validate-manifest.rs`，传入 `--iris-bin` 时直接调用已构建宿主的 `iris --check-plugin-archive [--allow-official] <archive>`；校验官方内置包时传入 `--allow-official`）。校验覆盖 `Manifest`、`WorkbenchViewDoc`、`LocaleCatalog`、安全 SVG、Wasm 魔数与资源路径，结果为 `VERIFIED` / `REJECTED` / `UNVERIFIED`——若通过 `--no-verify` 关闭或本地缺少校验器/Cargo 环境，CLI 必须显式输出 `UNVERIFIED` 告警而绝不静默伪装通过，传入 `--require-verified` 时任何 `UNVERIFIED` 直接失败；
 - **确定性打包（`pack`）**：校验符号链接、路径、Wasm 魔数与体积限制，生成 Stored ZIP `<id>-v<version>.irisplugin`（包含全部 `assets/**`）、`SHA256SUMS` 及可选 `--dev-dir`；
 - **隔离预览（`preview`）**：自动创建并标记 `.iris-preview-profile` 一次性隔离配置目录（拒绝符号链接或非空非预览目录，绝不触碰用户真实配置），默认离线（需 `--online` 才允许自动更新检查）并分配独立 `IRIS_CONTROL` 端点自动加载开发插件；
 - **开发热重载（`open` / `reload`）**：经 `IRIS_CONTROL` 触发宿主权限审核与热替换。
@@ -141,7 +141,7 @@ Rust Guest 使用 `iris-plugin-sdk` 的 `export_typed_plugin!`、`guest::dispatc
 
 **安全模式（Safe Mode）**：通过 `--safe-mode`、冷启动按住 Shift 或连续 2 次未完成正常启动弹窗（`STARTUP_CRASH_LOOP_THRESHOLD = 2`）进入时，宿主调用 `PluginHost::open_safe_mode`：不启动 `Hub`、`RuntimeEngine`、`IoPool` 或 `PluginCoordinator`，零 Wasm 编译与执行，禁用插件主题、插件预设、自定义工作台与后台插件自动更新器；仅提供原生只读插件清单核查（`SafeModeInventory`，损坏目录 Fail-Closed 保留原件）、持久化禁用与安全卸载（同时保持原生照片标注可用）。若已有常规实例运行，单实例冲突守卫拒绝转发或并发写盘并提示先退出旧实例。
 
-**按需懒激活与运行依赖透明化**：常规启动与目录扫描仅执行静态包发现（解析 `plugin.json`、预校验 `ValidatedWorkbenchBundle` 与加载不透明 `SourceEntrySummary`），不触发任何 Wasm 编译或实例化；纯声明式主题/预设/工作台进入 `DeclarativeApplied`，未使用的 Wasm 插件保持 `Dormant`。首次用户交互（命令、数据源浏览、URL 匹配、工作台区域请求、字幕翻译）按需唤醒目标插件，多窗口并发请求合并为单次加载。宿主在 `PluginInfo.runtime_state` 向 UI 透明呈现结构化状态：`DeclarativeApplied` / `Dormant` / `Loading` / `Running { reasons }`（列出精确存活原因 `RuntimeReason::{ActiveUi, Streaming, InFlightRequests, BackgroundTasks}`） / `Standby { since_ms }` / `FaultSuspended { consecutive_init_failures, last_error }` / `SecurityBlocked` / `Disabled`。当全部活跃依赖归零后，控制面进入 `Standby` 并在宿主固定不可配置的 `STANDBY_TTL = 30s` 到期后自动回收 `ControlStore`（保留已编译 `Module` 缓存以加速再唤醒）；任何活跃 `StreamSession` 或媒体增强附件存在时绝不触发回收。
+**按需懒激活与运行依赖透明化**：常规启动与目录扫描仅执行静态包发现（解析 `plugin.json`、预校验 `ValidatedWorkbenchBundle` 与加载不透明 `SourceEntrySummary`），不触发任何 Wasm 编译或实例化；纯声明式主题/预设/工作台进入 `DeclarativeApplied`，未使用的 Wasm 插件保持 `Dormant`。首次用户交互（命令、数据源浏览、URL 匹配、工作台区域请求、字幕翻译）按需唤醒目标插件，多窗口并发请求合并为单次加载。宿主在 `PluginInfo.runtime_state` 向 UI 透明呈现结构化状态：`DeclarativeApplied` / `Dormant` / `Loading` / `Running { reasons }`（列出精确存活原因与计数 `RuntimeReason::{ActiveUi(usize), Streaming(usize), InFlightRequests(usize), BackgroundTasks(usize)}`） / `Standby { since_ms }` / `FaultSuspended { consecutive_init_failures, last_error }` / `SecurityBlocked { code }` / `Disabled`。当全部活跃依赖归零后，控制面进入 `Standby` 并在宿主固定不可配置的 `STANDBY_TTL = 30s` 到期后自动回收 `ControlStore`（保留已编译 `Module` 缓存以加速再唤醒）；任何活跃 `StreamSession` 或媒体增强附件存在时绝不触发回收。
 
 **可归因故障隔离与 `PendingFirstUse` 更新提交边界**：可归因的 Wasm 初始化失败（trap、超时、非法 ABI/命令或 Guest 初始化报错）按 `(version, content_digest)` 持久化于 `plugins-v2/faults/<installation_id>.json`（`FaultStore`），非可归因的外部/宿主错误（取消、网络、配额、撤销、I/O）不计次，多窗共享初始化失败只计 1 次；正常安装连续 2 次可归因失败进入 `FaultSuspended`（用户可在插件详情页触发显式单次手动重试）。原地更新写入 `UpdateCommitState::PendingFirstUse` 并保留 `PreviousGoodRecord`：候选版本在首次激活即发生 1 次可归因失败时，宿主立即丢弃该候选的暂存状态写入，仅在旧包仍满足当前接口校验且未封禁时回滚至旧包——绝不覆写更新后已确认的新数据，也绝不复活更新后被用户撤销的权限；首次激活成功后原子晋升为 `UpdateCommitState::Confirmed`。
 
@@ -188,9 +188,10 @@ python3 -B scripts/test-plugin-v2-official.py
 python3 -B scripts/test-plugin-v2-examples.py
 python3 -B scripts/plugin-ui-harness.py --bin target/release/iris   # 需 --features devtools，实窗几何与主题视觉回归
 iris --check-plugin-runtime
+iris --check-plugin-archive [--allow-official] <path/to/plugin.irisplugin>
 ```
 
-`iris --check-plugin-runtime` 校验嵌入包并在实际宿主进程执行 Pulley64 字节码编译、实例化和回调，输出 JSON，不启动 UI 或读取用户插件。CI 在 Windows、macOS Intel/ARM 上运行真实 Guest。发布脚本对签名后的实际产物重复执行冒烟检查。配置了流水线不等于平台已验证，详见实施证据与 [总 issue #2](https://github.com/Alpenl/iris/issues/2)。
+`iris --check-plugin-runtime` 校验嵌入包并在实际宿主进程执行 Pulley64 字节码编译、实例化和回调，输出 JSON，不启动 UI 或读取用户插件。`iris --check-plugin-archive [--allow-official] <path>` 离线校验 `.irisplugin` 包（清单、声明式工作台、本地化、安全 SVG、Wasm 魔数、`iris.*` 命名空间与推导授权范围）并输出 JSON（不实例化 Wasm、不启动 UI），同样可供 `scripts/iris-plugin.py check|pack --iris-bin` 调用。CI 在 Windows、macOS Intel/ARM 上运行真实 Guest。发布脚本对签名后的实际产物重复执行冒烟检查。配置了流水线不等于平台已验证，详见实施证据与 [总 issue #2](https://github.com/Alpenl/iris/issues/2)。
 
 ### 工具栏实窗验证
 

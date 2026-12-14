@@ -493,38 +493,29 @@ impl WindowManager {
         }
     }
 
-    /// Cleanly relaunches Iris in normal mode from Safe Mode: releases the primary
-    /// single-instance lock, spawns a detached normal process (with `--safe-mode` stripped),
-    /// and exits the current process cleanly.
+    /// Cleanly relaunches Iris in normal mode from Safe Mode: flushes all stores/settings
+    /// via `shutdown_all_for_quit` BEFORE releasing the primary single-instance lock, then
+    /// spawns a detached normal process (with `--safe-mode` stripped) and exits cleanly so
+    /// the spawned normal process can never race profile reads against exiting Safe Mode writes.
     pub(in crate::ui) fn relaunch_normal_from_safe_mode(cx: &mut App) {
         if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
             return;
         }
+        let loc = Self::live_windows(cx)
+            .first()
+            .and_then(|w| w.shell.upgrade())
+            .map(|s| s.read(cx).ui_locale())
+            .unwrap_or(UiLocale::En);
+        Self::shutdown_all_for_quit(cx);
         crate::instance::release_primary_instance_lock();
-        match platform::relaunch_normal() {
-            Ok(()) => {
-                Self::shutdown_all_for_quit(cx);
-                cx.quit();
-            }
-            Err(err) => {
-                log::error!("failed to relaunch Iris in normal mode: {err:#}");
-                if let Some(mru) = Self::live_windows(cx)
-                    .first()
-                    .and_then(|w| w.shell.upgrade())
-                {
-                    mru.update(cx, |shell, cx| {
-                        let loc = shell.ui_locale();
-                        shell.show_error_toast(
-                            loc.pick(
-                                "无法以正常模式重新启动 Iris，请手动退出后重新打开",
-                                "Failed to relaunch Iris normally; please quit and reopen manually",
-                            ),
-                            cx,
-                        );
-                    });
-                }
-            }
+        if let Err(err) = platform::relaunch_normal() {
+            log::error!("failed to relaunch Iris in normal mode: {err:#}");
+            platform::show_profile_error(loc.pick(
+                "无法以正常模式重新启动 Iris，请手动重新打开应用。",
+                "Failed to relaunch Iris normally. Please reopen Iris manually.",
+            ));
         }
+        cx.quit();
     }
 
     /// Collects plugin IDs currently actively streaming in sibling windows (excluding
@@ -704,11 +695,12 @@ impl WindowManager {
         let target_id_view = target_id.clone();
         let key_in_builder = key.clone();
         let open_task = cx.open_window(options, move |window, cx| {
-            let view = cx.new(|_cx| {
+            let view = cx.new(|cx| {
                 super::workbench_view::AuxiliaryWorkbenchWindow::new(
                     parent_root,
                     target_id_view,
                     bundle,
+                    cx,
                 )
             });
             let reject = if cx.has_global::<Self>() {
@@ -901,7 +893,10 @@ impl WindowManager {
                 appears_transparent: true,
                 traffic_light_position,
             }),
-            window_min_size: Some(size(px(480.), px(300.))),
+            window_min_size: Some(size(
+                px(WORKBENCH_MIN_WIDTH as f32),
+                px(WORKBENCH_MIN_HEIGHT as f32),
+            )),
             // GPUI 0.3.0 clears `Opaque` windows to solid white (D3D11) / alpha=1.0 black (Metal),
             // hiding Iris's native video underlay. `Transparent` clears to alpha=0.0; on Windows,
             // the video surface resets Win11's accent tint during attachment.

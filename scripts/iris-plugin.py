@@ -272,6 +272,18 @@ def _unique_object(pairs):
     return value
 
 
+def _reject_json_constant(token: str):
+    raise ValueError(f"non-standard JSON constant not allowed: {token}")
+
+
+def _has_disallowed_single_line_char(text: str) -> bool:
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or (0x80 <= code <= 0x9F) or (0x202A <= code <= 0x202E) or (0x2066 <= code <= 0x2069):
+            return True
+    return False
+
+
 def validate_manifest(manifest: dict, *, allow_official: bool = False) -> None:
     if not isinstance(manifest, dict):
         raise ValueError("plugin.json must be a JSON object")
@@ -285,13 +297,13 @@ def validate_manifest(manifest: dict, *, allow_official: bool = False) -> None:
     name = manifest.get("name")
     if not isinstance(name, str) or not name.strip() or len(name.encode("utf-8")) > 256:
         raise ValueError("manifest 'name' must be a non-empty string (<= 256 UTF-8 bytes)")
-    if any(ord(ch) < 32 for ch in name):
-        raise ValueError("manifest 'name' must be a single line without control characters")
+    if _has_disallowed_single_line_char(name):
+        raise ValueError("manifest 'name' must be a single line without control or bidi characters")
     version = manifest.get("version")
     if not isinstance(version, str) or not version.strip() or len(version.encode("utf-8")) > 64:
         raise ValueError("manifest 'version' must be a non-empty string (<= 64 UTF-8 bytes)")
-    if any(ord(ch) < 32 for ch in version):
-        raise ValueError("manifest 'version' must not contain control characters")
+    if _has_disallowed_single_line_char(version):
+        raise ValueError("manifest 'version' must not contain control or bidi characters")
     if any(ch in version for ch in "/\\:"):
         raise ValueError("manifest 'version' contains an invalid filename character")
     entry = manifest.get("entry")
@@ -1135,7 +1147,11 @@ def _read_manifest(plugin_dir: Path, *, allow_official: bool) -> dict:
     raw_manifest = manifest_path.read_bytes()
     if len(raw_manifest) > MESSAGE_LIMIT:
         raise ValueError(f"plugin.json exceeds MESSAGE_LIMIT ({MESSAGE_LIMIT} bytes)")
-    manifest = json.loads(raw_manifest.decode("utf-8"), object_pairs_hook=_unique_object)
+    manifest = json.loads(
+        raw_manifest.decode("utf-8"),
+        object_pairs_hook=_unique_object,
+        parse_constant=_reject_json_constant,
+    )
     try:
         validate_manifest(manifest, allow_official=allow_official)
     except ValueError as err:
@@ -1257,6 +1273,8 @@ def extract_archive_safely(archive: Path, dest: Path) -> dict[str, bytes]:
             parts[name] = data
     if "plugin.json" not in parts:
         raise ValueError("archive is missing plugin.json")
+    if "plugin.wasm" in parts and not parts["plugin.wasm"].startswith(WASM_MAGIC):
+        raise ValueError("plugin.wasm does not start with valid Wasm v1 magic header")
     _check_prefix_collisions(list(parts))
     _write_tree(dest, parts)
     return parts
@@ -1363,7 +1381,10 @@ def run_canonical_validation(
             tree = {p.relative_to(stage_dir).as_posix(): p.read_bytes()
                     for p in sorted(stage_dir.rglob("*")) if p.is_file()}
             _write_archive(archive, tree)
-            command = [*argv, "--check-plugin-archive", str(archive)]
+            command = [*argv, "--check-plugin-archive"]
+            if getattr(args, "allow_official", False):
+                command.append("--allow-official")
+            command.append(str(archive))
         else:
             command = [*argv, "--dir", str(stage_dir)]
             if getattr(args, "allow_official", False):

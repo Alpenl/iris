@@ -336,7 +336,8 @@ impl CatalogVisitManager {
         visit_id
     }
 
-    /// Closes a visit/tab, moving focus to an adjacent tab if it was active.
+    /// Closes a visit/tab, moving focus to an adjacent tab if it was active and
+    /// pruning dangling history entries targeting the closed visit.
     pub fn close_visit(&mut self, visit_id: u64) -> bool {
         if self.visits.remove(&visit_id).is_none() {
             return false;
@@ -350,6 +351,15 @@ impl CatalogVisitManager {
                     Some(self.tab_order[pos.min(self.tab_order.len() - 1)])
                 };
             }
+        }
+        self.back_stack.retain(|s| s.visit_id != Some(visit_id));
+        self.forward_stack.retain(|s| s.visit_id != Some(visit_id));
+        if self
+            .current_history
+            .as_ref()
+            .is_some_and(|s| s.visit_id == Some(visit_id))
+        {
+            self.current_history = None;
         }
         true
     }

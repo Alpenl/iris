@@ -170,7 +170,7 @@ impl Manifest {
         if !crate::is_valid_id(&self.id)
             || self.name.trim().is_empty()
             || self.name.len() > 256
-            || self.version.is_empty()
+            || self.version.trim().is_empty()
             || self.version.len() > 64
         {
             return Err("invalid plugin identity");
@@ -510,6 +510,7 @@ pub fn validate_url_pattern(pattern: &str) -> Result<(), &'static str> {
     }
     let bare_path = raw_path.strip_suffix('*').unwrap_or(raw_path);
     if bare_path.contains('*')
+        || raw_path.chars().any(char::is_control)
         || authority.contains(['@', '\\', '?', '#'])
         || authority.chars().any(char::is_control)
     {

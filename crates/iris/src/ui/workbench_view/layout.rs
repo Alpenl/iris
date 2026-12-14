@@ -506,13 +506,7 @@ fn render_pages(
                 )
             })
             .collect();
-        (
-            active_id,
-            wb_back || visits.can_go_back(),
-            wb_fwd || visits.can_go_forward(),
-            m.ui_locale(),
-            tabs,
-        )
+        (active_id, wb_back, wb_fwd, m.ui_locale(), tabs)
     };
 
     // Host fallback & navigation bar: ALWAYS present even if a plugin page is empty!
@@ -1008,6 +1002,9 @@ fn render_grid(
                     .child(loc.pick("正在加载目录或暂无条目…", "Loading catalog or no items…"))
                     .into_any_element();
             };
+            let cur_cols = probe_metrics.columns.max(1) as usize;
+            let prev_cols = m.workbench_ui.last_grid_columns.replace(Some(cur_cols));
+            let reflow_keep_focus = prev_cols.is_some_and(|prev| prev != cur_cols);
             let grid_win = visit.compute_grid_window(
                 allocated_w,
                 min_column_width,
@@ -1015,8 +1012,12 @@ fn render_grid(
                 visible_rows,
                 prefetch_rows,
                 requested_first_row,
-                false,
+                reflow_keep_focus,
             );
+            if reflow_keep_focus && grid_win.first_visible_row != requested_first_row {
+                let target_y = -(grid_win.first_visible_row as f32 * row_stride);
+                grid_scroll.set_offset(gpui::point(px(0.), px(target_y)));
+            }
             let (s, e) = grid_win.visible_range;
             let slice: Vec<ItemBindContext> = visit.entries[s..e]
                 .iter()
@@ -1352,13 +1353,10 @@ fn render_flow_button(
                 shell.app.subtitle_translators().is_empty()
                     || shell.app.readable_subtitle_tracks().is_empty()
             }
-            ViewAction::NavigateBack => {
-                let wb_back = shell
-                    .app
-                    .active_custom_workbench()
-                    .is_some_and(|wb| wb.pages.can_go_back());
-                !wb_back && !shell.app.catalog_visits().can_go_back()
-            }
+            ViewAction::NavigateBack => !shell
+                .app
+                .active_custom_workbench()
+                .is_some_and(|wb| wb.pages.can_go_back()),
             _ => false,
         };
         let (thumb, need_fetch) = if image.is_some()
@@ -1404,7 +1402,12 @@ fn render_flow_button(
 
     let item_key_suffix = item
         .and_then(|it| it.entry_key.as_ref())
-        .map(|k| format!("-{}:{}", k.source_id, k.entry_id))
+        .map(|k| {
+            format!(
+                "-{}:{}:{}",
+                k.provider_installation_id, k.source_id, k.entry_id
+            )
+        })
         .or_else(|| {
             item.and_then(|it| it.source_id.as_deref())
                 .map(|sid| format!("-{sid}"))
@@ -1652,6 +1655,7 @@ fn render_slot(
     let matching: Vec<(
         String,
         String,
+        String,
         Arc<iris_plugin_host::ValidatedWorkbenchBundle>,
     )> = {
         let shell = model.read(cx);
@@ -1659,7 +1663,16 @@ fn render_slot(
             .app
             .component_slots(Some(accept))
             .into_iter()
-            .map(|(pid, spec, bundle)| (pid.to_owned(), spec.id.clone(), bundle))
+            .filter_map(|(pid, spec, bundle)| {
+                let digest_hex = shell
+                    .plugins()
+                    .list()
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .and_then(|info| info.installed.as_ref())
+                    .map(|inst| crate::assets::format_digest_hex(&inst.digest))?;
+                Some((pid.to_owned(), spec.id.clone(), digest_hex, bundle))
+            })
             .collect()
     };
     if matching.is_empty() {
@@ -1668,13 +1681,13 @@ fn render_slot(
             .into_any_element();
     }
     let mut slot_children = Vec::new();
-    for (slot_pid, slot_view_id, slot_bundle) in matching {
+    for (slot_pid, slot_view_id, slot_digest_hex, slot_bundle) in matching {
         let Some(doc) = slot_bundle.component_slot_views.get(&slot_view_id).cloned() else {
             continue;
         };
         let slot_ctx = WorkbenchRenderCtx {
             plugin_id: slot_pid.clone(),
-            digest_hex: rctx.digest_hex.clone(),
+            digest_hex: slot_digest_hex,
             workbench_instance_id: rctx.workbench_instance_id,
             bundle: slot_bundle,
             active_locale: rctx.active_locale.clone(),
@@ -2018,6 +2031,74 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
                 modal_max_h,
                 loc.pick("取消", "Cancel"),
                 loc.pick("确认单次发送并翻译", "Approve Single-Use Transfer"),
+                body.into_any_element(),
+                cancel,
+                confirm,
+            ),
+            t,
+            cx,
+        ));
+    }
+
+    if let Some((conflict_key, active_owner, challenger)) = m.pending_automation_conflict.clone() {
+        let notice = iris_app::i18n::automation_conflict_notice(
+            loc,
+            conflict_key,
+            &active_owner,
+            &challenger,
+        );
+        let active_label = format!("{} / {}", active_owner.plugin_id, active_owner.rule_id);
+        let challenger_label = format!("{} / {}", challenger.plugin_id, challenger.rule_id);
+        let body = vstack(8.)
+            .w_full()
+            .min_w(px(0.))
+            .child(div().text_size(t.text_md).text_color(t.text).child(notice))
+            .child(
+                surface_card(6., t)
+                    .min_w(px(0.))
+                    .child(meta_line(
+                        loc.pick("当前控制方", "Current Owner"),
+                        active_label,
+                        true,
+                        t,
+                        &mono_font,
+                    ))
+                    .child(meta_line(
+                        loc.pick("冲突规则方", "Challenger Rule"),
+                        challenger_label,
+                        true,
+                        t,
+                        &mono_font,
+                    )),
+            );
+        let keep_owner = active_owner.clone();
+        let switch_owner = challenger.clone();
+        let cancel: ModalCallback<WindowShell> = Rc::new(move |this, window, cx| {
+            this.pending_automation_conflict = None;
+            this.app
+                .resolve_automation_conflict(conflict_key, keep_owner.clone());
+            this.reconcile_input_focus(window, cx);
+            this.notify_ui(cx);
+        });
+        let confirm: ModalCallback<WindowShell> = Rc::new(move |this, window, cx| {
+            this.pending_automation_conflict = None;
+            this.app
+                .resolve_automation_conflict(conflict_key, switch_owner.clone());
+            this.reconcile_input_focus(window, cx);
+            this.notify_ui(cx);
+        });
+        modals.push(modal_shell(
+            model,
+            ModalShellSpec::dialog(
+                "host-automation-conflict",
+                loc.pick(
+                    "Iris · 解决播放自动规则冲突",
+                    "Iris · Resolve Automation Rule Conflict",
+                ),
+                modal_w,
+                modal_max_h,
+                loc.pick("保留当前规则", "Keep Current Owner"),
+                loc.pick("切换为新规则", "Switch to Challenger"),
                 body.into_any_element(),
                 cancel,
                 confirm,

@@ -273,6 +273,9 @@ impl WindowShell {
         self.chrome.scrub.seek_preview_ratio = None;
         self.chrome.scrub.seek_preview_timeout = None;
         self.chrome.scrub.timeline_hover = false;
+        self.pending_subtitle_transfer = None;
+        self.pending_automation_conflict = None;
+        let _ = self.cancel_workbench_interactions(iris_app::DialCancelReason::MediaChanged, cx);
         self.video_preview.clear_hover();
         self.sync_favorite_scan_handle();
         self.scan_visible_favorites(cx);

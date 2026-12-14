@@ -45,7 +45,10 @@ enum Invocation {
     Help,
     Version,
     CheckPluginRuntime,
-    CheckPluginArchive(PathBuf),
+    CheckPluginArchive {
+        path: PathBuf,
+        allow_official: bool,
+    },
 }
 
 fn parse_args(
@@ -74,7 +77,39 @@ fn parse_args(
         .is_some_and(|arg| arg == "--check-plugin-archive")
     {
         args.next();
-        let Some(raw_path) = args.next() else {
+        let mut allow_official = false;
+        let mut archive_path: Option<PathBuf> = None;
+        for arg in args {
+            if arg == "--allow-official" && !allow_official {
+                allow_official = true;
+            } else if archive_path.is_none() {
+                if arg.is_empty() {
+                    return Err(locale
+                        .pick(
+                            "--check-plugin-archive 插件包路径不能为空",
+                            "--check-plugin-archive path cannot be empty",
+                        )
+                        .into());
+                }
+                if arg.to_str().is_some_and(|s| s.starts_with('-')) {
+                    return Err(locale
+                        .pick(
+                            "--check-plugin-archive 必须单独使用",
+                            "--check-plugin-archive must be used with a single archive path",
+                        )
+                        .into());
+                }
+                archive_path = Some(PathBuf::from(arg));
+            } else {
+                return Err(locale
+                    .pick(
+                        "--check-plugin-archive 必须单独使用",
+                        "--check-plugin-archive must be used with a single archive path",
+                    )
+                    .into());
+            }
+        }
+        let Some(path) = archive_path else {
             return Err(locale
                 .pick(
                     "--check-plugin-archive 需要指定插件包路径",
@@ -82,24 +117,10 @@ fn parse_args(
                 )
                 .into());
         };
-        if raw_path.is_empty() {
-            return Err(locale
-                .pick(
-                    "--check-plugin-archive 插件包路径不能为空",
-                    "--check-plugin-archive path cannot be empty",
-                )
-                .into());
-        }
-        return if args.next().is_some() {
-            Err(locale
-                .pick(
-                    "--check-plugin-archive 必须单独使用",
-                    "--check-plugin-archive must be used with a single archive path",
-                )
-                .into())
-        } else {
-            Ok(Invocation::CheckPluginArchive(PathBuf::from(raw_path)))
-        };
+        return Ok(Invocation::CheckPluginArchive {
+            path,
+            allow_official,
+        });
     }
     if let Some("--help" | "--version") = args.peek().and_then(|arg| arg.to_str()) {
         let help = args.next().is_some_and(|arg| arg == "--help");
@@ -319,8 +340,11 @@ fn main() -> ExitCode {
                 }
             };
         }
-        Ok(Invocation::CheckPluginArchive(path)) => {
-            let report = iris_plugin_host::check_archive_path(&path);
+        Ok(Invocation::CheckPluginArchive {
+            path,
+            allow_official,
+        }) => {
+            let report = iris_plugin_host::check_archive_path_with_options(&path, allow_official);
             let json = format_archive_check_report_json(&report);
             let printed = print_cli_line(format_args!("{json}"));
             return if report.valid {
@@ -449,6 +473,8 @@ fn run(initial: Vec<PathBuf>, cli_safe_mode: bool, cli_locale: UiLocale) -> Exit
                 consecutive_failures,
             } => match platform::prompt_safe_mode_choice(consecutive_failures, cli_locale) {
                 platform::SafeModePromptChoice::SafeMode => {
+                    #[cfg(target_os = "windows")]
+                    instance::stop_windows_ipc_listener();
                     health.record_safe_mode_entered();
                     (LaunchMode::SafeMode(SafeModeReason::CrashLoopPrompt), None)
                 }
@@ -848,7 +874,21 @@ mod tests {
         ));
         assert!(matches!(
             parse(&["--check-plugin-archive", "demo.irisplugin"]),
-            Ok(Invocation::CheckPluginArchive(path)) if path == PathBuf::from("demo.irisplugin")
+            Ok(Invocation::CheckPluginArchive {
+                path,
+                allow_official: false
+            }) if path == PathBuf::from("demo.irisplugin")
+        ));
+        assert!(matches!(
+            parse(&[
+                "--check-plugin-archive",
+                "--allow-official",
+                "iris.guides.irisplugin"
+            ]),
+            Ok(Invocation::CheckPluginArchive {
+                path,
+                allow_official: true
+            }) if path == PathBuf::from("iris.guides.irisplugin")
         ));
         assert!(parse(&["--check-plugin-archive"]).is_err());
         assert!(parse(&["--check-plugin-archive", ""]).is_err());

@@ -214,6 +214,8 @@ pub(crate) fn validate_declaration(value: &mut NetworkDeclaration) -> Result<(),
     {
         return Err(ErrorCode::QuotaExceeded);
     }
+    iris_api::v2::manifest::validate_network_declaration(value)
+        .map_err(|_| ErrorCode::InvalidArgument)?;
     for rule in &mut value.net_hosts {
         normalize_rule(rule, false)?;
     }

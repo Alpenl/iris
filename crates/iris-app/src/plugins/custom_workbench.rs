@@ -244,7 +244,7 @@ pub fn build_workbench_consent_prompt(
     let summary = if !has_wasm_code && permissions.is_empty() {
         match locale {
             UiLocale::ZhHans => format!(
-                "{plugin_name} 为纯声明式工作台（无额外权限）：仅用于展示当前播放信息与直接点击控制，不读取本地文件、不访问网络、无后台控制。"
+                "{plugin_name} 为纯声明式工作台（零权限）：仅用于展示当前播放信息与直接点击控制，无文件读取、无网络访问、无后台控制。"
             ),
             UiLocale::En => format!(
                 "{plugin_name} is a declarative-only workbench (zero permissions): display-only readouts plus direct user play/pause/seek controls; zero file read, zero network access, and zero background control."

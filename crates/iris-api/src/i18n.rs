@@ -386,6 +386,59 @@ fn is_placeholder_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+/// Formats bounded `{name}` placeholders strictly in a single linear pass, returning `None` if
+/// the template contains unescaped unmatched `{` / `}` braces or an invalid placeholder name.
+///
+/// - `{{` and `}}` unescape to literal `{` and `}`.
+/// - Parameter values are inserted literally without re-scanning (no nested expansion, no scripting).
+/// - Unknown valid placeholders remain untouched as `{name}`.
+/// - Output is strictly capped at [`MAX_FORMATTED_MESSAGE_BYTES`] on a valid UTF-8 boundary.
+pub fn format_message_strict(template: &str, params: &BTreeMap<String, String>) -> Option<String> {
+    let mut out = String::with_capacity(template.len().min(MAX_FORMATTED_MESSAGE_BYTES));
+    let bytes = template.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    push_bounded(&mut out, "{");
+                    i += 2;
+                    continue;
+                }
+                let rel_close = bytes[i + 1..].iter().position(|&b| b == b'}')?;
+                let name = &template[i + 1..i + 1 + rel_close];
+                if !is_placeholder_name(name) {
+                    return None;
+                }
+                if let Some(val) = params.get(name) {
+                    push_bounded(&mut out, val);
+                } else {
+                    push_bounded(&mut out, &template[i..=i + 1 + rel_close]);
+                }
+                i += rel_close + 2;
+            }
+            b'}' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+                    push_bounded(&mut out, "}");
+                    i += 2;
+                } else {
+                    return None;
+                }
+            }
+            _ => {
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'{' && bytes[i] != b'}' {
+                    i += 1;
+                }
+                push_bounded(&mut out, &template[start..i]);
+            }
+        }
+    }
+
+    Some(out)
+}
+
 /// Formats bounded `{name}` placeholders in a single linear pass:
 /// - `{{` and `}}` unescape to literal `{` and `}`.
 /// - Parameter values are inserted literally without re-scanning (no nested expansion, no scripting).
@@ -442,15 +495,23 @@ pub fn format_message(template: &str, params: &BTreeMap<String, String>) -> Stri
 }
 
 /// Looks up `key` in `active` with whole-message fallback to `default`, then formats via
-/// [`format_message`].
+/// [`format_message_strict`]. If `active`'s template is missing or contains malformed
+/// placeholders, the entire message falls back cleanly to `default`.
 pub fn format_message_with_fallback(
     active: &LocaleCatalog,
     default: &LocaleCatalog,
     key: &str,
     params: &BTreeMap<String, String>,
 ) -> Option<String> {
-    let template = active.lookup(default, key)?;
-    Some(format_message(template, params))
+    if let Some(template) = active.messages.get(key)
+        && let Some(rendered) = format_message_strict(template, params)
+    {
+        return Some(rendered);
+    }
+    let fallback = default.messages.get(key)?;
+    Some(
+        format_message_strict(fallback, params).unwrap_or_else(|| format_message(fallback, params)),
+    )
 }
 
 #[cfg(test)]
@@ -600,14 +661,22 @@ mod tests {
         assert!(formatted.starts_with("prefix:"));
 
         // Whole-message fallback to default catalog when key is missing in active locale.
+        let zh = LocaleCatalog {
+            messages: BTreeMap::from([
+                ("stop".into(), "停止".into()),
+                ("broken_open".into(), "损坏 {unclosed".into()),
+                ("broken_close".into(), "多余 } 括号".into()),
+                ("broken_name".into(), "非法 {bad name}".into()),
+            ]),
+        };
         let default = LocaleCatalog {
             messages: BTreeMap::from([
                 ("play".into(), "Play {title}".into()),
                 ("stop".into(), "Stop".into()),
+                ("broken_open".into(), "Safe Open {title}".into()),
+                ("broken_close".into(), "Safe Close {title}".into()),
+                ("broken_name".into(), "Safe Name {title}".into()),
             ]),
-        };
-        let zh = LocaleCatalog {
-            messages: BTreeMap::from([("stop".into(), "停止".into())]),
         };
         let p = BTreeMap::from([("title".into(), "Iris".into())]);
         assert_eq!(
@@ -615,6 +684,25 @@ mod tests {
             Some("Play Iris")
         );
         assert_eq!(zh.render(&default, "stop", &p).as_deref(), Some("停止"));
+        assert_eq!(
+            zh.render(&default, "broken_open", &p).as_deref(),
+            Some("Safe Open Iris")
+        );
+        assert_eq!(
+            zh.render(&default, "broken_close", &p).as_deref(),
+            Some("Safe Close Iris")
+        );
+        assert_eq!(
+            zh.render(&default, "broken_name", &p).as_deref(),
+            Some("Safe Name Iris")
+        );
         assert_eq!(zh.render(&default, "unknown", &p), None);
+        assert_eq!(
+            format_message_strict("Ok {{braces}} {title}", &p).as_deref(),
+            Some("Ok {braces} Iris")
+        );
+        assert_eq!(format_message_strict("Bad {unclosed", &p), None);
+        assert_eq!(format_message_strict("Bad } stray", &p), None);
+        assert_eq!(format_message_strict("Bad {}", &p), None);
     }
 }
