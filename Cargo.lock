@@ -2353,6 +2353,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "iris-example-amber-dial-marks"
+version = "0.1.0"
+dependencies = [
+ "iris-plugin-sdk",
+]
+
+[[package]]
+name = "iris-example-subtitle-translator"
+version = "0.1.0"
+dependencies = [
+ "iris-plugin-sdk",
+]
+
+[[package]]
 name = "iris-example-virtual-audio"
 version = "0.1.0"
 dependencies = [

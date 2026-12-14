@@ -1170,8 +1170,13 @@ def main():
                 )
             else:
                 _require(
-                    bool(plugin_data.get("theme") or plugin_data.get("preset")),
-                    f"{manifest_path}: missing declarative theme or preset",
+                    bool(
+                        plugin_data.get("theme")
+                        or plugin_data.get("preset")
+                        or plugin_data.get("workbench")
+                        or plugin_data.get("component_slots")
+                    ),
+                    f"{manifest_path}: missing declarative theme, preset, workbench, or component_slots",
                 )
                 _require("chrome" not in plugin_data, f"{manifest_path}: retired 'chrome' field is forbidden")
 
@@ -1236,6 +1241,8 @@ def main():
             "iris-plugin-webdav",
             "iris-example-watch-stats",
             "iris-example-virtual-audio",
+            "iris-example-amber-dial-marks",
+            "iris-example-subtitle-translator",
         )
         _require(
             set(pkgs) == set(host_crates) | set(plugin_crates),
@@ -1258,7 +1265,14 @@ def main():
             f"Plugin interface crate versions differ: iris-api={pkgs['iris-api']['version']}, "
             f"iris-plugin-sdk={pkgs['iris-plugin-sdk']['version']}, PLUGIN_API_VERSION={plugin_api_version}",
         )
-        for name in ("iris-plugin-guides", "iris-plugin-webdav", "iris-example-watch-stats", "iris-example-virtual-audio"):
+        for name in (
+            "iris-plugin-guides",
+            "iris-plugin-webdav",
+            "iris-example-watch-stats",
+            "iris-example-virtual-audio",
+            "iris-example-amber-dial-marks",
+            "iris-example-subtitle-translator",
+        ):
             manifest_path = Path(pkgs[name]["manifest_path"]).parent / "plugin.json"
             plugin_data = json.loads(manifest_path.read_text(encoding="utf-8"))
             _require(
