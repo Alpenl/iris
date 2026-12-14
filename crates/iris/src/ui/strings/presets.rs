@@ -525,6 +525,47 @@ pub(in crate::ui) const fn fallback_default_toast(loc: UiLocale) -> &'static str
     )
 }
 
+// ── Preset active-stream conflict guard ───────────────────────────────────────
+
+#[allow(dead_code)]
+pub(in crate::ui) const fn stream_guard_title(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "切换预设将中断其他窗口的播放流",
+        "Switching Preset Will Interrupt Active Streams",
+    )
+}
+
+#[allow(dead_code)]
+pub(in crate::ui) fn stream_guard_desc(
+    loc: UiLocale,
+    preset_name: &str,
+    affected_count: usize,
+) -> String {
+    match loc {
+        UiLocale::ZhHans => format!(
+            "切换到「{preset_name}」会停用正在为其他窗口供流的 {affected_count} 个插件。继续切换将立即中断这些窗口的远程播放。"
+        ),
+        UiLocale::En => format!(
+            "Switching to \"{preset_name}\" will disable {affected_count} plugin(s) currently streaming media in other windows. Continuing will interrupt those streams."
+        ),
+    }
+}
+
+#[allow(dead_code)]
+pub(in crate::ui) const fn stream_guard_plugins_heading(loc: UiLocale) -> &'static str {
+    loc.pick("受影响的供流插件", "Affected Streaming Plugins")
+}
+
+#[allow(dead_code)]
+pub(in crate::ui) const fn stream_guard_confirm_btn(loc: UiLocale) -> &'static str {
+    loc.pick("仍然切换预设", "Switch Anyway")
+}
+
+#[allow(dead_code)]
+pub(in crate::ui) const fn stream_guard_cancel_btn(loc: UiLocale) -> &'static str {
+    loc.pick("取消切换", "Cancel")
+}
+
 pub(crate) fn ui_size_label(size: iris_core::settings::UiSize, loc: UiLocale) -> String {
     format!(
         "{}{}{}",
@@ -759,6 +800,22 @@ mod tests {
                 switch_preset_action(UiLocale::ZhHans),
                 switch_preset_action(UiLocale::En),
             ),
+            (
+                stream_guard_title(UiLocale::ZhHans),
+                stream_guard_title(UiLocale::En),
+            ),
+            (
+                stream_guard_plugins_heading(UiLocale::ZhHans),
+                stream_guard_plugins_heading(UiLocale::En),
+            ),
+            (
+                stream_guard_confirm_btn(UiLocale::ZhHans),
+                stream_guard_confirm_btn(UiLocale::En),
+            ),
+            (
+                stream_guard_cancel_btn(UiLocale::ZhHans),
+                stream_guard_cancel_btn(UiLocale::En),
+            ),
         ];
         for &(zh, en) in static_pairs {
             assert!(!zh.is_empty() && !en.is_empty() && zh != en);
@@ -816,6 +873,7 @@ mod tests {
             renamed_toast(UiLocale::En, "Night"),
             duplicated_toast(UiLocale::En, "Night"),
             deleted_toast(UiLocale::En, "Night"),
+            stream_guard_desc(UiLocale::En, "Cinema", 2),
         ];
         for s in en_dynamic {
             assert!(!s.is_empty() && !has_cjk(&s), "unexpected CJK in EN: {s}");

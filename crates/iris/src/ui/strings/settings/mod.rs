@@ -268,7 +268,7 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         sub_view: Some(SettingsSubView::Plugins(PluginsView::Installed)),
         title_zh: "已安装插件、详情、诊断日志与主题皮肤",
         title_en: "Installed Plugins, Details, Diagnostics & Theme Packs",
-        keywords: "插件 已安装 详情 诊断 日志 配额 错误 扫描 数据源 删除 plugin installed wasm log quota",
+        keywords: "插件 已安装 详情 诊断 日志 配额 错误 扫描 数据源 删除 安全模式 工作台 故障 暂停 重试 生命周期 plugin installed wasm log quota safe mode workbench fault suspended retry telemetry",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Plugins,
@@ -282,7 +282,7 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         sub_view: Some(SettingsSubView::Plugins(PluginsView::Permissions)),
         title_zh: "插件权限审计总览",
         title_en: "Plugin Capability Audit",
-        keywords: "审计 权限 能力 安全 audit capability permissions security",
+        keywords: "审计 权限 能力 安全 章节 字幕 翻译 audit capability permissions security chapters subtitle translate",
     },
     SettingsSearchEntry {
         tab: SettingsTab::About,
@@ -1134,6 +1134,276 @@ mod tests {
         ] {
             let en = workspace::diagnostic_source_label(UiLocale::En, src);
             assert!(!en.is_empty() && !has_cjk(en));
+        }
+
+        // Issue #269: Safe Mode, RuntimeState, FaultSuspended, Custom Workbench,
+        // Subtitle transfer consent, and Lifecycle telemetry bilingual parity.
+        let new_static_pairs: &[(&str, &str)] = &[
+            (
+                workspace::safe_mode_pill_label(UiLocale::ZhHans),
+                workspace::safe_mode_pill_label(UiLocale::En),
+            ),
+            (
+                workspace::safe_mode_manage_plugins_btn(UiLocale::ZhHans),
+                workspace::safe_mode_manage_plugins_btn(UiLocale::En),
+            ),
+            (
+                workspace::safe_mode_banner_title(UiLocale::ZhHans),
+                workspace::safe_mode_banner_title(UiLocale::En),
+            ),
+            (
+                workspace::safe_mode_banner_desc(UiLocale::ZhHans),
+                workspace::safe_mode_banner_desc(UiLocale::En),
+            ),
+            (
+                workspace::safe_mode_relaunch_normal_btn(UiLocale::ZhHans),
+                workspace::safe_mode_relaunch_normal_btn(UiLocale::En),
+            ),
+            (
+                workspace::safe_mode_inventory_heading(UiLocale::ZhHans),
+                workspace::safe_mode_inventory_heading(UiLocale::En),
+            ),
+            (
+                workspace::safe_mode_inventory_empty(UiLocale::ZhHans),
+                workspace::safe_mode_inventory_empty(UiLocale::En),
+            ),
+            (
+                workspace::safe_mode_corrupt_title(UiLocale::ZhHans),
+                workspace::safe_mode_corrupt_title(UiLocale::En),
+            ),
+            (
+                workspace::safe_mode_corrupt_desc(UiLocale::ZhHans),
+                workspace::safe_mode_corrupt_desc(UiLocale::En),
+            ),
+            (
+                workspace::safe_mode_skipped_badge(UiLocale::ZhHans),
+                workspace::safe_mode_skipped_badge(UiLocale::En),
+            ),
+            (
+                workspace::safe_mode_disabled_next_badge(UiLocale::ZhHans),
+                workspace::safe_mode_disabled_next_badge(UiLocale::En),
+            ),
+            (
+                workspace::safe_mode_disable_btn(UiLocale::ZhHans),
+                workspace::safe_mode_disable_btn(UiLocale::En),
+            ),
+            (
+                workspace::safe_mode_already_disabled_btn(UiLocale::ZhHans),
+                workspace::safe_mode_already_disabled_btn(UiLocale::En),
+            ),
+            (
+                workspace::safe_mode_uninstall_btn(UiLocale::ZhHans),
+                workspace::safe_mode_uninstall_btn(UiLocale::En),
+            ),
+            (
+                workspace::safe_mode_uninstall_confirm_btn(UiLocale::ZhHans),
+                workspace::safe_mode_uninstall_confirm_btn(UiLocale::En),
+            ),
+            (
+                workspace::safe_mode_pending_first_use_badge(UiLocale::ZhHans),
+                workspace::safe_mode_pending_first_use_badge(UiLocale::En),
+            ),
+            (
+                workspace::safe_mode_official_readonly_note(UiLocale::ZhHans),
+                workspace::safe_mode_official_readonly_note(UiLocale::En),
+            ),
+            (
+                workspace::plugin_fault_suspended_badge(UiLocale::ZhHans),
+                workspace::plugin_fault_suspended_badge(UiLocale::En),
+            ),
+            (
+                workspace::plugin_security_blocked_badge(UiLocale::ZhHans),
+                workspace::plugin_security_blocked_badge(UiLocale::En),
+            ),
+            (
+                workspace::plugin_auto_paused_badge(UiLocale::ZhHans),
+                workspace::plugin_auto_paused_badge(UiLocale::En),
+            ),
+            (
+                workspace::plugin_retry_version_btn(UiLocale::ZhHans),
+                workspace::plugin_retry_version_btn(UiLocale::En),
+            ),
+            (
+                workspace::plugin_auto_paused_title(UiLocale::ZhHans),
+                workspace::plugin_auto_paused_title(UiLocale::En),
+            ),
+            (
+                workspace::plugin_auto_paused_desc(UiLocale::ZhHans),
+                workspace::plugin_auto_paused_desc(UiLocale::En),
+            ),
+            (
+                workspace::plugin_workbench_kind_label(UiLocale::ZhHans),
+                workspace::plugin_workbench_kind_label(UiLocale::En),
+            ),
+            (
+                workspace::plugin_workbench_active_badge(UiLocale::ZhHans),
+                workspace::plugin_workbench_active_badge(UiLocale::En),
+            ),
+            (
+                workspace::plugin_workbench_switch_btn(UiLocale::ZhHans),
+                workspace::plugin_workbench_switch_btn(UiLocale::En),
+            ),
+            (
+                workspace::plugin_workbench_exit_btn(UiLocale::ZhHans),
+                workspace::plugin_workbench_exit_btn(UiLocale::En),
+            ),
+            (
+                workspace::workbench_consent_title(UiLocale::ZhHans),
+                workspace::workbench_consent_title(UiLocale::En),
+            ),
+            (
+                workspace::workbench_consent_confirm_btn(UiLocale::ZhHans),
+                workspace::workbench_consent_confirm_btn(UiLocale::En),
+            ),
+            (
+                workspace::workbench_consent_cancel_btn(UiLocale::ZhHans),
+                workspace::workbench_consent_cancel_btn(UiLocale::En),
+            ),
+            (
+                workspace::subtitle_transfer_consent_title(UiLocale::ZhHans),
+                workspace::subtitle_transfer_consent_title(UiLocale::En),
+            ),
+            (
+                workspace::subtitle_transfer_confirm_btn(UiLocale::ZhHans),
+                workspace::subtitle_transfer_confirm_btn(UiLocale::En),
+            ),
+            (
+                workspace::subtitle_transfer_cancel_btn(UiLocale::ZhHans),
+                workspace::subtitle_transfer_cancel_btn(UiLocale::En),
+            ),
+            (
+                workspace::audit_extended_heading(UiLocale::ZhHans),
+                workspace::audit_extended_heading(UiLocale::En),
+            ),
+            (
+                workspace::audit_read_chapters_label(UiLocale::ZhHans),
+                workspace::audit_read_chapters_label(UiLocale::En),
+            ),
+            (
+                workspace::audit_subtitle_translate_label(UiLocale::ZhHans),
+                workspace::audit_subtitle_translate_label(UiLocale::En),
+            ),
+            (
+                workspace::diag_lifecycle_heading(UiLocale::ZhHans),
+                workspace::diag_lifecycle_heading(UiLocale::En),
+            ),
+            (
+                workspace::diag_lifecycle_safe_mode_badge(UiLocale::ZhHans, true),
+                workspace::diag_lifecycle_safe_mode_badge(UiLocale::En, true),
+            ),
+            (
+                workspace::diag_lifecycle_safe_mode_badge(UiLocale::ZhHans, false),
+                workspace::diag_lifecycle_safe_mode_badge(UiLocale::En, false),
+            ),
+            (
+                workspace::diag_metric_discovered(UiLocale::ZhHans),
+                workspace::diag_metric_discovered(UiLocale::En),
+            ),
+            (
+                workspace::diag_metric_manifest_reads(UiLocale::ZhHans),
+                workspace::diag_metric_manifest_reads(UiLocale::En),
+            ),
+            (
+                workspace::diag_metric_wasm_compiles(UiLocale::ZhHans),
+                workspace::diag_metric_wasm_compiles(UiLocale::En),
+            ),
+            (
+                workspace::diag_metric_cache_hits(UiLocale::ZhHans),
+                workspace::diag_metric_cache_hits(UiLocale::En),
+            ),
+            (
+                workspace::diag_metric_instantiations(UiLocale::ZhHans),
+                workspace::diag_metric_instantiations(UiLocale::En),
+            ),
+            (
+                workspace::diag_metric_guest_calls(UiLocale::ZhHans),
+                workspace::diag_metric_guest_calls(UiLocale::En),
+            ),
+            (
+                workspace::diag_metric_active_instances(UiLocale::ZhHans),
+                workspace::diag_metric_active_instances(UiLocale::En),
+            ),
+            (
+                workspace::diag_metric_standby_instances(UiLocale::ZhHans),
+                workspace::diag_metric_standby_instances(UiLocale::En),
+            ),
+        ];
+        for &(zh, en) in new_static_pairs {
+            assert!(!zh.is_empty() && !en.is_empty() && zh != en);
+            assert!(!has_cjk(en), "unexpected CJK in EN string: {en}");
+        }
+
+        for reason in [
+            iris_app::SafeModeReason::CliFlag,
+            iris_app::SafeModeReason::ShiftKey,
+            iris_app::SafeModeReason::CrashLoopPrompt,
+        ] {
+            let zh = workspace::safe_mode_reason_badge(UiLocale::ZhHans, reason);
+            let en = workspace::safe_mode_reason_badge(UiLocale::En, reason);
+            assert!(!zh.is_empty() && !en.is_empty() && !has_cjk(en));
+        }
+
+        let states = [
+            iris_app::RuntimeState::DeclarativeApplied,
+            iris_app::RuntimeState::Dormant,
+            iris_app::RuntimeState::Loading,
+            iris_app::RuntimeState::Running {
+                reasons: vec![
+                    iris_app::RuntimeReason::Streaming(2),
+                    iris_app::RuntimeReason::ActiveUi(1),
+                    iris_app::RuntimeReason::InFlightRequests(3),
+                    iris_app::RuntimeReason::BackgroundTasks(1),
+                ],
+            },
+            iris_app::RuntimeState::Standby { since_ms: 1000 },
+            iris_app::RuntimeState::FaultSuspended {
+                consecutive_init_failures: 2,
+                last_error: Some(-1),
+            },
+            iris_app::RuntimeState::SecurityBlocked {
+                code: iris_api::v2::ErrorCode::Denied,
+            },
+            iris_app::RuntimeState::Disabled,
+        ];
+        for st in &states {
+            let b_zh = workspace::plugin_runtime_state_badge(UiLocale::ZhHans, st);
+            let b_en = workspace::plugin_runtime_state_badge(UiLocale::En, st);
+            assert!(!b_zh.is_empty() && !b_en.is_empty() && !has_cjk(b_en));
+            let d_zh = workspace::plugin_runtime_state_detail(UiLocale::ZhHans, st);
+            let d_en = workspace::plugin_runtime_state_detail(UiLocale::En, st);
+            assert!(!d_zh.is_empty() && !d_en.is_empty() && !has_cjk(&d_en));
+        }
+
+        for s in [
+            workspace::plugin_fault_suspended_title(UiLocale::En, "0.2.0", 2),
+            workspace::plugin_fault_suspended_desc(UiLocale::En, "0.2.0"),
+            workspace::plugin_retry_started_toast(UiLocale::En, "Demo"),
+            workspace::plugin_workbench_desc(UiLocale::En, false, 1, true),
+            workspace::plugin_workbench_desc(UiLocale::En, true, 0, true),
+            workspace::workbench_consent_desc(UiLocale::En, "Amber Dial"),
+            workspace::workbench_exit_reason_notice(
+                UiLocale::En,
+                &iris_app::WorkbenchExitReason::UserExit,
+            ),
+            workspace::workbench_exit_reason_notice(
+                UiLocale::En,
+                &iris_app::WorkbenchExitReason::FatalFault("trap".into()),
+            ),
+            workspace::safe_mode_inventory_summary(UiLocale::En, 3, 1),
+            workspace::safe_mode_record_corrupt_badge(UiLocale::En, "I/O error"),
+            workspace::safe_mode_disabled_toast(UiLocale::En, "Demo"),
+            workspace::safe_mode_uninstalled_toast(UiLocale::En, "Demo"),
+            workspace::subtitle_transfer_consent_local_desc(UiLocale::En, "Sub", "Track 1"),
+            workspace::subtitle_transfer_consent_hosted_desc(
+                UiLocale::En,
+                "Sub",
+                "Track 1",
+                "https://api.example.com/translate",
+            ),
+            workspace::plugin_sources_desc(UiLocale::En, 0, 2),
+            workspace::plugin_sources_summary_more(UiLocale::En, 3),
+        ] {
+            assert!(!s.is_empty() && !has_cjk(&s), "CJK in EN string: {s}");
         }
     }
 }

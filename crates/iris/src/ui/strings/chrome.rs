@@ -92,5 +92,52 @@ pub(in crate::ui) const fn capability_label(locale: UiLocale, cap: Capability) -
         Capability::NetHttp => locale.pick("HTTP 网络", "HTTP Network"),
         Capability::NetWs => locale.pick("WebSocket 网络", "WebSocket Network"),
         Capability::NetTcp => locale.pick("TCP 网络", "TCP Network"),
+        Capability::ReadChapters => locale.pick("读取章节列表", "Read Chapters"),
+        Capability::SubtitleTranslate => locale.pick("受限字幕翻译", "Scoped Subtitle Translation"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iris_api::v2::Capability;
+    use iris_core::locale::UiLocale;
+
+    use super::capability_label;
+
+    fn has_cjk(s: &str) -> bool {
+        s.chars().any(|c| {
+            ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3000}'..='\u{303F}').contains(&c)
+        })
+    }
+
+    #[test]
+    fn capability_labels_cover_all_variants_bilingually() {
+        let all = [
+            Capability::ReadState,
+            Capability::ControlPlayback,
+            Capability::MediaSource,
+            Capability::UrlResolver,
+            Capability::MediaEnhance,
+            Capability::Annotations,
+            Capability::Secrets,
+            Capability::Notifications,
+            Capability::UiSidebar,
+            Capability::UiStatus,
+            Capability::UiOverlay,
+            Capability::UiToolbar,
+            Capability::UiModal,
+            Capability::UiTheme,
+            Capability::NetHttp,
+            Capability::NetWs,
+            Capability::NetTcp,
+            Capability::ReadChapters,
+            Capability::SubtitleTranslate,
+        ];
+        for cap in all {
+            let zh = capability_label(UiLocale::ZhHans, cap);
+            let en = capability_label(UiLocale::En, cap);
+            assert!(!zh.is_empty() && !en.is_empty() && zh != en);
+            assert!(!has_cjk(en), "unexpected CJK in EN capability label: {en}");
+        }
     }
 }

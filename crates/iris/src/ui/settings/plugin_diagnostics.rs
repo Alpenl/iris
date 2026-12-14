@@ -10,6 +10,7 @@ use gpui::{
 use iris_api::v2::LogLevel;
 use iris_app::{MAX_DIAGNOSTIC_LOGS_PER_PLUGIN, PluginLogEntry, QuotaItem, error_code_label};
 use iris_core::locale::UiLocale;
+use iris_plugin_host::PluginLifecycleSnapshot;
 
 use super::super::WindowShell;
 use super::super::kit::copy::CopyButton;
@@ -114,6 +115,125 @@ fn render_quota_tile(
         .into_any_element()
 }
 
+fn render_telemetry_tile(
+    label: &'static str,
+    value: u64,
+    accent: bool,
+    t: ThemeTokens,
+    mono_font: SharedString,
+) -> AnyElement {
+    hbetween(6.)
+        .w(px(156.))
+        .px(px(8.))
+        .py(px(5.))
+        .rounded(t.radius_sm)
+        .bg(t.panel)
+        .border_1()
+        .border_color(t.line)
+        .child(
+            ellipsis_text(label)
+                .flex_1()
+                .text_size(t.text_xs)
+                .text_color(t.text_dim),
+        )
+        .child(
+            div()
+                .flex_none()
+                .font_family(mono_font)
+                .text_size(t.text_xs)
+                .font_weight(FontWeight::MEDIUM)
+                .whitespace_nowrap()
+                .text_color(if accent { t.accent } else { t.text })
+                .child(value.to_string()),
+        )
+        .into_any_element()
+}
+
+fn render_lifecycle_telemetry(
+    tel: &PluginLifecycleSnapshot,
+    loc: UiLocale,
+    t: ThemeTokens,
+    mono_font: SharedString,
+    cx: &App,
+) -> AnyElement {
+    let tiles = [
+        (
+            s_ws::diag_metric_discovered(loc),
+            tel.discovered_count,
+            false,
+        ),
+        (
+            s_ws::diag_metric_manifest_reads(loc),
+            tel.manifest_reads,
+            false,
+        ),
+        (
+            s_ws::diag_metric_wasm_compiles(loc),
+            tel.wasm_compiles,
+            false,
+        ),
+        (
+            s_ws::diag_metric_cache_hits(loc),
+            tel.module_cache_hits,
+            false,
+        ),
+        (
+            s_ws::diag_metric_instantiations(loc),
+            tel.wasm_instantiations,
+            false,
+        ),
+        (
+            s_ws::diag_metric_guest_calls(loc),
+            tel.guest_entry_calls,
+            false,
+        ),
+        (
+            s_ws::diag_metric_active_instances(loc),
+            tel.active_control_instances,
+            tel.active_control_instances > 0,
+        ),
+        (
+            s_ws::diag_metric_standby_instances(loc),
+            tel.standby_instances,
+            tel.standby_instances > 0,
+        ),
+    ];
+
+    vstack(4.)
+        .w_full()
+        .child(
+            hbetween(6.)
+                .w_full()
+                .flex_wrap()
+                .gap_y(px(4.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(t.text_xs)
+                        .text_color(t.text_faint)
+                        .child(s_ws::diag_lifecycle_heading(loc)),
+                )
+                .child(badge_pill(
+                    s_ws::diag_lifecycle_safe_mode_badge(loc, tel.safe_mode_active),
+                    tel.safe_mode_active,
+                    t,
+                    cx,
+                )),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.))
+                .children(tiles.into_iter().map(|(label, value, accent)| {
+                    render_telemetry_tile(label, value, accent, t, mono_font.clone())
+                })),
+        )
+        .into_any_element()
+}
+
 fn render_log_row(
     entry: &PluginLogEntry,
     loc: UiLocale,
@@ -183,6 +303,7 @@ pub(super) fn render_plugin_diagnostics_panel(
     let loc = m.ui_locale();
     let mono_font = ThemeFonts::of(cx).mono;
     let snap = m.app.plugin_diagnostics(plugin_id);
+    let telemetry = m.app.plugin_lifecycle_telemetry();
     let pid_copy = plugin_id.to_owned();
     let pid_clear = plugin_id.to_owned();
     let inst_short = snap.installation_id.as_deref().map(|id| {
@@ -296,6 +417,13 @@ pub(super) fn render_plugin_diagnostics_panel(
         .border_color(t.line)
         .child(header)
         .when_some(last_error_box, |d, el| d.child(el))
+        .child(render_lifecycle_telemetry(
+            &telemetry,
+            loc,
+            t,
+            mono_font.clone(),
+            cx,
+        ))
         .when(!quota_tiles.is_empty(), |d| {
             d.child(
                 vstack(4.)

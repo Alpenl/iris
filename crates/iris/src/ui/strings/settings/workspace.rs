@@ -1,7 +1,10 @@
 //! Centralized bilingual (`zh-Hans` / `en`) copy for Settings -> Plugins
 //! (installed list, plugin detail, GitHub updates, diagnostics, directory, audit) and Shortcuts.
 
-use iris_app::{AuditCapabilityGroup, DiagnosticSource, RegistryKind};
+use iris_app::{
+    AuditCapabilityGroup, DiagnosticSource, RegistryKind, RuntimeReason, RuntimeState,
+    SafeModeReason, WorkbenchExitReason,
+};
 use iris_core::locale::UiLocale;
 
 use crate::ui::state::PluginsView;
@@ -90,12 +93,14 @@ pub(in crate::ui) const fn rescan_plugins_btn(loc: UiLocale) -> &'static str {
 /// Runtime flavour shown in the plugin detail header.
 pub(in crate::ui) const fn plugin_runtime_tag(
     loc: UiLocale,
-    declarative_theme: bool,
+    declarative: bool,
+    has_workbench: bool,
 ) -> &'static str {
-    if declarative_theme {
-        loc.pick("声明式主题", "Declarative Theme")
-    } else {
-        loc.pick("Wasm 沙箱", "Wasm Sandbox")
+    match (declarative, has_workbench) {
+        (true, true) => loc.pick("纯声明工作台", "Declarative Workbench"),
+        (true, false) => loc.pick("纯声明式", "Declarative"),
+        (false, true) => loc.pick("工作台 · Wasm 沙箱", "Workbench · Wasm Sandbox"),
+        (false, false) => loc.pick("Wasm 沙箱", "Wasm Sandbox"),
     }
 }
 
@@ -117,24 +122,8 @@ pub(in crate::ui) const fn plugin_origin_label(
     }
 }
 
-pub(in crate::ui) const fn plugin_status_dormant(loc: UiLocale) -> &'static str {
-    loc.pick("等待窗口", "Idle")
-}
-
-pub(in crate::ui) const fn plugin_status_loading(loc: UiLocale) -> &'static str {
-    loc.pick("加载中", "Loading")
-}
-
-pub(in crate::ui) const fn plugin_status_ready(loc: UiLocale) -> &'static str {
-    loc.pick("运行中", "Running")
-}
-
 pub(in crate::ui) const fn plugin_status_stopping(loc: UiLocale) -> &'static str {
     loc.pick("正在停止", "Stopping")
-}
-
-pub(in crate::ui) const fn plugin_status_disabled(loc: UiLocale) -> &'static str {
-    loc.pick("已禁用", "Disabled")
 }
 
 pub(in crate::ui) fn plugin_status_failed(loc: UiLocale, detail: &str) -> String {
@@ -142,6 +131,464 @@ pub(in crate::ui) fn plugin_status_failed(loc: UiLocale, detail: &str) -> String
         UiLocale::ZhHans => format!("异常：{detail}"),
         UiLocale::En => format!("Error: {detail}"),
     }
+}
+
+pub(in crate::ui) const fn plugin_runtime_state_badge(
+    loc: UiLocale,
+    state: &RuntimeState,
+) -> &'static str {
+    match state {
+        RuntimeState::DeclarativeApplied => loc.pick("已应用（纯声明）", "Applied (Declarative)"),
+        RuntimeState::Dormant => loc.pick("未运行（按需激活）", "Dormant (On Demand)"),
+        RuntimeState::Loading => loc.pick("加载中", "Loading"),
+        RuntimeState::Running { .. } => loc.pick("运行中", "Running"),
+        RuntimeState::Standby { .. } => loc.pick("短暂待机", "Standby"),
+        RuntimeState::Disabled => loc.pick("用户禁用", "Disabled by User"),
+        RuntimeState::FaultSuspended { .. } => loc.pick("故障暂停", "Fault Suspended"),
+        RuntimeState::SecurityBlocked { .. } => loc.pick("安全阻止", "Security Blocked"),
+    }
+}
+
+pub(in crate::ui) fn plugin_runtime_reason_label(loc: UiLocale, reason: &RuntimeReason) -> String {
+    match (loc, reason) {
+        (UiLocale::ZhHans, RuntimeReason::Streaming(n)) => format!("正在为 {n} 个窗口供流"),
+        (UiLocale::En, RuntimeReason::Streaming(1)) => "Streaming for 1 window".to_owned(),
+        (UiLocale::En, RuntimeReason::Streaming(n)) => format!("Streaming for {n} windows"),
+        (UiLocale::ZhHans, RuntimeReason::ActiveUi(0 | 1)) => "界面使用中".to_owned(),
+        (UiLocale::ZhHans, RuntimeReason::ActiveUi(n)) => format!("界面使用中（{n} 窗口）"),
+        (UiLocale::En, RuntimeReason::ActiveUi(0 | 1)) => "UI active".to_owned(),
+        (UiLocale::En, RuntimeReason::ActiveUi(n)) => format!("UI active ({n} windows)"),
+        (UiLocale::ZhHans, RuntimeReason::InFlightRequests(0 | 1)) => "请求处理中".to_owned(),
+        (UiLocale::ZhHans, RuntimeReason::InFlightRequests(n)) => format!("{n} 个请求处理中"),
+        (UiLocale::En, RuntimeReason::InFlightRequests(0 | 1)) => "Request in flight".to_owned(),
+        (UiLocale::En, RuntimeReason::InFlightRequests(n)) => format!("{n} requests in flight"),
+        (UiLocale::ZhHans, RuntimeReason::BackgroundTasks(0 | 1)) => "后台任务".to_owned(),
+        (UiLocale::ZhHans, RuntimeReason::BackgroundTasks(n)) => format!("{n} 个后台任务"),
+        (UiLocale::En, RuntimeReason::BackgroundTasks(0 | 1)) => "Background task".to_owned(),
+        (UiLocale::En, RuntimeReason::BackgroundTasks(n)) => format!("{n} background tasks"),
+    }
+}
+
+pub(in crate::ui) fn plugin_runtime_state_detail(loc: UiLocale, state: &RuntimeState) -> String {
+    match state {
+        RuntimeState::Running { reasons } if !reasons.is_empty() => {
+            let joined = reasons
+                .iter()
+                .map(|r| plugin_runtime_reason_label(loc, r))
+                .collect::<Vec<_>>()
+                .join(" / ");
+            match loc {
+                UiLocale::ZhHans => format!("运行中 · {joined}"),
+                UiLocale::En => format!("Running · {joined}"),
+            }
+        }
+        RuntimeState::Standby { .. } => loc
+            .pick(
+                "短暂待机（空闲后自动回收）",
+                "Standby (auto-reclaims when idle)",
+            )
+            .to_owned(),
+        RuntimeState::FaultSuspended {
+            consecutive_init_failures,
+            ..
+        } if *consecutive_init_failures > 0 => match loc {
+            UiLocale::ZhHans => {
+                format!("故障暂停（连续初始化失败 {consecutive_init_failures} 次）")
+            }
+            UiLocale::En => {
+                format!("Fault Suspended ({consecutive_init_failures} consecutive init failures)")
+            }
+        },
+        RuntimeState::SecurityBlocked { code } => {
+            let detail = iris_app::error_code_label(loc, *code);
+            match loc {
+                UiLocale::ZhHans => format!("安全阻止：{detail}"),
+                UiLocale::En => format!("Security Blocked: {detail}"),
+            }
+        }
+        _ => plugin_runtime_state_badge(loc, state).to_owned(),
+    }
+}
+
+pub(in crate::ui) const fn plugin_fault_suspended_badge(loc: UiLocale) -> &'static str {
+    loc.pick("故障暂停", "Fault Suspended")
+}
+
+pub(in crate::ui) const fn plugin_security_blocked_badge(loc: UiLocale) -> &'static str {
+    loc.pick("安全阻止", "Security Blocked")
+}
+
+pub(in crate::ui) const fn plugin_auto_paused_badge(loc: UiLocale) -> &'static str {
+    loc.pick("自动触发已暂停", "Auto-Triggers Paused")
+}
+
+pub(in crate::ui) fn plugin_fault_suspended_title(
+    loc: UiLocale,
+    version: &str,
+    consecutive_failures: u32,
+) -> String {
+    let ver_part = if version.is_empty() {
+        String::new()
+    } else {
+        format!(" v{version}")
+    };
+    match (loc, consecutive_failures) {
+        (UiLocale::ZhHans, 0) => format!("当前版本{ver_part}已故障暂停"),
+        (UiLocale::ZhHans, n) => format!("当前版本{ver_part}已故障暂停（连续初始化失败 {n} 次）"),
+        (UiLocale::En, 0) => format!("Version{ver_part} is fault-suspended"),
+        (UiLocale::En, n) => {
+            format!("Version{ver_part} is fault-suspended ({n} consecutive init failures)")
+        }
+    }
+}
+
+pub(in crate::ui) fn plugin_fault_suspended_desc(loc: UiLocale, version: &str) -> String {
+    let ver_label = if version.is_empty() {
+        loc.pick("当前版本", "the current version").to_owned()
+    } else {
+        format!("v{version}")
+    };
+    match loc {
+        UiLocale::ZhHans => format!(
+            "为避免反复崩溃，宿主已暂停自动启动 {ver_label}；该插件的配置、状态与登录凭据均已完整保留。你可以发起一次手动重试或查看诊断日志。"
+        ),
+        UiLocale::En => format!(
+            "To prevent repeated crashes, automatic startup of {ver_label} is paused. All plugin settings, state, and credentials are preserved. You can trigger a one-shot retry or inspect diagnostics."
+        ),
+    }
+}
+
+pub(in crate::ui) const fn plugin_retry_version_btn(loc: UiLocale) -> &'static str {
+    loc.pick("重试此版本", "Retry This Version")
+}
+
+pub(in crate::ui) fn plugin_retry_started_toast(loc: UiLocale, name: &str) -> String {
+    match loc {
+        UiLocale::ZhHans => format!("已发起「{name}」的单次重试"),
+        UiLocale::En => format!("Triggered one-shot retry for \"{name}\""),
+    }
+}
+
+pub(in crate::ui) const fn plugin_auto_paused_title(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "本会话已暂停自动触发",
+        "Auto-Triggers Paused for This Session",
+    )
+}
+
+pub(in crate::ui) const fn plugin_auto_paused_desc(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "该插件在运行中发生过异常，本次会话已暂停自动规则与后台触发；手动点击、命令及数据源浏览仍可正常使用。",
+        "This plugin encountered a runtime fault, so automatic rules and background triggers are paused for this session. Manual commands, controls, and browsing remain available.",
+    )
+}
+
+pub(in crate::ui) const fn plugin_workbench_kind_label(loc: UiLocale) -> &'static str {
+    loc.pick("自定义工作台", "Custom Workbench")
+}
+
+pub(in crate::ui) const fn plugin_workbench_active_badge(loc: UiLocale) -> &'static str {
+    loc.pick("当前工作台", "Active Workbench")
+}
+
+pub(in crate::ui) const fn plugin_workbench_switch_btn(loc: UiLocale) -> &'static str {
+    loc.pick("切换到工作台", "Switch to Workbench")
+}
+
+pub(in crate::ui) const fn plugin_workbench_exit_btn(loc: UiLocale) -> &'static str {
+    loc.pick("退出当前工作台", "Exit Active Workbench")
+}
+
+pub(in crate::ui) fn plugin_workbench_desc(
+    loc: UiLocale,
+    active: bool,
+    aux_count: usize,
+    enabled: bool,
+) -> String {
+    if active {
+        return loc
+            .pick(
+                "当前窗口正在使用此工作台（仅作用于当前窗口，随时可退出）",
+                "Active in this window (window-local; exit anytime without affecting other windows)",
+            )
+            .to_owned();
+    }
+    if !enabled {
+        return loc
+            .pick(
+                "提供独立声明式工作台界面，启用插件后可在当前窗口切换",
+                "Provides a declarative custom workbench; enable the plugin to switch into it in this window",
+            )
+            .to_owned();
+    }
+    match (loc, aux_count) {
+        (UiLocale::ZhHans, 0) => {
+            "可在当前窗口切换为此插件的声明式工作台，不影响其他窗口".to_owned()
+        }
+        (UiLocale::ZhHans, n) => {
+            format!("可在当前窗口切换为此声明式工作台（含 {n} 个可选辅助窗）")
+        }
+        (UiLocale::En, 0) => {
+            "Switch this window into this declarative workbench without affecting other windows"
+                .to_owned()
+        }
+        (UiLocale::En, n) => {
+            format!("Switch this window into this declarative workbench ({n} auxiliary window(s))")
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(in crate::ui) const fn workbench_consent_title(loc: UiLocale) -> &'static str {
+    loc.pick("确认切换到自定义工作台", "Switch to Custom Workbench")
+}
+
+#[allow(dead_code)]
+pub(in crate::ui) fn workbench_consent_desc(loc: UiLocale, plugin_name: &str) -> String {
+    match loc {
+        UiLocale::ZhHans => format!(
+            "「{plugin_name}」仅替换当前窗口的声明式界面布局，不修改其他窗口或默认配置，可随时通过顶栏退出。"
+        ),
+        UiLocale::En => format!(
+            "\"{plugin_name}\" replaces only this window's declarative layout without changing other windows or your default settings. Exit anytime from the titlebar."
+        ),
+    }
+}
+
+#[allow(dead_code)]
+pub(in crate::ui) const fn workbench_consent_confirm_btn(loc: UiLocale) -> &'static str {
+    loc.pick("切换到此工作台", "Enter Workbench")
+}
+
+#[allow(dead_code)]
+pub(in crate::ui) const fn workbench_consent_cancel_btn(loc: UiLocale) -> &'static str {
+    loc.pick("保持默认界面", "Keep Default UI")
+}
+
+#[allow(dead_code)]
+pub(in crate::ui) fn workbench_exit_reason_notice(
+    loc: UiLocale,
+    reason: &WorkbenchExitReason,
+) -> String {
+    match reason {
+        WorkbenchExitReason::UserExit => loc
+            .pick("已退出自定义工作台", "Exited custom workbench")
+            .to_owned(),
+        WorkbenchExitReason::PluginDisabled => loc
+            .pick(
+                "插件已停用，已退回默认工作区",
+                "Plugin disabled; returned to default workspace",
+            )
+            .to_owned(),
+        WorkbenchExitReason::PluginUninstalled => loc
+            .pick(
+                "插件已卸载，已退回默认工作区",
+                "Plugin uninstalled; returned to default workspace",
+            )
+            .to_owned(),
+        WorkbenchExitReason::ParentWindowClosing => loc
+            .pick("窗口关闭，工作台已退出", "Window closing; workbench exited")
+            .to_owned(),
+        WorkbenchExitReason::FatalFault(detail) => match loc {
+            UiLocale::ZhHans => format!("自定义工作台出现异常并已安全退回默认界面：{detail}"),
+            UiLocale::En => {
+                format!("Custom workbench hit a fault and safely returned to default UI: {detail}")
+            }
+        },
+        WorkbenchExitReason::ResetAppearance => loc
+            .pick(
+                "已恢复默认外观并退出自定义工作台",
+                "Reset appearance and exited custom workbench",
+            )
+            .to_owned(),
+    }
+}
+
+// ── Safe Mode plugin management ───────────────────────────────────────────────
+
+#[allow(dead_code)]
+pub(in crate::ui) const fn safe_mode_pill_label(loc: UiLocale) -> &'static str {
+    loc.pick("安全模式", "Safe Mode")
+}
+
+#[allow(dead_code)]
+pub(in crate::ui) const fn safe_mode_manage_plugins_btn(loc: UiLocale) -> &'static str {
+    loc.pick("管理插件", "Manage Plugins")
+}
+
+pub(in crate::ui) const fn safe_mode_banner_title(loc: UiLocale) -> &'static str {
+    loc.pick("安全模式已启用", "Safe Mode Active")
+}
+
+pub(in crate::ui) const fn safe_mode_banner_desc(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "本次会话已跳过全部插件（包括官方内置插件）、插件主题、插件预设、自定义工作台与后台插件更新，零 Wasm 代码执行。你可以在下方安全禁用或卸载问题插件，然后正常重新启动。",
+        "All plugins (including bundled official plugins), plugin themes, presets, custom workbenches, and plugin auto-updates are skipped in this session with zero Wasm execution. Disable or uninstall problematic plugins below, then relaunch normally.",
+    )
+}
+
+pub(in crate::ui) const fn safe_mode_reason_badge(
+    loc: UiLocale,
+    reason: SafeModeReason,
+) -> &'static str {
+    match reason {
+        SafeModeReason::CliFlag => loc.pick("参数 --safe-mode", "--safe-mode flag"),
+        SafeModeReason::ShiftKey => loc.pick("启动时按住 Shift", "Shift held at launch"),
+        SafeModeReason::CrashLoopPrompt => loc.pick("启动崩溃保护", "Crash-loop guard"),
+    }
+}
+
+pub(in crate::ui) const fn safe_mode_relaunch_normal_btn(loc: UiLocale) -> &'static str {
+    loc.pick("正常重新启动", "Relaunch Normally")
+}
+
+pub(in crate::ui) const fn safe_mode_inventory_heading(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "已安装插件清单（只读核查）",
+        "Installed Plugins (Read-Only)",
+    )
+}
+
+pub(in crate::ui) fn safe_mode_inventory_summary(
+    loc: UiLocale,
+    total: usize,
+    disabled_next: usize,
+) -> String {
+    match loc {
+        UiLocale::ZhHans => {
+            format!("{total} 个已记录插件 · {disabled_next} 个已设为下次启动禁用")
+        }
+        UiLocale::En => {
+            format!("{total} recorded plugin(s) · {disabled_next} disabled for next launch")
+        }
+    }
+}
+
+pub(in crate::ui) const fn safe_mode_inventory_empty(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "插件目录中没有已安装的第三方插件记录。官方内置插件在本次安全模式会话中也已全部跳过。",
+        "No installed third-party plugin records found in the plugins folder. Bundled official plugins are also skipped during Safe Mode.",
+    )
+}
+
+pub(in crate::ui) const fn safe_mode_corrupt_title(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "插件目录读取异常（已 Fail-Closed 保留原件）",
+        "Plugin Directory Error (Fail-Closed Protection)",
+    )
+}
+
+pub(in crate::ui) const fn safe_mode_corrupt_desc(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "部分或全部插件安装记录无法安全解析。Iris 已保留磁盘原件且不做任何自动覆写，请检查插件目录后再正常启动。",
+        "Some or all plugin records could not be safely read. Iris preserved the files on disk without overwriting them; inspect the plugins folder before relaunching normally.",
+    )
+}
+
+pub(in crate::ui) const fn safe_mode_skipped_badge(loc: UiLocale) -> &'static str {
+    loc.pick("本次安全模式跳过", "Skipped in Safe Mode")
+}
+
+pub(in crate::ui) const fn safe_mode_disabled_next_badge(loc: UiLocale) -> &'static str {
+    loc.pick("下次启动已禁用", "Disabled Next Launch")
+}
+
+pub(in crate::ui) const fn safe_mode_disable_btn(loc: UiLocale) -> &'static str {
+    loc.pick("禁用", "Disable")
+}
+
+pub(in crate::ui) const fn safe_mode_already_disabled_btn(loc: UiLocale) -> &'static str {
+    loc.pick("已禁用", "Disabled")
+}
+
+pub(in crate::ui) const fn safe_mode_uninstall_btn(loc: UiLocale) -> &'static str {
+    loc.pick("卸载", "Uninstall")
+}
+
+pub(in crate::ui) const fn safe_mode_uninstall_confirm_btn(loc: UiLocale) -> &'static str {
+    loc.pick("再次点击确认卸载", "Click Again to Uninstall")
+}
+
+pub(in crate::ui) fn safe_mode_record_corrupt_badge(loc: UiLocale, detail: &str) -> String {
+    match loc {
+        UiLocale::ZhHans => format!("记录损坏 · {detail}"),
+        UiLocale::En => format!("Corrupt Record · {detail}"),
+    }
+}
+
+pub(in crate::ui) const fn safe_mode_pending_first_use_badge(loc: UiLocale) -> &'static str {
+    loc.pick("待首次验证", "Pending First Use")
+}
+
+pub(in crate::ui) const fn safe_mode_official_readonly_note(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "内置官方插件不可卸载，可设为下次启动禁用",
+        "Bundled official plugin cannot be uninstalled; disable for next launch instead",
+    )
+}
+
+pub(in crate::ui) fn safe_mode_disabled_toast(loc: UiLocale, name: &str) -> String {
+    match loc {
+        UiLocale::ZhHans => format!("已将「{name}」设为下次启动禁用"),
+        UiLocale::En => format!("Marked \"{name}\" as disabled for next launch"),
+    }
+}
+
+pub(in crate::ui) fn safe_mode_uninstalled_toast(loc: UiLocale, name: &str) -> String {
+    match loc {
+        UiLocale::ZhHans => format!("已在安全模式下卸载「{name}」（已保留数据）"),
+        UiLocale::En => format!("Uninstalled \"{name}\" in Safe Mode (data preserved)"),
+    }
+}
+
+// ── Subtitle transfer consent ─────────────────────────────────────────────────
+
+#[allow(dead_code)]
+pub(in crate::ui) const fn subtitle_transfer_consent_title(loc: UiLocale) -> &'static str {
+    loc.pick("确认字幕翻译传输", "Confirm Subtitle Translation Transfer")
+}
+
+#[allow(dead_code)]
+pub(in crate::ui) fn subtitle_transfer_consent_local_desc(
+    loc: UiLocale,
+    plugin_name: &str,
+    track_label: &str,
+) -> String {
+    match loc {
+        UiLocale::ZhHans => format!(
+            "将当前字幕轨「{track_label}」仅在本地沙箱内交给「{plugin_name}」翻译，不会发送到外部网络。"
+        ),
+        UiLocale::En => format!(
+            "Send subtitle track \"{track_label}\" locally to \"{plugin_name}\" inside its sandbox with zero external network transfer."
+        ),
+    }
+}
+
+#[allow(dead_code)]
+pub(in crate::ui) fn subtitle_transfer_consent_hosted_desc(
+    loc: UiLocale,
+    plugin_name: &str,
+    track_label: &str,
+    endpoint: &str,
+) -> String {
+    match loc {
+        UiLocale::ZhHans => format!(
+            "仅本次授权宿主将字幕轨「{track_label}」直接发送至「{plugin_name}」声明的单一 HTTPS 端点（{endpoint}），禁用重定向，字幕明文不进入插件 Wasm 内存。"
+        ),
+        UiLocale::En => format!(
+            "Allow a single host-mediated transfer of \"{track_label}\" to \"{plugin_name}\"'s declared HTTPS endpoint ({endpoint}) with redirects disabled; subtitle plaintext never enters Wasm memory."
+        ),
+    }
+}
+
+#[allow(dead_code)]
+pub(in crate::ui) const fn subtitle_transfer_confirm_btn(loc: UiLocale) -> &'static str {
+    loc.pick("仅本次允许", "Allow Once")
+}
+
+#[allow(dead_code)]
+pub(in crate::ui) const fn subtitle_transfer_cancel_btn(loc: UiLocale) -> &'static str {
+    loc.pick("取消", "Cancel")
 }
 
 pub(in crate::ui) const fn plugin_failed_badge(loc: UiLocale) -> &'static str {
@@ -212,12 +659,29 @@ pub(in crate::ui) const fn plugin_contrib_sources_title(loc: UiLocale) -> &'stat
     loc.pick("媒体数据源", "Media Sources")
 }
 
-pub(in crate::ui) fn plugin_sources_desc(loc: UiLocale, count: usize) -> String {
-    match (loc, count) {
-        (UiLocale::ZhHans, 0) => "可在侧栏「浏览」中添加并浏览".to_owned(),
-        (UiLocale::ZhHans, n) => format!("已添加 {n} 个数据源，可在侧栏「浏览」中浏览"),
-        (UiLocale::En, 0) => "Add and browse sources from the Browse sidebar".to_owned(),
-        (UiLocale::En, n) => format!("{n} source(s) added; browse them in the Browse sidebar"),
+pub(in crate::ui) fn plugin_sources_desc(
+    loc: UiLocale,
+    live_count: usize,
+    summary_count: usize,
+) -> String {
+    match (loc, live_count, summary_count) {
+        (UiLocale::ZhHans, 0, 0) => "可在侧栏「浏览」中添加并浏览".to_owned(),
+        (UiLocale::ZhHans, 0, s) => {
+            format!("已缓存 {s} 个源入口摘要（未运行时亦可展示），点击时按需唤醒")
+        }
+        (UiLocale::ZhHans, n, _) => format!("已添加 {n} 个数据源，可在侧栏「浏览」中浏览"),
+        (UiLocale::En, 0, 0) => "Add and browse sources from the Browse sidebar".to_owned(),
+        (UiLocale::En, 0, s) => {
+            format!("{s} cached source summary entry(ies) available while dormant; wakes on demand")
+        }
+        (UiLocale::En, n, _) => format!("{n} source(s) added; browse them in the Browse sidebar"),
+    }
+}
+
+pub(in crate::ui) fn plugin_sources_summary_more(loc: UiLocale, remaining: usize) -> String {
+    match loc {
+        UiLocale::ZhHans => format!("+{remaining} 项"),
+        UiLocale::En => format!("+{remaining} more"),
     }
 }
 
@@ -387,6 +851,53 @@ pub(in crate::ui) fn diag_last_error_title(
 
 pub(in crate::ui) const fn diag_quotas_heading(loc: UiLocale) -> &'static str {
     loc.pick("实时配额占用（Ledger）", "Live Quota Usage (Ledger)")
+}
+
+pub(in crate::ui) const fn diag_lifecycle_heading(loc: UiLocale) -> &'static str {
+    loc.pick("宿主生命周期统计", "Host Lifecycle Telemetry")
+}
+
+pub(in crate::ui) const fn diag_lifecycle_safe_mode_badge(
+    loc: UiLocale,
+    active: bool,
+) -> &'static str {
+    if active {
+        loc.pick("安全模式：开", "Safe Mode: On")
+    } else {
+        loc.pick("安全模式：关", "Safe Mode: Off")
+    }
+}
+
+pub(in crate::ui) const fn diag_metric_discovered(loc: UiLocale) -> &'static str {
+    loc.pick("已发现插件", "Discovered")
+}
+
+pub(in crate::ui) const fn diag_metric_manifest_reads(loc: UiLocale) -> &'static str {
+    loc.pick("清单读取", "Manifest Reads")
+}
+
+pub(in crate::ui) const fn diag_metric_wasm_compiles(loc: UiLocale) -> &'static str {
+    loc.pick("Wasm 编译", "Wasm Compiles")
+}
+
+pub(in crate::ui) const fn diag_metric_cache_hits(loc: UiLocale) -> &'static str {
+    loc.pick("模块缓存命中", "Cache Hits")
+}
+
+pub(in crate::ui) const fn diag_metric_instantiations(loc: UiLocale) -> &'static str {
+    loc.pick("Wasm 实例化", "Instantiations")
+}
+
+pub(in crate::ui) const fn diag_metric_guest_calls(loc: UiLocale) -> &'static str {
+    loc.pick("Guest 入口调用", "Guest Calls")
+}
+
+pub(in crate::ui) const fn diag_metric_active_instances(loc: UiLocale) -> &'static str {
+    loc.pick("活跃实例", "Active Instances")
+}
+
+pub(in crate::ui) const fn diag_metric_standby_instances(loc: UiLocale) -> &'static str {
+    loc.pick("待机实例", "Standby Instances")
 }
 
 pub(in crate::ui) fn diag_recent_logs_heading(loc: UiLocale, count: usize, max: usize) -> String {
@@ -602,6 +1113,18 @@ pub(in crate::ui) const fn audit_group_label(
 
 pub(in crate::ui) const fn audit_none_label(loc: UiLocale) -> &'static str {
     loc.pick("无", "None")
+}
+
+pub(in crate::ui) const fn audit_extended_heading(loc: UiLocale) -> &'static str {
+    loc.pick("工作台与字幕扩展能力", "Workbench & Subtitle Capabilities")
+}
+
+pub(in crate::ui) const fn audit_read_chapters_label(loc: UiLocale) -> &'static str {
+    loc.pick("读取章节列表", "Read Chapters")
+}
+
+pub(in crate::ui) const fn audit_subtitle_translate_label(loc: UiLocale) -> &'static str {
+    loc.pick("受限字幕翻译", "Scoped Subtitle Translation")
 }
 
 pub(in crate::ui) const fn expand_btn(loc: UiLocale) -> &'static str {
