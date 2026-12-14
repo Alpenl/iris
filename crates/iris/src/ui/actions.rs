@@ -107,9 +107,17 @@ actions!(
         OsCopy,
         OsPaste,
         OsSelectAll,
+        ExitCustomWorkbench,
+        RelaunchNormalMode,
         Quit
     ]
 );
+
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = iris, no_json)]
+pub(in crate::ui) struct SelectCustomWorkbench {
+    pub(in crate::ui) plugin_id: String,
+}
 
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = iris, no_json)]
@@ -566,11 +574,23 @@ impl WindowShell {
             "ui_size_down" => self.ui_size_down(&UiSizeDown, window, cx),
             "ui_size_reset" => self.ui_size_reset(&UiSizeReset, window, cx),
             "reset_appearance" => self.reset_appearance(window, cx),
+            "exit_custom_workbench" => self.exit_custom_workbench_from_ui(
+                iris_app::WorkbenchExitReason::UserExit,
+                window,
+                cx,
+            ),
+            "relaunch_normal_mode" => self.relaunch_normal_action(cx),
             "toggle_favorite" => self.toggle_favorite(&ToggleFavorite, window, cx),
             "quit" => cx.quit(),
             _ => {
                 if let Some(rating) = RatePhoto::from_id(action_id) {
                     self.rate_photo(&rating, window, cx);
+                    return true;
+                }
+                if let Some(plugin_id) = action_id.strip_prefix("workbench:")
+                    && !plugin_id.is_empty()
+                {
+                    self.open_custom_workbench_from_ui(plugin_id, window, cx);
                     return true;
                 }
                 if let Some(preset_id) = action_id.strip_prefix("preset:")
@@ -716,6 +736,31 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::ui_size_down))
         .on_action(model_listener(model, WindowShell::ui_size_reset))
         .on_action(model_listener(model, WindowShell::reset_appearance_action))
+        .on_action(model_listener(
+            model,
+            |this, act: &SelectCustomWorkbench, window, cx| {
+                if !this.has_active_modal() {
+                    this.overlays.close_menus();
+                    this.open_custom_workbench_from_ui(&act.plugin_id, window, cx);
+                }
+            },
+        ))
+        .on_action(model_listener(
+            model,
+            |this, _: &ExitCustomWorkbench, window, cx| {
+                this.exit_custom_workbench_from_ui(
+                    iris_app::WorkbenchExitReason::UserExit,
+                    window,
+                    cx,
+                );
+            },
+        ))
+        .on_action(model_listener(
+            model,
+            |this, _: &RelaunchNormalMode, _, cx| {
+                this.relaunch_normal_action(cx);
+            },
+        ))
         .on_action(model_listener(model, WindowShell::toggle_favorite))
         .on_action(model_listener(
             model,
