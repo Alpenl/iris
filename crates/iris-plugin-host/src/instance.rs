@@ -172,6 +172,10 @@ impl Instance {
         });
         store.set_epoch_deadline(1);
         let _execution = engine.execution()?;
+        engine
+            .telemetry()
+            .wasm_instantiations
+            .fetch_add(1, Ordering::AcqRel);
         let instance = engine
             .linker()
             .instantiate(&mut store, &module.module)
@@ -335,6 +339,10 @@ impl Instance {
             .write(&mut self.store, input_range.start, bytes)
             .map_err(|_| ErrorCode::InvalidArgument)?;
         // No borrowed Memory data crosses the guest callback (which may grow it).
+        self.engine
+            .telemetry()
+            .guest_entry_calls
+            .fetch_add(1, Ordering::AcqRel);
         let packed = self
             .event
             .call(&mut self.store, (input_ptr as i32, input_len as i32))

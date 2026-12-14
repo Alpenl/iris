@@ -1,30 +1,62 @@
 //! Content-addressed packages plus a single atomic installation record. Grant
 //! confirmation is supplied by trusted host interaction, never by a guest form.
 mod dev;
+mod faults;
 mod github;
 mod review;
+mod safe_mode;
+mod summaries;
 pub(crate) use super::crypto::{random_identity, valid_identity};
 use super::{
+    diagnostics::PluginLifecycleTelemetry,
     github::GithubSourceRecord,
     json_error,
     ledger::{Ledger, Resource},
-    package::{PACKAGE_LIMIT, Package, Provenance},
+    package::{PACKAGE_LIMIT, Package, PackageAssetMap, Provenance, ValidatedWorkbenchBundle},
 };
 pub(crate) use dev::DevReloadDecision;
+pub use faults::{FaultIsolationRecord, FaultVersionRecord};
+pub(crate) use faults::{FaultStore, InitFailureCause};
 pub(crate) use github::GithubUpgradeDecision;
 use iris_api::v2::{Capability, ErrorCode, MESSAGE_LIMIT, Manifest, NetworkDeclaration};
 use iris_core::bounded_json::decode;
 pub(crate) use review::Review;
+pub use safe_mode::{SafeModeInventory, SafeModePluginRecord};
+pub(crate) use safe_mode::{read_safe_mode_inventory_in, safe_mode_uninstall_in};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
+pub(crate) use summaries::SourceSummaryStore;
 
 const INSTALL_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Update verification state for an installed plugin package.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateCommitState {
+    #[default]
+    Confirmed,
+    PendingFirstUse,
+}
+
+/// Last known-good package metadata retained until an in-place Wasm update
+/// succeeds its first activation (`UpdateCommitState::Confirmed`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviousGoodRecord {
+    pub digest: [u8; 32],
+    pub(crate) object: String,
+    pub grants: BTreeSet<Capability>,
+    pub network: NetworkDeclaration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<Box<GithubSourceRecord>>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,6 +69,10 @@ pub struct Installed {
     pub network: NetworkDeclaration,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<Box<GithubSourceRecord>>,
+    #[serde(default)]
+    pub commit_state: UpdateCommitState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_good: Option<Box<PreviousGoodRecord>>,
 }
 
 impl Installed {
@@ -101,10 +137,18 @@ pub(crate) struct Installer {
     ledger: Ledger,
     bundled: BTreeMap<String, [u8; 32]>,
 }
+pub(crate) struct PackageMetadata {
+    pub manifest: Arc<Manifest>,
+    pub workbench: Option<Arc<ValidatedWorkbenchBundle>>,
+    pub assets: PackageAssetMap,
+}
+
 pub(crate) struct InstallationEntry {
     pub plugin_id: String,
     pub record: Result<Installed, ErrorCode>,
-    pub manifest: Option<std::sync::Arc<Manifest>>,
+    pub manifest: Option<Arc<Manifest>>,
+    pub workbench: Option<Arc<ValidatedWorkbenchBundle>>,
+    pub assets: Option<PackageAssetMap>,
 }
 impl Installer {
     pub(crate) fn new(root: PathBuf, ledger: Ledger) -> Self {
@@ -236,12 +280,20 @@ impl Installer {
             }
         } else {
             remove_data(&marker.installation_id)?;
+            let _ = FaultStore::new(&self.root).remove_installation(&marker.installation_id);
             if archived.is_some() {
                 std::fs::remove_file(&archived_path).map_err(|_| ErrorCode::IoError)?;
             }
         }
         // A previous interrupted removal may already have removed the object.
-        if let Err(error) = std::fs::remove_file(self.root.join("objects").join(current.object))
+        if let Err(error) = std::fs::remove_file(self.root.join("objects").join(&current.object))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(ErrorCode::IoError);
+        }
+        if let Some(prev) = &current.previous_good
+            && prev.object != current.object
+            && let Err(error) = std::fs::remove_file(self.root.join("objects").join(&prev.object))
             && error.kind() != std::io::ErrorKind::NotFound
         {
             return Err(ErrorCode::IoError);
@@ -334,6 +386,28 @@ impl Installer {
                 return Err(ErrorCode::IoError);
             }
         }
+        let has_wasm = package.wasm().is_some();
+        let (commit_state, previous_good) = match &state.current {
+            Some(prior)
+                if has_wasm
+                    && prior.installation_id == installation_id
+                    && prior.digest != package.digest =>
+            {
+                let retained = if prior.commit_state == UpdateCommitState::Confirmed {
+                    Some(Box::new(PreviousGoodRecord {
+                        digest: prior.digest,
+                        object: prior.object.clone(),
+                        grants: prior.grants.clone(),
+                        network: prior.network.clone(),
+                        github: prior.github.clone(),
+                    }))
+                } else {
+                    prior.previous_good.clone()
+                };
+                (UpdateCommitState::PendingFirstUse, retained)
+            }
+            _ => (UpdateCommitState::Confirmed, None),
+        };
         let record = Installed {
             plugin_id: package.manifest.id,
             installation_id,
@@ -342,6 +416,8 @@ impl Installer {
             grants: approval.grants,
             network: approval.network,
             github: github.map(Box::new),
+            commit_state,
+            previous_good,
         };
         let json = serde_json::to_vec(&record).map_err(|_| ErrorCode::Internal)?;
         if json.len() > MESSAGE_LIMIT {
@@ -394,10 +470,170 @@ impl Installer {
         }
         if let Some(prior) = &state.current
             && prior.object != record.object
+            && record.previous_good.as_ref().map(|p| p.object.as_str())
+                != Some(prior.object.as_str())
         {
             let _ = std::fs::remove_file(objects.join(&prior.object));
         }
         Ok(record)
+    }
+
+    /// Promotes a `PendingFirstUse` update to `Confirmed` after its first
+    /// successful Wasm initialization and removes the retired `previous_good` archive.
+    pub(crate) fn confirm_update(&self, expected: &Installed) -> Result<Installed, ErrorCode> {
+        let _lock = iris_core::fs_util::lock_file_with_timeout(
+            &self.root.join("install.lock"),
+            INSTALL_LOCK_TIMEOUT,
+        )
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                ErrorCode::Backpressure
+            } else {
+                ErrorCode::IoError
+            }
+        })?;
+        let mut current = self
+            .record(&expected.plugin_id)?
+            .ok_or(ErrorCode::StaleHandle)?;
+        if !current.same_security_binding(expected) {
+            return Err(ErrorCode::StaleHandle);
+        }
+        if current.commit_state == UpdateCommitState::Confirmed {
+            return Ok(current);
+        }
+        let retired = current.previous_good.take();
+        current.commit_state = UpdateCommitState::Confirmed;
+        let json = serde_json::to_vec(&current).map_err(|_| ErrorCode::Internal)?;
+        if json.len() > MESSAGE_LIMIT {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        iris_core::fs_util::atomic_write_private(
+            &self
+                .root
+                .join("installed")
+                .join(format!("{}.json", current.plugin_id)),
+            &json,
+        )
+        .map_err(|_| ErrorCode::IoError)?;
+        if let Some(prev) = retired
+            && prev.object != current.object
+        {
+            let _ = std::fs::remove_file(self.root.join("objects").join(prev.object));
+        }
+        Ok(current)
+    }
+
+    /// Reverts a failed `PendingFirstUse` update candidate back to `previous_good`
+    /// ONLY if the previous package still exists, validates cleanly, is API-compatible,
+    /// and never resurrects revoked permissions. Returns `Ok(None)` when rollback is
+    /// unavailable or unsafe.
+    pub(crate) fn rollback_failed_update(
+        &self,
+        expected: &Installed,
+    ) -> Result<Option<Installed>, ErrorCode> {
+        let _lock = iris_core::fs_util::lock_file_with_timeout(
+            &self.root.join("install.lock"),
+            INSTALL_LOCK_TIMEOUT,
+        )
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                ErrorCode::Backpressure
+            } else {
+                ErrorCode::IoError
+            }
+        })?;
+        let current = self
+            .record(&expected.plugin_id)?
+            .ok_or(ErrorCode::StaleHandle)?;
+        if !current.same_security_binding(expected) {
+            return Err(ErrorCode::StaleHandle);
+        }
+        if current.commit_state != UpdateCommitState::PendingFirstUse {
+            return Ok(None);
+        }
+        let Some(prev) = current.previous_good.as_deref() else {
+            return Ok(None);
+        };
+        let expected_obj = format!(
+            "{}-{}.irisplugin",
+            current.installation_id,
+            hex(&prev.digest)
+        );
+        if prev.object != expected_obj {
+            return Ok(None);
+        }
+        let objects = self.root.join("objects");
+        let prev_path = objects.join(&prev.object);
+        let provenance = if current.plugin_id.to_ascii_lowercase().starts_with("iris.") {
+            Provenance::Bundled(&self.bundled)
+        } else {
+            Provenance::User
+        };
+        let Ok(prev_pkg) = Package::read_zip(&prev_path, provenance) else {
+            return Ok(None);
+        };
+        if prev_pkg.digest != prev.digest
+            || prev_pkg.manifest.id != current.plugin_id
+            || !prev_pkg
+                .manifest
+                .check_api_compatibility(iris_api::PLUGIN_API_VERSION)
+                .is_compatible()
+        {
+            return Ok(None);
+        }
+        if FaultStore::new(&self.root)
+            .version_state(
+                &current.installation_id,
+                &prev_pkg.manifest.version,
+                prev.digest,
+            )
+            .ok()
+            .flatten()
+            .is_some_and(|entry| entry.suspended)
+        {
+            return Ok(None);
+        }
+        // Never resurrect permissions that were revoked or dropped in the current installation.
+        let safe_grants: BTreeSet<Capability> = prev
+            .grants
+            .intersection(&current.grants)
+            .copied()
+            .filter(|cap| prev_pkg.manifest.permissions.contains(cap))
+            .collect();
+        if validate_approval_parts(&prev_pkg.manifest, &safe_grants, &prev.network).is_err() {
+            return Ok(None);
+        }
+        let restored = Installed {
+            plugin_id: current.plugin_id.clone(),
+            installation_id: current.installation_id.clone(),
+            digest: prev.digest,
+            object: prev.object.clone(),
+            grants: safe_grants,
+            network: prev.network.clone(),
+            github: prev.github.clone(),
+            commit_state: UpdateCommitState::Confirmed,
+            previous_good: None,
+        };
+        let json = serde_json::to_vec(&restored).map_err(|_| ErrorCode::Internal)?;
+        if json.len() > MESSAGE_LIMIT {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        iris_core::fs_util::atomic_write_private(
+            &self
+                .root
+                .join("installed")
+                .join(format!("{}.json", restored.plugin_id)),
+            &json,
+        )
+        .map_err(|_| ErrorCode::IoError)?;
+        if current.object != restored.object {
+            let _ = std::fs::remove_file(objects.join(&current.object));
+        }
+        Ok(Some(restored))
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
     }
 
     pub(crate) fn record(&self, id: &str) -> Result<Option<Installed>, ErrorCode> {
@@ -424,6 +660,18 @@ impl Installer {
                     record.installation_id,
                     hex(&record.digest)
                 )
+            || record.previous_good.as_ref().is_some_and(|prev| {
+                prev.object
+                    != format!(
+                        "{}-{}.irisplugin",
+                        record.installation_id,
+                        hex(&prev.digest)
+                    )
+                    || prev
+                        .github
+                        .as_ref()
+                        .is_some_and(|gh| !gh.validate() || self.is_bundled(id))
+            })
             || record
                 .github
                 .as_ref()
@@ -499,13 +747,15 @@ impl Installer {
 
     /// Managed installation records only. One damaged record is reported on its
     /// own row and never interpreted as authorization to execute a package.
+    #[cfg(test)]
     pub(crate) fn entries(&self) -> Result<Vec<InstallationEntry>, ErrorCode> {
-        self.entries_with_verified(&BTreeMap::new())
+        self.entries_with_verified(&BTreeMap::new(), None)
     }
 
     pub(crate) fn entries_with_verified(
         &self,
-        verified: &BTreeMap<String, (Installed, std::sync::Arc<Manifest>)>,
+        verified: &BTreeMap<String, (Installed, PackageMetadata)>,
+        telemetry: Option<&PluginLifecycleTelemetry>,
     ) -> Result<Vec<InstallationEntry>, ErrorCode> {
         let entries = match std::fs::read_dir(self.root.join("installed")) {
             Ok(entries) => entries,
@@ -536,24 +786,41 @@ impl Installer {
                 let record = self
                     .record(&plugin_id)
                     .and_then(|record| record.ok_or(ErrorCode::StaleHandle));
-                let manifest = record.as_ref().ok().and_then(|r| {
-                    if let Some((verified_record, manifest)) = verified.get(&plugin_id)
+                let meta = record.as_ref().ok().and_then(|r| {
+                    if let Some((verified_record, meta)) = verified.get(&plugin_id)
                         && verified_record == r
                     {
-                        return Some(manifest.clone());
+                        return Some(PackageMetadata {
+                            manifest: meta.manifest.clone(),
+                            workbench: meta.workbench.clone(),
+                            assets: meta.assets.clone(),
+                        });
                     }
-                    self.read_manifest(r).map(std::sync::Arc::new)
+                    self.read_package_meta(r, telemetry)
                 });
+                let (manifest, workbench, assets) = match meta {
+                    Some(m) => (Some(m.manifest), m.workbench, Some(m.assets)),
+                    None => (None, None, None),
+                };
                 InstallationEntry {
                     plugin_id,
                     record,
                     manifest,
+                    workbench,
+                    assets,
                 }
             })
             .collect())
     }
 
-    pub(crate) fn read_manifest(&self, record: &Installed) -> Option<Manifest> {
+    pub(crate) fn read_package_meta(
+        &self,
+        record: &Installed,
+        telemetry: Option<&PluginLifecycleTelemetry>,
+    ) -> Option<PackageMetadata> {
+        if let Some(telemetry) = telemetry {
+            telemetry.inc_manifest_reads();
+        }
         let path = self.root.join("objects").join(&record.object);
         let file =
             iris_core::fs_util::retry_sharing_violation(|| std::fs::File::open(&path)).ok()?;
@@ -566,8 +833,20 @@ impl Installer {
             Provenance::User
         };
         let package = Package::from_zip(&bytes, provenance).ok()?;
-        (package.digest == record.digest && package.manifest.id == record.plugin_id)
-            .then_some(package.manifest)
+        if package.digest != record.digest || package.manifest.id != record.plugin_id {
+            return None;
+        }
+        let assets = package.assets();
+        Some(PackageMetadata {
+            manifest: Arc::new(package.manifest),
+            workbench: package.workbench,
+            assets,
+        })
+    }
+
+    pub(crate) fn read_manifest(&self, record: &Installed) -> Option<Manifest> {
+        self.read_package_meta(record, None)
+            .map(|meta| (*meta.manifest).clone())
     }
 
     pub(crate) fn read_prior_permissions(

@@ -6,6 +6,8 @@ use iris_core::media_uri::MediaUri;
 
 mod fuzz;
 mod guest_contracts;
+mod lifecycle_and_safe_mode;
+mod subtitle_transfer_e2e;
 mod wat_abi;
 
 #[test]

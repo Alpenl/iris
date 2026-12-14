@@ -8,16 +8,17 @@ use iris_api::v2::{ErrorCode, Id};
 use iris_base::rt::{CancelToken, Deadline};
 
 use super::{
-    Notice, ReviewSummary,
+    Notice, PluginStatus, ReviewSummary, RuntimeState,
     jobs::{DecisionResult, Work, guarded, guarded_detailed},
     worker::{PendingReview, PendingUpgrade, Worker},
 };
 use crate::{
     github::GithubSourceRecord,
-    installation::{GithubUpgradeDecision, Installed, Review},
+    installation::{GithubUpgradeDecision, Installed, Review, SourceSummaryStore},
     ledger::Resource,
     package::PACKAGE_LIMIT,
 };
+use std::collections::BTreeMap;
 
 impl Worker {
     pub(crate) fn review_github(
@@ -91,13 +92,13 @@ impl Worker {
                     &resources,
                     &job_cancel,
                 )?;
-                let manifest = match &decision {
+                let meta = match &decision {
                     GithubUpgradeDecision::Applied { installed, .. } => {
-                        installer.read_manifest(installed).map(Arc::new)
+                        installer.read_package_meta(installed, None)
                     }
                     _ => None,
                 };
-                Ok((decision, manifest))
+                Ok((decision, meta))
             }),
         })?;
         self.upgrade_jobs.insert(
@@ -124,7 +125,7 @@ impl Worker {
             .is_some_and(|job| job.cancel.is_cancelled());
         match result {
             Ok((GithubUpgradeDecision::UpToDate, _)) => {}
-            Ok((GithubUpgradeDecision::Applied { installed, version }, manifest)) => {
+            Ok((GithubUpgradeDecision::Applied { installed, version }, meta)) => {
                 let installed = *installed;
                 if self.shutdown
                     || cancelled
@@ -132,16 +133,28 @@ impl Worker {
                 {
                     return;
                 }
+                let telemetry = self.config.runtime.resources.telemetry.clone();
+                let manifest = meta.as_ref().map(|m| m.manifest.clone());
+                let workbench = meta.as_ref().and_then(|m| m.workbench.clone());
+                if let Some(m) = &meta {
+                    self.shared.assets.insert(
+                        &installed.installation_id,
+                        installed.digest,
+                        m.assets.clone(),
+                    );
+                }
+                let is_declarative = manifest.as_ref().is_some_and(|m| m.entry.is_none());
                 let Some(state) = self.plugins.get_mut(&installed.plugin_id) else {
                     return;
                 };
                 let enabled = !self.config.disabled.contains(&installed.plugin_id);
-                let old_installation_id = state
+                let old_identity = state
                     .record
                     .as_ref()
                     .ok()
-                    .map(|r| r.installation_id.clone());
-                state.stop();
+                    .map(|r| (r.installation_id.clone(), r.digest));
+                let prev_ui = state.ui_windows.clone();
+                state.stop_with_telemetry(&telemetry);
                 if let Some(control) = state.control.take()
                     && !control.is_quiescent()
                 {
@@ -149,10 +162,38 @@ impl Worker {
                 }
                 state.record = Ok(installed.clone());
                 state.manifest = manifest;
+                state.workbench = workbench;
+                state.source_summaries = BTreeMap::new();
+                let _ = SourceSummaryStore::invalidate(
+                    &self.config.runtime.state_directory,
+                    &installed.installation_id,
+                );
                 state.enabled = enabled;
                 state.failure = None;
-                state.restart = enabled;
-                if let Some(old_id) = old_installation_id {
+                state.fault_suspended = false;
+                state.consecutive_init_failures = 0;
+                state.last_fault_error = None;
+                state.runtime_auto_paused = false;
+                state.status = if enabled {
+                    PluginStatus::Dormant
+                } else {
+                    PluginStatus::Disabled
+                };
+                state.runtime_state = if enabled {
+                    RuntimeState::Dormant
+                } else {
+                    RuntimeState::Disabled
+                };
+                state.restart = enabled && is_declarative;
+                if enabled && !is_declarative && !prev_ui.is_empty() {
+                    state.want_windows = prev_ui.clone();
+                    state.ui_windows = prev_ui;
+                }
+                if let Some((old_id, old_digest)) = old_identity {
+                    if old_digest != installed.digest {
+                        self.shared.assets.invalidate_version(&old_id, old_digest);
+                    }
+                    self.shared.subtitle_transfers.revoke_installation(&old_id);
                     self.fail_plugin_requests(&installed.plugin_id, &old_id, ErrorCode::Cancelled);
                 }
                 self.dirty = true;

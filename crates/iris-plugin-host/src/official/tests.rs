@@ -325,6 +325,16 @@ fn expanded_official_upgrade_surfaces_review_and_upgrades_in_place() {
         )
         .unwrap();
     assert_eq!(installed_v2.installation_id, installed_v1.installation_id);
+    assert_eq!(
+        installed_v2.commit_state,
+        crate::installation::UpdateCommitState::PendingFirstUse
+    );
+    assert!(v1_obj.exists(), "previous_good must stay until confirmed");
+    let confirmed_v2 = i2.confirm_update(&installed_v2).unwrap();
+    assert_eq!(
+        confirmed_v2.commit_state,
+        crate::installation::UpdateCommitState::Confirmed
+    );
     assert!(!v1_obj.exists());
 
     let scan3 = b2.scan(i2, &fixture.setup, &CancelToken::new()).unwrap();

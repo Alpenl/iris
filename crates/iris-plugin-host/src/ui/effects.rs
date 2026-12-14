@@ -109,6 +109,7 @@ pub struct WindowAction {
     owner: String,
     generation: Generation,
     window_scoped: bool,
+    seek_tolerant: bool,
     binding: Arc<Binding>,
     pub kind: ActionKind,
 }
@@ -127,7 +128,17 @@ impl WindowAction {
     }
 
     pub fn is_live(&self, current: Generation) -> bool {
-        self.binding.is_live() && (!self.window_scoped || self.generation == current)
+        if !self.binding.is_live() {
+            return false;
+        }
+        if !self.window_scoped {
+            return true;
+        }
+        if self.seek_tolerant {
+            self.generation.media == current.media && self.generation.context == current.context
+        } else {
+            self.generation == current
+        }
     }
 }
 
@@ -340,11 +351,14 @@ pub(super) fn classify_command(
         | HostCommand::UpdateManifest { .. }
         | HostCommand::UpdateStreamContext { .. }
         | HostCommand::EditAnnotation { .. }
-        | HostCommand::ReadAnnotation { .. } => ActionKind::Enhancement(EnhancementRequest {
-            binding: binding.clone(),
-            update: update.clone(),
-            index,
-        }),
+        | HostCommand::ReadAnnotation { .. }
+        | HostCommand::SubmitTranslatedSubtitle { .. } => {
+            ActionKind::Enhancement(EnhancementRequest {
+                binding: binding.clone(),
+                update: update.clone(),
+                index,
+            })
+        }
         // Applied to UI slots by `Slots::apply` before this is consulted.
         HostCommand::SetSidebar { .. }
         | HostCommand::SetStatuses { .. }
@@ -353,20 +367,28 @@ pub(super) fn classify_command(
         | HostCommand::OpenModal { .. }
         | HostCommand::CloseModal { .. }
         | HostCommand::SetTheme { .. }
-        | HostCommand::SetPreset { .. } => return None,
+        | HostCommand::SetPreset { .. }
+        | HostCommand::SetWorkbenchRegion { .. } => return None,
         // Consumed by the runtime / hub (catalog, stream requests, consent, logging).
         HostCommand::SetSources { .. }
+        | HostCommand::PublishSourceSummaries { .. }
+        | HostCommand::ExecuteScopedSubtitleTransfer { .. }
         | HostCommand::ProvideSourcePage { .. }
         | HostCommand::ResolveStream { .. }
         | HostCommand::SourceError { .. }
         | HostCommand::RequestOrigin { .. }
         | HostCommand::Log { .. } => return None,
     };
+    let seek_tolerant = matches!(
+        &update.commands[index],
+        HostCommand::SubmitTranslatedSubtitle { .. }
+    );
     Some(WindowAction {
         plugin_id: binding.installed.plugin_id.clone(),
         owner: binding.installed.installation_id.clone(),
         generation: update.generation,
         window_scoped: update.window.is_some(),
+        seek_tolerant,
         binding: binding.clone(),
         kind,
     })

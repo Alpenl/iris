@@ -2,12 +2,12 @@
 //! declare itself official. Bootstrap runs on the coordinator's disk worker.
 pub(crate) mod smoke;
 use super::{
-    installation::{Approval, InstallationEntry, Installed, Installer, Review},
+    installation::{Approval, InstallationEntry, Installed, Installer, PackageMetadata, Review},
     json_error,
     package::{Package, Provenance},
     services::Setup,
 };
-use iris_api::v2::{ErrorCode, Manifest};
+use iris_api::v2::ErrorCode;
 use iris_base::rt::CancelToken;
 use iris_core::media_uri::WEBDAV_PLUGIN_ID;
 use serde::Deserialize;
@@ -50,11 +50,11 @@ struct Pin {
     content_sha256: [u8; 32],
     version: String,
     bytes: Cow<'static, [u8]>,
-    verified: Arc<OnceLock<([u8; 32], Arc<Manifest>)>>,
+    verified: Arc<OnceLock<([u8; 32], PackageMetadata)>>,
 }
 
 enum Ensured {
-    Ready(Box<Installed>, Arc<Manifest>),
+    Ready(Box<Installed>, PackageMetadata),
     Upgrade(Box<OfficialUpgrade>),
 }
 
@@ -123,8 +123,8 @@ impl Bootstrap {
         let mut pending_reviews = Vec::new();
         for (id, pin) in &self.entries {
             match self.ensure(&mut installer, setup, id, pin, cancel) {
-                Ok(Ensured::Ready(installed, manifest)) => {
-                    verified.insert(id.clone(), (*installed, manifest));
+                Ok(Ensured::Ready(installed, meta)) => {
+                    verified.insert(id.clone(), (*installed, meta));
                 }
                 Ok(Ensured::Upgrade(upgrade)) => {
                     // Hold the expanded official upgrade behind explicit user review
@@ -137,16 +137,21 @@ impl Bootstrap {
                 }
             }
         }
-        let mut entries = installer.entries_with_verified(&verified)?;
+        let mut entries =
+            installer.entries_with_verified(&verified, Some(&setup.resources.telemetry))?;
         for (id, error) in failures {
             if let Some(entry) = entries.iter_mut().find(|e| e.plugin_id == id) {
                 entry.record = Err(error);
                 entry.manifest = None;
+                entry.workbench = None;
+                entry.assets = None;
             } else {
                 entries.push(InstallationEntry {
                     plugin_id: id,
                     record: Err(error),
                     manifest: None,
+                    workbench: None,
+                    assets: None,
                 });
             }
         }
@@ -168,8 +173,15 @@ impl Bootstrap {
             &[(super::ledger::Resource::HostBytes, 64 << 20)],
         )?;
         let bytes = pin.bytes.as_ref();
-        let (digest, manifest) = if let Some((digest, manifest)) = pin.verified.get() {
-            (*digest, manifest.clone())
+        let (digest, meta) = if let Some((digest, meta)) = pin.verified.get() {
+            (
+                *digest,
+                PackageMetadata {
+                    manifest: meta.manifest.clone(),
+                    workbench: meta.workbench.clone(),
+                    assets: meta.assets.clone(),
+                },
+            )
         } else {
             if ring::digest::digest(&ring::digest::SHA256, bytes).as_ref() != pin.sha256 {
                 return Err(ErrorCode::Denied);
@@ -182,10 +194,24 @@ impl Bootstrap {
                 return Err(ErrorCode::Denied);
             }
             let digest = package.digest;
-            let manifest = Arc::new(package.manifest);
-            let _ = pin.verified.set((digest, manifest.clone()));
-            (digest, manifest)
+            let assets = package.assets();
+            let meta = PackageMetadata {
+                manifest: Arc::new(package.manifest),
+                workbench: package.workbench,
+                assets,
+            };
+            let _ = pin.verified.set((
+                digest,
+                PackageMetadata {
+                    manifest: meta.manifest.clone(),
+                    workbench: meta.workbench.clone(),
+                    assets: meta.assets.clone(),
+                },
+            ));
+            (digest, meta)
         };
+        let manifest = &meta.manifest;
+        setup.resources.telemetry.inc_manifest_reads();
         let previous = installer.record(id)?;
         // An application update does not silently enlarge an existing grant.
         // Expanded official manifests route through explicit host review/approval.
@@ -231,7 +257,7 @@ impl Bootstrap {
                 // Verify the persisted object too; a missing/tampered package is
                 // surfaced, never silently trusted because the record matched.
                 if installer
-                    .verify_bundled_object(record, bytes, &manifest)
+                    .verify_bundled_object(record, bytes, manifest)
                     .is_ok()
                 {
                     record.clone()
@@ -245,7 +271,7 @@ impl Bootstrap {
             }
             _ => installer.install_bundled(bytes, approval())?,
         };
-        Ok(Ensured::Ready(Box::new(installed), manifest))
+        Ok(Ensured::Ready(Box::new(installed), meta))
     }
 }
 fn hex(value: &str) -> Result<[u8; 32], ErrorCode> {

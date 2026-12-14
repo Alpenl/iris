@@ -122,6 +122,39 @@ impl WindowAccess {
             spec,
         )
     }
+
+    /// Prepares an independent translated subtitle attachment under
+    /// [`Capability::SubtitleTranslate`]. Tolerates ordinary seek advances while
+    /// strictly enforcing matching `(media, context)` generation.
+    pub(crate) fn prepare_translated_subtitle_for(
+        &self,
+        generation: Generation,
+        spec: AttachmentSpec,
+    ) -> Result<Arc<Attachment>, ErrorCode> {
+        if self.cancel.is_cancelled() {
+            return Err(ErrorCode::Cancelled);
+        }
+        if self.generation.media != generation.media
+            || self.generation.context != generation.context
+        {
+            return Err(ErrorCode::StaleHandle);
+        }
+        if !self.capabilities.contains(&Capability::SubtitleTranslate) {
+            return Err(ErrorCode::Denied);
+        }
+        crate::enhancement::prepare_attachment(
+            AttachmentContext {
+                owner: &self.owner,
+                generation: self.generation,
+                network: &self.network,
+                files: &self.files,
+                ledger: &self.resources.ledger,
+                cancel: &self.cancel,
+                attachments: &self.attachments,
+            },
+            spec,
+        )
+    }
 }
 impl Control {
     pub(crate) fn window_access(&self, window: Id) -> Result<WindowAccess, ErrorCode> {

@@ -2,7 +2,9 @@
 mod ui;
 use iris_api::v2::{ErrorCode, HostCommand, source::SourcePage};
 use std::collections::BTreeSet;
-pub(crate) use ui::{overlay, overlay_with_limit, theme, widgets, widgets_in_sections};
+pub(crate) use ui::{
+    overlay, overlay_with_limit, theme, validate_safe_svg, widgets, widgets_in_sections,
+};
 
 fn is_bidi_control(c: char) -> bool {
     matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
@@ -575,6 +577,65 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
             } else {
                 Ok(())
             }
+        }
+        SetWorkbenchRegion {
+            region_id, nodes, ..
+        } => {
+            identifier(region_id)?;
+            iris_api::validate_decor_nodes(nodes).map_err(|_| ErrorCode::InvalidArgument)
+        }
+        PublishSourceSummaries {
+            source_id,
+            folder_id,
+            entries,
+        } => {
+            identifier(source_id)?;
+            if let Some(folder_id) = folder_id {
+                text(folder_id, 4096)?;
+            }
+            iris_api::v2::SourceEntrySummary::validate_all(entries)
+                .map_err(|_| ErrorCode::InvalidArgument)
+        }
+        ExecuteScopedSubtitleTransfer {
+            request_id,
+            transfer_id,
+            endpoint,
+            content_type,
+            headers,
+            ..
+        } => {
+            if request_id.0 == 0 || transfer_id.0 == 0 || endpoint.is_empty() {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            single_line(endpoint, 2048)?;
+            if let Some(ct) = content_type {
+                single_line(ct, 128)?;
+                if ct.trim().is_empty() {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+            }
+            super::url_resolver::validate_headers(headers)
+        }
+        SubmitTranslatedSubtitle {
+            request_id,
+            label,
+            lang,
+            ..
+        } => {
+            if request_id.0 == 0 {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            single_line(label, 256)?;
+            if label.trim().is_empty() {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            if lang.is_empty()
+                || lang.len() > 48
+                || !lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            Ok(())
         }
         Log { message, .. } => single_line(message, 512),
         // These commands carry simple flags or opaque capabilities; consuming

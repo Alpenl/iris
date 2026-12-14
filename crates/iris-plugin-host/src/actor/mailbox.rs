@@ -48,6 +48,7 @@ pub(super) enum Message {
         bytes: Vec<u8>,
         initialization: bool,
         user_initiated: bool,
+        seek_tolerant: bool,
         request_cancel: Option<HttpCancel>,
         generation: Generation,
         window: Option<Id>,
@@ -99,6 +100,15 @@ impl Message {
             self,
             Self::Event {
                 user_initiated: true,
+                ..
+            }
+        )
+    }
+    pub(crate) fn is_seek_tolerant(&self) -> bool {
+        matches!(
+            self,
+            Self::Event {
+                seek_tolerant: true,
                 ..
             }
         )
@@ -332,6 +342,7 @@ impl Mailbox {
             bytes,
             initialization,
             user_initiated: false,
+            seek_tolerant: false,
             request_cancel: None,
             generation,
             window: None,
@@ -376,6 +387,7 @@ impl Mailbox {
             bytes,
             initialization: false,
             user_initiated: false,
+            seek_tolerant: false,
             request_cancel: None,
             generation,
             window: None,
@@ -573,6 +585,7 @@ impl Mailbox {
             bytes,
             initialization: false,
             user_initiated: false,
+            seek_tolerant: false,
             request_cancel: None,
             generation,
             read: Some(Id(request)),
@@ -768,6 +781,10 @@ pub(crate) fn command_name(command: &HostCommand) -> &'static str {
         HostCommand::ReadAnnotation { .. } => "ReadAnnotation",
         HostCommand::RequestOrigin { .. } => "RequestOrigin",
         HostCommand::CopyToClipboard { .. } => "CopyToClipboard",
+        HostCommand::SetWorkbenchRegion { .. } => "SetWorkbenchRegion",
+        HostCommand::PublishSourceSummaries { .. } => "PublishSourceSummaries",
+        HostCommand::ExecuteScopedSubtitleTransfer { .. } => "ExecuteScopedSubtitleTransfer",
+        HostCommand::SubmitTranslatedSubtitle { .. } => "SubmitTranslatedSubtitle",
         HostCommand::Log { .. } => "Log",
     }
 }

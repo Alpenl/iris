@@ -62,6 +62,23 @@ fn wait(mut check: impl FnMut() -> bool) {
     }
 }
 
+fn activate_ws(ws: &mut WindowSession, id: &str) {
+    wait(|| {
+        ws.poll();
+        ws.list().iter().any(|p| {
+            p.id == id
+                && p.enabled
+                && matches!(
+                    p.status,
+                    crate::hub::PluginStatus::Dormant
+                        | crate::hub::PluginStatus::Loading
+                        | crate::hub::PluginStatus::Ready
+                )
+        })
+    });
+    ws.activate_plugin(id).unwrap();
+}
+
 fn build_plugin_zip(id: &str, perms: &[Capability], wat_src: &str) -> Vec<u8> {
     let wasm = wat::parse_str(wat_src).expect("valid WAT");
     let manifest = serde_json::json!({
@@ -220,6 +237,7 @@ fn bounded_poll_enforces_action_limits_rearms_wake_and_drops_stale_generations()
     .unwrap();
     let (client, mut wake_rx) = hub.open_window(Generation::default(), None).unwrap();
     let mut session = WindowSession::new(client, None);
+    activate_ws(&mut session, "test.burst");
 
     // `WindowOpened` emits 40 `toggle_playback` commands (> POLL_ACTION_LIMIT = 32).
     let mut first_batch = 0;
@@ -321,6 +339,7 @@ fn window_session_registers_and_clears_active_stream_on_open_failure_switch_stop
     .unwrap();
     let (client, _) = hub.open_window(Generation::default(), None).unwrap();
     let mut ws = WindowSession::new(client, None);
+    activate_ws(&mut ws, "test.stream");
     let mut timeline_req = None;
     wait(|| {
         let r = ws.poll();
@@ -1010,6 +1029,9 @@ fn non_selected_set_theme_is_not_dirty_and_selected_clear_does_not_fallback_to_m
     .unwrap();
     let (client, mut wake_rx) = hub.open_window(Generation::default(), None).unwrap();
     let mut ws = WindowSession::new(client, Some("test.theme-a".into()));
+    for id in ["test.theme-a", "test.theme-b", "test.no-theme"] {
+        activate_ws(&mut ws, id);
+    }
 
     wait(|| {
         ws.poll();
@@ -1231,6 +1253,17 @@ fn multi_plugin_ui_slots_aggregate_themes_toolbars_status_and_overlays_determini
     .unwrap();
     let (client, _) = hub.open_window(Generation::default(), None).unwrap();
     let mut ws = WindowSession::new(client, Some("test.t1".into()));
+    for id in [
+        "test.tb-1",
+        "test.tb-2",
+        "test.tb-3",
+        "test.st-1",
+        "test.st-2",
+        "test.ov-1",
+        "test.ov-2",
+    ] {
+        activate_ws(&mut ws, id);
+    }
 
     wait(|| {
         ws.poll();
@@ -1429,6 +1462,13 @@ fn set_statuses_and_clear_all_overlays_detect_opaque_cover_without_flagging_beni
     .unwrap();
     let (client, _) = hub.open_window(Generation::default(), None).unwrap();
     let mut ws = WindowSession::new(client, None);
+    for id in [
+        "test.multi_status",
+        "test.benign_guide",
+        "test.opaque_cover",
+    ] {
+        activate_ws(&mut ws, id);
+    }
 
     wait(|| {
         ws.poll();
@@ -1589,6 +1629,15 @@ fn opaque_overlay_plugin_ids_detects_polyline_tiled_stacked_and_timed_vector_cov
     .unwrap();
     let (client, _) = hub.open_window(Generation::default(), None).unwrap();
     let mut ws = WindowSession::new(client, None);
+    for id in [
+        "test.poly_cover",
+        "test.tiled_cover",
+        "test.stacked_cover",
+        "test.timed_cover",
+        "test.timed_benign",
+    ] {
+        activate_ws(&mut ws, id);
+    }
 
     wait(|| {
         ws.poll();
@@ -1837,6 +1886,7 @@ fn plugin_presets_support_declarative_manifest_runtime_override_and_user_initiat
     .unwrap();
     let (client, mut wake_rx) = hub.open_window(Generation::default(), None).unwrap();
     let mut ws = WindowSession::new(client, None);
+    activate_ws(&mut ws, "test.bili-preset");
 
     wait(|| {
         ws.poll();
@@ -2003,6 +2053,7 @@ fn grant_annotations_reports_exact_uri_count_in_selection_granted_event() {
     .unwrap();
     let (client, _wake_rx) = hub.open_window(Generation::default(), None).unwrap();
     let mut ws = WindowSession::new(client, None);
+    activate_ws(&mut ws, "test.ann-count");
 
     wait(|| {
         ws.poll();
@@ -2242,6 +2293,7 @@ fn api_0_0_2_modal_actions_conditional_widgets_provider_short_name_and_structure
     .unwrap();
     let (client, _wake_rx) = hub.open_window(Generation::default(), None).unwrap();
     let mut ws = WindowSession::new(client, None);
+    activate_ws(&mut ws, "test.api002");
     wait(|| {
         ws.poll();
         ws.is_synced("test.api002") && ws.is_ready("test.api002")

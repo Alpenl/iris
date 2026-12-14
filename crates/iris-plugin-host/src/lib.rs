@@ -27,6 +27,7 @@ mod selection;
 mod services;
 mod storage;
 mod stream;
+mod subtitle_transfer;
 #[cfg(feature = "test-support")]
 mod test_support;
 mod ui;
@@ -35,7 +36,8 @@ mod validation;
 
 pub use diagnostics::{
     DiagnosticSource, MAX_DIAGNOSTIC_LOGS_PER_PLUGIN, MAX_DIAGNOSTIC_PLUGINS,
-    PluginDiagnosticsSnapshot, PluginLogEntry, QuotaItem,
+    PluginDiagnosticsSnapshot, PluginLifecycleSnapshot, PluginLifecycleTelemetry, PluginLogEntry,
+    QuotaItem,
 };
 pub use github::{
     DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_WEB_BASE, DEFAULT_PLUGIN_REGISTRY_URL,
@@ -46,13 +48,23 @@ pub use github::{
 };
 pub use hub::{
     Binding, Commands, Notice, OriginSummary, PluginInfo, PluginStatus, ResolvedTimelineMeta,
-    ReviewSummary, SourceError, SourceSnapshot,
+    ReviewSummary, RuntimeDependency, RuntimeReason, RuntimeState, STANDBY_TTL, SourceError,
+    SourceSnapshot,
 };
-pub use installation::{ArchivedIdentity, Installed};
+pub use installation::{
+    ArchivedIdentity, FaultIsolationRecord, FaultVersionRecord, Installed, PreviousGoodRecord,
+    SafeModeInventory, SafeModePluginRecord, UpdateCommitState,
+};
 pub use network::consent::SavedOrigin;
 pub use official::smoke::check as check_embedded_runtime;
 pub use overlay::{OverlayFrame, OverlayGlyphLease, PaintCue};
+pub use package::{
+    ArchiveCheckReport, ValidatedWorkbenchBundle, check_archive_bytes, check_archive_path,
+};
 pub use product::{PluginHost, plugins_dir};
+pub use subtitle_transfer::{
+    BeginSubtitleTranslationParams, SUBTITLE_TRANSFER_MAX_BYTES, SubtitleTransferGrant,
+};
 
 /// Maximum number of concurrent host windows attached to a shared [`PluginHost`],
 /// aligned with `iris_plugin_sdk::window::MAX_WINDOWS` for zero-change ABI v2 compatibility.

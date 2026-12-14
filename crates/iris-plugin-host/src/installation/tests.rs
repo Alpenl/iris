@@ -337,11 +337,18 @@ fn overwrite_purges_only_the_superseded_identity_and_upgrade_prunes_the_old_obje
         )
         .unwrap();
     assert_eq!(v3.installation_id, v2.installation_id);
+    assert_eq!(v3.commit_state, UpdateCommitState::PendingFirstUse);
     assert!(
-        !v2_obj.exists(),
-        "previous object must be pruned on upgrade"
+        v2_obj.exists(),
+        "previous_good object must be retained until update is Confirmed"
     );
     assert!(root.join("objects").join(&v3.object).exists());
+    let confirmed = installer.confirm_update(&v3).unwrap();
+    assert_eq!(confirmed.commit_state, UpdateCommitState::Confirmed);
+    assert!(
+        !v2_obj.exists(),
+        "previous object must be pruned once update is Confirmed"
+    );
 
     std::fs::remove_dir_all(root).unwrap();
 }

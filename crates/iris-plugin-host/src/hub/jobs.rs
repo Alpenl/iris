@@ -1,24 +1,30 @@
 use super::{
-    Binding, Notice, PluginStatus, ReviewSummary,
+    Binding, Notice, PluginStatus, ReviewSummary, RuntimeState,
     worker::{PendingReview, Plugin, Worker},
 };
 use crate::{
     diagnostics::DiagnosticSource,
-    installation::{GithubUpgradeDecision, Installed, Review},
+    installation::{
+        GithubUpgradeDecision, InitFailureCause, Installed, PackageMetadata, Review,
+        SourceSummaryStore,
+    },
+    instance::{Blob, next_id},
     ledger::{Reservation, Resource},
     runtime::{Control, Setup},
+    storage::Storage,
+    subtitle_transfer::ExecutedSubtitleTransfer,
 };
-use iris_api::v2::{ErrorCode, Id, Manifest};
+use iris_api::v2::{Capability, ErrorCode, HostEvent, Id};
 use iris_base::rt::{CancelToken, Deadline};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
 
 pub(super) type DetailedError = (ErrorCode, Option<String>);
-pub(super) type DecisionResult<T> = Result<(T, Option<Arc<Manifest>>), DetailedError>;
+pub(super) type DecisionResult<T> = Result<(T, Option<PackageMetadata>), DetailedError>;
 
 pub(super) struct Completed {
     pub work: Work,
@@ -47,11 +53,17 @@ pub(super) enum Work {
         window: Id,
         id: Id,
         dev_source: Option<PathBuf>,
-        result: Result<(Installed, Option<Arc<Manifest>>), ErrorCode>,
+        result: Result<(Installed, Option<PackageMetadata>), ErrorCode>,
     },
     Uninstalled {
         plugin: String,
         result: Result<(), ErrorCode>,
+    },
+    SubtitleTransferDone {
+        window: Id,
+        plugin: String,
+        binding: Arc<Binding>,
+        outcome: ExecutedSubtitleTransfer,
     },
     GithubUpgraded {
         job_id: Id,
@@ -201,6 +213,9 @@ impl Worker {
                     inbox_state.ready.insert(installation_id);
                 }
                 inbox.notify();
+                if !state.pending_sends.is_empty() {
+                    self.shared.signal();
+                }
             }
             Err(
                 ErrorCode::StaleHandle
@@ -318,17 +333,39 @@ impl Worker {
                 result,
             } => {
                 self.review_slots.remove(&id);
+                let telemetry = self.config.runtime.resources.telemetry.clone();
                 match result {
-                    Ok((record, manifest)) => {
+                    Ok((record, meta)) => {
                         self.set_dev_source(&record.plugin_id, dev_source);
-                        let mut old_installation_id = None;
+                        let manifest = meta.as_ref().map(|m| m.manifest.clone());
+                        let workbench = meta.as_ref().and_then(|m| m.workbench.clone());
+                        if let Some(m) = &meta {
+                            self.shared.assets.insert(
+                                &record.installation_id,
+                                record.digest,
+                                m.assets.clone(),
+                            );
+                        }
+                        let is_declarative = manifest.as_ref().is_some_and(|m| m.entry.is_none());
+                        let summaries = if record.grants.contains(&Capability::MediaSource) {
+                            self.summary_store
+                                .load_for_version(&record.installation_id, record.digest)
+                        } else {
+                            let _ = SourceSummaryStore::invalidate(
+                                &self.config.runtime.state_directory,
+                                &record.installation_id,
+                            );
+                            BTreeMap::new()
+                        };
+                        let mut old_identity = None;
                         if let Some(state) = self.plugins.get_mut(&record.plugin_id) {
-                            old_installation_id = state
+                            old_identity = state
                                 .record
                                 .as_ref()
                                 .ok()
-                                .map(|r| r.installation_id.clone());
-                            state.stop();
+                                .map(|r| (r.installation_id.clone(), r.digest));
+                            let prev_ui = state.ui_windows.clone();
+                            state.stop_with_telemetry(&telemetry);
                             if let Some(control) = state.control.take()
                                 && !control.is_quiescent()
                             {
@@ -336,29 +373,63 @@ impl Worker {
                             }
                             state.record = Ok(record.clone());
                             state.manifest = manifest;
+                            state.workbench = workbench;
+                            state.source_summaries = summaries;
                             state.enabled = true;
                             state.failure = None;
-                            state.restart = true;
+                            state.fault_suspended = false;
+                            state.consecutive_init_failures = 0;
+                            state.last_fault_error = None;
+                            state.runtime_auto_paused = false;
+                            state.init_retryable = false;
+                            state.status = PluginStatus::Dormant;
+                            state.runtime_state = RuntimeState::Dormant;
+                            state.restart = is_declarative;
+                            if !is_declarative && !prev_ui.is_empty() {
+                                state.want_windows = prev_ui.clone();
+                                state.ui_windows = prev_ui;
+                            }
                         } else {
                             self.plugins.insert(
                                 record.plugin_id.clone(),
                                 Plugin {
                                     record: Ok(record.clone()),
                                     manifest,
+                                    workbench,
+                                    source_summaries: summaries,
                                     enabled: true,
                                     status: PluginStatus::Dormant,
+                                    runtime_state: RuntimeState::Dormant,
                                     failure: None,
+                                    fault_suspended: false,
+                                    consecutive_init_failures: 0,
+                                    last_fault_error: None,
+                                    runtime_auto_paused: false,
+                                    init_confirmed_in_process: false,
+                                    init_retryable: false,
                                     binding: None,
                                     sources: None,
                                     control: None,
                                     loading: None,
-                                    restart: true,
+                                    restart: is_declarative,
+                                    want_windows: BTreeSet::new(),
+                                    ui_windows: BTreeSet::new(),
                                     attached: BTreeSet::new(),
+                                    pending_sends: VecDeque::new(),
+                                    standby_since: None,
+                                    standby_counted: false,
+                                    in_flight_transfers: 0,
                                     global_updates: Vec::new(),
                                 },
                             );
                         }
-                        if let Some(old_id) = old_installation_id {
+                        if let Some((old_id, old_digest)) = old_identity {
+                            if old_id != record.installation_id {
+                                self.shared.assets.invalidate_installation(&old_id);
+                            } else if old_digest != record.digest {
+                                self.shared.assets.invalidate_version(&old_id, old_digest);
+                            }
+                            self.shared.subtitle_transfers.revoke_installation(&old_id);
                             self.fail_plugin_requests(
                                 &record.plugin_id,
                                 &old_id,
@@ -383,7 +454,16 @@ impl Worker {
                 };
                 let notice = match result {
                     Ok(()) => {
-                        self.plugins.remove(&plugin);
+                        if let Some(removed) = self.plugins.remove(&plugin)
+                            && let Ok(rec) = removed.record
+                        {
+                            self.shared
+                                .assets
+                                .invalidate_installation(&rec.installation_id);
+                            self.shared
+                                .subtitle_transfers
+                                .revoke_installation(&rec.installation_id);
+                        }
                         self.config.disabled.remove(&plugin);
                         self.config.runtime.resources.diagnostics.remove(&plugin);
                         self.set_dev_source(&plugin, None);
@@ -407,6 +487,56 @@ impl Worker {
                 {
                     log::warn!("failed to deliver uninstall result: {err:?}");
                 }
+            }
+            Work::SubtitleTransferDone {
+                window,
+                plugin,
+                binding,
+                outcome,
+            } => {
+                if let Some(state) = self.plugins.get_mut(&plugin) {
+                    state.in_flight_transfers = state.in_flight_transfers.saturating_sub(1);
+                }
+                if !binding.is_live() || self.active_window(window).is_none() {
+                    return;
+                }
+                let Some(control) = self.plugins.get(&plugin).and_then(|p| p.control.as_ref())
+                else {
+                    return;
+                };
+                let (response_blob, attachment, error_code, error_message) = match outcome
+                    .response_body
+                {
+                    Some(bytes) => match next_id().and_then(|raw_id| {
+                        Blob::new(
+                            &self.shared.ledger,
+                            &binding.installed.installation_id,
+                            bytes,
+                        )
+                        .map(|blob| (Id(raw_id), Arc::new(blob)))
+                    }) {
+                        Ok((blob_id, blob)) => (Some(blob_id), Some((blob_id, blob)), None, None),
+                        Err(code) => (None, None, Some(code as i32), Some(format!("{code:?}"))),
+                    },
+                    None => {
+                        let code = outcome.error_code.unwrap_or(ErrorCode::IoError);
+                        (None, None, Some(code as i32), Some(format!("{code:?}")))
+                    }
+                };
+                let _ = control.send_with_blob(
+                    window,
+                    HostEvent::SubtitleTransferCompleted {
+                        request_id: outcome.request_id,
+                        transfer_id: outcome.transfer_id,
+                        status: outcome.status,
+                        response_blob,
+                        error_code,
+                        error_message,
+                    },
+                    None,
+                    false,
+                    attachment,
+                );
             }
             Work::GithubUpgraded {
                 job_id,
@@ -440,6 +570,12 @@ impl Worker {
             }
         };
         let entries = scan.entries;
+        self.config
+            .runtime
+            .resources
+            .telemetry
+            .set_discovered_count(entries.len());
+        let telemetry = self.config.runtime.resources.telemetry.clone();
         let seen: BTreeSet<_> = entries.iter().map(|e| e.plugin_id.clone()).collect();
         let removed_ids: Vec<_> = self
             .plugins
@@ -450,7 +586,15 @@ impl Worker {
         for id in removed_ids {
             self.set_dev_source(&id, None);
             if let Some(mut plugin) = self.plugins.remove(&id) {
-                plugin.stop();
+                plugin.stop_with_telemetry(&telemetry);
+                if let Ok(rec) = &plugin.record {
+                    self.shared
+                        .assets
+                        .invalidate_installation(&rec.installation_id);
+                    self.shared
+                        .subtitle_transfers
+                        .revoke_installation(&rec.installation_id);
+                }
                 if let Some(control) = plugin.control.take()
                     && !control.is_quiescent()
                 {
@@ -463,35 +607,103 @@ impl Worker {
                 continue;
             }
             let enabled = !self.config.disabled.contains(&entry.plugin_id);
+            let is_declarative = entry.manifest.as_ref().is_some_and(|m| m.entry.is_none());
+            if let (Ok(rec), Some(assets)) = (&entry.record, &entry.assets) {
+                self.shared
+                    .assets
+                    .insert(&rec.installation_id, rec.digest, assets.clone());
+            }
+            let summaries = match &entry.record {
+                Ok(rec) if rec.grants.contains(&Capability::MediaSource) => self
+                    .summary_store
+                    .load_for_version(&rec.installation_id, rec.digest),
+                _ => BTreeMap::new(),
+            };
+            let fault_entry = match (&entry.record, &entry.manifest) {
+                (Ok(rec), Some(manifest)) => self
+                    .fault_store
+                    .version_state(&rec.installation_id, &manifest.version, rec.digest)
+                    .ok()
+                    .flatten(),
+                _ => None,
+            };
+            let fault_suspended = fault_entry.as_ref().is_some_and(|f| f.suspended);
+            let consecutive_init_failures = fault_entry
+                .as_ref()
+                .map_or(0, |f| f.consecutive_init_failures);
+            let last_fault_error = fault_entry.and_then(|f| f.last_error);
+
             if let Some(plugin) = self.plugins.get_mut(&entry.plugin_id) {
                 plugin.enabled = enabled;
                 if plugin.record != entry.record || !enabled {
-                    plugin.stop();
+                    plugin.stop_with_telemetry(&telemetry);
                     plugin.record = entry.record;
                 }
                 plugin.manifest = entry.manifest;
-                // Explicit reload is allowed to restart a failed module.
-                plugin.restart = enabled;
+                plugin.workbench = entry.workbench;
+                plugin.source_summaries = summaries;
+                plugin.fault_suspended = fault_suspended;
+                plugin.consecutive_init_failures = consecutive_init_failures;
+                plugin.last_fault_error = last_fault_error;
+                // Static discovery NEVER starts Wasm plugins unconditionally.
+                // Pure declarative packages apply immediately with 0 Wasm.
+                plugin.restart = enabled && is_declarative;
                 plugin.failure = plugin.record.as_ref().err().copied();
+                if fault_suspended && enabled {
+                    plugin.status = PluginStatus::FaultSuspended;
+                    plugin.runtime_state = RuntimeState::FaultSuspended {
+                        consecutive_init_failures,
+                        last_error: last_fault_error,
+                    };
+                }
             } else {
-                let status = entry
-                    .record
-                    .as_ref()
-                    .map_or_else(|e| PluginStatus::Failed(*e), |_| PluginStatus::Dormant);
+                let (status, runtime_state) = if !enabled {
+                    (PluginStatus::Disabled, RuntimeState::Disabled)
+                } else if let Err(code) = &entry.record {
+                    (
+                        PluginStatus::Failed(*code),
+                        RuntimeState::SecurityBlocked { code: *code },
+                    )
+                } else if fault_suspended {
+                    (
+                        PluginStatus::FaultSuspended,
+                        RuntimeState::FaultSuspended {
+                            consecutive_init_failures,
+                            last_error: last_fault_error,
+                        },
+                    )
+                } else {
+                    (PluginStatus::Dormant, RuntimeState::Dormant)
+                };
                 self.plugins.insert(
                     entry.plugin_id,
                     Plugin {
                         failure: entry.record.as_ref().err().copied(),
                         record: entry.record,
                         manifest: entry.manifest,
+                        workbench: entry.workbench,
+                        source_summaries: summaries,
                         enabled,
                         status,
+                        runtime_state,
+                        fault_suspended,
+                        consecutive_init_failures,
+                        last_fault_error,
+                        runtime_auto_paused: false,
+                        init_confirmed_in_process: false,
+                        init_retryable: false,
                         binding: None,
                         sources: None,
                         control: None,
                         loading: None,
-                        restart: enabled,
+                        restart: enabled && is_declarative,
+                        want_windows: BTreeSet::new(),
+                        ui_windows: BTreeSet::new(),
                         attached: BTreeSet::new(),
+                        pending_sends: VecDeque::new(),
+                        standby_since: None,
+                        standby_counted: false,
+                        in_flight_transfers: 0,
                         global_updates: Vec::new(),
                     },
                 );
@@ -569,44 +781,72 @@ impl Worker {
     }
     fn loaded(&mut self, id: &str, ticket: Id, result: Result<Control, ErrorCode>) {
         let has_window = !self.windows.is_empty();
-        let Some(state) = self.plugins.get_mut(id) else {
-            return;
+        let cancel = {
+            let Some(state) = self.plugins.get_mut(id) else {
+                return;
+            };
+            if state.loading.as_ref().is_none_or(|(t, _)| *t != ticket) {
+                return;
+            }
+            state.loading.take().unwrap().1
         };
-        if state.loading.as_ref().is_none_or(|(t, _)| *t != ticket) {
-            return;
-        }
-        let (_, cancel) = state.loading.take().unwrap();
         match result {
             Ok(mut control) => {
-                if cancel.is_cancelled()
-                    || !state.enabled
-                    || !has_window
-                    || state.record.as_ref().ok() != Some(control.installed())
-                {
+                let valid = self.plugins.get(id).is_some_and(|state| {
+                    !cancel.is_cancelled()
+                        && state.enabled
+                        && has_window
+                        && state.record.as_ref().ok() == Some(control.installed())
+                });
+                if !valid {
                     control.stop();
-                    state.control = Some(control);
+                    if let Some(state) = self.plugins.get_mut(id) {
+                        state.control = Some(control);
+                    }
                     return;
                 }
                 let lease = self.shared.ledger.reserve(
                     &control.installed().installation_id,
                     &[(Resource::HostBytes, 2 << 20)],
                 );
+                let inst_id = control.installed().installation_id.clone();
+                let digest = control.installed().digest;
+                let assets = control.assets();
+                self.shared.assets.insert(&inst_id, digest, assets);
+                let state = self.plugins.get_mut(id).unwrap();
                 match lease {
                     Ok(lease) => {
+                        let workbench = control.shared_workbench();
+                        let manifest = control.shared_manifest();
+                        state.manifest = Some(manifest.clone());
+                        state.workbench = workbench.clone();
                         state.binding = Some(Arc::new(Binding {
                             installed: control.installed().clone(),
-                            manifest: control.shared_manifest(),
+                            manifest,
+                            workbench,
                             alive: AtomicBool::new(true),
                             _lease: lease,
                         }));
+                        let is_declarative = !control.has_wasm();
+                        state.init_confirmed_in_process = is_declarative;
                         state.control = Some(control);
-                        state.status = PluginStatus::Loading;
+                        state.status = if is_declarative {
+                            PluginStatus::Ready
+                        } else {
+                            PluginStatus::Loading
+                        };
+                        state.runtime_state = if is_declarative {
+                            RuntimeState::DeclarativeApplied
+                        } else {
+                            RuntimeState::Loading
+                        };
                         state.failure = None;
                     }
                     Err(error) => {
                         control.stop();
                         state.control = Some(control);
                         state.status = PluginStatus::Failed(error);
+                        state.runtime_state = RuntimeState::SecurityBlocked { code: error };
                         state.failure = Some(error);
                         self.config.runtime.resources.diagnostics.record_error(
                             id,
@@ -619,20 +859,26 @@ impl Worker {
             }
             Err(error) => {
                 if cancel.is_cancelled() {
-                    state.restart = state.enabled;
+                    if let Some(state) = self.plugins.get_mut(id) {
+                        state.restart = state.enabled && state.is_declarative();
+                    }
                 } else {
-                    state.status = PluginStatus::Failed(error);
-                    state.failure = Some(error);
-                    self.config
-                        .runtime
-                        .resources
-                        .diagnostics
-                        .record_fallback_error(
-                            id,
-                            DiagnosticSource::HostError,
-                            error,
-                            &format!("插件加载失败 ({error:?})"),
-                        );
+                    let cause = if matches!(
+                        error,
+                        ErrorCode::Unsupported
+                            | ErrorCode::Cancelled
+                            | ErrorCode::IoError
+                            | ErrorCode::Backpressure
+                            | ErrorCode::QuotaExceeded
+                            | ErrorCode::StaleHandle
+                            | ErrorCode::AuthFailed
+                    ) {
+                        InitFailureCause::ExternalOrHost(error)
+                    } else {
+                        InitFailureCause::WasmFault(error)
+                    };
+                    self.handle_init_failure(id, cause);
+                    return;
                 }
             }
         }
@@ -695,6 +941,8 @@ pub(super) fn remove_installation_data(
         drop(guard);
         removed(std::fs::remove_file(lock_path))?;
     }
+    let _ = Storage::discard_staged_files(&setup.state_directory, installation_id);
+    let _ = SourceSummaryStore::invalidate(&setup.state_directory, installation_id);
     removed(std::fs::remove_dir_all(
         setup.temporary_directory.join(installation_id),
     ))?;

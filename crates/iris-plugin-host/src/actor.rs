@@ -448,6 +448,7 @@ fn run(
         let window = message.window();
         let request_cancel = message.request_cancel();
         let user_initiated = message.is_user_initiated();
+        let seek_tolerant = message.is_seek_tolerant();
         let context_completed = message.is_context_scoped();
         let is_closed = matches!(&message, Message::Closed { .. });
         let session_event =
@@ -467,6 +468,14 @@ fn run(
             let Some(current) = shared.current_context_generation(window, generation) else {
                 continue;
             };
+            current
+        } else if seek_tolerant {
+            let Some(current) = shared.current_context_generation(window, generation) else {
+                continue;
+            };
+            if current.media != generation.media {
+                continue;
+            }
             current
         } else {
             if !shared.is_current(window, generation) {

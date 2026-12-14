@@ -116,7 +116,8 @@ impl Review {
         } else {
             Provenance::User
         };
-        let package = Package::from_zip(&bytes, provenance).map_err(|err| (err, None))?;
+        let package = Package::from_zip_detailed(&bytes, provenance)
+            .map_err(|err| (err.code, err.format_summary()))?;
         check_manifest_api_compat(&package.manifest)?;
         let module = package
             .wasm()

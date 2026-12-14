@@ -1,10 +1,11 @@
 use crate::actor::Update;
 use crate::hub::Binding;
 use iris_api::{
-    Color, OverlayNode, PluginModal, PresetSpec, SidebarPanel, StatusBadge, ToolbarButton,
-    UiThemeSpec,
+    Color, DecorNode, OverlayNode, PluginModal, PresetSpec, SidebarPanel, StatusBadge,
+    ToolbarButton, UiThemeSpec,
     v2::{Capability, HostCommand},
 };
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,7 @@ pub struct DirtySlots {
     pub preset: bool,
     pub modal: bool,
     pub sources: bool,
+    pub workbench_region: bool,
 }
 impl DirtySlots {
     pub const fn all() -> Self {
@@ -32,6 +34,7 @@ impl DirtySlots {
             preset: true,
             modal: true,
             sources: true,
+            workbench_region: true,
         }
     }
     pub fn merge(&mut self, o: Self) {
@@ -43,10 +46,11 @@ impl DirtySlots {
         self.preset |= o.preset;
         self.modal |= o.modal;
         self.sources |= o.sources;
+        self.workbench_region |= o.workbench_region;
     }
     pub const fn should_notify_ui(self, fullscreen: bool, chrome: bool, sidebar: bool) -> bool {
         if fullscreen && !chrome && !sidebar {
-            self.overlay || self.modal || self.theme
+            self.overlay || self.modal || self.theme || self.workbench_region
         } else {
             self.overlay
                 || self.modal
@@ -55,6 +59,7 @@ impl DirtySlots {
                 || self.sources
                 || self.status
                 || self.toolbar
+                || self.workbench_region
                 || (self.sidebar && sidebar)
         }
     }
@@ -136,6 +141,7 @@ pub(super) struct Slots {
     modal: Option<Slot>,
     theme: OverrideSlot<UiThemeSpec>,
     preset: OverrideSlot<PresetSpec>,
+    workbench_regions: BTreeMap<String, Vec<DecorNode>>,
     pub modal_order: u64,
 }
 impl Slots {
@@ -149,8 +155,19 @@ impl Slots {
             modal: None,
             theme: OverrideSlot::new(),
             preset: OverrideSlot::new(),
+            workbench_regions: BTreeMap::new(),
             modal_order: 0,
         }
+    }
+    pub(crate) fn workbench_region(&self, region_id: &str) -> &[DecorNode] {
+        self.workbench_regions
+            .get(region_id)
+            .map_or(&[], Vec::as_slice)
+    }
+    pub(crate) fn clear_workbench_regions(&mut self) -> bool {
+        let had = !self.workbench_regions.is_empty();
+        self.workbench_regions.clear();
+        had
     }
     pub(crate) fn sidebar(&self) -> Option<&SidebarPanel> {
         match self.sidebar.as_ref()?.command() {
@@ -215,6 +232,7 @@ impl Slots {
         order: u64,
         is_selected_theme: bool,
         dirty: &mut DirtySlots,
+        region_allowed: impl FnOnce(&str, iris_api::v2::Id) -> bool,
     ) -> bool {
         let slot = || Slot {
             update: update.clone(),
@@ -288,6 +306,33 @@ impl Slots {
                     plugin_id,
                     || dirty.preset = true,
                 );
+            }
+            HostCommand::SetWorkbenchRegion {
+                region_id,
+                generation,
+                nodes,
+            } => {
+                let declared = self
+                    .binding
+                    .workbench
+                    .as_ref()
+                    .is_some_and(|b| b.has_region(region_id));
+                if declared
+                    && generation.media == update.generation.media
+                    && region_allowed(region_id, generation.media)
+                    && iris_api::validate_decor_nodes(nodes).is_ok()
+                {
+                    let changed = self.workbench_region(region_id) != nodes.as_slice();
+                    if changed {
+                        dirty.workbench_region = true;
+                        if nodes.is_empty() {
+                            self.workbench_regions.remove(region_id);
+                        } else {
+                            self.workbench_regions
+                                .insert(region_id.clone(), nodes.clone());
+                        }
+                    }
+                }
             }
             // Not a UI slot: `effects::classify_command` routes it, or the runtime / hub
             // consumed it upstream. Listed explicitly so a new command must pick a route.
@@ -364,6 +409,9 @@ impl Slots {
             | HostCommand::RequestOrigin { .. }
             | HostCommand::CopyToClipboard { .. }
             | HostCommand::ActivatePreset { .. }
+            | HostCommand::PublishSourceSummaries { .. }
+            | HostCommand::ExecuteScopedSubtitleTransfer { .. }
+            | HostCommand::SubmitTranslatedSubtitle { .. }
             | HostCommand::Log { .. } => return false,
         }
         true

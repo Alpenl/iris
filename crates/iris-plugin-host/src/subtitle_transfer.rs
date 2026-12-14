@@ -1,0 +1,1084 @@
+//! Host-mediated scoped subtitle translation grants, exfiltration firewall,
+//! single-use pinned HTTPS delivery, and binding re-verification (Issue #269).
+//!
+//! Security invariants:
+//! - Plugins with `Capability::SubtitleTranslate` NEVER hold raw network
+//!   capabilities (`NetHttp`/`NetWs`/`NetTcp`).
+//! - In `HostMediated` mode, subtitle plaintext NEVER enters Wasm memory; the
+//!   host holds it under an opaque `transfer_ref`, substitutes `{{subtitle}}`
+//!   in host memory, and executes AT MOST ONE non-redirecting bounded HTTP
+//!   request strictly pinned to `approved_destination`.
+//! - Submission re-verifies every binding (`session_id`, `media_generation`,
+//!   `track_id`, `track_revision`, `installation_id`, `content_digest`,
+//!   `workbench_instance_id`, non-revoked, non-expired, single-use). Ordinary
+//!   seek does NOT invalidate a grant.
+//! - Zero subtitle plaintext is ever emitted to logs or diagnostics.
+
+use crate::{
+    diagnostics::{DiagnosticSource, DiagnosticsStore},
+    instance::{Blob, next_id},
+    ledger::Ledger,
+    url_resolver::validate_headers,
+};
+use iris_api::v2::{
+    Capability, ErrorCode, Generation, HostEvent, Id, SubtitleTransferMode, SubtitleTransferSpec,
+    enhance::SubtitleFormat,
+};
+use iris_base::net::http_client::{
+    HttpBody, HttpCancel, HttpProxyMode, NetworkScope, connect_http_transport, http_request_target,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+    io::{Read, Write},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use url::Url;
+
+pub const SUBTITLE_TRANSFER_MAX_BYTES: usize = 1024 * 1024;
+const SUBTITLE_TEMPLATE_MAX_BYTES: usize = 64 * 1024;
+const SUBTITLE_RESPONSE_HEADER_LIMIT: usize = 64 * 1024;
+const SUBTITLE_GRANT_TTL: Duration = Duration::from_secs(120);
+const SUBTITLE_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_ACTIVE_SUBTITLE_GRANTS: usize = 16;
+
+/// Live single-use authorization grant for a subtitle translation request.
+#[derive(Clone, Debug)]
+pub struct SubtitleTransferGrant {
+    pub grant_id: Id,
+    pub request_id: Id,
+    pub transfer_ref: Option<Id>,
+    pub session_id: Id,
+    pub media_generation: Id,
+    pub track_id: i64,
+    pub track_revision: u64,
+    pub installation_id: String,
+    pub content_digest: [u8; 32],
+    pub workbench_instance_id: Option<Id>,
+    pub mode: SubtitleTransferMode,
+    pub approved_destination: Option<String>,
+    pub expires_at: Instant,
+    pub transfer_executed: bool,
+    pub completed: bool,
+    pub revoked: bool,
+}
+
+/// Caller parameters for starting a host-mediated or local-only subtitle
+/// translation request from a window session.
+#[derive(Clone, Debug)]
+pub struct BeginSubtitleTranslationParams {
+    pub plugin_id: String,
+    pub session_id: Id,
+    pub media_id: Id,
+    pub generation: Generation,
+    pub track_id: i64,
+    pub track_revision: u64,
+    pub source_lang: Option<String>,
+    pub target_lang: String,
+    pub format: SubtitleFormat,
+    pub source_text: String,
+    pub approved_destination: Option<String>,
+    pub workbench_instance_id: Option<Id>,
+}
+
+/// Snapshot of live window/media/track state used to re-verify grant bindings.
+#[derive(Clone, Debug)]
+pub(crate) struct SubtitleBindingContext {
+    pub session_id: Id,
+    pub media_id: Id,
+    pub media_generation: Id,
+    pub track_id: i64,
+    pub track_revision: u64,
+    pub installation_id: String,
+    pub content_digest: [u8; 32],
+    pub workbench_alive: bool,
+}
+
+pub(crate) struct IssuedSubtitleTranslation {
+    pub grant: SubtitleTransferGrant,
+    pub event: HostEvent<serde_json::Value>,
+    pub attachment: Option<(Id, Arc<Blob>)>,
+}
+
+pub(crate) struct PreparedSubtitleTransfer {
+    pub request_id: Id,
+    pub transfer_id: Id,
+    pub url: Url,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub cancel: HttpCancel,
+    pub allow_loopback_http: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ExecutedSubtitleTransfer {
+    pub request_id: Id,
+    pub transfer_id: Id,
+    pub status: Option<u16>,
+    pub response_body: Option<Vec<u8>>,
+    pub error_code: Option<ErrorCode>,
+}
+
+struct GrantEntry {
+    grant: SubtitleTransferGrant,
+    media_id: Id,
+    max_payload_bytes: usize,
+    source_text: Arc<str>,
+    cancel: HttpCancel,
+}
+
+#[derive(Default)]
+struct RegistryInner {
+    grants: BTreeMap<Id, GrantEntry>,
+    #[cfg(test)]
+    allow_loopback_http: bool,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct SubtitleTransferRegistry {
+    inner: Arc<Mutex<RegistryInner>>,
+}
+
+impl SubtitleTransferRegistry {
+    #[cfg(test)]
+    pub(crate) fn set_allow_loopback_http(&self, allow: bool) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allow_loopback_http = allow;
+    }
+
+    /// Validates all preconditions and issues a single-use [`SubtitleTransferGrant`]
+    /// plus the typed [`HostEvent::SubtitleTranslateRequest`] for dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin(
+        &self,
+        params: BeginSubtitleTranslationParams,
+        installation_id: String,
+        content_digest: [u8; 32],
+        grants: &BTreeSet<Capability>,
+        transfer_spec: Option<&SubtitleTransferSpec>,
+        ledger: &Ledger,
+        diagnostics: Option<&DiagnosticsStore>,
+    ) -> Result<IssuedSubtitleTranslation, ErrorCode> {
+        let reject = |code: ErrorCode, reason: &'static str| -> ErrorCode {
+            record_transfer_diag(diagnostics, &params.plugin_id, code, reason);
+            code
+        };
+
+        if !grants.contains(&Capability::SubtitleTranslate) {
+            return Err(reject(
+                ErrorCode::Denied,
+                "subtitle_translate_missing_capability",
+            ));
+        }
+        if has_raw_network_capability(grants) {
+            return Err(reject(
+                ErrorCode::Denied,
+                "subtitle_translate_networked_plugin_blocked",
+            ));
+        }
+        let Some(spec) = transfer_spec else {
+            return Err(reject(ErrorCode::Denied, "subtitle_transfer_spec_missing"));
+        };
+        let allow_loopback = self.allow_loopback_http();
+        let spec_valid = if allow_loopback {
+            match spec.mode {
+                SubtitleTransferMode::LocalOnly => spec.endpoints.is_empty(),
+                SubtitleTransferMode::HostMediated => {
+                    !spec.endpoints.is_empty()
+                        && spec
+                            .endpoints
+                            .iter()
+                            .all(|ep| normalize_transfer_url(ep, true).is_ok())
+                }
+            }
+        } else {
+            spec.validate().is_ok()
+        };
+        if !spec_valid {
+            return Err(reject(
+                ErrorCode::InvalidArgument,
+                "subtitle_transfer_spec_invalid",
+            ));
+        }
+        if !is_valid_lang_tag(&params.target_lang)
+            || params
+                .source_lang
+                .as_deref()
+                .is_some_and(|l| !is_valid_lang_tag(l))
+        {
+            return Err(reject(
+                ErrorCode::InvalidArgument,
+                "subtitle_translate_invalid_lang",
+            ));
+        }
+
+        let max_payload_bytes = spec
+            .max_payload_bytes
+            .map(|n| n as usize)
+            .unwrap_or(SUBTITLE_TRANSFER_MAX_BYTES)
+            .min(SUBTITLE_TRANSFER_MAX_BYTES);
+        validate_subtitle_text(
+            params.format,
+            params.source_text.as_bytes(),
+            max_payload_bytes,
+        )
+        .map_err(|code| reject(code, "subtitle_source_validation_failed"))?;
+
+        let approved_destination = match spec.mode {
+            SubtitleTransferMode::LocalOnly => {
+                if !spec.endpoints.is_empty() || params.approved_destination.is_some() {
+                    return Err(reject(
+                        ErrorCode::Denied,
+                        "subtitle_local_only_destination_forbidden",
+                    ));
+                }
+                None
+            }
+            SubtitleTransferMode::HostMediated => {
+                let Some(dest) = params.approved_destination.as_deref() else {
+                    return Err(reject(
+                        ErrorCode::Denied,
+                        "subtitle_host_mediated_destination_required",
+                    ));
+                };
+                let normalized_dest = normalize_transfer_url(dest, allow_loopback)
+                    .map_err(|code| reject(code, "subtitle_destination_invalid"))?;
+                let declared_match = spec.endpoints.iter().any(|ep| {
+                    normalize_transfer_url(ep, allow_loopback)
+                        .is_ok_and(|cand| cand == normalized_dest)
+                });
+                if !declared_match {
+                    return Err(reject(
+                        ErrorCode::Denied,
+                        "subtitle_destination_not_declared",
+                    ));
+                }
+                Some(normalized_dest.to_string())
+            }
+        };
+
+        let grant_id = Id(next_id()?);
+        let request_id = Id(next_id()?);
+        let (source_blob_id, transfer_ref, attachment) = match spec.mode {
+            SubtitleTransferMode::LocalOnly => {
+                let blob_id = Id(next_id()?);
+                let blob = Arc::new(Blob::new(
+                    ledger,
+                    &installation_id,
+                    params.source_text.as_bytes().to_vec(),
+                )?);
+                (blob_id, None, Some((blob_id, blob)))
+            }
+            SubtitleTransferMode::HostMediated => {
+                // Plaintext NEVER enters Wasm memory; pass an opaque transfer reference.
+                let opaque_ref = Id(next_id()?);
+                (opaque_ref, Some(opaque_ref), None)
+            }
+        };
+
+        let now = Instant::now();
+        let grant = SubtitleTransferGrant {
+            grant_id,
+            request_id,
+            transfer_ref,
+            session_id: params.session_id,
+            media_generation: params.generation.media,
+            track_id: params.track_id,
+            track_revision: params.track_revision,
+            installation_id,
+            content_digest,
+            workbench_instance_id: params.workbench_instance_id,
+            mode: spec.mode,
+            approved_destination,
+            expires_at: now + SUBTITLE_GRANT_TTL,
+            transfer_executed: false,
+            completed: false,
+            revoked: false,
+        };
+
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            sweep_expired(&mut inner.grants, now);
+            if inner.grants.len() >= MAX_ACTIVE_SUBTITLE_GRANTS {
+                return Err(reject(
+                    ErrorCode::QuotaExceeded,
+                    "subtitle_transfer_active_grant_limit",
+                ));
+            }
+            inner.grants.insert(
+                request_id,
+                GrantEntry {
+                    grant: grant.clone(),
+                    media_id: params.media_id,
+                    max_payload_bytes,
+                    source_text: Arc::from(params.source_text),
+                    cancel: HttpCancel::default(),
+                },
+            );
+        }
+
+        let event = HostEvent::SubtitleTranslateRequest {
+            request_id,
+            media: params.media_id,
+            generation: params.generation,
+            track_id: params.track_id,
+            source_lang: params.source_lang,
+            target_lang: params.target_lang,
+            format: params.format,
+            source_blob: source_blob_id,
+        };
+        Ok(IssuedSubtitleTranslation {
+            grant,
+            event,
+            attachment,
+        })
+    }
+
+    /// Validates a `HostCommand::ExecuteScopedSubtitleTransfer`, marks the grant
+    /// atomically consumed for transfer (single-use), substitutes `{{subtitle}}`
+    /// in host memory, and returns a pinned HTTP transfer plan.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_scoped_transfer(
+        &self,
+        plugin_id: &str,
+        request_id: Id,
+        transfer_id: Id,
+        endpoint: &str,
+        content_type: Option<&str>,
+        headers: &[(String, String)],
+        payload_template: &[u8],
+        ctx: &SubtitleBindingContext,
+        diagnostics: Option<&DiagnosticsStore>,
+    ) -> Result<PreparedSubtitleTransfer, ErrorCode> {
+        let reject = |code: ErrorCode, reason: &'static str| -> ErrorCode {
+            record_transfer_diag(diagnostics, plugin_id, code, reason);
+            code
+        };
+
+        if payload_template.len() > SUBTITLE_TEMPLATE_MAX_BYTES {
+            return Err(reject(
+                ErrorCode::QuotaExceeded,
+                "subtitle_transfer_template_too_large",
+            ));
+        }
+        let template_str = std::str::from_utf8(payload_template).map_err(|_| {
+            reject(
+                ErrorCode::InvalidArgument,
+                "subtitle_transfer_template_utf8",
+            )
+        })?;
+        validate_headers(headers)
+            .map_err(|code| reject(code, "subtitle_transfer_invalid_headers"))?;
+
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let allow_loopback = {
+            #[cfg(test)]
+            {
+                inner.allow_loopback_http
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
+        let Some(entry) = inner.grants.get_mut(&request_id) else {
+            return Err(reject(
+                ErrorCode::Denied,
+                "subtitle_transfer_unknown_request",
+            ));
+        };
+        verify_live_binding(&entry.grant, ctx, now)
+            .map_err(|(code, reason)| reject(code, reason))?;
+
+        if entry.grant.mode != SubtitleTransferMode::HostMediated {
+            return Err(reject(
+                ErrorCode::Denied,
+                "subtitle_transfer_mode_not_host_mediated",
+            ));
+        }
+        if entry.grant.transfer_ref != Some(transfer_id) {
+            return Err(reject(ErrorCode::Denied, "subtitle_transfer_ref_mismatch"));
+        }
+        if entry.grant.transfer_executed {
+            return Err(reject(ErrorCode::Denied, "subtitle_transfer_replay_denied"));
+        }
+        let Some(approved_raw) = entry.grant.approved_destination.as_deref() else {
+            return Err(reject(
+                ErrorCode::Denied,
+                "subtitle_transfer_missing_destination",
+            ));
+        };
+        let pinned_url = resolve_pinned_endpoint(approved_raw, endpoint, allow_loopback)
+            .map_err(|code| reject(code, "subtitle_transfer_destination_mismatch"))?;
+
+        let body = render_transfer_body(
+            template_str,
+            &entry.source_text,
+            content_type,
+            entry.max_payload_bytes,
+        )
+        .map_err(|code| reject(code, "subtitle_transfer_body_limit"))?;
+
+        let mut merged_headers = headers.to_vec();
+        if let Some(ct) = content_type
+            && !merged_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        {
+            merged_headers.push(("Content-Type".to_owned(), ct.trim().to_owned()));
+        }
+        validate_headers(&merged_headers)
+            .map_err(|code| reject(code, "subtitle_transfer_invalid_headers"))?;
+
+        // Single-use lock-in before releasing mutex and starting network I/O.
+        entry.grant.transfer_executed = true;
+        let cancel = entry.cancel.child().map_err(|_| ErrorCode::Cancelled)?;
+        Ok(PreparedSubtitleTransfer {
+            request_id,
+            transfer_id,
+            url: pinned_url,
+            headers: merged_headers,
+            body,
+            cancel,
+            allow_loopback_http: allow_loopback,
+        })
+    }
+
+    /// Re-verifies every binding on `HostCommand::SubmitTranslatedSubtitle` and
+    /// atomically marks the grant completed (single-use).
+    /// Ordinary seek does NOT invalidate; media change, track revision bump,
+    /// revocation, workbench closure, digest change, or replay all return `Err`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_and_consume_submission(
+        &self,
+        plugin_id: &str,
+        request_id: Id,
+        media: Id,
+        generation: Generation,
+        format: SubtitleFormat,
+        subtitle_bytes: &[u8],
+        ctx: &SubtitleBindingContext,
+        diagnostics: Option<&DiagnosticsStore>,
+    ) -> Result<SubtitleTransferGrant, ErrorCode> {
+        let reject = |code: ErrorCode, reason: &'static str| -> ErrorCode {
+            record_transfer_diag(diagnostics, plugin_id, code, reason);
+            code
+        };
+
+        validate_subtitle_text(format, subtitle_bytes, SUBTITLE_TRANSFER_MAX_BYTES)
+            .map_err(|code| reject(code, "subtitle_translated_payload_invalid"))?;
+
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = inner.grants.get_mut(&request_id) else {
+            return Err(reject(ErrorCode::Denied, "subtitle_submit_unknown_request"));
+        };
+        if entry.media_id != media || ctx.media_id != media {
+            return Err(reject(ErrorCode::Denied, "subtitle_submit_media_mismatch"));
+        }
+        if generation.media != entry.grant.media_generation {
+            return Err(reject(
+                ErrorCode::Denied,
+                "subtitle_submit_generation_mismatch",
+            ));
+        }
+        verify_live_binding(&entry.grant, ctx, now)
+            .map_err(|(code, reason)| reject(code, reason))?;
+
+        entry.grant.completed = true;
+        Ok(entry.grant.clone())
+    }
+
+    pub(crate) fn get_grant(&self, request_id: Id) -> Option<SubtitleTransferGrant> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .grants
+            .get(&request_id)
+            .map(|e| e.grant.clone())
+    }
+
+    pub(crate) fn revoke_grant(&self, grant_id: Id) -> bool {
+        let cancel = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut found = None;
+            for entry in inner.grants.values_mut() {
+                if entry.grant.grant_id == grant_id {
+                    entry.grant.revoked = true;
+                    found = Some(entry.cancel.clone());
+                    break;
+                }
+            }
+            found
+        };
+        if let Some(c) = cancel {
+            c.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn revoke_request(&self, request_id: Id) -> bool {
+        let cancel = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = inner.grants.get_mut(&request_id) {
+                entry.grant.revoked = true;
+                Some(entry.cancel.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(c) = cancel {
+            c.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn revoke_installation(&self, installation_id: &str) {
+        let cancels: Vec<HttpCancel> = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for entry in inner.grants.values_mut() {
+                if entry.grant.installation_id == installation_id && !entry.grant.revoked {
+                    entry.grant.revoked = true;
+                    out.push(entry.cancel.clone());
+                }
+            }
+            out
+        };
+        for cancel in cancels {
+            cancel.cancel();
+        }
+    }
+
+    pub(crate) fn revoke_workbench(&self, workbench_instance_id: Id) {
+        let cancels: Vec<HttpCancel> = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for entry in inner.grants.values_mut() {
+                if entry.grant.workbench_instance_id == Some(workbench_instance_id)
+                    && !entry.grant.revoked
+                {
+                    entry.grant.revoked = true;
+                    out.push(entry.cancel.clone());
+                }
+            }
+            out
+        };
+        for cancel in cancels {
+            cancel.cancel();
+        }
+    }
+
+    pub(crate) fn on_media_changed(&self, session_id: Id, new_media_generation: Id) {
+        let cancels: Vec<HttpCancel> = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for entry in inner.grants.values_mut() {
+                if entry.grant.session_id == session_id
+                    && entry.grant.media_generation != new_media_generation
+                    && !entry.grant.revoked
+                {
+                    entry.grant.revoked = true;
+                    out.push(entry.cancel.clone());
+                }
+            }
+            out
+        };
+        for cancel in cancels {
+            cancel.cancel();
+        }
+    }
+
+    pub(crate) fn on_track_revision_changed(
+        &self,
+        session_id: Id,
+        track_id: i64,
+        new_revision: u64,
+    ) {
+        let cancels: Vec<HttpCancel> = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for entry in inner.grants.values_mut() {
+                if entry.grant.session_id == session_id
+                    && entry.grant.track_id == track_id
+                    && entry.grant.track_revision != new_revision
+                    && !entry.grant.revoked
+                {
+                    entry.grant.revoked = true;
+                    out.push(entry.cancel.clone());
+                }
+            }
+            out
+        };
+        for cancel in cancels {
+            cancel.cancel();
+        }
+    }
+
+    pub(crate) fn active_grant_count_for(&self, installation_id: &str) -> usize {
+        let now = Instant::now();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .grants
+            .values()
+            .filter(|e| {
+                e.grant.installation_id == installation_id
+                    && !e.grant.revoked
+                    && !e.grant.completed
+                    && now <= e.grant.expires_at
+            })
+            .count()
+    }
+
+    fn allow_loopback_http(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .allow_loopback_http
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+}
+
+/// Executes ONE strictly pinned, non-redirecting bounded HTTP POST request on
+/// an `IoPool` worker. Never logs request/response body contents.
+pub(crate) fn execute_scoped_transfer_http(
+    plan: PreparedSubtitleTransfer,
+) -> ExecutedSubtitleTransfer {
+    match run_pinned_post(&plan) {
+        Ok((status, body)) => ExecutedSubtitleTransfer {
+            request_id: plan.request_id,
+            transfer_id: plan.transfer_id,
+            status: Some(status),
+            response_body: Some(body),
+            error_code: None,
+        },
+        Err(code) => ExecutedSubtitleTransfer {
+            request_id: plan.request_id,
+            transfer_id: plan.transfer_id,
+            status: None,
+            response_body: None,
+            error_code: Some(code),
+        },
+    }
+}
+
+fn run_pinned_post(plan: &PreparedSubtitleTransfer) -> Result<(u16, Vec<u8>), ErrorCode> {
+    if plan.cancel.is_cancelled() {
+        return Err(ErrorCode::Cancelled);
+    }
+    let deadline = Instant::now() + SUBTITLE_HTTP_TIMEOUT;
+    let mut connect_url = plan.url.clone();
+    let scope = if cfg!(test) && plan.allow_loopback_http && is_loopback_url(&plan.url) {
+        if connect_url.scheme() == "https" {
+            let _ = connect_url.set_scheme("http");
+        }
+        NetworkScope::new(connect_url.clone())
+    } else {
+        if connect_url.scheme() != "https" {
+            return Err(ErrorCode::Denied);
+        }
+        NetworkScope::new(connect_url.clone())
+    };
+    let (mut transport, _registration, proxy_mode) =
+        connect_http_transport(&connect_url, &scope, &plan.cancel, Some(deadline)).map_err(
+            |err| {
+                if plan.cancel.is_cancelled() {
+                    ErrorCode::Cancelled
+                } else if err.to_string().contains("timeout") {
+                    ErrorCode::Timeout
+                } else {
+                    ErrorCode::IoError
+                }
+            },
+        )?;
+    let target = http_request_target(&connect_url, &proxy_mode);
+    let host = connect_url.host_str().ok_or(ErrorCode::InvalidArgument)?;
+    let mut wire = String::with_capacity(256 + target.len());
+    let _ = write!(wire, "POST {target} HTTP/1.1\r\nHost: {host}");
+    match (connect_url.scheme(), connect_url.port()) {
+        ("http", Some(80)) | ("https", Some(443)) | (_, None) => wire.push_str("\r\n"),
+        (_, Some(p)) => {
+            let _ = write!(wire, ":{p}\r\n");
+        }
+    }
+    if let HttpProxyMode::ForwardProxy { proxy_auth } = &proxy_mode {
+        wire.push_str("Proxy-Connection: close\r\n");
+        if let Some(auth) = proxy_auth {
+            let _ = write!(wire, "Proxy-Authorization: {auth}\r\n");
+        }
+    }
+    wire.push_str(concat!(
+        "User-Agent: Iris/",
+        env!("CARGO_PKG_VERSION"),
+        "\r\nAccept-Encoding: identity\r\n"
+    ));
+    for (name, value) in &plan.headers {
+        if !name.eq_ignore_ascii_case("host")
+            && !name.eq_ignore_ascii_case("connection")
+            && !name.eq_ignore_ascii_case("content-length")
+            && !name.eq_ignore_ascii_case("accept-encoding")
+            && !name.eq_ignore_ascii_case("transfer-encoding")
+        {
+            let _ = write!(wire, "{name}: {value}\r\n");
+        }
+    }
+    let _ = write!(
+        wire,
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        plan.body.len()
+    );
+    transport
+        .write_all(wire.as_bytes())
+        .and_then(|()| transport.write_all(&plan.body))
+        .and_then(|()| transport.flush())
+        .map_err(|_| {
+            if plan.cancel.is_cancelled() {
+                ErrorCode::Cancelled
+            } else {
+                ErrorCode::IoError
+            }
+        })?;
+
+    // Read response head + bounded body (NO redirect following — 3xx is returned raw/rejected).
+    let mut raw = Vec::with_capacity(4096);
+    let mut buf = [0u8; 4096];
+    let header_end = loop {
+        if plan.cancel.is_cancelled() {
+            return Err(ErrorCode::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(ErrorCode::Timeout);
+        }
+        let n = transport.read(&mut buf).map_err(|_| ErrorCode::IoError)?;
+        if n == 0 {
+            return Err(ErrorCode::IoError);
+        }
+        if raw.len().saturating_add(n) > SUBTITLE_RESPONSE_HEADER_LIMIT {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        raw.extend_from_slice(&buf[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let mut header_slots = [httparse::EMPTY_HEADER; 64];
+    let mut parsed = httparse::Response::new(&mut header_slots);
+    if !parsed
+        .parse(&raw[..header_end])
+        .map_err(|_| ErrorCode::IoError)?
+        .is_complete()
+    {
+        return Err(ErrorCode::IoError);
+    }
+    let status = parsed.code.ok_or(ErrorCode::IoError)?;
+    let mut content_length: Option<u64> = None;
+    let mut chunked = false;
+    for h in parsed.headers {
+        if h.name.eq_ignore_ascii_case("content-length") {
+            let val = std::str::from_utf8(h.value).map_err(|_| ErrorCode::IoError)?;
+            content_length = Some(val.trim().parse::<u64>().map_err(|_| ErrorCode::IoError)?);
+        } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
+            let val = std::str::from_utf8(h.value).map_err(|_| ErrorCode::IoError)?;
+            if val.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
+            }
+        }
+    }
+    let prefix = raw.split_off(header_end);
+    let reader = std::io::Cursor::new(prefix).chain(transport);
+    let mut body_stream = if chunked {
+        HttpBody::Chunked(Box::new(iris_base::net::http_client::ChunkedReader::new(
+            reader,
+        )))
+    } else if let Some(len) = content_length {
+        if len > SUBTITLE_TRANSFER_MAX_BYTES as u64 {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        HttpBody::Fixed(reader, len)
+    } else {
+        HttpBody::CloseDelimited(reader)
+    };
+    let mut body = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if plan.cancel.is_cancelled() {
+            return Err(ErrorCode::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(ErrorCode::Timeout);
+        }
+        let n = body_stream
+            .read(&mut chunk)
+            .map_err(|_| ErrorCode::IoError)?;
+        if n == 0 {
+            break;
+        }
+        if body.len().saturating_add(n) > SUBTITLE_TRANSFER_MAX_BYTES {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    Ok((status, body))
+}
+
+fn verify_live_binding(
+    grant: &SubtitleTransferGrant,
+    ctx: &SubtitleBindingContext,
+    now: Instant,
+) -> Result<(), (ErrorCode, &'static str)> {
+    if grant.revoked {
+        return Err((ErrorCode::Denied, "subtitle_grant_revoked"));
+    }
+    if grant.completed {
+        return Err((ErrorCode::Denied, "subtitle_grant_already_completed"));
+    }
+    if now > grant.expires_at {
+        return Err((ErrorCode::Timeout, "subtitle_grant_expired"));
+    }
+    if grant.installation_id != ctx.installation_id {
+        return Err((ErrorCode::Denied, "subtitle_grant_installation_mismatch"));
+    }
+    if grant.content_digest != ctx.content_digest {
+        return Err((ErrorCode::Denied, "subtitle_grant_digest_mismatch"));
+    }
+    if grant.session_id != ctx.session_id {
+        return Err((ErrorCode::Denied, "subtitle_grant_session_mismatch"));
+    }
+    if grant.media_generation != ctx.media_generation {
+        return Err((
+            ErrorCode::Denied,
+            "subtitle_grant_media_generation_mismatch",
+        ));
+    }
+    if grant.track_id != ctx.track_id || grant.track_revision != ctx.track_revision {
+        return Err((ErrorCode::Denied, "subtitle_grant_track_revision_mismatch"));
+    }
+    if grant.workbench_instance_id.is_some() && !ctx.workbench_alive {
+        return Err((ErrorCode::Denied, "subtitle_grant_workbench_closed"));
+    }
+    Ok(())
+}
+
+/// Validates a readable text subtitle payload (`WebVtt` or `SubRip`) and size.
+pub(crate) fn validate_subtitle_text(
+    format: SubtitleFormat,
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<(), ErrorCode> {
+    if bytes.is_empty() {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    if bytes.len() > max_bytes.min(SUBTITLE_TRANSFER_MAX_BYTES) {
+        return Err(ErrorCode::QuotaExceeded);
+    }
+    if bytes.contains(&0) {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| ErrorCode::InvalidArgument)?;
+    let trimmed = text.trim_start_matches('\u{FEFF}').trim();
+    if trimmed.is_empty() {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    match format {
+        SubtitleFormat::WebVtt => {
+            if !trimmed.starts_with("WEBVTT") {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            Ok(())
+        }
+        SubtitleFormat::SubRip => {
+            if !trimmed.contains("-->") {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            Ok(())
+        }
+        SubtitleFormat::Ass => Err(ErrorCode::Unsupported),
+    }
+}
+
+fn has_raw_network_capability(grants: &BTreeSet<Capability>) -> bool {
+    grants.contains(&Capability::NetHttp)
+        || grants.contains(&Capability::NetWs)
+        || grants.contains(&Capability::NetTcp)
+}
+
+fn is_valid_lang_tag(lang: &str) -> bool {
+    !lang.is_empty()
+        && lang.len() <= 48
+        && lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn is_loopback_url(url: &Url) -> bool {
+    matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
+}
+
+fn normalize_transfer_url(raw: &str, allow_loopback_http: bool) -> Result<Url, ErrorCode> {
+    if raw.is_empty()
+        || raw.len() > 2048
+        || raw
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'@' | b'\\' | b'#' | b'*'))
+    {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    let url = Url::parse(raw).map_err(|_| ErrorCode::InvalidArgument)?;
+    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+        return Err(ErrorCode::Denied);
+    }
+    let scheme_ok = url.scheme() == "https"
+        || (allow_loopback_http && url.scheme() == "http" && is_loopback_url(&url));
+    if !scheme_ok || url.host_str().is_none() {
+        return Err(ErrorCode::Denied);
+    }
+    Ok(url)
+}
+
+/// Strictly pins `requested_endpoint` to `approved_destination`'s exact
+/// `(scheme, host, port)` and approved path prefix. Structurally impossible to
+/// target any host other than `approved_destination`.
+fn resolve_pinned_endpoint(
+    approved_destination: &str,
+    requested_endpoint: &str,
+    allow_loopback_http: bool,
+) -> Result<Url, ErrorCode> {
+    let approved = normalize_transfer_url(approved_destination, allow_loopback_http)?;
+    if requested_endpoint.is_empty()
+        || requested_endpoint.len() > 2048
+        || requested_endpoint
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'@' | b'\\' | b'#'))
+    {
+        return Err(ErrorCode::Denied);
+    }
+
+    let (path, query) = if requested_endpoint.starts_with('/') {
+        if requested_endpoint.starts_with("//") {
+            return Err(ErrorCode::Denied);
+        }
+        let joined = approved
+            .join(requested_endpoint)
+            .map_err(|_| ErrorCode::Denied)?;
+        if joined.scheme() != approved.scheme()
+            || joined.host_str() != approved.host_str()
+            || joined.port_or_known_default() != approved.port_or_known_default()
+        {
+            return Err(ErrorCode::Denied);
+        }
+        (joined.path().to_owned(), joined.query().map(str::to_owned))
+    } else {
+        let requested = normalize_transfer_url(requested_endpoint, allow_loopback_http)?;
+        if requested.scheme() != approved.scheme()
+            || requested.host_str() != approved.host_str()
+            || requested.port_or_known_default() != approved.port_or_known_default()
+        {
+            return Err(ErrorCode::Denied);
+        }
+        (
+            requested.path().to_owned(),
+            requested.query().map(str::to_owned),
+        )
+    };
+
+    // Require path to stay within the approved destination path boundary.
+    let approved_path = approved.path();
+    let path_allowed = approved_path == "/"
+        || path == approved_path
+        || path
+            .strip_prefix(approved_path.trim_end_matches('/'))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    if !path_allowed {
+        return Err(ErrorCode::Denied);
+    }
+
+    // Reconstruct strictly from `approved` origin + validated path/query.
+    let mut final_url = approved.clone();
+    final_url.set_path(&path);
+    final_url.set_query(query.as_deref());
+    final_url.set_fragment(None);
+    Ok(final_url)
+}
+
+fn render_transfer_body(
+    template: &str,
+    source_text: &str,
+    content_type: Option<&str>,
+    max_payload_bytes: usize,
+) -> Result<Vec<u8>, ErrorCode> {
+    let max_body = max_payload_bytes.saturating_add(SUBTITLE_TEMPLATE_MAX_BYTES);
+    if template.is_empty() {
+        let bytes = source_text.as_bytes();
+        if bytes.len() > max_body {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        return Ok(bytes.to_vec());
+    }
+    let is_json = content_type.is_some_and(|ct| {
+        let lower = ct.to_ascii_lowercase();
+        lower.contains("application/json") || lower.contains("+json")
+    });
+    let replacement = if is_json {
+        let quoted = serde_json::to_string(source_text).map_err(|_| ErrorCode::Internal)?;
+        quoted[1..quoted.len() - 1].to_owned()
+    } else {
+        source_text.to_owned()
+    };
+    const PLACEHOLDER: &str = "{{subtitle}}";
+    let mut out = String::with_capacity(template.len().min(max_body));
+    let mut rest = template;
+    while let Some(idx) = rest.find(PLACEHOLDER) {
+        let prefix = &rest[..idx];
+        if out
+            .len()
+            .saturating_add(prefix.len())
+            .saturating_add(replacement.len())
+            > max_body
+        {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        out.push_str(prefix);
+        out.push_str(&replacement);
+        rest = &rest[idx + PLACEHOLDER.len()..];
+    }
+    if out.len().saturating_add(rest.len()) > max_body {
+        return Err(ErrorCode::QuotaExceeded);
+    }
+    out.push_str(rest);
+    Ok(out.into_bytes())
+}
+
+fn sweep_expired(grants: &mut BTreeMap<Id, GrantEntry>, now: Instant) {
+    grants.retain(|_, entry| {
+        !entry.grant.completed && !entry.grant.revoked && now <= entry.grant.expires_at
+    });
+}
+
+fn record_transfer_diag(
+    diagnostics: Option<&DiagnosticsStore>,
+    plugin_id: &str,
+    code: ErrorCode,
+    reason_code: &'static str,
+) {
+    // Strictly logs ONLY codes and static reason tags — NEVER subtitle plaintext!
+    if let Some(store) = diagnostics {
+        store.record_error(
+            plugin_id,
+            DiagnosticSource::HostError,
+            code,
+            &format!("subtitle_transfer rejected ({reason_code})"),
+        );
+    }
+}
