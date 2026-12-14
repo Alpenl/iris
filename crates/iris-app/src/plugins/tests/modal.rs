@@ -11,6 +11,7 @@ fn submit(rig: &mut AppRig, action: Option<&str>, value: &str) -> bool {
                 store: &mut rig.store,
                 settings: &rig.settings,
                 active_source: &mut rig.active_source,
+                ownership: None,
             },
             action.map(str::to_owned),
             |_, _| BTreeMap::from([("host".into(), value.into())]),
@@ -43,8 +44,20 @@ fn repeated_modal_reply_releases_submission_but_another_plugin_does_not() {
         None,
         &wat,
     );
-    let mut rig = AppRig::new("modal-receipts", vec![(pid.into(), "open_mdl".into())]);
-    rig.install_zip(pid, &package);
+    let mut rig = AppRig::new("modal-receipts");
+    rig.install_zip_dormant(pid, &package);
+    let _ = rig.ctrl.invoke_command(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        pid,
+        "open_mdl",
+        Instant::now(),
+    );
     wait_until("active modal", || {
         rig.poll(Instant::now());
         rig.ctrl.active_modal().is_some()

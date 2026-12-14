@@ -1,6 +1,7 @@
 //! Single authoritative playback domain state (`PlaybackOrchestrator` / `PlaybackController`),
 //! generation-bound `PendingSubtitles`, GPU reset recovery predicate, and sleep/NowPlaying targets.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -8,11 +9,14 @@ use anyhow::{Result, anyhow};
 use futures::channel::mpsc::UnboundedReceiver;
 use iris_core::library::{self, Kind};
 use iris_core::locale::UiLocale;
-use iris_core::player::{AudioDevice, MediaStats, PlaybackState, Session, SessionUpdate};
+use iris_core::ownership::{AutomationOwner, ControlledStateKey, SessionOwnership};
+use iris_core::player::{
+    AudioDevice, MediaStats, PlaybackState, Session, SessionUpdate, TrackKind,
+};
 
 use super::ports::{NowPlayingSnapshot, SessionPort};
 use super::shutdown::VideoAttachSlot;
-use super::view::PlaybackView;
+use super::view::{PlaybackView, ReadableSubtitleTrack};
 
 pub const STATS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 pub const NOW_PLAYING_MIN_INTERVAL: Duration = Duration::from_secs(2);
@@ -159,6 +163,10 @@ pub struct PlaybackOrchestrator<S = Session> {
     /// Armed by forward `frame_step` so stepping onto the final frame never auto-advances.
     pub(super) frame_step_pending: bool,
     pub(super) folder_playback: Option<super::folder_skip::FolderPlayback>,
+    pub(super) privacy_mode: bool,
+    pub(super) subtitle_track_revisions: BTreeMap<i64, u64>,
+    pub(super) subtitle_revision_seq: u64,
+    pub(super) ownership: SessionOwnership,
 }
 
 impl PlaybackOrchestrator<Session> {
@@ -218,7 +226,69 @@ impl<S> PlaybackOrchestrator<S> {
             scrub_seek_pending: false,
             frame_step_pending: false,
             folder_playback: None,
+            privacy_mode: false,
+            subtitle_track_revisions: BTreeMap::new(),
+            subtitle_revision_seq: 1,
+            ownership: SessionOwnership::new(),
         }
+    }
+
+    pub fn set_privacy_mode(&mut self, enabled: bool) {
+        self.privacy_mode = enabled;
+    }
+
+    pub const fn privacy_mode(&self) -> bool {
+        self.privacy_mode
+    }
+
+    pub fn ownership(&self) -> &SessionOwnership {
+        &self.ownership
+    }
+
+    pub fn ownership_mut(&mut self) -> &mut SessionOwnership {
+        &mut self.ownership
+    }
+
+    pub fn is_speed_owned_by_automation(&self) -> bool {
+        self.ownership.is_speed_owned_by_automation()
+    }
+
+    pub fn record_user_ownership(&mut self, key: ControlledStateKey) {
+        self.ownership.record_user_change(key);
+    }
+
+    pub fn record_preset_ownership(&mut self, key: ControlledStateKey) {
+        self.ownership.record_preset_change(key);
+    }
+
+    pub fn resolve_automation_conflict(
+        &mut self,
+        key: ControlledStateKey,
+        chosen_owner: AutomationOwner,
+    ) {
+        self.ownership.resolve_conflict(key, chosen_owner);
+    }
+
+    pub fn release_automation_owner(&mut self, plugin_id: &str) -> Vec<ControlledStateKey> {
+        self.ownership.release_owner(plugin_id)
+    }
+
+    pub fn subtitle_track_revision(&self, track_id: i64) -> u64 {
+        self.subtitle_track_revisions
+            .get(&track_id)
+            .copied()
+            .unwrap_or(1)
+    }
+
+    pub fn bump_subtitle_track_revision(&mut self, track_id: i64) -> u64 {
+        self.subtitle_revision_seq = self.subtitle_revision_seq.saturating_add(1).max(2);
+        let next = self.subtitle_revision_seq;
+        self.subtitle_track_revisions.insert(track_id, next);
+        next
+    }
+
+    pub(crate) fn session_and_ownership_mut(&mut self) -> (&mut S, &mut SessionOwnership) {
+        (&mut self.session, &mut self.ownership)
     }
 
     pub fn set_locale(&mut self, locale: UiLocale) {
@@ -285,7 +355,42 @@ impl<S> PlaybackOrchestrator<S> {
 impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// Read-only, non-blocking view of the session for renderers.
     pub fn view(&self) -> PlaybackView<'_, S> {
-        PlaybackView::new(&self.session, self.locale)
+        self.view_with_privacy(self.privacy_mode)
+    }
+
+    /// Read-only, non-blocking view of the session with explicit privacy redaction override.
+    pub fn view_with_privacy(&self, privacy_mode: bool) -> PlaybackView<'_, S> {
+        PlaybackView::new(
+            &self.session,
+            self.locale,
+            privacy_mode,
+            &self.subtitle_track_revisions,
+        )
+    }
+
+    /// Lists all text-based subtitle tracks along with their current per-track `content_revision`.
+    pub fn readable_subtitle_tracks(&self) -> Vec<ReadableSubtitleTrack> {
+        self.view().readable_subtitle_tracks()
+    }
+
+    /// Bumps `content_revision` for every subtitle track currently present in the session
+    /// (called on media open and subtitle track updates) and returns `(track_id, revision)` pairs.
+    pub fn bump_all_subtitle_track_revisions(&mut self, clear_prior: bool) -> Vec<(i64, u64)> {
+        if clear_prior {
+            self.subtitle_track_revisions.clear();
+        }
+        let ids: Vec<i64> = self
+            .session
+            .tracks_of(TrackKind::Sub)
+            .into_iter()
+            .map(|tr| tr.id)
+            .collect();
+        let mut updated = Vec::with_capacity(ids.len());
+        for id in ids {
+            let rev = self.bump_subtitle_track_revision(id);
+            updated.push((id, rev));
+        }
+        updated
     }
 
     /// Only repeated local photo turns contend with an earlier still decode.

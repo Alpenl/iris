@@ -2,10 +2,12 @@
 //!
 //! Leaf module: depends only on `iris-core`, `iris-api`, and `std` (zero GPUI deps, zero cycles).
 
-use iris_api::v2::ErrorCode;
+use iris_api::v2::{Capability, ErrorCode};
 pub use iris_core::locale::{AppLocale, UiLocale};
+use iris_core::ownership::{AutomationOwner, ControlledStateKey};
 use iris_core::player::{AspectMode, PlayerActionError, Track};
 use iris_core::settings::{AudioChannelsMode, AudioEqPreset, DeinterlaceMode, VideoEqProfile};
+use iris_plugin_host::PluginStatus;
 
 /// Fallback display title when a plugin item has no title.
 pub const fn default_plugin_media_title(locale: UiLocale) -> &'static str {
@@ -228,6 +230,79 @@ pub const fn audio_kind_label(locale: UiLocale) -> &'static str {
     locale.pick("音频", "Audio")
 }
 
+/// Exhaustive localized label for a plugin [`Capability`].
+pub const fn capability_label(locale: UiLocale, cap: Capability) -> &'static str {
+    match cap {
+        Capability::ReadState => locale.pick("读取播放状态", "Read playback state"),
+        Capability::ControlPlayback => locale.pick("控制播放状态", "Control playback"),
+        Capability::MediaSource => locale.pick("提供媒体源", "Provide media sources"),
+        Capability::UrlResolver => locale.pick("解析媒体链接", "Resolve media URLs"),
+        Capability::MediaEnhance => locale.pick("增强字幕与音轨", "Enhance subtitles & tracks"),
+        Capability::Annotations => locale.pick("读写个人标记", "Read & edit annotations"),
+        Capability::Secrets => locale.pick("访问凭据保险库", "Access credential vault"),
+        Capability::Notifications => locale.pick("显示通知提示", "Show notifications"),
+        Capability::UiSidebar => locale.pick("扩展侧栏面板", "Sidebar panel"),
+        Capability::UiStatus => locale.pick("扩展状态徽章", "Status badges"),
+        Capability::UiOverlay => locale.pick("叠加画面图层", "Viewport overlay"),
+        Capability::UiToolbar => locale.pick("扩展控制栏按钮", "Toolbar buttons"),
+        Capability::UiModal => locale.pick("显示插件弹窗", "Modal dialogs"),
+        Capability::UiTheme => locale.pick("提供界面主题", "UI theme"),
+        Capability::NetHttp => locale.pick("访问 HTTP(S) 网络", "HTTP(S) network access"),
+        Capability::NetWs => locale.pick("访问 WebSocket", "WebSocket network access"),
+        Capability::NetTcp => locale.pick("访问 TCP 网络", "TCP network access"),
+        Capability::ReadChapters => locale.pick("读取章节标记", "Read chapter markers"),
+        Capability::SubtitleTranslate => {
+            locale.pick("宿主中介字幕翻译", "Host-mediated subtitle translation")
+        }
+    }
+}
+
+/// Exhaustive localized label for a plugin [`PluginStatus`].
+pub const fn plugin_status_label(locale: UiLocale, status: PluginStatus) -> &'static str {
+    match status {
+        PluginStatus::Dormant => locale.pick("待机（按需启动）", "Dormant (on demand)"),
+        PluginStatus::Loading => locale.pick("加载中", "Loading"),
+        PluginStatus::Ready => locale.pick("运行中", "Ready"),
+        PluginStatus::Disabled => locale.pick("已停用", "Disabled"),
+        PluginStatus::Stopping => locale.pick("正在停止", "Stopping"),
+        PluginStatus::FaultSuspended => {
+            locale.pick("异常挂起（需手动重试）", "Fault-suspended (retry required)")
+        }
+        PluginStatus::Failed(_) => locale.pick("加载失败", "Failed"),
+    }
+}
+
+/// Localized label for a controlled playback state key in ownership arbitration notices.
+pub const fn controlled_state_key_label(locale: UiLocale, key: ControlledStateKey) -> &'static str {
+    match key {
+        ControlledStateKey::PlaybackSpeed => locale.pick("播放倍速", "Playback speed"),
+        ControlledStateKey::AspectRatio => locale.pick("画面比例", "Aspect ratio"),
+        ControlledStateKey::SubtitleSelection => locale.pick("字幕选择", "Subtitle track"),
+        ControlledStateKey::Deinterlace => locale.pick("去隔行", "Deinterlace"),
+        ControlledStateKey::AudioEq => locale.pick("音频均衡", "Audio EQ"),
+    }
+}
+
+/// Localized conflict notice when two automation owners contend for the same playback state key.
+pub fn automation_conflict_notice(
+    locale: UiLocale,
+    key: ControlledStateKey,
+    active_owner: &AutomationOwner,
+    challenger: &AutomationOwner,
+) -> String {
+    let key_label = controlled_state_key_label(locale, key);
+    match locale {
+        UiLocale::ZhHans => format!(
+            "自动化冲突（{key_label}）：{} 与 {} 同时请求控制，已保持当前设置",
+            active_owner.plugin_id, challenger.plugin_id
+        ),
+        UiLocale::En => format!(
+            "Automation conflict ({key_label}): {} and {} both requested control; kept current setting",
+            active_owner.plugin_id, challenger.plugin_id
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use iris_api::v2::ErrorCode;
@@ -338,6 +413,8 @@ mod tests {
             codec: String::new(),
             selected: false,
             external: true,
+            external_path: None,
+            is_text_codec: true,
         };
         assert_eq!(track_label(UiLocale::ZhHans, &unnamed_ext), "轨道 3 [外挂]");
         assert_eq!(

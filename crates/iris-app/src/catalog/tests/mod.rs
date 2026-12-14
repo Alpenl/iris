@@ -39,7 +39,7 @@ impl CatalogRig {
         let host = PluginHost::open_in(&data_dir, CredentialVault::in_memory(), &[], false)
             .expect("open test PluginHost");
         let now = Instant::now();
-        let (plugins, _wake_rx) = PluginController::open_window(host, &[], "graphite", vec![], now);
+        let (plugins, _wake_rx) = PluginController::open_window(host, &[], "graphite", now);
         let locations = LocationStore::load_from(&data_dir.join("locations.json"));
         let store = Store::load_from_dir(&data_dir);
         let catalog = CatalogController::with_stores(
@@ -78,6 +78,7 @@ impl CatalogRig {
                     store,
                     settings,
                     active_source,
+                    ownership: None,
                 },
                 now,
             )
@@ -109,6 +110,16 @@ impl CatalogRig {
             self.plugins.review_summary().is_some()
         });
         let _ = self.plugins.approve_host_consent();
+        wait_until("plugin installed", || {
+            let _ = self.poll(Instant::now());
+            !self.plugins.has_host_consent()
+                && self.plugins.list().iter().any(|p| {
+                    p.id == id && matches!(p.status, PluginStatus::Dormant | PluginStatus::Ready)
+                })
+        });
+        if !self.plugins.is_ready(id) {
+            let _ = self.plugins.activate_plugin(id);
+        }
         wait_until("plugin ready", || {
             let ready = self.plugins.is_ready(id);
             let _ = self.poll(Instant::now());
@@ -1265,8 +1276,7 @@ fn catalog_cache_coherence_lazy_index_favorites_and_unicode_search() {
     let dir = TempDir::new("cache-coherence");
     let now = Instant::now();
     let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-    let (mut plugins, _wake) =
-        PluginController::open_window(host, &[], "graphite", Vec::new(), now);
+    let (mut plugins, _wake) = PluginController::open_window(host, &[], "graphite", now);
     let mut player = support::FakePlayer::default();
     let settings = Settings::default();
     let mut catalog = CatalogController::with_stores(

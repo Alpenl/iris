@@ -21,7 +21,7 @@ pub use crate::i18n::{
 pub use ports::{
     EofOutcome, EqChannel, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot,
     PlaybackActionOutcome, PlaybackDomainChanges, PlaybackEventReport, PlayerProgress, SessionPort,
-    SubtitleFlushOutcome,
+    SubtitleFlushOutcome, controlled_state_key_for_command,
 };
 pub use shutdown::{VideoAttachSlot, WindowShutdownCoordinator};
 pub use slideshow::{SlideshowContext, SlideshowInterval, SlideshowState, SlideshowTick};
@@ -30,7 +30,7 @@ pub use state::{
     STATS_REFRESH_INTERVAL, VOLUME_ANNOUNCE_WINDOW, compute_now_playing,
     should_prevent_display_sleep, should_recover_after_gpu_reset, split_open_paths,
 };
-pub use view::PlaybackView;
+pub use view::{PlaybackView, ReadableSubtitleTrack};
 
 #[cfg(test)]
 mod tests;

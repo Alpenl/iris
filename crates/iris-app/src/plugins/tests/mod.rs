@@ -40,7 +40,7 @@ fn late_decode_cannot_claim_media_opened_during_the_next_prepare() {
         false,
     )
     .unwrap();
-    let (plugins, _rx) = super::PluginController::open_window(host, &[], "graphite", vec![], now);
+    let (plugins, _rx) = super::PluginController::open_window(host, &[], "graphite", now);
     let catalog = CatalogController::with_stores(
         Default::default(),
         iris_core::store::Store::load_from_dir(&dir.0),
@@ -175,12 +175,21 @@ fn modal_submit_validation_failure_preserves_state_until_close_modal() {
         &wat,
     );
 
-    // Deferred command `("demo.modal", "open_mdl")` fires automatically as soon as installation completes!
-    let mut rig = AppRig::new(
-        "modal-chain",
-        vec![("demo.modal".into(), "open_mdl".into())],
+    // Invoking `open_mdl` while `demo.modal` is Dormant wakes it via ScopedPendingIntent and opens the modal!
+    let mut rig = AppRig::new("modal-chain");
+    rig.install_zip_dormant("demo.modal", &zip);
+    let _ = rig.ctrl.invoke_command(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        "demo.modal",
+        "open_mdl",
+        Instant::now(),
     );
-    rig.install_zip("demo.modal", &zip);
 
     wait_until("deferred command opens modal", || {
         let _ = rig.poll(Instant::now());
@@ -204,6 +213,7 @@ fn modal_submit_validation_failure_preserves_state_until_close_modal() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         None,
         |_, _| user_fields.clone(),
@@ -218,6 +228,7 @@ fn modal_submit_validation_failure_preserves_state_until_close_modal() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         None,
         |_, _| user_fields.clone(),
@@ -258,6 +269,7 @@ fn modal_submit_validation_failure_preserves_state_until_close_modal() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         None,
         |_, _| user_fields.clone(),
@@ -480,7 +492,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
         &wat,
     );
 
-    let mut rig = AppRig::new("stream-chain", Vec::new());
+    let mut rig = AppRig::new("stream-chain");
     rig.install_zip("demo.nas", &zip);
 
     // Install a MediaClosed observer plugin (`subscribe_events: ["media_closed"]`) to verify
@@ -575,6 +587,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         "demo.nas",
         "nas",
@@ -603,6 +616,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         "demo.nas",
         "nas",
@@ -663,6 +677,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
                 store: &mut rig.store,
                 settings: &rig.settings,
                 active_source: &mut rig.active_source,
+                ownership: None,
             },
             Some(&target_uri),
             1,
@@ -700,6 +715,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
                 store: &mut rig.store,
                 settings: &rig.settings,
                 active_source: &mut rig.active_source,
+                ownership: None,
             },
             ep2_uri.as_ref(),
             1,
@@ -726,6 +742,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
                 store: &mut rig.store,
                 settings: &rig.settings,
                 active_source: &mut rig.active_source,
+                ownership: None,
             },
             ep2_uri.as_ref(),
             1,
@@ -758,6 +775,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
                 store: &mut rig.store,
                 settings: &rig.settings,
                 active_source: &mut rig.active_source,
+                ownership: None,
             },
             Some(&target_uri),
             1,
@@ -787,6 +805,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
                 store: &mut rig.store,
                 settings: &rig.settings,
                 active_source: &mut rig.active_source,
+                ownership: None,
             },
             ep2_uri.as_ref(),
             1,
@@ -822,6 +841,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
                     store: &mut rig.store,
                     settings: &rig.settings,
                     active_source: &mut rig.active_source,
+                    ownership: None,
                 },
                 Some(&target_uri),
                 1,
@@ -841,6 +861,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
                 store: &mut rig.store,
                 settings: &rig.settings,
                 active_source: &mut rig.active_source,
+                ownership: None,
             },
             Some(&target_uri),
             1,
@@ -871,6 +892,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         Instant::now(),
     );
@@ -884,6 +906,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         "demo.nas",
         false,
@@ -922,7 +945,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
 fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets_flag() {
     use iris_core::player::{Chapter, Track, TrackKind};
 
-    let mut rig = AppRig::new("state-fast-path", Vec::new());
+    let mut rig = AppRig::new("state-fast-path");
     let now = Instant::now();
     let local_path = rig.dir.0.join("sample.mkv");
     rig.player.local_path = Some(local_path.clone());
@@ -940,6 +963,8 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
         codec: "srt".into(),
         selected: true,
         external: true,
+        external_path: None,
+        is_text_codec: true,
     }];
     rig.player.state.chapters = vec![Chapter {
         time: 0.0,
@@ -953,6 +978,7 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         now,
     );
@@ -968,6 +994,7 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         now,
     );
@@ -983,6 +1010,7 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
                 store: &mut rig.store,
                 settings: &rig.settings,
                 active_source: &mut rig.active_source,
+                ownership: None,
             },
             now,
         );
@@ -1021,6 +1049,7 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         now,
     );
@@ -1039,6 +1068,7 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         uninstall_report,
         now,

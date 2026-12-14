@@ -591,6 +591,7 @@ impl CatalogController {
                         store,
                         settings,
                         active_source,
+                        ownership: None,
                     };
                     plugins.step_playlist(ctx, current, delta, wrap, shuffle, now)
                 })
@@ -756,6 +757,7 @@ impl CatalogController {
                         store,
                         settings,
                         active_source,
+                        ownership: None,
                     };
                     plugins.resolve_entry(
                         ctx,
@@ -830,6 +832,7 @@ impl CatalogController {
                     store,
                     settings,
                     active_source,
+                    ownership: None,
                 };
                 plugins.resolve_entry(
                     ctx,

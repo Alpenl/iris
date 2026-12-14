@@ -703,7 +703,7 @@ mod tests {
         let now = Instant::now();
         let host = PluginHost::open_in(&data_dir, CredentialVault::in_memory(), &[], false)
             .expect("open test PluginHost");
-        let (plugins, _wake_rx) = PluginController::open_window(host, &[], "graphite", vec![], now);
+        let (plugins, _wake_rx) = PluginController::open_window(host, &[], "graphite", now);
         let mut catalog = CatalogController::with_stores(
             LocationStore::load_from(&data_dir.join("locations.json")),
             store,

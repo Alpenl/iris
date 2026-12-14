@@ -84,7 +84,12 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 }
                 SessionEvent::Ended(true) => saw_ended_now = true,
                 SessionEvent::Audio(_) => changes.audio_track_changed = true,
-                SessionEvent::SubtitleTrack(_) => changes.subtitle_track_changed = true,
+                SessionEvent::SubtitleTrack(_) | SessionEvent::TracksChanged => {
+                    changes.subtitle_track_changed = true;
+                }
+                SessionEvent::SubTextChanged(_) => {
+                    changes.sub_text_changed = true;
+                }
                 SessionEvent::Volume(v) => {
                     if v.is_finite() && *v > 0.5 {
                         self.last_nonzero_volume = *v;
@@ -105,6 +110,11 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             }
         }
         self.session.flush_deferred();
+        if changes.loaded_or_reconfigured {
+            self.bump_all_subtitle_track_revisions(true);
+        } else if changes.subtitle_track_changed {
+            self.bump_all_subtitle_track_revisions(false);
+        }
         if self.session.state().is_live != was_live {
             clock_changed = true;
             changes.duration_changed = true;
@@ -347,10 +357,13 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.load_generation
     }
 
-    /// Resets per-media cached stats, transient OSD/ramp state, and arms `pending_photo_actual`
+    /// Resets per-media cached stats, transient OSD/ramp state, per-media ownership
+    /// takeover, bumps subtitle track revisions, and arms `pending_photo_actual`
     /// when a new media open succeeds.
     pub fn on_media_open_succeeded(&mut self, photo_default: PhotoDefault) {
         self.forget_folder_skip();
+        self.ownership.on_media_changed();
+        self.bump_all_subtitle_track_revisions(true);
         self.failed_photo = None;
         self.pending_photo_actual =
             self.session.kind() == Some(Kind::Photo) && photo_default == PhotoDefault::Actual;
@@ -406,6 +419,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 failed += 1;
                 last_error = Some(error);
             }
+        }
+        if count > failed {
+            self.bump_all_subtitle_track_revisions(false);
         }
         if let Some(last_error) = last_error {
             SubtitleFlushOutcome::PartialFailure {

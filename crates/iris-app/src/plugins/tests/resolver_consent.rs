@@ -102,7 +102,7 @@ fn url_resolver_validates_inputs_ambiguity_and_enforces_private_identity() {
         &wat,
     );
 
-    let mut rig = AppRig::new("url-resolver", Vec::new());
+    let mut rig = AppRig::new("url-resolver");
     rig.install_zip("demo.resa", &zip_a);
     rig.install_zip("demo.resb", &zip_b);
 
@@ -113,6 +113,7 @@ fn url_resolver_validates_inputs_ambiguity_and_enforces_private_identity() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         "https://video.example/watch/1",
         "auto",
@@ -127,6 +128,7 @@ fn url_resolver_validates_inputs_ambiguity_and_enforces_private_identity() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         "https://user:secret@video.example/watch/1",
         "demo.resa",
@@ -141,6 +143,7 @@ fn url_resolver_validates_inputs_ambiguity_and_enforces_private_identity() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         "https://cdn.example/raw.mp4",
         "direct",
@@ -162,6 +165,7 @@ fn url_resolver_validates_inputs_ambiguity_and_enforces_private_identity() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         "https://video.example/watch/42",
         "demo.resa",
@@ -219,7 +223,7 @@ fn consent_expiry_and_timeline_enhancement_failure_and_revocation_chains() {
         &wat,
     );
 
-    let mut rig = AppRig::new("enhance-consent", Vec::new());
+    let mut rig = AppRig::new("enhance-consent");
 
     // Non-`.irisplugin` extension rejected immediately.
     let bad_ext = rig.ctrl.review_package_path(rig.dir.0.join("bad.zip"));
@@ -243,6 +247,7 @@ fn consent_expiry_and_timeline_enhancement_failure_and_revocation_chains() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         t0 + REVIEW_EXPIRY,
     );
@@ -258,6 +263,7 @@ fn consent_expiry_and_timeline_enhancement_failure_and_revocation_chains() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         "demo.enhance",
         "set_time",
@@ -280,6 +286,7 @@ fn consent_expiry_and_timeline_enhancement_failure_and_revocation_chains() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         "demo.enhance",
         "set_time",
@@ -330,6 +337,7 @@ fn consent_expiry_and_timeline_enhancement_failure_and_revocation_chains() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         "iris.guides",
         false,
@@ -441,7 +449,7 @@ fn reset_appearance_clears_overlays_and_disables_opaque_cover_while_keeping_beni
         &guide_wat,
     );
 
-    let mut rig = AppRig::new("reset-opaque-escape", Vec::new());
+    let mut rig = AppRig::new("reset-opaque-escape");
     rig.install_zip("demo.opaque", &opaque_zip);
     rig.install_zip("demo.guide", &guide_zip);
 
@@ -452,6 +460,7 @@ fn reset_appearance_clears_overlays_and_disables_opaque_cover_while_keeping_beni
                 store: &mut rig.store,
                 settings: &rig.settings,
                 active_source: &mut rig.active_source,
+                ownership: None,
             },
             pid,
             cmd,

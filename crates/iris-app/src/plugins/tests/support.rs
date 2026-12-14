@@ -291,12 +291,12 @@ pub(super) struct AppRig {
 }
 
 impl AppRig {
-    pub fn new(label: &str, deferred: Vec<(String, String)>) -> Self {
+    pub fn new(label: &str) -> Self {
         let dir = TempDir::new(label);
         let host =
             PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).expect("host");
         let now = Instant::now();
-        let (ctrl, wake_rx) = PluginController::open_window(host, &[], "graphite", deferred, now);
+        let (ctrl, wake_rx) = PluginController::open_window(host, &[], "graphite", now);
         let store = Store::load_from_dir(&dir.0);
         Self {
             dir,
@@ -316,12 +316,15 @@ impl AppRig {
                 store: &mut self.store,
                 settings: &self.settings,
                 active_source: &mut self.active_source,
+                ownership: None,
             },
             now,
         )
     }
 
-    pub fn install_zip(&mut self, name: &str, bytes: &[u8]) {
+    /// Installs `bytes` through Host Permission Review and waits until the plugin is
+    /// registered in the catalog (typically `Dormant` for Wasm plugins, `Ready` for declarative).
+    pub fn install_zip_dormant(&mut self, name: &str, bytes: &[u8]) {
         let pkg_path = self.dir.0.join(format!("{name}.irisplugin"));
         std::fs::write(&pkg_path, bytes).unwrap();
         let out = self.ctrl.review_package_path(pkg_path);
@@ -335,6 +338,20 @@ impl AppRig {
         });
         let approve = self.ctrl.approve_host_consent();
         assert!(approve.domain.consent_changed);
+        wait_until("plugin installed", || {
+            let _ = self.poll(Instant::now());
+            !self.ctrl.has_host_consent()
+                && self.ctrl.list().iter().any(|p| {
+                    p.id == name && matches!(p.status, PluginStatus::Dormant | PluginStatus::Ready)
+                })
+        });
+    }
+
+    pub fn install_zip(&mut self, name: &str, bytes: &[u8]) {
+        self.install_zip_dormant(name, bytes);
+        if !self.ctrl.is_ready(name) {
+            let _ = self.ctrl.activate_plugin(name);
+        }
         wait_until("plugin ready", || {
             let live_ready = self.ctrl.is_ready(name);
             let _ = self.poll(Instant::now());
@@ -355,6 +372,7 @@ impl AppRig {
                 store: &mut self.store,
                 settings: &self.settings,
                 active_source: &mut self.active_source,
+                ownership: None,
             },
             plugin_id,
             cmd_id,

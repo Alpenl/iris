@@ -1,8 +1,10 @@
 //! Unified built-in, plugin-contributed, and custom workspace preset orchestration
 //! on [`super::AppModel`].
 
+use std::collections::BTreeSet;
 use std::time::Instant;
 
+use iris_core::ownership::ControlledStateKey;
 use iris_core::player::Command;
 use iris_core::preset::{
     PresetCaptureScope, PresetLayout, WorkspacePreset, is_plugin_preset_id, parse_plugin_preset_id,
@@ -12,8 +14,23 @@ use iris_plugin_host::PluginStatus;
 
 use super::AppModel;
 use crate::playback::SessionPort;
-use crate::plugins::{ActiveSource, PluginBatchOutcome};
+use crate::plugins::{ActiveSource, PluginBatchOutcome, WorkbenchExitReason};
 use crate::workbench::{PresetSwitchStep, WorkbenchDomainChanges};
+
+/// Outcome of a stream-guarded workspace preset switch.
+#[derive(Debug)]
+pub enum GuardedPresetSwitchOutcome {
+    /// Requested preset ID does not exist (or is unavailable in Safe Mode).
+    NotFound,
+    /// Applying this preset would disable plugin(s) actively streaming in this or another window;
+    /// zero state has been mutated so the caller may prompt the user and cancel or retry with `confirmed = true`.
+    NeedsConfirmation {
+        preset_id: String,
+        affected_plugins: Vec<String>,
+    },
+    /// Preset switch completed cleanly.
+    Switched(Box<PresetSwitchOutcome>),
+}
 
 /// Complete outcome of switching to (or reapplying / falling back) a workspace preset.
 #[derive(Debug)]
@@ -44,7 +61,7 @@ pub struct PresetDeleteOutcome {
 
 impl<S> AppModel<S> {
     /// Returns the unified ordered list of all available presets:
-    /// Built-in → enabled Plugin presets → user Custom presets.
+    /// Built-in → enabled Plugin presets (skipped in Safe Mode) → user Custom presets.
     pub fn all_presets(&self) -> Vec<WorkspacePreset> {
         let mut out: Vec<WorkspacePreset> = self
             .workbench
@@ -54,7 +71,9 @@ impl<S> AppModel<S> {
             .filter(|p| p.is_builtin())
             .cloned()
             .collect();
-        out.extend(self.plugins.plugin_presets());
+        if !self.is_safe_mode() {
+            out.extend(self.plugins.plugin_presets());
+        }
         out.extend(self.workbench.presets().custom_presets());
         out
     }
@@ -62,7 +81,11 @@ impl<S> AppModel<S> {
     /// Resolves any preset by canonical ID (built-in, custom slug, or `"plugin:<pid>"`).
     pub fn find_preset(&self, id: &str) -> Option<WorkspacePreset> {
         if is_plugin_preset_id(id) {
-            self.plugins.find_plugin_preset(id)
+            if self.is_safe_mode() {
+                None
+            } else {
+                self.plugins.find_plugin_preset(id)
+            }
         } else {
             self.workbench.presets().get(id).cloned()
         }
@@ -78,7 +101,9 @@ impl<S> AppModel<S> {
             .filter(|p| p.is_builtin())
             .map(|p| p.id.clone())
             .collect();
-        ids.extend(self.plugins.plugin_preset_ids());
+        if !self.is_safe_mode() {
+            ids.extend(self.plugins.plugin_preset_ids());
+        }
         ids.extend(
             self.workbench
                 .presets()
@@ -182,6 +207,14 @@ impl<S: SessionPort> AppModel<S> {
             toggled_any = true;
             if !*want_enabled {
                 cleared_sidebar_plugins.push(pid.clone());
+                self.playback.release_automation_owner(pid);
+                if self
+                    .custom_workbench
+                    .as_ref()
+                    .is_some_and(|wb| wb.plugin_id == *pid)
+                {
+                    let _ = self.exit_custom_workbench(WorkbenchExitReason::PluginDisabled);
+                }
             }
             let out = self.with_plugin_ctx(|ctrl, ctx| {
                 ctrl.toggle_plugin_enabled(ctx, pid, *want_enabled, now)
@@ -218,21 +251,31 @@ impl<S: SessionPort> AppModel<S> {
             self.last_non_loop_on_eof = active_settings.on_eof;
         }
         self.playback.session_mut().apply_settings(&active_settings);
-        if let Some(speed) = step.transition.speed
-            && let Err(err) = self
+        if let Some(speed) = step.transition.speed {
+            if let Err(err) = self
                 .playback
                 .session_mut()
                 .execute(Command::SetSpeed(speed))
-        {
-            command_errors.push(err);
+            {
+                command_errors.push(err);
+            } else {
+                self.playback
+                    .ownership_mut()
+                    .record_preset_change(ControlledStateKey::PlaybackSpeed);
+            }
         }
-        if let Some(aspect) = step.transition.aspect
-            && let Err(err) = self
+        if let Some(aspect) = step.transition.aspect {
+            if let Err(err) = self
                 .playback
                 .session_mut()
                 .execute(Command::SetAspect(aspect))
-        {
-            command_errors.push(err);
+            {
+                command_errors.push(err);
+            } else {
+                self.playback
+                    .ownership_mut()
+                    .record_preset_change(ControlledStateKey::AspectRatio);
+            }
         }
 
         // 5. Apply optional plugin source navigation BEFORE sidebar_mode so `browse_plugin_source`
@@ -313,6 +356,74 @@ impl<S: SessionPort> AppModel<S> {
             .workbench
             .switch_to_resolved_preset(id, target, current_layout);
         self.finish_preset_switch_step(id, target_name, step, true, now)
+    }
+
+    /// Dry-runs switching to `preset_id` against a write-blocked clone of `PresetRuntime`
+    /// (ZERO mutation and ZERO disk I/O) and returns the sorted list of actively streaming
+    /// plugin IDs (across this window and `peer_active_streams`) that would be disabled.
+    pub fn affected_streaming_plugins_for_preset(
+        &self,
+        preset_id: &str,
+        peer_active_streams: &BTreeSet<String>,
+    ) -> Vec<String> {
+        let mut active_streams = self.active_playing_plugin_ids();
+        active_streams.extend(peer_active_streams.iter().cloned());
+        if active_streams.is_empty() {
+            return Vec::new();
+        }
+        let target = if preset_id == "default" {
+            None
+        } else {
+            let Some(preset) = self.find_preset(preset_id) else {
+                return Vec::new();
+            };
+            Some(preset)
+        };
+        let mut probe_rt = self.workbench.preset_rt.clone();
+        probe_rt.block_settings_writes();
+        let mut probe_settings = self.workbench.settings.clone();
+        let layout = self.capture_current_layout_snap(None);
+        let _ = probe_rt.switch_to_preset(preset_id, target.as_ref(), &mut probe_settings, layout);
+        active_streams
+            .into_iter()
+            .filter(|pid| probe_settings.disabled_plugins.iter().any(|d| d == pid))
+            .collect()
+    }
+
+    /// Switches to `id` with an active-stream confirmation guard: if `confirmed == false`
+    /// and switching would disable any plugin currently streaming in this or a peer window,
+    /// returns [`GuardedPresetSwitchOutcome::NeedsConfirmation`] with ZERO state mutation.
+    pub fn try_switch_preset_guarded(
+        &mut self,
+        id: &str,
+        window_size: Option<(f32, f32)>,
+        peer_active_streams: &BTreeSet<String>,
+        confirmed: bool,
+        now: Instant,
+    ) -> GuardedPresetSwitchOutcome {
+        let target = if id == "default" {
+            None
+        } else {
+            let Some(preset) = self.find_preset(id) else {
+                return GuardedPresetSwitchOutcome::NotFound;
+            };
+            Some(preset)
+        };
+        if !confirmed {
+            let affected = self.affected_streaming_plugins_for_preset(id, peer_active_streams);
+            if !affected.is_empty() {
+                return GuardedPresetSwitchOutcome::NeedsConfirmation {
+                    preset_id: id.to_owned(),
+                    affected_plugins: affected,
+                };
+            }
+        }
+        GuardedPresetSwitchOutcome::Switched(Box::new(self.switch_to_resolved_preset_inner(
+            id,
+            target.as_ref(),
+            window_size,
+            now,
+        )))
     }
 
     /// Switches to any built-in, plugin, or custom workspace preset by canonical ID.
@@ -491,7 +602,7 @@ impl<S: SessionPort> AppModel<S> {
         // Native-only overflow windows (5th+ concurrent window beyond `MAX_PLUGIN_WINDOWS`)
         // have no connected plugin session and must never downgrade active plugin presets
         // or clear deferred plugin navigation on behalf of sibling windows.
-        if !self.plugins.window().is_connected() {
+        if self.is_safe_mode() || !self.plugins.window().is_connected() {
             return None;
         }
         // A local disable changes preferences before the host publishes its

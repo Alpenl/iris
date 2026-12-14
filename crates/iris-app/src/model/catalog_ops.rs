@@ -20,7 +20,7 @@ use crate::catalog::{
     default_playlist_export_dir,
 };
 use crate::playback::{NowPlayingSnapshot, SessionPort, SlideshowState};
-use crate::plugins::PluginBatchOutcome;
+use crate::plugins::{DialCancelReason, PluginBatchOutcome};
 use crate::workbench::WorkbenchDomainChanges;
 
 /// A surface rejection changes the renderer of an existing photograph.
@@ -120,6 +120,12 @@ impl<S: SessionPort> AppModel<S> {
             .rebuild_rows_for_player(&self.plugins, self.playback.session());
         self.playback
             .on_media_open_succeeded(self.workbench.settings.photo_default);
+        self.sync_subtitle_track_revisions_to_plugins();
+        if let Some(wb) = self.custom_workbench.as_mut() {
+            wb.dial.cancel(DialCancelReason::MediaChanged);
+            wb.button.cancel();
+        }
+        self.catalog_visits.cancel_in_flight_play();
     }
 
     pub(super) fn finish_local_media_open(&mut self, resume: f64) {
