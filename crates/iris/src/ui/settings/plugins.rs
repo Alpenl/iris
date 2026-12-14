@@ -121,8 +121,11 @@ pub(super) fn settings_plugins(
         }
     };
 
+    // Let the scroll pane determine the width. Otherwise Taffy's min-content
+    // pass can reserve one line per permission even after the badges reflow.
     vstack(14.)
         .w_full()
+        .min_w(px(0.))
         .child(render_view_tabs(model, view, list.len(), loc, t, cx))
         .child(page)
 }
