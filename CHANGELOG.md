@@ -6,6 +6,15 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.42] — 2026-12-14
+
+### Browsing plugin lists
+
+- Scrolling through Bilibili and other plugin lists now keeps your place and keyboard focus when the next page loads. The list no longer jumps back to the playing item or the first row.
+- The “Load more” row shows progress without shifting the list down.
+
+---
+
 ## [v0.0.41] — 2026-12-13
 
 **Iris now requires plugin API `0.0.2`.** Third-party plugins and themes built for `0.0.1` need an update before Iris can load them. WebDAV and Guides ship with this release and already use the new API. Plugin authors can follow the [migration guide](https://github.com/Alpenl/iris/blob/v0.0.41/docs/PLUGIN_API_0_0_1_MIGRATION.md).
