@@ -71,8 +71,9 @@ impl SourceRequests {
         }
     }
     pub(crate) fn in_flight_count(&self, owner: &str) -> usize {
-        self.pending
+        self.active
             .values()
+            .filter_map(Weak::upgrade)
             .filter(|ticket| ticket.owner == owner && !ticket.cancel.is_cancelled())
             .count()
     }

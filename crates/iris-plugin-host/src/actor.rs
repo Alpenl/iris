@@ -21,13 +21,13 @@ use iris_api::v2::{
 };
 use iris_base::net::http_client::HttpCancel;
 use iris_base::rt::{Deadline, ThreadRole, spawn_thread_named};
-pub(crate) use mailbox::command_name;
 use mailbox::{Mailbox, Message};
+pub(crate) use mailbox::{command_name, is_global_command};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -411,6 +411,13 @@ impl Drop for TaskLease {
     }
 }
 
+struct CallbackGuard<'a>(&'a AtomicBool);
+impl Drop for CallbackGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 fn run(
     instance: &mut Instance,
     shared: &Arc<Mailbox>,
@@ -418,6 +425,8 @@ fn run(
     diag: &ActorDiag,
 ) -> Result<(), ErrorCode> {
     while let Some(mut message) = shared.next() {
+        let _in_callback =
+            (!matches!(message, Message::Sweep)).then_some(CallbackGuard(&shared.in_callback));
         let (global, windows) = shared.contexts();
         instance.retain_contexts(global, &windows);
         if matches!(message, Message::Sweep) {
@@ -613,7 +622,8 @@ fn run(
         };
         match reply {
             Reply::Ok { ok } if !ok.is_empty() => {
-                if let Err((code, detail)) = shared.validate_commands_detailed(&ok, user_initiated)
+                if let Err((code, detail)) =
+                    shared.validate_commands_detailed(&ok, window, user_initiated)
                 {
                     record_actor_error(diag, code, &detail);
                     return Err(code);

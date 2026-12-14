@@ -107,6 +107,15 @@ impl Control {
             HostEvent::SubtitleTranslateRequest { .. }
                 | HostEvent::SubtitleTransferCompleted { .. }
                 | HostEvent::WorkbenchRegionRequest { .. }
+                | HostEvent::SourceBrowse { .. }
+                | HostEvent::SourceEntryAction { .. }
+                | HostEvent::Command { .. }
+                | HostEvent::Action { .. }
+                | HostEvent::ModalSubmit { .. }
+                | HostEvent::ModalCancel { .. }
+                | HostEvent::SourceManage { .. }
+                | HostEvent::PresetActivated
+                | HostEvent::PresetDeactivated
         );
         let bytes = iris_core::bounded_json::encode(&event, iris_api::v2::MESSAGE_LIMIT - 512)
             .map_err(json_error)?;
@@ -270,6 +279,7 @@ impl Control {
             return;
         }
         self.stopped = true;
+        self.standby_gate.mark_stopped();
         if self.telemetry_counted {
             self.telemetry_counted = false;
             self.setup

@@ -225,6 +225,20 @@ impl Slots {
     pub(crate) fn dismiss_modal(&mut self) {
         self.modal = None;
     }
+    /// Returns `true` when this plugin currently retains live UI presentation state
+    /// (open modal, sidebar, status badges, toolbar buttons, viewport overlay, dynamic
+    /// runtime theme/preset override, or populated workbench regions) that requires the
+    /// plugin binding to stay live across standby windows.
+    pub(crate) fn has_active_content(&self) -> bool {
+        self.sidebar.is_some()
+            || self.status.is_some()
+            || self.toolbar.is_some()
+            || self.overlay.is_some()
+            || self.modal.is_some()
+            || matches!(self.theme.state, SlotState::Runtime(_))
+            || matches!(self.preset.state, SlotState::Runtime(_))
+            || !self.workbench_regions.is_empty()
+    }
     pub(crate) fn apply(
         &mut self,
         update: &Arc<Update>,

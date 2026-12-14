@@ -1,17 +1,24 @@
 use crate::{
-    Notice, PluginHost, PluginStatus, RuntimeReason, RuntimeState, check_archive_bytes,
+    ActionKind, BrowseTarget, Notice, PluginHost, PluginStatus, RuntimeReason, RuntimeState,
+    check_archive_bytes,
     installation::{Approval, FaultStore, InitFailureCause, Installer, UpdateCommitState},
     ledger::{Ledger, Resource},
+    network::NetworkGrant,
     package::{Package, Provenance},
+    storage::{Storage, StorageExecutor},
 };
 use iris_api::{
-    Color, DecorNode, FlowDirection, LocaleCatalog, PluginLocalesSpec, PresetSpec,
+    Color, DecorNode, FlowDirection, LocaleCatalog, PluginLocalesSpec, PluginModal, PresetSpec,
     SourceProviderSpec, ViewNode, WorkbenchSpec, WorkbenchViewDoc,
     v2::{
-        Capability, ComponentSlotSpec, ErrorCode, Generation, HostCommand, HostEvent, Reply,
-        SourceEntrySummary, enhance::Chapter as ApiChapter, source::PlaybackSnapshot,
+        Capability, ComponentSlotSpec, ErrorCode, Generation, HostCommand, HostEvent, HostRule, Id,
+        NetworkDeclaration, Reply, Role, SourceEntrySummary,
+        enhance::Chapter as ApiChapter,
+        source::{PlaybackSnapshot, SourceDescriptor},
+        task::{CredentialBucket, Task},
     },
 };
+use iris_base::net::http_client::HttpCancel;
 use iris_core::vault::CredentialVault;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -152,6 +159,71 @@ fn reply_on_tag_wasm(tag8: &[u8; 8], reply_json: &str) -> Vec<u8> {
         )"#
     ))
     .unwrap()
+}
+
+fn state_write_on_init_wasm(key: &str, value: &str, trap_on_completed: bool) -> Vec<u8> {
+    let task_json = serde_json::to_string(&Task::StateWrite {
+        key: key.into(),
+        value: Some(value.into()),
+    })
+    .unwrap();
+    let task_esc = esc_wat_bytes(&task_json);
+    let task_len = task_json.len();
+    let init_needle = u64::from_le_bytes(*b":\"init\",");
+    let completed_needle = u64::from_le_bytes(*b"complete");
+    let empty_packed = (4096_u64 << 32) | 9_u64;
+    let on_completed = if trap_on_completed {
+        format!(
+            "local.get $ptr local.get $len i64.const {completed_needle} call $has8 if unreachable end"
+        )
+    } else {
+        String::new()
+    };
+    wat::parse_str(format!(
+        r#"(module
+            (import "iris_v2" "host_submit" (func $submit (param i32 i32) (result i64)))
+            (memory (export "memory") 4 8)
+            (data (i32.const 1024) "{task_esc}")
+            (data (i32.const 4096) "\7b\22ok\22:[]\7d")
+            (func (export "iris_abi_version") (result i32) i32.const 2)
+            (func (export "iris_alloc") (param i32) (result i32) i32.const 16384)
+            (func (export "iris_dealloc") (param i32 i32))
+            (func $has8 (param $ptr i32) (param $len i32) (param $needle i64) (result i32)
+                (local $i i32)
+                (block $end (loop $scan
+                    local.get $i i32.const 8 i32.add local.get $len i32.gt_u br_if $end
+                    local.get $ptr local.get $i i32.add i64.load align=1 local.get $needle i64.eq
+                    if i32.const 1 return end
+                    local.get $i i32.const 1 i32.add local.set $i br $scan))
+                i32.const 0)
+            (func (export "iris_on_event") (param $ptr i32) (param $len i32) (result i64)
+                local.get $ptr local.get $len i64.const {init_needle} call $has8
+                if
+                    i32.const 1024 i32.const {task_len} call $submit
+                    i64.const 0 i64.lt_s
+                    if unreachable end
+                    i64.const {empty_packed} return
+                end
+                {on_completed}
+                i64.const {empty_packed})
+        )"#
+    ))
+    .unwrap()
+}
+
+fn has_any_staged_state_file(state_dir: &std::path::Path, installation_id: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(state_dir) else {
+        return false;
+    };
+    let prefix = format!("{installation_id}.staged.");
+    let legacy = format!("{installation_id}.staged.json");
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        name == legacy || (name.starts_with(&prefix) && name.ends_with(".json"))
+    })
 }
 
 fn install_user_archive(
@@ -644,7 +716,7 @@ fn dependency_driven_standby_reclaim_module_cache_hit_and_stream_preservation() 
 fn fault_isolation_two_strike_persistence_update_one_strike_rollback_and_runtime_auto_pause() {
     let dir = TestDir::new("fault-isolation");
     let plugins_root = dir.0.join("plugins-v2");
-    let state_dir = dir.0.join("state");
+    let state_dir = dir.0.join("plugin-v2-state");
     std::fs::create_dir_all(&state_dir).unwrap();
     let mut installer = Installer::new(plugins_root.clone(), Ledger::default());
 
@@ -725,16 +797,29 @@ fn fault_isolation_two_strike_persistence_update_one_strike_rollback_and_runtime
     ]);
     let upg_v1 = install_user_archive(&mut installer, &upg_v1_pkg, None, None);
     let confirmed_state_path = state_dir.join(format!("{}.json", upg_v1.installation_id));
-    let staged_state_path = state_dir.join(format!("{}.staged.json", upg_v1.installation_id));
-    std::fs::write(&confirmed_state_path, br#"{"k":"stable-v1"}"#).unwrap();
+    let v1_record = serde_json::json!({
+        "schema": 1,
+        "installation": upg_v1.installation_id,
+        "revision": "1",
+        "entries": { "k": "stable-v1" },
+    });
+    std::fs::write(
+        &confirmed_state_path,
+        serde_json::to_vec(&v1_record).unwrap(),
+    )
+    .unwrap();
 
-    // Upgrade v1 -> v2 (PendingFirstUse, traps on init, and revokes `ui_status`!).
+    // Upgrade v1 -> v2 (PendingFirstUse, writes staged state during Init then traps on Completed,
+    // and revokes `ui_status`!).
     let upg_v2_pkg = zip_entries(&[
         (
             "plugin.json",
             &serde_json::to_vec(&upg_manifest("2.0.0", &["notifications"])).unwrap(),
         ),
-        ("plugin.wasm", &trap_on_init_wasm()),
+        (
+            "plugin.wasm",
+            &state_write_on_init_wasm("k", "dirty-v2", true),
+        ),
     ]);
     let upg_v2 = install_user_archive(
         &mut installer,
@@ -743,7 +828,6 @@ fn fault_isolation_two_strike_persistence_update_one_strike_rollback_and_runtime
         Some((upg_v1.installation_id.clone(), upg_v1.digest)),
     );
     assert_eq!(upg_v2.commit_state, UpdateCommitState::PendingFirstUse);
-    std::fs::write(&staged_state_path, br#"{"k":"dirty-v2"}"#).unwrap();
 
     // Run host 1: test 2-strike FaultSuspended, 1-strike update rollback, and runtime auto-pause.
     {
@@ -806,12 +890,13 @@ fn fault_isolation_two_strike_persistence_update_one_strike_rollback_and_runtime
             "rollback must NEVER resurrect revoked ui_status permission"
         );
         assert!(
-            !staged_state_path.exists(),
+            !has_any_staged_state_file(&state_dir, &upg_v1.installation_id),
             "staged v2 state must be discarded"
         );
+        let confirmed_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&confirmed_state_path).unwrap()).unwrap();
         assert_eq!(
-            std::fs::read(&confirmed_state_path).unwrap(),
-            br#"{"k":"stable-v1"}"#,
+            confirmed_json["entries"]["k"], "stable-v1",
             "confirmed v1 state must remain intact"
         );
 
@@ -890,13 +975,17 @@ fn fault_isolation_two_strike_persistence_update_one_strike_rollback_and_runtime
         wait(|| host.host_bytes_used() == 0 && host.control_stores_used() == 0);
     }
 
-    // Upgrade `vendor.upg` v1 -> v3 (PendingFirstUse, working Wasm) with staged state -> commits atomically!
+    // Upgrade `vendor.upg` v1 -> v3 (PendingFirstUse, working Wasm writing staged state during Init)
+    // -> commits atomically!
     let upg_v3_pkg = zip_entries(&[
         (
             "plugin.json",
             &serde_json::to_vec(&upg_manifest("3.0.0", &["notifications"])).unwrap(),
         ),
-        ("plugin.wasm", &noop_wasm()),
+        (
+            "plugin.wasm",
+            &state_write_on_init_wasm("k", "committed-v3", false),
+        ),
     ]);
     let upg_v3 = install_user_archive(
         &mut installer,
@@ -907,7 +996,6 @@ fn fault_isolation_two_strike_persistence_update_one_strike_rollback_and_runtime
     assert_eq!(upg_v3.commit_state, UpdateCommitState::PendingFirstUse);
     let v1_obj_path = plugins_root.join("objects").join(&upg_v1.object);
     assert!(v1_obj_path.exists());
-    std::fs::write(&staged_state_path, br#"{"k":"committed-v3"}"#).unwrap();
 
     // Also upgrade `vendor.trap` to working 2.0.0: new `(version, digest)` is NOT blocked by 1.0.0!
     let trap_manifest_v2 = serde_json::json!({
@@ -956,13 +1044,13 @@ fn fault_isolation_two_strike_persistence_update_one_strike_rollback_and_runtime
         "retired previous_good object must be pruned on confirm"
     );
     assert!(
-        !staged_state_path.exists(),
+        !has_any_staged_state_file(&state_dir, &upg_v1.installation_id),
         "staged file must be committed and removed"
     );
-    assert_eq!(
-        std::fs::read(&confirmed_state_path).unwrap(),
-        br#"{"k":"committed-v3"}"#
-    );
+    let committed_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&confirmed_state_path).unwrap()).unwrap();
+    assert_eq!(committed_json["entries"]["k"], "committed-v3");
+    assert_eq!(committed_json["revision"], "2");
 
     ws.shutdown();
     drop(ws);
@@ -1220,4 +1308,949 @@ fn workbench_validation_check_archive_versioned_assets_source_summaries_and_regi
     drop(ws2);
     host2.shutdown();
     wait(|| host2.host_bytes_used() == 0 && host2.control_stores_used() == 0);
+}
+
+#[test]
+fn safe_mode_hardening_vault_flag_and_previous_good_path_traversal_guard() {
+    let dir = TestDir::new("safe-mode-hardening");
+    let prod_safe = PluginHost::open_safe_mode(None);
+    assert!(prod_safe.is_safe_mode());
+    assert!(
+        prod_safe.safe_mode_uses_system_vault(),
+        "production Safe Mode (data_dir=None) MUST retain use_system_vault=true"
+    );
+    let iso_safe = PluginHost::open_safe_mode(Some(dir.0.clone()));
+    assert!(iso_safe.is_safe_mode());
+    assert!(!iso_safe.safe_mode_uses_system_vault());
+
+    // Tampered `previous_good.object` MUST NOT unlink arbitrary files on safe_mode_uninstall!
+    let installed_dir = dir.0.join("plugins-v2").join("installed");
+    let objects_dir = dir.0.join("plugins-v2").join("objects");
+    std::fs::create_dir_all(&installed_dir).unwrap();
+    std::fs::create_dir_all(&objects_dir).unwrap();
+    let victim = dir.0.join("victim.txt");
+    std::fs::write(&victim, b"precious-user-file").unwrap();
+
+    let inst_id = "0123456789abcdef0123456789abcdef";
+    let digest = [0x11u8; 32];
+    let digest_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let tampered = serde_json::json!({
+        "plugin_id": "vendor.evil",
+        "installation_id": inst_id,
+        "digest": digest,
+        "object": format!("{inst_id}-{digest_hex}.irisplugin"),
+        "grants": [],
+        "network": { "net_public": false, "net_hosts": [], "public_ports": [], "tcp_targets": [] },
+        "github": null,
+        "commit_state": "pending_first_use",
+        "previous_good": {
+            "digest": vec![0x22u8; 32],
+            "object": "../../victim.txt",
+            "grants": [],
+            "network": { "net_public": false, "net_hosts": [], "public_ports": [], "tcp_targets": [] },
+            "github": null
+        }
+    });
+    std::fs::write(
+        installed_dir.join("vendor.evil.json"),
+        serde_json::to_vec(&tampered).unwrap(),
+    )
+    .unwrap();
+
+    let inv = iso_safe.read_safe_mode_inventory();
+    assert!(inv.corrupt_error.is_some());
+    assert_eq!(
+        inv.plugins
+            .iter()
+            .find(|p| p.plugin_id == "vendor.evil")
+            .unwrap()
+            .record_error,
+        Some(ErrorCode::InvalidArgument)
+    );
+    iso_safe.safe_mode_uninstall("vendor.evil", true).unwrap();
+    assert!(
+        victim.exists(),
+        "tampered previous_good.object must NEVER delete files outside validated objects"
+    );
+    assert_eq!(std::fs::read(&victim).unwrap(), b"precious-user-file");
+}
+
+#[test]
+fn bundle_validation_rejects_message_key_without_locales() {
+    let view = WorkbenchViewDoc::new(ViewNode::Flow {
+        id: Some("root".into()),
+        direction: FlowDirection::Column,
+        compact_below: None,
+        gap: None,
+        padding: None,
+        background: None,
+        children: vec![
+            ViewNode::Viewport { id: "stage".into() },
+            ViewNode::Text {
+                id: Some("lbl".into()),
+                bind: None,
+                value: None,
+                message_key: Some("missing_title".into()),
+                format: None,
+                center: None,
+                foreground: None,
+                font_size: None,
+            },
+        ],
+    });
+    let manifest = serde_json::json!({
+        "id": "vendor.nolocale",
+        "name": "No Locale",
+        "version": "1.0.0",
+        "api_version": iris_api::PLUGIN_API_VERSION,
+        "protocol": 2,
+        "abi": 2,
+        "entry": null,
+        "permissions": [],
+        "workbench": {
+            "view": "assets/main.json"
+        }
+    });
+    let archive = zip_entries(&[
+        ("plugin.json", &serde_json::to_vec(&manifest).unwrap()),
+        ("assets/main.json", &serde_json::to_vec(&view).unwrap()),
+    ]);
+    let report = check_archive_bytes(&archive);
+    assert!(!report.valid);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "missing_locale_key"),
+        "expected missing_locale_key diagnostic, got: {:?}",
+        report.diagnostics
+    );
+}
+
+#[test]
+fn read_chapters_only_plugin_receives_chapters_without_state_leak() {
+    let dir = TestDir::new("read-chapters-only");
+    let mut installer = Installer::new(dir.0.join("plugins-v2"), Ledger::default());
+
+    let region_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetWorkbenchRegion {
+            region_id: "marks".into(),
+            generation: Generation::default(),
+            nodes: vec![DecorNode::Line {
+                x1: 10.0,
+                y1: 20.0,
+                x2: 30.0,
+                y2: 20.0,
+                width: 2.0,
+                color: Color::Accent,
+                opacity: 0.9,
+            }],
+        }],
+    })
+    .unwrap();
+    let reply_esc = esc_wat_bytes(&region_reply);
+    let reply_packed = (2048_u64 << 32) | region_reply.len() as u64;
+    let empty_packed = (16384_u64 << 32) | 9_u64;
+    let leak_uri = u64::from_le_bytes(*b"secret-u");
+    let leak_title = u64::from_le_bytes(*b"Secret T");
+    let ch2 = u64::from_le_bytes(*b"Chapter2");
+    let wb_req = u64::from_le_bytes(*b"workbenc");
+    let wasm = wat::parse_str(format!(
+        r#"(module
+            (memory (export "memory") 4 8)
+            (data (i32.const 2048) "{reply_esc}")
+            (data (i32.const 16384) "\7b\22ok\22:[]\7d")
+            (global $saw_ch (mut i32) (i32.const 0))
+            (func (export "iris_abi_version") (result i32) i32.const 2)
+            (func (export "iris_alloc") (param i32) (result i32) i32.const 32768)
+            (func (export "iris_dealloc") (param i32 i32))
+            (func $has8 (param $ptr i32) (param $len i32) (param $needle i64) (result i32)
+                (local $i i32)
+                (block $end (loop $scan
+                    local.get $i i32.const 8 i32.add local.get $len i32.gt_u br_if $end
+                    local.get $ptr local.get $i i32.add i64.load align=1 local.get $needle i64.eq
+                    if i32.const 1 return end
+                    local.get $i i32.const 1 i32.add local.set $i br $scan))
+                i32.const 0)
+            (func (export "iris_on_event") (param $ptr i32) (param $len i32) (result i64)
+                local.get $ptr local.get $len i64.const {leak_uri} call $has8
+                if unreachable end
+                local.get $ptr local.get $len i64.const {leak_title} call $has8
+                if unreachable end
+                local.get $ptr local.get $len i64.const {ch2} call $has8
+                if i32.const 1 global.set $saw_ch end
+                local.get $ptr local.get $len i64.const {wb_req} call $has8
+                if
+                    global.get $saw_ch
+                    if i64.const {reply_packed} return end
+                end
+                i64.const {empty_packed})
+        )"#
+    ))
+    .unwrap();
+
+    // ONLY `ReadChapters`, NO `ReadState`!
+    let archive = declarative_workbench_archive(
+        "vendor.chapters_only",
+        "1.0.0",
+        "dial",
+        Some(&wasm),
+        &[Capability::ReadChapters],
+    );
+    install_user_archive(&mut installer, &archive, None, None);
+
+    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
+    let (mut ws, _) = host.open_window(&[], "dark");
+    wait(|| {
+        ws.poll();
+        ws.list().iter().any(|p| p.id == "vendor.chapters_only")
+    });
+
+    // Seed sensitive MediaOpened snapshot (URI + title must NEVER reach the ReadChapters-only plugin).
+    let chapters = vec![ApiChapter {
+        start_ms: 60_000.into(),
+        title: "Chapter2".into(),
+    }];
+    let _ = ws.broadcast(&HostEvent::MediaOpened {
+        generation: ws.generation(),
+        snapshot: PlaybackSnapshot {
+            uri: Some("file:///secret-uri.mp4".into()),
+            title: Some("Secret Title".into()),
+            duration: 240.0,
+            chapters: chapters.clone(),
+            ..PlaybackSnapshot::default()
+        },
+    });
+
+    // Wake dormant plugin via request_workbench_region -> receives chapters without URI/title leak!
+    ws.request_workbench_region(
+        "vendor.chapters_only",
+        "marks",
+        [240.0, 240.0],
+        240.0,
+        &chapters,
+    )
+    .unwrap();
+    wait(|| {
+        ws.poll();
+        ws.workbench_region_nodes("vendor.chapters_only", "marks")
+            .len()
+            == 1
+    });
+    assert!(
+        ws.has_state_listeners(),
+        "ReadChapters-only ready plugin must be counted by has_state_listeners()"
+    );
+
+    // Subsequent StateChanged broadcast with sensitive fields still delivers chapters cleanly without trapping!
+    let _ = ws.broadcast(&HostEvent::StateChanged {
+        generation: ws.generation(),
+        snapshot: PlaybackSnapshot {
+            uri: Some("file:///secret-uri.mp4".into()),
+            title: Some("Secret Title".into()),
+            duration: 240.0,
+            chapters,
+            ..PlaybackSnapshot::default()
+        },
+    });
+    std::thread::sleep(Duration::from_millis(40));
+    ws.poll();
+    assert!(ws.is_ready("vendor.chapters_only"));
+
+    ws.shutdown();
+    drop(ws);
+    host.shutdown();
+    wait(|| host.host_bytes_used() == 0 && host.control_stores_used() == 0);
+}
+
+#[test]
+fn lazy_webdav_style_async_init_registers_sources_before_browse() {
+    let dir = TestDir::new("async-webdav-wake");
+    let mut installer = Installer::new(dir.0.join("plugins-v2"), Ledger::default());
+
+    let task_json = serde_json::to_string(&Task::StateRead {
+        key: "servers".into(),
+    })
+    .unwrap();
+    let set_sources_json = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetSources {
+            sources: vec![SourceDescriptor {
+                id: "webdav".into(),
+                name: "WebDAV".into(),
+                ..SourceDescriptor::default()
+            }],
+        }],
+    })
+    .unwrap();
+    let browse_toast_json = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::ShowToast {
+            message: "browsed-webdav".into(),
+        }],
+    })
+    .unwrap();
+    let task_esc = esc_wat_bytes(&task_json);
+    let set_sources_esc = esc_wat_bytes(&set_sources_json);
+    let browse_toast_esc = esc_wat_bytes(&browse_toast_json);
+    let task_len = task_json.len();
+    let set_sources_packed = (2048_u64 << 32) | set_sources_json.len() as u64;
+    let empty_packed = (4096_u64 << 32) | 9_u64;
+    let browse_packed = (6144_u64 << 32) | browse_toast_json.len() as u64;
+    let init_needle = u64::from_le_bytes(*b":\"init\",");
+    let completed_needle = u64::from_le_bytes(*b"complete");
+    let browse_needle = u64::from_le_bytes(*b"source_b");
+
+    let wasm = wat::parse_str(format!(
+        r#"(module
+            (import "iris_v2" "host_submit" (func $submit (param i32 i32) (result i64)))
+            (memory (export "memory") 4 8)
+            (data (i32.const 1024) "{task_esc}")
+            (data (i32.const 2048) "{set_sources_esc}")
+            (data (i32.const 4096) "\7b\22ok\22:[]\7d")
+            (data (i32.const 6144) "{browse_toast_esc}")
+            (func (export "iris_abi_version") (result i32) i32.const 2)
+            (func (export "iris_alloc") (param i32) (result i32) i32.const 16384)
+            (func (export "iris_dealloc") (param i32 i32))
+            (func $has8 (param $ptr i32) (param $len i32) (param $needle i64) (result i32)
+                (local $i i32)
+                (block $end (loop $scan
+                    local.get $i i32.const 8 i32.add local.get $len i32.gt_u br_if $end
+                    local.get $ptr local.get $i i32.add i64.load align=1 local.get $needle i64.eq
+                    if i32.const 1 return end
+                    local.get $i i32.const 1 i32.add local.set $i br $scan))
+                i32.const 0)
+            (func (export "iris_on_event") (param $ptr i32) (param $len i32) (result i64)
+                local.get $ptr local.get $len i64.const {init_needle} call $has8
+                if
+                    i32.const 1024 i32.const {task_len} call $submit
+                    i64.const 0 i64.lt_s
+                    if unreachable end
+                    i64.const {empty_packed} return
+                end
+                local.get $ptr local.get $len i64.const {completed_needle} call $has8
+                if i64.const {set_sources_packed} return end
+                local.get $ptr local.get $len i64.const {browse_needle} call $has8
+                if i64.const {browse_packed} return end
+                i64.const {empty_packed})
+        )"#
+    ))
+    .unwrap();
+
+    let manifest = serde_json::json!({
+        "id": "vendor.async_src",
+        "name": "Async Sources",
+        "version": "1.0.0",
+        "api_version": iris_api::PLUGIN_API_VERSION,
+        "protocol": 2,
+        "abi": 2,
+        "entry": "plugin.wasm",
+        "permissions": ["media_source", "notifications"],
+    });
+    let pkg = zip_entries(&[
+        ("plugin.json", &serde_json::to_vec(&manifest).unwrap()),
+        ("plugin.wasm", &wasm),
+    ]);
+    install_user_archive(&mut installer, &pkg, None, None);
+
+    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
+    let (mut ws, _) = host.open_window(&[], "dark");
+    wait(|| {
+        ws.poll();
+        ws.list().iter().any(|p| p.id == "vendor.async_src")
+    });
+    assert_eq!(host.telemetry().wasm_instantiations, 0);
+
+    // Waking dormant plugin via browse("webdav") must wait for async Init -> SetSources!
+    let (_view, _req) = ws
+        .browse(
+            "vendor.async_src",
+            BrowseTarget {
+                source: "webdav".into(),
+                folder: None,
+                query: None,
+                filters: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    let mut saw_toast = false;
+    wait(|| {
+        let rep = ws.poll();
+        for n in &rep.notices {
+            if let Notice::Error {
+                plugin: Some(p),
+                code,
+                ..
+            } = n
+            {
+                panic!("unexpected error for {p}: {code:?}");
+            }
+        }
+        if rep.actions.iter().any(
+            |a| matches!(&a.kind, ActionKind::ShowToast { message } if message == "browsed-webdav"),
+        ) {
+            saw_toast = true;
+        }
+        saw_toast
+    });
+
+    // Browsing a non-existent source_id once async init completed still fails cleanly with StaleHandle.
+    let (_view2, req2) = ws
+        .browse(
+            "vendor.async_src",
+            BrowseTarget {
+                source: "missing".into(),
+                folder: None,
+                query: None,
+                filters: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    wait(|| {
+        ws.poll().notices.iter().any(|n| {
+            matches!(
+                n,
+                Notice::Error {
+                    plugin: Some(p),
+                    request: Some(r),
+                    code: ErrorCode::StaleHandle,
+                    ..
+                } if p == "vendor.async_src" && *r == req2
+            )
+        })
+    });
+
+    ws.shutdown();
+    drop(ws);
+    host.shutdown();
+    wait(|| host.host_bytes_used() == 0 && host.control_stores_used() == 0);
+}
+
+#[test]
+fn standby_ticks_do_not_reset_ttl_and_modal_task_auth_prevent_eviction() {
+    let dir = TestDir::new("standby-hardening");
+    let mut installer = Installer::new(dir.0.join("plugins-v2"), Ledger::default());
+
+    let modal_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::OpenModal {
+            modal: Box::new(PluginModal {
+                id: "cfg".into(),
+                title: "Config".into(),
+                subtitle: None,
+                widgets: Vec::new(),
+                submit_label: Some("Save".into()),
+                cancel_label: None,
+                secondary_actions: Vec::new(),
+                status: None,
+                timer: None,
+                width: None,
+                max_height: None,
+                hide_footer: false,
+            }),
+        }],
+    })
+    .unwrap();
+    let wasm = reply_on_tag_wasm(b"\"command", &modal_reply);
+    let manifest = serde_json::json!({
+        "id": "vendor.modal_sb",
+        "name": "Modal Standby",
+        "version": "1.0.0",
+        "api_version": iris_api::PLUGIN_API_VERSION,
+        "protocol": 2,
+        "abi": 2,
+        "entry": "plugin.wasm",
+        "permissions": ["read_state", "ui_modal"],
+        "commands": [{"id": "open_cfg", "title": "Open"}],
+    });
+    let pkg = zip_entries(&[
+        ("plugin.json", &serde_json::to_vec(&manifest).unwrap()),
+        ("plugin.wasm", &wasm),
+    ]);
+    let installed = install_user_archive(&mut installer, &pkg, None, None);
+
+    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
+    let (mut ws, _) = host.open_window(&[], "dark");
+    host.set_standby_ttl(Duration::from_millis(80)).unwrap();
+    wait(|| {
+        ws.poll();
+        ws.list().iter().any(|p| p.id == "vendor.modal_sb")
+    });
+
+    // 1. Continuous Tick broadcasts while in Standby MUST NOT prevent standby eviction!
+    ws.activate_plugin("vendor.modal_sb").unwrap();
+    wait(|| {
+        ws.poll();
+        ws.is_ready("vendor.modal_sb")
+    });
+    ws.release_plugin_ui("vendor.modal_sb").unwrap();
+    wait(|| {
+        let _ = ws.broadcast(&HostEvent::Tick {
+            generation: ws.generation(),
+            position: 1.0,
+            duration: 60.0,
+            paused: false,
+        });
+        ws.poll();
+        host.telemetry().active_control_instances == 0
+            && ws
+                .list()
+                .iter()
+                .any(|p| p.id == "vendor.modal_sb" && p.status == PluginStatus::Dormant)
+    });
+
+    // 2. Wake via Command (NO activate_plugin!) opening a modal -> modal MUST prevent eviction!
+    let _ = ws.send_user_event(
+        "vendor.modal_sb",
+        HostEvent::Command {
+            id: "open_cfg".into(),
+            snapshot: None,
+        },
+    );
+    wait(|| {
+        ws.poll();
+        ws.active_modal()
+            .is_some_and(|(p, m)| p == "vendor.modal_sb" && m.id == "cfg")
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    ws.poll();
+    assert!(
+        ws.is_ready("vendor.modal_sb") && ws.active_modal().is_some(),
+        "open modal must keep plugin alive past standby TTL"
+    );
+    ws.dismiss_modal("vendor.modal_sb");
+
+    // 3. Active Resource::Task or Resource::Auth lease MUST also prevent eviction!
+    let resources = host.resources().unwrap();
+    let task_lease = resources
+        .ledger
+        .reserve(&installed.installation_id, &[(Resource::Task, 1)])
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    ws.poll();
+    assert!(ws.is_ready("vendor.modal_sb"));
+    drop(task_lease);
+
+    let auth_lease = resources
+        .ledger
+        .reserve(&installed.installation_id, &[(Resource::Auth, 1)])
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    ws.poll();
+    assert!(ws.is_ready("vendor.modal_sb"));
+    drop(auth_lease);
+
+    // Once all dependencies are released, eviction completes cleanly.
+    wait(|| {
+        ws.poll();
+        host.telemetry().active_control_instances == 0
+            && ws
+                .list()
+                .iter()
+                .any(|p| p.id == "vendor.modal_sb" && p.status == PluginStatus::Dormant)
+    });
+
+    ws.shutdown();
+    drop(ws);
+    host.shutdown();
+    wait(|| host.host_bytes_used() == 0 && host.control_stores_used() == 0);
+}
+
+#[test]
+fn seek_during_lazy_compile_and_disable_cancels_pending_requests() {
+    let dir = TestDir::new("seek-and-disable");
+    let mut installer = Installer::new(dir.0.join("plugins-v2"), Ledger::default());
+
+    let toast_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::ShowToast {
+            message: "ran-after-seek".into(),
+        }],
+    })
+    .unwrap();
+    let wasm = reply_on_tag_wasm(b"\"command", &toast_reply);
+    let manifest = serde_json::json!({
+        "id": "vendor.seek_wake",
+        "name": "Seek Wake",
+        "version": "1.0.0",
+        "api_version": iris_api::PLUGIN_API_VERSION,
+        "protocol": 2,
+        "abi": 2,
+        "entry": "plugin.wasm",
+        "permissions": ["notifications", "media_source"],
+        "commands": [{"id": "go", "title": "Go"}],
+        "sources": [{"id": "s1", "name": "S1"}],
+    });
+    let pkg = zip_entries(&[
+        ("plugin.json", &serde_json::to_vec(&manifest).unwrap()),
+        ("plugin.wasm", &wasm),
+    ]);
+    install_user_archive(&mut installer, &pkg, None, None);
+
+    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
+    let (mut ws, _) = host.open_window(&[], "dark");
+    wait(|| {
+        ws.poll();
+        ws.list().iter().any(|p| p.id == "vendor.seek_wake")
+    });
+
+    // Queue Command on dormant plugin AND immediately seek before Wasm finishes compiling!
+    let _ = ws.send_user_event(
+        "vendor.seek_wake",
+        HostEvent::Command {
+            id: "go".into(),
+            snapshot: None,
+        },
+    );
+    ws.advance_seek().unwrap();
+    wait(|| {
+        ws.poll().actions.iter().any(
+            |a| matches!(&a.kind, ActionKind::ShowToast { message } if message == "ran-after-seek"),
+        )
+    });
+
+    // Disabling a plugin with an in-flight request MUST fail the ticket with Cancelled (not strand it).
+    let (_view, req) = ws
+        .browse(
+            "vendor.seek_wake",
+            BrowseTarget {
+                source: "s1".into(),
+                folder: None,
+                query: None,
+                filters: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    let _ = ws.set_enabled_with_snapshot("vendor.seek_wake", false, PlaybackSnapshot::default());
+    wait(|| {
+        ws.poll().notices.iter().any(|n| {
+            matches!(
+                n,
+                Notice::Error {
+                    plugin: Some(p),
+                    request: Some(r),
+                    code: ErrorCode::Cancelled,
+                    ..
+                } if p == "vendor.seek_wake" && *r == req
+            )
+        })
+    });
+
+    ws.shutdown();
+    drop(ws);
+    host.shutdown();
+    wait(|| host.host_bytes_used() == 0 && host.control_stores_used() == 0);
+}
+
+#[test]
+fn fault_store_corruption_fails_closed_and_init_non_global_command_triggers_rollback() {
+    let dir = TestDir::new("fault-fail-closed");
+    let plugins_root = dir.0.join("plugins-v2");
+    let mut installer = Installer::new(plugins_root.clone(), Ledger::default());
+
+    // 1. Corrupt `faults/<inst_id>.json` must fail CLOSED as FaultSuspended and preserve file on disk.
+    let ok_manifest = serde_json::json!({
+        "id": "vendor.corrupt_fault",
+        "name": "Corrupt Fault",
+        "version": "1.0.0",
+        "api_version": iris_api::PLUGIN_API_VERSION,
+        "protocol": 2,
+        "abi": 2,
+        "entry": "plugin.wasm",
+        "permissions": ["notifications"],
+    });
+    let ok_pkg = zip_entries(&[
+        ("plugin.json", &serde_json::to_vec(&ok_manifest).unwrap()),
+        ("plugin.wasm", &noop_wasm()),
+    ]);
+    let corrupt_rec = install_user_archive(&mut installer, &ok_pkg, None, None);
+    let fault_path = plugins_root
+        .join("faults")
+        .join(format!("{}.json", corrupt_rec.installation_id));
+    std::fs::create_dir_all(fault_path.parent().unwrap()).unwrap();
+    std::fs::write(&fault_path, b"{corrupt-fault-record").unwrap();
+
+    // 2. `PendingFirstUse` update whose `Init` returns non-global `ShowToast` must be classified as
+    //    an attributable init failure (BEFORE initialized=true) and roll back to v1!
+    let bad_init_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::ShowToast {
+            message: "illegal-during-init".into(),
+        }],
+    })
+    .unwrap();
+    let v1_manifest = serde_json::json!({
+        "id": "vendor.bad_init_cmd",
+        "name": "Bad Init Cmd",
+        "version": "1.0.0",
+        "api_version": iris_api::PLUGIN_API_VERSION,
+        "protocol": 2,
+        "abi": 2,
+        "entry": "plugin.wasm",
+        "permissions": ["notifications"],
+    });
+    let v1_pkg = zip_entries(&[
+        ("plugin.json", &serde_json::to_vec(&v1_manifest).unwrap()),
+        ("plugin.wasm", &noop_wasm()),
+    ]);
+    let v1 = install_user_archive(&mut installer, &v1_pkg, None, None);
+    let v2_manifest = serde_json::json!({
+        "id": "vendor.bad_init_cmd",
+        "name": "Bad Init Cmd",
+        "version": "2.0.0",
+        "api_version": iris_api::PLUGIN_API_VERSION,
+        "protocol": 2,
+        "abi": 2,
+        "entry": "plugin.wasm",
+        "permissions": ["notifications"],
+    });
+    let v2_pkg = zip_entries(&[
+        ("plugin.json", &serde_json::to_vec(&v2_manifest).unwrap()),
+        (
+            "plugin.wasm",
+            &reply_on_tag_wasm(b":\"init\",", &bad_init_reply),
+        ),
+    ]);
+    let v2 = install_user_archive(
+        &mut installer,
+        &v2_pkg,
+        None,
+        Some((v1.installation_id.clone(), v1.digest)),
+    );
+    assert_eq!(v2.commit_state, UpdateCommitState::PendingFirstUse);
+
+    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
+    let (mut ws, _) = host.open_window(&[], "dark");
+    wait(|| {
+        ws.poll();
+        ws.list().len() == 2
+    });
+    let corrupt_info = ws
+        .list()
+        .iter()
+        .find(|p| p.id == "vendor.corrupt_fault")
+        .unwrap();
+    assert_eq!(
+        corrupt_info.status,
+        PluginStatus::FaultSuspended,
+        "corrupt fault file must fail closed as FaultSuspended"
+    );
+    assert_eq!(
+        std::fs::read(&fault_path).unwrap(),
+        b"{corrupt-fault-record",
+        "corrupt fault file must be preserved untouched on disk"
+    );
+
+    ws.activate_plugin("vendor.bad_init_cmd").unwrap();
+    wait(|| {
+        ws.poll();
+        installer
+            .record("vendor.bad_init_cmd")
+            .unwrap()
+            .is_some_and(|r| {
+                r.digest == v1.digest && r.commit_state == UpdateCommitState::Confirmed
+            })
+    });
+
+    ws.shutdown();
+    drop(ws);
+    host.shutdown();
+    wait(|| host.host_bytes_used() == 0 && host.control_stores_used() == 0);
+}
+
+#[test]
+fn rollback_refuses_widening_network_declaration_and_staged_storage_protects_secrets() {
+    let dir = TestDir::new("rollback-net-and-staged");
+    let plugins_root = dir.0.join("plugins-v2");
+    let mut installer = Installer::new(plugins_root, Ledger::default());
+
+    let make_net_pkg = |ver: &str, net: NetworkDeclaration| {
+        let manifest = serde_json::json!({
+            "id": "vendor.net_rb",
+            "name": "Net Rollback",
+            "version": ver,
+            "api_version": iris_api::PLUGIN_API_VERSION,
+            "protocol": 2,
+            "abi": 2,
+            "entry": "plugin.wasm",
+            "permissions": ["net_http"],
+            "network": net,
+        });
+        zip_entries(&[
+            ("plugin.json", &serde_json::to_vec(&manifest).unwrap()),
+            ("plugin.wasm", &noop_wasm()),
+        ])
+    };
+    let broad = NetworkDeclaration {
+        net_public: false,
+        net_hosts: vec![HostRule {
+            host: "*.example.com".into(),
+            schemes: vec!["https".into()],
+            ports: vec![443],
+        }],
+        public_ports: Vec::new(),
+        tcp_targets: Vec::new(),
+    };
+    let narrow = NetworkDeclaration {
+        net_public: false,
+        net_hosts: vec![HostRule {
+            host: "api.example.com".into(),
+            schemes: vec!["https".into()],
+            ports: vec![443],
+        }],
+        public_ports: Vec::new(),
+        tcp_targets: Vec::new(),
+    };
+
+    let v1_broad = install_user_archive(
+        &mut installer,
+        &make_net_pkg("1.0.0", broad.clone()),
+        None,
+        None,
+    );
+    let v2_narrow = install_user_archive(
+        &mut installer,
+        &make_net_pkg("2.0.0", narrow.clone()),
+        None,
+        Some((v1_broad.installation_id.clone(), v1_broad.digest)),
+    );
+    assert_eq!(
+        installer.rollback_failed_update(&v2_narrow).unwrap(),
+        None,
+        "rollback must refuse resurrecting broader *.example.com over narrowed api.example.com"
+    );
+
+    // Conversely, rolling back from a broader candidate to a narrower v1 is safe and permitted.
+    let v3_narrow = install_user_archive(
+        &mut installer,
+        &make_net_pkg("3.0.0", narrow),
+        None,
+        Some((v2_narrow.installation_id.clone(), v2_narrow.digest)),
+    );
+    let v3_confirmed = installer.confirm_update(&v3_narrow).unwrap();
+    let v4_broad = install_user_archive(
+        &mut installer,
+        &make_net_pkg("4.0.0", broad),
+        None,
+        Some((v3_confirmed.installation_id.clone(), v3_confirmed.digest)),
+    );
+    let rolled = installer.rollback_failed_update(&v4_broad).unwrap();
+    assert_eq!(
+        rolled.map(|r| r.digest),
+        Some(v3_confirmed.digest),
+        "rollback to strictly narrower network declaration is permitted"
+    );
+
+    // Staged Storage invariants (5.1, 5.4, 5.7):
+    let state_dir = dir.0.join("plugin-v2-state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let inst = "fedcba9876543210fedcba9876543210".to_owned();
+    let digest_v1 = [0x01u8; 32];
+    let digest_v2 = [0x02u8; 32];
+    let vault = CredentialVault::in_memory();
+    let ledger = Ledger::default();
+    let cancel = HttpCancel::default();
+
+    // Seed confirmed v1 state.
+    let s1 = Storage::new_with_staging(
+        state_dir.clone(),
+        inst.clone(),
+        digest_v1,
+        vault.clone(),
+        ledger.clone(),
+        false,
+    )
+    .unwrap();
+    s1.write_state("k", Some("v1"), &cancel).unwrap();
+
+    // Open v2 in staged mode:
+    let s2 = std::sync::Arc::new(
+        Storage::new_with_staging(
+            state_dir.clone(),
+            inst.clone(),
+            digest_v2,
+            vault.clone(),
+            ledger.clone(),
+            true,
+        )
+        .unwrap(),
+    );
+    // 5.4: SecretWrite during staged mode MUST be rejected with BadState and never mutate vault!
+    let net = NetworkGrant::new(
+        inst.clone(),
+        BTreeSet::from([Capability::Secrets]),
+        NetworkDeclaration::default(),
+        &ledger,
+    )
+    .unwrap();
+    let exec =
+        StorageExecutor::new(s2.clone(), net, BTreeSet::from([Capability::Secrets])).unwrap();
+    let ctx = crate::actor::TaskContext {
+        instance_id: Id(1),
+        window: None,
+        owner: inst.clone(),
+        role: Role::Control,
+        generation: Generation::default(),
+        cancel: cancel.clone(),
+        ledger: ledger.clone(),
+    };
+    let secret_res = crate::actor::Executor::prepare(
+        &exec,
+        Task::SecretWrite {
+            bucket: CredentialBucket::Plugin,
+            key: "tok".into(),
+            value: Some("leaked".into()),
+        },
+        &BTreeMap::new(),
+        ctx,
+    );
+    assert_eq!(secret_res.err(), Some(ErrorCode::BadState));
+    assert_eq!(
+        vault
+            .try_get_secret(&format!("plugin-v2.{inst}"), "p.tok")
+            .unwrap(),
+        None
+    );
+
+    // Staged state write does not mutate confirmed file yet, and confirmed-mode open crash recovery promotes it!
+    s2.write_state("k", Some("v2-staged"), &cancel).unwrap();
+    assert_eq!(
+        s1.read_state("k", &cancel).unwrap().0.as_deref(),
+        Some("v1")
+    );
+    assert!(s2.verify_staged().is_ok());
+
+    // Simulate confirmed-mode open recovery after crash between confirm_update and commit_staged:
+    let recovered = Storage::new_with_staging(
+        state_dir.clone(),
+        inst.clone(),
+        digest_v2,
+        vault.clone(),
+        ledger.clone(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        recovered.read_state("k", &cancel).unwrap().0.as_deref(),
+        Some("v2-staged")
+    );
+    assert!(!has_any_staged_state_file(&state_dir, &inst));
+
+    // 5.7: Base revision mismatch blocks commit_staged from clobbering newer confirmed writes!
+    let s3_staged = Storage::new_with_staging(
+        state_dir.clone(),
+        inst.clone(),
+        [0x03u8; 32],
+        vault,
+        ledger,
+        true,
+    )
+    .unwrap();
+    s3_staged
+        .write_state("k", Some("v3-stale"), &cancel)
+        .unwrap();
+    recovered
+        .write_state("k", Some("v2-newer"), &cancel)
+        .unwrap();
+    assert_eq!(s3_staged.verify_staged(), Err(ErrorCode::StaleHandle));
+    assert_eq!(s3_staged.commit_staged(), Err(ErrorCode::StaleHandle));
+    assert_eq!(
+        recovered.read_state("k", &cancel).unwrap().0.as_deref(),
+        Some("v2-newer")
+    );
 }

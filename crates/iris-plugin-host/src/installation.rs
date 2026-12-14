@@ -16,7 +16,9 @@ use super::{
 };
 pub(crate) use dev::DevReloadDecision;
 pub use faults::{FaultIsolationRecord, FaultVersionRecord};
-pub(crate) use faults::{FaultStore, InitFailureCause};
+pub(crate) use faults::{
+    FaultStore, InitFailureCause, NORMAL_INIT_FAILURE_THRESHOLD, UPDATE_CANDIDATE_FAILURE_THRESHOLD,
+};
 pub(crate) use github::GithubUpgradeDecision;
 use iris_api::v2::{Capability, ErrorCode, MESSAGE_LIMIT, Manifest, NetworkDeclaration};
 use iris_core::bounded_json::decode;
@@ -581,17 +583,14 @@ impl Installer {
         {
             return Ok(None);
         }
-        if FaultStore::new(&self.root)
-            .version_state(
-                &current.installation_id,
-                &prev_pkg.manifest.version,
-                prev.digest,
-            )
-            .ok()
-            .flatten()
-            .is_some_and(|entry| entry.suspended)
-        {
-            return Ok(None);
+        match FaultStore::new(&self.root).version_state(
+            &current.installation_id,
+            &prev_pkg.manifest.version,
+            prev.digest,
+        ) {
+            Ok(Some(entry)) if entry.suspended => return Ok(None),
+            Ok(_) => {}
+            Err(_) => return Ok(None),
         }
         // Never resurrect permissions that were revoked or dropped in the current installation.
         let safe_grants: BTreeSet<Capability> = prev
@@ -600,6 +599,17 @@ impl Installer {
             .copied()
             .filter(|cap| prev_pkg.manifest.permissions.contains(cap))
             .collect();
+        // Never resurrect network destinations, ports, schemes, public access, or TCP targets
+        // that were narrowed or revoked in `current.network`.
+        if safe_grants.iter().any(|cap| {
+            matches!(
+                cap,
+                Capability::NetHttp | Capability::NetWs | Capability::NetTcp
+            )
+        }) && !network_is_subset(&prev.network, &current.network)
+        {
+            return Ok(None);
+        }
         if validate_approval_parts(&prev_pkg.manifest, &safe_grants, &prev.network).is_err() {
             return Ok(None);
         }
@@ -878,6 +888,94 @@ fn validate_approval_parts(
     }
     Ok(())
 }
+
+fn host_rule_covers(superset: &str, subset: &str) -> bool {
+    if superset == subset {
+        return true;
+    }
+    if let Some(sup_base) = superset.strip_prefix("*.") {
+        if let Some(sub_base) = subset.strip_prefix("*.") {
+            sub_base == sup_base || crate::url_resolver::matches_host(superset, sub_base)
+        } else {
+            crate::url_resolver::matches_host(superset, subset)
+        }
+    } else {
+        false
+    }
+}
+
+fn is_public_rule_host(host: &str) -> bool {
+    let base = host.strip_prefix("*.").unwrap_or(host);
+    if let Ok(ip) = base.parse::<std::net::IpAddr>() {
+        return iris_base::net::http_client::address_kind(ip)
+            == iris_base::net::http_client::AddressKind::Public;
+    }
+    let d = base.trim_end_matches('.').to_ascii_lowercase();
+    !d.is_empty()
+        && d != "localhost"
+        && !d.ends_with(".localhost")
+        && !d.ends_with(".local")
+        && !d.ends_with(".internal")
+        && d.contains('.')
+}
+
+/// Returns `true` iff every destination/scheme/port/public/TCP target permitted by `prev`
+/// is also permitted by `current` (so rolling back never widens network authority).
+pub(crate) fn network_is_subset(prev: &NetworkDeclaration, current: &NetworkDeclaration) -> bool {
+    let mut prev = prev.clone();
+    let mut current = current.clone();
+    if crate::url_resolver::validate_declaration(&mut prev).is_err()
+        || crate::url_resolver::validate_declaration(&mut current).is_err()
+    {
+        return false;
+    }
+    if prev.net_public {
+        if !current.net_public {
+            return false;
+        }
+        if prev
+            .public_ports
+            .iter()
+            .any(|p| !matches!(p, 80 | 443) && !current.public_ports.contains(p))
+        {
+            return false;
+        }
+    }
+    for prev_rule in &prev.net_hosts {
+        let public_host = is_public_rule_host(&prev_rule.host);
+        for scheme in &prev_rule.schemes {
+            for &port in &prev_rule.ports {
+                let covered_by_public = current.net_public
+                    && public_host
+                    && (matches!(port, 80 | 443) || current.public_ports.contains(&port));
+                let covered_by_host = current.net_hosts.iter().any(|cur_rule| {
+                    host_rule_covers(&cur_rule.host, &prev_rule.host)
+                        && cur_rule.schemes.contains(scheme)
+                        && cur_rule.ports.contains(&port)
+                });
+                if !covered_by_public && !covered_by_host {
+                    return false;
+                }
+            }
+        }
+    }
+    for prev_rule in &prev.tcp_targets {
+        for scheme in &prev_rule.schemes {
+            for &port in &prev_rule.ports {
+                let covered = current.tcp_targets.iter().any(|cur_rule| {
+                    cur_rule.host == prev_rule.host
+                        && cur_rule.schemes.contains(scheme)
+                        && cur_rule.ports.contains(&port)
+                });
+                if !covered {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

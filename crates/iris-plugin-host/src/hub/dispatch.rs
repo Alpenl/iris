@@ -26,6 +26,21 @@ impl Worker {
                     window.snapshot = Some(snapshot);
                 }
             }
+            Command::SyncChapters {
+                window,
+                duration,
+                chapters,
+            } => {
+                if let Some(window) = self.active_window_mut(window) {
+                    let snap = window
+                        .snapshot
+                        .get_or_insert_with(iris_api::v2::source::PlaybackSnapshot::default);
+                    snap.duration = duration;
+                    if !chapters.is_empty() {
+                        snap.chapters = chapters;
+                    }
+                }
+            }
             Command::Open { inbox, snapshot } => {
                 let (closed, generation) = {
                     let state = inbox.lock();
@@ -59,6 +74,7 @@ impl Worker {
                     state.generation = generation;
                     let subtitle_session = state.subtitle_session_id;
                     if generation.media != old_generation.media {
+                        state.snapshot = None;
                         state.subtitle_media_id = generation.media;
                     }
                     (old_generation, subtitle_session, state.inbox.clone())
@@ -74,6 +90,11 @@ impl Worker {
                     if plugin.attached.contains(&window)
                         && let Some(control) = &mut plugin.control
                     {
+                        if generation.media != old_generation.media
+                            && plugin.standby_since.is_some()
+                        {
+                            plugin.standby_missed_snapshot = true;
+                        }
                         if plugin.failure.is_some() {
                             if generation.media != old_generation.media {
                                 let _ = control.close_window(window);
@@ -182,7 +203,29 @@ impl Worker {
                 if hold_ui {
                     state.ui_windows.insert(window);
                 }
+                let resync_standby = state.standby_since.is_some()
+                    && std::mem::take(&mut state.standby_missed_snapshot);
                 state.clear_standby(&telemetry);
+                if resync_standby
+                    && state.attached.contains(&window)
+                    && let Some(control) = &state.control
+                    && control.status() == Status::Ready
+                    && let Some(win) = self.windows.get(&window)
+                    && let Some(snap) = win.snapshot.clone()
+                    && (control.installed().grants.contains(&Capability::ReadState)
+                        || control
+                            .installed()
+                            .grants
+                            .contains(&Capability::ReadChapters))
+                {
+                    let _ = control.send(
+                        window,
+                        HostEvent::StateChanged {
+                            generation: win.generation,
+                            snapshot: snap,
+                        },
+                    );
+                }
                 self.dirty = true;
             }
             Command::ReleaseUi { window, plugin } => {
@@ -196,8 +239,8 @@ impl Worker {
                     return;
                 }
                 let telemetry = self.config.runtime.resources.telemetry.clone();
-                let retry_info = {
-                    let Some(state) = self.plugins.get_mut(&plugin) else {
+                let precheck = {
+                    let Some(state) = self.plugins.get(&plugin) else {
                         self.error(window, Some(plugin), None, ErrorCode::StaleHandle, None);
                         return;
                     };
@@ -205,9 +248,26 @@ impl Worker {
                         self.error(window, Some(plugin), None, ErrorCode::StaleHandle, None);
                         return;
                     }
-                    let rec = state.record.as_ref().ok().cloned();
-                    let ver = state.manifest.as_ref().map(|m| m.version.clone());
-                    let was_suspended = state.fault_suspended;
+                    (
+                        state.record.as_ref().ok().cloned(),
+                        state.manifest.as_ref().map(|m| m.version.clone()),
+                        state.fault_suspended,
+                    )
+                };
+                if let (Some(rec), Some(ver), true) = precheck
+                    && let Err(err) = self.fault_store.prepare_manual_retry(
+                        &rec.installation_id,
+                        &ver,
+                        rec.digest,
+                    )
+                {
+                    log::warn!(
+                        "fault store manual retry failed for `{plugin}` ({err:?}); staying suspended Fail-Closed"
+                    );
+                    self.error(window, Some(plugin), None, err, None);
+                    return;
+                }
+                if let Some(state) = self.plugins.get_mut(&plugin) {
                     state.stop_with_telemetry(&telemetry);
                     if let Some(control) = state.control.take()
                         && !control.is_quiescent()
@@ -223,14 +283,6 @@ impl Worker {
                     state.ui_windows.insert(window);
                     state.status = PluginStatus::Dormant;
                     state.runtime_state = RuntimeState::Dormant;
-                    (rec, ver, was_suspended)
-                };
-                if let (Some(rec), Some(ver), true) = retry_info {
-                    let _ = self.fault_store.prepare_manual_retry(
-                        &rec.installation_id,
-                        &ver,
-                        rec.digest,
-                    );
                 }
                 self.dirty = true;
             }
@@ -256,7 +308,7 @@ impl Worker {
             }
             Command::Enabled { plugin, enabled } => {
                 let telemetry = self.config.runtime.resources.telemetry.clone();
-                let mut disabled_inst = None;
+                let mut disabled_target = None;
                 if let Some(state) = self.plugins.get_mut(&plugin) {
                     state.enabled = enabled;
                     if enabled {
@@ -266,19 +318,20 @@ impl Worker {
                         state.restart = state.is_declarative();
                         self.config.disabled.remove(&plugin);
                     } else {
-                        disabled_inst = state
+                        disabled_target = state
                             .record
                             .as_ref()
                             .ok()
-                            .map(|r| r.installation_id.clone());
+                            .map(|r| (plugin.clone(), r.installation_id.clone()));
                         state.restart = false;
                         state.stop_with_telemetry(&telemetry);
                         self.config.disabled.insert(plugin);
                     }
                     self.dirty = true;
                 }
-                if let Some(inst_id) = disabled_inst {
+                if let Some((plugin_id, inst_id)) = disabled_target {
                     self.shared.subtitle_transfers.revoke_installation(&inst_id);
+                    self.fail_plugin_requests(&plugin_id, &inst_id, ErrorCode::Cancelled);
                 }
             }
             Command::Uninstall {
@@ -339,6 +392,7 @@ impl Worker {
                     self.config.disabled = disabled;
                 }
                 let telemetry = self.config.runtime.resources.telemetry.clone();
+                let mut stopped_targets = Vec::new();
                 for (id, plugin) in &mut self.plugins {
                     let enabled = !self.config.disabled.contains(id);
                     plugin.enabled = enabled;
@@ -350,10 +404,12 @@ impl Worker {
                         plugin.failure = None;
                     }
                     if let Ok(rec) = &plugin.record {
-                        self.shared
-                            .subtitle_transfers
-                            .revoke_installation(&rec.installation_id);
+                        stopped_targets.push((id.clone(), rec.installation_id.clone()));
                     }
+                }
+                for (id, inst_id) in stopped_targets {
+                    self.shared.subtitle_transfers.revoke_installation(&inst_id);
+                    self.fail_plugin_requests(&id, &inst_id, ErrorCode::Cancelled);
                 }
                 self.rescan = true;
                 self.dirty = true;
@@ -361,6 +417,7 @@ impl Worker {
             Command::SyncDisabled { disabled } => {
                 self.config.disabled = disabled;
                 let telemetry = self.config.runtime.resources.telemetry.clone();
+                let mut disabled_targets = Vec::new();
                 for (id, plugin) in &mut self.plugins {
                     let enabled = !self.config.disabled.contains(id);
                     if plugin.enabled != enabled {
@@ -374,13 +431,15 @@ impl Worker {
                             plugin.restart = false;
                             plugin.stop_with_telemetry(&telemetry);
                             if let Ok(rec) = &plugin.record {
-                                self.shared
-                                    .subtitle_transfers
-                                    .revoke_installation(&rec.installation_id);
+                                disabled_targets.push((id.clone(), rec.installation_id.clone()));
                             }
                         }
                         self.dirty = true;
                     }
+                }
+                for (id, inst_id) in disabled_targets {
+                    self.shared.subtitle_transfers.revoke_installation(&inst_id);
+                    self.fail_plugin_requests(&id, &inst_id, ErrorCode::Cancelled);
                 }
             }
             Command::Review { window, id, path } => {
@@ -482,12 +541,8 @@ impl Worker {
         wake_if_dormant: bool,
         attachment: Option<(Id, Arc<Blob>)>,
     ) -> Result<(), (ErrorCode, Option<Arc<RequestTicket>>)> {
-        let seek_tolerant_event = matches!(
-            event,
-            HostEvent::SubtitleTranslateRequest { .. }
-                | HostEvent::SubtitleTransferCompleted { .. }
-                | HostEvent::WorkbenchRegionRequest { .. }
-        );
+        let context_scoped_event = is_context_scoped_event(&event);
+        let seek_tolerant_event = is_media_seek_tolerant_event(&event);
         let state = match self.active_window_mut(window) {
             Some(w) => w,
             None => return Err((ErrorCode::StaleHandle, request)),
@@ -496,7 +551,10 @@ impl Worker {
             let s = state.inbox.lock();
             (s.closed, s.generation)
         };
-        let gen_ok = if seek_tolerant_event {
+        let gen_ok = if context_scoped_event {
+            generation.context == state.generation.context
+                && generation.context == inbox_gen.context
+        } else if seek_tolerant_event {
             generation.media == state.generation.media
                 && generation.context == state.generation.context
                 && generation.media == inbox_gen.media
@@ -512,6 +570,8 @@ impl Worker {
         {
             state.snapshot = Some(snapshot.clone());
         }
+        let latest_snapshot = state.snapshot.clone();
+        let current_generation = state.generation;
         let telemetry = self.config.runtime.resources.telemetry.clone();
         let Some(entry) = self.plugins.get_mut(plugin) else {
             return Err((ErrorCode::StaleHandle, request));
@@ -538,8 +598,31 @@ impl Worker {
                 .as_ref()
                 .is_some_and(|c| c.status() == Status::Ready);
         if is_ready_attached {
-            if wake_if_dormant {
+            if entry.standby_since.is_some() {
+                if !wake_if_dormant {
+                    // Never deliver passive broadcasts/ticks to a Standby plugin
+                    // (otherwise `pending_actor_work` resets `standby_since` every tick).
+                    entry.standby_missed_snapshot = true;
+                    return Ok(());
+                }
                 entry.clear_standby(&telemetry);
+                if std::mem::take(&mut entry.standby_missed_snapshot)
+                    && let Some(control) = entry.control.as_ref()
+                    && (control.installed().grants.contains(&Capability::ReadState)
+                        || control
+                            .installed()
+                            .grants
+                            .contains(&Capability::ReadChapters))
+                {
+                    let snap = latest_snapshot.unwrap_or_default();
+                    let _ = control.send(
+                        window,
+                        HostEvent::StateChanged {
+                            generation: current_generation,
+                            snapshot: snap,
+                        },
+                    );
+                }
             }
             return self
                 .send_attached(
@@ -586,13 +669,11 @@ impl Worker {
         attachment: Option<(Id, Arc<Blob>)>,
     ) -> Result<(), ErrorCode> {
         let state = self.active_window(window).ok_or(ErrorCode::StaleHandle)?;
-        let seek_tolerant_event = matches!(
-            event,
-            HostEvent::SubtitleTranslateRequest { .. }
-                | HostEvent::SubtitleTransferCompleted { .. }
-                | HostEvent::WorkbenchRegionRequest { .. }
-        );
-        let gen_ok = if seek_tolerant_event {
+        let context_scoped_event = is_context_scoped_event(&event);
+        let seek_tolerant_event = is_media_seek_tolerant_event(&event);
+        let gen_ok = if context_scoped_event {
+            generation.context == state.generation.context
+        } else if seek_tolerant_event {
             generation.media == state.generation.media
                 && generation.context == state.generation.context
         } else {
@@ -601,11 +682,31 @@ impl Worker {
         if !gen_ok {
             return Err(ErrorCode::StaleHandle);
         }
+        let latest_snapshot = state.snapshot.clone();
+        let current_generation = state.generation;
         let plugin_entry = self.plugins.get(plugin).ok_or(ErrorCode::StaleHandle)?;
         let control = plugin_entry
             .control
             .as_ref()
             .ok_or(ErrorCode::Backpressure)?;
+        if let HostEvent::WorkbenchRegionRequest { duration, .. } = &event
+            && control
+                .installed()
+                .grants
+                .contains(&Capability::ReadChapters)
+        {
+            let snap = latest_snapshot.unwrap_or_else(|| iris_api::v2::source::PlaybackSnapshot {
+                duration: *duration,
+                ..Default::default()
+            });
+            let _ = control.send(
+                window,
+                HostEvent::StateChanged {
+                    generation: current_generation,
+                    snapshot: snap,
+                },
+            );
+        }
         if let Some(request) = request {
             if request.owner != control.installed().installation_id || request.cancel.is_cancelled()
             {
@@ -1233,6 +1334,30 @@ fn binding_id(notice: &Notice) -> Option<String> {
         Notice::Error { plugin, .. } => plugin.clone(),
         _ => None,
     }
+}
+
+fn is_context_scoped_event(event: &HostEvent<serde_json::Value>) -> bool {
+    matches!(
+        event,
+        HostEvent::SourceBrowse { .. }
+            | HostEvent::SourceEntryAction { .. }
+            | HostEvent::Command { .. }
+            | HostEvent::Action { .. }
+            | HostEvent::ModalSubmit { .. }
+            | HostEvent::ModalCancel { .. }
+            | HostEvent::SourceManage { .. }
+            | HostEvent::PresetActivated
+            | HostEvent::PresetDeactivated
+    )
+}
+
+fn is_media_seek_tolerant_event(event: &HostEvent<serde_json::Value>) -> bool {
+    matches!(
+        event,
+        HostEvent::SubtitleTranslateRequest { .. }
+            | HostEvent::SubtitleTransferCompleted { .. }
+            | HostEvent::WorkbenchRegionRequest { .. }
+    )
 }
 
 pub(super) fn is_slot_command(command: &HostCommand) -> bool {

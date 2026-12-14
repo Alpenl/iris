@@ -225,6 +225,7 @@ impl WindowSession {
         self.client.advance(next)?;
         self.enhance.reset_for_media(self.generation());
         self.sync_subtitle_window_to_hub();
+        self.sync_retained_dependencies();
         Ok(())
     }
 
@@ -301,7 +302,8 @@ impl WindowSession {
             .iter()
             .find(|p| p.id == plugin_id && self.is_info_available(p))
             .ok_or(ErrorCode::StaleHandle)?;
-        if !chapters.is_empty() && !info.has_capability(Capability::ReadChapters) {
+        let has_chapters_cap = info.has_capability(Capability::ReadChapters);
+        if !chapters.is_empty() && !has_chapters_cap {
             return Err(ErrorCode::Denied);
         }
         let has_region = info
@@ -311,11 +313,16 @@ impl WindowSession {
         if !has_region {
             return Err(ErrorCode::InvalidArgument);
         }
+        if has_chapters_cap {
+            self.client
+                .sync_chapters(duration_secs, chapters.to_vec())?;
+        }
         let generation = self.generation();
         self.active_workbench_regions.insert(
             (plugin_id.to_owned(), region_id.to_owned()),
             generation.media,
         );
+        self.sync_retained_dependencies();
         self.client.send_wake_with_blob(
             plugin_id,
             HostEvent::WorkbenchRegionRequest {
@@ -432,9 +439,9 @@ impl WindowSession {
         let current_gen = self.generation();
         params.generation = current_gen;
         params.media_id = current_gen.media;
-        self.active_subtitle_track_id = Some(params.track_id);
-        self.subtitle_track_revisions
-            .insert(params.track_id, params.track_revision);
+        let session_id = params.session_id;
+        let track_id = params.track_id;
+        let track_revision = params.track_revision;
         let plugin_id = params.plugin_id.clone();
 
         let issued = registry.begin(
@@ -446,6 +453,10 @@ impl WindowSession {
             &ledger,
             diagnostics.as_ref(),
         )?;
+        self.active_subtitle_track_id = Some(track_id);
+        self.subtitle_track_revisions
+            .insert(track_id, track_revision);
+        registry.on_track_revision_changed(session_id, track_id, track_revision);
         self.sync_subtitle_window_to_hub();
         if let Err(err) =
             self.client
@@ -658,6 +669,7 @@ impl WindowSession {
             self.catalog = catalog;
         }
         let current_generation = self.generation();
+        self.flush_pending_annotation_grants(current_generation.media, &mut report);
         for notice in self
             .client
             .poll_bounded(POLL_NOTICE_LIMIT, POLL_ACTION_LIMIT)
@@ -713,7 +725,68 @@ impl WindowSession {
         if report.dirty.theme {
             self.overrides.borrow_mut().take();
         }
+        self.sync_retained_dependencies();
         report
+    }
+
+    pub(super) fn sync_retained_dependencies(&self) {
+        let mut owners = BTreeSet::new();
+        let resolve_owner = |plugin_id: &str| -> Option<String> {
+            self.catalog
+                .plugins
+                .iter()
+                .find(|p| p.id == plugin_id)
+                .and_then(|p| {
+                    p.binding
+                        .as_ref()
+                        .map(|b| b.installed.installation_id.clone())
+                        .or_else(|| p.installed.as_ref().map(|i| i.installation_id.clone()))
+                })
+        };
+        for slots in self.slots.values() {
+            if slots.has_active_content() {
+                owners.insert(slots.binding.installed.installation_id.clone());
+            }
+        }
+        for (plugin_id, _) in self.active_workbench_regions.keys() {
+            if let Some(owner) = resolve_owner(plugin_id) {
+                owners.insert(owner);
+            }
+        }
+        for (owner, grants) in &self.enhance.selections {
+            if grants.has_live_grants() {
+                owners.insert(owner.clone());
+            }
+        }
+        for plugin_id in self.enhance.pending_annotation_grants.keys() {
+            if let Some(owner) = resolve_owner(plugin_id) {
+                owners.insert(owner);
+            }
+        }
+        if let Some(owner) = &self.enhance.lut_owner {
+            owners.insert(owner.clone());
+        }
+        if let Some(lease) = &self.enhance.timeline {
+            owners.insert(lease.owner().to_owned());
+        }
+        if let Some(bank) = &self.enhance.bank {
+            let guard = bank.lock().unwrap_or_else(PoisonError::into_inner);
+            owners.extend(guard.active_owners());
+        }
+        for (owner, _) in self.enhance.pending.keys() {
+            owners.insert(owner.clone());
+        }
+        {
+            let ready = self
+                .enhance
+                .ready
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for item in &ready.items {
+                owners.insert(item.owner().to_owned());
+            }
+        }
+        self.client.set_retained_session_owners(owners);
     }
 
     fn sent(plugin: Option<&str>, result: Result<(), ErrorCode>) -> PollReport {
@@ -846,6 +919,12 @@ impl WindowSession {
     }
 
     pub fn shutdown(&self) {
+        if let Some(transfers) = self.client.subtitle_transfers() {
+            transfers.revoke_session(self.subtitle_session_id);
+            for &wb_id in &self.alive_workbenches {
+                transfers.revoke_workbench(wb_id);
+            }
+        }
         if let Some(active) = self
             .active_stream
             .lock()
@@ -859,6 +938,7 @@ impl WindowSession {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .shutdown();
+        self.client.set_retained_session_owners(BTreeSet::new());
         self.client.shutdown();
     }
 
@@ -872,6 +952,7 @@ impl WindowSession {
                     b.manifest.entry.is_some()
                         && [
                             Capability::ReadState,
+                            Capability::ReadChapters,
                             Capability::UiOverlay,
                             Capability::MediaEnhance,
                         ]
@@ -1120,6 +1201,7 @@ impl WindowSession {
             cleared = true;
         }
         self.enhance.reset_overlays();
+        self.sync_retained_dependencies();
         cleared
     }
 
@@ -1196,6 +1278,7 @@ impl WindowSession {
         if let Some(slot) = self.slots.get_mut(id) {
             slot.dismiss_modal();
         }
+        self.sync_retained_dependencies();
     }
 
     /// Submits a plugin modal form (`action: None` for the primary submit button,

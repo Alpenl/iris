@@ -31,6 +31,7 @@ pub(crate) struct Resources {
 }
 
 impl Resources {
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn new() -> Result<Self, ErrorCode> {
         Self::with_telemetry(Arc::new(PluginLifecycleTelemetry::default()))
     }

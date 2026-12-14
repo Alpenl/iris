@@ -340,13 +340,16 @@ impl StartupHealthStore {
         }
     }
 
-    /// Clears `in_progress = false` without incrementing `consecutive_incomplete_starts`.
+    /// Clears `in_progress = false` without incrementing `consecutive_incomplete_starts`,
+    /// strictly when *this* store instance claimed `in_progress` (via
+    /// [`Self::begin_normal_launch`] or [`Self::begin_normal_retry_after_prompt`]).
     ///
-    /// Intended for user-cancelled recovery dialogs or clean early exits before
-    /// the first window opens (such as forwarding CLI arguments to an existing
-    /// instance).
+    /// Never clears an unclaimed on-disk `in_progress` left by a prior crash or
+    /// another live instance. Callers should handle `--help`/`--version` and
+    /// single-instance argument forwarding strictly before calling
+    /// [`Self::begin_normal_launch`].
     pub fn cancel_pending_launch(&mut self) {
-        if self.record.in_progress || self.claimed_in_progress {
+        if self.claimed_in_progress {
             self.record.in_progress = false;
             self.record.in_progress_pid = None;
             self.record.in_progress_started_ms = None;
@@ -587,6 +590,36 @@ mod tests {
         launch4.cancel_pending_launch();
         assert!(!launch4.record().in_progress);
         assert_eq!(launch4.record().consecutive_incomplete_starts, 2);
+    }
+
+    #[test]
+    fn cancel_pending_launch_never_erases_unclaimed_prior_crash() {
+        let dir = TestDir::new("safe-mode-cancel-unclaimed");
+
+        // Primary launch 1 starts and crashes (or is still running) with in_progress = true.
+        let mut primary = StartupHealthStore::in_config_dir(dir.path());
+        assert_eq!(
+            primary.begin_normal_launch(7001, 10_000),
+            StartupDecision::ProceedNormal
+        );
+        assert!(primary.record().in_progress);
+
+        // Secondary / early-exit process opens the store WITHOUT calling begin_normal_launch
+        // and calls cancel_pending_launch(): MUST NOT clear the unclaimed on-disk in_progress!
+        let mut secondary = StartupHealthStore::in_config_dir(dir.path());
+        assert!(secondary.record().in_progress);
+        secondary.cancel_pending_launch();
+        assert!(secondary.record().in_progress);
+        assert_eq!(secondary.record().in_progress_pid, Some(7001));
+
+        // Fresh reload verifies disk still records the unclaimed crash and counts it.
+        let mut next = StartupHealthStore::in_config_dir(dir.path());
+        assert!(next.record().in_progress);
+        assert_eq!(
+            next.begin_normal_launch(7002, 20_000),
+            StartupDecision::ProceedNormal
+        );
+        assert_eq!(next.record().consecutive_incomplete_starts, 1);
     }
 
     #[test]

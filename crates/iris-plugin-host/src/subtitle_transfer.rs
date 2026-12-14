@@ -17,7 +17,7 @@
 use crate::{
     diagnostics::{DiagnosticSource, DiagnosticsStore},
     instance::{Blob, next_id},
-    ledger::Ledger,
+    ledger::{Ledger, Resource},
     url_resolver::validate_headers,
 };
 use iris_api::v2::{
@@ -25,16 +25,20 @@ use iris_api::v2::{
     enhance::SubtitleFormat,
 };
 use iris_base::net::http_client::{
-    HttpBody, HttpCancel, HttpProxyMode, NetworkScope, connect_http_transport, http_request_target,
+    AddressKind, ConnectionPolicy, HttpBody, HttpCancel, HttpClientError, HttpProxyMode,
+    NetworkScope, address_kind, connect_http_transport, http_request_target,
+    is_public_or_tun_domain_ip,
 };
 use std::{
+    any::Any,
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     io::{Read, Write},
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use url::Url;
+use url::{Host, Url};
 
 pub const SUBTITLE_TRANSFER_MAX_BYTES: usize = 1024 * 1024;
 const SUBTITLE_TEMPLATE_MAX_BYTES: usize = 64 * 1024;
@@ -108,6 +112,8 @@ pub(crate) struct PreparedSubtitleTransfer {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub cancel: HttpCancel,
+    pub ledger: Ledger,
+    pub owner: String,
     pub allow_loopback_http: bool,
 }
 
@@ -126,6 +132,7 @@ struct GrantEntry {
     max_payload_bytes: usize,
     source_text: Arc<str>,
     cancel: HttpCancel,
+    ledger: Ledger,
 }
 
 #[derive(Default)]
@@ -302,7 +309,12 @@ impl SubtitleTransferRegistry {
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             sweep_expired(&mut inner.grants, now);
-            if inner.grants.len() >= MAX_ACTIVE_SUBTITLE_GRANTS {
+            let active_count = inner
+                .grants
+                .values()
+                .filter(|e| !e.grant.completed && !e.grant.revoked && now <= e.grant.expires_at)
+                .count();
+            if active_count >= MAX_ACTIVE_SUBTITLE_GRANTS {
                 return Err(reject(
                     ErrorCode::QuotaExceeded,
                     "subtitle_transfer_active_grant_limit",
@@ -316,6 +328,7 @@ impl SubtitleTransferRegistry {
                     max_payload_bytes,
                     source_text: Arc::from(params.source_text),
                     cancel: HttpCancel::default(),
+                    ledger: ledger.clone(),
                 },
             );
         }
@@ -415,21 +428,24 @@ impl SubtitleTransferRegistry {
         let pinned_url = resolve_pinned_endpoint(approved_raw, endpoint, allow_loopback)
             .map_err(|code| reject(code, "subtitle_transfer_destination_mismatch"))?;
 
+        let effective_content_type = resolve_content_type(content_type, headers)
+            .map_err(|code| reject(code, "subtitle_transfer_invalid_content_type"))?;
+
         let body = render_transfer_body(
             template_str,
             &entry.source_text,
-            content_type,
+            effective_content_type.as_deref(),
             entry.max_payload_bytes,
         )
         .map_err(|code| reject(code, "subtitle_transfer_body_limit"))?;
 
-        let mut merged_headers = headers.to_vec();
-        if let Some(ct) = content_type
-            && !merged_headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-        {
-            merged_headers.push(("Content-Type".to_owned(), ct.trim().to_owned()));
+        let mut merged_headers: Vec<(String, String)> = headers
+            .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("content-type"))
+            .cloned()
+            .collect();
+        if let Some(ct) = effective_content_type {
+            merged_headers.push(("Content-Type".to_owned(), ct));
         }
         validate_headers(&merged_headers)
             .map_err(|code| reject(code, "subtitle_transfer_invalid_headers"))?;
@@ -444,6 +460,8 @@ impl SubtitleTransferRegistry {
             headers: merged_headers,
             body,
             cancel,
+            ledger: entry.ledger.clone(),
+            owner: entry.grant.installation_id.clone(),
             allow_loopback_http: allow_loopback,
         })
     }
@@ -452,6 +470,7 @@ impl SubtitleTransferRegistry {
     /// atomically marks the grant completed (single-use).
     /// Ordinary seek does NOT invalidate; media change, track revision bump,
     /// revocation, workbench closure, digest change, or replay all return `Err`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn verify_and_consume_submission(
         &self,
@@ -464,6 +483,31 @@ impl SubtitleTransferRegistry {
         ctx: &SubtitleBindingContext,
         diagnostics: Option<&DiagnosticsStore>,
     ) -> Result<SubtitleTransferGrant, ErrorCode> {
+        self.verify_and_consume_submission_with_cancel(
+            plugin_id,
+            request_id,
+            media,
+            generation,
+            format,
+            subtitle_bytes,
+            ctx,
+            diagnostics,
+        )
+        .map(|(grant, _)| grant)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_and_consume_submission_with_cancel(
+        &self,
+        plugin_id: &str,
+        request_id: Id,
+        media: Id,
+        generation: Generation,
+        format: SubtitleFormat,
+        subtitle_bytes: &[u8],
+        ctx: &SubtitleBindingContext,
+        diagnostics: Option<&DiagnosticsStore>,
+    ) -> Result<(SubtitleTransferGrant, HttpCancel), ErrorCode> {
         let reject = |code: ErrorCode, reason: &'static str| -> ErrorCode {
             record_transfer_diag(diagnostics, plugin_id, code, reason);
             code
@@ -490,7 +534,7 @@ impl SubtitleTransferRegistry {
             .map_err(|(code, reason)| reject(code, reason))?;
 
         entry.grant.completed = true;
-        Ok(entry.grant.clone())
+        Ok((entry.grant.clone(), entry.cancel.clone()))
     }
 
     pub(crate) fn get_grant(&self, request_id: Id) -> Option<SubtitleTransferGrant> {
@@ -547,6 +591,23 @@ impl SubtitleTransferRegistry {
             let mut out = Vec::new();
             for entry in inner.grants.values_mut() {
                 if entry.grant.installation_id == installation_id && !entry.grant.revoked {
+                    entry.grant.revoked = true;
+                    out.push(entry.cancel.clone());
+                }
+            }
+            out
+        };
+        for cancel in cancels {
+            cancel.cancel();
+        }
+    }
+
+    pub(crate) fn revoke_session(&self, session_id: Id) {
+        let cancels: Vec<HttpCancel> = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for entry in inner.grants.values_mut() {
+                if entry.grant.session_id == session_id && !entry.grant.revoked {
                     entry.grant.revoked = true;
                     out.push(entry.cancel.clone());
                 }
@@ -676,6 +737,106 @@ pub(crate) fn execute_scoped_transfer_http(
     }
 }
 
+struct PinnedPublicPolicy {
+    pinned_scheme: String,
+    pinned_host: String,
+    pinned_port: u16,
+    cancel: HttpCancel,
+    ledger: Ledger,
+    owner: String,
+}
+
+impl PinnedPublicPolicy {
+    fn for_url(
+        url: &Url,
+        cancel: HttpCancel,
+        ledger: Ledger,
+        owner: String,
+    ) -> Result<Self, ErrorCode> {
+        let host = url.host_str().ok_or(ErrorCode::Denied)?;
+        let port = url.port_or_known_default().ok_or(ErrorCode::Denied)?;
+        Ok(Self {
+            pinned_scheme: url.scheme().to_owned(),
+            pinned_host: host.to_owned(),
+            pinned_port: port,
+            cancel,
+            ledger,
+            owner,
+        })
+    }
+}
+
+impl ConnectionPolicy for PinnedPublicPolicy {
+    fn check_url(&self, url: &Url) -> anyhow::Result<()> {
+        if self.cancel.is_cancelled() {
+            return Err(HttpClientError::Cancelled.into());
+        }
+        if url.scheme() != "https" || url.scheme() != self.pinned_scheme {
+            return Err(HttpClientError::Denied.into());
+        }
+        let host = url.host_str().ok_or(HttpClientError::Denied)?;
+        let port = url.port_or_known_default().ok_or(HttpClientError::Denied)?;
+        if !host.eq_ignore_ascii_case(&self.pinned_host) || port != self.pinned_port {
+            return Err(HttpClientError::Denied.into());
+        }
+        if is_non_public_transfer_host(url) {
+            return Err(HttpClientError::Denied.into());
+        }
+        Ok(())
+    }
+
+    fn check_address(&self, url: &Url, addr: SocketAddr) -> anyhow::Result<()> {
+        self.check_url(url)?;
+        if addr.port() != self.pinned_port {
+            return Err(HttpClientError::Denied.into());
+        }
+        let ip = addr.ip().to_canonical();
+        let is_domain = matches!(url.host(), Some(Host::Domain(_)));
+        let allowed = address_kind(ip) == AddressKind::Public
+            || (is_domain && is_public_or_tun_domain_ip(ip));
+        if allowed {
+            Ok(())
+        } else {
+            Err(HttpClientError::Denied.into())
+        }
+    }
+
+    fn cancel(&self) -> &HttpCancel {
+        &self.cancel
+    }
+
+    fn reserve_dns(&self) -> anyhow::Result<Box<dyn Any + Send + Sync>> {
+        let lease = self
+            .ledger
+            .reserve(
+                &self.owner,
+                &[(Resource::Dns, 1), (Resource::HostBytes, 8192)],
+            )
+            .map_err(|_| anyhow::anyhow!("subtitle transfer DNS quota exceeded"))?;
+        Ok(Box::new(lease))
+    }
+}
+
+fn map_transport_error(err: &anyhow::Error, cancel: &HttpCancel) -> ErrorCode {
+    if cancel.is_cancelled() {
+        return ErrorCode::Cancelled;
+    }
+    for cause in err.chain() {
+        if let Some(http_err) = cause.downcast_ref::<HttpClientError>() {
+            return match http_err {
+                HttpClientError::Cancelled => ErrorCode::Cancelled,
+                HttpClientError::Timeout => ErrorCode::Timeout,
+                HttpClientError::Denied => ErrorCode::Denied,
+            };
+        }
+    }
+    if err.to_string().contains("timeout") {
+        ErrorCode::Timeout
+    } else {
+        ErrorCode::IoError
+    }
+}
+
 fn run_pinned_post(plan: &PreparedSubtitleTransfer) -> Result<(u16, Vec<u8>), ErrorCode> {
     if plan.cancel.is_cancelled() {
         return Err(ErrorCode::Cancelled);
@@ -691,20 +852,18 @@ fn run_pinned_post(plan: &PreparedSubtitleTransfer) -> Result<(u16, Vec<u8>), Er
         if connect_url.scheme() != "https" {
             return Err(ErrorCode::Denied);
         }
-        NetworkScope::new(connect_url.clone())
+        let policy = Arc::new(PinnedPublicPolicy::for_url(
+            &connect_url,
+            plan.cancel.clone(),
+            plan.ledger.clone(),
+            plan.owner.clone(),
+        )?);
+        NetworkScope::authorized(connect_url.clone(), policy)
+            .map_err(|err| map_transport_error(&err, &plan.cancel))?
     };
     let (mut transport, _registration, proxy_mode) =
-        connect_http_transport(&connect_url, &scope, &plan.cancel, Some(deadline)).map_err(
-            |err| {
-                if plan.cancel.is_cancelled() {
-                    ErrorCode::Cancelled
-                } else if err.to_string().contains("timeout") {
-                    ErrorCode::Timeout
-                } else {
-                    ErrorCode::IoError
-                }
-            },
-        )?;
+        connect_http_transport(&connect_url, &scope, &plan.cancel, Some(deadline))
+            .map_err(|err| map_transport_error(&err, &plan.cancel))?;
     let target = http_request_target(&connect_url, &proxy_mode);
     let host = connect_url.host_str().ok_or(ErrorCode::InvalidArgument)?;
     let mut wire = String::with_capacity(256 + target.len());
@@ -926,6 +1085,79 @@ fn is_loopback_url(url: &Url) -> bool {
     matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
 }
 
+fn is_non_public_transfer_host(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(v4)) => address_kind(IpAddr::V4(v4)) != AddressKind::Public,
+        Some(Host::Ipv6(v6)) => address_kind(IpAddr::V6(v6)) != AddressKind::Public,
+        Some(Host::Domain(domain)) => {
+            let d = domain.trim_end_matches('.').to_ascii_lowercase();
+            d.is_empty()
+                || d == "localhost"
+                || d.ends_with(".localhost")
+                || d.ends_with(".local")
+                || d.ends_with(".internal")
+                || !d.contains('.')
+        }
+        None => true,
+    }
+}
+
+fn has_forbidden_encoded_path_chars(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return true;
+            }
+            let Some(hi) = (bytes[i + 1] as char).to_digit(16) else {
+                return true;
+            };
+            let Some(lo) = (bytes[i + 2] as char).to_digit(16) else {
+                return true;
+            };
+            let decoded = ((hi << 4) | lo) as u8;
+            if matches!(decoded, b'.' | b'/' | b'\\' | 0x00..=0x1f | 0x7f) {
+                return true;
+            }
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn resolve_content_type(
+    content_type: Option<&str>,
+    headers: &[(String, String)],
+) -> Result<Option<String>, ErrorCode> {
+    let mut resolved: Option<String> = None;
+    if let Some(ct) = content_type {
+        let trimmed = ct.trim();
+        if trimmed.is_empty() {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        resolved = Some(trimmed.to_owned());
+    }
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("content-type") {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            if let Some(existing) = &resolved {
+                if !existing.eq_ignore_ascii_case(trimmed) {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+            } else {
+                resolved = Some(trimmed.to_owned());
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 fn normalize_transfer_url(raw: &str, allow_loopback_http: bool) -> Result<Url, ErrorCode> {
     if raw.is_empty()
         || raw.len() > 2048
@@ -942,6 +1174,12 @@ fn normalize_transfer_url(raw: &str, allow_loopback_http: bool) -> Result<Url, E
     let scheme_ok = url.scheme() == "https"
         || (allow_loopback_http && url.scheme() == "http" && is_loopback_url(&url));
     if !scheme_ok || url.host_str().is_none() {
+        return Err(ErrorCode::Denied);
+    }
+    if !(allow_loopback_http && is_loopback_url(&url)) && is_non_public_transfer_host(&url) {
+        return Err(ErrorCode::Denied);
+    }
+    if has_forbidden_encoded_path_chars(url.path()) {
         return Err(ErrorCode::Denied);
     }
     Ok(url)
@@ -969,6 +1207,10 @@ fn resolve_pinned_endpoint(
         if requested_endpoint.starts_with("//") {
             return Err(ErrorCode::Denied);
         }
+        let raw_path = requested_endpoint.split(['?', '#']).next().unwrap_or("");
+        if has_forbidden_encoded_path_chars(raw_path) {
+            return Err(ErrorCode::Denied);
+        }
         let joined = approved
             .join(requested_endpoint)
             .map_err(|_| ErrorCode::Denied)?;
@@ -992,6 +1234,9 @@ fn resolve_pinned_endpoint(
             requested.query().map(str::to_owned),
         )
     };
+    if has_forbidden_encoded_path_chars(&path) {
+        return Err(ErrorCode::Denied);
+    }
 
     // Require path to stay within the approved destination path boundary.
     let approved_path = approved.path();
@@ -1061,9 +1306,22 @@ fn render_transfer_body(
 }
 
 fn sweep_expired(grants: &mut BTreeMap<Id, GrantEntry>, now: Instant) {
-    grants.retain(|_, entry| {
-        !entry.grant.completed && !entry.grant.revoked && now <= entry.grant.expires_at
-    });
+    grants.retain(|_, entry| !entry.grant.revoked && now <= entry.grant.expires_at);
+    // Keep recently-completed grants (bounded) so post-consumption revocation or
+    // track revision bumps can still cancel in-flight attachment preparation.
+    const MAX_RETAINED_GRANTS: usize = MAX_ACTIVE_SUBTITLE_GRANTS * 4;
+    if grants.len() > MAX_RETAINED_GRANTS {
+        let excess = grants.len() - MAX_RETAINED_GRANTS;
+        let removable: Vec<Id> = grants
+            .iter()
+            .filter(|(_, e)| e.grant.completed)
+            .take(excess)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in removable {
+            grants.remove(&id);
+        }
+    }
 }
 
 fn record_transfer_diag(
@@ -1080,5 +1338,218 @@ fn record_transfer_diag(
             code,
             &format!("subtitle_transfer rejected ({reason_code})"),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn pinned_public_policy_blocks_rfc1918_and_loopback_dns_rebinding() {
+        let url = Url::parse("https://translate.example.com/v1/translate").unwrap();
+        let policy = PinnedPublicPolicy::for_url(
+            &url,
+            HttpCancel::default(),
+            Ledger::default(),
+            "inst-test".into(),
+        )
+        .unwrap();
+
+        assert!(policy.check_url(&url).is_ok());
+        // Public IPv4 allowed
+        assert!(
+            policy
+                .check_address(
+                    &url,
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443)
+                )
+                .is_ok()
+        );
+        // RFC 1918 private LAN, link-local metadata, and loopback blocked!
+        for forbidden in [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 443),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 443),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 5)), 443),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 443),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8443),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 443),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443),
+        ] {
+            assert!(
+                policy.check_address(&url, forbidden).is_err(),
+                "must reject private/loopback DNS rebind target {forbidden}"
+            );
+        }
+        // Private literal URLs rejected upfront when loopback test mode is off
+        for raw in [
+            "https://192.168.1.5/v1/translate",
+            "https://10.0.0.1/v1/translate",
+            "https://127.0.0.1:8443/v1/translate",
+            "https://[::1]:8443/v1/translate",
+            "https://localhost:8443/v1/translate",
+            "https://router.local/v1/translate",
+        ] {
+            assert_eq!(
+                normalize_transfer_url(raw, false),
+                Err(ErrorCode::Denied),
+                "must reject non-public transfer endpoint {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn encoded_path_traversal_and_header_content_type_conflicts_are_rejected() {
+        let approved = "https://translate.example.com/v1/translate";
+        for bad in [
+            "/v1/translate/%2e%2e/admin",
+            "/v1/translate/%2E%2E/admin",
+            "/v1/translate/%2fadmin",
+            "/v1/translate/%2Fadmin",
+            "/v1/translate/%5cadmin",
+            "/v1/translate/%5Cadmin",
+            "https://translate.example.com/v1/translate/%2e%2e/admin",
+            "/v1/translate/%2",
+            "/v1/translate/%zz",
+        ] {
+            assert_eq!(
+                resolve_pinned_endpoint(approved, bad, false),
+                Err(ErrorCode::Denied),
+                "must reject encoded traversal endpoint {bad}"
+            );
+        }
+        // Legitimate sub-path with encoded query param stays allowed.
+        assert!(resolve_pinned_endpoint(approved, "/v1/translate/batch?next=%2fok", false).is_ok());
+
+        // Content-Type resolution from headers + conflict rejection.
+        let reg = SubtitleTransferRegistry::default();
+        let ledger = Ledger::default();
+        let spec = SubtitleTransferSpec {
+            mode: SubtitleTransferMode::HostMediated,
+            endpoints: vec![approved.into()],
+            max_payload_bytes: None,
+            disclosure: None,
+        };
+        let issue_one = || {
+            reg.begin(
+                BeginSubtitleTranslationParams {
+                    plugin_id: "vendor.tr".into(),
+                    session_id: Id(1),
+                    media_id: Id(1),
+                    generation: Generation {
+                        media: Id(1),
+                        seek: Id(0),
+                        context: Id(0),
+                    },
+                    track_id: 1,
+                    track_revision: 1,
+                    source_lang: Some("en".into()),
+                    target_lang: "zh-Hans".into(),
+                    format: SubtitleFormat::WebVtt,
+                    source_text: "WEBVTT\n\n00:00.000 --> 00:01.000\nLine \"quoted\"\n".into(),
+                    approved_destination: Some(approved.into()),
+                    workbench_instance_id: None,
+                },
+                "inst-ct".into(),
+                [7u8; 32],
+                &BTreeSet::from([Capability::SubtitleTranslate]),
+                Some(&spec),
+                &ledger,
+                None,
+            )
+            .unwrap()
+        };
+        let ctx = SubtitleBindingContext {
+            session_id: Id(1),
+            media_id: Id(1),
+            media_generation: Id(1),
+            track_id: 1,
+            track_revision: 1,
+            installation_id: "inst-ct".into(),
+            content_digest: [7u8; 32],
+            workbench_alive: true,
+        };
+
+        // Case 1: content_type: None + Content-Type header application/json -> MUST JSON-escape!
+        let issued1 = issue_one();
+        let plan = reg
+            .prepare_scoped_transfer(
+                "vendor.tr",
+                issued1.grant.request_id,
+                issued1.grant.transfer_ref.unwrap(),
+                approved,
+                None,
+                &[(
+                    "Content-Type".into(),
+                    "application/json; charset=utf-8".into(),
+                )],
+                br#"{"text":"{{subtitle}}"}"#,
+                &ctx,
+                None,
+            )
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&plan.body)
+            .expect("header-supplied application/json must JSON-escape substituted subtitle");
+        assert!(parsed["text"].as_str().unwrap().contains("\"quoted\""));
+
+        // Case 2: conflicting content_type vs header -> InvalidArgument!
+        let issued2 = issue_one();
+        assert_eq!(
+            reg.prepare_scoped_transfer(
+                "vendor.tr",
+                issued2.grant.request_id,
+                issued2.grant.transfer_ref.unwrap(),
+                approved,
+                Some("text/plain"),
+                &[("Content-Type".into(), "application/json".into())],
+                br#"{"text":"{{subtitle}}"}"#,
+                &ctx,
+                None,
+            )
+            .err(),
+            Some(ErrorCode::InvalidArgument)
+        );
+
+        // Case 3: conflicting duplicate Content-Type headers -> InvalidArgument!
+        assert_eq!(
+            reg.prepare_scoped_transfer(
+                "vendor.tr",
+                issued2.grant.request_id,
+                issued2.grant.transfer_ref.unwrap(),
+                approved,
+                None,
+                &[
+                    ("Content-Type".into(), "text/plain".into()),
+                    ("content-type".into(), "application/json".into()),
+                ],
+                br#"{"text":"{{subtitle}}"}"#,
+                &ctx,
+                None,
+            )
+            .err(),
+            Some(ErrorCode::InvalidArgument)
+        );
+
+        // Case 4: revoke_session cancels grants and post-consumption revocation cancels grant_cancel!
+        let (grant, cancel) = reg
+            .verify_and_consume_submission_with_cancel(
+                "vendor.tr",
+                issued2.grant.request_id,
+                Id(1),
+                Generation {
+                    media: Id(1),
+                    seek: Id(0),
+                    context: Id(0),
+                },
+                SubtitleFormat::WebVtt,
+                b"WEBVTT\n\n00:00.000 --> 00:01.000\nTranslated\n",
+                &ctx,
+                None,
+            )
+            .unwrap();
+        assert!(!cancel.is_cancelled());
+        reg.revoke_session(grant.session_id);
+        assert!(cancel.is_cancelled());
     }
 }

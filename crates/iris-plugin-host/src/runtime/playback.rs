@@ -1,4 +1,4 @@
-use super::Control;
+use super::{Control, StandbyGate};
 use crate::{
     actor::Status,
     instance::DetachedBlob,
@@ -6,11 +6,12 @@ use crate::{
 };
 use iris_api::v2::{Capability, ErrorCode, Generation, Id, stream::StreamSpec};
 use iris_base::net::http_client::HttpCancel;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 pub(crate) struct PlaybackPermit {
     preparation: Preparation,
     media: HttpCancel,
+    standby_gate: Arc<StandbyGate>,
 }
 impl Control {
     /// Host source-request validation precedes this admission. Only this
@@ -53,6 +54,7 @@ impl Control {
                 io: Some(self.setup.resources.io.clone()),
             },
             media: state.media.clone(),
+            standby_gate: self.standby_gate.clone(),
         })
     }
 }
@@ -65,6 +67,7 @@ impl PlaybackPermit {
         blobs: &BTreeMap<Id, DetachedBlob>,
         cancel: &HttpCancel,
     ) -> Result<Playback, ErrorCode> {
+        let _admission = self.standby_gate.try_begin_admission()?;
         let preparing = self.media.child().map_err(|_| ErrorCode::Cancelled)?;
         cancel.link(&preparing).map_err(|_| ErrorCode::Cancelled)?;
         let playback = self.preparation.prepare(spec, blobs, &preparing)?;

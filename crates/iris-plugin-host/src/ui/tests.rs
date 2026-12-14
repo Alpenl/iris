@@ -547,6 +547,7 @@ fn attachment_preparation_enforces_format_owner_quota_and_holds_ledger_until_ext
         resources,
         cancel: HttpCancel::default(),
         attachments: Arc::new(AttachmentRegistry::default()),
+        standby_gate: Arc::new(crate::runtime::StandbyGate::default()),
     };
     let run = |task, blobs: &BTreeMap<u64, Arc<Blob>>| {
         let context = TaskContext {
