@@ -122,10 +122,14 @@ pub(super) fn validate_and_build_bundle(
         }
     }
 
-    let default_locale_keys = default_locale
-        .as_deref()
-        .and_then(|tag| locales.get(tag))
-        .map(LocaleCatalog::key_set);
+    let default_locale_keys = if manifest.locales.is_none() {
+        Some(BTreeSet::new())
+    } else {
+        default_locale
+            .as_deref()
+            .and_then(|tag| locales.get(tag))
+            .map(LocaleCatalog::key_set)
+    };
 
     let mut main_view = None;
     let mut auxiliary_views = BTreeMap::new();

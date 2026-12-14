@@ -1,5 +1,35 @@
-use iris_api::v2::{Capability, ErrorCode, HostCommand, HostEvent, source::SourceDescriptor};
+use iris_api::v2::{
+    Capability, ErrorCode, HostCommand, HostEvent,
+    source::{PlaybackSnapshot, SourceDescriptor},
+};
 use std::collections::BTreeSet;
+
+/// Projects a [`PlaybackSnapshot`] strictly according to granted capabilities:
+/// - `ReadState` + `ReadChapters`: full snapshot.
+/// - `ReadState` only: full snapshot with `chapters` cleared.
+/// - `ReadChapters` only: strictly chapter-only `{ duration, chapters }` (zero URI/title/path leakage).
+/// - Neither: `None`.
+pub(super) fn project_snapshot(
+    mut snapshot: PlaybackSnapshot,
+    grants: &BTreeSet<Capability>,
+) -> Option<PlaybackSnapshot> {
+    let read_state = grants.contains(&Capability::ReadState);
+    let read_chapters = grants.contains(&Capability::ReadChapters);
+    if read_state {
+        if !read_chapters {
+            snapshot.chapters.clear();
+        }
+        Some(snapshot)
+    } else if read_chapters {
+        Some(PlaybackSnapshot {
+            duration: snapshot.duration,
+            chapters: snapshot.chapters,
+            ..PlaybackSnapshot::default()
+        })
+    } else {
+        None
+    }
+}
 
 fn opt_in_event_name(event: &HostEvent<serde_json::Value>) -> Option<&'static str> {
     match event {
@@ -27,8 +57,10 @@ pub(crate) fn accepts_broadcast(
     match event {
         HostEvent::MediaOpened { .. }
         | HostEvent::StateChanged { .. }
-        | HostEvent::MediaClosed { .. }
-        | HostEvent::MediaEnded { .. }
+        | HostEvent::MediaClosed { .. } => {
+            grants.contains(&Capability::ReadState) || grants.contains(&Capability::ReadChapters)
+        }
+        HostEvent::MediaEnded { .. }
         | HostEvent::Seeked { .. }
         | HostEvent::WorkspaceChanged { .. }
         | HostEvent::QueueChanged { .. } => grants.contains(&Capability::ReadState),
@@ -53,6 +85,7 @@ pub(super) fn filter(
         return Ok(None);
     }
     let read = grants.contains(&Capability::ReadState);
+    let read_chapters = grants.contains(&Capability::ReadChapters);
     let required = match &mut event {
         HostEvent::Init { .. }
         | HostEvent::Window { .. }
@@ -65,36 +98,42 @@ pub(super) fn filter(
         | HostEvent::StreamReadCancelled { .. }
         | HostEvent::StreamContextChanged { .. }
         | HostEvent::Unknown => return Err(ErrorCode::Denied),
-        HostEvent::MediaOpened { .. }
-        | HostEvent::StateChanged { .. }
-        | HostEvent::MediaClosed { .. }
-        | HostEvent::MediaEnded { .. }
-        | HostEvent::Seeked { .. }
-        | HostEvent::WorkspaceChanged { .. }
-        | HostEvent::QueueChanged { .. }
-            if !read =>
-        {
-            return Ok(None);
-        }
         HostEvent::MediaOpened { snapshot, .. } | HostEvent::StateChanged { snapshot, .. } => {
-            if !grants.contains(&Capability::ReadChapters) {
+            if !read && !read_chapters {
+                return Ok(None);
+            }
+            if !read {
+                let chapters = std::mem::take(&mut snapshot.chapters);
+                let duration = snapshot.duration;
+                *snapshot = PlaybackSnapshot {
+                    duration,
+                    chapters,
+                    ..PlaybackSnapshot::default()
+                };
+            } else if !read_chapters {
                 snapshot.chapters.clear();
             }
             None
         }
-        HostEvent::MediaClosed { .. }
-        | HostEvent::MediaEnded { .. }
+        HostEvent::MediaClosed { .. } => {
+            if !read && !read_chapters {
+                return Ok(None);
+            }
+            None
+        }
+        HostEvent::MediaEnded { .. }
         | HostEvent::Seeked { .. }
         | HostEvent::WorkspaceChanged { .. }
-        | HostEvent::QueueChanged { .. } => None,
-        HostEvent::Command { snapshot, .. } | HostEvent::Action { snapshot, .. } => {
+        | HostEvent::QueueChanged { .. } => {
             if !read {
-                *snapshot = None;
-            } else if !grants.contains(&Capability::ReadChapters)
-                && let Some(snap) = snapshot
-            {
-                snap.chapters.clear();
+                return Ok(None);
             }
+            None
+        }
+        HostEvent::Command { snapshot, .. } | HostEvent::Action { snapshot, .. } => {
+            *snapshot = snapshot
+                .take()
+                .and_then(|snap| project_snapshot(snap, grants));
             None
         }
         HostEvent::PresetActivated | HostEvent::PresetDeactivated => None,
@@ -179,16 +218,5 @@ pub(super) fn filter(
     Ok(Some(event))
 }
 pub(super) fn global_command(command: &HostCommand) -> bool {
-    matches!(
-        command,
-        HostCommand::SetSources { .. }
-            | HostCommand::SetSidebar { .. }
-            | HostCommand::SetToolbar { .. }
-            | HostCommand::SetStatuses { .. }
-            | HostCommand::SetOverlay { .. }
-            | HostCommand::SetTheme { .. }
-            | HostCommand::SetPreset { .. }
-            | HostCommand::PublishSourceSummaries { .. }
-            | HostCommand::Log { .. }
-    )
+    crate::actor::is_global_command(command)
 }

@@ -305,6 +305,7 @@ pub(super) struct InboxSnapshot {
 pub(super) struct InboxState {
     pub generation: Generation,
     pub ready: BTreeSet<String>,
+    pub retained_session_owners: BTreeSet<String>,
     pub access: BTreeMap<String, super::runtime::WindowAccess>,
     pub requests: SourceRequests,
     pub cancelled: BTreeMap<String, BTreeSet<Id>>,
@@ -313,6 +314,24 @@ pub(super) struct InboxState {
     pub lifecycle_overflow: bool,
     pub closed: bool,
     pub wake_pending: bool,
+}
+
+impl InboxState {
+    pub(super) fn pending_notices_for(&self, installation_id: &str) -> usize {
+        self.notices
+            .iter()
+            .filter(|notice| match notice {
+                Notice::Commands(c) => c.binding.installed.installation_id == installation_id,
+                Notice::Page { binding, .. }
+                | Notice::Playback { binding, .. }
+                | Notice::Browser { binding, .. } => {
+                    binding.installed.installation_id == installation_id
+                }
+                Notice::Origin(o) => o.binding.installed.installation_id == installation_id,
+                _ => false,
+            })
+            .count()
+    }
 }
 
 struct Inbox {
@@ -396,6 +415,11 @@ enum Command {
     Snapshot {
         window: Id,
         snapshot: PlaybackSnapshot,
+    },
+    SyncChapters {
+        window: Id,
+        duration: f64,
+        chapters: Vec<Chapter>,
     },
     Open {
         inbox: Arc<Inbox>,
@@ -614,6 +638,7 @@ impl Hub {
             state: Mutex::new(InboxState {
                 generation,
                 ready: BTreeSet::new(),
+                retained_session_owners: BTreeSet::new(),
                 access: BTreeMap::new(),
                 requests: SourceRequests::new(shared.ledger.clone()),
                 cancelled: BTreeMap::new(),

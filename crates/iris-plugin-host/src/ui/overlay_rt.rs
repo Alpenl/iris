@@ -50,6 +50,7 @@ impl WindowSession {
 
     pub fn reset_timed_overlays(&mut self) {
         self.enhance.reset_overlays();
+        self.sync_retained_dependencies();
     }
 
     pub fn update_overlay_clock(
@@ -130,6 +131,7 @@ impl WindowSession {
             self.enhance.bindings.insert(owner, binding);
         }
         let reports = self.update_overlay_window(media_loaded, now);
+        self.sync_retained_dependencies();
         (out, reports)
     }
 

@@ -426,6 +426,7 @@ impl Mailbox {
             + state.closed.len()
             + state.reads.len()
             + self.outstanding.load(Ordering::Acquire)
+            + usize::from(self.in_callback.load(Ordering::Acquire))
     }
 }
 
@@ -493,7 +494,17 @@ impl super::super::Actor {
     }
 
     pub(crate) fn pending_work_count(&self) -> usize {
-        self.shared.pending_work_count()
+        // Read `in_callback` (Acquire) before locking `updates` so a callback
+        // finishing after `push_update` cannot hide an unpolled update.
+        let mailbox = self.shared.pending_work_count();
+        let updates = self
+            .updates
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .items
+            .len();
+        mailbox + updates
     }
 }
 

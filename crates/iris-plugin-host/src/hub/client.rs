@@ -103,6 +103,38 @@ impl Client {
         })
     }
 
+    pub(crate) fn sync_chapters(
+        &self,
+        duration: f64,
+        chapters: Vec<iris_api::v2::enhance::Chapter>,
+    ) -> Result<(), ErrorCode> {
+        let (_, inbox) = self.live()?;
+        crate::json_fits(&chapters, iris_api::v2::MESSAGE_LIMIT - 2048)?;
+        self.queue(Command::SyncChapters {
+            window: inbox.id,
+            duration,
+            chapters,
+        })
+    }
+
+    pub(crate) fn set_retained_session_owners(&self, owners: BTreeSet<String>) {
+        let ClientState::Connected { hub, inbox } = &self.state else {
+            return;
+        };
+        let changed = {
+            let mut state = inbox.lock();
+            if state.closed || state.retained_session_owners == owners {
+                false
+            } else {
+                state.retained_session_owners = owners;
+                true
+            }
+        };
+        if changed {
+            hub.0.0.signal();
+        }
+    }
+
     pub(crate) fn catalog(&self) -> Arc<Catalog> {
         match &self.state {
             ClientState::Connected { hub, .. } => hub.catalog(),
@@ -273,8 +305,8 @@ impl Client {
     /// discarding stale-generation entries immediately while leaving unread notices in
     /// [`Inbox`] so backpressure (`notices.len() >= 32`) remains enforced.
     pub(crate) fn poll_bounded(&self, max_notices: usize, max_commands: usize) -> Vec<Notice> {
-        let inbox = match &self.state {
-            ClientState::Connected { inbox, .. } => inbox,
+        let (hub, inbox) = match &self.state {
+            ClientState::Connected { hub, inbox } => (hub, inbox),
             ClientState::Unavailable { error, .. } => {
                 if max_notices == 0 {
                     return Vec::new();
@@ -294,6 +326,7 @@ impl Client {
             }
         };
         let mut state = inbox.lock();
+        let had_notices = !state.notices.is_empty();
         state.wake_pending = false;
         if std::mem::take(&mut state.lifecycle_overflow) {
             log::warn!(
@@ -385,10 +418,14 @@ impl Client {
             out.push(notice);
         }
         let rearm = !state.notices.is_empty() && !state.closed;
+        let drained_empty = had_notices && state.notices.is_empty() && !state.closed;
         if rearm {
             state.wake_pending = true;
         }
         drop(state);
+        if drained_empty {
+            hub.0.0.signal();
+        }
         // A slow window can drain an old uninstall after a sibling already
         // reinstalled the same plugin. Never tear down that new installation.
         out.retain(|notice| match notice {
@@ -503,6 +540,7 @@ impl Client {
                 p.binding
                     .as_ref()
                     .map(|b| b.installed.installation_id.clone())
+                    .or_else(|| p.installed.as_ref().map(|i| i.installation_id.clone()))
             })
             .collect();
         let mut gate = hub.0.0.gate.lock().unwrap_or_else(|e| e.into_inner());
@@ -936,6 +974,7 @@ impl Client {
                         state.closed = true;
                         state.notices.clear();
                         state.access.clear();
+                        state.retained_session_owners.clear();
                         true
                     }
                 };

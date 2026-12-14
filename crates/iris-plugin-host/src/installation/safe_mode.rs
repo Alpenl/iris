@@ -121,18 +121,23 @@ pub(crate) fn read_safe_mode_inventory_in(plugins_root: &Path) -> SafeModeInvent
         match read_installed_record_readonly(&path, &plugin_id) {
             Ok(record) => {
                 let (name, version) = read_manifest_summary_readonly(plugins_root, &record);
-                let fault_entry = fault_store
-                    .read(&record.installation_id)
-                    .ok()
-                    .and_then(|f| {
-                        version
+                let (fault_suspended, consecutive_init_failures) =
+                    match fault_store.read(&record.installation_id) {
+                        Ok(f) => version
                             .as_deref()
-                            .and_then(|v| f.entry(v, record.digest).cloned())
-                            .or_else(|| f.entry_by_digest(record.digest).cloned())
-                    });
-                let (fault_suspended, consecutive_init_failures) = fault_entry
-                    .map(|e| (e.suspended, e.consecutive_init_failures))
-                    .unwrap_or((false, 0));
+                            .and_then(|v| f.entry(v, record.digest))
+                            .or_else(|| f.entry_by_digest(record.digest))
+                            .map(|e| (e.suspended, e.consecutive_init_failures))
+                            .unwrap_or((false, 0)),
+                        Err(code) => {
+                            if corrupt_error.is_none() {
+                                corrupt_error = Some(format!(
+                                    "plugin fault record `{plugin_id}` is damaged ({code:?})"
+                                ));
+                            }
+                            (true, super::NORMAL_INIT_FAILURE_THRESHOLD)
+                        }
+                    };
                 plugins.push(SafeModePluginRecord {
                     plugin_id,
                     installation_id: Some(record.installation_id),
@@ -247,6 +252,7 @@ fn read_installed_record_readonly(path: &Path, id: &str) -> Result<Installed, Er
         .read_to_end(&mut bytes)
         .map_err(|_| ErrorCode::IoError)?;
     let record: Installed = decode(&bytes, MESSAGE_LIMIT).map_err(json_error)?;
+    let is_bundled = id.to_ascii_lowercase().starts_with("iris.");
     if record.plugin_id != id
         || !valid_identity(&record.installation_id)
         || record.object
@@ -255,6 +261,22 @@ fn read_installed_record_readonly(path: &Path, id: &str) -> Result<Installed, Er
                 record.installation_id,
                 hex(&record.digest)
             )
+        || record.previous_good.as_ref().is_some_and(|prev| {
+            prev.object
+                != format!(
+                    "{}-{}.irisplugin",
+                    record.installation_id,
+                    hex(&prev.digest)
+                )
+                || prev
+                    .github
+                    .as_ref()
+                    .is_some_and(|gh| !gh.validate() || is_bundled)
+        })
+        || record
+            .github
+            .as_ref()
+            .is_some_and(|gh| !gh.validate() || is_bundled)
     {
         return Err(ErrorCode::InvalidArgument);
     }

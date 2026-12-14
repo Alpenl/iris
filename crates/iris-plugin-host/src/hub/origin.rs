@@ -39,6 +39,11 @@ pub(super) struct PendingOrigin {
     working: bool,
     pub expires: Instant,
 }
+impl PendingOrigin {
+    pub(super) fn installation_id(&self) -> &str {
+        &self.binding.installed.installation_id
+    }
+}
 impl Worker {
     pub(crate) fn request_origin(
         &mut self,

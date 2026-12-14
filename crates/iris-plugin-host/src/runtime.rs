@@ -25,8 +25,64 @@ use iris_api::v2::{
     ErrorCode, Generation, HostEvent, Id, LogLevel, Manifest, Role, source::SourceDescriptor,
 };
 use iris_base::rt::CancelToken;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 pub(super) use window::WindowState;
+
+#[derive(Default)]
+struct StandbyGateState {
+    evicted: bool,
+    in_flight_admissions: usize,
+}
+
+/// Shared mutex gate serializing standby eviction against concurrent UI/IoPool
+/// admissions (`WindowAccess::background_with` and `PlaybackPermit::prepare`).
+#[derive(Default)]
+pub(crate) struct StandbyGate {
+    inner: Mutex<StandbyGateState>,
+}
+
+pub(super) struct StandbyAdmissionGuard {
+    gate: Arc<StandbyGate>,
+}
+
+impl Drop for StandbyAdmissionGuard {
+    fn drop(&mut self) {
+        let mut state = self.gate.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight_admissions = state.in_flight_admissions.saturating_sub(1);
+    }
+}
+
+impl StandbyGate {
+    pub(super) fn try_begin_admission(
+        self: &Arc<Self>,
+    ) -> Result<StandbyAdmissionGuard, ErrorCode> {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if state.evicted {
+            return Err(ErrorCode::Cancelled);
+        }
+        state.in_flight_admissions = state.in_flight_admissions.saturating_add(1);
+        Ok(StandbyAdmissionGuard { gate: self.clone() })
+    }
+
+    pub(crate) fn try_evict(&self, is_still_idle: impl FnOnce() -> bool) -> bool {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if state.evicted {
+            return true;
+        }
+        if state.in_flight_admissions > 0 || !is_still_idle() {
+            return false;
+        }
+        state.evicted = true;
+        true
+    }
+
+    pub(super) fn mark_stopped(&self) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).evicted = true;
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LogDecision {
@@ -103,6 +159,7 @@ pub(crate) struct Control {
     log_limiter: LogRateLimiter,
     stopped: bool,
     quarantined: Option<ErrorCode>,
+    standby_gate: Arc<StandbyGate>,
     _lease: Reservation,
 }
 impl Control {
@@ -169,6 +226,7 @@ impl Control {
         let storage = Arc::new(Storage::new_with_staging(
             setup.state_directory.clone(),
             installed.installation_id.clone(),
+            installed.digest,
             setup.vault.clone(),
             setup.resources.ledger.clone(),
             staged,
@@ -257,6 +315,7 @@ impl Control {
             log_limiter: LogRateLimiter::new(),
             stopped: false,
             quarantined: None,
+            standby_gate: Arc::new(StandbyGate::default()),
             _lease: lease,
         })
     }
@@ -284,6 +343,20 @@ impl Control {
         (ledger.used(owner, Resource::PlaybackSession)
             + ledger.used(owner, Resource::EnhancementTrack)
             + ledger.used(owner, Resource::StreamStore)) as usize
+    }
+    pub(crate) fn active_tasks_count(&self) -> usize {
+        let owner = Some(self.installed.installation_id.as_str());
+        self.setup.resources.ledger.used(owner, Resource::Task) as usize
+    }
+    pub(crate) fn active_auth_count(&self) -> usize {
+        let owner = Some(self.installed.installation_id.as_str());
+        self.setup.resources.ledger.used(owner, Resource::Auth) as usize
+    }
+    pub(crate) fn standby_gate(&self) -> &Arc<StandbyGate> {
+        &self.standby_gate
+    }
+    pub(crate) fn verify_staged_storage(&self) -> Result<(), ErrorCode> {
+        self.storage.verify_staged()
     }
     pub(crate) fn commit_staged_storage(&self) -> Result<(), ErrorCode> {
         self.storage.commit_staged()

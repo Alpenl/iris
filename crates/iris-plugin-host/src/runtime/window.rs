@@ -34,19 +34,8 @@ impl Control {
         if self.windows.len() >= crate::MAX_PLUGIN_WINDOWS {
             return Err(ErrorCode::QuotaExceeded);
         }
-        let mut snapshot = snapshot.filter(|_| {
-            self.installed
-                .grants
-                .contains(&iris_api::v2::Capability::ReadState)
-        });
-        if !self
-            .installed
-            .grants
-            .contains(&iris_api::v2::Capability::ReadChapters)
-            && let Some(snap) = snapshot.as_mut()
-        {
-            snap.chapters.clear();
-        }
+        let snapshot =
+            snapshot.and_then(|snap| super::events::project_snapshot(snap, &self.installed.grants));
         let event = iris_core::bounded_json::encode(
             &HostEvent::<serde_json::Value>::WindowOpened { snapshot },
             iris_api::v2::MESSAGE_LIMIT - 512,

@@ -5,8 +5,8 @@ use super::{
 use crate::{
     diagnostics::DiagnosticSource,
     installation::{
-        GithubUpgradeDecision, InitFailureCause, Installed, PackageMetadata, Review,
-        SourceSummaryStore,
+        GithubUpgradeDecision, InitFailureCause, Installed, NORMAL_INIT_FAILURE_THRESHOLD,
+        PackageMetadata, Review, SourceSummaryStore,
     },
     instance::{Blob, next_id},
     ledger::{Reservation, Resource},
@@ -418,6 +418,7 @@ impl Worker {
                                     pending_sends: VecDeque::new(),
                                     standby_since: None,
                                     standby_counted: false,
+                                    standby_missed_snapshot: false,
                                     in_flight_transfers: 0,
                                     global_updates: Vec::new(),
                                 },
@@ -619,42 +620,74 @@ impl Worker {
                     .load_for_version(&rec.installation_id, rec.digest),
                 _ => BTreeMap::new(),
             };
-            let fault_entry = match (&entry.record, &entry.manifest) {
-                (Ok(rec), Some(manifest)) => self
-                    .fault_store
-                    .version_state(&rec.installation_id, &manifest.version, rec.digest)
-                    .ok()
-                    .flatten(),
-                _ => None,
+            let (fault_suspended, consecutive_init_failures, last_fault_error) = match (
+                &entry.record,
+                &entry.manifest,
+            ) {
+                (Ok(rec), Some(manifest)) => match self.fault_store.version_state(
+                    &rec.installation_id,
+                    &manifest.version,
+                    rec.digest,
+                ) {
+                    Ok(Some(f)) => (f.suspended, f.consecutive_init_failures, f.last_error),
+                    Ok(None) => (false, 0, None),
+                    Err(fault_err) => {
+                        log::warn!(
+                            "fault store read failed for `{}` ({fault_err:?}); failing closed as suspended while preserving corrupt file",
+                            entry.plugin_id
+                        );
+                        (true, NORMAL_INIT_FAILURE_THRESHOLD, Some(fault_err as i32))
+                    }
+                },
+                _ => (false, 0, None),
             };
-            let fault_suspended = fault_entry.as_ref().is_some_and(|f| f.suspended);
-            let consecutive_init_failures = fault_entry
-                .as_ref()
-                .map_or(0, |f| f.consecutive_init_failures);
-            let last_fault_error = fault_entry.and_then(|f| f.last_error);
 
             if let Some(plugin) = self.plugins.get_mut(&entry.plugin_id) {
                 plugin.enabled = enabled;
-                if plugin.record != entry.record || !enabled {
+                let record_changed = plugin.record != entry.record;
+                let stopped_inst = if record_changed || !enabled {
+                    let old_inst = plugin
+                        .record
+                        .as_ref()
+                        .ok()
+                        .map(|r| r.installation_id.clone());
                     plugin.stop_with_telemetry(&telemetry);
                     plugin.record = entry.record;
-                }
+                    plugin.runtime_auto_paused = false;
+                    plugin.init_retryable = false;
+                    old_inst
+                } else {
+                    None
+                };
                 plugin.manifest = entry.manifest;
                 plugin.workbench = entry.workbench;
                 plugin.source_summaries = summaries;
                 plugin.fault_suspended = fault_suspended;
                 plugin.consecutive_init_failures = consecutive_init_failures;
                 plugin.last_fault_error = last_fault_error;
+                if record_changed || !enabled || plugin.record.is_err() {
+                    plugin.failure = plugin.record.as_ref().err().copied();
+                }
                 // Static discovery NEVER starts Wasm plugins unconditionally.
                 // Pure declarative packages apply immediately with 0 Wasm.
-                plugin.restart = enabled && is_declarative;
-                plugin.failure = plugin.record.as_ref().err().copied();
+                plugin.restart = enabled
+                    && is_declarative
+                    && plugin.failure.is_none()
+                    && !plugin.fault_suspended
+                    && !plugin.runtime_auto_paused;
                 if fault_suspended && enabled {
                     plugin.status = PluginStatus::FaultSuspended;
                     plugin.runtime_state = RuntimeState::FaultSuspended {
                         consecutive_init_failures,
                         last_error: last_fault_error,
                     };
+                }
+                if let Some(old_inst) = stopped_inst {
+                    let plugin_id = entry.plugin_id.clone();
+                    self.shared
+                        .subtitle_transfers
+                        .revoke_installation(&old_inst);
+                    self.fail_plugin_requests(&plugin_id, &old_inst, ErrorCode::Cancelled);
                 }
             } else {
                 let (status, runtime_state) = if !enabled {
@@ -703,6 +736,7 @@ impl Worker {
                         pending_sends: VecDeque::new(),
                         standby_since: None,
                         standby_counted: false,
+                        standby_missed_snapshot: false,
                         in_flight_transfers: 0,
                         global_updates: Vec::new(),
                     },
@@ -844,16 +878,17 @@ impl Worker {
                     }
                     Err(error) => {
                         control.stop();
-                        state.control = Some(control);
-                        state.status = PluginStatus::Failed(error);
-                        state.runtime_state = RuntimeState::SecurityBlocked { code: error };
-                        state.failure = Some(error);
+                        if !control.is_quiescent() {
+                            self.retiring.push(control);
+                        }
                         self.config.runtime.resources.diagnostics.record_error(
                             id,
                             DiagnosticSource::HostError,
                             error,
                             &format!("插件绑定预留配额失败 ({error:?})"),
                         );
+                        self.handle_init_failure(id, InitFailureCause::ExternalOrHost(error));
+                        return;
                     }
                 }
             }

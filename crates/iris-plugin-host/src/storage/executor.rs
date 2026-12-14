@@ -105,6 +105,9 @@ impl StorageExecutor {
                 serde_json::json!({"store_value":value,"revision":null})
             }
             Task::SecretWrite { bucket, key, value } => {
+                if store.is_staged() {
+                    return Err(ErrorCode::BadState);
+                }
                 let key = self.credential_key(&bucket, &key)?;
                 check(&context.cancel)?;
                 store
@@ -162,6 +165,9 @@ impl Executor for StorageExecutor {
                 self.credential_key(bucket, key)?;
             }
             Task::SecretWrite { bucket, key, value } => {
+                if self.0.store.is_staged() {
+                    return Err(ErrorCode::BadState);
+                }
                 validate_entry(key, value.as_deref(), 2048)?;
                 self.credential_key(bucket, key)?;
             }

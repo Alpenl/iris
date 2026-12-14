@@ -185,6 +185,7 @@ pub(super) struct Mailbox {
     pub cancel: CancelToken,
     pub done: AtomicBool,
     pub initialized: AtomicBool,
+    pub in_callback: AtomicBool,
     pub outstanding: Arc<AtomicUsize>,
     pub operations: Arc<Mutex<BTreeMap<u64, PendingOperation>>>,
     reads: Arc<AtomicUsize>,
@@ -215,6 +216,7 @@ impl Mailbox {
             cancel: CancelToken::new(),
             done: AtomicBool::new(false),
             initialized: AtomicBool::new(false),
+            in_callback: AtomicBool::new(false),
             outstanding: Arc::new(AtomicUsize::new(0)),
             operations: Arc::new(Mutex::new(BTreeMap::new())),
             reads: Arc::new(AtomicUsize::new(0)),
@@ -409,6 +411,7 @@ impl Mailbox {
                 return Some(Message::Sweep);
             }
             if let Some(message) = state.closed.pop_front() {
+                self.in_callback.store(true, Ordering::Release);
                 return Some(message);
             }
             let s = &mut *state;
@@ -421,6 +424,7 @@ impl Mailbox {
             };
             s.prefer_completion = !s.prefer_completion;
             if message.is_some() {
+                self.in_callback.store(true, Ordering::Release);
                 return message;
             }
             state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -660,6 +664,7 @@ impl Mailbox {
     pub(crate) fn validate_commands_detailed(
         &self,
         commands: &[HostCommand],
+        window: Option<Id>,
         user_initiated: bool,
     ) -> Result<(), (ErrorCode, String)> {
         if self.role != Role::Control {
@@ -669,6 +674,12 @@ impl Mailbox {
             ));
         }
         for command in commands {
+            if window.is_none() && !is_global_command(command) {
+                return Err((
+                    ErrorCode::Denied,
+                    format!("非窗口上下文禁止返回指令 {}", command_name(command)),
+                ));
+            }
             if matches!(command, HostCommand::CopyToClipboard { .. }) && !user_initiated {
                 return Err((
                     ErrorCode::Denied,
@@ -696,6 +707,21 @@ impl Mailbox {
         }
         Ok(())
     }
+}
+
+pub(crate) fn is_global_command(command: &HostCommand) -> bool {
+    matches!(
+        command,
+        HostCommand::SetSources { .. }
+            | HostCommand::SetSidebar { .. }
+            | HostCommand::SetToolbar { .. }
+            | HostCommand::SetStatuses { .. }
+            | HostCommand::SetOverlay { .. }
+            | HostCommand::SetTheme { .. }
+            | HostCommand::SetPreset { .. }
+            | HostCommand::PublishSourceSummaries { .. }
+            | HostCommand::Log { .. }
+    )
 }
 
 pub(crate) fn command_name(command: &HostCommand) -> &'static str {

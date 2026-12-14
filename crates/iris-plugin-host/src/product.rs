@@ -38,6 +38,7 @@ enum HostMode {
     SafeMode {
         data_dir: Option<PathBuf>,
         plugins_dir: Option<PathBuf>,
+        use_system_vault: bool,
         ledger: Ledger,
     },
 }
@@ -122,6 +123,7 @@ impl PluginHost {
     pub fn open_safe_mode(data_dir: Option<PathBuf>) -> Self {
         let telemetry = Arc::new(PluginLifecycleTelemetry::default());
         telemetry.set_safe_mode_active(true);
+        let use_system_vault = data_dir.is_none();
         let pkg_dir = data_dir
             .as_ref()
             .map(|dir| dir.join("plugins-v2"))
@@ -131,6 +133,7 @@ impl PluginHost {
             mode: HostMode::SafeMode {
                 data_dir: effective_data_dir,
                 plugins_dir: pkg_dir,
+                use_system_vault,
                 ledger: Ledger::default(),
             },
             telemetry,
@@ -171,6 +174,17 @@ impl PluginHost {
         let slot = hub.lock().unwrap_or_else(|e| e.into_inner());
         let hub = slot.as_ref().ok_or(ErrorCode::Cancelled)?;
         hub.set_standby_ttl(ttl)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn safe_mode_uses_system_vault(&self) -> bool {
+        matches!(
+            self.mode,
+            HostMode::SafeMode {
+                use_system_vault: true,
+                ..
+            }
+        )
     }
 
     #[cfg(test)]
@@ -280,11 +294,12 @@ impl PluginHost {
             HostMode::SafeMode {
                 data_dir,
                 plugins_dir,
+                use_system_vault,
                 ..
             } => (
                 data_dir.as_deref(),
                 plugins_dir.as_deref(),
-                data_dir.is_none(),
+                *use_system_vault,
             ),
             HostMode::Normal {
                 data_dir,

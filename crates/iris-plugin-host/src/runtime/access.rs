@@ -1,6 +1,6 @@
 //! Trusted UI capabilities for one installation/window/media. No guest path or
 //! authority is promoted through this interface; callers retain Binding checks.
-use super::{Control, Resources};
+use super::{Control, Resources, StandbyGate};
 use crate::{
     enhancement::{Attachment, AttachmentContext, AttachmentRegistry, AttachmentSpec},
     files::FileExecutor,
@@ -23,6 +23,7 @@ pub(crate) struct WindowAccess {
     pub resources: Resources,
     pub cancel: HttpCancel,
     pub attachments: Arc<AttachmentRegistry>,
+    pub(crate) standby_gate: Arc<StandbyGate>,
 }
 pub struct BackgroundResult<T> {
     pub value: T,
@@ -73,6 +74,7 @@ impl WindowAccess {
         work: impl FnOnce(Self) -> Result<T, ErrorCode> + Send + 'static,
         complete: impl FnOnce(Result<BackgroundResult<T>, ErrorCode>) + Send + 'static,
     ) -> Result<(), ErrorCode> {
+        let _admission = self.standby_gate.try_begin_admission()?;
         if self.cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
         }
@@ -125,13 +127,17 @@ impl WindowAccess {
 
     /// Prepares an independent translated subtitle attachment under
     /// [`Capability::SubtitleTranslate`]. Tolerates ordinary seek advances while
-    /// strictly enforcing matching `(media, context)` generation.
+    /// strictly enforcing matching `(media, context)` generation and linking
+    /// `grant_cancel` so revocation, track revision bumps, or window/workbench
+    /// close immediately cancel attachment preparation.
     pub(crate) fn prepare_translated_subtitle_for(
         &self,
         generation: Generation,
+        grant_cancel: &HttpCancel,
         spec: AttachmentSpec,
     ) -> Result<Arc<Attachment>, ErrorCode> {
-        if self.cancel.is_cancelled() {
+        let cancel = self.request_cancel(grant_cancel)?;
+        if cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
         }
         if self.generation.media != generation.media
@@ -149,7 +155,7 @@ impl WindowAccess {
                 network: &self.network,
                 files: &self.files,
                 ledger: &self.resources.ledger,
-                cancel: &self.cancel,
+                cancel: &cancel,
                 attachments: &self.attachments,
             },
             spec,
@@ -170,6 +176,7 @@ impl Control {
             resources: self.setup.resources.clone(),
             cancel: state.media.clone(),
             attachments: state.attachments.clone(),
+            standby_gate: self.standby_gate.clone(),
         })
     }
 }
