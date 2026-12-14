@@ -948,6 +948,276 @@ class IrisPluginCliTests(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "unregistered OS thread"):
                 check_project.check_thread_spawns(rel, snippet)
 
+    def test_validator_parity_limits_extended_manifest_svg_and_cross_view_regions(self):
+        # 6.1: View & Locale JSON must be capped at 64 KiB (MESSAGE_LIMIT), matching Host.
+        view_pkg = _copy_package(EXAMPLES / "amber-dial", self.root / "big-view")
+        big_padding = " " * (iris_plugin.MESSAGE_LIMIT + 16)
+        (view_pkg / "assets/player.json").write_text(
+            big_padding + (view_pkg / "assets/player.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        res = _canonical(view_pkg)
+        self.assertEqual(res.status, iris_plugin.REJECTED)
+        self.assertTrue(
+            any(d["file"] == "assets/player.json" and d["code"] == "too_large"
+                for d in res.report["diagnostics"]),
+            res.report,
+        )
+
+        locale_pkg = _copy_package(EXAMPLES / "amber-dial", self.root / "big-locale")
+        (locale_pkg / "assets/locales/en.json").write_text(
+            big_padding + (locale_pkg / "assets/locales/en.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        res = _canonical(locale_pkg)
+        self.assertEqual(res.status, iris_plugin.REJECTED)
+        self.assertTrue(
+            any(d["file"] == "assets/locales/en.json" and d["code"] == "too_large"
+                for d in res.report["diagnostics"]),
+            res.report,
+        )
+
+        # 6.2: Extended manifest checks (theme, preset, network, url_patterns, text/bidi controls).
+        extended_cases = [
+            ("bad theme hex color", "cinema-ui", "theme",
+             lambda m: m["theme"].update(accent="not-hex")),
+            ("bad theme inline svg", "cinema-ui", "theme",
+             lambda m: m["theme"].update(icons={"play": '<svg width="2048" height="2048"><path d="M0 0"/></svg>'})),
+            ("bad preset speed", "cinema-ui", "preset",
+             lambda m: m.update(preset={"name": "Bad", "playback": {"speed": 100.0}})),
+            ("bad preset sub_pos", "cinema-ui", "preset",
+             lambda m: m.update(preset={"name": "Bad", "playback": {"sub_pos": 200}})),
+            ("bad network port 0", "cinema-ui", "network",
+             lambda m: m.update(network={"net_hosts": [{"host": "example.com", "schemes": ["https"], "ports": [0]}]})),
+            ("bad network tcp wildcard", "cinema-ui", "network",
+             lambda m: m.update(network={"tcp_targets": [{"host": "*.example.com", "schemes": ["tls"], "ports": [443]}]})),
+            ("bad url pattern", "cinema-ui", "url_patterns",
+             lambda m: m.update(url_patterns=["https://*.com/*"])),
+            ("bidi control in author", "cinema-ui", "author",
+             lambda m: m.update(author="Evil\u202eAuthor")),
+        ]
+        for label, base, expected_field, mutate in extended_cases:
+            with self.subTest(case=label):
+                pkg = _copy_package(EXAMPLES / base, self.root / re.sub(r"\W+", "-", label))
+                _edit_json(pkg / "plugin.json", mutate)
+                res = _canonical(pkg)
+                self.assertEqual(res.status, iris_plugin.REJECTED, label)
+                self.assertTrue(
+                    any(d["file"] == "plugin.json" and d["field"] == expected_field
+                        for d in res.report["diagnostics"]),
+                    f"{label}: expected field {expected_field!r} in {res.report['diagnostics']}",
+                )
+
+        # 6.3: Canonical SVG safety parity (2048px, %, nested <svg>, 100:1 viewBox, closing-tag attrs,
+        # and positive parity on exact 16,384B SVG + trailing newline).
+        svg_bad_cases = [
+            ("2048px svg", '<svg width="2048" height="2048"><rect x="0" y="0" width="10" height="10"/></svg>'),
+            ("percent units svg", '<svg width="100%" height="100%"><rect x="0" y="0" width="10" height="10"/></svg>'),
+            ("nested svg", '<svg viewBox="0 0 24 24"><svg viewBox="0 0 12 12"><path d="M0 0"/></svg></svg>'),
+            ("100:1 viewBox", '<svg viewBox="0 0 100 1"><path d="M0 0"/></svg>'),
+            ("case-mismatched viewbox", '<svg viewbox="0 0 24 24"><path d="M0 0"/></svg>'),
+            ("closing tag attrs", '<svg viewBox="0 0 24 24"><path d="M0 0"></path x="1"></svg>'),
+        ]
+        for label, svg_body in svg_bad_cases:
+            with self.subTest(svg_case=label):
+                pkg = _copy_package(EXAMPLES / "amber-dial", self.root / ("svg-" + re.sub(r"\W+", "-", label)))
+                (pkg / "assets/play.svg").write_text(svg_body, encoding="utf-8")
+                res = _canonical(pkg)
+                self.assertEqual(res.status, iris_plugin.REJECTED, label)
+                self.assertTrue(
+                    any(d["file"] == "assets/play.svg" and d["code"] == "unsafe_svg"
+                        for d in res.report["diagnostics"]),
+                    f"{label}: {res.report['diagnostics']}",
+                )
+
+        exact_svg_pkg = _copy_package(EXAMPLES / "amber-dial", self.root / "svg-exact-16k-nl")
+        prefix = '<svg viewBox="0 0 24 24"><path d="'
+        suffix = '"/></svg>'
+        exact_16k_plus_nl = prefix + ("M" * (16384 - len(prefix) - len(suffix))) + suffix + "\n"
+        self.assertEqual(len(exact_16k_plus_nl), 16385)
+        (exact_svg_pkg / "assets/play.svg").write_text(exact_16k_plus_nl, encoding="utf-8")
+        res = _canonical(exact_svg_pkg)
+        self.assertEqual(res.status, iris_plugin.VERIFIED, res.report)
+
+        # 6.5: Cross-view duplicate_region_id rejected by canonical validator & pack.
+        dup_region_pkg = _copy_package(EXAMPLES / "amber-dial", self.root / "dup-region")
+        _edit_json(
+            dup_region_pkg / "assets/lyrics.json",
+            lambda doc: doc["children"].append({"kind": "region", "id": "marks", "fallback": []}),
+        )
+        res = _canonical(dup_region_pkg)
+        self.assertEqual(res.status, iris_plugin.REJECTED)
+        self.assertTrue(
+            any(d["code"] == "duplicate_region_id" and d["file"] == "assets/lyrics.json"
+                for d in res.report["diagnostics"]),
+            res.report,
+        )
+        code, _, err = self._run_cli("pack", str(dup_region_pkg))
+        self.assertNotEqual(code, 0)
+        self.assertIn("duplicate region id", err)
+
+    @unittest.skipIf(os.name == "nt", "shebang-based fake executables")
+    def test_preview_does_not_hijack_iris_bin_as_validator(self):
+        # 6.4: preview --iris-bin is the GUI executable to launch, NEVER invoked as validator.
+        fake_gui = self.root / "fake-iris-gui"
+        fake_gui.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "sys.stderr.write('GUI binary must NOT be invoked as validator\\n')\n"
+            "sys.exit(99)\n",
+            encoding="utf-8",
+        )
+        fake_gui.chmod(0o755)
+
+        profile = self.root / "preview-no-hijack"
+        code, out, err = self._run_cli(
+            "preview", str(EXAMPLES / "amber-dial"), "--dry-run",
+            "--profile-dir", str(profile), "--iris-bin", str(fake_gui),
+        )
+        self.assertEqual(code, 0, msg=f"preview failed when --iris-bin passed: {err}")
+        plan = json.loads(out)
+        self.assertEqual(plan["validation"], iris_plugin.VERIFIED)
+        self.assertEqual(plan["command"], [str(fake_gui)])
+        self.assertFalse(plan["launched"])
+
+        # Explicit --validator on preview still overrides the checkout validator.
+        fake_val = self.root / "fake-preview-validator"
+        fake_val.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "assert sys.argv[1] == '--dir'\n"
+            "print(json.dumps({'ok': True, 'api_version': '0.0.3', 'derived_scope': None}))\n",
+            encoding="utf-8",
+        )
+        fake_val.chmod(0o755)
+        profile2 = self.root / "preview-explicit-val"
+        code, out, err = self._run_cli(
+            "preview", str(EXAMPLES / "amber-dial"), "--dry-run",
+            "--profile-dir", str(profile2),
+            "--iris-bin", str(fake_gui),
+            "--validator", str(fake_val),
+        )
+        self.assertEqual(code, 0, err)
+        plan2 = json.loads(out)
+        self.assertEqual(plan2["validation"], iris_plugin.VERIFIED)
+        self.assertEqual(plan2["command"], [str(fake_gui)])
+
+    def test_parity_package_paths_entry_budget_zip_dirs_fifo_and_reserved_id(self):
+        # 6.7a: Standalone validate-manifest rejects reserved iris.* ID unless --allow-official.
+        reserved_pkg = _copy_package(EXAMPLES / "cinema-ui", self.root / "iris-fake")
+        _edit_json(reserved_pkg / "plugin.json", lambda m: m.update(id="iris.fake"))
+        res_denied = _canonical(reserved_pkg)
+        self.assertEqual(res_denied.status, iris_plugin.REJECTED)
+        self.assertTrue(
+            any(d["code"] == "reserved_plugin_id" and d["field"] == "id"
+                for d in res_denied.report["diagnostics"]),
+            res_denied.report,
+        )
+        res_allowed = iris_plugin.run_canonical_validation(
+            reserved_pkg, argparse.Namespace(allow_official=True)
+        )
+        self.assertEqual(res_allowed.status, iris_plugin.VERIFIED, res_allowed.report)
+
+        # 6.7b: Standalone validate-manifest rejects invalid asset names (spaces, trailing dot, CON) & FIFOs.
+        for label, rel_path in [
+            ("space", "assets/bad name.txt"),
+            ("trailing-dot", "assets/bad."),
+            ("windows-reserved", "assets/CON.txt"),
+        ]:
+            with self.subTest(asset_path=label):
+                pkg = _copy_package(EXAMPLES / "cinema-ui", self.root / f"bad-path-{label}")
+                p = pkg / rel_path
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"x")
+                res = _canonical(pkg)
+                self.assertEqual(res.status, iris_plugin.REJECTED, label)
+                self.assertTrue(
+                    any(d["code"] == "invalid_asset_path" for d in res.report["diagnostics"]),
+                    res.report,
+                )
+
+        if hasattr(os, "mkfifo"):
+            fifo_pkg = _copy_package(EXAMPLES / "cinema-ui", self.root / "fifo-dev")
+            (fifo_pkg / "assets").mkdir()
+            os.mkfifo(fifo_pkg / "assets/pipe.dat")
+            res = _canonical(fifo_pkg)
+            self.assertEqual(res.status, iris_plugin.REJECTED)
+            self.assertTrue(
+                any(d["code"] == "asset_non_regular" for d in res.report["diagnostics"]),
+                res.report,
+            )
+
+        # 6.7c: Dev-dir ENTRY_LIMIT counts plugin.json + assets/ dir + asset files (1024 exact).
+        budget_pkg = _copy_package(EXAMPLES / "cinema-ui", self.root / "entry-budget")
+        assets = budget_pkg / "assets"
+        assets.mkdir()
+        # plugin.json (1) + assets/ (1) + 1022 files = 1024 -> accepted
+        for i in range(1022):
+            (assets / f"f{i:04d}.txt").write_bytes(b"a")
+        _, parts = iris_plugin.collect_package_parts(budget_pkg, release=True, no_build=True)
+        self.assertEqual(len(parts), 1023)
+        self.assertEqual(_canonical(budget_pkg).status, iris_plugin.VERIFIED)
+        # Adding one more file makes 1025 > ENTRY_LIMIT -> rejected by BOTH iris-plugin.py and validate-manifest!
+        (assets / "f1022.txt").write_bytes(b"a")
+        with self.assertRaisesRegex(ValueError, "ENTRY_LIMIT"):
+            iris_plugin.collect_package_parts(budget_pkg, release=True, no_build=True)
+        res_over = _canonical(budget_pkg)
+        self.assertEqual(res_over.status, iris_plugin.REJECTED)
+        self.assertTrue(
+            any(d["code"] == "entry_limit" for d in res_over.report["diagnostics"]),
+            res_over.report,
+        )
+
+        # 6.7d: extract_archive_safely checks ZIP dir collisions, non-zero dir size, and FIFO/socket modes
+        # BEFORE skipping info.is_dir().
+        manifest = (EXAMPLES / "cinema-ui/plugin.json").read_bytes()
+        regular = stat.S_IFREG | 0o644
+        directory = stat.S_IFDIR | 0o755
+        fifo = stat.S_IFIFO | 0o644
+
+        def make_zip(name, entries):
+            path = self.root / name
+            with zipfile.ZipFile(path, "w") as zf:
+                for entry_name, data, mode in entries:
+                    info = zipfile.ZipInfo(entry_name, (1980, 1, 1, 0, 0, 0))
+                    info.external_attr = mode << 16
+                    zf.writestr(info, data)
+            return path
+
+        bad_archives = [
+            ("dir-case-collision.irisplugin",
+             [("plugin.json", manifest, regular),
+              ("assets/sub/", b"", directory),
+              ("assets/SUB/", b"", directory)],
+             "duplicate"),
+            ("dir-file-case-collision.irisplugin",
+             [("plugin.json", manifest, regular),
+              ("assets/sub/", b"", directory),
+              ("assets/SUB", b"x", regular)],
+             "duplicate"),
+            ("dir-nonzero-size.irisplugin",
+             [("plugin.json", manifest, regular),
+              ("assets/sub/", b"payload", directory)],
+             "zero size"),
+            ("fifo-entry.irisplugin",
+             [("plugin.json", manifest, regular),
+              ("assets/pipe.dat", b"", fifo)],
+             "unix file mode"),
+            ("fifo-dir-entry.irisplugin",
+             [("plugin.json", manifest, regular),
+              ("assets/pipe/", b"", fifo)],
+             "unix file mode"),
+            ("dir-mode-on-file.irisplugin",
+             [("plugin.json", manifest, regular),
+              ("assets/fakefile", b"", directory)],
+             "directory unix mode"),
+        ]
+        for archive_name, entries, needle in bad_archives:
+            with self.subTest(archive=archive_name):
+                arc = make_zip(archive_name, entries)
+                with self.assertRaisesRegex(ValueError, needle):
+                    iris_plugin.extract_archive_safely(arc, self.root / ("out-" + archive_name))
+
 
 if __name__ == "__main__":
     unittest.main()

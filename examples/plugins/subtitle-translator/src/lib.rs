@@ -1,11 +1,13 @@
 //! Host-mediated subtitle translation contract fixture (`subtitle_translate`).
 //!
-//! The plugin holds no raw network capability. On a user-initiated
-//! `HostEvent::SubtitleTranslateRequest` it asks the host to run exactly one scoped HTTPS
-//! transfer to its single declared endpoint (`HostCommand::ExecuteScopedSubtitleTransfer`).
-//! When the host delivers `HostEvent::SubtitleTransferCompleted`, the translated WebVTT is
-//! checked and submitted once as an independent subtitle track
-//! (`HostCommand::SubmitTranslatedSubtitle`). Logs never contain subtitle text.
+//! The plugin holds no raw network capability and never receives source subtitle plaintext
+//! inside Wasm memory. On a user-initiated `HostEvent::SubtitleTranslateRequest` it echoes the
+//! opaque `source_blob` transfer reference ID back as `transfer_id` with a bounded JSON body
+//! template containing `"{{subtitle}}"` (`HostCommand::ExecuteScopedSubtitleTransfer`). The host
+//! substitutes the subtitle text in host memory and sends one pinned HTTPS request to the single
+//! declared endpoint. When `HostEvent::SubtitleTransferCompleted` arrives, the plugin validates
+//! the returned WebVTT and submits it once (`HostCommand::SubmitTranslatedSubtitle`). Logs never
+//! contain subtitle text.
 use std::collections::BTreeMap;
 
 use iris_plugin_sdk::{
@@ -14,7 +16,9 @@ use iris_plugin_sdk::{
     },
     client::Host,
     serde_json::{Value, json},
-    workbench_view::{ScopedSubtitleTransferBuilder, submit_translated_subtitle},
+    workbench_view::{
+        SUBTITLE_TEMPLATE_PLACEHOLDER, ScopedSubtitleTransferBuilder, submit_translated_subtitle,
+    },
 };
 
 /// The only endpoint declared in `plugin.json` `subtitle_transfer.endpoints`.
@@ -31,7 +35,6 @@ struct Pending {
 
 #[derive(Default)]
 pub struct Translator {
-    next_transfer: u64,
     pending: BTreeMap<Id, Pending>,
 }
 
@@ -60,8 +63,9 @@ impl Translator {
                 source_blob,
                 ..
             } => {
-                // Always consume the host blob so a rejected request never leaks the handle.
-                let source = host.take_blob(source_blob)?;
+                // In HostMediated mode, `source_blob` is an opaque transfer reference ID
+                // (plaintext never enters Wasm memory). Do NOT call `take_blob(source_blob)` or
+                // `close(source_blob)`; pass it verbatim as `transfer_id` with `{{subtitle}}`.
                 let input_format = match format {
                     SubtitleFormat::WebVtt => "webvtt",
                     SubtitleFormat::SubRip => "srt",
@@ -78,34 +82,33 @@ impl Translator {
                         "translation request rejected: busy",
                     )]);
                 }
-                let Ok(text) = String::from_utf8(source) else {
-                    return Ok(vec![log(LogLevel::Warn, "source subtitle is not UTF-8")]);
-                };
-                self.next_transfer = self.next_transfer.wrapping_add(1).max(1);
-                let transfer_id = Id(self.next_transfer);
+                let transfer_id = source_blob;
                 let body = json!({
                     "source_lang": source_lang,
                     "target_lang": target_lang,
                     "input_format": input_format,
                     "output_format": "webvtt",
-                    "text": text,
+                    "text": SUBTITLE_TEMPLATE_PLACEHOLDER,
                 });
-                let command =
-                    match ScopedSubtitleTransferBuilder::new(request_id, transfer_id, ENDPOINT)
-                        .header("Accept", "text/vtt")
-                        .into_json_command(host, &body)
-                    {
-                        Ok(command) => command,
-                        Err(code) => {
-                            return Ok(vec![log(
-                                LogLevel::Warn,
-                                format!(
-                                    "translation payload rejected: {}",
-                                    iris_plugin_sdk::error_message(code)
-                                ),
-                            )]);
-                        }
-                    };
+                let command = match ScopedSubtitleTransferBuilder::host_mediated(
+                    request_id,
+                    transfer_id,
+                    ENDPOINT,
+                )
+                .header("Accept", "text/vtt")
+                .into_json_command(host, &body)
+                {
+                    Ok(command) => command,
+                    Err(code) => {
+                        return Ok(vec![log(
+                            LogLevel::Warn,
+                            format!(
+                                "translation payload rejected: {}",
+                                iris_plugin_sdk::error_message(code)
+                            ),
+                        )]);
+                    }
+                };
                 self.pending.insert(
                     request_id,
                     Pending {
@@ -239,17 +242,16 @@ mod tests {
     use super::{ENDPOINT, Translator, parse_webvtt};
     use iris_plugin_sdk::{
         api::v2::{
-            Capability, ErrorCode, Generation, HostCommand, Id, Manifest, SubtitleTransferMode,
-            enhance::SubtitleFormat,
+            Capability, ErrorCode, Generation, HostCommand, HostEvent, Id, Manifest,
+            SubtitleTransferMode, enhance::SubtitleFormat,
         },
         serde_json::{self, Value},
         testing::{
             MockHost, scoped_event, subtitle_transfer_completed_err,
-            subtitle_transfer_completed_ok, subtitle_translate_request,
+            subtitle_transfer_completed_ok, subtitle_translate_request_host_mediated,
         },
     };
 
-    const SOURCE: &str = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello there\n";
     const TRANSLATED: &str = "WEBVTT\r\n\r\n00:00:01.000 --> 00:00:03.000\r\n你好\r\n";
 
     fn generation() -> Generation {
@@ -261,7 +263,7 @@ mod tests {
     }
 
     fn request(plugin: &mut Translator, host: &mut MockHost, request_id: u64) -> Id {
-        let event = subtitle_translate_request(
+        let event = subtitle_translate_request_host_mediated(
             host,
             Id(request_id),
             Id(7),
@@ -270,16 +272,29 @@ mod tests {
             Some("en".into()),
             "zh-Hans",
             SubtitleFormat::WebVtt,
-            SOURCE,
         );
+        let source_blob = match &event {
+            HostEvent::SubtitleTranslateRequest { source_blob, .. } => *source_blob,
+            other => panic!("unexpected event: {other:?}"),
+        };
         let cmds = plugin
             .event(scoped_event(1, generation(), event), host)
             .unwrap();
+        // HostMediated contract: plugin must NEVER call take_blob or close on opaque source_blob.
+        assert!(
+            !host.taken_blobs.contains(&source_blob),
+            "take_blob must not be called on HostMediated opaque source_blob"
+        );
+        assert!(
+            !host.closed.contains(&source_blob),
+            "close must not be called on HostMediated opaque source_blob"
+        );
         let [
             command @ HostCommand::ExecuteScopedSubtitleTransfer {
                 endpoint,
                 transfer_id,
                 request_id: rid,
+                content_type,
                 ..
             },
         ] = cmds.as_slice()
@@ -288,13 +303,19 @@ mod tests {
         };
         assert_eq!(endpoint, ENDPOINT);
         assert_eq!(*rid, Id(request_id));
+        assert_eq!(
+            *transfer_id, source_blob,
+            "transfer_id must echo opaque source_blob"
+        );
+        assert_eq!(content_type.as_deref(), Some("application/json"));
         let blobs = host
             .detach_command_blobs(std::slice::from_ref(command))
             .unwrap();
         let payload: Value = serde_json::from_slice(&blobs[0].1).unwrap();
         assert_eq!(payload["target_lang"], "zh-Hans");
         assert_eq!(payload["input_format"], "webvtt");
-        assert!(payload["text"].as_str().unwrap().contains("Hello there"));
+        assert_eq!(payload["output_format"], "webvtt");
+        assert_eq!(payload["text"], "{{subtitle}}");
         *transfer_id
     }
 
@@ -393,10 +414,10 @@ mod tests {
     }
 
     #[test]
-    fn ass_requests_are_refused_and_their_blob_released() {
+    fn ass_requests_are_refused_without_touching_opaque_transfer_ref() {
         let mut plugin = Translator::default();
         let mut host = MockHost::default();
-        let event = subtitle_translate_request(
+        let event = subtitle_translate_request_host_mediated(
             &mut host,
             Id(30),
             Id(7),
@@ -405,10 +426,15 @@ mod tests {
             None,
             "ja",
             SubtitleFormat::Ass,
-            "[Script Info]\n",
         );
+        let source_blob = match &event {
+            HostEvent::SubtitleTranslateRequest { source_blob, .. } => *source_blob,
+            other => panic!("unexpected event: {other:?}"),
+        };
         let cmds = plugin.event(event, &mut host).unwrap();
         assert!(matches!(cmds.as_slice(), [HostCommand::Log { .. }]));
+        assert!(!host.taken_blobs.contains(&source_blob));
+        assert!(!host.closed.contains(&source_blob));
         assert!(host.blobs.is_empty());
     }
 

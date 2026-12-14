@@ -188,6 +188,99 @@ pub struct UiThemeSpec {
     pub icons: BTreeMap<String, String>,
 }
 
+/// Maximum number of inline SVG icon overrides permitted in a [`UiThemeSpec`].
+pub const MAX_THEME_ICONS: usize = 128;
+
+/// Validates a [`UiThemeSpec`] identically to the host loader (hex colors, finite metric
+/// bounds, single-line fonts, text name, `<= 128` icon entries, and safe static inline SVGs).
+pub fn validate_theme_spec(value: &UiThemeSpec) -> Result<(), &'static str> {
+    if let Some(name) = &value.name {
+        crate::manifest::validate_text(name, 128).map_err(|_| "invalid theme name")?;
+    }
+    for font in [&value.ui_font, &value.mono_font].into_iter().flatten() {
+        crate::manifest::validate_single_line(font, 128).map_err(|_| "invalid theme font")?;
+    }
+    for color in [
+        &value.window_bg,
+        &value.panel,
+        &value.hover,
+        &value.selected,
+        &value.line,
+        &value.line_strong,
+        &value.text,
+        &value.text_muted,
+        &value.text_dim,
+        &value.text_faint,
+        &value.accent,
+        &value.accent_text,
+        &value.danger,
+        &value.overlay,
+        &value.scrim,
+        &value.titlebar_bg,
+        &value.dock_bg,
+        &value.sidebar_bg,
+        &value.card_bg,
+        &value.timeline_track,
+        &value.timeline_buffer,
+        &value.timeline_fill,
+        &value.timeline_ab,
+        &value.timeline_marker,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !is_valid_hex_color(color) {
+            return Err("invalid theme hex color");
+        }
+    }
+    for metric in [
+        value.titlebar_height,
+        value.dock_height,
+        value.row_height,
+        value.corner_radius,
+        value.corner_radius_md,
+        value.corner_radius_sm,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let m = f64::from(metric);
+        if !m.is_finite() || !(0.0..=512.0).contains(&m) {
+            return Err("invalid theme metric");
+        }
+    }
+    if let Some(shell) = &value.shell {
+        if let Some(max_w) = shell.floating_dock_max_width {
+            let w = f64::from(max_w);
+            if !w.is_finite() || !(0.0..=4096.0).contains(&w) {
+                return Err("invalid theme shell floating_dock_max_width");
+            }
+        }
+        if let Some(margin) = shell.dock_margin {
+            let m = f64::from(margin);
+            if !m.is_finite() || !(0.0..=128.0).contains(&m) {
+                return Err("invalid theme shell dock_margin");
+            }
+        }
+    }
+    if value.icons.len() > MAX_THEME_ICONS {
+        return Err("too many theme icons");
+    }
+    for (icon_name, svg) in &value.icons {
+        if !crate::is_valid_id(icon_name) {
+            return Err("invalid theme icon name");
+        }
+        crate::svg::validate_safe_svg_str(svg).map_err(|_| "invalid theme icon SVG")?;
+    }
+    Ok(())
+}
+
+impl UiThemeSpec {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        validate_theme_spec(self)
+    }
+}
+
 use crate::source::RemoteResource;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

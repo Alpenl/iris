@@ -122,6 +122,11 @@ pub struct SkipRange {
 
 pub const SUBTITLE_TRANSFER_MAX_ENDPOINTS: usize = 8;
 pub const SUBTITLE_TRANSFER_MAX_PAYLOAD_BYTES: u32 = super::CHUNK_LIMIT as u32;
+/// Maximum byte length of the UTF-8 request template blob in `HostCommand::ExecuteScopedSubtitleTransfer`.
+pub const SUBTITLE_TEMPLATE_MAX_BYTES: usize = super::MESSAGE_LIMIT;
+/// Host-substituted placeholder token replaced with the source subtitle text during
+/// `SubtitleTransferMode::HostMediated` execution.
+pub const SUBTITLE_TEMPLATE_PLACEHOLDER: &str = "{{subtitle}}";
 
 /// Subtitle translation egress boundary declared in [`super::Manifest::subtitle_transfer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

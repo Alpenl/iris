@@ -15,6 +15,7 @@ pub struct MockHost {
     pub next: u64,
     pub tasks: VecDeque<(Id, Task)>,
     pub closed: Vec<Id>,
+    pub taken_blobs: Vec<Id>,
     pub blobs: BTreeMap<Id, Vec<u8>>,
     pub random_fill: u8,
     pub clock_ms: u64,
@@ -77,6 +78,7 @@ impl Host for MockHost {
     }
 
     fn take_blob(&mut self, id: Id) -> Result<Vec<u8>, ErrorCode> {
+        self.taken_blobs.push(id);
         self.blobs.remove(&id).ok_or(ErrorCode::StaleHandle)
     }
 
@@ -166,7 +168,8 @@ pub fn workbench_region_request(
     }
 }
 
-/// Allocates `source_text` as a blob on `host` and constructs [`HostEvent::SubtitleTranslateRequest`].
+/// Allocates `source_text` as a readable blob on `host` and constructs a `LocalOnly`
+/// [`HostEvent::SubtitleTranslateRequest`].
 #[allow(clippy::too_many_arguments)]
 pub fn subtitle_translate_request(
     host: &mut MockHost,
@@ -182,6 +185,34 @@ pub fn subtitle_translate_request(
     let source_blob = host
         .blob(source_text.as_bytes())
         .expect("MockHost::blob is infallible");
+    HostEvent::SubtitleTranslateRequest {
+        request_id,
+        media,
+        generation,
+        track_id,
+        source_lang,
+        target_lang: target_lang.into(),
+        format,
+        source_blob,
+    }
+}
+
+/// Allocates an opaque transfer reference `Id` on `host` WITHOUT inserting a readable blob into
+/// `host.blobs`, matching the real host's `SubtitleTransferMode::HostMediated` contract (calling
+/// `host.take_blob(source_blob)` fails with [`ErrorCode::StaleHandle`]).
+#[allow(clippy::too_many_arguments)]
+pub fn subtitle_translate_request_host_mediated(
+    host: &mut MockHost,
+    request_id: Id,
+    media: Id,
+    generation: Generation,
+    track_id: i64,
+    source_lang: Option<String>,
+    target_lang: impl Into<String>,
+    format: SubtitleFormat,
+) -> HostEvent<Value> {
+    host.next += 1;
+    let source_blob = Id(host.next);
     HostEvent::SubtitleTranslateRequest {
         request_id,
         media,

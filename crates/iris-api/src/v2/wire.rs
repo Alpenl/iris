@@ -221,6 +221,17 @@ pub enum HostEvent<T> {
         paused: bool,
     },
     /// Dispatched when the user requests translating a readable text subtitle track.
+    ///
+    /// Wire semantics of `source_blob` depend on `Manifest.subtitle_transfer.mode`:
+    /// - [`SubtitleTransferMode::LocalOnly`](super::SubtitleTransferMode::LocalOnly):
+    ///   `source_blob` is a readable host-allocated Blob handle containing the UTF-8 source
+    ///   subtitle document (consume with `take_blob`).
+    /// - [`SubtitleTransferMode::HostMediated`](super::SubtitleTransferMode::HostMediated):
+    ///   subtitle plaintext NEVER enters Wasm memory. `source_blob` is an **opaque transfer
+    ///   reference ID** (calling `take_blob` on it fails with [`ErrorCode::StaleHandle`](super::ErrorCode::StaleHandle)).
+    ///   Pass `source_blob` verbatim as [`HostCommand::ExecuteScopedSubtitleTransfer::transfer_id`]
+    ///   along with a UTF-8 request template (`<= MESSAGE_LIMIT`, 64 KiB) containing `"{{subtitle}}"`
+    ///   for host-side substitution.
     SubtitleTranslateRequest {
         request_id: Id,
         media: Id,
@@ -230,7 +241,9 @@ pub enum HostEvent<T> {
         source_lang: Option<String>,
         target_lang: String,
         format: SubtitleFormat,
-        /// Host-allocated Blob containing the UTF-8 source subtitle document.
+        /// Readable source Blob handle in `LocalOnly` mode, or an opaque transfer reference ID
+        /// in `HostMediated` mode (must be echoed as `ExecuteScopedSubtitleTransfer.transfer_id`;
+        /// never call `take_blob` on it in `HostMediated` mode).
         source_blob: Id,
     },
     /// Delivers the host-mediated result of [`HostCommand::ExecuteScopedSubtitleTransfer`].
@@ -560,17 +573,23 @@ pub enum HostCommand {
         #[serde(default)]
         entries: Vec<SourceEntrySummary>,
     },
-    /// Requests the host to perform a strictly scoped, user-consented HTTPS subtitle translation
-    /// transfer to a declared `Manifest.subtitle_transfer.endpoints` URL.
+    /// Requests the host to perform a strictly scoped, single-use, user-consented HTTPS subtitle
+    /// translation transfer to a declared `Manifest.subtitle_transfer.endpoints` URL in
+    /// [`SubtitleTransferMode::HostMediated`](super::SubtitleTransferMode::HostMediated) mode.
     ExecuteScopedSubtitleTransfer {
         request_id: Id,
+        /// Must match [`HostEvent::SubtitleTranslateRequest::source_blob`] (the host-issued
+        /// opaque transfer reference ID).
         transfer_id: Id,
         endpoint: String,
         #[serde(default)]
         content_type: Option<String>,
         #[serde(default)]
         headers: Vec<(String, String)>,
-        /// Host-allocated Blob handle containing the bounded request payload.
+        /// Host-allocated Blob handle containing the bounded UTF-8 request payload template
+        /// (`<= MESSAGE_LIMIT`, 64 KiB). The host substitutes every `"{{subtitle}}"` placeholder
+        /// in host memory (JSON-string-escaped when `content_type` is `application/json` or
+        /// `*+json`); an empty template sends raw subtitle text.
         payload_blob: Id,
     },
     /// Submits a translated UTF-8 subtitle document answering an active [`HostEvent::SubtitleTranslateRequest`].
