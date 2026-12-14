@@ -49,7 +49,9 @@ use windows::Win32::{
         },
     },
     UI::{
-        Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, VK_LBUTTON, VK_RBUTTON},
+        Input::KeyboardAndMouse::{
+            GetAsyncKeyState, ReleaseCapture, VK_LBUTTON, VK_RBUTTON, VK_SHIFT,
+        },
         Input::Touch::{
             CloseGestureInfoHandle, GESTUREINFO, GID_ZOOM, GetGestureInfo, HGESTUREINFO,
         },
@@ -59,7 +61,10 @@ use windows::Win32::{
 };
 use windows::core::{HSTRING, Interface, PCWSTR, Result as WinResult, factory};
 
-use super::{MediaKey, NowPlaying, apply_exif_orientation, valid_thumbnail_source};
+use super::{
+    MediaKey, NowPlaying, SafeModePromptChoice, apply_exif_orientation, valid_thumbnail_source,
+    win32_messagebox_result_to_choice,
+};
 
 fn hwnd(window: &gpui::Window) -> Option<HWND> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
@@ -84,6 +89,50 @@ pub(super) fn show_profile_error(message: &str) {
                 PCWSTR(text.as_ptr()),
                 windows::core::w!("Iris"),
                 MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn is_safe_mode_shift_held() -> bool {
+    // SAFETY: `GetAsyncKeyState` is a stateless Win32 physical key query safe before GPUI starts.
+    unsafe { (GetAsyncKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 }
+}
+
+#[allow(dead_code)]
+pub(super) fn prompt_safe_mode_choice(title: &str, body: &str) -> SafeModePromptChoice {
+    let caption = HSTRING::from(title);
+    let text = HSTRING::from(body);
+    // SAFETY: Both UTF-16 strings are NUL-terminated and live until the
+    // synchronous dialog returns. No owner window exists before GPUI starts.
+    unsafe {
+        if GetSystemMetrics(SM_CMONITORS) <= 0 {
+            return SafeModePromptChoice::SafeMode;
+        }
+        let result = MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(caption.as_ptr()),
+            MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON1 | MB_SETFOREGROUND,
+        );
+        win32_messagebox_result_to_choice(result.0)
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn show_safe_mode_instance_conflict(title: &str, body: &str) {
+    let caption = HSTRING::from(title);
+    let text = HSTRING::from(body);
+    // SAFETY: Both UTF-16 strings are NUL-terminated and live until the
+    // synchronous dialog returns. No owner window exists before GPUI starts.
+    unsafe {
+        if GetSystemMetrics(SM_CMONITORS) > 0 {
+            let _ = MessageBoxW(
+                None,
+                PCWSTR(text.as_ptr()),
+                PCWSTR(caption.as_ptr()),
+                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
             );
         }
     }

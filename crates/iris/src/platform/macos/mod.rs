@@ -19,7 +19,9 @@ use objc::runtime::{Class, Object, Sel};
 use objc::{class, msg_send, sel, sel_impl};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use super::{MediaKey, NativeLightSlot, NowPlaying};
+use super::{
+    MediaKey, NativeLightSlot, NowPlaying, SafeModePromptChoice, macos_alert_response_to_choice,
+};
 
 /// AppKit's hide-until-movement reveals the pointer even for sub-threshold jitter.
 /// Iris owns the fullscreen wake threshold, so pair each hide with one explicit unhide.
@@ -39,6 +41,30 @@ pub(crate) use imageio::{PhotoPixels, decode_photo, photo_from_bgra};
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub(crate) use snapshot::{snapshot_backend, snapshot_window};
 
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    #[allow(dead_code)]
+    fn CGEventSourceFlagsState(state_id: i32) -> u64;
+}
+
+/// `kCGEventSourceStateHIDSystemState` (1) and `kCGEventFlagMaskShift` (`1 << 17`).
+#[allow(dead_code)]
+const CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
+#[allow(dead_code)]
+const CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+/// `NSAlertStyleWarning` (0).
+#[allow(dead_code)]
+const NS_ALERT_STYLE_WARNING: usize = 0;
+
+/// Returns the shared `NSApplication` instance, preferring GPUI's `GPUIApplication`
+/// subclass when registered so pre-launch modal alerts never freeze `NSApp` as a plain
+/// `NSApplication` lacking GPUI's `platform` ivar.
+unsafe fn shared_application() -> id {
+    let app_cls = Class::get("GPUIApplication").unwrap_or_else(|| class!(NSApplication));
+    // SAFETY: `app_cls` is `GPUIApplication` (subclass of `NSApplication`) or `NSApplication`.
+    unsafe { msg_send![app_cls, sharedApplication] }
+}
+
 pub(super) fn show_profile_error(message: &str) {
     // SAFETY: AppKit runs on the main thread. The alert owns its strings
     // through the synchronous modal loop, before GPUI has created a window.
@@ -47,7 +73,7 @@ pub(super) fn show_profile_error(message: &str) {
         if main == NO {
             return;
         }
-        let app: id = msg_send![class!(NSApplication), sharedApplication];
+        let app = shared_application();
         let screen: id = msg_send![class!(NSScreen), mainScreen];
         if app == nil || screen == nil {
             return;
@@ -61,6 +87,103 @@ pub(super) fn show_profile_error(message: &str) {
         let _: isize = msg_send![alert, runModal];
         let _: () = msg_send![detail, release];
         let _: () = msg_send![title, release];
+        let _: () = msg_send![alert, release];
+    });
+}
+
+#[allow(dead_code)]
+pub(super) fn is_safe_mode_shift_held() -> bool {
+    // SAFETY: `CGEventSourceFlagsState` is a pure CoreGraphics HID modifier state query
+    // safe to invoke before `Application::run` initializes the AppKit event loop.
+    let flags = unsafe { CGEventSourceFlagsState(CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
+    (flags & CG_EVENT_FLAG_MASK_SHIFT) != 0
+}
+
+#[allow(dead_code)]
+pub(super) fn prompt_safe_mode_choice(
+    title: &str,
+    detail: &str,
+    safe_mode_label: &str,
+    normal_retry_label: &str,
+    quit_label: &str,
+) -> SafeModePromptChoice {
+    // SAFETY: AppKit modal alerts run synchronously on the main thread. Every owned
+    // Objective-C object created via `new`/`alloc` is explicitly released after `runModal`.
+    objc::rc::autoreleasepool(|| unsafe {
+        let main: BOOL = msg_send![class!(NSThread), isMainThread];
+        if main == NO {
+            return SafeModePromptChoice::SafeMode;
+        }
+        let app = shared_application();
+        let screen: id = msg_send![class!(NSScreen), mainScreen];
+        if app == nil || screen == nil {
+            return SafeModePromptChoice::SafeMode;
+        }
+        let alert: id = msg_send![class!(NSAlert), new];
+        let title_ns = NSString::alloc(nil).init_str(title);
+        let detail_ns = NSString::alloc(nil).init_str(detail);
+        let safe_btn_ns = NSString::alloc(nil).init_str(safe_mode_label);
+        let normal_btn_ns = NSString::alloc(nil).init_str(normal_retry_label);
+        let quit_btn_ns = NSString::alloc(nil).init_str(quit_label);
+        let esc_ns = NSString::alloc(nil).init_str("\x1b");
+
+        let _: () = msg_send![alert, setAlertStyle: NS_ALERT_STYLE_WARNING];
+        let _: () = msg_send![alert, setMessageText: title_ns];
+        let _: () = msg_send![alert, setInformativeText: detail_ns];
+        // First button is the default Return action (1000), second is NormalRetry (1001),
+        // third is Quit (1002) and explicitly bound to Escape for both locales.
+        let _: id = msg_send![alert, addButtonWithTitle: safe_btn_ns];
+        let _: id = msg_send![alert, addButtonWithTitle: normal_btn_ns];
+        let quit_btn: id = msg_send![alert, addButtonWithTitle: quit_btn_ns];
+        if quit_btn != nil {
+            let _: () = msg_send![quit_btn, setKeyEquivalent: esc_ns];
+        }
+
+        let _: () = msg_send![app, activateIgnoringOtherApps: YES];
+        let response: isize = msg_send![alert, runModal];
+
+        let _: () = msg_send![esc_ns, release];
+        let _: () = msg_send![quit_btn_ns, release];
+        let _: () = msg_send![normal_btn_ns, release];
+        let _: () = msg_send![safe_btn_ns, release];
+        let _: () = msg_send![detail_ns, release];
+        let _: () = msg_send![title_ns, release];
+        let _: () = msg_send![alert, release];
+
+        macos_alert_response_to_choice(response)
+    })
+}
+
+#[allow(dead_code)]
+pub(super) fn show_safe_mode_instance_conflict(title: &str, detail: &str, ok_label: &str) {
+    // SAFETY: AppKit modal alerts run synchronously on the main thread. Every owned
+    // Objective-C object created via `new`/`alloc` is explicitly released after `runModal`.
+    objc::rc::autoreleasepool(|| unsafe {
+        let main: BOOL = msg_send![class!(NSThread), isMainThread];
+        if main == NO {
+            return;
+        }
+        let app = shared_application();
+        let screen: id = msg_send![class!(NSScreen), mainScreen];
+        if app == nil || screen == nil {
+            return;
+        }
+        let alert: id = msg_send![class!(NSAlert), new];
+        let title_ns = NSString::alloc(nil).init_str(title);
+        let detail_ns = NSString::alloc(nil).init_str(detail);
+        let ok_btn_ns = NSString::alloc(nil).init_str(ok_label);
+
+        let _: () = msg_send![alert, setAlertStyle: NS_ALERT_STYLE_WARNING];
+        let _: () = msg_send![alert, setMessageText: title_ns];
+        let _: () = msg_send![alert, setInformativeText: detail_ns];
+        let _: id = msg_send![alert, addButtonWithTitle: ok_btn_ns];
+
+        let _: () = msg_send![app, activateIgnoringOtherApps: YES];
+        let _: isize = msg_send![alert, runModal];
+
+        let _: () = msg_send![ok_btn_ns, release];
+        let _: () = msg_send![detail_ns, release];
+        let _: () = msg_send![title_ns, release];
         let _: () = msg_send![alert, release];
     });
 }

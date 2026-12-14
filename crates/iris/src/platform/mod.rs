@@ -199,6 +199,254 @@ pub(crate) fn show_profile_error(message: &'static str) {
     windows::show_profile_error(message);
 }
 
+/// User choice returned by the native startup crash-loop recovery prompt
+/// ([`prompt_safe_mode_choice`]), displayed before creating `PluginHost`.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SafeModePromptChoice {
+    SafeMode,
+    NormalRetry,
+    Quit,
+}
+
+#[allow(dead_code)]
+struct SafeModePromptCopy {
+    title: &'static str,
+    macos_body: String,
+    windows_body: String,
+    safe_mode_btn: &'static str,
+    normal_retry_btn: &'static str,
+    quit_btn: &'static str,
+}
+
+#[allow(dead_code)]
+fn safe_mode_prompt_copy(consecutive_failures: u32, locale: UiLocale) -> SafeModePromptCopy {
+    let count = consecutive_failures.max(1);
+    match locale {
+        UiLocale::ZhHans => SafeModePromptCopy {
+            title: "Iris 上次未能正常启动",
+            macos_body: format!(
+                "Iris 已连续 {count} 次未能完成正常启动，可能是已安装的插件或自定义工作台导致的。\n\n安全模式不会加载或运行任何插件，并保留你的媒体库与配置数据，便于你禁用或卸载问题插件。\n\n你也可以在启动时按住 Shift 键，或使用 --safe-mode 参数进入安全模式。"
+            ),
+            windows_body: format!(
+                "Iris 已连续 {count} 次未能完成正常启动，可能是已安装的插件或自定义工作台导致的。\n\n安全模式不会加载或运行任何插件，并保留你的媒体库与配置数据，便于你禁用或卸载问题插件。\n\n• 选择“是(Y)”：以安全模式打开（默认）\n• 选择“否(N)”：正常启动\n• 选择“取消”：退出\n\n提示：启动时按住 Shift 键或使用 --safe-mode 参数也可直接进入安全模式。"
+            ),
+            safe_mode_btn: "以安全模式打开",
+            normal_retry_btn: "正常启动",
+            quit_btn: "退出",
+        },
+        UiLocale::En => SafeModePromptCopy {
+            title: "Iris Did Not Start Normally",
+            macos_body: format!(
+                "Iris failed to finish starting normally {count} times in a row. An installed plugin or custom workbench may be causing the issue.\n\nSafe Mode skips loading all plugins while keeping your library and settings intact so you can disable or uninstall problematic plugins.\n\nYou can also enter Safe Mode anytime by holding Shift at launch or passing --safe-mode."
+            ),
+            windows_body: format!(
+                "Iris failed to finish starting normally {count} times in a row. An installed plugin or custom workbench may be causing the issue.\n\nSafe Mode skips loading all plugins while keeping your library and settings intact so you can disable or uninstall problematic plugins.\n\n• Yes: Open in Safe Mode (default)\n• No: Start Normally\n• Cancel: Quit\n\nTip: You can also hold Shift at launch or pass --safe-mode to enter Safe Mode directly."
+            ),
+            safe_mode_btn: "Open in Safe Mode",
+            normal_retry_btn: "Start Normally",
+            quit_btn: "Quit",
+        },
+    }
+}
+
+#[allow(dead_code)]
+struct SafeModeConflictCopy {
+    title: &'static str,
+    body: &'static str,
+    ok_btn: &'static str,
+}
+
+#[allow(dead_code)]
+const fn safe_mode_conflict_copy(locale: UiLocale) -> SafeModeConflictCopy {
+    match locale {
+        UiLocale::ZhHans => SafeModeConflictCopy {
+            title: "无法以安全模式启动 Iris",
+            body: if IS_MACOS {
+                "检测到另一个 Iris 实例正在运行，本次未进入安全模式，也不会向正在运行的实例转发请求。\n\n请先退出正在运行的 Iris（若已无响应，请使用“强制退出”或“活动监视器”结束该进程），然后再以安全模式重新启动 Iris。"
+            } else {
+                "检测到另一个 Iris 实例正在运行，本次未进入安全模式，也不会向正在运行的实例转发请求。\n\n请先退出正在运行的 Iris（若已无响应，请使用“任务管理器”结束该进程），然后再以安全模式重新启动 Iris。"
+            },
+            ok_btn: "好",
+        },
+        UiLocale::En => SafeModeConflictCopy {
+            title: "Cannot Start Iris in Safe Mode",
+            body: if IS_MACOS {
+                "Another Iris instance is already running, so Safe Mode was not entered and no request was forwarded.\n\nQuit the running Iris instance first (or Force Quit it if unresponsive), then relaunch Iris in Safe Mode."
+            } else {
+                "Another Iris instance is already running, so Safe Mode was not entered and no request was forwarded.\n\nQuit the running Iris instance first (or end it in Task Manager if unresponsive), then relaunch Iris in Safe Mode."
+            },
+            ok_btn: "OK",
+        },
+    }
+}
+
+/// Maps macOS `NSAlert runModal` return codes (`NSAlertFirstButtonReturn = 1000`, etc.)
+/// to [`SafeModePromptChoice`].
+#[allow(dead_code)]
+pub(super) const fn macos_alert_response_to_choice(response: isize) -> SafeModePromptChoice {
+    const NS_ALERT_FIRST_BUTTON_RETURN: isize = 1000;
+    const NS_ALERT_SECOND_BUTTON_RETURN: isize = 1001;
+    match response {
+        NS_ALERT_FIRST_BUTTON_RETURN => SafeModePromptChoice::SafeMode,
+        NS_ALERT_SECOND_BUTTON_RETURN => SafeModePromptChoice::NormalRetry,
+        _ => SafeModePromptChoice::Quit,
+    }
+}
+
+/// Maps Win32 `MessageBoxW` return codes (`IDYES = 6`, `IDNO = 7`, `IDCANCEL = 2`)
+/// to [`SafeModePromptChoice`].
+#[allow(dead_code)]
+pub(super) const fn win32_messagebox_result_to_choice(result: i32) -> SafeModePromptChoice {
+    const IDYES_RAW: i32 = 6;
+    const IDNO_RAW: i32 = 7;
+    match result {
+        IDYES_RAW => SafeModePromptChoice::SafeMode,
+        IDNO_RAW => SafeModePromptChoice::NormalRetry,
+        _ => SafeModePromptChoice::Quit,
+    }
+}
+
+/// Returns `true` when the Shift modifier key is currently held during an interactive launch.
+///
+/// Safe to call before `Application::run` / GPUI event loop initialization.
+#[allow(dead_code)]
+pub(crate) fn is_safe_mode_shift_held() -> bool {
+    if !interactive_startup(cfg!(test), |key| std::env::var_os(key).is_some()) {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_safe_mode_shift_held()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_safe_mode_shift_held()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+/// Displays a native modal dialog before creating `PluginHost` when consecutive incomplete
+/// normal launches reach the crash-loop threshold.
+///
+/// Non-interactive environments (CI, headless, SSH, tests) default safely to
+/// [`SafeModePromptChoice::SafeMode`] without blocking.
+#[allow(dead_code)]
+pub(crate) fn prompt_safe_mode_choice(
+    consecutive_failures: u32,
+    locale: UiLocale,
+) -> SafeModePromptChoice {
+    if !interactive_startup(cfg!(test), |key| std::env::var_os(key).is_some()) {
+        return SafeModePromptChoice::SafeMode;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let copy = safe_mode_prompt_copy(consecutive_failures, locale);
+        macos::prompt_safe_mode_choice(
+            copy.title,
+            &copy.macos_body,
+            copy.safe_mode_btn,
+            copy.normal_retry_btn,
+            copy.quit_btn,
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let copy = safe_mode_prompt_copy(consecutive_failures, locale);
+        windows::prompt_safe_mode_choice(copy.title, &copy.windows_body)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (consecutive_failures, locale);
+        SafeModePromptChoice::SafeMode
+    }
+}
+
+/// Displays a native modal alert explaining that another Iris instance is already running,
+/// so Safe Mode was not entered and nothing was forwarded. Never terminates the running instance.
+#[allow(dead_code)]
+pub(crate) fn show_safe_mode_instance_conflict(locale: UiLocale) {
+    if !interactive_startup(cfg!(test), |key| std::env::var_os(key).is_some()) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let copy = safe_mode_conflict_copy(locale);
+        macos::show_safe_mode_instance_conflict(copy.title, copy.body, copy.ok_btn);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let copy = safe_mode_conflict_copy(locale);
+        windows::show_safe_mode_instance_conflict(copy.title, copy.body);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = locale;
+    }
+}
+
+/// Filters process launch arguments for a clean normal-mode relaunch: strips `--safe-mode`
+/// option flags before `--` while preserving positional paths and literal args after `--`.
+#[allow(dead_code)]
+pub(super) fn filter_relaunch_args(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    let mut out = Vec::new();
+    let mut literal = false;
+    for arg in args {
+        if !literal && arg == "--" {
+            literal = true;
+            out.push(arg);
+            continue;
+        }
+        if !literal && arg == "--safe-mode" {
+            continue;
+        }
+        out.push(arg);
+    }
+    if out.last().is_some_and(|a| a == "--") {
+        out.pop();
+    }
+    out
+}
+
+/// Spawns a fresh detached normal-mode Iris process (`std::env::current_exe()`)
+/// with `--safe-mode` stripped from the inherited arguments.
+///
+/// Callers exiting a Safe Mode process should release their single-instance lock
+/// (`crate::instance::release_primary_instance_lock()`) right before calling this helper.
+#[allow(dead_code)]
+pub(crate) fn relaunch_normal() -> anyhow::Result<()> {
+    use std::process::{Command, Stdio};
+
+    let exe = std::env::current_exe()?;
+    let args = filter_relaunch_args(std::env::args_os().skip(1));
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+
+    let _child = cmd.spawn()?;
+    Ok(())
+}
+
 /// Clears only Iris's own OS-level recent documents / taskbar Jump List entries.
 ///
 /// - Windows: clears Iris's Automatic & Custom Jump List destinations scoped to the current
@@ -890,5 +1138,103 @@ mod tests {
         zoom.sample(2, 0, Moved, at);
         zoom.sample(2, 150, Moved, at);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn safe_mode_dialog_response_mappings_cover_all_buttons() {
+        use super::SafeModePromptChoice;
+
+        assert_eq!(
+            super::macos_alert_response_to_choice(1000),
+            SafeModePromptChoice::SafeMode
+        );
+        assert_eq!(
+            super::macos_alert_response_to_choice(1001),
+            SafeModePromptChoice::NormalRetry
+        );
+        assert_eq!(
+            super::macos_alert_response_to_choice(1002),
+            SafeModePromptChoice::Quit
+        );
+        assert_eq!(
+            super::macos_alert_response_to_choice(-1000),
+            SafeModePromptChoice::Quit
+        );
+
+        assert_eq!(
+            super::win32_messagebox_result_to_choice(6),
+            SafeModePromptChoice::SafeMode
+        );
+        assert_eq!(
+            super::win32_messagebox_result_to_choice(7),
+            SafeModePromptChoice::NormalRetry
+        );
+        assert_eq!(
+            super::win32_messagebox_result_to_choice(2),
+            SafeModePromptChoice::Quit
+        );
+        assert_eq!(
+            super::win32_messagebox_result_to_choice(0),
+            SafeModePromptChoice::Quit
+        );
+    }
+
+    #[test]
+    fn safe_mode_prompt_and_conflict_copy_include_required_guidance() {
+        use iris_core::locale::UiLocale;
+
+        for locale in [UiLocale::ZhHans, UiLocale::En] {
+            let prompt = super::safe_mode_prompt_copy(2, locale);
+            assert!(prompt.macos_body.contains("Shift"));
+            assert!(prompt.macos_body.contains("--safe-mode"));
+            assert!(prompt.macos_body.contains('2'));
+            assert!(prompt.windows_body.contains("Shift"));
+            assert!(prompt.windows_body.contains("--safe-mode"));
+            assert!(prompt.windows_body.contains('2'));
+            assert!(!prompt.safe_mode_btn.is_empty());
+            assert!(!prompt.normal_retry_btn.is_empty());
+            assert!(!prompt.quit_btn.is_empty());
+
+            let conflict = super::safe_mode_conflict_copy(locale);
+            assert!(!conflict.title.is_empty());
+            assert!(!conflict.body.is_empty());
+            assert!(!conflict.ok_btn.is_empty());
+        }
+        let zh = super::safe_mode_prompt_copy(3, UiLocale::ZhHans);
+        assert_eq!(zh.safe_mode_btn, "以安全模式打开");
+        assert_eq!(zh.normal_retry_btn, "正常启动");
+        assert_eq!(zh.quit_btn, "退出");
+        let en = super::safe_mode_prompt_copy(3, UiLocale::En);
+        assert_eq!(en.safe_mode_btn, "Open in Safe Mode");
+        assert_eq!(en.normal_retry_btn, "Start Normally");
+        assert_eq!(en.quit_btn, "Quit");
+    }
+
+    #[test]
+    fn filter_relaunch_args_strips_safe_mode_flag_only_before_double_dash() {
+        use std::ffi::OsString;
+
+        let filter = |items: &[&str]| -> Vec<String> {
+            super::filter_relaunch_args(items.iter().map(OsString::from))
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        assert_eq!(filter(&[]), Vec::<String>::new());
+        assert_eq!(filter(&["--safe-mode"]), Vec::<String>::new());
+        assert_eq!(
+            filter(&["--safe-mode", "/tmp/video.mkv"]),
+            vec!["/tmp/video.mkv"]
+        );
+        assert_eq!(
+            filter(&["/tmp/a.mp4", "--safe-mode", "/tmp/b.mp4"]),
+            vec!["/tmp/a.mp4", "/tmp/b.mp4"]
+        );
+        assert_eq!(
+            filter(&["--safe-mode", "--", "--safe-mode"]),
+            vec!["--", "--safe-mode"]
+        );
+        assert_eq!(filter(&["--safe-mode", "--"]), Vec::<String>::new());
     }
 }
