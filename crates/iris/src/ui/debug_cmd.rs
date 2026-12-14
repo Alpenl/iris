@@ -362,6 +362,8 @@ impl WindowShell {
             "resize" => {
                 let mut it = arg.split_whitespace().filter_map(|s| s.parse::<f32>().ok());
                 if let (Some(w), Some(h)) = (it.next(), it.next()) {
+                    // Simulate dragging an edge, including cancellation of an older fit.
+                    self.chrome.geometry.begin_manual_resize();
                     window.resize(size(px(w), px(h)));
                     eprintln!("[iris/control] resize {w}x{h}");
                 }

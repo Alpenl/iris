@@ -12,17 +12,14 @@ use std::time::{Duration, Instant};
 
 use gpui::{App, Bounds, Context, Pixels, Point, SharedString, Size, Window, px};
 use iris_app::{
-    EffectiveShellConfig, FIT_ASPECT_DEADBAND, InitialWindowState, MIN_WINDOW_SIZE,
-    WindowFitAnchor, aspect_within_deadband, compute_fitted_window_rect,
-    effective_video_display_size, resolve_sidebar_layout_mode,
+    EffectiveShellConfig, InitialWindowState, effective_video_display_size,
+    resolve_sidebar_layout_mode,
 };
 use iris_core::library::Kind;
 use iris_core::settings::{DEFAULT_WINDOW_SIZE, Side};
 
 use self::geometry::{
-    ActiveVideoFit, FullscreenExitContext, FullscreenTransitionAction, PresetResizeInput,
-    WindowCycleInput, WindowCyclePlan, WindowFitInput, WindowGeometryState, WindowRect,
-    WindowSnapshotInput,
+    ActiveVideoFit, NativeWindowMode, WindowAction, WindowFitInput, WindowGeometryState, WindowRect,
 };
 pub(super) use self::pointer::render_top_pill;
 use self::shell::should_poll_titlebar_hover;
@@ -769,53 +766,6 @@ impl WindowShell {
         .detach();
     }
 
-    pub(in crate::ui) fn apply_preset_window_resize(
-        &mut self,
-        desired: (f32, f32),
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        if !desired.0.is_finite() || !desired.1.is_finite() || desired.0 < 480. || desired.1 < 300.
-        {
-            return;
-        }
-        let Some(window) = window else {
-            let window_handle = self.window_handle;
-            cx.spawn(async move |this, cx| {
-                let _ = window_handle.update(cx, |_, window, app| {
-                    let _ = this.update(app, |this, cx| {
-                        this.apply_preset_window_resize(desired, Some(window), cx);
-                    });
-                });
-            })
-            .detach();
-            return;
-        };
-        let fs = window.is_fullscreen();
-        let max = !fs
-            && (platform::is_window_maximized(window)
-                || matches!(window.window_bounds(), gpui::WindowBounds::Maximized(_)));
-        let input = PresetResizeInput {
-            desired,
-            fullscreen: fs,
-            maximized: max,
-            bounds: bounds_to_window_rect(window.bounds()),
-            raw_display: active_display_work_bounds(window, cx),
-            fit_enabled: self.fit_window_to_video_active(),
-            active_video: self.active_video_with_key(),
-            chrome_insets: self.fit_chrome_insets(window, cx),
-        };
-        let plan = self
-            .chrome
-            .geometry
-            .plan_preset_resize(input, Instant::now());
-        if let Some(lock) = plan.aspect_lock {
-            platform::sync_window_aspect_lock(window, lock);
-        }
-        if let Some(target) = plan.schedule_bounds {
-            self.schedule_set_window_bounds(window, target, cx);
-        }
-    }
     pub(super) fn record_windowed_display(&mut self, window: &Window, cx: &App) {
         self.chrome.geometry.record_windowed_display(
             window.is_fullscreen(),
@@ -824,27 +774,24 @@ impl WindowShell {
         );
     }
 
-    pub(in crate::ui) fn sync_window_fit(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let fs = window.is_fullscreen();
-        let max = !fs
-            && (platform::is_window_maximized(window)
-                || matches!(window.window_bounds(), gpui::WindowBounds::Maximized(_)));
-        let insets = self.fit_insets_resolver(cx);
-        let size = window.viewport_size();
-        let input = WindowFitInput {
+    fn window_fit_input(&self, window: &Window, cx: &App) -> WindowFitInput {
+        WindowFitInput {
             enabled: self.fit_window_to_video_active(),
-            fullscreen: fs,
-            maximized: max,
             resizing_sidebar: self.chrome.resizing_dir.is_some(),
-            chrome_insets: insets(size.width.into(), size.height.into()),
+            chrome_insets: self.fit_chrome_insets(window, cx),
             active_video: self.active_video_with_key(),
             actual_bounds: bounds_to_window_rect(window.bounds()),
-        };
+        }
+    }
+
+    pub(in crate::ui) fn sync_window_fit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.observe_window(window, cx);
         let generation = self.frameless_video_generation();
         let snap = self
             .chrome
             .geometry
             .take_ready_video_snap(generation, input);
+        let insets = self.fit_insets_resolver(cx);
         let plan = self.chrome.geometry.plan_window_fit(
             input,
             || active_display_work_bounds(window, cx),
@@ -859,81 +806,31 @@ impl WindowShell {
         }
     }
 
-    /// On macOS, when non-zero chrome insets (docked sidebar or docked titlebar/dock) prevent
-    /// locking `NSWindow.contentAspectRatio` directly, gently snaps the window height to eliminate
-    /// black bars shortly after an interactive drag resize finishes.
-    pub(in crate::ui) fn schedule_macos_chrome_aspect_settle(
-        &mut self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !platform::IS_MACOS {
-            return;
-        }
-        let enabled = self.fit_window_to_video_active();
-        let (chrome_w, chrome_h) = self.fit_chrome_insets(window, cx);
-        if !enabled
-            || window.is_fullscreen()
-            || platform::is_window_maximized(window)
-            || (chrome_w <= 0.5 && chrome_h <= 0.5)
-            || self.active_video_display_size().is_none()
-        {
-            self.chrome.geometry.clear_settle_task();
+    /// GPUI may deliver the final bounds before AppKit / Win32 ends live resize.
+    /// Recheck the native gesture instead of guessing a release time from the last frame.
+    fn schedule_resize_end(&mut self, cx: &mut Context<Self>) {
+        if self.chrome.geometry.resize_end_scheduled() {
             return;
         }
         let window_handle = self.window_handle;
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(140))
+                .timer(Duration::from_millis(80))
                 .await;
             let _ = window_handle.update(cx, |_, window, app| {
                 let _ = this.update(app, |this, cx| {
-                    this.chrome.geometry.clear_settle_task();
-                    if !this.fit_window_to_video_active()
-                        || window.is_fullscreen()
-                        || platform::is_window_maximized(window)
-                        || this.chrome.resizing_dir.is_some()
-                    {
-                        return;
-                    }
-                    let Some(video) = this.active_video_display_size() else {
-                        return;
-                    };
-                    let (cw, ch) = this.fit_chrome_insets(window, cx);
-                    if cw <= 0.5 && ch <= 0.5 {
-                        return;
-                    }
-                    let current = bounds_to_window_rect(window.bounds());
-                    if !current.has_positive_geometry() {
-                        return;
-                    }
-                    let raw = active_display_work_bounds(window, cx);
-                    let work = this
-                        .chrome
-                        .geometry
-                        .effective_windowed_display(raw, false, Instant::now())
-                        .usable_work_rect();
-                    let cur_vw = (current.w - cw).max(1.0);
-                    let cur_vh_actual = (current.h - ch).max(1.0);
-                    if aspect_within_deadband((cur_vw, cur_vh_actual), video, FIT_ASPECT_DEADBAND) {
-                        return;
-                    }
-                    let cur_vh = (cur_vw / (video.0 / video.1)).max(1.0);
-                    let target = WindowRect::from_fit(compute_fitted_window_rect(
-                        video,
-                        Some((cur_vw, cur_vh)),
-                        (cw, ch),
-                        work,
-                        MIN_WINDOW_SIZE,
-                        WindowFitAnchor::KeepCenter(current.to_fit()),
-                    ));
-                    if !current.approx_eq_within(target, 1.0) {
-                        this.schedule_set_window_bounds(window, target, cx);
+                    this.chrome.geometry.clear_resize_end_task();
+                    if this.chrome.geometry.is_resizing() {
+                        if platform::is_window_resizing(window) {
+                            this.schedule_resize_end(cx);
+                        } else {
+                            this.sync_window_and_viewport(window, cx);
+                        }
                     }
                 });
             });
         });
-        self.chrome.geometry.set_settle_task(task);
+        self.chrome.geometry.set_resize_end_task(task);
     }
 
     fn schedule_set_window_bounds(
@@ -942,11 +839,7 @@ impl WindowShell {
         target: WindowRect,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .chrome
-            .geometry
-            .begin_bounds_apply(Instant::now(), platform::IS_MACOS)
-        {
+        if self.chrome.geometry.begin_bounds_apply(platform::IS_MACOS) {
             platform::sync_window_aspect_lock(window, None);
         }
         let Some(apply) =
@@ -968,15 +861,52 @@ impl WindowShell {
             let _ = window_handle.update(cx, |_, window, app| {
                 let _ = this.update(app, |this, cx| {
                     this.chrome.geometry.finish_bounds_apply_task(seq);
-                    this.sync_window_fit(window, cx);
+                    this.sync_window_and_viewport(window, cx);
                 });
             });
         });
         self.chrome.geometry.set_bounds_apply_task(task);
     }
 
-    /// Executes the `Enter` 3-state window cycle (`DefaultCentered -> LastCustom -> Fullscreen`,
-    /// strictly excluding `Maximized` and skipping any duplicate states).
+    fn apply_window_action(
+        &mut self,
+        action: WindowAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            WindowAction::None => {}
+            WindowAction::SetBounds(target) => self.schedule_set_window_bounds(window, target, cx),
+            WindowAction::ToggleMaximize => {
+                platform::sync_window_aspect_lock(window, None);
+                platform::toggle_maximize(window);
+            }
+            WindowAction::ToggleFullscreen => {
+                if !window.is_fullscreen() {
+                    self.record_windowed_display(window, cx);
+                    platform::sync_window_aspect_lock(window, None);
+                }
+                platform::toggle_fullscreen(window, self.settings().always_on_top);
+            }
+        }
+    }
+
+    pub(in crate::ui) fn request_fullscreen(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.observe_window(window, cx);
+        let action = self.chrome.geometry.request_fullscreen(Instant::now());
+        self.apply_window_action(action, window, cx);
+    }
+
+    pub(in crate::ui) fn request_maximize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.observe_window(window, cx);
+        let action = self.chrome.geometry.request_maximize(Instant::now());
+        self.apply_window_action(action, window, cx);
+    }
+
     pub(in crate::ui) fn perform_window_size_cycle(
         &mut self,
         window: &mut Window,
@@ -985,65 +915,91 @@ impl WindowShell {
         if self.has_blocking_overlay() {
             return;
         }
-        let fs = window.is_fullscreen();
-        let input = WindowCycleInput {
-            fullscreen: fs,
-            maximized: !fs && platform::is_window_maximized(window),
-            bounds: bounds_to_window_rect(window.bounds()),
-            raw_display: active_display_work_bounds(window, cx),
-            fit_enabled: self.fit_window_to_video_active(),
-            active_video: self.active_video_display_size(),
-            chrome_insets: self.fit_chrome_insets(window, cx),
-        };
-        match self
-            .chrome
-            .geometry
-            .plan_window_cycle(input, Instant::now())
-        {
-            WindowCyclePlan::Noop => {}
-            WindowCyclePlan::ScheduleBounds(target) => {
-                self.schedule_set_window_bounds(window, target, cx);
-            }
-            WindowCyclePlan::ExitFullscreen => {
-                platform::exit_fullscreen_unmaximized(window);
-            }
-            WindowCyclePlan::EnterFullscreen => {
-                platform::sync_window_aspect_lock(window, None);
-                platform::toggle_fullscreen(window, self.settings().always_on_top);
-            }
+        let input = self.observe_window(window, cx);
+        let action = self.chrome.geometry.plan_window_cycle(
+            input,
+            active_display_work_bounds(window, cx),
+            Instant::now(),
+        );
+        if action == WindowAction::None {
+            // A second Enter can cancel a pending resize after AppKit's
+            // aspect lock was cleared. No bounds callback will follow.
+            self.sync_window_fit(window, cx);
+        } else {
+            self.apply_window_action(action, window, cx);
         }
     }
 
-    pub(super) fn snapshot_window_state(&mut self, window: &Window, cx: &App) -> bool {
-        let wb = window.window_bounds();
-        let fs = window.is_fullscreen();
-        let max = !fs
-            && (platform::is_window_maximized(window)
-                || matches!(wb, gpui::WindowBounds::Maximized(_)));
-        let input = WindowSnapshotInput {
-            fullscreen: fs,
-            maximized: max,
-            bounds: bounds_to_window_rect(window.bounds()),
-            restore_bounds: bounds_to_window_rect(wb.get_bounds()),
-            fit_enabled: self.fit_window_to_video_active(),
-            active_video: self.active_video_display_size(),
-            chrome_insets: self.fit_chrome_insets(window, cx),
-        };
+    pub(in crate::ui) fn current_window_size_for_preset(
+        &self,
+        window: Option<&Window>,
+    ) -> Option<(f32, f32)> {
+        let live = window
+            .filter(|w| self.native_window_mode(w) == NativeWindowMode::Windowed)
+            .map(|w| bounds_to_window_rect(w.bounds()));
+        self.chrome.geometry.preset_size(live)
+    }
+
+    fn native_window_mode(&self, window: &Window) -> NativeWindowMode {
+        if window.is_fullscreen() {
+            NativeWindowMode::Fullscreen
+        } else if platform::is_window_maximized(window)
+            || matches!(window.window_bounds(), gpui::WindowBounds::Maximized(_))
+        {
+            NativeWindowMode::Maximized
+        } else if self
+            .chrome
+            .geometry
+            .may_be_tiled(bounds_to_window_rect(window.bounds()))
+            && platform::is_window_tiled(window)
+        {
+            NativeWindowMode::Tiled
+        } else {
+            NativeWindowMode::Windowed
+        }
+    }
+
+    fn record_window_bounds(&mut self, window: &Window, input: WindowFitInput, cx: &App) -> bool {
         self.chrome.geometry.record_window_snapshot(
             input,
+            bounds_to_window_rect(window.window_bounds().get_bounds()),
+            platform::is_window_resizing(window),
             || active_display_work_bounds(window, cx),
             Instant::now(),
         )
     }
 
-    pub(super) fn sync_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let fs = window.is_fullscreen();
-        if !self.chrome.geometry.begin_fullscreen_sync(fs) {
-            if !platform::IS_MACOS && !window.is_window_hovered() {
-                self.reconcile_pointer_inside_window(window, cx);
-            }
-            return;
+    /// Closing only needs a snapshot. Do not restore or resize a window being torn down.
+    pub(super) fn snapshot_window_state(&mut self, window: &Window, cx: &App) {
+        let mode = self.native_window_mode(window);
+        self.chrome
+            .geometry
+            .observe_presentation(mode, Instant::now());
+        self.record_window_bounds(window, self.window_fit_input(window, cx), cx);
+    }
+
+    /// Observe a release before any new command, even if the last resize
+    /// callback ran while the OS was still tracking the mouse.
+    fn observe_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> WindowFitInput {
+        let was_fullscreen = self.is_fullscreen();
+        let mode = self.native_window_mode(window);
+        let action = self
+            .chrome
+            .geometry
+            .observe_presentation(mode, Instant::now());
+        if self.is_fullscreen() != was_fullscreen {
+            self.sync_fullscreen_shell(window, cx);
         }
+        self.apply_window_action(action, window, cx);
+        let input = self.window_fit_input(window, cx);
+        if self.record_window_bounds(window, input, cx) {
+            self.schedule_resize_end(cx);
+        }
+        input
+    }
+
+    fn sync_fullscreen_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let fs = self.is_fullscreen();
         self.app.set_window_fullscreen(fs);
         let fs_out = self.app.broadcast_plugin_state_changed(Instant::now());
         self.apply_plugin_outcome(fs_out, Some(window), cx);
@@ -1083,28 +1039,8 @@ impl WindowShell {
             self.chrome.traffic_lights_epoch = self.chrome.traffic_lights_epoch.wrapping_add(1);
             self.sync_macos_traffic_lights(window, cx);
         }
-        let fit_enabled = self.fit_window_to_video_active();
-        let active_video = self.active_video_with_key();
-        let chrome_insets = self.fit_chrome_insets(window, cx);
-        match self.chrome.geometry.finish_fullscreen_sync(
-            || FullscreenExitContext {
-                raw_display: active_display_work_bounds(window, cx),
-                fit_enabled,
-                active_video,
-                chrome_insets,
-            },
-            now,
-        ) {
-            FullscreenTransitionAction::EnteredFullscreen => {
-                self.arm_chrome_hide(cx);
-                self.sync_window_fit(window, cx);
-            }
-            FullscreenTransitionAction::ExitedScheduleBounds(target) => {
-                self.schedule_set_window_bounds(window, target, cx);
-            }
-            FullscreenTransitionAction::ExitedSyncWindowFit => {
-                self.sync_window_fit(window, cx);
-            }
+        if fs {
+            self.arm_chrome_hide(cx);
         }
         self.sync_viewport_effects(cx);
         self.notify_ui(cx);

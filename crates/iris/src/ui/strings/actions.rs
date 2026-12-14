@@ -162,7 +162,10 @@ pub(crate) fn action_title(locale: UiLocale, id: &str) -> &'static str {
         "ui_size_up" => locale.pick("放大界面", "Increase Interface Size"),
         "ui_size_down" => locale.pick("缩小界面", "Decrease Interface Size"),
         "ui_size_reset" => locale.pick("恢复标准大小", "Reset Interface Size"),
-        "cycle_window_size" => locale.pick("循环切换窗口大小", "Cycle Window Size"),
+        "cycle_window_size" => locale.pick(
+            "切换默认与上次手动窗口大小",
+            "Toggle Default and Last Manual Window Size",
+        ),
         "toggle_always_on_top" => locale.pick("切换窗口置顶", "Toggle Always on Top"),
         "toggle_window_frame" => locale.pick("切换无边框窗口", "Toggle Frameless Window"),
         "toggle_info" => media_info_label(locale),
@@ -266,7 +269,7 @@ pub(in crate::ui) fn action_search_keywords(id: &str) -> &'static str {
         "ui_size_down" => "ui scale zoom out smaller 界面 缩放 缩小 字号 jiemian suoxiao",
         "ui_size_reset" => "ui scale zoom reset default 界面 缩放 重置 恢复 标准 jiemian huifu",
         "cycle_window_size" => {
-            "window size cycle default custom fullscreen enter ck chuangkou daxiao quanping huiche"
+            "window size cycle default custom restore enter ck chuangkou daxiao huifu huiche"
         }
         "toggle_always_on_top" => "pin always on top zd zhiding",
         "toggle_window_frame" => {

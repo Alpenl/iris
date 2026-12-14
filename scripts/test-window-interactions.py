@@ -442,7 +442,12 @@ def check_frameless(session):
     check(compact["window"] == small["window"], compact["window"])
     click(session, compact["bounds"]["frame_toggle"])
     wait(session.query_ui_json, lambda s: s["window_frame"] == "standard", "return to standard")
-    header("docked")
+    check(header("docked")["window"] == small["window"], "standard frame lost the manual resize")
+    key(session, "enter")
+    wait(session.query_ui_json, lambda s: s["window"]["w"] > 480, "default window size")
+    check("fullscreen=false" in reply(session, "state"), "Enter entered fullscreen")
+    key(session, "enter")
+    wait(session.query_ui_json, lambda s: s["window"] == small["window"], "restore manual size")
     session.resize(1200, 660)
     return {"video_rect": first, "drawer_window": small["window"]}
 

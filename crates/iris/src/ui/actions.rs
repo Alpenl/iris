@@ -697,7 +697,9 @@ pub(super) fn bind_window_actions(
             },
         ))
         .on_action(|_: &MinimizeWindow, window, _| window.minimize_window())
-        .on_action(|_: &ZoomWindow, window, _| platform::toggle_maximize(window))
+        .on_action(model_listener(model, |this, _: &ZoomWindow, window, cx| {
+            this.request_maximize(window, cx);
+        }))
 }
 
 /// Builds the localized native macOS/Windows application menu bar for `locale`.

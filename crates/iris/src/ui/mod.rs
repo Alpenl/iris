@@ -247,7 +247,7 @@ impl WindowShell {
                     {
                         platform::set_always_on_top(window, true);
                     }
-                    this.snapshot_window_state(window, cx);
+                    this.sync_window_and_viewport(window, cx);
                 });
             })
             .detach();
@@ -843,12 +843,14 @@ impl WindowShell {
         if let Some(size) = self.changed_viewport(window) {
             self.apply_viewport_size(size);
         }
-        self.sync_fullscreen(window, cx);
+        self.sync_window_fit(window, cx);
+        if !platform::IS_MACOS && !window.is_window_hovered() {
+            self.reconcile_pointer_inside_window(window, cx);
+        }
         self.reconcile_app_menu();
         if self.plugins().modal().focus_pending() {
             self.sync_plugin_modal_focus(window);
         }
-        let user_resized = self.snapshot_window_state(window, cx);
         let scale = window.scale_factor() as f64;
         self.chrome.geometry.set_scale(scale);
         if let Some(v) = self.active().video.borrow_mut().as_mut() {
@@ -858,10 +860,6 @@ impl WindowShell {
             self.chrome.traffic_lights_epoch = self.chrome.traffic_lights_epoch.wrapping_add(1);
             self.sync_macos_traffic_lights(window, cx);
             self.schedule_macos_traffic_lights_resync(window, cx);
-        }
-        self.sync_window_fit(window, cx);
-        if user_resized {
-            self.schedule_macos_chrome_aspect_settle(window, cx);
         }
         self.reconcile_input_focus(window, cx);
         self.sync_viewport_effects(cx);

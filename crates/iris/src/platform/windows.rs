@@ -489,7 +489,7 @@ struct WinPinchState {
     scale_factor: f64,
     last_distance: Option<f64>,
     is_fullscreen: bool,
-    restore_maximized: bool,
+    live_resize: bool,
     aspect_lock: Option<super::WindowAspectLock>,
 }
 
@@ -549,6 +549,16 @@ unsafe extern "system" fn pinch_wndproc(
             mmi.ptMaxSize.y = (rc_work.bottom - rc_work.top) + frame * 2;
         }));
         return res;
+    }
+    // Mirror the native resize gesture only. The move loop also sends
+    // WM_ENTERSIZEMOVE, so start on actual sizing, never on a titlebar drag.
+    if matches!(msg, WM_SIZING | WM_EXITSIZEMOVE)
+        && let Some(state) = WIN_PINCH_STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&key)
+    {
+        state.live_resize = msg == WM_SIZING;
     }
     if msg == WM_SIZING {
         let handled = catch_unwind(AssertUnwindSafe(|| unsafe {
@@ -715,7 +725,7 @@ impl PinchMonitor {
                     scale_factor,
                     last_distance: None,
                     is_fullscreen: window.is_fullscreen(),
-                    restore_maximized: false,
+                    live_resize: false,
                     aspect_lock: None,
                 },
             );
@@ -1196,21 +1206,21 @@ pub(crate) fn is_window_maximized(window: &gpui::Window) -> bool {
     !window.is_fullscreen() && hwnd(window).is_some_and(|h| unsafe { IsZoomed(h).as_bool() })
 }
 
+pub(crate) fn is_window_tiled(window: &gpui::Window) -> bool {
+    hwnd(window).is_some_and(|h| unsafe { IsWindowArranged(h).as_bool() })
+}
+
+pub(crate) fn is_window_resizing(window: &gpui::Window) -> bool {
+    hwnd(window).is_some_and(|h| {
+        WIN_PINCH_STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(h.0 as isize))
+            .is_some_and(|s| s.live_resize)
+    })
+}
+
 pub(crate) fn toggle_maximize(window: &gpui::Window) {
-    if window.is_fullscreen() {
-        if let Some(h) = hwnd(window) {
-            let key = h.0 as isize;
-            if let Some(st) = WIN_PINCH_STATES
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get_mut(&key)
-            {
-                st.restore_maximized = false;
-            }
-        }
-        window.toggle_fullscreen();
-        return;
-    }
     if let Some(hwnd) = hwnd(window) {
         unsafe {
             let cmd = if IsZoomed(hwnd).as_bool() || window.is_maximized() {
@@ -1228,33 +1238,8 @@ pub(crate) fn toggle_fullscreen(window: &gpui::Window, _always_on_top: bool) {
         && let Some(hwnd) = hwnd(window)
         && unsafe { IsZoomed(hwnd).as_bool() }
     {
-        let key = hwnd.0 as isize;
-        if let Some(st) = WIN_PINCH_STATES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_mut(&key)
-        {
-            st.restore_maximized = true;
-        }
         unsafe {
             let _ = ShowWindow(hwnd, SW_RESTORE);
-        }
-    }
-    window.toggle_fullscreen();
-}
-
-pub(crate) fn exit_fullscreen_unmaximized(window: &gpui::Window) {
-    if !window.is_fullscreen() {
-        return;
-    }
-    if let Some(h) = hwnd(window) {
-        let key = h.0 as isize;
-        if let Some(st) = WIN_PINCH_STATES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_mut(&key)
-        {
-            st.restore_maximized = false;
         }
     }
     window.toggle_fullscreen();
@@ -1335,12 +1320,12 @@ pub(crate) fn prepare_set_window_bounds(
         if !IsWindow(Some(hwnd)).as_bool() || IsIconic(hwnd).as_bool() {
             return;
         }
-        let is_fs = WIN_PINCH_STATES
+        let busy = WIN_PINCH_STATES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&handle)
-            .is_some_and(|st| st.is_fullscreen);
-        if is_fs {
+            .is_some_and(|st| st.is_fullscreen || st.live_resize);
+        if busy {
             return;
         }
         if IsZoomed(hwnd).as_bool() {
@@ -1369,21 +1354,13 @@ pub(crate) fn prepare_set_window_bounds(
 pub(crate) fn sync_fullscreen_shell(window: &gpui::Window, fullscreen: bool, always_on_top: bool) {
     let Some(hwnd) = hwnd(window) else { return };
     let key = hwnd.0 as isize;
-    let restore_maximized = {
-        let mut guard = WIN_PINCH_STATES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(st) = guard.get_mut(&key) {
-            st.is_fullscreen = fullscreen;
-            if fullscreen {
-                false
-            } else {
-                std::mem::take(&mut st.restore_maximized)
-            }
-        } else {
-            false
-        }
-    };
+    if let Some(st) = WIN_PINCH_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_mut(&key)
+    {
+        st.is_fullscreen = fullscreen;
+    }
     if fullscreen {
         unsafe {
             let style = GetWindowLongW(hwnd, GWL_STYLE);
@@ -1421,11 +1398,6 @@ pub(crate) fn sync_fullscreen_shell(window: &gpui::Window, fullscreen: bool, alw
     } else {
         mark_taskbar_fullscreen(hwnd, false);
         set_always_on_top(window, always_on_top);
-        if restore_maximized {
-            unsafe {
-                let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
-            }
-        }
     }
 }
 

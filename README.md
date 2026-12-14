@@ -81,6 +81,7 @@ Drop a file or folder onto the window, or press `⌘O` / `Ctrl+O`. These keys co
 | `⌘Z` / `Ctrl+Z` | Undo a rating, color or reject change. Add Shift to redo. |
 | `Tab` | Sidebar |
 | `F` | Fullscreen |
+| `Enter` | Switch between the centered default and the last manually resized window. In fullscreen or maximized mode, go back one level. |
 | `⌘P` / `Ctrl+P` | Command palette |
 | `⌘,` / `Ctrl+,` | Settings |
 

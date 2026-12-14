@@ -521,16 +521,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.overlays.close_menus();
-        let currently_fs = window.is_fullscreen();
-        if self
-            .chrome
-            .geometry
-            .prepare_manual_fullscreen_toggle(currently_fs)
-        {
-            self.record_windowed_display(window, cx);
-            platform::sync_window_aspect_lock(window, None);
-        }
-        platform::toggle_fullscreen(window, self.settings().always_on_top);
+        self.request_fullscreen(window, cx);
     }
 
     pub(super) fn cycle_window_size(
@@ -618,8 +609,7 @@ impl WindowShell {
                 if !self.sidebar_kb_nav_active() && self.dismiss_gallery_layer(cx) => {}
             EscapeStep::ExitFullscreen => {
                 self.catalog_ui.sidebar_kb_active = false;
-                self.chrome.geometry.prepare_manual_fullscreen_toggle(true);
-                platform::toggle_fullscreen(window, self.settings().always_on_top);
+                self.request_fullscreen(window, cx);
             }
             EscapeStep::Noop => {
                 if self.catalog_ui.source_tab_dropdown_open {

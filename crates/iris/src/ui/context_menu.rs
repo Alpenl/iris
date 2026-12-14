@@ -1460,7 +1460,7 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
             ContextAction::ToggleMaximize => {
-                platform::toggle_maximize(w);
+                self.request_maximize(w, cx);
                 self.notify_ui(cx);
             }
             ContextAction::Quit => {

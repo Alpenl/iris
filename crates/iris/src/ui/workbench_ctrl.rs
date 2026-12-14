@@ -60,10 +60,7 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if !changes.theme_changed && !changes.layout_changed {
-            if let Some(size) = changes.window_resize {
-                self.apply_preset_window_resize(size, window, cx);
-            }
+        if !changes.theme_changed && !changes.layout_changed && changes.window_resize.is_none() {
             return;
         }
         let previous = self.effective_shell_config();
@@ -89,8 +86,14 @@ impl WindowShell {
             self.arm_chrome_hide(cx);
         }
         if let Some(size) = changes.window_resize {
-            self.apply_preset_window_resize(size, window, cx);
+            self.chrome.geometry.request_size(size);
         } else {
+            if previous.frame != current.frame {
+                let video = self.playback_view().kind() == Some(iris_core::library::Kind::Video);
+                self.chrome
+                    .geometry
+                    .change_frame(current.frame == WindowFrame::Frameless, video);
+            }
             let snap = current.frame == WindowFrame::Frameless
                 && (previous.frame != current.frame
                     || (previous.directory_open
@@ -109,11 +112,11 @@ impl WindowShell {
                 };
                 self.chrome.geometry.request_video_snap(generation);
             }
-            if let Some(window) = window {
-                self.sync_window_fit(window, cx);
-            } else {
-                self.schedule_sync_window_fit(cx);
-            }
+        }
+        if let Some(window) = window {
+            self.sync_window_fit(window, cx);
+        } else {
+            self.schedule_sync_window_fit(cx);
         }
         self.sync_viewport_effects(cx);
     }
@@ -415,23 +418,6 @@ impl WindowShell {
             None => format!("{prefix} · {}", loc.pick("默认顺序", "Source Order")),
         };
         self.show_toast(label, cx);
-    }
-
-    pub(in crate::ui) fn current_window_size_for_preset(
-        &self,
-        window: Option<&Window>,
-    ) -> Option<(f32, f32)> {
-        if let Some(w) = window
-            && !w.is_fullscreen()
-            && !platform::is_window_maximized(w)
-        {
-            let b = w.bounds();
-            let (width, height) = (f32::from(b.size.width), f32::from(b.size.height));
-            if width.is_finite() && height.is_finite() && width >= 480. && height >= 300. {
-                return Some((width, height));
-            }
-        }
-        self.chrome.geometry.last_window_size()
     }
 
     pub(in crate::ui) fn apply_preset_switch_outcome(

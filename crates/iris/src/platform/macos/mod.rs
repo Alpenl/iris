@@ -1069,23 +1069,62 @@ pub(crate) fn begin_window_drag(window: &gpui::Window) {
 }
 
 pub(crate) fn is_window_maximized(window: &gpui::Window) -> bool {
-    !window.is_fullscreen() && window.is_maximized()
+    !window.is_fullscreen()
+        && (window.is_maximized()
+            || ns_window(window).is_some_and(|win| unsafe {
+                let zoomed: BOOL = msg_send![win, isZoomed];
+                zoomed == YES
+            }))
+}
+
+/// AppKit exposes zoom and fullscreen, but no public flag for desktop tiling.
+/// Match a half or quarter of the visible frame, allowing the system tile margin.
+pub(crate) fn is_window_tiled(window: &gpui::Window) -> bool {
+    ns_window(window).is_some_and(|win| unsafe {
+        let screen: id = msg_send![win, screen];
+        if screen == nil {
+            return false;
+        }
+        let work: NSRect = msg_send![screen, visibleFrame];
+        let rect: NSRect = msg_send![win, frame];
+        let axis = |start: f64, len: f64, origin: f64, span: f64| {
+            let left = start - origin;
+            let right = span - len - left;
+            let edge = |gap: f64| (-1.0..=16.0).contains(&gap);
+            let half = (edge(left) && edge(right - span * 0.5))
+                || (edge(right) && edge(left - span * 0.5));
+            (half, edge(left) && edge(right))
+        };
+        let (half_w, full_w) = axis(
+            rect.origin.x,
+            rect.size.width,
+            work.origin.x,
+            work.size.width,
+        );
+        let (half_h, full_h) = axis(
+            rect.origin.y,
+            rect.size.height,
+            work.origin.y,
+            work.size.height,
+        );
+        (half_w && (half_h || full_h)) || (full_w && half_h)
+    })
+}
+
+pub(crate) fn is_window_resizing(window: &gpui::Window) -> bool {
+    ns_window(window).is_some_and(|win| unsafe {
+        let resizing: BOOL = msg_send![win, inLiveResize];
+        resizing == YES
+    })
 }
 
 pub(crate) fn toggle_maximize(window: &gpui::Window) {
-    if window.is_fullscreen() {
-        window.toggle_fullscreen();
-        return;
-    }
     window.zoom_window();
 }
 
 pub(crate) fn toggle_fullscreen(window: &gpui::Window, always_on_top: bool) {
-    if !window.is_fullscreen() {
-        sync_window_aspect_lock(window, None);
-        if always_on_top {
-            set_always_on_top(window, false);
-        }
+    if !window.is_fullscreen() && always_on_top {
+        set_always_on_top(window, false);
     }
     window.toggle_fullscreen();
 }
@@ -1114,12 +1153,6 @@ pub(crate) fn sync_window_aspect_lock(
             // AppKit clears `contentAspectRatio` cleanly by setting `resizeIncrements` to `(1, 1)`.
             let _: () = msg_send![win, setResizeIncrements: NSSize::new(1.0, 1.0)];
         }
-    }
-}
-
-pub(crate) fn exit_fullscreen_unmaximized(window: &gpui::Window) {
-    if window.is_fullscreen() {
-        window.toggle_fullscreen();
     }
 }
 
@@ -1184,7 +1217,8 @@ pub(crate) fn prepare_set_window_bounds(
             const NS_FULL_SCREEN_WINDOW_MASK: usize = 1 << 14;
             let win = *retained_win;
             let visible: BOOL = msg_send![win, isVisible];
-            if visible == NO {
+            let resizing: BOOL = msg_send![win, inLiveResize];
+            if visible == NO || resizing == YES {
                 return;
             }
             let style_mask: usize = msg_send![win, styleMask];
