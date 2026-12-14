@@ -227,6 +227,7 @@ pub(in crate::ui) struct Viewport {
     pub(super) rect: Rc<Cell<Option<VideoRect>>>,
     pub(super) window_size: Rc<Cell<Option<[f64; 2]>>>,
     pub(super) scale: Rc<Cell<Option<f64>>>,
+    pub(super) workbench_hidden: Rc<Cell<bool>>,
     pub(super) image: ImageView,
     pub(super) drag_origin: Option<Point<Pixels>>,
     pub(super) pending_win_drag_origin: Option<Point<Pixels>>,
@@ -240,10 +241,28 @@ impl Viewport {
             rect: Rc::new(Cell::new(None)),
             window_size: Rc::new(Cell::new(None)),
             scale: Rc::new(Cell::new(None)),
+            workbench_hidden: Rc::new(Cell::new(false)),
             image: ImageView::default(),
             drag_origin: None,
             pending_win_drag_origin: None,
             pending_click_origin: None,
+        }
+    }
+
+    pub(in crate::ui) fn is_hidden_for_workbench(&self) -> bool {
+        self.workbench_hidden.get()
+    }
+
+    /// Hides or reveals the window's single native video surface when a custom declarative
+    /// workbench switches between non-player pages and player pages WITHOUT unloading media.
+    pub(in crate::ui) fn set_hidden_for_workbench(&mut self, hidden: bool) {
+        if self.workbench_hidden.get() == hidden {
+            return;
+        }
+        self.workbench_hidden.set(hidden);
+        self.rect.set(None);
+        if hidden && let Some(v) = self.video.borrow_mut().as_mut() {
+            v.set_frame(0.0, 0.0, 0.0, 0.0);
         }
     }
 
@@ -688,6 +707,7 @@ fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement 
     let last_rect = vp.rect.clone();
     let last_window_size = vp.window_size.clone();
     let last_scale = vp.scale.clone();
+    let workbench_hidden = vp.workbench_hidden.clone();
     let video = vp.video.clone();
     let model_weak = model.downgrade();
     let on_move = model_listener(model, WindowShell::on_root_mouse_move);
@@ -697,6 +717,9 @@ fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement 
     });
     canvas(
         move |bounds, window, _| {
+            if workbench_hidden.get() {
+                return;
+            }
             let r = VideoRect([
                 f32::from(bounds.origin.x) as f64,
                 f32::from(bounds.origin.y) as f64,
@@ -932,7 +955,11 @@ pub(in crate::ui) fn render_viewport(
     let session = m.playback_view();
     let kind = session.kind();
     let fullscreen = m.is_fullscreen();
-    let dock_kind = m.visible_dock_kind();
+    let dock_kind = if m.app.active_custom_workbench().is_some() {
+        None
+    } else {
+        m.visible_dock_kind()
+    };
     let cursor_shown = m.cursor_shown();
     let pres = m.shell_presentation();
     let floating_geom = pres.floating_dock;
@@ -1413,5 +1440,31 @@ mod tests {
         let avail_fs = super::available_viewport_height_for_bottom_drawer(800.0, false, 36.0);
         assert_eq!(avail_fs, 800.0);
         assert_eq!(iris_app::compute_bottom_drawer_height(avail_fs), 496.0);
+    }
+
+    #[test]
+    fn workbench_hide_toggles_visibility_and_invalidates_cached_rect_without_resetting_image() {
+        let mut vp = super::Viewport::new(None);
+        vp.rect.set(Some(VideoRect([0., 0., 640., 360.])));
+        vp.image
+            .toggle_actual_size([640., 360.], [1920., 1080.], 2.0);
+        let saved_image = vp.image;
+
+        assert!(!vp.is_hidden_for_workbench());
+        vp.set_hidden_for_workbench(true);
+        assert!(vp.is_hidden_for_workbench());
+        assert!(vp.rect.get().is_none());
+        assert_eq!(vp.image, saved_image);
+
+        // Idempotent second call leaves state unchanged.
+        vp.rect.set(Some(VideoRect([1., 1., 10., 10.])));
+        vp.set_hidden_for_workbench(true);
+        assert!(vp.rect.get().is_some());
+
+        // Revealing clears cached rect so the next bounds probe restores native bounds.
+        vp.set_hidden_for_workbench(false);
+        assert!(!vp.is_hidden_for_workbench());
+        assert!(vp.rect.get().is_none());
+        assert_eq!(vp.image, saved_image);
     }
 }

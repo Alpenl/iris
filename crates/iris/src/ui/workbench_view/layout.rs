@@ -1,0 +1,2070 @@
+//! Layout container renderer (`Flow`, `Pages`, virtualized `List`/`Grid`, `Viewport`, `Slot`,
+//! `Text`, and Flow `Button`) plus host-trusted `"graphite"` consent & guard modals.
+
+use std::fmt::Write as _;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui::{
+    AccessibleAction, AnyElement, App, Context, Entity, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, ObjectFit, ParentElement, Role,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
+    prelude::FluentBuilder, px, svg,
+};
+use iris_api::v2::SubtitleTransferMode;
+use iris_api::{
+    ButtonShape, Color, FlowDirection, ImageBindSpec, SourceEntryKind, TextFormat, TextSpec,
+    ViewAction, ViewBinding, ViewNode,
+};
+use iris_app::{ButtonReleaseOutcome, CatalogPaginationError};
+use iris_core::locale::UiLocale;
+use iris_core::media_uri::MediaUri;
+
+use super::super::kit::{
+    ellipsis_text, hstack,
+    modal::{ModalCallback, ModalShellSpec, modal_shell},
+    section_label, surface_card, vstack,
+};
+use super::super::views::model_listener;
+use super::super::{IrisWindow, WindowShell};
+use super::{
+    ItemBindContext, WorkbenchRenderCtx, canvas, compute_button_meaning, resolve_button_icon_uri,
+    resolve_localized_text, resolve_view_color,
+};
+use crate::theme::{ThemeFonts, ThemeTokens};
+
+/// Responsive `Flow` breakpoint: switches to `Column` strictly when `allocated_width < compact_below`
+/// (`560.0` stays `Row`, `559.0` switches to `Column`).
+pub(super) fn effective_flow_direction(
+    direction: FlowDirection,
+    compact_below: Option<f32>,
+    allocated_width: f32,
+) -> FlowDirection {
+    if let Some(threshold) = compact_below
+        && threshold.is_finite()
+        && allocated_width.is_finite()
+        && allocated_width < threshold
+    {
+        FlowDirection::Column
+    } else {
+        direction
+    }
+}
+
+/// Recursively renders any of the 13 declarative [`ViewNode`] variants inside a main workbench window.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_view_node(
+    model: &Entity<WindowShell>,
+    rctx: &WorkbenchRenderCtx,
+    node: &ViewNode,
+    item: Option<&ItemBindContext>,
+    allocated_w: f32,
+    allocated_h: f32,
+    window: &mut Window,
+    cx: &mut Context<IrisWindow>,
+) -> AnyElement {
+    let t = rctx.tokens;
+    match node {
+        ViewNode::Canvas {
+            id,
+            size,
+            background,
+            children,
+        } => canvas::render_canvas(
+            model,
+            rctx,
+            id.as_deref(),
+            *size,
+            background.as_ref(),
+            children,
+            allocated_w,
+            allocated_h,
+            cx,
+        ),
+        ViewNode::Flow {
+            id,
+            direction,
+            compact_below,
+            gap,
+            padding,
+            background,
+            children,
+        } => render_flow(
+            model,
+            rctx,
+            id.as_deref(),
+            *direction,
+            *compact_below,
+            gap.unwrap_or(0.0),
+            padding.unwrap_or(0.0),
+            background.as_ref(),
+            children,
+            item,
+            allocated_w,
+            allocated_h,
+            window,
+            cx,
+        ),
+        ViewNode::Pages {
+            id,
+            start,
+            children,
+        } => render_pages(
+            model,
+            rctx,
+            id.as_deref(),
+            start,
+            children,
+            allocated_w,
+            allocated_h,
+            window,
+            cx,
+        ),
+        ViewNode::List {
+            id,
+            bind,
+            item: item_tpl,
+        } => render_list(
+            model,
+            rctx,
+            id,
+            *bind,
+            item_tpl,
+            allocated_w,
+            allocated_h,
+            window,
+            cx,
+        ),
+        ViewNode::Grid {
+            id,
+            bind,
+            min_column_width,
+            gap,
+            prefetch_rows,
+            item: item_tpl,
+        } => render_grid(
+            model,
+            rctx,
+            id,
+            *bind,
+            *min_column_width,
+            *gap,
+            prefetch_rows.unwrap_or(1),
+            item_tpl,
+            allocated_w,
+            allocated_h,
+            window,
+            cx,
+        ),
+        ViewNode::Range {
+            id,
+            step,
+            shape,
+            hit_width,
+            track,
+            fill,
+            label,
+            ..
+        } => canvas::render_flow_range(
+            model,
+            rctx,
+            id,
+            *step,
+            shape,
+            *hit_width,
+            track.as_ref(),
+            fill.as_ref(),
+            label.as_ref(),
+            allocated_w,
+            cx,
+        ),
+        ViewNode::Button {
+            id,
+            action,
+            target,
+            label,
+            image,
+            shape,
+            fill,
+            foreground,
+            icon,
+        } => render_flow_button(
+            model,
+            rctx,
+            id,
+            *action,
+            target.as_deref(),
+            label.as_ref(),
+            image.as_ref(),
+            shape.as_ref(),
+            fill.as_ref(),
+            foreground.as_ref(),
+            icon.as_deref(),
+            item,
+            allocated_w,
+            window,
+            cx,
+        ),
+        ViewNode::Text {
+            id,
+            bind,
+            value,
+            message_key,
+            format,
+            foreground,
+            font_size,
+            ..
+        } => render_text_node(
+            model,
+            rctx,
+            id.as_deref(),
+            *bind,
+            value.as_deref(),
+            message_key.as_deref(),
+            *format,
+            foreground.as_ref(),
+            *font_size,
+            item,
+            cx,
+        ),
+        ViewNode::Viewport { id } => {
+            // Embeds the window's single Viewport WITHOUT creating a new Session.
+            div()
+                .id(SharedString::from(format!(
+                    "wb-viewport-{}-{id}",
+                    rctx.workbench_instance_id.0
+                )))
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(super::super::viewport::render_viewport(model, window, cx))
+                .into_any_element()
+        }
+        ViewNode::Slot { id, accept } => render_slot(
+            model,
+            rctx,
+            id,
+            accept,
+            allocated_w,
+            allocated_h,
+            window,
+            cx,
+        ),
+        ViewNode::Region { id, fallback } => {
+            canvas::render_flow_region(model, rctx, id, fallback, allocated_w, cx)
+        }
+        ViewNode::SvgDecor {
+            id,
+            asset,
+            size,
+            tint,
+            rotate_clock,
+            ..
+        } => canvas::render_flow_svg_decor(
+            model,
+            rctx,
+            id.as_deref(),
+            asset,
+            *size,
+            tint.as_ref(),
+            rotate_clock.as_ref(),
+            cx,
+        ),
+        ViewNode::Line {
+            x1,
+            y1,
+            x2,
+            y2,
+            width,
+            color,
+        } => canvas::render_flow_line(*x1, *y1, *x2, *y2, *width, color, t),
+    }
+}
+
+/// Renders a read-only auxiliary view tree (e.g. `assets/lyrics.json`) from parent `PlaybackView`.
+pub(super) fn render_auxiliary_view_node(
+    shell: &WindowShell,
+    rctx: &WorkbenchRenderCtx,
+    node: &ViewNode,
+    allocated_w: f32,
+) -> AnyElement {
+    let t = rctx.tokens;
+    match node {
+        ViewNode::Flow {
+            id,
+            direction,
+            compact_below,
+            gap,
+            padding,
+            background,
+            children,
+        } => {
+            let eff_dir = effective_flow_direction(*direction, *compact_below, allocated_w);
+            let pad = padding.unwrap_or(0.0).max(0.0);
+            let inner_w = (allocated_w - pad * 2.0).max(1.0);
+            let bg = background
+                .as_ref()
+                .map(|c| resolve_view_color(Some(c), t.window_bg, t));
+            let mut container = div()
+                .id(SharedString::from(format!(
+                    "wb-aux-flow-{}-{}",
+                    rctx.workbench_instance_id.0,
+                    id.as_deref().unwrap_or("root")
+                )))
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .size_full()
+                .flex()
+                .gap(px(gap.unwrap_or(0.0).max(0.0)))
+                .p(px(pad))
+                .when_some(bg, |d, color| d.bg(color));
+            container = match eff_dir {
+                FlowDirection::Row => container.flex_row().items_center(),
+                FlowDirection::Column => container.flex_col(),
+            };
+            container
+                .children(
+                    children
+                        .iter()
+                        .map(|c| render_auxiliary_view_node(shell, rctx, c, inner_w)),
+                )
+                .into_any_element()
+        }
+        ViewNode::Text {
+            id,
+            bind,
+            value,
+            message_key,
+            format,
+            foreground,
+            font_size,
+            ..
+        } => {
+            let spec = TextSpec {
+                bind: *bind,
+                value: value.clone(),
+                message_key: message_key.clone(),
+            };
+            let text = resolve_localized_text(shell, rctx, &spec, None, *format);
+            let fg = resolve_view_color(foreground.as_ref(), t.text, t);
+            let sz = font_size.unwrap_or(14.0);
+            div()
+                .id(SharedString::from(format!(
+                    "wb-aux-text-{}-{}",
+                    rctx.workbench_instance_id.0,
+                    id.as_deref().unwrap_or("t")
+                )))
+                .w_full()
+                .min_w(px(0.))
+                .text_size(px(sz))
+                .text_color(fg)
+                .child(text)
+                .into_any_element()
+        }
+        ViewNode::Line {
+            x1,
+            y1,
+            x2,
+            y2,
+            width,
+            color,
+        } => canvas::render_flow_line(*x1, *y1, *x2, *y2, *width, color, t),
+        _ => div().into_any_element(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_flow(
+    model: &Entity<WindowShell>,
+    rctx: &WorkbenchRenderCtx,
+    id: Option<&str>,
+    direction: FlowDirection,
+    compact_below: Option<f32>,
+    gap: f32,
+    padding: f32,
+    background: Option<&Color>,
+    children: &[ViewNode],
+    item: Option<&ItemBindContext>,
+    allocated_w: f32,
+    allocated_h: f32,
+    window: &mut Window,
+    cx: &mut Context<IrisWindow>,
+) -> AnyElement {
+    let t = rctx.tokens;
+    let eff_dir = effective_flow_direction(direction, compact_below, allocated_w);
+    let pad = padding.max(0.0);
+    let g = gap.max(0.0);
+    let inner_w = (allocated_w - pad * 2.0).max(1.0);
+    let inner_h = (allocated_h - pad * 2.0).max(1.0);
+    let bg = background.map(|c| resolve_view_color(Some(c), t.window_bg, t));
+    let has_flex_child = children.iter().any(|c| {
+        matches!(
+            c,
+            ViewNode::Viewport { .. }
+                | ViewNode::List { .. }
+                | ViewNode::Grid { .. }
+                | ViewNode::Pages { .. }
+        )
+    });
+
+    let mut container = div()
+        .id(SharedString::from(format!(
+            "wb-flow-{}-{}",
+            rctx.workbench_instance_id.0,
+            id.unwrap_or("flow")
+        )))
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .flex()
+        .gap(px(g))
+        .p(px(pad))
+        .when_some(bg, |d, c| d.bg(c));
+
+    if has_flex_child || id.is_none() || background.is_some() {
+        container = container.flex_1().w_full();
+    }
+
+    container = match eff_dir {
+        FlowDirection::Row => container.flex_row().items_center().flex_wrap(),
+        FlowDirection::Column => container.flex_col(),
+    };
+
+    let count = children.len().max(1) as f32;
+    let child_w = match eff_dir {
+        FlowDirection::Row => ((inner_w - g * (count - 1.0)) / count).max(80.0),
+        FlowDirection::Column => inner_w,
+    };
+    let child_h = match eff_dir {
+        FlowDirection::Row => inner_h,
+        FlowDirection::Column => (inner_h - g * (count - 1.0)).max(80.0),
+    };
+
+    let rendered: Vec<AnyElement> = children
+        .iter()
+        .map(|child| {
+            let cw = match child {
+                ViewNode::Canvas { size, .. } => size[0].min(inner_w),
+                ViewNode::Grid { .. } | ViewNode::List { .. } | ViewNode::Viewport { .. } => {
+                    inner_w
+                }
+                _ => child_w,
+            };
+            let ch = match child {
+                ViewNode::Canvas { size, .. } => size[1].min(inner_h),
+                _ => child_h,
+            };
+            render_view_node(model, rctx, child, item, cw, ch, window, cx)
+        })
+        .collect();
+
+    container.children(rendered).into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_pages(
+    model: &Entity<WindowShell>,
+    rctx: &WorkbenchRenderCtx,
+    id: Option<&str>,
+    start: &str,
+    children: &[ViewNode],
+    allocated_w: f32,
+    allocated_h: f32,
+    window: &mut Window,
+    cx: &mut Context<IrisWindow>,
+) -> AnyElement {
+    let t = rctx.tokens;
+    let (active_page_id, can_back, can_fwd, loc, visit_tabs) = {
+        let m = model.read(cx);
+        let active_id = m
+            .app
+            .active_custom_workbench()
+            .and_then(|wb| wb.pages.current_page_id())
+            .unwrap_or(start)
+            .to_owned();
+        let wb_back = m
+            .app
+            .active_custom_workbench()
+            .is_some_and(|wb| wb.pages.can_go_back());
+        let wb_fwd = m
+            .app
+            .active_custom_workbench()
+            .is_some_and(|wb| wb.pages.can_go_forward());
+        let visits = m.app.catalog_visits();
+        let active_vid = visits.active_visit_id();
+        let tabs: Vec<(u64, String, bool)> = visits
+            .ordered_visits()
+            .into_iter()
+            .map(|v| {
+                (
+                    v.visit_id,
+                    v.tab_label.clone(),
+                    Some(v.visit_id) == active_vid,
+                )
+            })
+            .collect();
+        (
+            active_id,
+            wb_back || visits.can_go_back(),
+            wb_fwd || visits.can_go_forward(),
+            m.ui_locale(),
+            tabs,
+        )
+    };
+
+    // Host fallback & navigation bar: ALWAYS present even if a plugin page is empty!
+    let host_bar_h = 34.0_f32;
+    let nav_btn = |btn_id: &'static str,
+                   label: &'static str,
+                   enabled: bool,
+                   on_trigger: Rc<
+        dyn Fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>),
+    >| {
+        let trigger_click = on_trigger.clone();
+        let trigger_a11y = on_trigger;
+        let weak_a11y = model.downgrade();
+        let weak_click = model.downgrade();
+        div()
+            .id(btn_id)
+            .h(px(24.))
+            .px(px(8.))
+            .rounded(t.radius_sm)
+            .border_1()
+            .border_color(t.line)
+            .bg(if enabled { t.panel } else { t.window_bg })
+            .text_size(t.text_xs)
+            .text_color(if enabled { t.text } else { t.text_faint })
+            .flex()
+            .items_center()
+            .when(enabled, |d| {
+                d.cursor_pointer()
+                    .focusable()
+                    .hover(|s| s.bg(t.hover))
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_click.update(cx, |shell, cx| trigger_click(shell, window, cx));
+                    })
+                    .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                        let _ = weak_a11y.update(cx, |shell, cx| trigger_a11y(shell, window, cx));
+                    })
+            })
+            .role(Role::Button)
+            .aria_label(label)
+            .child(label)
+    };
+
+    let mut host_bar = div()
+        .id("wb-pages-host-bar")
+        .w_full()
+        .h(px(host_bar_h))
+        .flex_none()
+        .px(px(10.))
+        .bg(t.panel)
+        .border_b_1()
+        .border_color(t.line)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            hstack(6.)
+                .child(nav_btn(
+                    "wb-host-back",
+                    loc.pick("后退", "Back"),
+                    can_back,
+                    Rc::new(|shell, _, cx| shell.navigate_workbench_back(cx)),
+                ))
+                .child(nav_btn(
+                    "wb-host-forward",
+                    loc.pick("前进", "Forward"),
+                    can_fwd,
+                    Rc::new(|shell, _, cx| shell.navigate_workbench_forward(cx)),
+                )),
+        )
+        .child(
+            hstack(6.)
+                .child(nav_btn(
+                    "wb-host-open-local",
+                    loc.pick("打开本地文件", "Open Local File"),
+                    true,
+                    Rc::new(|shell, window, cx| {
+                        shell.trigger_workbench_open_local_file(window, cx)
+                    }),
+                ))
+                .child(nav_btn(
+                    "wb-host-exit-wb",
+                    loc.pick("退出工作台", "Exit Workbench"),
+                    true,
+                    Rc::new(|shell, window, cx| shell.trigger_workbench_exit(window, cx)),
+                )),
+        );
+
+    if visit_tabs.len() > 1 {
+        let tab_strip = hstack(4.)
+            .flex_1()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .children(visit_tabs.into_iter().map(|(vid, tab_label, active)| {
+                let weak_tab = model.downgrade();
+                let weak_a11y = model.downgrade();
+                let label_a11y = tab_label.clone();
+                div()
+                    .id(SharedString::from(format!("wb-visit-tab-{vid}")))
+                    .h(px(22.))
+                    .px(px(8.))
+                    .rounded(t.radius_sm)
+                    .bg(if active { t.selected } else { t.window_bg })
+                    .border_1()
+                    .border_color(if active { t.accent } else { t.line })
+                    .text_size(t.text_xs)
+                    .text_color(if active { t.text } else { t.text_muted })
+                    .cursor_pointer()
+                    .focusable()
+                    .role(Role::Tab)
+                    .aria_label(label_a11y)
+                    .aria_selected(active)
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_tab.update(cx, |shell, cx| {
+                            shell.app.catalog_visits_mut().activate_visit(vid);
+                            shell.notify_ui(cx);
+                        });
+                    })
+                    .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
+                        let _ = weak_a11y.update(cx, |shell, cx| {
+                            shell.app.catalog_visits_mut().activate_visit(vid);
+                            shell.notify_ui(cx);
+                        });
+                    })
+                    .child(ellipsis_text(tab_label))
+            }));
+        host_bar = host_bar.child(tab_strip);
+    }
+
+    let page_node = children
+        .iter()
+        .find(|c| c.id() == Some(active_page_id.as_str()))
+        .or_else(|| children.iter().find(|c| c.id() == Some(start)))
+        .or_else(|| children.first());
+
+    let page_h = (allocated_h - host_bar_h).max(1.0);
+    let page_content = match page_node {
+        Some(node) => render_view_node(model, rctx, node, None, allocated_w, page_h, window, cx),
+        None => render_empty_workbench_fallback(model, t, cx),
+    };
+
+    div()
+        .id(SharedString::from(format!(
+            "wb-pages-{}-{}",
+            rctx.workbench_instance_id.0,
+            id.unwrap_or("pages")
+        )))
+        .flex_1()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(host_bar)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .w_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(page_content),
+        )
+        .into_any_element()
+}
+
+/// Host fallback rendered when a custom workbench view or active page is empty.
+pub(super) fn render_empty_workbench_fallback(
+    model: &Entity<WindowShell>,
+    t: ThemeTokens,
+    cx: &App,
+) -> AnyElement {
+    let loc = model.read(cx).ui_locale();
+    let weak_open = model.downgrade();
+    let weak_exit = model.downgrade();
+    div()
+        .id("wb-empty-fallback")
+        .flex_1()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(12.))
+        .bg(t.window_bg)
+        .child(
+            div()
+                .text_size(t.text_md)
+                .text_color(t.text_muted)
+                .child(loc.pick("当前工作台页面为空", "This workbench page is empty")),
+        )
+        .child(
+            hstack(8.)
+                .child(
+                    div()
+                        .id("wb-fallback-open-file")
+                        .px(px(12.))
+                        .py(px(6.))
+                        .rounded(t.radius_sm)
+                        .bg(t.panel)
+                        .border_1()
+                        .border_color(t.line)
+                        .text_size(t.text_sm)
+                        .text_color(t.text)
+                        .cursor_pointer()
+                        .focusable()
+                        .role(Role::Button)
+                        .aria_label(loc.pick("打开本地文件", "Open Local File"))
+                        .on_click(move |_, window, cx| {
+                            let _ = weak_open.update(cx, |shell, cx| {
+                                shell.trigger_workbench_open_local_file(window, cx);
+                            });
+                        })
+                        .child(loc.pick("打开本地文件", "Open Local File")),
+                )
+                .child(
+                    div()
+                        .id("wb-fallback-exit")
+                        .px(px(12.))
+                        .py(px(6.))
+                        .rounded(t.radius_sm)
+                        .bg(t.accent)
+                        .text_size(t.text_sm)
+                        .text_color(t.accent_text)
+                        .cursor_pointer()
+                        .focusable()
+                        .role(Role::Button)
+                        .aria_label(loc.pick("退出工作台", "Exit Workbench"))
+                        .on_click(move |_, window, cx| {
+                            let _ = weak_exit.update(cx, |shell, cx| {
+                                shell.trigger_workbench_exit(window, cx);
+                            });
+                        })
+                        .child(loc.pick("退出工作台", "Exit Workbench")),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Collects media sources (live + static `source_summaries` for `Dormant` plugins) for `ViewBinding::MediaSources`.
+fn collect_media_source_items(shell: &WindowShell) -> Vec<ItemBindContext> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+
+    let inst_map: std::collections::BTreeMap<&str, String> = shell
+        .plugins()
+        .list()
+        .iter()
+        .filter_map(|p| {
+            let inst = p
+                .binding
+                .as_ref()
+                .map(|b| b.installed.installation_id.clone())
+                .or_else(|| p.installed.as_ref().map(|i| i.installation_id.clone()))?;
+            Some((p.id.as_str(), inst))
+        })
+        .collect();
+
+    for (pid, _pname, src) in shell.plugins().media_sources() {
+        let key = (pid.to_owned(), src.id.clone());
+        if seen.insert(key) {
+            out.push(ItemBindContext {
+                item_name: src.name.clone(),
+                source_plugin_id: Some(pid.to_owned()),
+                source_id: Some(src.id.clone()),
+                source_installation_id: inst_map.get(pid).cloned(),
+                entry_key: None,
+                thumbnail_uri: None,
+                is_folder: true,
+                entry_actions: Vec::new(),
+            });
+        }
+    }
+
+    for (pid, _pname, summaries) in shell.app.source_summaries() {
+        for summary in summaries {
+            let key = (pid.to_owned(), summary.entry_id.clone());
+            if seen.insert(key) {
+                out.push(ItemBindContext {
+                    item_name: summary.display_name.clone(),
+                    source_plugin_id: Some(pid.to_owned()),
+                    source_id: Some(summary.entry_id.clone()),
+                    source_installation_id: inst_map.get(pid).cloned(),
+                    entry_key: None,
+                    thumbnail_uri: None,
+                    is_folder: true,
+                    entry_actions: Vec::new(),
+                });
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_list(
+    model: &Entity<WindowShell>,
+    rctx: &WorkbenchRenderCtx,
+    id: &str,
+    bind: ViewBinding,
+    item_tpl: &ViewNode,
+    allocated_w: f32,
+    allocated_h: f32,
+    window: &mut Window,
+    cx: &mut Context<IrisWindow>,
+) -> AnyElement {
+    let t = rctx.tokens;
+    let (items, loc, list_scroll, visit_footer) = {
+        let m = model.read(cx);
+        let loc = m.ui_locale();
+        let scroll = m.workbench_ui.list_scroll.clone();
+        match bind {
+            ViewBinding::MediaSources => (collect_media_source_items(m), loc, scroll, None),
+            ViewBinding::SourceEntries => {
+                let Some(visit) = m.app.catalog_visits().active_visit() else {
+                    return div()
+                        .id(SharedString::from(format!("wb-list-empty-{id}")))
+                        .flex_1()
+                        .p(px(16.))
+                        .text_size(t.text_sm)
+                        .text_color(t.text_muted)
+                        .child(loc.pick("暂无目录条目", "No catalog entries"))
+                        .into_any_element();
+                };
+                let entries: Vec<ItemBindContext> = visit
+                    .entries
+                    .iter()
+                    .map(|ve| {
+                        let thumb = ve.entry.thumbnail.as_ref().map(|_| MediaUri::Plugin {
+                            plugin_id: visit.plugin_id.clone(),
+                            source_id: visit.source_id.clone(),
+                            entry_id: ve.entry.id.clone(),
+                        });
+                        ItemBindContext {
+                            item_name: ve.entry.name.clone(),
+                            source_plugin_id: Some(visit.plugin_id.clone()),
+                            source_id: Some(visit.source_id.clone()),
+                            source_installation_id: Some(visit.provider_installation_id.clone()),
+                            entry_key: Some(ve.key.clone()),
+                            thumbnail_uri: thumb,
+                            is_folder: ve.entry.kind == SourceEntryKind::Folder,
+                            entry_actions: ve.entry.actions.clone(),
+                        }
+                    })
+                    .collect();
+                let footer = build_visit_footer_state(visit);
+                (entries, loc, scroll, footer)
+            }
+            _ => (Vec::new(), loc, scroll, None),
+        }
+    };
+
+    let total = items.len();
+    let mut rows: Vec<AnyElement> = Vec::with_capacity(total);
+    for (idx, it) in items.iter().enumerate() {
+        let stable_key = item_stable_key(id, idx, it);
+        let rendered_item = render_view_node(
+            model,
+            rctx,
+            item_tpl,
+            Some(it),
+            allocated_w,
+            40.0,
+            window,
+            cx,
+        );
+        rows.push(
+            div()
+                .id(stable_key)
+                .w_full()
+                .flex_none()
+                .role(Role::ListItem)
+                .aria_position_in_set(idx + 1)
+                .aria_size_of_set(total)
+                .child(rendered_item)
+                .into_any_element(),
+        );
+    }
+
+    let footer_el = visit_footer.map(|st| render_visit_footer(model, st, loc, t));
+
+    div()
+        .id(SharedString::from(format!(
+            "wb-list-{}-{id}",
+            rctx.workbench_instance_id.0
+        )))
+        .flex_1()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .w_full()
+        .max_h(px(allocated_h.max(120.0)))
+        .overflow_y_scroll()
+        .track_scroll(&list_scroll)
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .role(Role::List)
+        .aria_label(id.to_owned())
+        .when(rows.is_empty(), |d| {
+            d.child(
+                div()
+                    .p(px(12.))
+                    .text_size(t.text_sm)
+                    .text_color(t.text_muted)
+                    .child(loc.pick("暂无内容", "No items")),
+            )
+        })
+        .children(rows)
+        .children(footer_el)
+        .into_any_element()
+}
+
+/// Virtualized `ViewNode::Grid` backed by [`iris_app::CatalogVisitManager`] and
+/// [`iris_api::GridMetrics::compute`] (6 cols @ 1140px -> 3 cols @ 564px), stable 3-part
+/// provenance keys, bounded stale-cursor `"继续加载"` prompt, and AccessKit list semantics.
+#[allow(clippy::too_many_arguments)]
+fn render_grid(
+    model: &Entity<WindowShell>,
+    rctx: &WorkbenchRenderCtx,
+    id: &str,
+    bind: ViewBinding,
+    min_column_width: f32,
+    gap: f32,
+    prefetch_rows: u8,
+    item_tpl: &ViewNode,
+    allocated_w: f32,
+    allocated_h: f32,
+    window: &mut Window,
+    cx: &mut Context<IrisWindow>,
+) -> AnyElement {
+    let t = rctx.tokens;
+    let safe_gap = if gap.is_finite() && gap >= 0.0 {
+        gap
+    } else {
+        8.0
+    };
+    let grid_scroll = model.read(cx).workbench_ui.grid_scroll.clone();
+    let scroll_y = (-f32::from(grid_scroll.offset().y)).max(0.0);
+
+    // Estimate poster card row height from item aspect (e.g. 2:3 + label) so row virtualization matches layout.
+    let probe_metrics =
+        iris_api::GridMetrics::compute(allocated_w, min_column_width, safe_gap, 1, prefetch_rows);
+    let col_w = probe_metrics.column_width.max(48.0);
+    let aspect_ratio = extract_item_image_aspect(item_tpl).unwrap_or(1.5);
+    let card_h = (col_w * aspect_ratio + 34.0).clamp(96.0, 460.0);
+    let row_stride = (card_h + safe_gap).max(1.0);
+    let visible_rows = ((allocated_h / row_stride).ceil() as u32).clamp(1, 32);
+    let requested_first_row = (scroll_y / row_stride).floor().max(0.0) as u32;
+
+    let (
+        columns,
+        column_width,
+        total_items,
+        start_idx,
+        visible_items,
+        selected_key,
+        visit_footer,
+        loc,
+    ) = {
+        let m = model.read(cx);
+        let loc = m.ui_locale();
+        if bind != ViewBinding::SourceEntries {
+            let sources = collect_media_source_items(m);
+            let total = sources.len();
+            let metrics = iris_api::GridMetrics::compute(
+                allocated_w,
+                min_column_width,
+                safe_gap,
+                visible_rows,
+                prefetch_rows,
+            );
+            let (s, e) = metrics.visible_item_range(requested_first_row, total);
+            (
+                metrics.columns.max(1) as usize,
+                metrics.column_width,
+                total,
+                s,
+                sources[s..e].to_vec(),
+                None,
+                None,
+                loc,
+            )
+        } else {
+            let Some(visit) = m.app.catalog_visits().active_visit() else {
+                return div()
+                    .id(SharedString::from(format!("wb-grid-empty-{id}")))
+                    .flex_1()
+                    .p(px(16.))
+                    .text_size(t.text_sm)
+                    .text_color(t.text_muted)
+                    .child(loc.pick("正在加载目录或暂无条目…", "Loading catalog or no items…"))
+                    .into_any_element();
+            };
+            let grid_win = visit.compute_grid_window(
+                allocated_w,
+                min_column_width,
+                safe_gap,
+                visible_rows,
+                prefetch_rows,
+                requested_first_row,
+                false,
+            );
+            let (s, e) = grid_win.visible_range;
+            let slice: Vec<ItemBindContext> = visit.entries[s..e]
+                .iter()
+                .map(|ve| {
+                    let thumb = ve.entry.thumbnail.as_ref().map(|_| MediaUri::Plugin {
+                        plugin_id: visit.plugin_id.clone(),
+                        source_id: visit.source_id.clone(),
+                        entry_id: ve.entry.id.clone(),
+                    });
+                    ItemBindContext {
+                        item_name: ve.entry.name.clone(),
+                        source_plugin_id: Some(visit.plugin_id.clone()),
+                        source_id: Some(visit.source_id.clone()),
+                        source_installation_id: Some(visit.provider_installation_id.clone()),
+                        entry_key: Some(ve.key.clone()),
+                        thumbnail_uri: thumb,
+                        is_folder: ve.entry.kind == SourceEntryKind::Folder,
+                        entry_actions: ve.entry.actions.clone(),
+                    }
+                })
+                .collect();
+            (
+                grid_win.metrics.columns.max(1) as usize,
+                grid_win.metrics.column_width,
+                visit.entries.len(),
+                s,
+                slice,
+                visit.selected_entry_id.clone(),
+                build_visit_footer_state(visit),
+                loc,
+            )
+        }
+    };
+
+    // Virtualization top & bottom spacers so GPUI only mounts `visible_range` cards.
+    let start_row = start_idx / columns;
+    let total_rows = if total_items == 0 {
+        0
+    } else {
+        total_items.div_ceil(columns)
+    };
+    let rendered_end_idx = start_idx + visible_items.len();
+    let rendered_end_row = if rendered_end_idx == 0 {
+        0
+    } else {
+        rendered_end_idx.div_ceil(columns)
+    };
+    let top_spacer_h = (start_row as f32) * row_stride;
+    let bottom_spacer_h = (total_rows.saturating_sub(rendered_end_row) as f32) * row_stride;
+
+    // Group materialized slice into rows of `columns` width.
+    let mut row_elements: Vec<AnyElement> = Vec::new();
+    for (chunk_idx, chunk) in visible_items.chunks(columns).enumerate() {
+        let mut cells: Vec<AnyElement> = Vec::with_capacity(chunk.len());
+        for (col_idx, it) in chunk.iter().enumerate() {
+            let abs_idx = start_idx + chunk_idx * columns + col_idx;
+            let stable_key = item_stable_key(id, abs_idx, it);
+            let is_selected = selected_key.is_some() && it.entry_key == selected_key;
+            let card = render_view_node(
+                model,
+                rctx,
+                item_tpl,
+                Some(it),
+                column_width,
+                card_h,
+                window,
+                cx,
+            );
+            cells.push(
+                div()
+                    .id(stable_key)
+                    .w(px(column_width))
+                    .flex_none()
+                    .role(Role::ListItem)
+                    .aria_position_in_set(abs_idx + 1)
+                    .aria_size_of_set(total_items)
+                    .aria_selected(is_selected)
+                    .child(card)
+                    .into_any_element(),
+            );
+        }
+        row_elements.push(
+            div()
+                .w_full()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .gap(px(safe_gap))
+                .children(cells)
+                .into_any_element(),
+        );
+    }
+
+    let footer_el = visit_footer.map(|st| render_visit_footer(model, st, loc, t));
+
+    div()
+        .id(SharedString::from(format!(
+            "wb-grid-{}-{id}",
+            rctx.workbench_instance_id.0
+        )))
+        .flex_1()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .w_full()
+        .max_h(px(allocated_h.max(120.0)))
+        .overflow_y_scroll()
+        .track_scroll(&grid_scroll)
+        .flex()
+        .flex_col()
+        .gap(px(safe_gap))
+        .role(Role::List)
+        .aria_label(id.to_owned())
+        .when(top_spacer_h > 0.5, |d| {
+            d.child(div().w_full().flex_none().h(px(top_spacer_h)))
+        })
+        .children(row_elements)
+        .when(bottom_spacer_h > 0.5, |d| {
+            d.child(div().w_full().flex_none().h(px(bottom_spacer_h)))
+        })
+        .children(footer_el)
+        .into_any_element()
+}
+
+struct VisitFooterState {
+    visit_id: u64,
+    plugin_id: String,
+    source_id: String,
+    folder_id: Option<String>,
+    next_cursor: Option<String>,
+    show_load_more: bool,
+    error: Option<CatalogPaginationError>,
+}
+
+fn build_visit_footer_state(visit: &iris_app::CatalogVisit) -> Option<VisitFooterState> {
+    let show_load_more =
+        visit.should_show_load_more_prompt() || (!visit.exhausted && visit.next_cursor.is_some());
+    if !show_load_more && visit.error.is_none() {
+        return None;
+    }
+    Some(VisitFooterState {
+        visit_id: visit.visit_id,
+        plugin_id: visit.plugin_id.clone(),
+        source_id: visit.source_id.clone(),
+        folder_id: visit.folder_id.clone(),
+        next_cursor: visit.next_cursor.clone(),
+        show_load_more,
+        error: visit.error.clone(),
+    })
+}
+
+fn render_visit_footer(
+    model: &Entity<WindowShell>,
+    st: VisitFooterState,
+    loc: UiLocale,
+    t: ThemeTokens,
+) -> AnyElement {
+    let mut wrap = div()
+        .w_full()
+        .flex_none()
+        .py(px(10.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(8.));
+
+    if let Some(err) = st.error {
+        let msg = match err {
+            CatalogPaginationError::NonAdvancingCursor { .. } => loc.pick(
+                "分页游标未推进，已停止自动翻页",
+                "Pagination cursor did not advance; stopped auto-fetching",
+            ),
+            CatalogPaginationError::DuplicateCursor { .. } => loc.pick(
+                "检测到重复分页游标，已停止翻页",
+                "Duplicate pagination cursor detected; stopped paging",
+            ),
+            CatalogPaginationError::SourceFailed(ref detail) if !detail.trim().is_empty() => {
+                detail.as_str()
+            }
+            CatalogPaginationError::SourceFailed(_) => {
+                loc.pick("加载目录失败", "Failed to load catalog")
+            }
+        }
+        .to_owned();
+        let weak_retry = model.downgrade();
+        let vid = st.visit_id;
+        let pid = st.plugin_id.clone();
+        let sid = st.source_id.clone();
+        let fid = st.folder_id.clone();
+        wrap = wrap
+            .child(div().text_size(t.text_xs).text_color(t.danger).child(msg))
+            .child(
+                div()
+                    .id(SharedString::from(format!("wb-visit-retry-{vid}")))
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(t.radius_sm)
+                    .bg(t.panel)
+                    .border_1()
+                    .border_color(t.line)
+                    .text_size(t.text_xs)
+                    .text_color(t.text)
+                    .cursor_pointer()
+                    .focusable()
+                    .role(Role::Button)
+                    .aria_label(loc.pick("重试", "Retry"))
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_retry.update(cx, |shell, cx| {
+                            shell.app.catalog_visits_mut().retry_visit(vid);
+                            shell.browse_plugin_source(&pid, &sid, fid.clone(), None, None, cx);
+                        });
+                    })
+                    .child(loc.pick("重试", "Retry")),
+            );
+    } else if st.show_load_more
+        && let Some(cursor) = st.next_cursor
+    {
+        let label = loc.pick("继续加载", "Load More");
+        let weak_more = model.downgrade();
+        let weak_a11y = model.downgrade();
+        let pid = st.plugin_id;
+        let sid = st.source_id;
+        let fid = st.folder_id;
+        let pid2 = pid.clone();
+        let sid2 = sid.clone();
+        let fid2 = fid.clone();
+        let cur2 = cursor.clone();
+        wrap = wrap.child(
+            div()
+                .id(SharedString::from(format!(
+                    "wb-visit-load-more-{}",
+                    st.visit_id
+                )))
+                .px(px(14.))
+                .py(px(6.))
+                .rounded(t.radius_sm)
+                .bg(t.panel)
+                .border_1()
+                .border_color(t.line_strong)
+                .hover(|s| s.bg(t.hover))
+                .text_size(t.text_sm)
+                .text_color(t.text)
+                .cursor_pointer()
+                .focusable()
+                .role(Role::Button)
+                .aria_label(label)
+                .on_click(move |_, _, cx| {
+                    let _ = weak_more.update(cx, |shell, cx| {
+                        shell.browse_plugin_source(
+                            &pid,
+                            &sid,
+                            fid.clone(),
+                            Some(cursor.clone()),
+                            None,
+                            cx,
+                        );
+                    });
+                })
+                .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
+                    let _ = weak_a11y.update(cx, |shell, cx| {
+                        shell.browse_plugin_source(
+                            &pid2,
+                            &sid2,
+                            fid2.clone(),
+                            Some(cur2.clone()),
+                            None,
+                            cx,
+                        );
+                    });
+                })
+                .child(label),
+        );
+    }
+    wrap.into_any_element()
+}
+
+fn item_stable_key(container_id: &str, idx: usize, it: &ItemBindContext) -> SharedString {
+    if let Some(key) = it.entry_key.as_ref() {
+        SharedString::from(format!(
+            "wb-entry-{container_id}-{}:{}:{}",
+            key.provider_installation_id, key.source_id, key.entry_id
+        ))
+    } else if let (Some(pid), Some(sid)) = (it.source_plugin_id.as_deref(), it.source_id.as_deref())
+    {
+        SharedString::from(format!("wb-src-{container_id}-{pid}:{sid}"))
+    } else {
+        SharedString::from(format!("wb-item-{container_id}-{idx}"))
+    }
+}
+
+fn extract_item_image_aspect(node: &ViewNode) -> Option<f32> {
+    match node {
+        ViewNode::Button {
+            image:
+                Some(ImageBindSpec {
+                    aspect: Some([aw, ah]),
+                    ..
+                }),
+            ..
+        } if *aw > 0 && *ah > 0 => Some((*ah as f32) / (*aw as f32)),
+        ViewNode::Flow { children, .. } => children.iter().find_map(extract_item_image_aspect),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_flow_button(
+    model: &Entity<WindowShell>,
+    rctx: &WorkbenchRenderCtx,
+    node_id: &str,
+    action: ViewAction,
+    target: Option<&str>,
+    label: Option<&TextSpec>,
+    image: Option<&ImageBindSpec>,
+    shape: Option<&ButtonShape>,
+    fill: Option<&Color>,
+    foreground: Option<&Color>,
+    icon: Option<&str>,
+    item: Option<&ItemBindContext>,
+    allocated_w: f32,
+    window: &mut Window,
+    cx: &mut Context<IrisWindow>,
+) -> AnyElement {
+    let t = rctx.tokens;
+    let wb_id = rctx.workbench_instance_id;
+    let (label_text, icon_uri, disabled, thumb_img, need_thumb_fetch) = {
+        let shell = model.read(cx);
+        let text = label
+            .map(|spec| resolve_localized_text(shell, rctx, spec, item, None))
+            .unwrap_or_default();
+        let ic = icon.and_then(|ic| resolve_button_icon_uri(shell, rctx, ic, action));
+        let is_disabled = match action {
+            ViewAction::TranslateTrack => {
+                shell.app.subtitle_translators().is_empty()
+                    || shell.app.readable_subtitle_tracks().is_empty()
+            }
+            ViewAction::NavigateBack => {
+                let wb_back = shell
+                    .app
+                    .active_custom_workbench()
+                    .is_some_and(|wb| wb.pages.can_go_back());
+                !wb_back && !shell.app.catalog_visits().can_go_back()
+            }
+            _ => false,
+        };
+        let (thumb, need_fetch) = if image.is_some()
+            && let Some(uri) = item.and_then(|it| it.thumbnail_uri.as_ref())
+        {
+            if let Some(cached) = shell.cached_plugin_thumbnail(uri) {
+                (Some(cached), None)
+            } else if shell.needs_plugin_thumbnail(uri) {
+                (None, Some(uri.clone()))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        (text, ic, is_disabled, thumb, need_fetch)
+    };
+
+    if let Some(uri) = need_thumb_fetch {
+        let weak = model.downgrade();
+        window.on_next_frame(move |_, cx| {
+            let _ = weak.update(cx, |shell, cx| {
+                shell.request_plugin_thumbnails(vec![uri], cx);
+            });
+        });
+    }
+
+    let aria_label = if !label_text.trim().is_empty() {
+        label_text.clone()
+    } else {
+        node_id.to_owned()
+    };
+    let bg = if disabled {
+        t.window_bg
+    } else {
+        resolve_view_color(fill, t.panel, t)
+    };
+    let fg = if disabled {
+        t.text_faint
+    } else {
+        resolve_view_color(foreground, t.text, t)
+    };
+
+    let item_key_suffix = item
+        .and_then(|it| it.entry_key.as_ref())
+        .map(|k| format!("-{}:{}", k.source_id, k.entry_id))
+        .or_else(|| {
+            item.and_then(|it| it.source_id.as_deref())
+                .map(|sid| format!("-{sid}"))
+        })
+        .unwrap_or_default();
+    let elem_id = SharedString::from(format!("wb-btn-{}-{node_id}{item_key_suffix}", wb_id.0));
+
+    let id_down = node_id.to_owned();
+    let id_up = node_id.to_owned();
+    let target_down = target.map(str::to_owned);
+    let target_up = target.map(str::to_owned);
+    let target_key = target.map(str::to_owned);
+    let target_a11y = target.map(str::to_owned);
+    let item_down = item.cloned();
+    let item_up = item.cloned();
+    let item_key = item.cloned();
+    let item_a11y = item.cloned();
+    let weak_a11y = model.downgrade();
+
+    let mut btn = div()
+        .id(elem_id)
+        .border_1()
+        .border_color(if fill.is_some() { bg } else { t.line })
+        .bg(bg)
+        .text_color(fg)
+        .role(Role::Button)
+        .aria_label(aria_label);
+
+    match shape {
+        Some(ButtonShape::Rect {
+            width,
+            height,
+            radius,
+        }) => {
+            btn = btn
+                .w(px(*width))
+                .h(px(*height))
+                .rounded(px(radius.unwrap_or(4.0)));
+        }
+        Some(ButtonShape::Circle { radius, .. }) => {
+            btn = btn.w(px(*radius * 2.0)).h(px(*radius * 2.0)).rounded_full();
+        }
+        None => {
+            btn = btn.rounded(t.radius_sm);
+        }
+    }
+
+    if image.is_some() {
+        let aspect = image
+            .and_then(|i| i.aspect)
+            .filter(|[w, h]| *w > 0 && *h > 0)
+            .map_or(1.5, |[w, h]| (h as f32) / (w as f32));
+        let poster_w = allocated_w.clamp(64.0, 360.0);
+        let poster_h = (poster_w * aspect).clamp(64.0, 380.0);
+        btn = btn
+            .w_full()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .w_full()
+                    .h(px(poster_h))
+                    .bg(t.window_bg)
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when_some(thumb_img, |d, image| {
+                        d.child(img(image).size_full().object_fit(ObjectFit::Cover))
+                    }),
+            )
+            .when(!label_text.is_empty(), |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(6.))
+                        .text_size(t.text_sm)
+                        .text_color(fg)
+                        .child(ellipsis_text(label_text.clone())),
+                )
+            });
+    } else {
+        btn = btn
+            .px(px(12.))
+            .py(px(6.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .when_some(icon_uri, |d, uri| {
+                d.child(svg().path(uri).size(px(15.)).flex_none().text_color(fg))
+            })
+            .when(!label_text.is_empty(), |d| {
+                d.child(div().text_size(t.text_sm).text_color(fg).child(label_text))
+            });
+    }
+
+    if !disabled {
+        btn = btn
+            .cursor_pointer()
+            .focusable()
+            .hover(|s| s.opacity(0.9))
+            .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                let target_ref = target_a11y.as_deref();
+                let item_ref = item_a11y.as_ref();
+                let _ = weak_a11y.update(cx, |shell, cx| {
+                    shell.execute_workbench_action(wb_id, action, target_ref, item_ref, window, cx);
+                });
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                model_listener(model, move |shell, _: &MouseDownEvent, _, cx| {
+                    if shell.has_active_modal() {
+                        return;
+                    }
+                    let meaning = compute_button_meaning(
+                        shell,
+                        &id_down,
+                        action,
+                        target_down.as_deref(),
+                        item_down.as_ref(),
+                    );
+                    if let Some(wb) = shell.app.active_custom_workbench_mut()
+                        && wb.workbench_instance_id == wb_id
+                    {
+                        wb.button.press(meaning);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                model_listener(model, move |shell, _: &MouseUpEvent, window, cx| {
+                    let current = compute_button_meaning(
+                        shell,
+                        &id_up,
+                        action,
+                        target_up.as_deref(),
+                        item_up.as_ref(),
+                    );
+                    let outcome = shell
+                        .app
+                        .active_custom_workbench_mut()
+                        .filter(|wb| wb.workbench_instance_id == wb_id)
+                        .map(|wb| wb.button.release(&current, true))
+                        .unwrap_or(ButtonReleaseOutcome::Idle);
+                    if let ButtonReleaseOutcome::Execute(meaning) = outcome {
+                        cx.stop_propagation();
+                        shell.execute_workbench_action(
+                            wb_id,
+                            meaning.action,
+                            meaning.target.as_deref(),
+                            item_up.as_ref(),
+                            window,
+                            cx,
+                        );
+                    }
+                }),
+            )
+            .on_key_down(model_listener(
+                model,
+                move |shell, ev: &KeyDownEvent, window, cx| {
+                    if shell.has_active_modal() {
+                        return;
+                    }
+                    let mods = ev.keystroke.modifiers;
+                    if mods.alt || mods.control || mods.platform {
+                        return;
+                    }
+                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                        cx.stop_propagation();
+                        shell.execute_workbench_action(
+                            wb_id,
+                            action,
+                            target_key.as_deref(),
+                            item_key.as_ref(),
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            ));
+    }
+
+    btn.into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_text_node(
+    model: &Entity<WindowShell>,
+    rctx: &WorkbenchRenderCtx,
+    id: Option<&str>,
+    bind: Option<ViewBinding>,
+    value: Option<&str>,
+    message_key: Option<&str>,
+    format: Option<TextFormat>,
+    foreground: Option<&Color>,
+    font_size: Option<f32>,
+    item: Option<&ItemBindContext>,
+    cx: &App,
+) -> AnyElement {
+    let t = rctx.tokens;
+    let shell = model.read(cx);
+    let spec = TextSpec {
+        bind,
+        value: value.map(str::to_owned),
+        message_key: message_key.map(str::to_owned),
+    };
+    let text = resolve_localized_text(shell, rctx, &spec, item, format);
+    let fg = resolve_view_color(foreground, t.text, t);
+    let sz = font_size.unwrap_or(14.0);
+    let mut el = div()
+        .id(SharedString::from(format!(
+            "wb-text-{}-{}",
+            rctx.workbench_instance_id.0,
+            id.unwrap_or("t")
+        )))
+        .min_w(px(0.))
+        .text_size(px(sz))
+        .text_color(fg);
+    if matches!(
+        format,
+        Some(TextFormat::Time | TextFormat::Speed | TextFormat::Percent)
+    ) {
+        el = el.font_family(ThemeFonts::of(cx).mono);
+    }
+    el.child(text).into_any_element()
+}
+
+/// Renders matching consenting plugin component slots (e.g. `accept: "media.tools"`)
+/// with isolated pointer input and clean focus return if the plugin is removed.
+#[allow(clippy::too_many_arguments)]
+fn render_slot(
+    model: &Entity<WindowShell>,
+    rctx: &WorkbenchRenderCtx,
+    id: &str,
+    accept: &str,
+    allocated_w: f32,
+    allocated_h: f32,
+    window: &mut Window,
+    cx: &mut Context<IrisWindow>,
+) -> AnyElement {
+    let matching: Vec<(
+        String,
+        String,
+        Arc<iris_plugin_host::ValidatedWorkbenchBundle>,
+    )> = {
+        let shell = model.read(cx);
+        shell
+            .app
+            .component_slots(Some(accept))
+            .into_iter()
+            .map(|(pid, spec, bundle)| (pid.to_owned(), spec.id.clone(), bundle))
+            .collect()
+    };
+    if matching.is_empty() {
+        return div()
+            .id(SharedString::from(format!("wb-slot-empty-{id}")))
+            .into_any_element();
+    }
+    let mut slot_children = Vec::new();
+    for (slot_pid, slot_view_id, slot_bundle) in matching {
+        let Some(doc) = slot_bundle.component_slot_views.get(&slot_view_id).cloned() else {
+            continue;
+        };
+        let slot_ctx = WorkbenchRenderCtx {
+            plugin_id: slot_pid.clone(),
+            digest_hex: rctx.digest_hex.clone(),
+            workbench_instance_id: rctx.workbench_instance_id,
+            bundle: slot_bundle,
+            active_locale: rctx.active_locale.clone(),
+            system_locale: rctx.system_locale.clone(),
+            tokens: rctx.tokens,
+            is_auxiliary: false,
+        };
+        let node_el = render_view_node(
+            model,
+            &slot_ctx,
+            &doc.root,
+            None,
+            allocated_w,
+            allocated_h,
+            window,
+            cx,
+        );
+        slot_children.push(
+            div()
+                .id(SharedString::from(format!(
+                    "wb-slot-{id}-{slot_pid}-{slot_view_id}"
+                )))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                // Isolate slot pointer interaction from background viewport/player handlers.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(node_el)
+                .into_any_element(),
+        );
+    }
+
+    div()
+        .id(SharedString::from(format!("wb-slot-{id}")))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .children(slot_children)
+        .into_any_element()
+}
+
+/// Renders all host-trusted custom workbench consent & stream-guard modals using
+/// built-in `"graphite"` tokens strictly (NEVER the active plugin theme!).
+pub(in crate::ui) fn render_trusted_workbench_modals(
+    model: &Entity<WindowShell>,
+    window: &Window,
+    cx: &App,
+) -> Vec<AnyElement> {
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    // Security invariant: trusted host consent modals ALWAYS use built-in "graphite".
+    let t = ThemeTokens::resolve_scaled("graphite", None, m.settings().ui_size);
+    let mono_font = ThemeFonts::of(cx).mono;
+    let vp = window.viewport_size();
+    let scrim_top = f32::from(m.modal_scrim_top(ThemeTokens::of(cx)));
+    let modal_w = (f32::from(vp.width) - 24.).clamp(0., 600.);
+    let modal_max_h = (f32::from(vp.height) - scrim_top - 24.).clamp(0., 580.);
+    let mut modals = Vec::new();
+
+    if let Some((preset_id, affected_plugins)) = m.pending_preset_stream_guard.as_ref() {
+        let preset_name = m
+            .app
+            .find_preset(preset_id)
+            .map(|p| super::super::strings::presets::preset_display_name(loc, &p))
+            .unwrap_or_else(|| preset_id.clone());
+        let affected_names: Vec<String> = affected_plugins
+            .iter()
+            .map(|pid| {
+                let name = m.plugins().display_name(pid);
+                if name == *pid {
+                    pid.clone()
+                } else {
+                    format!("{name} ({pid})")
+                }
+            })
+            .collect();
+        let mut body = vstack(10.)
+            .w_full()
+            .min_w(px(0.))
+            .child(
+                div()
+                    .text_size(t.text_md)
+                    .text_color(t.text)
+                    .child(match loc {
+                        UiLocale::ZhHans => format!(
+                            "切换到工作区预设「{preset_name}」将禁用以下正在其他窗口或当前窗口供流的插件，并中断其正在进行的播放："
+                        ),
+                        UiLocale::En => format!(
+                            "Switching to preset \"{preset_name}\" will disable the following actively streaming plugin(s) and interrupt their playback:"
+                        ),
+                    }),
+            );
+        let mut list_card = surface_card(6., t).min_w(px(0.)).border_color(t.danger);
+        for item in affected_names {
+            list_card = list_card.child(
+                div()
+                    .text_size(t.text_sm)
+                    .text_color(t.text)
+                    .child(format!("• {item}")),
+            );
+        }
+        body =
+            body.child(list_card)
+                .child(
+                    div()
+                        .text_size(t.text_sm)
+                        .text_color(t.text_dim)
+                        .child(loc.pick(
+                            "取消将保持当前窗口与其他窗口的流媒体播放不受影响。",
+                            "Cancelling keeps all active streams untouched across every window.",
+                        )),
+                );
+        let cancel: ModalCallback<WindowShell> =
+            Rc::new(|this, window, cx| this.cancel_preset_stream_guard(window, cx));
+        let confirm: ModalCallback<WindowShell> =
+            Rc::new(|this, window, cx| this.confirm_preset_stream_guard(window, cx));
+        modals.push(modal_shell(
+            model,
+            ModalShellSpec::dialog(
+                "host-preset-stream-guard",
+                loc.pick(
+                    "Iris · 确认中断活动流媒体并切换预设",
+                    "Iris · Confirm Preset Switch Affecting Active Streams",
+                ),
+                modal_w,
+                modal_max_h,
+                loc.pick("取消", "Cancel"),
+                loc.pick("确认切换并中断", "Switch Anyway"),
+                body.into_any_element(),
+                cancel,
+                confirm,
+            )
+            .with_submit_danger(true),
+            t,
+            cx,
+        ));
+    }
+
+    if let Some(prompt) = m.pending_workbench_consent.as_ref() {
+        let digest_chunks = format_digest_chunks(&prompt.content_digest);
+        let identity_card = surface_card(8., t)
+            .min_w(px(0.))
+            .child(meta_line(
+                loc.pick("工作台插件", "Workbench Plugin"),
+                format!("{} ({})", prompt.plugin_name, prompt.plugin_id),
+                false,
+                t,
+                &mono_font,
+            ))
+            .child(meta_line(
+                loc.pick("执行模式", "Execution Mode"),
+                if prompt.has_wasm_code {
+                    loc.pick(
+                        "声明式布局 + 沙箱 Wasm",
+                        "Declarative View + Sandboxed Wasm",
+                    )
+                    .to_owned()
+                } else {
+                    loc.pick(
+                        "纯声明式工作台（零 Wasm）",
+                        "Pure Declarative Workbench (Zero Wasm)",
+                    )
+                    .to_owned()
+                },
+                false,
+                t,
+                &mono_font,
+            ))
+            .child(meta_line(
+                loc.pick("包摘要 (SHA-256)", "Package Digest (SHA-256)"),
+                digest_chunks,
+                true,
+                t,
+                &mono_font,
+            ));
+
+        let mut scope_box = vstack(4.).w_full().min_w(px(0.)).child(section_label(
+            loc.pick(
+                "宿主派生的直接操作范围",
+                "Host-Derived Direct Operation Scope",
+            ),
+            t,
+        ));
+        for line in &prompt.capabilities_lines {
+            scope_box = scope_box.child(
+                div()
+                    .text_size(t.text_md)
+                    .text_color(t.text)
+                    .child(format!("• {line}")),
+            );
+        }
+
+        let mut bounds_box = vstack(4.)
+            .w_full()
+            .min_w(px(0.))
+            .pt(px(6.))
+            .border_t_1()
+            .border_color(t.line)
+            .child(section_label(
+                loc.pick("宿主安全边界保证", "Host Security Guarantees"),
+                t,
+            ));
+        for line in &prompt.boundary_guarantees {
+            bounds_box = bounds_box.child(
+                div()
+                    .text_size(t.text_sm)
+                    .text_color(t.text_dim)
+                    .child(format!("✓ {line}")),
+            );
+        }
+
+        let body = vstack(10.)
+            .w_full()
+            .min_w(px(0.))
+            .child(identity_card)
+            .child(
+                div()
+                    .text_size(t.text_md)
+                    .text_color(t.text)
+                    .child(prompt.summary.clone()),
+            )
+            .child(scope_box)
+            .child(bounds_box);
+
+        let cancel: ModalCallback<WindowShell> =
+            Rc::new(|this, window, cx| this.cancel_custom_workbench_consent(window, cx));
+        let confirm: ModalCallback<WindowShell> =
+            Rc::new(|this, window, cx| this.confirm_custom_workbench_consent(window, cx));
+        modals.push(modal_shell(
+            model,
+            ModalShellSpec::dialog(
+                "host-workbench-consent",
+                prompt.title.clone(),
+                modal_w,
+                modal_max_h,
+                loc.pick("取消", "Cancel"),
+                loc.pick("切换到工作台", "Enter Workbench"),
+                body.into_any_element(),
+                cancel,
+                confirm,
+            ),
+            t,
+            cx,
+        ));
+    }
+
+    if let Some(sub) = m.pending_subtitle_transfer.as_ref() {
+        let mode_label = match sub.mode {
+            SubtitleTransferMode::HostMediated => loc.pick(
+                "宿主中介单次 HTTPS 传输（字幕明文不进入插件 Wasm）",
+                "Host-Mediated Single-Use HTTPS Transfer (plaintext never enters plugin Wasm)",
+            ),
+            SubtitleTransferMode::LocalOnly => loc.pick(
+                "纯本地沙箱翻译（无网络传输）",
+                "Local-Only Sandboxed Translation (zero network transfer)",
+            ),
+        };
+        let mut info_card = surface_card(8., t)
+            .min_w(px(0.))
+            .child(meta_line(
+                loc.pick("待翻译字幕轨道", "Subtitle Track"),
+                format!(
+                    "{} (#{}, rev {})",
+                    sub.track_label, sub.track_id, sub.track_revision
+                ),
+                false,
+                t,
+                &mono_font,
+            ))
+            .child(meta_line(
+                loc.pick("翻译提供者", "Translator Provider"),
+                format!("{} ({})", sub.provider_name, sub.provider_plugin_id),
+                false,
+                t,
+                &mono_font,
+            ))
+            .child(meta_line(
+                loc.pick("传输模式", "Transfer Mode"),
+                mode_label.to_owned(),
+                false,
+                t,
+                &mono_font,
+            ));
+        if let Some(dest) = sub.destination.as_deref() {
+            info_card = info_card.child(meta_line(
+                loc.pick(
+                    "固定发送目标（单次生效）",
+                    "Pinned Destination (Single-Use)",
+                ),
+                dest.to_owned(),
+                true,
+                t,
+                &mono_font,
+            ));
+        }
+
+        let mut body = vstack(10.)
+            .w_full()
+            .min_w(px(0.))
+            .child(info_card)
+            .child(
+                surface_card(6., t)
+                    .min_w(px(0.))
+                    .border_color(t.accent)
+                    .child(section_label(
+                        loc.pick("单次授权说明", "Single-Use Grant Disclosure"),
+                        t,
+                    ))
+                    .child(
+                        div()
+                            .text_size(t.text_sm)
+                            .text_color(t.text)
+                            .child(loc.pick(
+                                "本次授权仅发送所选字幕轨道文本一次，不包含媒体文件、本地路径或账户凭据；切换媒体、更新轨道或关闭工作台后自动失效。",
+                                "This single-use grant transmits only the selected subtitle track text once — never media files, local paths, or credentials. Automatically revoked on media change, track update, or workbench exit.",
+                            )),
+                    ),
+            );
+        if let Some(note) = sub.disclosure.as_deref().filter(|s| !s.trim().is_empty()) {
+            body = body.child(
+                div()
+                    .text_size(t.text_xs)
+                    .text_color(t.text_dim)
+                    .child(note.to_owned()),
+            );
+        }
+
+        let cancel: ModalCallback<WindowShell> =
+            Rc::new(|this, window, cx| this.cancel_subtitle_transfer_prompt(window, cx));
+        let confirm: ModalCallback<WindowShell> =
+            Rc::new(|this, window, cx| this.confirm_subtitle_transfer_prompt(window, cx));
+        modals.push(modal_shell(
+            model,
+            ModalShellSpec::dialog(
+                "host-subtitle-transfer-consent",
+                loc.pick(
+                    "Iris · 确认单次字幕翻译传输",
+                    "Iris · Confirm Subtitle Translation",
+                ),
+                modal_w,
+                modal_max_h,
+                loc.pick("取消", "Cancel"),
+                loc.pick("确认单次发送并翻译", "Approve Single-Use Transfer"),
+                body.into_any_element(),
+                cancel,
+                confirm,
+            ),
+            t,
+            cx,
+        ));
+    }
+
+    modals
+}
+
+fn meta_line(
+    label: &'static str,
+    value: String,
+    mono: bool,
+    t: ThemeTokens,
+    mono_font: &SharedString,
+) -> gpui::Div {
+    let mut val_div = div()
+        .w_full()
+        .min_w(px(0.))
+        .text_size(if mono { t.text_sm } else { t.text_md })
+        .text_color(t.text)
+        .child(value);
+    if mono {
+        val_div = val_div.font_family(mono_font.clone());
+    }
+    vstack(2.)
+        .w_full()
+        .min_w(px(0.))
+        .child(
+            div()
+                .text_size(t.text_xs)
+                .text_color(t.text_dim)
+                .child(label),
+        )
+        .child(val_div)
+}
+
+fn format_digest_chunks(digest: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(digest.len() * 2 + digest.len() / 4);
+    for (i, byte) in digest.iter().enumerate() {
+        if i > 0 && i.is_multiple_of(4) {
+            out.push(' ');
+        }
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
