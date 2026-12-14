@@ -6,6 +6,15 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [v0.0.43] — 2026-12-14
+
+### Playback controls
+
+- Added an opt-in **Dock Precision Controls** toggle under **Settings → Appearance → Window & Controls** (and enabled it by default in the built-in **Study** preset). When enabled, `-1f` / `+1f` frame-step buttons (for non-live video) and an idle `A-B` loop button (for non-live video and audio) appear directly on both Bottom Bar and Floating docks when width allows, backing off cleanly on narrow windows.
+- Added **Previous Frame** and **Next Frame** actions directly to the bottom dock **More** menu and the viewport right-click menu for non-live video so frame-by-frame inspection is always reachable by mouse.
+
+---
+
 ## [v0.0.42] — 2026-12-14
 
 ### Browsing plugin lists
