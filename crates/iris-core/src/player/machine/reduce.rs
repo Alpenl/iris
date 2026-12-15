@@ -166,7 +166,7 @@ impl PlayerMachine {
                 }
             }
             SessionEvent::Position(v) => {
-                self.state.time_pos = *v;
+                self.state.time_pos = if v.is_finite() { v.max(0.) } else { 0. };
             }
             SessionEvent::Duration(v) => {
                 self.state.duration = if v.is_finite() { *v } else { 0. };

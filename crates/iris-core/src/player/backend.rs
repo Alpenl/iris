@@ -17,6 +17,8 @@ use super::{MonitorLutFilter, Session};
 mod commands;
 mod pump;
 mod references;
+#[cfg(test)]
+pub(in crate::player) use pump::HLS_PROBE_TEST_LOCK;
 pub(super) use pump::{EventPump, active_playlist_entry_id, spawn_event_pump};
 use pump::{HOOK_LOAD, HOOK_PRELOADED, prop};
 

@@ -910,3 +910,76 @@ fn connect_http_transport_distinguishes_tunnel_route_from_loopback_proxy_direct_
     drop(transport);
     origin_thread.join().unwrap();
 }
+
+#[test]
+fn windows_reg_exe_resolution_requires_absolute_system_root_file_with_no_bare_fallback() {
+    use super::os_probe::resolve_windows_reg_exe;
+    use std::ffi::OsStr;
+
+    assert!(resolve_windows_reg_exe(None).is_none());
+    assert!(resolve_windows_reg_exe(Some(OsStr::new(""))).is_none());
+    assert!(resolve_windows_reg_exe(Some(OsStr::new("relative/windows"))).is_none());
+
+    let unique = format!(
+        "iris-reg-probe-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let root = std::env::temp_dir().join(unique);
+    let sys32 = root.join("System32");
+    std::fs::create_dir_all(&sys32).unwrap();
+
+    // Missing file fails closed (no bare "reg.exe" fallback).
+    assert!(resolve_windows_reg_exe(Some(root.as_os_str())).is_none());
+
+    // Directory named reg.exe must be rejected.
+    let reg_path = sys32.join("reg.exe");
+    std::fs::create_dir(&reg_path).unwrap();
+    assert!(resolve_windows_reg_exe(Some(root.as_os_str())).is_none());
+    std::fs::remove_dir(&reg_path).unwrap();
+
+    // Regular file at %SystemRoot%\System32\reg.exe resolves to that exact path.
+    std::fs::write(&reg_path, b"MZ").unwrap();
+    assert_eq!(
+        resolve_windows_reg_exe(Some(root.as_os_str())).as_deref(),
+        Some(reg_path.as_path())
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn no_proxy_ipv4_mapped_ipv6_cidr_adjusts_prefix_length() {
+    let rules = "::ffff:203.0.114.0/120";
+    assert!(matches_no_proxy("203.0.114.5", 443, rules));
+    assert!(matches_no_proxy("::ffff:203.0.114.5", 443, rules));
+    assert!(!matches_no_proxy("203.0.115.5", 443, rules));
+    assert!(!matches_no_proxy("::ffff:203.0.115.5", 443, rules));
+
+    // Exact /128 host match and /96 full IPv4-mapped space.
+    assert!(matches_no_proxy(
+        "203.0.114.5",
+        443,
+        "::ffff:203.0.114.5/128"
+    ));
+    assert!(!matches_no_proxy(
+        "203.0.114.6",
+        443,
+        "::ffff:203.0.114.5/128"
+    ));
+    assert!(matches_no_proxy("203.0.114.5", 443, "::ffff:0.0.0.0/96"));
+
+    // Invalid IPv4-mapped CIDR prefixes (< 96 or > 128) must not match.
+    assert!(!matches_no_proxy(
+        "203.0.114.5",
+        443,
+        "::ffff:203.0.114.0/64"
+    ));
+    assert!(!matches_no_proxy(
+        "203.0.114.5",
+        443,
+        "::ffff:203.0.114.0/129"
+    ));
+}

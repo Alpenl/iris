@@ -14,6 +14,29 @@ const MAX_CHUNKS: usize = 4096;
 const MAX_JPEG_FILL_BYTES: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProbeGoal {
+    Full,
+    OrientationOnly,
+    CaptureTimeOnly,
+}
+
+impl ProbeGoal {
+    #[inline]
+    pub(super) fn exif_mode(self) -> exif::Mode {
+        match self {
+            Self::Full => exif::Mode::Summary,
+            Self::OrientationOnly => exif::Mode::Orientation,
+            Self::CaptureTimeOnly => exif::Mode::CaptureTime,
+        }
+    }
+
+    #[inline]
+    pub(super) fn exif_only(self) -> bool {
+        !matches!(self, Self::Full)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PhotoFormat {
     Jpeg,
     Gif,
@@ -99,17 +122,14 @@ fn read_n<R: Read>(r: &mut R, n: usize) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// Unified JPEG header reader (`orientation_only` exits immediately after APP1 EXIF).
-pub(super) fn jpeg<R: Read + Seek>(
-    r: &mut R,
-    h: &mut Header,
-    orientation_only: bool,
-) -> Option<()> {
+/// Unified JPEG header reader (`exif_only` goals exit immediately after APP1 EXIF).
+pub(super) fn jpeg<R: Read + Seek>(r: &mut R, h: &mut Header, goal: ProbeGoal) -> Option<()> {
     if read_exact_array::<2, _>(r)? != [0xFF, 0xD8] {
         return None;
     }
+    let full = goal == ProbeGoal::Full;
     let mut chunks: Vec<Option<Vec<u8>>> = Vec::new();
-    let (mut total, mut received, mut invalid_icc) = (0, 0, false);
+    let (mut total, mut received, mut invalid_icc, mut saw_exif) = (0, 0, false, false);
     let mut fill_budget = MAX_JPEG_FILL_BYTES;
     for _ in 0..MAX_CHUNKS {
         let mut m = [0u8; 2];
@@ -138,7 +158,7 @@ pub(super) fn jpeg<R: Read + Seek>(
             break;
         }
         let body = len - 2;
-        if !orientation_only
+        if full
             && matches!(marker, 0xC0..=0xCF)
             && !matches!(marker, 0xC4 | 0xC8 | 0xCC)
             && body >= 5
@@ -147,29 +167,20 @@ pub(super) fn jpeg<R: Read + Seek>(
             r.read_exact(&mut seg).ok()?;
             h.size = Some((be16(&seg[3..]) as u32, be16(&seg[1..]) as u32));
             r.seek(SeekFrom::Current((body - 5) as i64)).ok()?;
-        } else if marker == 0xE1
-            && (15..=262_144).contains(&body)
-            && h.exif_orientation.is_none()
-            && h.exif.is_none()
-        {
-            let seg = read_n(r, body)?;
-            if &seg[..6] == b"Exif\0\0" {
-                let mode = if orientation_only {
-                    exif::Mode::Orientation
-                } else {
-                    exif::Mode::Summary
-                };
-                exif::tiff(&mut std::io::Cursor::new(&seg[6..]), h, mode);
-                if orientation_only {
+        } else if marker == 0xE1 && (15..=262_144).contains(&body) && !saw_exif {
+            let tag = read_exact_array::<6, _>(r)?;
+            let rest = body - 6;
+            if &tag == b"Exif\0\0" {
+                saw_exif = true;
+                let tiff = read_n(r, rest)?;
+                exif::tiff(&mut std::io::Cursor::new(&tiff), h, goal.exif_mode());
+                if goal.exif_only() {
                     return Some(());
                 }
+            } else {
+                r.seek(SeekFrom::Current(rest as i64)).ok()?;
             }
-        } else if !orientation_only
-            && marker == 0xE2
-            && body > 14
-            && h.colour.is_none()
-            && !invalid_icc
-        {
+        } else if full && marker == 0xE2 && body > 14 && h.colour.is_none() && !invalid_icc {
             let mut tag = [0; 14];
             r.read_exact(&mut tag).ok()?;
             let len = body - tag.len();
@@ -227,10 +238,11 @@ pub(super) fn gif<R: Read>(r: &mut R, h: &mut Header) -> Option<()> {
     Some(())
 }
 
-pub(super) fn png<R: Read + Seek>(r: &mut R, h: &mut Header, orientation_only: bool) -> Option<()> {
+pub(super) fn png<R: Read + Seek>(r: &mut R, h: &mut Header, goal: ProbeGoal) -> Option<()> {
     if &read_exact_array::<8, _>(r)? != b"\x89PNG\r\n\x1a\n" {
         return None;
     }
+    let full = goal == ProbeGoal::Full;
     let mut saw_exif = false;
     let mut saw_icc = false;
     for _ in 0..MAX_CHUNKS {
@@ -238,16 +250,16 @@ pub(super) fn png<R: Read + Seek>(r: &mut R, h: &mut Header, orientation_only: b
         let len_u32 = be32(&head);
         let len = len_u32 as usize;
         match &head[4..8] {
-            b"IHDR" if !orientation_only && (8..=64).contains(&len) => {
+            b"IHDR" if full && (8..=64).contains(&len) => {
                 let d = read_exact_array::<8, _>(r)?;
                 h.size = Some((be32(&d), be32(&d[4..])));
                 r.seek(SeekFrom::Current((len - 8 + 4) as i64)).ok()?;
             }
-            b"acTL" if !orientation_only && len == 8 => {
+            b"acTL" if full && len == 8 => {
                 h.animation_candidate = be32(&read_exact_array::<8, _>(r)?) > 1;
                 r.seek(SeekFrom::Current(4)).ok()?;
             }
-            b"iCCP" if !orientation_only && !saw_icc => {
+            b"iCCP" if full && !saw_icc => {
                 // PNG permits a single profile. A failed decode must not give
                 // every duplicate chunk a fresh decompression budget.
                 saw_icc = true;
@@ -270,13 +282,8 @@ pub(super) fn png<R: Read + Seek>(r: &mut R, h: &mut Header, orientation_only: b
                 let data = read_n(r, len)?;
                 r.seek(SeekFrom::Current(4)).ok()?;
                 let tiff = data.strip_prefix(b"Exif\0\0").unwrap_or(&data);
-                let mode = if orientation_only {
-                    exif::Mode::Orientation
-                } else {
-                    exif::Mode::Summary
-                };
-                exif::tiff(&mut std::io::Cursor::new(tiff), h, mode);
-                if orientation_only {
+                exif::tiff(&mut std::io::Cursor::new(tiff), h, goal.exif_mode());
+                if goal.exif_only() {
                     return Some(());
                 }
             }
@@ -289,15 +296,12 @@ pub(super) fn png<R: Read + Seek>(r: &mut R, h: &mut Header, orientation_only: b
     Some(())
 }
 
-pub(super) fn webp<R: Read + Seek>(
-    r: &mut R,
-    h: &mut Header,
-    orientation_only: bool,
-) -> Option<()> {
+pub(super) fn webp<R: Read + Seek>(r: &mut R, h: &mut Header, goal: ProbeGoal) -> Option<()> {
     let head = read_exact_array::<12, _>(r)?;
     if &head[..4] != b"RIFF" || &head[8..12] != b"WEBP" {
         return None;
     }
+    let full = goal == ProbeGoal::Full;
     let le24 = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], 0]);
     let mut left = u64::from(u32::from_le_bytes(head[4..8].try_into().ok()?)).checked_sub(4)?;
     let mut saw_exif = false;
@@ -311,13 +315,13 @@ pub(super) fn webp<R: Read + Seek>(
         left = left.checked_sub(8 + padded)?;
         let mut consumed = 0u64;
         match &c[..4] {
-            b"VP8X" if !orientation_only && len >= 10 => {
+            b"VP8X" if full && len >= 10 => {
                 let d = read_exact_array::<10, _>(r)?;
                 consumed = 10;
                 h.size = Some((le24(&d[4..]) + 1, le24(&d[7..]) + 1));
                 h.animation_candidate = d[0] & 2 != 0;
             }
-            b"ICCP" if !orientation_only && len <= MAX_ICC && h.colour.is_none() => {
+            b"ICCP" if full && len <= MAX_ICC && h.colour.is_none() => {
                 h.colour = Some(ColourTag::Icc(read_n(r, len)?));
                 consumed = len as u64;
             }
@@ -326,17 +330,12 @@ pub(super) fn webp<R: Read + Seek>(
                 let data = read_n(r, len)?;
                 consumed = len as u64;
                 let tiff = data.strip_prefix(b"Exif\0\0").unwrap_or(&data);
-                let mode = if orientation_only {
-                    exif::Mode::Orientation
-                } else {
-                    exif::Mode::Summary
-                };
-                exif::tiff(&mut std::io::Cursor::new(tiff), h, mode);
-                if orientation_only {
+                exif::tiff(&mut std::io::Cursor::new(tiff), h, goal.exif_mode());
+                if goal.exif_only() {
                     return Some(());
                 }
             }
-            b"VP8L" if !orientation_only && h.size.is_none() && len >= 5 => {
+            b"VP8L" if full && h.size.is_none() && len >= 5 => {
                 let d = read_exact_array::<5, _>(r)?;
                 consumed = 5;
                 if d[0] == 0x2F {
@@ -344,7 +343,7 @@ pub(super) fn webp<R: Read + Seek>(
                     h.size = Some(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1));
                 }
             }
-            b"VP8 " if !orientation_only && h.size.is_none() && len >= 10 => {
+            b"VP8 " if full && h.size.is_none() && len >= 10 => {
                 let d = read_exact_array::<10, _>(r)?;
                 consumed = 10;
                 if d[0] & 1 == 0 && d[3..6] == [0x9D, 0x01, 0x2A] {

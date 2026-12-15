@@ -88,11 +88,25 @@ fn probe_macos_scutil() -> Option<OsProxySnapshot> {
     Some(parse_macos_scutil_output(&text))
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn resolve_windows_reg_exe(
+    system_root: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    let root = system_root.filter(|raw| !raw.is_empty())?;
+    let root_path = std::path::Path::new(root);
+    if !root_path.is_absolute() {
+        return None;
+    }
+    let candidate = root_path.join("System32").join("reg.exe");
+    candidate.is_file().then_some(candidate)
+}
+
 #[cfg(target_os = "windows")]
 fn probe_windows_registry() -> Option<OsProxySnapshot> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new("reg.exe")
+    let reg_exe = resolve_windows_reg_exe(std::env::var_os("SystemRoot").as_deref())?;
+    let out = std::process::Command::new(reg_exe)
         .args([
             "query",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",

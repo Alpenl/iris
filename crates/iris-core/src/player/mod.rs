@@ -273,7 +273,9 @@ impl Session {
     pub fn stop(&mut self) -> Result<()> {
         if self.is_native_photo() {
             self.machine.transition_to_idle(false);
+            self.enhancements.timeline_owner = None;
             self.visual.extra_rotate = 0;
+            self.visual.source_rotation = 0;
             return Ok(());
         }
         let ended_now = self.machine.state.ended
@@ -381,6 +383,7 @@ impl Session {
                 if !self.is_native_photo() && self.kind().is_some() {
                     self.stop()?;
                 }
+                self.enhancements.timeline_owner = None;
                 self.visual.extra_rotate = 0;
                 self.visual.source_rotation = 0;
                 self.machine.show_native_photo(

@@ -106,6 +106,10 @@ pub struct StagedUpdate {
     pub staging_dir: PathBuf,
     /// Extracted `Iris.app` (macOS), extracted `Iris` dir (Windows portable/delta), or verified `*-setup.exe`.
     pub payload_path: PathBuf,
+    /// Expected SHA-256 hex digest of the staged payload (installer file SHA-256 for
+    /// `WindowsSetupExe`, canonical tree SHA-256 for Windows directory payloads, or
+    /// verified package/tree digest for macOS bundles).
+    pub payload_sha256: String,
     /// True when this payload was reconstructed from a signed incremental `.delta.zip`.
     pub used_delta: bool,
     /// Validated relative POSIX paths to remove during Windows in-place directory delta swaps.
@@ -668,6 +672,7 @@ fn run_download_job(
 
 pub(crate) const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const MAX_ZIP_ENTRIES: usize = 4096;
+pub(crate) const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
 
 #[derive(Debug)]
 pub(crate) enum StageError {
@@ -726,9 +731,19 @@ pub(crate) fn validate_relative_zip_path(raw: &str) -> anyhow::Result<PathBuf> {
     for comp in Path::new(raw).components() {
         match comp {
             Component::Normal(seg) => {
-                if seg.is_empty() {
+                let Some(seg_str) = seg.to_str() else {
                     return Err(StageError::InvalidArchive(format!(
-                        "empty ZIP path segment: {raw}"
+                        "non-UTF-8 ZIP path segment: {raw}"
+                    ))
+                    .into());
+                };
+                if seg_str.is_empty()
+                    || seg_str.ends_with('.')
+                    || seg_str.ends_with(' ')
+                    || seg_str.contains(':')
+                {
+                    return Err(StageError::InvalidArchive(format!(
+                        "unsafe ZIP path segment: {raw}"
                     ))
                     .into());
                 }
@@ -746,14 +761,20 @@ pub(crate) fn validate_relative_zip_path(raw: &str) -> anyhow::Result<PathBuf> {
     Ok(clean)
 }
 
-#[cfg(unix)]
 pub(crate) fn validate_relative_symlink_target(
     entry_rel: &Path,
     raw_target: &str,
 ) -> anyhow::Result<PathBuf> {
+    if raw_target.len() as u64 > MAX_SYMLINK_TARGET_BYTES {
+        return Err(StageError::InvalidArchive(
+            "ZIP symlink target exceeds 4096 byte limit".into(),
+        )
+        .into());
+    }
     if raw_target.is_empty()
         || raw_target.contains('\0')
         || raw_target.contains('\\')
+        || raw_target.starts_with('/')
         || Path::new(raw_target).is_absolute()
     {
         return Err(

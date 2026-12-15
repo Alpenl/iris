@@ -304,8 +304,36 @@ impl Session {
         }
     }
 
+    fn reconcile_retired_luts_after_overflow(&mut self) {
+        if self.enhancements.retired_luts.is_empty() {
+            return;
+        }
+        match self.receipts.next().and_then(|receipt| {
+            self.mpv
+                .command_with_reply(receipt, &["ignore"])
+                .map(|()| receipt)
+                .map_err(anyhow::Error::from)
+        }) {
+            Ok(barrier) => {
+                for (receipt, _) in &mut self.enhancements.retired_luts {
+                    *receipt = barrier;
+                }
+            }
+            Err(err) => {
+                log::debug!("mpv overflow lut barrier fallback: {err}");
+                for (_, lut) in self.enhancements.retired_luts.drain(..) {
+                    self.enhancements.loading_luts.push(lut);
+                }
+            }
+        }
+    }
+
     fn resync_after_overflow(&mut self) {
+        self.reconcile_retired_luts_after_overflow();
         let Some(expected_id) = self.machine.source.entry_id() else {
+            self.enhancements
+                .tracks
+                .reconcile_after_overflow(&self.mpv, None);
             return;
         };
         let active_id = backend::active_playlist_entry_id(&self.mpv);
@@ -317,8 +345,14 @@ impl Session {
             {
                 self.fail_current_playback();
             }
+            self.enhancements
+                .tracks
+                .reconcile_after_overflow(&self.mpv, None);
             return;
         }
+        self.enhancements
+            .tracks
+            .reconcile_after_overflow(&self.mpv, Some(expected_id));
         if let MediaSourceState::Loaded {
             transport: LoadedTransport::PluginScoped { in_flight_adds, .. },
             ..
@@ -340,7 +374,7 @@ impl Session {
                 .map(|s| s == "yes" || s == "true")
         };
         if let Some(v) = f64_prop("time-pos") {
-            self.machine.state.time_pos = v;
+            self.machine.state.time_pos = v.max(0.);
         }
         if let Some(v) = f64_prop("duration") {
             self.machine.state.duration = v;

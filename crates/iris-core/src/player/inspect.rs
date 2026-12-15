@@ -295,10 +295,11 @@ impl Session {
             .and_then(|p| std::fs::metadata(p).ok())
             .map_or(0, |m| m.len());
         if self.is_native_photo() {
+            let (w, h) = self.display_size();
             return MediaStats {
                 file_name,
                 file_size,
-                resolution: Some(self.source_pixel_size()),
+                resolution: (w > 0 && h > 0).then_some((w, h)),
                 photo_colour: self.machine.state.photo_colour,
                 photo_exif: self.machine.state.photo_exif.clone(),
                 file_format: path
@@ -390,6 +391,9 @@ impl Session {
     }
 
     fn source_pixel_size(&self) -> (i64, i64) {
+        if self.is_native_photo() {
+            return self.display_size();
+        }
         let prop_i64 = |name: &str| {
             self.mpv
                 .get_property_string(name)
@@ -660,6 +664,51 @@ mod tests {
         assert_eq!(session.display_flips(), (false, true));
         session.refresh_dynamic_stats(&mut stats);
         assert_eq!(stats.resolution, Some((1200, 800)));
+        session.shutdown();
+    }
+
+    #[test]
+    fn native_photo_media_stats_uses_display_size_without_querying_mpv_video_params() {
+        let mut session = Session::new_headless(true).unwrap();
+        let dir = crate::test_util::TestDir::new("native-photo-stats");
+        let y4m_path = dir.join("tiny.y4m");
+        std::fs::write(
+            &y4m_path,
+            format!(
+                "YUV4MPEG2 W2 H2 F10:1 Ip A1:1 C420jpeg\n{}",
+                "FRAME\nxxxxxx".repeat(20)
+            ),
+        )
+        .unwrap();
+        let mut events = session.events().unwrap();
+        session
+            .load(&y4m_path, Some(Kind::Video), None, 0.0, false)
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !session.state().loaded && std::time::Instant::now() < deadline {
+            if let Ok(update) = events.try_recv() {
+                session.apply_update(&update);
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert!(session.state().loaded);
+
+        // Immediately switch to NativePhoto while mpv still holds the 2x2 video-params.
+        session.machine.show_native_photo(
+            MediaIdentity {
+                local_path: None,
+                uri: "file:///photo.png".into(),
+                title: None,
+                private_identity: false,
+                kind: Kind::Photo,
+                photo: None,
+            },
+            (1200, 800),
+        );
+        assert_eq!(session.media_stats().resolution, Some((1200, 800)));
+        session.visual.extra_rotate = 90;
+        assert_eq!(session.media_stats().resolution, Some((800, 1200)));
         session.shutdown();
     }
 

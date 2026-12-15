@@ -16,10 +16,10 @@ use std::path::Path;
 use crate::geometry::OrientationTransform;
 pub use exif::{CaptureTime, ExifSummary};
 pub use icc::Colour;
-pub use sparse::{probe_capture_time, probe_remote};
+pub use sparse::{probe_capture_time, probe_capture_time_with_buf, probe_remote};
 pub use version::FileVersion;
 
-use containers::{ColourTag, Header, PhotoFormat, detect_photo_format};
+use containers::{ColourTag, Header, PhotoFormat, ProbeGoal, detect_photo_format};
 
 /// These local formats require a verified image preview. Extension matching
 /// alone never authorizes a decoder or a native presentation.
@@ -286,15 +286,37 @@ fn finish_header(mut h: Header, fmt: PhotoFormat) -> Photo {
 }
 
 fn run_probe<R: Read + Seek>(r: &mut R, fmt: PhotoFormat) -> Header {
+    run_probe_with_goal(r, fmt, ProbeGoal::Full)
+}
+
+fn run_probe_with_goal<R: Read + Seek>(r: &mut R, fmt: PhotoFormat, goal: ProbeGoal) -> Header {
     let mut h = Header::default();
     match fmt {
-        PhotoFormat::Jpeg => containers::jpeg(r, &mut h, false),
-        PhotoFormat::Png => containers::png(r, &mut h, false),
-        PhotoFormat::Gif => containers::gif(r, &mut h),
-        PhotoFormat::Webp => containers::webp(r, &mut h, false),
-        PhotoFormat::Heif => heif::probe(r, &mut h, false),
-        PhotoFormat::Tiff => exif::tiff(r, &mut h, exif::Mode::Image),
-    };
+        PhotoFormat::Jpeg => {
+            let _ = containers::jpeg(r, &mut h, goal);
+        }
+        PhotoFormat::Png => {
+            let _ = containers::png(r, &mut h, goal);
+        }
+        PhotoFormat::Gif if goal == ProbeGoal::Full => {
+            let _ = containers::gif(r, &mut h);
+        }
+        PhotoFormat::Gif => {}
+        PhotoFormat::Webp => {
+            let _ = containers::webp(r, &mut h, goal);
+        }
+        PhotoFormat::Heif => {
+            let _ = heif::probe(r, &mut h, goal);
+        }
+        PhotoFormat::Tiff => {
+            let mode = match goal {
+                ProbeGoal::Full => exif::Mode::Image,
+                ProbeGoal::OrientationOnly => exif::Mode::Orientation,
+                ProbeGoal::CaptureTimeOnly => exif::Mode::CaptureTime,
+            };
+            let _ = exif::tiff(r, &mut h, mode);
+        }
+    }
     h
 }
 
@@ -315,22 +337,22 @@ pub fn exif_orientation(path: &Path) -> u16 {
     let mut h = Header::default();
     match fmt {
         PhotoFormat::Jpeg => {
-            let _ = containers::jpeg(&mut r, &mut h, true);
+            let _ = containers::jpeg(&mut r, &mut h, ProbeGoal::OrientationOnly);
         }
         PhotoFormat::Gif => return 1,
         PhotoFormat::Png => {
-            let _ = containers::png(&mut r, &mut h, true);
+            let _ = containers::png(&mut r, &mut h, ProbeGoal::OrientationOnly);
         }
         PhotoFormat::Webp => {
-            let _ = containers::webp(&mut r, &mut h, true);
+            let _ = containers::webp(&mut r, &mut h, ProbeGoal::OrientationOnly);
         }
         PhotoFormat::Tiff => {
             let _ = exif::tiff(&mut r, &mut h, exif::Mode::Orientation);
         }
         PhotoFormat::Heif => {
             let _ = match file_len {
-                Some(len) => heif::probe_with_len(&mut r, len, &mut h, true),
-                None => heif::probe(&mut r, &mut h, true),
+                Some(len) => heif::probe_with_len(&mut r, len, &mut h, ProbeGoal::OrientationOnly),
+                None => heif::probe(&mut r, &mut h, ProbeGoal::OrientationOnly),
             };
             return source_transform_to_exif(h.mirror, h.rotate_cw);
         }
@@ -383,7 +405,7 @@ fn probe_local(path: &Path, opening: bool) -> anyhow::Result<Photo> {
         && let Some(len) = file_len
     {
         let mut h = Header::default();
-        let _ = heif::probe_with_len(&mut r, len, &mut h, false);
+        let _ = heif::probe_with_len(&mut r, len, &mut h, ProbeGoal::Full);
         h
     } else {
         run_probe(&mut r, fmt)

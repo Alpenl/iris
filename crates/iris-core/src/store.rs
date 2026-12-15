@@ -155,7 +155,6 @@ pub struct Store {
     recent_pushes: Vec<(MediaUri, Option<String>)>,
     recent_removals: HashSet<MediaUri>,
     recent_title_updates: BTreeMap<String, String>,
-    clear_all_progress: bool,
     refresh_records: bool,
     refresh_recent: bool,
     records_write_blocked: bool,
@@ -396,7 +395,6 @@ impl Store {
         if self.records_write_blocked
             || self.refresh_records
             || self.refresh_recent
-            || self.clear_all_progress
             || !self.recent_pushes.is_empty()
             || !self.recent_removals.is_empty()
             || !self.recent_title_updates.is_empty()
@@ -446,8 +444,7 @@ impl Store {
     }
 
     fn sync(&mut self, dir: &Path) {
-        if (self.refresh_records
-            || (!self.records_write_blocked && (self.clear_all_progress || !self.edits.is_empty())))
+        if (self.refresh_records || (!self.records_write_blocked && !self.edits.is_empty()))
             && let Err(e) = self.sync_records(dir)
         {
             log::error!("synchronizing records failed: {e}");
@@ -464,8 +461,8 @@ impl Store {
     }
 
     pub fn is_dirty(&self) -> bool {
-        let records_dirty = self.refresh_records
-            || (!self.records_write_blocked && (self.clear_all_progress || !self.edits.is_empty()));
+        let records_dirty =
+            self.refresh_records || (!self.records_write_blocked && !self.edits.is_empty());
         let recent_dirty = self.refresh_recent
             || (!self.recent_write_blocked
                 && (!self.recent_pushes.is_empty()
@@ -506,9 +503,6 @@ impl Store {
         }
         self.records_write_blocked = false;
         let mut changed = current_outcome.needs_rewrite;
-        if self.clear_all_progress {
-            changed |= clear_record_progress(&mut records) > 0;
-        }
         for (key, edit) in &self.edits {
             let old = records.get(key).copied();
             let mut record = old.unwrap_or_default();
@@ -542,7 +536,6 @@ impl Store {
         self.rebuild_fast_records();
         self.edits.clear();
         self.in_flight.clear();
-        self.clear_all_progress = false;
         self.refresh_records = false;
         Ok(())
     }
@@ -782,18 +775,82 @@ impl Store {
         true
     }
 
+    /// Commits an explicit progress clear synchronously under `records.lock`.
+    /// Fails closed (returning `0`) when write-blocked, locked, or corrupt without
+    /// arming any deferred clear flag that could wipe future progress.
     pub fn clear_progress(&mut self) -> usize {
+        if self.records_write_blocked {
+            log::warn!("refusing to clear progress while records.tsv is write-blocked");
+            return 0;
+        }
+        let Some(dir) = self.target_dir() else {
+            self.abort_in_flight_flush();
+            let cleared = clear_record_progress(&mut self.records);
+            self.rebuild_fast_records();
+            self.edits.retain(|_, edit| {
+                edit.progress = None;
+                edit.progress_before = None;
+                edit.favorite.is_some()
+            });
+            return cleared;
+        };
+        let _lock = match fs_util::lock_file(&dir.join("records.lock")) {
+            Ok(lock) => lock,
+            Err(e) => {
+                log::warn!("clearing progress skipped: locking records.lock failed ({e})");
+                return 0;
+            }
+        };
+        let path = dir.join("records.tsv");
+        let mut disk_records = Records::new();
+        let mut extras = ExtraColumns::new();
+        let outcome = match Self::read_records(&path, &mut disk_records, &mut extras) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                log::warn!("clearing progress failed reading {}: {e}", path.display());
+                return 0;
+            }
+        };
+        if outcome.corrupt {
+            log::warn!(
+                "parsing records from {} failed during clear_progress; keeping file intact and blocking writes",
+                path.display()
+            );
+            self.records_write_blocked = true;
+            return 0;
+        }
+        let disk_cleared = clear_record_progress(&mut disk_records);
+        let mut changed = outcome.needs_rewrite || disk_cleared > 0;
+        for (key, edit) in &self.edits {
+            if let Some(favorite) = edit.favorite {
+                let old = disk_records.get(key).copied();
+                let mut record = old.unwrap_or_default();
+                record.favorite = favorite;
+                if record == Record::default() {
+                    changed |= disk_records.remove(key).is_some();
+                } else if old != Some(record) {
+                    disk_records.insert(key.clone(), record);
+                    changed = true;
+                }
+            }
+        }
+        changed |= prune_records(&mut disk_records, &self.edits);
+        if changed && let Err(e) = Self::write_records(&path, &disk_records, &extras) {
+            log::error!("writing records during clear_progress failed: {e}");
+            return 0;
+        }
         self.abort_in_flight_flush();
-        let cleared = clear_record_progress(&mut self.records);
+        let local_cleared = clear_record_progress(&mut self.records);
+        self.records = disk_records;
         self.rebuild_fast_records();
-        self.edits.retain(|_, edit| {
-            edit.progress = None;
-            edit.progress_before = None;
-            edit.favorite.is_some()
-        });
-        self.clear_all_progress = true;
-        self.save();
-        cleared
+        self.edits.clear();
+        self.in_flight.clear();
+        self.refresh_records = false;
+        if local_cleared > 0 {
+            local_cleared
+        } else {
+            disk_cleared
+        }
     }
 
     /// Removes records and recent entries for local files confirmed missing (`ErrorKind::NotFound`).

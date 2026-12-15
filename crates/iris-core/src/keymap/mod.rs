@@ -6,10 +6,44 @@ mod catalog;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::fs_util;
+
+const MAX_KEYMAP_JSON_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Default)]
+struct WriteBlockFlag(AtomicBool);
+
+impl WriteBlockFlag {
+    fn new(blocked: bool) -> Self {
+        Self(AtomicBool::new(blocked))
+    }
+
+    fn is_blocked(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn block(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl Clone for WriteBlockFlag {
+    fn clone(&self) -> Self {
+        Self::new(self.is_blocked())
+    }
+}
+
+impl PartialEq for WriteBlockFlag {
+    fn eq(&self, other: &Self) -> bool {
+        self.is_blocked() == other.is_blocked()
+    }
+}
+
+impl Eq for WriteBlockFlag {}
 
 pub use catalog::{
     ACTIONS, ActionCategory, ActionEntry, KeymapScheme, PHOTO_RATING_ACTIONS, actions, find_action,
@@ -607,7 +641,7 @@ pub struct Keymap {
     pub scheme: KeymapScheme,
     pub overrides: BTreeMap<String, String>,
     backing_path: Option<PathBuf>,
-    write_blocked: bool,
+    write_blocked: WriteBlockFlag,
 }
 
 impl Keymap {
@@ -615,7 +649,7 @@ impl Keymap {
         keymap_path()
             .map(|p| Self::load_from(&p))
             .unwrap_or_else(|| Self {
-                write_blocked: true,
+                write_blocked: WriteBlockFlag::new(true),
                 ..Self::default()
             })
     }
@@ -625,40 +659,43 @@ impl Keymap {
             scheme: KeymapScheme::default(),
             overrides: BTreeMap::new(),
             backing_path: Some(path.to_path_buf()),
-            write_blocked: false,
+            write_blocked: WriteBlockFlag::new(false),
         };
-        match fs_util::retry_sharing_violation(|| std::fs::read_to_string(path)) {
-            Ok(raw) => match serde_json::from_str::<PersistedKeymap>(&raw) {
-                Ok(parsed) => {
-                    (km.scheme, km.overrides) = parsed.into_bindings();
+        match fs_util::read_regular_file_bounded(path, MAX_KEYMAP_JSON_BYTES) {
+            Ok(Some(bytes)) => {
+                match crate::bounded_json::decode::<PersistedKeymap>(&bytes, MAX_KEYMAP_JSON_BYTES)
+                {
+                    Ok(parsed) => {
+                        (km.scheme, km.overrides) = parsed.into_bindings();
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "parsing keymap from {} failed ({e}); keeping file intact and blocking writes",
+                            path.display()
+                        );
+                        km.write_blocked.block();
+                    }
                 }
-                Err(e) => {
-                    log::warn!(
-                        "parsing keymap from {} failed ({e}); keeping file intact and blocking writes",
-                        path.display()
-                    );
-                    km.write_blocked = true;
-                }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            }
+            Ok(None) => {}
             Err(e) => {
                 log::warn!(
                     "reading keymap from {} failed ({e}); keeping file intact and blocking writes",
                     path.display()
                 );
-                km.write_blocked = true;
+                km.write_blocked.block();
             }
         }
         km
     }
 
     pub fn is_write_blocked(&self) -> bool {
-        self.write_blocked
+        self.write_blocked.is_blocked()
     }
 
     /// Protect a disk file after an incomplete backup rollback.
     pub fn block_writes(&mut self) {
-        self.write_blocked = true;
+        self.write_blocked.block();
     }
 
     /// Only stores loaded from disk have a destination. A default keymap is in-memory.
@@ -667,7 +704,7 @@ impl Keymap {
     }
 
     pub fn save(&self) {
-        if self.write_blocked {
+        if self.is_write_blocked() {
             log::warn!("refusing to overwrite unreadable or corrupt keymap.json");
             return;
         }
@@ -680,8 +717,31 @@ impl Keymap {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        let json = self.export_json()?;
+        if self.is_write_blocked() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "keymap.json is write-blocked",
+            ));
+        }
         let _guard = crate::profile_restore::guard_save(path)?;
+        let existing = match fs_util::read_regular_utf8_bounded(path, MAX_KEYMAP_JSON_BYTES) {
+            Ok(existing) => existing,
+            Err(err) => {
+                if err.kind() == std::io::ErrorKind::InvalidData {
+                    self.write_blocked.block();
+                }
+                return Err(err);
+            }
+        };
+        let json = match self.to_persisted_json(existing.as_deref()) {
+            Ok(json) => json,
+            Err(err) => {
+                if err.kind() == std::io::ErrorKind::InvalidData {
+                    self.write_blocked.block();
+                }
+                return Err(err);
+            }
+        };
         fs_util::atomic_write(path, json)
     }
 
@@ -796,14 +856,14 @@ impl Keymap {
     /// Validate the original with the on-disk parser. Import quotas apply
     /// only to the incoming shortcut bundle.
     pub fn to_persisted_json(&self, original: Option<&str>) -> std::io::Result<String> {
-        if self.write_blocked {
+        if self.is_write_blocked() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "keymap.json is write-blocked",
             ));
         }
         if let Some(text) = original {
-            serde_json::from_str::<PersistedKeymap>(text)
+            crate::bounded_json::decode::<PersistedKeymap>(text.as_bytes(), MAX_KEYMAP_JSON_BYTES)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         }
         let payload = PersistedKeymap {
@@ -819,12 +879,12 @@ impl Keymap {
     pub fn validate_import_json(
         raw: &str,
     ) -> Result<(KeymapScheme, BTreeMap<String, String>), KeymapImportError> {
-        const MAX_JSON_BYTES: usize = 256 * 1024;
-        if raw.len() > MAX_JSON_BYTES {
+        if raw.len() > MAX_KEYMAP_JSON_BYTES {
             return Err(KeymapImportError::TooLarge);
         }
-        let parsed: PersistedKeymap = crate::bounded_json::decode(raw.as_bytes(), MAX_JSON_BYTES)
-            .map_err(|e| KeymapImportError::InvalidJson(e.to_string()))?;
+        let parsed: PersistedKeymap =
+            crate::bounded_json::decode(raw.as_bytes(), MAX_KEYMAP_JSON_BYTES)
+                .map_err(|e| KeymapImportError::InvalidJson(e.to_string()))?;
         Ok(parsed.into_bindings())
     }
 
@@ -836,18 +896,21 @@ impl Keymap {
         scheme: KeymapScheme,
         overrides: BTreeMap<String, String>,
     ) -> Result<usize, KeymapImportError> {
-        if self.write_blocked {
+        if self.is_write_blocked() {
             return Err(KeymapImportError::WriteBlocked);
         }
         let next = Self {
             scheme,
             overrides,
             backing_path: self.backing_path.clone(),
-            write_blocked: false,
+            write_blocked: WriteBlockFlag::new(false),
         };
         if let Some(path) = next.persistence_path()
             && let Err(err) = next.save_to(&path)
         {
+            if next.is_write_blocked() {
+                self.write_blocked.block();
+            }
             log::error!("saving keymap to {} failed: {err}", path.display());
             return Err(KeymapImportError::Io(err));
         }
@@ -1027,7 +1090,7 @@ mod tests {
                 scheme,
                 overrides: BTreeMap::new(),
                 backing_path: None,
-                write_blocked: false,
+                write_blocked: super::WriteBlockFlag::new(false),
             };
             for is_macos in [true, false] {
                 for entry in ACTIONS {
@@ -1440,5 +1503,35 @@ mod tests {
         assert!(matches!(err, KeymapImportError::Io(_)));
         assert_eq!(km.scheme, prior_scheme);
         assert_eq!(km.overrides, prior_overrides);
+    }
+
+    #[test]
+    fn keymap_save_to_fails_closed_on_late_disk_corruption_or_future_unknown_field() {
+        let dir = TestDir::new("keymap-late-corrupt");
+        let path = dir.join("keymap.json");
+        let mut km = Keymap::load_from(&path);
+        km.set_binding("toggle_favorite", "shift-f".into());
+        assert!(!km.is_write_blocked());
+
+        // Corrupt the on-disk file AFTER startup load -> save must NOT overwrite and must latch block.
+        let future_json = r#"{"scheme":"iina","overrides":{},"future_field":123}"#;
+        std::fs::write(&path, future_json).unwrap();
+        let err = km.save_to(&path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(km.is_write_blocked());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), future_json);
+
+        // Subsequent mutations via save() remain blocked.
+        km.set_binding("toggle_loop", "m".into());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), future_json);
+
+        // Duplicate keys on disk also fail closed at load_from.
+        let dup_path = dir.join("keymap-dup.json");
+        std::fs::write(
+            &dup_path,
+            r#"{"scheme":"iina","scheme":"mpv_classic","overrides":{}}"#,
+        )
+        .unwrap();
+        assert!(Keymap::load_from(&dup_path).is_write_blocked());
     }
 }

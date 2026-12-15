@@ -9,6 +9,7 @@
 mod runtime;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -417,11 +418,34 @@ pub fn presets_path() -> Option<PathBuf> {
 
 /// Manages built-in and persisted custom workspace presets (`presets.json`) with Fail-Closed
 /// write protection when disk loading/parsing fails.
+#[derive(Debug, Default)]
+struct WriteBlockFlag(AtomicBool);
+
+impl WriteBlockFlag {
+    fn new(blocked: bool) -> Self {
+        Self(AtomicBool::new(blocked))
+    }
+
+    fn is_blocked(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn block(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl Clone for WriteBlockFlag {
+    fn clone(&self) -> Self {
+        Self::new(self.is_blocked())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PresetManager {
     presets: Vec<WorkspacePreset>,
     backing_path: Option<PathBuf>,
-    write_blocked: bool,
+    write_blocked: WriteBlockFlag,
 }
 
 impl Default for PresetManager {
@@ -435,7 +459,7 @@ impl PresetManager {
         Self {
             presets: Self::builtin_presets(),
             backing_path: None,
-            write_blocked: false,
+            write_blocked: WriteBlockFlag::new(false),
         }
     }
 
@@ -443,7 +467,7 @@ impl PresetManager {
         match presets_path() {
             Some(path) => Self::load_from(&path),
             None => Self {
-                write_blocked: true,
+                write_blocked: WriteBlockFlag::new(true),
                 ..Self::in_memory()
             },
         }
@@ -451,13 +475,13 @@ impl PresetManager {
 
     pub fn load_from(path: &Path) -> Self {
         let mut presets = Self::builtin_presets();
-        let text = match fs_util::retry_sharing_violation(|| std::fs::read_to_string(path)) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        let bytes = match fs_util::read_regular_file_bounded(path, MAX_PRESETS_FILE_BYTES) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
                 return Self {
                     presets,
                     backing_path: Some(path.to_path_buf()),
-                    write_blocked: false,
+                    write_blocked: WriteBlockFlag::new(false),
                 };
             }
             Err(e) => {
@@ -468,11 +492,11 @@ impl PresetManager {
                 return Self {
                     presets,
                     backing_path: Some(path.to_path_buf()),
-                    write_blocked: true,
+                    write_blocked: WriteBlockFlag::new(true),
                 };
             }
         };
-        let read = read_custom_presets(text.as_bytes(), &mut presets);
+        let read = read_custom_presets(&bytes, &mut presets);
         if let Err(err) = &read {
             log::warn!(
                 "cannot read all presets from {} ({err}); keeping file intact and blocking writes",
@@ -482,7 +506,7 @@ impl PresetManager {
         Self {
             presets,
             backing_path: Some(path.to_path_buf()),
-            write_blocked: read.is_err(),
+            write_blocked: WriteBlockFlag::new(read.is_err()),
         }
     }
 
@@ -561,11 +585,11 @@ impl PresetManager {
     }
 
     pub fn is_write_blocked(&self) -> bool {
-        self.write_blocked
+        self.write_blocked.is_blocked()
     }
 
     pub fn block_writes(&mut self) {
-        self.write_blocked = true;
+        self.write_blocked.block();
     }
 
     pub fn persistence_path(&self) -> Option<PathBuf> {
@@ -712,7 +736,7 @@ impl PresetManager {
 
     /// Saves a new custom preset and persists `presets.json`. Returns the assigned slug ID.
     pub fn save_custom(&mut self, mut preset: WorkspacePreset) -> Result<String, String> {
-        if self.write_blocked {
+        if self.is_write_blocked() {
             return Err("presets.json is write-blocked".into());
         }
         if self.presets.iter().filter(|p| p.is_custom()).count() >= MAX_CUSTOM_PRESETS {
@@ -741,7 +765,7 @@ impl PresetManager {
         runtime: &PresetRuntime,
         layout_snap: &PresetLayout,
     ) -> Result<bool, String> {
-        if self.write_blocked {
+        if self.is_write_blocked() {
             return Err("presets.json is write-blocked".into());
         }
         let Some(ix) = self
@@ -778,7 +802,7 @@ impl PresetManager {
         name: &str,
         description: &str,
     ) -> Result<bool, String> {
-        if self.write_blocked {
+        if self.is_write_blocked() {
             return Err("presets.json is write-blocked".into());
         }
         let clean_name = sanitize_preset_text(name, 64);
@@ -818,7 +842,7 @@ impl PresetManager {
 
     /// Deletes a custom preset by ID. Built-in presets cannot be deleted.
     pub fn delete_custom(&mut self, id: &str) -> Result<bool, String> {
-        if self.write_blocked {
+        if self.is_write_blocked() {
             return Err("presets.json is write-blocked".into());
         }
         let Some(ix) = self
@@ -838,7 +862,7 @@ impl PresetManager {
 
     /// Prepare the replacement without changing the live manager or writing to disk.
     pub fn with_custom_presets(&self, incoming: Vec<WorkspacePreset>) -> Result<Self, String> {
-        if self.write_blocked {
+        if self.is_write_blocked() {
             return Err("presets.json is write-blocked".into());
         }
         let mut presets = Self::builtin_presets();
@@ -846,7 +870,7 @@ impl PresetManager {
         Ok(Self {
             presets,
             backing_path: self.backing_path.clone(),
-            write_blocked: false,
+            write_blocked: WriteBlockFlag::new(false),
         })
     }
 
@@ -857,20 +881,42 @@ impl PresetManager {
     ) -> Result<usize, String> {
         let count = incoming.len();
         let candidate = self.with_custom_presets(incoming)?;
-        candidate.save()?;
+        if let Err(err) = candidate.save() {
+            if candidate.is_write_blocked() {
+                self.write_blocked.block();
+            }
+            return Err(err);
+        }
         *self = candidate;
         Ok(count)
     }
 
     pub fn save(&self) -> Result<(), String> {
-        if self.write_blocked {
+        if self.is_write_blocked() {
             return Err("presets.json is write-blocked".into());
         }
         let Some(ref path) = self.backing_path else {
             return Ok(());
         };
         let _guard = crate::profile_restore::guard_save(path).map_err(|e| e.to_string())?;
-        let json = self.to_persisted_json(None).map_err(|e| e.to_string())?;
+        let existing = match fs_util::read_regular_utf8_bounded(path, MAX_PRESETS_FILE_BYTES) {
+            Ok(existing) => existing,
+            Err(err) => {
+                if err.kind() == std::io::ErrorKind::InvalidData {
+                    self.write_blocked.block();
+                }
+                return Err(err.to_string());
+            }
+        };
+        let json = match self.to_persisted_json(existing.as_deref()) {
+            Ok(json) => json,
+            Err(err) => {
+                if err.kind() == std::io::ErrorKind::InvalidData {
+                    self.write_blocked.block();
+                }
+                return Err(err.to_string());
+            }
+        };
         fs_util::atomic_write(path, json).map_err(|e| e.to_string())
     }
 
@@ -1250,7 +1296,7 @@ mod tests {
         let mut failing = PresetManager {
             presets: mgr.presets.clone(),
             backing_path: Some(bad_dir),
-            write_blocked: false,
+            write_blocked: super::WriteBlockFlag::new(false),
         };
         let before = failing.presets.clone();
         assert!(failing.save_custom(mk("third", "Third")).is_err());
@@ -1460,5 +1506,42 @@ mod tests {
         rt.switch_to_preset("default", None, &mut settings, PresetLayout::default());
         assert!(!settings.dock_precision_controls);
         assert!(!Settings::load_from(&settings_path).dock_precision_controls);
+    }
+
+    #[test]
+    fn preset_manager_save_fails_closed_on_late_disk_corruption_or_future_unknown_field() {
+        let dir = TestDir::new("presets-late-corrupt");
+        let path = dir.join("presets.json");
+        let mut mgr = PresetManager::load_from(&path);
+        let first = WorkspacePreset {
+            id: "alpha".into(),
+            name: "Alpha".into(),
+            description: String::new(),
+            origin: PresetOrigin::Custom,
+            layout: None,
+            playback: None,
+            plugins: None,
+            open_source: None,
+        };
+        mgr.save_custom(first).unwrap();
+        assert!(!mgr.is_write_blocked());
+
+        // Replace presets.json on disk with a newer-schema entry containing an unknown field.
+        let future_json = r#"[{"id":"alpha","name":"Alpha","description":"","future_v2":true}]"#;
+        std::fs::write(&path, future_json).unwrap();
+        let second = WorkspacePreset {
+            id: "beta".into(),
+            name: "Beta".into(),
+            description: String::new(),
+            origin: PresetOrigin::Custom,
+            layout: None,
+            playback: None,
+            plugins: None,
+            open_source: None,
+        };
+        assert!(mgr.save_custom(second).is_err());
+        assert!(mgr.is_write_blocked());
+        assert!(mgr.get("beta").is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), future_json);
     }
 }

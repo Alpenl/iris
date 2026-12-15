@@ -605,6 +605,9 @@ mod tests {
 
     #[test]
     fn session_validates_local_uri_and_remote_subtitles() {
+        let _hls_guard = crate::player::backend::HLS_PROBE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = TestDir::new("session-uri");
         let clip = dir.join("demo.mp4");
         std::fs::write(&clip, b"stub").unwrap();

@@ -24,10 +24,12 @@ use ring::digest::{Context as ShaContext, SHA256, digest};
 use serde::{Deserialize, Serialize};
 
 use super::manifest::normalize_sha256_hex;
-use super::{MAX_EXTRACTED_BYTES, MAX_ZIP_ENTRIES, StageError, validate_relative_zip_path};
+use super::{
+    MAX_EXTRACTED_BYTES, MAX_ZIP_ENTRIES, StageError, validate_relative_symlink_target,
+    validate_relative_zip_path,
+};
 
 pub const DELTA_MANIFEST_SCHEMA: u32 = 1;
-pub(super) const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
 const DELTA_MANIFEST_MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PATCH_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const CTRL_RECORD_BYTES: usize = 16;
@@ -358,16 +360,18 @@ pub(super) fn reconstruct_from_delta_zip(
         deleted_clean.push(clean);
     }
 
-    let mut seen_paths = HashSet::with_capacity(doc.entries.len());
-    let mut file_paths = HashSet::with_capacity(doc.entries.len());
+    let mut seen_keys: HashSet<String> = HashSet::with_capacity(doc.entries.len());
+    let mut file_keys: HashSet<String> = HashSet::with_capacity(doc.entries.len());
+    let mut all_paths: Vec<PathBuf> = Vec::with_capacity(doc.entries.len());
     #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut symlink_map: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut symlink_map: HashMap<String, (PathBuf, PathBuf)> = HashMap::new();
     let mut planned_files = Vec::with_capacity(doc.entries.len());
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut planned_symlinks: Vec<(String, PathBuf, PathBuf)> = Vec::new();
 
-    // Pre-scan all entries before touching disk: reject duplicates, reserved uninstaller
-    // overwrites, escaping/chained symlinks, and any entry traversing a file or symlink ancestor.
+    // Pre-scan all entries before touching disk: reject case-insensitive duplicates/collisions,
+    // reserved uninstaller overwrites, escaping/chained symlinks, and any entry traversing a file
+    // or symlink ancestor.
     for entry in &doc.entries {
         let rel_posix = normalize_manifest_rel_path(entry.raw_path())?;
         if is_reserved_uninstaller_path(&rel_posix) {
@@ -376,16 +380,18 @@ pub(super) fn reconstruct_from_delta_zip(
             ))
             .into());
         }
-        if !seen_paths.insert(rel_posix.clone()) {
+        let rel = validate_relative_zip_path(&rel_posix)?;
+        let folded_key = fold_rel_path_key(&rel);
+        if !seen_keys.insert(folded_key.clone()) {
             return Err(StageError::InvalidArchive(format!(
-                "duplicate entry path in delta manifest: {rel_posix}"
+                "duplicate or case-colliding entry path in delta manifest: {rel_posix}"
             ))
             .into());
         }
-        let rel = validate_relative_zip_path(&rel_posix)?;
+        all_paths.push(rel.clone());
         match entry {
             DeltaEntry::Symlink { link_target, .. } => {
-                let target_rel = validate_relative_symlink_target_portable(&rel, link_target)?;
+                let target_rel = validate_relative_symlink_target(&rel, link_target)?;
                 #[cfg(not(unix))]
                 {
                     let _ = target_rel;
@@ -396,21 +402,17 @@ pub(super) fn reconstruct_from_delta_zip(
                 }
                 #[cfg(unix)]
                 {
-                    symlink_map.insert(rel.clone(), target_rel.clone());
+                    symlink_map.insert(folded_key, (rel.clone(), target_rel.clone()));
                     planned_symlinks.push((rel_posix, rel, target_rel));
                 }
             }
             DeltaEntry::Copy { .. } | DeltaEntry::Patch { .. } | DeltaEntry::Replace { .. } => {
-                file_paths.insert(rel.clone());
+                file_keys.insert(folded_key);
                 planned_files.push((rel_posix, rel, entry));
             }
         }
     }
-    check_no_file_or_symlink_ancestors(
-        file_paths.iter().chain(symlink_map.keys()),
-        &symlink_map,
-        &file_paths,
-    )?;
+    check_no_file_or_symlink_ancestors(&all_paths, &symlink_map, &file_keys)?;
     validate_symlink_chains(&symlink_map)?;
 
     let target_root = out_root.join(expected.root_dir);
@@ -583,7 +585,7 @@ fn normalize_manifest_rel_path(raw: &str) -> Result<String> {
 }
 
 fn is_reserved_uninstaller_path(rel_posix: &str) -> bool {
-    let lc = rel_posix.to_ascii_lowercase();
+    let lc = rel_posix.trim_end_matches(['.', ' ']).to_ascii_lowercase();
     matches!(
         lc.as_str(),
         "unins000.exe" | "unins000.dat" | "unins001.exe" | "unins001.dat"
@@ -824,75 +826,132 @@ pub(super) fn sanitize_delete_rel_path(raw: &str) -> Option<PathBuf> {
     validate_relative_zip_path(&norm).ok()
 }
 
-pub(super) fn validate_relative_symlink_target_portable(
-    entry_rel: &Path,
-    raw_target: &str,
-) -> Result<PathBuf> {
-    if raw_target.len() as u64 > MAX_SYMLINK_TARGET_BYTES {
-        return Err(StageError::InvalidArchive(
-            "ZIP symlink target exceeds 4096 byte limit".into(),
-        )
-        .into());
-    }
-    #[cfg(unix)]
-    {
-        super::validate_relative_symlink_target(entry_rel, raw_target)
-    }
-    #[cfg(not(unix))]
-    {
-        if raw_target.is_empty()
-            || raw_target.contains('\0')
-            || raw_target.contains('\\')
-            || raw_target.starts_with('/')
-            || Path::new(raw_target).is_absolute()
-        {
-            return Err(
-                StageError::InvalidArchive(format!("unsafe symlink target: {raw_target}")).into(),
-            );
-        }
-        let mut resolved = entry_rel.parent().unwrap_or(Path::new("")).to_path_buf();
-        for comp in Path::new(raw_target).components() {
-            match comp {
-                Component::Normal(seg) => resolved.push(seg),
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    if !resolved.pop() {
-                        return Err(StageError::InvalidArchive(format!(
-                            "symlink escapes extraction root: {raw_target}"
-                        ))
-                        .into());
-                    }
-                }
-                Component::RootDir | Component::Prefix(_) => {
-                    return Err(StageError::InvalidArchive(format!(
-                        "invalid symlink target prefix: {raw_target}"
-                    ))
+/// Computes the canonical tree SHA-256 of an extracted regular-file directory on disk,
+/// matching [`compute_canonical_tree_sha256`]. Rejects symlinks, unexpected file types,
+/// unsafe paths, entry count overflows, and byte-size overflows.
+pub(super) fn compute_dir_canonical_tree_sha256(root: &Path) -> Result<String> {
+    let mut rows: Vec<(String, String)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        rows: &mut Vec<(String, String)>,
+        total_bytes: &mut u64,
+        buf: &mut [u8],
+    ) -> Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                return Err(StageError::InvalidArchive(format!(
+                    "unexpected symlink in staged directory: {}",
+                    path.display()
+                ))
+                .into());
+            }
+            if meta.file_type().is_dir() {
+                walk(root, &path, rows, total_bytes, buf)?;
+            } else if meta.file_type().is_file() {
+                if rows.len() >= MAX_ZIP_ENTRIES {
+                    return Err(StageError::InvalidArchive(
+                        "staged directory exceeds maximum file count".into(),
+                    )
                     .into());
                 }
+                let rel = path.strip_prefix(root).map_err(|_| {
+                    StageError::InvalidArchive("staged file escaped payload root".into())
+                })?;
+                let mut parts = Vec::new();
+                for comp in rel.components() {
+                    let Component::Normal(seg) = comp else {
+                        return Err(StageError::InvalidArchive(format!(
+                            "unexpected path component in staged directory: {}",
+                            rel.display()
+                        ))
+                        .into());
+                    };
+                    let seg_str = seg.to_str().ok_or_else(|| {
+                        StageError::InvalidArchive("non-UTF-8 staged filename".into())
+                    })?;
+                    parts.push(seg_str);
+                }
+                let rel_posix = normalize_manifest_rel_path(&parts.join("/"))?;
+                let mut file = File::open(&path)?;
+                let mut hasher = ShaContext::new(&SHA256);
+                let mut file_size = 0u64;
+                loop {
+                    let n = file.read(buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    file_size = file_size.saturating_add(n as u64);
+                    *total_bytes = total_bytes.saturating_add(n as u64);
+                    if *total_bytes > MAX_EXTRACTED_BYTES {
+                        return Err(StageError::InvalidArchive(
+                            "staged directory exceeds 512 MiB limit".into(),
+                        )
+                        .into());
+                    }
+                    hasher.update(&buf[..n]);
+                }
+                let file_sha = hex_encode(hasher.finish().as_ref());
+                rows.push((
+                    rel_posix.clone(),
+                    format!("F\t{rel_posix}\t{file_size}\t{file_sha}\n"),
+                ));
+            } else {
+                return Err(StageError::InvalidArchive(format!(
+                    "unexpected non-regular entry in staged directory: {}",
+                    path.display()
+                ))
+                .into());
             }
         }
-        Ok(PathBuf::from(raw_target))
+        Ok(())
     }
+
+    walk(root, root, &mut rows, &mut total_bytes, &mut buf)?;
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut ctx = ShaContext::new(&SHA256);
+    for (_, row) in rows {
+        ctx.update(row.as_bytes());
+    }
+    Ok(hex_encode(ctx.finish().as_ref()))
+}
+
+pub(super) fn fold_rel_path_key(path: &Path) -> String {
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        if let Component::Normal(seg) = comp {
+            parts.push(seg.to_string_lossy().to_lowercase());
+        }
+    }
+    parts.join("/")
 }
 
 pub(super) fn check_no_file_or_symlink_ancestors<'a>(
     paths: impl IntoIterator<Item = &'a PathBuf>,
-    symlink_paths: &HashMap<PathBuf, PathBuf>,
-    file_paths: &HashSet<PathBuf>,
+    symlink_paths: &HashMap<String, (PathBuf, PathBuf)>,
+    file_paths: &HashSet<String>,
 ) -> Result<()> {
     for path in paths {
         for anc in path.ancestors().skip(1) {
             if anc.as_os_str().is_empty() {
                 break;
             }
-            if symlink_paths.contains_key(anc) {
+            let anc_key = fold_rel_path_key(anc);
+            if symlink_paths.contains_key(&anc_key) {
                 return Err(StageError::InvalidArchive(format!(
                     "archive entry traverses symlinked ancestor: {}",
                     path.display()
                 ))
                 .into());
             }
-            if file_paths.contains(anc) {
+            if file_paths.contains(&anc_key) {
                 return Err(StageError::InvalidArchive(format!(
                     "archive entry traverses regular file ancestor: {}",
                     path.display()
@@ -904,11 +963,13 @@ pub(super) fn check_no_file_or_symlink_ancestors<'a>(
     Ok(())
 }
 
-pub(super) fn validate_symlink_chains(symlink_map: &HashMap<PathBuf, PathBuf>) -> Result<()> {
+pub(super) fn validate_symlink_chains(
+    symlink_map: &HashMap<String, (PathBuf, PathBuf)>,
+) -> Result<()> {
     fn resolve(
         base_dir: &Path,
         target: &Path,
-        symlink_map: &HashMap<PathBuf, PathBuf>,
+        symlink_map: &HashMap<String, (PathBuf, PathBuf)>,
         depth: usize,
     ) -> Result<PathBuf> {
         const MAX_SYMLINK_DEPTH: usize = 16;
@@ -923,7 +984,8 @@ pub(super) fn validate_symlink_chains(symlink_map: &HashMap<PathBuf, PathBuf>) -
             match comp {
                 Component::Normal(seg) => {
                     cur.push(seg);
-                    if let Some(next_target) = symlink_map.get(&cur) {
+                    let cur_key = fold_rel_path_key(&cur);
+                    if let Some((_, next_target)) = symlink_map.get(&cur_key) {
                         let parent = cur.parent().unwrap_or(Path::new(""));
                         cur = resolve(parent, next_target, symlink_map, depth + 1)?;
                     }
@@ -948,7 +1010,7 @@ pub(super) fn validate_symlink_chains(symlink_map: &HashMap<PathBuf, PathBuf>) -
         Ok(cur)
     }
 
-    for (entry_rel, target) in symlink_map {
+    for (entry_rel, target) in symlink_map.values() {
         let base_dir = entry_rel.parent().unwrap_or(Path::new(""));
         resolve(base_dir, target, symlink_map, 0)?;
     }

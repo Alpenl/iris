@@ -785,6 +785,9 @@ mod timing_tests {
 }
 
 #[cfg(test)]
+pub(in crate::player) static HLS_PROBE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod async_hls_probe_tests {
     use std::collections::BTreeMap;
     use std::io::Write;
@@ -797,12 +800,11 @@ mod async_hls_probe_tests {
     use iris_base::net::loopback_http::read_request;
     use iris_base::rt::{ThreadRole, budget, spawn_thread};
 
+    use super::HLS_PROBE_TEST_LOCK;
     use crate::library::Kind;
     use crate::media_uri::MediaUri;
     use crate::player::{RemoteMediaRequest, Session, SessionEvent};
     use crate::settings::Settings;
-
-    static HLS_PROBE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn silent_mp3() -> Vec<u8> {
         let mut frame = [0u8; 417];

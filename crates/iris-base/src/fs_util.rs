@@ -1,6 +1,6 @@
 //! Shared filesystem helpers: application data directory lookup and atomic file writes.
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -117,6 +117,63 @@ fn windows_sharing_violation(e: &io::Error) -> bool {
 /// transient sharing locks.
 pub fn atomic_write(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
     write_impl(path, bytes.as_ref(), false, || Ok(()))
+}
+
+/// Reads a regular file up to `max_bytes`, returning `Ok(None)` if absent.
+/// Fails closed with `InvalidData` on symlinks, directories, special files, or size overflow.
+pub fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+    let meta = match retry_sharing_violation(|| std::fs::symlink_metadata(path)) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "path is not a regular file",
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds maximum byte limit",
+        ));
+    }
+    let file = match retry_sharing_violation(|| std::fs::File::open(path)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let open_meta = file.metadata()?;
+    if !open_meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "opened target is not a regular file",
+        ));
+    }
+    let hint = usize::try_from(open_meta.len())
+        .unwrap_or(max_bytes)
+        .min(max_bytes);
+    let mut bytes = Vec::with_capacity(hint);
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds maximum byte limit",
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+/// Reads a regular UTF-8 text file up to `max_bytes`, returning `Ok(None)` if absent.
+/// Fails closed with `InvalidData` on symlinks, directories, size overflow, or invalid UTF-8.
+pub fn read_regular_utf8_bounded(path: &Path, max_bytes: usize) -> io::Result<Option<String>> {
+    let Some(bytes) = read_regular_file_bounded(path, max_bytes)? else {
+        return Ok(None);
+    };
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// Atomically writes sensitive `bytes` to `path` with owner-only `0600` permissions

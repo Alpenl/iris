@@ -895,3 +895,47 @@ fn refresh_from_disk_merges_sibling_window_updates_without_losing_local_edits() 
     assert_eq!(final_disk.resume(&media_a), 42.0);
     assert_eq!(final_disk.resume(&media_b), 17.5);
 }
+
+#[test]
+fn failed_clear_progress_never_arms_deferred_wipe_on_later_repair_or_unlock() {
+    let dir = TestDir::new("store-clear-progress-no-deferred-wipe");
+    let clip_a = MediaUri::parse("https://example.test/a.mp4");
+    let clip_b = MediaUri::parse("https://example.test/b.mp4");
+
+    // (a) Calling clear_progress while records_write_blocked must fail closed and NOT wipe
+    //     repaired progress when refresh_from_disk() runs later.
+    std::fs::write(dir.join("records.tsv"), "corrupt-line\n").unwrap();
+    let mut blocked = Store::load_from_dir(dir.path());
+    assert!(blocked.is_records_write_blocked());
+    assert_eq!(blocked.clear_progress(), 0);
+
+    std::fs::write(
+        dir.join("records.tsv"),
+        format!("{}\t0\t45.000\t200.000\n", hex_str(&clip_a.to_uri_string())),
+    )
+    .unwrap();
+    blocked.refresh_from_disk();
+    assert!(!blocked.is_records_write_blocked());
+    assert_eq!(blocked.resume(&clip_a), 45.0);
+    assert_eq!(Store::load_from_dir(dir.path()).resume(&clip_a), 45.0);
+
+    // (b) Calling clear_progress while records.lock is contended must fail closed, keep
+    //     prepare_progress_flush usable, and NOT wipe sibling-window progress saved afterward.
+    let mut win_a = Store::load_from_dir(dir.path());
+    let lock = fs_util::lock_file(&dir.join("records.lock")).unwrap();
+    assert_eq!(win_a.clear_progress(), 0);
+    assert_eq!(win_a.resume(&clip_a), 45.0);
+    drop(lock);
+
+    let mut win_b = Store::load_from_dir(dir.path());
+    assert!(win_b.remember(&clip_b, 30.0, 120.0, false));
+    win_b.save();
+
+    assert!(win_a.remember(&clip_a, 60.0, 200.0, false));
+    assert!(win_a.prepare_progress_flush().is_some());
+    win_a.save();
+
+    let after = Store::load_from_dir(dir.path());
+    assert_eq!(after.resume(&clip_a), 60.0);
+    assert_eq!(after.resume(&clip_b), 30.0);
+}

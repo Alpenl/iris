@@ -823,6 +823,7 @@ impl WindowsSwapFixture {
             },
             staging_dir: stage,
             payload_path: payload,
+            payload_sha256: "0".repeat(64),
             used_delta: false,
             deleted_rel_paths: Vec::new(),
         };
@@ -2028,7 +2029,8 @@ fn macos_delta_cache_revalidates_the_signed_resources() {
     };
     let marker = serde_json::json!({
         "version": info.version, "kind": TargetAssetKind::MacAppZip, "used_delta": true,
-        "sha256": delta.target_tree_sha256, "payload_rel": "extracted/Iris.app"
+        "sha256": delta.target_tree_sha256, "payload_sha256": delta.target_tree_sha256,
+        "payload_rel": "extracted/Iris.app"
     });
     std::fs::write(
         stage.join("ready.json"),
@@ -2530,10 +2532,11 @@ fn windows_dir_delta_cache_hit_rewrites_corrupt_delete_list_and_rebuilds_when_mi
     std::fs::create_dir_all(&payload_dir).unwrap();
     std::fs::write(payload_dir.join("iris.exe"), b"MZ-test").unwrap();
 
-    let tree_sha = "a".repeat(64);
+    let tree_sha = super::delta::compute_dir_canonical_tree_sha256(&payload_dir).unwrap();
     let ready_json = serde_json::json!({
         "version": "0.0.18",
         "sha256": tree_sha,
+        "payload_sha256": tree_sha,
         "kind": "windows_dir_delta",
         "payload_rel": "extracted/Iris",
         "used_delta": true,
@@ -2607,5 +2610,124 @@ fn windows_dir_delta_cache_hit_rewrites_corrupt_delete_list_and_rebuilds_when_mi
             &mut |_, _| {},
         )
         .is_err()
+    );
+}
+
+#[test]
+fn preflight_rejects_case_colliding_entries_and_case_insensitive_symlink_chains() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let dir = TestDir::new("case-collision-and-chain");
+
+    // 1. Mixed-case symlink chain escape: L1 -> ../.., L2 -> l1/../victim.txt.
+    let chain_zip = dir.join("case-chain.zip");
+    {
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&chain_zip).unwrap());
+        w.add_symlink("Iris.app/a/L1", "../..", SimpleFileOptions::default())
+            .unwrap();
+        w.add_symlink(
+            "Iris.app/a/L2",
+            "l1/../victim.txt",
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
+        w.finish().unwrap();
+    }
+    assert!(preflight_zip_entries(&chain_zip, true).is_err());
+    assert!(extract_zip_pure_rust(&chain_zip, &dir.join("out-chain")).is_err());
+
+    // 2. Case-colliding file entries (Iris/iris.exe + Iris/IRIS.EXE).
+    let collide_zip = dir.join("case-collide.zip");
+    {
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&collide_zip).unwrap());
+        w.start_file("Iris/iris.exe", SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(b"MZ1").unwrap();
+        w.start_file("Iris/IRIS.EXE", SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(b"MZ2").unwrap();
+        w.finish().unwrap();
+    }
+    assert!(preflight_zip_entries(&collide_zip, false).is_err());
+    assert!(extract_zip_pure_rust(&collide_zip, &dir.join("out-collide")).is_err());
+
+    // 3. Case-colliding symlink ancestor (Iris.app/a/L1 symlink + Iris.app/a/l1/payload).
+    let anc_zip = dir.join("case-anc.zip");
+    {
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&anc_zip).unwrap());
+        w.add_symlink("Iris.app/a/L1", "..", SimpleFileOptions::default())
+            .unwrap();
+        w.start_file("Iris.app/a/l1/payload.txt", SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(b"hi").unwrap();
+        w.finish().unwrap();
+    }
+    assert!(preflight_zip_entries(&anc_zip, true).is_err());
+}
+
+#[test]
+fn zip_path_validation_rejects_trailing_dot_space_and_colon_uninstaller_bypass() {
+    for bad in [
+        "unins000.exe.",
+        "unins000.exe ",
+        "unins000.exe::$DATA",
+        "Iris/unins000.exe.",
+        "Iris/sub /file.dll",
+        "Iris/sub./file.dll",
+        "C:iris.exe",
+    ] {
+        assert!(
+            super::validate_relative_zip_path(bad).is_err(),
+            "expected unsafe ZIP path to fail: {bad:?}"
+        );
+        assert!(
+            super::delta::sanitize_delete_rel_path(bad).is_none(),
+            "expected unsafe delete path to fail: {bad:?}"
+        );
+    }
+    // Leading dotfiles and normal relative paths remain valid.
+    assert!(super::validate_relative_zip_path("Iris.app/Contents/.hidden").is_ok());
+    assert!(super::delta::sanitize_delete_rel_path("sub/old.dll").is_some());
+    assert!(super::delta::sanitize_delete_rel_path("unins000.exe").is_none());
+}
+
+#[test]
+fn macos_zip_staging_uses_pure_rust_extractor_and_ignores_lfh_path_divergence() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let dir = TestDir::new("lfh-cd-split");
+    let zip_path = dir.join("lfh-split.zip");
+    let cd_name = "Iris.app/aaaa.txt";
+    {
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        w.start_file(cd_name, SimpleFileOptions::default()).unwrap();
+        w.write_all(b"payload").unwrap();
+        w.finish().unwrap();
+    }
+    // Mutate ONLY the Local File Header filename (offset 30) to a traversal path of identical length,
+    // leaving the Central Directory filename intact — ditto extracts the LFH traversal, whereas
+    // pure-Rust extraction extracts strictly to the validated CD path.
+    let mut raw = std::fs::read(&zip_path).unwrap();
+    assert_eq!(&raw[0..4], b"PK\x03\x04");
+    let lfh_name_len = u16::from_le_bytes([raw[26], raw[27]]) as usize;
+    assert_eq!(lfh_name_len, cd_name.len());
+    assert_eq!(&raw[30..30 + lfh_name_len], cd_name.as_bytes());
+    let evil_lfh = b"../pwned_lfh.txt!";
+    assert_eq!(evil_lfh.len(), lfh_name_len);
+    raw[30..30 + lfh_name_len].copy_from_slice(evil_lfh);
+    std::fs::write(&zip_path, &raw).unwrap();
+
+    let extract_dir = dir.join("extract");
+    std::fs::create_dir_all(&extract_dir).unwrap();
+    extract_zip_pure_rust(&zip_path, &extract_dir).unwrap();
+    assert!(
+        !dir.join("pwned_lfh.txt!").exists(),
+        "LFH-renamed traversal path must never be written"
+    );
+    assert_eq!(
+        std::fs::read(extract_dir.join(cd_name)).unwrap(),
+        b"payload"
     );
 }
