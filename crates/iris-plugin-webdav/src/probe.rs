@@ -282,8 +282,7 @@ impl ProbeJob {
                         .conn
                         .root_segments()
                         .map_err(|_| ErrorCode::InvalidArgument)?;
-                    let listing = protocol::parse_propfind_xml(xml, &self.url, &root, "/")
-                        .map_err(|_| ErrorCode::InvalidArgument)?;
+                    let listing = protocol::parse_propfind_xml(xml, &self.url, &root, "/")?;
                     self.body = Vec::new();
                     let item_count = listing.subfolders.len() + listing.entries.len();
                     return Ok(Progress::Ready { item_count });

@@ -1252,6 +1252,41 @@ fn render_detail_header(
     } else {
         None
     };
+    let trigger_controls = f
+        .info
+        .installed
+        .as_ref()
+        .filter(|_| f.info.allows_media_trigger())
+        .map(|installed| {
+            let selected = m.plugins().window().media_trigger(f.info);
+            let mut row = hstack(6.)
+                .flex_wrap()
+                .child(section_label(s_ws::media_trigger_label(loc), t));
+            for (idx, (kind, label)) in s_ws::media_trigger_choices(loc).into_iter().enumerate() {
+                let pid = f.info.id.clone();
+                let installation = installed.installation_id.clone();
+                let digest = installed.digest;
+                row = row.child(
+                    chip_button(("media-trigger", idx), label, selected == kind, t).on_click(
+                        model_listener(model, move |this, _, _, cx| {
+                            if let Err(code) = this.plugins().window().set_media_trigger(
+                                &pid,
+                                &installation,
+                                digest,
+                                kind,
+                            ) {
+                                this.show_error_toast(
+                                    iris_app::error_code_label(this.ui_locale(), code).to_owned(),
+                                    cx,
+                                );
+                            }
+                            this.notify_ui(cx);
+                        }),
+                    ),
+                );
+            }
+            row
+        });
     let has_actions_row = start_btn.is_some()
         || workbench_btn.is_some()
         || settings_btn.is_some()
@@ -1363,6 +1398,7 @@ fn render_detail_header(
                     .child(desc.to_owned()),
             )
         })
+        .when_some(trigger_controls, |d, row| d.child(row))
         .when(has_actions_row, |d| {
             d.child(
                 hstack(6.)

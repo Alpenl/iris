@@ -1272,3 +1272,22 @@ pub(in crate::ui) fn audit_plugin_pill_label(loc: UiLocale, name: &str, enabled:
         }
     }
 }
+
+pub(in crate::ui) const fn media_trigger_label(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "本窗口打开以下媒体时自动唤醒",
+        "Wake on media open in this window",
+    )
+}
+
+pub(in crate::ui) const fn media_trigger_choices(
+    loc: UiLocale,
+) -> [(Option<iris_api::MediaKind>, &'static str); 4] {
+    use iris_api::MediaKind;
+    [
+        (None, loc.pick("关闭", "Off")),
+        (Some(MediaKind::Video), loc.pick("视频", "Video")),
+        (Some(MediaKind::Audio), loc.pick("音频", "Audio")),
+        (Some(MediaKind::Photo), loc.pick("照片", "Photo")),
+    ]
+}

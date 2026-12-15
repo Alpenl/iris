@@ -117,6 +117,57 @@ impl Client {
         })
     }
 
+    pub(crate) fn media_trigger(&self, info: &super::PluginInfo) -> Option<iris_api::MediaKind> {
+        if !info.allows_media_trigger() {
+            return None;
+        }
+        let installed = info.installed.as_ref()?;
+        self.live()
+            .ok()?
+            .1
+            .lock()
+            .media_triggers
+            .get(&info.id)
+            .filter(|grant| grant.matches(installed))
+            .map(|grant| grant.kind)
+    }
+
+    pub(crate) fn set_media_trigger(
+        &self,
+        plugin: &str,
+        installation: &str,
+        digest: [u8; 32],
+        kind: Option<iris_api::MediaKind>,
+    ) -> Result<(), ErrorCode> {
+        let (_, inbox) = self.live()?;
+        let mut state = inbox.lock();
+        let catalog = self.catalog();
+        let info = catalog
+            .plugins
+            .iter()
+            .find(|p| p.id == plugin)
+            .ok_or(ErrorCode::StaleHandle)?;
+        if state.closed {
+            return Err(ErrorCode::Cancelled);
+        }
+        if let Some(kind) = kind {
+            let grant = super::MediaTrigger {
+                installation: installation.to_owned(),
+                digest,
+                kind,
+            };
+            if !info.allows_media_trigger()
+                || !info.installed.as_ref().is_some_and(|i| grant.matches(i))
+            {
+                return Err(ErrorCode::Denied);
+            }
+            state.media_triggers.insert(plugin.to_owned(), grant);
+        } else {
+            state.media_triggers.remove(plugin);
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_retained_session_owners(&self, owners: BTreeSet<String>) {
         let ClientState::Connected { hub, inbox } = &self.state else {
             return;

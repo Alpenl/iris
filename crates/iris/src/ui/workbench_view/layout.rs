@@ -20,6 +20,7 @@ use iris_app::{ButtonReleaseOutcome, CatalogPaginationError};
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 
+use super::super::kit::form::chip_button;
 use super::super::kit::{
     ellipsis_text, hstack,
     modal::{ModalCallback, ModalShellSpec, modal_shell},
@@ -786,7 +787,6 @@ fn collect_media_source_items(shell: &WindowShell) -> Vec<ItemBindContext> {
                 entry_key: None,
                 thumbnail_uri: None,
                 is_folder: true,
-                entry_actions: Vec::new(),
             });
         }
     }
@@ -803,7 +803,6 @@ fn collect_media_source_items(shell: &WindowShell) -> Vec<ItemBindContext> {
                     entry_key: None,
                     thumbnail_uri: None,
                     is_folder: true,
-                    entry_actions: Vec::new(),
                 });
             }
         }
@@ -858,7 +857,6 @@ fn render_list(
                             entry_key: Some(ve.key.clone()),
                             thumbnail_uri: thumb,
                             is_folder: ve.entry.kind == SourceEntryKind::Folder,
-                            entry_actions: ve.entry.actions.clone(),
                         }
                     })
                     .collect();
@@ -1043,7 +1041,6 @@ fn render_grid(
                         entry_key: Some(ve.key.clone()),
                         thumbnail_uri: thumb,
                         is_folder: ve.entry.kind == SourceEntryKind::Folder,
-                        entry_actions: ve.entry.actions.clone(),
                     }
                 })
                 .collect();
@@ -1357,6 +1354,7 @@ fn render_flow_button(
             .unwrap_or_default();
         let ic = icon.and_then(|ic| resolve_button_icon_uri(shell, rctx, ic, action));
         let is_disabled = match action {
+            ViewAction::EntryActions => shell.entry_menu(item).is_none(),
             ViewAction::TranslateTrack => {
                 shell.app.subtitle_translators().is_empty()
                     || shell.app.readable_subtitle_tracks().is_empty()
@@ -1941,21 +1939,56 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
         ));
     }
 
+    if let Some(menu) = m.workbench_ui.entry_menu.as_ref() {
+        let mut body = vstack(8.).w_full().child(
+            div()
+                .text_color(t.text_dim)
+                .child(format!("{} · {}", menu.name, menu.plugin_id)),
+        );
+        for (i, action) in menu.choices.iter().enumerate() {
+            let choice = action.clone();
+            body = body.child(
+                chip_button(
+                    ("entry-choice", i),
+                    action.label.clone(),
+                    menu.selected == Some(i),
+                    t,
+                )
+                .on_click(model_listener(model, move |this, _, _, cx| {
+                    if let Some(menu) = this.workbench_ui.entry_menu.as_mut()
+                        && menu.choices.get(i) == Some(&choice)
+                    {
+                        menu.selected = Some(i);
+                        this.notify_ui(cx);
+                    }
+                })),
+            );
+        }
+        modals.push(modal_shell(
+            model,
+            ModalShellSpec::dialog(
+                "host-entry-menu",
+                loc.pick("选择条目操作", "Choose an entry action"),
+                modal_w,
+                modal_max_h,
+                loc.pick("取消", "Cancel"),
+                loc.pick("执行所选操作", "Run selected action"),
+                body.into_any_element(),
+                Rc::new(|this: &mut WindowShell, window, cx| this.close_entry_menu(window, cx)),
+                Rc::new(|this, window, cx| this.confirm_entry_menu(window, cx)),
+            )
+            .with_submit_busy(menu.selected.is_none()),
+            t,
+            cx,
+        ));
+    }
+
     if let Some(sub) = m.pending_subtitle_transfer.as_ref() {
-        let mode_label = match sub.mode {
-            SubtitleTransferMode::HostMediated => loc.pick(
-                "宿主中介单次 HTTPS 传输（字幕明文不进入插件 Wasm）",
-                "Host-Mediated Single-Use HTTPS Transfer (plaintext never enters plugin Wasm)",
-            ),
-            SubtitleTransferMode::LocalOnly => loc.pick(
-                "纯本地沙箱翻译（无网络传输）",
-                "Local-Only Sandboxed Translation (zero network transfer)",
-            ),
-        };
-        let mut info_card = surface_card(8., t)
+        let mut body = vstack(10.)
+            .w_full()
             .min_w(px(0.))
             .child(meta_line(
-                loc.pick("待翻译字幕轨道", "Subtitle Track"),
+                loc.pick("完整字幕轨道", "Full subtitle track"),
                 format!(
                     "{} (#{}, rev {})",
                     sub.track_label, sub.track.id, sub.track_revision
@@ -1964,69 +1997,138 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
                 t,
                 &mono_font,
             ))
-            .child(meta_line(
-                loc.pick("翻译提供者", "Translator Provider"),
-                format!("{} ({})", sub.provider_name, sub.provider_plugin_id),
-                false,
-                t,
-                &mono_font,
-            ))
-            .child(meta_line(
-                loc.pick("传输模式", "Transfer Mode"),
-                mode_label.to_owned(),
-                false,
-                t,
-                &mono_font,
-            ));
-        info_card = info_card.child(meta_line(
-            loc.pick("目标语言与上限", "Target language and limit"),
-            format!("{} · {} bytes", sub.target_lang, sub.max_bytes),
-            false,
-            t,
-            &mono_font,
-        ));
-        if let Some(dest) = sub.destination.as_deref() {
-            info_card = info_card.child(meta_line(
+            .child(section_label(
                 loc.pick(
-                    "固定发送目标（单次生效）",
-                    "Pinned Destination (Single-Use)",
+                    "选择翻译提供者和目的地",
+                    "Choose a translator and destination",
                 ),
-                dest.to_owned(),
-                true,
                 t,
-                &mono_font,
             ));
-        }
-
-        let mut body = vstack(10.)
-            .w_full()
-            .min_w(px(0.))
-            .child(info_card)
-            .child(
-                surface_card(6., t)
+        for (i, route) in sub.routes.iter().enumerate() {
+            let selected = sub.selected == Some(i);
+            let expected = route.clone();
+            let destination = route
+                .destination
+                .clone()
+                .unwrap_or_else(|| loc.pick("仅本地", "Local only").to_owned());
+            let label = format!("{} ({})", route.name, route.plugin_id);
+            body = body.child(
+                surface_card(5., t)
                     .min_w(px(0.))
-                    .border_color(t.accent)
-                    .child(section_label(
-                        loc.pick("单次授权说明", "Single-Use Grant Disclosure"),
-                        t,
+                    .child(chip_button(("translator", i), label, selected, t).on_click(
+                        model_listener(model, move |this, _, _, cx| {
+                            if let Some(prompt) = this.pending_subtitle_transfer.as_mut()
+                                && prompt.routes.get(i) == Some(&expected)
+                            {
+                                prompt.selected = Some(i);
+                                this.notify_ui(cx);
+                            }
+                        }),
                     ))
                     .child(
                         div()
                             .text_size(t.text_sm)
                             .text_color(t.text)
-                            .child(loc.pick(
-                                "本次授权仅发送所选字幕轨道文本一次，不包含媒体文件、本地路径或账户凭据；切换媒体、更新轨道或关闭工作台后自动失效。",
-                                "This single-use grant transmits only the selected subtitle track text once — never media files, local paths, or credentials. Automatically revoked on media change, track update, or workbench exit.",
-                            )),
+                            .child(destination),
                     ),
             );
-        if let Some(note) = sub.disclosure.as_deref().filter(|s| !s.trim().is_empty()) {
-            body = body.child(
-                div()
-                    .text_size(t.text_xs)
-                    .text_color(t.text_dim)
-                    .child(note.to_owned()),
+        }
+        let mut languages = hstack(5.).flex_wrap().w_full();
+        for (code, label) in [
+            ("zh-Hans", "简体中文"),
+            ("zh-Hant", "繁體中文"),
+            ("en", "English"),
+            ("ja", "日本語"),
+            ("ko", "한국어"),
+            ("fr", "Français"),
+            ("de", "Deutsch"),
+            ("es", "Español"),
+            ("pt", "Português"),
+            ("it", "Italiano"),
+            ("ru", "Русский"),
+            ("ar", "العربية"),
+            ("hi", "हिन्दी"),
+            ("id", "Bahasa Indonesia"),
+            ("vi", "Tiếng Việt"),
+        ] {
+            languages = languages.child(
+                chip_button(
+                    SharedString::from(format!("translate-{code}")),
+                    label,
+                    sub.target_lang == Some(code),
+                    t,
+                )
+                .on_click(model_listener(model, move |this, _, _, cx| {
+                    if let Some(prompt) = this.pending_subtitle_transfer.as_mut() {
+                        prompt.target_lang = Some(code);
+                        this.notify_ui(cx);
+                    }
+                })),
             );
+        }
+        body = body
+            .child(section_label(
+                loc.pick("选择目标语言", "Choose a target language"),
+                t,
+            ))
+            .child(languages);
+        if let Some(route) = sub.route() {
+            let explanation = match route.mode {
+                SubtitleTransferMode::LocalOnly => loc.pick(
+                    "字幕仅交给所选本地插件翻译，不联网。",
+                    "Only the selected local translator receives the text. No network transfer.",
+                ),
+                SubtitleTransferMode::HostMediated => loc.pick(
+                    "Iris 仅向以下 HTTPS 地址提交一次字幕文本。",
+                    "Iris sends the subtitle text once to this HTTPS address.",
+                ),
+            };
+            let mut summary = surface_card(7., t)
+                .min_w(px(0.))
+                .border_color(t.accent)
+                .child(
+                    div()
+                        .text_size(t.text_sm)
+                        .text_color(t.text)
+                        .child(explanation),
+                );
+            if let Some(endpoint) = &route.destination {
+                summary = summary.child(
+                    div()
+                        .text_size(t.text_sm)
+                        .text_color(t.text)
+                        .child(endpoint.clone()),
+                );
+            }
+            summary = summary
+                .child(meta_line(
+                    loc.pick("接收方与目标语言", "Recipient and language"),
+                    format!("{} · {}", route.plugin_id, sub.target_lang.unwrap_or("—")),
+                    false,
+                    t,
+                    &mono_font,
+                ))
+                .child(meta_line(
+                    loc.pick("大小上限和有效期", "Size limit and lifetime"),
+                    format!(
+                        "{} bytes · {} s",
+                        route.max_bytes,
+                        iris_plugin_host::SUBTITLE_GRANT_TTL.as_secs()
+                    ),
+                    false,
+                    t,
+                    &mono_font,
+                ));
+            if let Some(note) = &route.disclosure {
+                summary = summary.child(meta_line(
+                    loc.pick("插件声明", "Plugin disclosure"),
+                    note.clone(),
+                    false,
+                    t,
+                    &mono_font,
+                ));
+            }
+            body = body.child(summary);
         }
 
         let cancel: ModalCallback<WindowShell> =
@@ -2044,11 +2146,12 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
                 modal_w,
                 modal_max_h,
                 loc.pick("取消", "Cancel"),
-                loc.pick("确认单次发送并翻译", "Approve Single-Use Transfer"),
+                loc.pick("授权本次翻译", "Approve this translation"),
                 body.into_any_element(),
                 cancel,
                 confirm,
-            ),
+            )
+            .with_submit_busy(!sub.can_submit()),
             t,
             cx,
         ));

@@ -64,7 +64,8 @@ pub use package::{
 };
 pub use product::{PluginHost, plugins_dir};
 pub use subtitle_transfer::{
-    BeginSubtitleTranslationParams, SUBTITLE_TRANSFER_MAX_BYTES, SubtitleTransferGrant,
+    BeginSubtitleTranslationParams, SUBTITLE_GRANT_TTL, SUBTITLE_TRANSFER_MAX_BYTES,
+    SubtitleTransferGrant,
 };
 
 /// Maximum number of concurrent host windows attached to a shared [`PluginHost`],

@@ -801,6 +801,19 @@ impl WindowShell {
                 let consumed = !self.plugins().modal().focus_pending();
                 eprintln!("[iris/control] refresh-plugin-modal {consumed}");
             }
+            "workbench-dial" => {
+                let wb = self.app.active_custom_workbench();
+                let preview = wb
+                    .and_then(|wb| wb.dial.dragging())
+                    .map_or(-1.0, |d| d.preview_ratio);
+                let [x, y, r, start, sweep] = wb
+                    .and_then(|_| self.workbench_ui.arc_geometry.get())
+                    .unwrap_or_default();
+                eprintln!(
+                    "[iris/control] workbench-dial {} {preview} {x} {y} {r} {start} {sweep}",
+                    self.workbench_ui.seek_dispatches
+                );
+            }
             "workbench" => {
                 // Route through the real modal and action checks. The harness must
                 // approve a new installation using a separate interactive key event.

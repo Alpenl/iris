@@ -152,6 +152,21 @@ pub struct PluginInfo {
     pub source_summaries: BTreeMap<String, Vec<SourceEntrySummary>>,
 }
 impl PluginInfo {
+    /// Only explicit window-level opt-in may wake an approved automation on media open.
+    pub fn allows_media_trigger(&self) -> bool {
+        self.enabled
+            && !self.runtime_auto_paused
+            && matches!(
+                self.status,
+                PluginStatus::Dormant | PluginStatus::Loading | PluginStatus::Ready
+            )
+            && self.has_capability(Capability::ControlPlayback)
+            && self.has_capability(Capability::ReadState)
+            && self.manifest.as_ref().is_some_and(|m| {
+                m.entry.is_some() && m.auto_rules.iter().any(|rule| rule.default_enabled)
+            })
+    }
+
     /// Returns whether the installed or live binding for this plugin currently holds `capability`.
     pub fn has_capability(&self, capability: Capability) -> bool {
         self.binding
@@ -302,7 +317,24 @@ pub(super) struct InboxSnapshot {
     pub access: BTreeMap<String, super::runtime::WindowAccess>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct MediaTrigger {
+    installation: String,
+    digest: [u8; 32],
+    kind: iris_api::MediaKind,
+}
+
+impl MediaTrigger {
+    fn matches(&self, installed: &Installed) -> bool {
+        self.installation == installed.installation_id
+            && self.digest == installed.digest
+            && installed.grants.contains(&Capability::ControlPlayback)
+            && installed.grants.contains(&Capability::ReadState)
+    }
+}
+
 pub(super) struct InboxState {
+    media_triggers: BTreeMap<String, MediaTrigger>,
     pub generation: Generation,
     pub ready: BTreeSet<String>,
     pub retained_session_owners: BTreeSet<String>,
@@ -636,6 +668,7 @@ impl Hub {
         let inbox = Arc::new(Inbox {
             id,
             state: Mutex::new(InboxState {
+                media_triggers: BTreeMap::new(),
                 generation,
                 ready: BTreeSet::new(),
                 retained_session_owners: BTreeSet::new(),

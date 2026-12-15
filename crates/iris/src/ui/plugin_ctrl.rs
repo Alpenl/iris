@@ -96,6 +96,7 @@ impl WindowShell {
 
     pub(in crate::ui) fn has_trusted_workbench_modal(&self) -> bool {
         self.pending_workbench_consent.is_some()
+            || self.workbench_ui.entry_menu.is_some()
             || self.pending_subtitle_transfer.is_some()
             || self.pending_preset_stream_guard.is_some()
             || self.pending_automation_conflict.is_some()
@@ -939,7 +940,7 @@ impl WindowShell {
         if self
             .pending_subtitle_transfer
             .as_ref()
-            .is_some_and(|p| p.provider_plugin_id == plugin_id)
+            .is_some_and(|p| p.involves(plugin_id))
         {
             self.pending_subtitle_transfer = None;
         }

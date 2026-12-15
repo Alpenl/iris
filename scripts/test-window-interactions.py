@@ -875,12 +875,70 @@ def perf_cycles(session, movie, count, sample_rss, row):
         row["values"]["window." + metric] = [step[field] for step in row["cycles"]]
 
 
+def check_workbench_dial(session, package):
+    """Exercise the installed declarative arc through GPUI, with a paused real mpv session."""
+    plugin = "example.amber-dial"
+    session.install_dev_plugin(package.resolve(), expected_plugin_id=plugin)
+
+    def dial():
+        return tuple(map(float, reply(session, "workbench-dial").split()))
+
+    def position():
+        return float(session.get_prop("time-pos"))
+
+    def mouse(command, ratio, radius=1):
+        angle = math.radians(start + sweep * ratio)
+        x, y = cx + radius*r*math.cos(angle), cy + radius*r*math.sin(angle)
+        check(reply(session, f"{command} {x:.3f} {y:.3f}") != "failed", f"{command} failed")
+
+    reply(session, f"workbench open {plugin}")
+    wait(lambda: reply(session, "workbench"), lambda s: s == "- true 1", "workbench consent")
+    key(session, "enter")
+    # Applying the workbench window size is asynchronous. Wait for the new
+    # geometry before interpreting pointer coordinates from the render probe.
+    wait(lambda: session.query_ui_json()["window"], lambda w: abs(w["w"]-680) <= 2,
+         "workbench width")
+    seeks, _, cx, cy, r, start, sweep = wait(dial, lambda d: d[4] > 0, "visible dial")
+    before = position()
+    mouse("click", 0.5, 0.60)
+    check(dial()[:2] == (seeks, -1), "miss outside ring started a seek")
+    mouse("drag-start", 0.20)
+    wait(dial, lambda d: abs(d[1] - 0.20) < 0.01, "arc press")
+    mouse("drag-move", 0.50)
+    wait(dial, lambda d: abs(d[1] - 0.50) < 0.01, "arc preview")
+    check(dial()[0] == seeks and abs(position()-before) < 0.3, "preview changed playback")
+    # A release can differ from the last pointer move. The release position wins.
+    mouse("drag-end", 0.75)
+    wait(dial, lambda d: d[:2] == (seeks+1, -1), "one commit")
+    landed = wait(position, lambda p: abs(p - DURATION*0.75) < 0.4, "actual mpv landing")
+    for cancel in ("escape", "resize", "exit"):
+        _, _, cx, cy, r, start, sweep = dial()
+        mouse("drag-start", 0.5)
+        wait(dial, lambda d: d[1] >= 0, "second press")
+        mouse("drag-move", 0.25)
+        wait(dial, lambda d: abs(d[1] - 0.25) < 0.01, "second preview")
+        if cancel == "escape":
+            key(session, "escape")
+        elif cancel == "resize":
+            session.resize(800, 500)
+        else:
+            reply(session, "workbench exit")
+        wait(dial, lambda d: d[1] < 0, cancel)
+        mouse("drag-end", 0.4)
+        check(dial()[:2] == (seeks+1, -1), f"late release after {cancel} committed")
+        check(abs(position()-landed) < 0.4 and session.get_prop("pause") == "yes",
+              f"playback changed after {cancel}")
+    return {"dispatches": int(dial()[0]-seeks), "time_pos": landed, "duration": DURATION,
+            "cancelled": ["escape", "resize", "exit"]}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, required=True)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--sweep", type=int, default=0, help="Only run N oversubscribed timeline passes")
     mode.add_argument("--covers", type=int, default=0, help="Only run N full directory passes")
+    mode.add_argument("--workbench-dial", type=Path, metavar="PACKAGE", help="Test the Amber Dial .irisplugin with real playback")
     mode.add_argument("--inline-focus", action="store_true", help="Only test inline WebDAV field focus")
     mode.add_argument("--close-first", action="store_true", help="On macOS, close the older window first")
     parser.add_argument("--output-report", type=Path)
@@ -917,11 +975,13 @@ def main():
         if args.covers:
             for i in range(1, COVERS):
                 os.link(movie, folder / f"clip-{i:03}.mp4")
-        if not (args.sweep or args.covers):
+        if not (args.sweep or args.covers or args.workbench_dial):
             pending_fit = check_frameless_during_load(session, movie)
         session.open_and_wait(movie)
         check(session.pause_playback(), "pause failed")
         wait(lambda: session.get_prop("pause"), lambda value: value == "yes", "initial pause")
+        if args.workbench_dial:
+            return write_report(check_workbench_dial(session, args.workbench_dial), args.output_report)
         show_test_window(session)
         session.resize(1200, 660)
         if args.sweep:

@@ -24,6 +24,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, Rgba,
     ScrollHandle, SharedString, Styled, Window, div, px,
@@ -61,16 +62,36 @@ pub(in crate::ui) struct SubtitleTransferPromptState {
     pub(in crate::ui) track_revision: u64,
     pub(in crate::ui) generation: iris_api::v2::Generation,
     pub(in crate::ui) source_lang: Option<String>,
-    pub(in crate::ui) target_lang: String,
-    provider_installation_id: String,
-    provider_digest: [u8; 32],
-    max_bytes: usize,
-    pub(in crate::ui) provider_plugin_id: String,
-    pub(in crate::ui) provider_name: String,
-    pub(in crate::ui) mode: SubtitleTransferMode,
-    pub(in crate::ui) destination: Option<String>,
-    pub(in crate::ui) disclosure: Option<String>,
+    target_lang: Option<&'static str>,
+    routes: Vec<TranslationRoute>,
+    selected: Option<usize>,
     pub(in crate::ui) workbench_instance_id: Option<Id>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TranslationRoute {
+    plugin_id: String,
+    name: String,
+    installation_id: String,
+    digest: [u8; 32],
+    max_bytes: usize,
+    mode: SubtitleTransferMode,
+    destination: Option<String>,
+    disclosure: Option<String>,
+}
+
+impl SubtitleTransferPromptState {
+    fn route(&self) -> Option<&TranslationRoute> {
+        self.routes.get(self.selected?)
+    }
+
+    pub(in crate::ui) fn involves(&self, plugin: &str) -> bool {
+        self.routes.iter().any(|route| route.plugin_id == plugin)
+    }
+
+    fn can_submit(&self) -> bool {
+        self.route().is_some() && self.target_lang.is_some()
+    }
 }
 
 /// Active linear (`RangeShape::Bar`) pointer drag state mirroring `WorkbenchDialState` invariants:
@@ -87,7 +108,12 @@ pub(super) struct LinearRangeDragState {
 /// polluting `iris_app::AppModel` with GPUI handles or per-frame paint caches.
 #[derive(Default)]
 pub(in crate::ui) struct WorkbenchUiState {
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(in crate::ui) seek_dispatches: u64,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(in crate::ui) arc_geometry: std::rc::Rc<Cell<Option<[f32; 5]>>>,
     pub(in crate::ui) startup_settled_notified: bool,
+    pub(in crate::ui) entry_menu: Option<EntryMenu>,
     pub(in crate::ui) last_pre_enter_normal_size: Option<(u32, u32)>,
     pub(super) list_scroll: ScrollHandle,
     pub(super) grid_scroll: ScrollHandle,
@@ -130,6 +156,7 @@ impl WorkbenchUiState {
     }
 
     pub(in crate::ui) fn reset_on_exit(&mut self) {
+        self.entry_menu = None;
         self.last_pre_enter_normal_size = None;
         self.last_region_sync = None;
         self.bar_drag = None;
@@ -148,7 +175,29 @@ pub(super) struct ItemBindContext {
     pub(super) entry_key: Option<CatalogEntryKey>,
     pub(super) thumbnail_uri: Option<MediaUri>,
     pub(super) is_folder: bool,
-    pub(super) entry_actions: Vec<iris_api::v2::source::EntryActionSpec>,
+}
+
+/// Bind the visible choices to the catalog row the user actually opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::ui) struct EntryMenu {
+    workbench_id: Id,
+    visit_id: u64,
+    plugin_id: String,
+    digest: [u8; 32],
+    key: CatalogEntryKey,
+    folder_id: Option<String>,
+    name: String,
+    choices: Vec<iris_api::v2::source::EntryActionSpec>,
+    selected: Option<usize>,
+}
+
+impl EntryMenu {
+    fn confirmed_action(&self, current: Option<Self>) -> Option<&str> {
+        let mut current = current?;
+        current.selected = self.selected;
+        (current == *self).then_some(())?;
+        Some(&self.choices.get(self.selected?)?.id)
+    }
 }
 
 /// Shared render context threaded through recursive declarative view rendering.
@@ -508,6 +557,8 @@ pub(in crate::ui) fn render_custom_workbench(
         let Some(wb) = m.app.active_custom_workbench() else {
             return div().flex_1().size_full().into_any_element();
         };
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        m.workbench_ui.arc_geometry.set(None);
         let has_vp =
             wb.bundle.main_view.as_ref().is_some_and(|doc| {
                 active_subtree_has_viewport(&doc.root, wb.pages.current_page_id())
@@ -599,6 +650,16 @@ pub(in crate::ui) fn render_custom_workbench(
 
     div()
         .id("custom-workbench-root")
+        // The normal viewport owns the surface focus handle. Keep it on the
+        // root dispatch path when a workbench omits or hides that viewport.
+        .when(!has_visible_viewport, |root| {
+            root.child(
+                div()
+                    .absolute()
+                    .size(px(0.))
+                    .track_focus(&model.read(cx).focus),
+            )
+        })
         .flex_1()
         .min_w(px(0.))
         .min_h(px(0.))
@@ -692,6 +753,10 @@ impl WindowShell {
 
     /// Commits a single verified `seek_absolute` from dial drag release, bar release, or discrete step.
     pub(super) fn commit_workbench_seek(&mut self, seconds: f64, cx: &mut Context<Self>) {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        {
+            self.workbench_ui.seek_dispatches += 1;
+        }
         let out = self.app.seek_absolute(seconds);
         if out.error.is_some()
             && let Some(wb) = self.app.active_custom_workbench_mut()
@@ -755,6 +820,7 @@ impl WindowShell {
         &mut self,
         expected_workbench_id: Id,
         node_id: &str,
+        release_point: Option<[f32; 2]>,
         cx: &mut Context<Self>,
     ) {
         let (duration, seekable, media_gen) = {
@@ -766,10 +832,18 @@ impl WindowShell {
             let Some(wb) = self.app.active_custom_workbench_mut() else {
                 return;
             };
-            if wb.workbench_instance_id != expected_workbench_id {
-                let _ = wb.dial.cancel(DialCancelReason::TargetReplaced);
+            if wb.workbench_instance_id != expected_workbench_id
+                || !wb.dial.dragging().is_some_and(|d| d.target_id == node_id)
+            {
                 return;
             }
+            let Some(point) = release_point else {
+                wb.dial.cancel(DialCancelReason::LayoutDiscontinuity);
+                self.notify_ui(cx);
+                return;
+            };
+            // Mouse-up need not be preceded by a matching move event.
+            wb.dial.move_pointer(point);
             wb.dial
                 .release(media_gen, node_id, seekable, duration, Instant::now())
         };
@@ -988,25 +1062,13 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
             ViewAction::EntryActions => {
-                let Some((pid, sid, folder_id, entry_id, first_action)) =
-                    self.resolve_first_entry_action(item)
-                else {
-                    let loc = self.ui_locale();
-                    self.show_toast(
-                        loc.pick("该条目暂无额外操作", "No extra actions for this item"),
-                        cx,
-                    );
+                let Some(menu) = self.entry_menu(item) else {
                     return;
                 };
-                self.invoke_plugin_source_entry_action(
-                    &pid,
-                    &sid,
-                    folder_id,
-                    &entry_id,
-                    &first_action,
-                    window,
-                    cx,
-                );
+                self.cancel_workbench_interactions(DialCancelReason::ModalOpened, cx);
+                self.workbench_ui.entry_menu = Some(menu);
+                self.reconcile_input_focus(window, cx);
+                self.notify_ui(cx);
             }
             ViewAction::ChooseSubtitle => {
                 self.overlays.toggle_popover(PopoverKind::Subtitles);
@@ -1037,44 +1099,93 @@ impl WindowShell {
         }
     }
 
-    fn resolve_first_entry_action(
-        &self,
-        item: Option<&ItemBindContext>,
-    ) -> Option<(String, String, Option<String>, String, String)> {
-        if let Some(it) = item
-            && let Some(key) = it.entry_key.as_ref()
-            && let Some(act) = it.entry_actions.first()
-        {
-            let visit = self.app.catalog_visits().active_visit();
-            let pid = it
-                .source_plugin_id
-                .clone()
-                .or_else(|| visit.map(|v| v.plugin_id.clone()))?;
-            let folder_id = visit.and_then(|v| v.folder_id.clone());
-            return Some((
-                pid,
-                key.source_id.clone(),
-                folder_id,
-                key.entry_id.clone(),
-                act.id.clone(),
-            ));
-        }
+    fn entry_menu(&self, item: Option<&ItemBindContext>) -> Option<EntryMenu> {
         let visit = self.app.catalog_visits().active_visit()?;
-        let key = self
-            .app
-            .active_custom_workbench()
-            .and_then(|wb| wb.pages.current.as_ref())
-            .and_then(|p| p.selected_entry.as_ref())
-            .or(visit.selected_entry_id.as_ref())?;
-        let entry = visit.find_entry(key)?;
-        let act = entry.entry.actions.first()?;
-        Some((
-            visit.plugin_id.clone(),
-            visit.source_id.clone(),
-            visit.folder_id.clone(),
-            key.entry_id.clone(),
-            act.id.clone(),
-        ))
+        let key = match item {
+            Some(it) => it.entry_key.as_ref()?,
+            None => self
+                .app
+                .active_custom_workbench()?
+                .pages
+                .current
+                .as_ref()
+                .and_then(|p| p.selected_entry.as_ref())
+                .or(visit.selected_entry_id.as_ref())?,
+        };
+        self.entry_menu_for(key)
+    }
+
+    fn entry_menu_for(&self, key: &CatalogEntryKey) -> Option<EntryMenu> {
+        let wb = self.app.active_custom_workbench()?;
+        let visit = self.app.catalog_visits().active_visit()?;
+        let (installation, digest) = self.plugins().plugin_identity(&visit.plugin_id)?;
+        if key.provider_installation_id != installation
+            || visit.provider_installation_id != installation
+            || key.source_id != visit.source_id
+            || visit.error.is_some()
+        {
+            return None;
+        }
+        let entry = &visit.find_entry(key)?.entry;
+        if entry.actions.is_empty() {
+            return None;
+        }
+        Some(EntryMenu {
+            workbench_id: wb.workbench_instance_id,
+            visit_id: visit.visit_id,
+            plugin_id: visit.plugin_id.clone(),
+            digest,
+            key: key.clone(),
+            folder_id: visit.folder_id.clone(),
+            name: entry.name.clone(),
+            choices: entry.actions.clone(),
+            selected: None,
+        })
+    }
+
+    pub(in crate::ui) fn close_entry_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workbench_ui.entry_menu = None;
+        self.reconcile_input_focus(window, cx);
+        self.notify_ui(cx);
+    }
+
+    pub(in crate::ui) fn confirm_entry_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .workbench_ui
+            .entry_menu
+            .as_ref()
+            .is_some_and(|m| m.selected.is_some())
+        {
+            return;
+        }
+        let Some(menu) = self.workbench_ui.entry_menu.take() else {
+            return;
+        };
+        self.reconcile_input_focus(window, cx);
+        self.notify_ui(cx);
+        let Some(action) = menu.confirmed_action(self.entry_menu_for(&menu.key)) else {
+            self.show_toast(
+                self.ui_locale().pick(
+                    "条目或可用操作已变化，请重新选择",
+                    "Entry or actions changed. Choose again.",
+                ),
+                cx,
+            );
+            return;
+        };
+        self.invoke_plugin_source_entry_action(
+            &menu.plugin_id,
+            &menu.key.source_id,
+            menu.folder_id.clone(),
+            &menu.key.entry_id,
+            action,
+            window,
+            cx,
+        );
     }
 
     /// Pure presentation navigation Back (ZERO replayed `play_entry` / `translate_track` side effects).
@@ -1119,11 +1230,36 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let loc = self.ui_locale();
-        let translators = self.app.subtitle_translators();
-        let Some((pid, pname, spec)) = translators
-            .first()
-            .map(|(id, name, spec)| ((*id).to_owned(), (*name).to_owned(), (*spec).clone()))
-        else {
+        let mut routes = Vec::new();
+        for (id, name, spec) in self.app.subtitle_translators() {
+            let Some((installation_id, digest)) = self.plugins().plugin_identity(id) else {
+                continue;
+            };
+            let mut offer = |destination| {
+                routes.push(TranslationRoute {
+                    plugin_id: id.to_owned(),
+                    name: name.to_owned(),
+                    installation_id: installation_id.to_owned(),
+                    digest,
+                    max_bytes: spec
+                        .max_payload_bytes
+                        .map_or(SUBTITLE_TRANSFER_MAX_BYTES, |n| n as usize)
+                        .min(SUBTITLE_TRANSFER_MAX_BYTES),
+                    mode: spec.mode,
+                    destination,
+                    disclosure: spec.disclosure.clone(),
+                })
+            };
+            match spec.mode {
+                SubtitleTransferMode::LocalOnly => offer(None),
+                SubtitleTransferMode::HostMediated => {
+                    for endpoint in &spec.endpoints {
+                        offer(Some(endpoint.clone()));
+                    }
+                }
+            }
+        }
+        if routes.is_empty() {
             self.show_toast(
                 loc.pick(
                     "未安装或未启用可用的字幕翻译插件",
@@ -1160,18 +1296,9 @@ impl WindowShell {
             );
             return;
         }
-        let Some((installation_id, provider_digest)) = self.plugins().plugin_identity(&pid) else {
-            return;
-        };
-        let provider_installation_id = installation_id.to_owned();
         let track_label = super::strings::chrome::track_label(loc, &selected.track);
-        let target_lang = match loc {
-            iris_core::locale::UiLocale::ZhHans => "zh-Hans".to_owned(),
-            iris_core::locale::UiLocale::En => "en".to_owned(),
-        };
         let source_lang =
             (!selected.track.lang.trim().is_empty()).then(|| selected.track.lang.trim().to_owned());
-        let destination = spec.endpoints.first().cloned();
         let workbench_instance_id = self
             .app
             .active_custom_workbench()
@@ -1185,18 +1312,9 @@ impl WindowShell {
             track_revision: selected.content_revision,
             generation: captured_generation,
             source_lang,
-            target_lang,
-            provider_installation_id,
-            provider_digest,
-            max_bytes: spec
-                .max_payload_bytes
-                .map_or(SUBTITLE_TRANSFER_MAX_BYTES, |n| n as usize)
-                .min(SUBTITLE_TRANSFER_MAX_BYTES),
-            provider_plugin_id: pid,
-            provider_name: pname,
-            mode: spec.mode,
-            destination,
-            disclosure: spec.disclosure,
+            target_lang: None,
+            selected: (routes.len() == 1).then_some(0),
+            routes,
             workbench_instance_id,
         });
         self.reconcile_input_focus(window, cx);
@@ -1204,22 +1322,25 @@ impl WindowShell {
     }
 
     fn subtitle_prompt_live(&self, prompt: &SubtitleTransferPromptState) -> bool {
+        let Some(route) = prompt.route() else {
+            return false;
+        };
         self.plugins().generation().media == prompt.generation.media
             && self
                 .app
                 .active_custom_workbench()
                 .map(|wb| wb.workbench_instance_id)
                 == prompt.workbench_instance_id
-            && self.plugins().plugin_identity(&prompt.provider_plugin_id)
-                == Some((
-                    prompt.provider_installation_id.as_str(),
-                    prompt.provider_digest,
-                ))
-            && self
-                .app
-                .subtitle_translators()
-                .iter()
-                .any(|(id, _, _)| *id == prompt.provider_plugin_id)
+            && self.plugins().plugin_identity(&route.plugin_id)
+                == Some((route.installation_id.as_str(), route.digest))
+            && self.app.subtitle_translators().iter().any(|(id, _, spec)| {
+                *id == route.plugin_id
+                    && spec.mode == route.mode
+                    && match &route.destination {
+                        Some(endpoint) => spec.endpoints.contains(endpoint),
+                        None => spec.mode == SubtitleTransferMode::LocalOnly,
+                    }
+            })
             && self
                 .app
                 .readable_subtitle_tracks()
@@ -1233,6 +1354,13 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self
+            .pending_subtitle_transfer
+            .as_ref()
+            .is_some_and(SubtitleTransferPromptState::can_submit)
+        {
+            return;
+        }
         let Some(prompt) = self.pending_subtitle_transfer.take() else {
             return;
         };
@@ -1251,8 +1379,10 @@ impl WindowShell {
         }
         // Do not reopen local files before consent or use a single mpv cue as a whole track.
         let task = cx.background_executor().spawn(async move {
-            let content =
-                read_subtitle_document(prompt.track.external_path.as_deref()?, prompt.max_bytes)?;
+            let content = read_subtitle_document(
+                prompt.track.external_path.as_deref()?,
+                prompt.route()?.max_bytes,
+            )?;
             Some((prompt, content))
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -1292,18 +1422,21 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let loc = self.ui_locale();
+        let (Some(route), Some(target_lang)) = (prompt.route(), prompt.target_lang) else {
+            return;
+        };
         let params = BeginSubtitleTranslationParams {
-            plugin_id: prompt.provider_plugin_id.clone(),
+            plugin_id: route.plugin_id.clone(),
             session_id: Id(0),
             media_id: prompt.generation.media,
             generation: prompt.generation,
             track_id: prompt.track.id,
             track_revision: prompt.track_revision,
-            source_lang: prompt.source_lang,
-            target_lang: prompt.target_lang,
+            source_lang: prompt.source_lang.clone(),
+            target_lang: target_lang.to_owned(),
             format,
             source_text,
-            approved_destination: prompt.destination,
+            approved_destination: route.destination.clone(),
             workbench_instance_id: prompt.workbench_instance_id,
         };
         match self
@@ -1422,6 +1555,106 @@ fn read_subtitle_document(source: &str, limit: usize) -> Option<(SubtitleFormat,
 mod tests {
     use super::*;
     use iris_api::FlowDirection;
+
+    #[test]
+    fn action_confirmation_is_bound_to_the_visible_row_and_exact_choices() {
+        let current = EntryMenu {
+            workbench_id: Id(4),
+            visit_id: 5,
+            plugin_id: "vendor.films".into(),
+            key: CatalogEntryKey::new("installation", "movies", "one"),
+            digest: [1; 32],
+            folder_id: None,
+            name: "Movie".into(),
+            choices: ["details", "save"]
+                .map(|value| iris_api::v2::source::EntryActionSpec {
+                    id: value.into(),
+                    label: value.into(),
+                    icon: None,
+                })
+                .into(),
+            selected: None,
+        };
+        assert!(current.confirmed_action(Some(current.clone())).is_none());
+        let chosen = EntryMenu {
+            selected: Some(1),
+            ..current.clone()
+        };
+        assert_eq!(chosen.confirmed_action(Some(current.clone())), Some("save"));
+        assert!(chosen.confirmed_action(None).is_none());
+        for changed in [
+            EntryMenu {
+                visit_id: 6,
+                ..current.clone()
+            },
+            EntryMenu {
+                workbench_id: Id(9),
+                ..current.clone()
+            },
+            EntryMenu {
+                digest: [2; 32],
+                ..current.clone()
+            },
+            EntryMenu {
+                key: CatalogEntryKey::new("other", "movies", "one"),
+                ..current.clone()
+            },
+            EntryMenu {
+                choices: current.choices.iter().rev().cloned().collect(),
+                ..current.clone()
+            },
+        ] {
+            assert!(chosen.confirmed_action(Some(changed)).is_none());
+        }
+    }
+
+    #[test]
+    fn subtitle_confirmation_needs_an_explicit_language_and_valid_route() {
+        let mut prompt = SubtitleTransferPromptState {
+            track: iris_core::player::Track {
+                id: 1,
+                kind: iris_core::player::TrackKind::Sub,
+                title: String::new(),
+                lang: "ja".into(),
+                codec: "srt".into(),
+                selected: true,
+                external: true,
+                external_path: None,
+                is_text_codec: true,
+            },
+            track_label: String::new(),
+            track_revision: 1,
+            generation: Default::default(),
+            source_lang: Some("ja".into()),
+            workbench_instance_id: Some(Id(1)),
+            target_lang: None,
+            selected: None,
+            routes: ["a", "b"]
+                .map(|id| TranslationRoute {
+                    plugin_id: id.into(),
+                    name: "Translate".into(),
+                    installation_id: format!("install-{id}"),
+                    digest: [1; 32],
+                    max_bytes: 1024,
+                    mode: SubtitleTransferMode::HostMediated,
+                    destination: Some(format!("https://{id}.example/translate")),
+                    disclosure: None,
+                })
+                .into(),
+        };
+        prompt.selected = Some(1);
+        assert!(!prompt.can_submit());
+        prompt.target_lang = Some("zh-Hans");
+        assert!(prompt.can_submit());
+        assert_eq!(
+            prompt.route().unwrap().destination.as_deref(),
+            Some("https://b.example/translate")
+        );
+        prompt.selected = None;
+        assert!(!prompt.can_submit());
+        prompt.selected = Some(2);
+        assert!(!prompt.can_submit());
+    }
 
     #[test]
     fn translation_requires_a_complete_bounded_document() {

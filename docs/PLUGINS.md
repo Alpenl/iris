@@ -40,7 +40,7 @@
 | `example.nordic-glass` | 纯声明式冰蓝暗色 Theme v2（保留半透明 `dock_bg`、显式 `danger` 与圆润静态 SVG 图标包），无 Wasm 实例 |
 | `example.pot-studio` | 纯声明式高对比工作台 Theme v2（显式 `danger` 与几何静态 SVG 图标包），无 Wasm 实例 |
 
-官方包来自 `crates/iris-plugin-guides`、`crates/iris-plugin-webdav`，采用与宿主版本解耦的独立版本（`0.1.0`，目标接口 `api_version: "0.0.3"`），在构建前生成到 `Resources/Plugins/` 并嵌入宿主（宿主版本号递增不会改动 `Resources/Plugins/` 的源码哈希）。宿主使用编译时摘要验证身份；第三方包不能自称 `iris.*`。官方包遵守同样的能力与资源检查。社区扩展插件放在作者自己的仓库里（Bilibili、红果短剧、YouTube、百度网盘、Slate 等目前在 [`iris-plugins`](https://github.com/iris-plugins) 组织下），通过公开 `iris-plugin-sdk`（`0.0.3`）构建并发布 `.irisplugin` 归档包。
+官方包来自 `crates/iris-plugin-guides`、`crates/iris-plugin-webdav`，采用与宿主版本解耦的独立版本（Guides `0.1.0`、WebDAV `0.1.1`，目标接口 `api_version: "0.0.3"`），在构建前生成到 `Resources/Plugins/` 并嵌入宿主（宿主版本号递增不会改动 `Resources/Plugins/` 的源码哈希）。宿主使用编译时摘要验证身份；第三方包不能自称 `iris.*`。官方包遵守同样的能力与资源检查。社区扩展插件放在作者自己的仓库里（Bilibili、红果短剧、YouTube、百度网盘、Slate 等目前在 [`iris-plugins`](https://github.com/iris-plugins) 组织下），通过公开 `iris-plugin-sdk`（`0.0.3`）构建并发布 `.irisplugin` 归档包。
 
 用户包存放于应用数据目录 `plugins-v2/`（开发时可用 `IRIS_PLUGINS_V2` 指定受管安装目录；初始化故障隔离记录存于 `plugins-v2/faults/<installation_id>.json`）；不要手工修改其中的安装授权记录。状态位于 `plugin-v2-state/`（含不透明源条目摘要 `<installation_id>.summaries.json`），临时产物位于 `plugin-v2-temp/`。敏感凭据按安装身份保存在系统凭据库，不降级写明文。
 
@@ -149,7 +149,13 @@ Rust Guest 使用 `iris-plugin-sdk` 的 `export_typed_plugin!`、`guest::dispatc
 
 工作台确认只适用于当前窗口中用户看到的安装身份和内容摘要。替换或重装插件后需要重新确认。辅助窗归属于打开它的工作台实例，重复打开同一目标只聚焦已有窗口。退出或切换工作台时一并关闭辅助窗。
 
-工作台的整轨翻译入口只读取当前选中的完整外部 WebVTT 或 SRT 文本字幕。用户确认后在后台读取，大小上限取插件声明与 1 MiB 中较小者。无法取得整轨时停止请求。切换媒体、字幕内容版本变化、提供者被替换或工作台退出后，旧确认失效。普通跳转保留当前轨道授权。
+工作台的“更多操作”使用宿主选择框。用户选择并确认后，宿主复查当前工作台实例、访问编号、提供者安装身份和摘要、来源、目录、条目与操作列表。条目已消失、操作重排或来源发生变化时，用户需要重新选择。返回历史页面不会代为提交。
+
+工作台的整轨翻译入口只读取当前选中的完整外部 WebVTT 或 SRT 文本字幕。宿主列出提供者和具体目的地。只有一条可用路线时预选，目标语言总由用户选择。用户确认后在后台读取，大小上限取插件声明与 1 MiB 中较小者。无法取得整轨时停止请求。切换媒体、字幕内容版本变化、提供者被替换或工作台退出后，旧确认失效。普通跳转保留当前轨道授权。当前 API 的请求不向插件传递选中的 URL。使用 `host_mediated` 的插件提交端点时必须与授权一致，不匹配即拒绝，宿主不会替换目的地重试。
+
+**本窗口的自动唤醒**　插件详情页可以选择关闭、视频、音频或照片。仅已启用、具备 `read_state` 和 `control_playback` 权限、声明至少一条 `default_enabled` 规则的 Wasm 插件提供此入口。初始为关闭，作者声明不能代替用户选择。选择绑定当前窗口、安装身份和内容摘要。同一媒体代次只公告一次，只有类型匹配才会因此唤醒插件。自动公告不表示用户点击，不增加文件、网络或字幕权限。关窗、停用、故障挂起、换包后需要重新选择。关闭唤醒不卸载已运行的实例，普通订阅事件和已有权限仍按各自规则处理。这里只配置唤醒时机，具体规则由插件处理。
+
+**官方 WebDAV 容量**　`0.1.1` 将 XML 节点上限和目录溢出归类为容量错误，保留选择更深起始目录的操作提示。响应上限 16 MiB，XML 节点上限 131,072，目录上限 10,000，解析后缓存另受 2 MiB 估算预算约束。名称较长、属性较多的目录可能更早触限。客户端从一次完整的 `PROPFIND` 结果分页，超限不会返回截断的成功页。
 
 **可归因故障隔离与 `PendingFirstUse` 更新提交边界**：可归因的 Wasm 初始化失败（trap、超时、非法 ABI/命令或 Guest 初始化报错）按 `(version, content_digest)` 持久化于 `plugins-v2/faults/<installation_id>.json`（`FaultStore`），非可归因的外部/宿主错误（取消、网络、配额、撤销、I/O）不计次，多窗共享初始化失败只计 1 次；正常安装连续 2 次可归因失败进入 `FaultSuspended`（用户可在插件详情页触发显式单次手动重试）。原地更新写入 `UpdateCommitState::PendingFirstUse` 并保留 `PreviousGoodRecord`：候选版本在首次激活即发生 1 次可归因失败时，宿主立即丢弃该候选的暂存状态写入，仅在旧包仍满足当前接口校验且未封禁时回滚至旧包——绝不覆写更新后已确认的新数据，也绝不复活更新后被用户撤销的权限；首次激活成功后原子晋升为 `UpdateCommitState::Confirmed`。
 

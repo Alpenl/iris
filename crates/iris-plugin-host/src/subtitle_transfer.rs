@@ -43,7 +43,7 @@ use url::{Host, Url};
 pub const SUBTITLE_TRANSFER_MAX_BYTES: usize = 1024 * 1024;
 const SUBTITLE_TEMPLATE_MAX_BYTES: usize = 64 * 1024;
 const SUBTITLE_RESPONSE_HEADER_LIMIT: usize = 64 * 1024;
-const SUBTITLE_GRANT_TTL: Duration = Duration::from_secs(120);
+pub const SUBTITLE_GRANT_TTL: Duration = Duration::from_secs(120);
 const SUBTITLE_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ACTIVE_SUBTITLE_GRANTS: usize = 16;
 

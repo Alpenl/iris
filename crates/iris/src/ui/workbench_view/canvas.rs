@@ -210,9 +210,24 @@ pub(super) fn render_canvas(
     let wb_id = rctx.workbench_instance_id;
     let arc_for_events = active_arc_range.clone();
 
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let probe = active_arc_range
+        .as_ref()
+        .map(|(_, arc, _)| (shell.workbench_ui.arc_geometry.clone(), *arc));
     let vector_canvas = canvas(
         move |bounds, _, _| {
             let tx = CanvasTransform::fit(bounds, [lw, lh]);
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            if let Some((output, arc)) = &probe {
+                let center = tx.to_screen(arc.center);
+                output.set(Some([
+                    center.x.into(),
+                    center.y.into(),
+                    arc.radius * tx.scale,
+                    arc.start_deg,
+                    arc.sweep_deg,
+                ]));
+            }
             tx_prepaint.set(Some(tx));
             tx
         },
@@ -382,6 +397,7 @@ pub(super) fn render_canvas(
                         let dragging_this = shell
                             .app
                             .active_custom_workbench()
+                            .filter(|wb| wb.workbench_instance_id == wb_id)
                             .and_then(|wb| wb.dial.dragging())
                             .is_some_and(|d| d.target_id == id_move);
                         if !dragging_this {
@@ -396,7 +412,10 @@ pub(super) fn render_canvas(
                                 shell.notify_ui(cx);
                             }
                         } else {
-                            shell.release_workbench_dial(wb_id, &id_move, cx);
+                            shell.cancel_workbench_interactions(
+                                iris_app::DialCancelReason::FocusLost,
+                                cx,
+                            );
                         }
                     });
                 });
@@ -408,14 +427,7 @@ pub(super) fn render_canvas(
                         return;
                     }
                     let _ = weak_up.update(cx, |shell, cx| {
-                        let dragging_this = shell
-                            .app
-                            .active_custom_workbench()
-                            .and_then(|wb| wb.dial.dragging())
-                            .is_some_and(|d| d.target_id == id_up);
-                        if dragging_this {
-                            shell.release_workbench_dial(wb_id, &id_up, cx);
-                        }
+                        shell.release_workbench_dial(wb_id, &id_up, tx.to_logical(ev.position), cx);
                     });
                 });
             }
@@ -996,7 +1008,7 @@ fn render_canvas_bar_range_overlay(
                     b_probe.set(Some(bounds));
                     bounds
                 },
-                move |_, _, window, _| {
+                move |bounds, _, window, _| {
                     let weak_move = weak_bar_capture.clone();
                     let b_cap = b_move.clone();
                     let id_cap_move = id_move.clone();
@@ -1026,8 +1038,11 @@ fn render_canvas_bar_range_overlay(
                                         .clamp(0.0, 1.0);
                                     shell.notify_ui(cx);
                                 }
-                            } else if let Some(drag) = shell.workbench_ui.bar_drag.take() {
-                                commit_bar_drag_release(shell, wb_id, drag, cx);
+                            } else {
+                                shell.cancel_workbench_interactions(
+                                    iris_app::DialCancelReason::FocusLost,
+                                    cx,
+                                );
                             }
                         });
                     });
@@ -1045,7 +1060,14 @@ fn render_canvas_bar_range_overlay(
                                 .as_ref()
                                 .is_some_and(|d| d.target_id == id_cap_up);
                             if matches_this && let Some(drag) = shell.workbench_ui.bar_drag.take() {
-                                commit_bar_drag_release(shell, wb_id, drag, cx);
+                                commit_bar_drag_release(
+                                    shell,
+                                    wb_id,
+                                    drag,
+                                    bounds,
+                                    ev.position.x,
+                                    cx,
+                                );
                             }
                         });
                     });
@@ -1147,6 +1169,8 @@ fn commit_bar_drag_release(
     shell: &mut WindowShell,
     wb_id: Id,
     drag: LinearRangeDragState,
+    bounds: Bounds<Pixels>,
+    release_x: Pixels,
     cx: &mut gpui::Context<WindowShell>,
 ) {
     let st = shell.playback_view().state();
@@ -1156,13 +1180,16 @@ fn commit_bar_drag_release(
         .active_custom_workbench()
         .is_some_and(|wb| wb.workbench_instance_id == wb_id);
     if live_wb
+        && bounds.size.width > px(0.)
         && drag.media_generation == media_gen
         && st.loaded
         && !st.is_live
         && st.duration.is_finite()
         && st.duration > 0.0
     {
-        let target_secs = (drag.preview_ratio * st.duration).clamp(0.0, st.duration);
+        let ratio = f64::from(f32::from(release_x - bounds.origin.x))
+            / f64::from(f32::from(bounds.size.width));
+        let target_secs = (ratio * st.duration).clamp(0.0, st.duration);
         shell.commit_workbench_seek(target_secs, cx);
     } else {
         shell.notify_ui(cx);

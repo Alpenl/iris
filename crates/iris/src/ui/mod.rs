@@ -157,56 +157,23 @@ impl WindowShell {
         if mods.control || mods.alt || mods.platform || mods.shift || mods.function {
             return;
         }
-        match event.keystroke.key.as_str() {
-            "escape" => {
-                if self.workbench_ui.bar_drag.is_some()
-                    || self
-                        .app
-                        .active_custom_workbench()
-                        .is_some_and(|wb| wb.dial.is_dragging())
-                {
-                    let _ = self
-                        .cancel_workbench_interactions(iris_app::DialCancelReason::EscapeKey, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                if self.pending_subtitle_transfer.is_some() {
-                    self.cancel_subtitle_transfer_prompt(window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                if self.pending_automation_conflict.take().is_some() {
-                    self.reconcile_input_focus(window, cx);
-                    self.notify_ui(cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                if self.pending_workbench_consent.is_some() {
-                    self.cancel_custom_workbench_consent(window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                if self.pending_preset_stream_guard.is_some() {
-                    self.cancel_preset_stream_guard(window, cx);
-                    cx.stop_propagation();
-                }
+        if event.keystroke.key == "enter" {
+            if self.text_inputs.is_any_focused(window) {
+                return;
             }
-            "enter" => {
-                if self.text_inputs.is_any_focused(window) {
-                    return;
-                }
-                if self.pending_subtitle_transfer.is_some() {
-                    self.confirm_subtitle_transfer_prompt(window, cx);
-                    cx.stop_propagation();
-                } else if self.pending_workbench_consent.is_some() {
-                    self.confirm_custom_workbench_consent(window, cx);
-                    cx.stop_propagation();
-                } else if self.pending_preset_stream_guard.is_some() {
-                    self.confirm_preset_stream_guard(window, cx);
-                    cx.stop_propagation();
-                }
+            if self.workbench_ui.entry_menu.is_some() {
+                self.confirm_entry_menu(window, cx);
+                cx.stop_propagation();
+            } else if self.pending_subtitle_transfer.is_some() {
+                self.confirm_subtitle_transfer_prompt(window, cx);
+                cx.stop_propagation();
+            } else if self.pending_workbench_consent.is_some() {
+                self.confirm_custom_workbench_consent(window, cx);
+                cx.stop_propagation();
+            } else if self.pending_preset_stream_guard.is_some() {
+                self.confirm_preset_stream_guard(window, cx);
+                cx.stop_propagation();
             }
-            _ => {}
         }
     }
 
@@ -999,7 +966,8 @@ impl WindowShell {
             .then_some((w, h))
     }
 
-    fn apply_viewport_size(&mut self, (w, h): (f32, f32)) {
+    fn apply_viewport_size(&mut self, (w, h): (f32, f32), cx: &mut Context<Self>) {
+        self.cancel_workbench_interactions(iris_app::DialCancelReason::LayoutDiscontinuity, cx);
         self.chrome.last_viewport_w = w;
         self.chrome.last_viewport_h = h;
         if !self.sidebar_floats() && self.overlays.dir_popup.is_open() {
@@ -1015,7 +983,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         if let Some(size) = self.changed_viewport(window) {
-            self.apply_viewport_size(size);
+            self.apply_viewport_size(size, cx);
         }
         self.sync_fullscreen(window, cx);
         self.reconcile_app_menu();
@@ -1390,7 +1358,8 @@ impl Render for IrisWindow {
             return preview.render(&self.model, window, cx);
         }
         if let Some(size) = self.model.read(cx).changed_viewport(window) {
-            self.model.update(cx, |m, _| m.apply_viewport_size(size));
+            self.model
+                .update(cx, |m, cx| m.apply_viewport_size(size, cx));
         }
 
         if !platform::IS_MACOS

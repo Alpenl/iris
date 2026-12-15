@@ -839,6 +839,22 @@ impl WindowSession {
         self.send_to(plugin, HostEvent::PresetDeactivated)
     }
 
+    /// Media-open authorizations are window-local, opt-in and bound to installed bytes.
+    pub fn media_trigger(&self, info: &PluginInfo) -> Option<iris_api::MediaKind> {
+        self.client.media_trigger(info)
+    }
+
+    pub fn set_media_trigger(
+        &self,
+        plugin: &str,
+        installation: &str,
+        digest: [u8; 32],
+        kind: Option<iris_api::MediaKind>,
+    ) -> Result<(), ErrorCode> {
+        self.client
+            .set_media_trigger(plugin, installation, digest, kind)
+    }
+
     pub fn broadcast(&self, event: &HostEvent<serde_json::Value>) -> PollReport {
         let mut report = PollReport::default();
         if let HostEvent::MediaOpened { snapshot, .. } | HostEvent::StateChanged { snapshot, .. } =
@@ -849,6 +865,20 @@ impl WindowSession {
                 .extend(Self::sent(None, self.client.update_snapshot(snapshot.clone())).notices);
         }
         for info in &self.catalog.plugins {
+            if let HostEvent::MediaOpened { snapshot, .. } = event
+                && let Some(kind) = snapshot.kind
+                && self.client.media_trigger(info) == Some(kind)
+            {
+                // Send once, including when already attached. Never mark an
+                // automatic notification as a click or hold the UI open.
+                let sent = self
+                    .client
+                    .send_wake_with_blob(&info.id, event.clone(), false, None);
+                report
+                    .notices
+                    .extend(Self::sent(Some(&info.id), sent).notices);
+                continue;
+            }
             if !self.is_info_enabled(info) {
                 continue;
             }

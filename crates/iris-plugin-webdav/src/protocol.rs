@@ -5,6 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use iris_plugin_sdk::api::v2::ErrorCode;
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -314,7 +315,7 @@ pub(super) fn parse_propfind_xml(
     request_url: &Url,
     root_segments: &[String],
     queried_rel_path: &str,
-) -> Result<WebDavListResult> {
+) -> Result<WebDavListResult, ErrorCode> {
     let normalized_dir = normalize_dav_path(queried_rel_path);
     let mut queried_full = root_segments.to_vec();
     queried_full.extend(
@@ -330,12 +331,15 @@ pub(super) fn parse_propfind_xml(
             nodes_limit: 131_072,
         },
     )
-    .context("malformed WebDAV Multi-Status XML")?;
+    .map_err(|err| match err {
+        roxmltree::Error::NodesLimitReached => ErrorCode::QuotaExceeded,
+        _ => ErrorCode::InvalidArgument,
+    })?;
     let (mut subfolders, mut entries, mut subtitles) = (Vec::new(), Vec::new(), Vec::new());
     let mut seen = HashSet::new();
     let root = doc.root_element();
     if !is_tag(root, "multistatus") {
-        bail!("WebDAV response must be a DAV: multistatus document");
+        return Err(ErrorCode::InvalidArgument);
     }
 
     for resp_node in root.children().filter(|n| is_tag(*n, "response")) {
@@ -449,10 +453,10 @@ pub(super) fn parse_propfind_xml(
             format!("{normalized_dir}/{child_name}")
         };
         if item_rel.len() > 4096 || child_name.len() > 256 {
-            bail!("WebDAV item name or path exceeds the supported limit");
+            return Err(ErrorCode::InvalidArgument);
         }
-        if seen.len() >= 10_000 {
-            bail!("WebDAV directory exceeds 10,000 supported entries");
+        if seen.len() >= 10_000 && !seen.contains(&item_rel) {
+            return Err(ErrorCode::QuotaExceeded);
         }
         if is_collection {
             if seen.insert(item_rel.clone()) {

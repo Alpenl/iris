@@ -100,7 +100,27 @@ fn serve(mut stream: TcpStream, seen: &Mutex<Vec<String>>) {
         ),
         "host must forward the explicitly authorized credentials"
     );
-    let (status, mime, body): (&str, &str, &[u8]) = if header.starts_with("PROPFIND /dav/") {
+    let mut listing = String::new();
+    let (status, mime, body): (&str, &str, &[u8]) = if header.starts_with("PROPFIND /dav/large")
+        || header.starts_with("PROPFIND /dav/overflow")
+    {
+        use std::fmt::Write as _;
+        let (dir, count) = if header.starts_with("PROPFIND /dav/large") {
+            ("large", 10_000)
+        } else {
+            ("overflow", 10_001)
+        };
+        listing.push_str(r#"<d:multistatus xmlns:d="DAV:">"#);
+        for i in 0..count {
+            write!(
+                listing,
+                "<d:response><d:href>/dav/{dir}/{i:05}.mp4</d:href><d:prop/></d:response>"
+            )
+            .unwrap();
+        }
+        listing.push_str("</d:multistatus>");
+        ("207 Multi-Status", "application/xml", listing.as_bytes())
+    } else if header.starts_with("PROPFIND /dav/") {
         (
             "207 Multi-Status",
             "application/xml",
@@ -218,44 +238,7 @@ fn official_webdav_wasm_requires_host_consent_and_preserves_sources_across_reope
     ));
     drop((two, three, four, fifth));
 
-    let id = webdav_config::open_add_dialog(&mut one);
-    check_errors(
-        &one.send_to(
-            "iris.webdav",
-            HostEvent::ModalSubmit {
-                id,
-                values: BTreeMap::from([
-                    ("name".into(), "Fixture NAS".into()),
-                    ("endpoint".into(), format!("{}/dav/", server.origin)),
-                    ("auth".into(), "basic".into()),
-                    ("username".into(), "user".into()),
-                    ("password".into(), "password".into()),
-                ]),
-                action: None,
-            },
-        )
-        .notices,
-    );
-    let mut review = None;
-    wait(|| {
-        let notices = one.poll().notices;
-        check_errors(&notices);
-        for notice in notices {
-            if let Notice::Origin(r) = notice {
-                review = Some(r);
-            }
-        }
-        review.is_some()
-    });
-    assert!(server.seen.lock().unwrap().is_empty());
-    let review = review.take().unwrap();
-    assert!(review.private && review.plaintext);
-    one.confirm_origin(review.id, true, true).unwrap();
-    drop(review);
-    wait(|| {
-        check_errors(&one.poll().notices);
-        one.media_sources().len() == 1
-    });
+    configure_source(&server, &mut one);
     assert_eq!(fixture.host.control_stores_used(), 1);
     let (_, request) = one.browse("iris.webdav", target()).unwrap();
     let page = await_page(&mut one, request);
@@ -333,5 +316,112 @@ fn official_webdav_wasm_requires_host_consent_and_preserves_sources_across_reope
         "/movie.mp4"
     );
     drop(reopened);
+    fixture.shutdown();
+}
+
+fn configure_source(server: &Server, one: &mut WindowSession) {
+    let id = webdav_config::open_add_dialog(one);
+    check_errors(
+        &one.send_to(
+            "iris.webdav",
+            HostEvent::ModalSubmit {
+                id,
+                values: BTreeMap::from([
+                    ("name".into(), "Fixture NAS".into()),
+                    ("endpoint".into(), format!("{}/dav/", server.origin)),
+                    ("auth".into(), "basic".into()),
+                    ("username".into(), "user".into()),
+                    ("password".into(), "password".into()),
+                ]),
+                action: None,
+            },
+        )
+        .notices,
+    );
+    let mut review = None;
+    wait(|| {
+        let notices = one.poll().notices;
+        check_errors(&notices);
+        for notice in notices {
+            if let Notice::Origin(r) = notice {
+                review = Some(r);
+            }
+        }
+        review.is_some()
+    });
+    assert!(server.seen.lock().unwrap().is_empty());
+    let review = review.take().unwrap();
+    assert!(review.private && review.plaintext);
+    one.confirm_origin(review.id, true, true).unwrap();
+    drop(review);
+    wait(|| {
+        check_errors(&one.poll().notices);
+        one.media_sources().len() == 1
+    });
+}
+
+#[test]
+#[ignore = "build official packages with scripts/test-plugin-v2-official.py"]
+fn official_webdav_wasm_pages_large_directory_and_rejects_overflow() {
+    let server = Server::new();
+    let fixture = Fixture::load("IRIS_V2_WEBDAV_PACKAGE");
+    let mut one = fixture.open_window();
+    configure_source(&server, &mut one);
+    let folder = |path: &str| BrowseTarget {
+        folder: Some(path.to_owned()),
+        ..target()
+    };
+    let start = Instant::now();
+    let (view, request) = one.browse("iris.webdav", folder("/large")).unwrap();
+    let mut page = await_page(&mut one, request);
+    let first = start.elapsed();
+    let mut pages = 0;
+    let mut entries = 0;
+    loop {
+        pages += 1;
+        assert!(!page.entries.is_empty());
+        for entry in &page.entries {
+            assert_eq!(entry.id, format!("/large/{entries:05}.mp4"));
+            entries += 1;
+        }
+        let Some(cursor) = page.next_page else { break };
+        let next = one.next_page("iris.webdav", view, &cursor).unwrap();
+        page = await_page(&mut one, next);
+    }
+    assert_eq!(entries, 10_000);
+    assert!(pages > 1);
+    assert_eq!(
+        server
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.starts_with("PROPFIND /dav/large"))
+            .count(),
+        1
+    );
+    eprintln!(
+        "WebDAV {entries} entries in {pages} pages, first {first:?}, total {:?}",
+        start.elapsed()
+    );
+
+    let (_, rejected) = one.browse("iris.webdav", folder("/overflow")).unwrap();
+    wait(|| {
+        for notice in one.poll().notices {
+            match notice {
+                Notice::Page { .. } => panic!("over-capacity listing must not silently truncate"),
+                Notice::SourceError { request, error, .. } => {
+                    assert_eq!(request, rejected);
+                    assert_eq!(error.focus_field.as_deref(), Some("base_path"));
+                    return true;
+                }
+                other => check_errors(&[other]),
+            }
+        }
+        false
+    });
+    let (_, request) = one.browse("iris.webdav", target()).unwrap();
+    assert_eq!(await_page(&mut one, request).entries[0].id, "/movie.mp4");
+    drop(one);
     fixture.shutdown();
 }

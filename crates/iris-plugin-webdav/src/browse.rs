@@ -313,8 +313,7 @@ impl Job {
                         .conn
                         .root_segments()
                         .map_err(|_| ErrorCode::InvalidArgument)?;
-                    let listing = protocol::parse_propfind_xml(xml, &self.url, &root, &self.path)
-                        .map_err(|_| ErrorCode::InvalidArgument)?;
+                    let listing = protocol::parse_propfind_xml(xml, &self.url, &root, &self.path)?;
                     self.body = Vec::new();
                     return self.finish(Rc::new(listing));
                 }

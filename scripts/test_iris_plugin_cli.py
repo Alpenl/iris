@@ -1125,6 +1125,16 @@ class IrisPluginCliTests(unittest.TestCase):
             ("windows-reserved", "assets/CON.txt"),
         ]:
             with self.subTest(asset_path=label):
+                # Win32 strips trailing dots and treats CON as a device. A ZIP
+                # preserves the exact spelling on every platform.
+                archive = self.root / f"bad-path-{label}.irisplugin"
+                with zipfile.ZipFile(archive, "w") as zf:
+                    zf.writestr("plugin.json", (EXAMPLES / "cinema-ui/plugin.json").read_bytes())
+                    zf.writestr(rel_path, b"x")
+                with self.assertRaisesRegex(ValueError, "invalid archive path"):
+                    iris_plugin.extract_archive_safely(archive, self.root / f"bad-path-out-{label}")
+                if os.name == "nt" and label in ("trailing-dot", "windows-reserved"):
+                    continue
                 pkg = _copy_package(EXAMPLES / "cinema-ui", self.root / f"bad-path-{label}")
                 p = pkg / rel_path
                 p.parent.mkdir(parents=True, exist_ok=True)

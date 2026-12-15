@@ -30,6 +30,7 @@ use std::{
 };
 
 pub(super) struct PendingSend {
+    pub(super) media_trigger: Option<super::MediaTrigger>,
     pub window: Id,
     pub event: HostEvent<serde_json::Value>,
     pub generation: Generation,
@@ -989,6 +990,17 @@ impl Worker {
             std::mem::take(&mut plugin.pending_sends)
         };
         for send in sends {
+            if let Some(grant) = &send.media_trigger
+                && (!self
+                    .windows
+                    .get(&send.window)
+                    .is_some_and(|w| w.inbox.lock().media_triggers.get(id) == Some(grant))
+                    || !self.plugins.get(id).is_some_and(|p| {
+                        p.enabled && p.record.as_ref().is_ok_and(|i| grant.matches(i))
+                    }))
+            {
+                continue;
+            }
             let is_attached = self
                 .plugins
                 .get(id)
@@ -1194,7 +1206,7 @@ impl Worker {
             .shared
             .catalog
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = catalog;
+            .unwrap_or_else(|e| e.into_inner()) = catalog.clone();
         for (&win_id, window) in &self.windows {
             let allowed: BTreeSet<_> = self
                 .plugins
@@ -1218,6 +1230,13 @@ impl Worker {
                 .collect();
             let should_wake = {
                 let mut state = window.inbox.lock();
+                state.media_triggers.retain(|id, grant| {
+                    catalog.plugins.iter().any(|info| {
+                        info.id == *id
+                            && info.allows_media_trigger()
+                            && info.installed.as_ref().is_some_and(|r| grant.matches(r))
+                    })
+                });
                 state.ready.retain(|id| allowed.contains(id.as_str()));
                 state.access.retain(|id, _| allowed.contains(id.as_str()));
                 if state.closed || state.wake_pending {

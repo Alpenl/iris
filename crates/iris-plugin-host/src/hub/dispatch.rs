@@ -547,9 +547,22 @@ impl Worker {
             Some(w) => w,
             None => return Err((ErrorCode::StaleHandle, request)),
         };
-        let (closed, inbox_gen) = {
+        let (closed, inbox_gen, media_trigger) = {
             let s = state.inbox.lock();
-            (s.closed, s.generation)
+            let trigger = match &event {
+                HostEvent::MediaOpened { snapshot, .. } if wake_if_dormant => {
+                    let Some(grant) = s
+                        .media_triggers
+                        .get(plugin)
+                        .filter(|g| Some(g.kind) == snapshot.kind)
+                    else {
+                        return Err((ErrorCode::Denied, request));
+                    };
+                    Some(grant.clone())
+                }
+                _ => None,
+            };
+            (s.closed, s.generation, trigger)
         };
         let gen_ok = if context_scoped_event {
             generation.context == state.generation.context
@@ -576,6 +589,12 @@ impl Worker {
         let Some(entry) = self.plugins.get_mut(plugin) else {
             return Err((ErrorCode::StaleHandle, request));
         };
+        if media_trigger
+            .as_ref()
+            .is_some_and(|grant| !entry.record.as_ref().is_ok_and(|i| grant.matches(i)))
+        {
+            return Err((ErrorCode::StaleHandle, request));
+        }
         if entry.fault_suspended {
             return Err((ErrorCode::Denied, request));
         }
@@ -646,6 +665,7 @@ impl Worker {
         entry.want_windows.insert(window);
         entry.clear_standby(&telemetry);
         entry.pending_sends.push_back(PendingSend {
+            media_trigger,
             window,
             event,
             generation,

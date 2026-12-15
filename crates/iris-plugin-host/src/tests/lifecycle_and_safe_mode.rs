@@ -491,6 +491,15 @@ fn fifty_enabled_wasm_plugins_discover_statically_with_zero_wasm_and_coalesce_wi
                 add_command_id: "add".into(),
             },
         });
+        if (2..=4).contains(&idx) {
+            manifest["permissions"] = serde_json::json!([
+                "media_source",
+                "url_resolver",
+                "read_state",
+                "control_playback"
+            ]);
+            manifest["auto_rules"] = serde_json::json!([{"id":"speed","title":"Speed","controls":["playback_speed"],"default_enabled":true}]);
+        }
         if idx == 0 {
             manifest["url_patterns"] = serde_json::json!(["https://example.test/*"]);
         }
@@ -586,6 +595,58 @@ fn fifty_enabled_wasm_plugins_discover_statically_with_zero_wasm_and_coalesce_wi
     assert_eq!(t2.wasm_instantiations, 2);
     assert_eq!(t2.active_control_instances, 2);
     assert_eq!(host.control_stores_used(), 2);
+
+    // A rule declaration is not consent. Only a matching window, package and media may wake.
+    let record = |id: &str| {
+        win_a
+            .list()
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap()
+            .installed
+            .clone()
+            .unwrap()
+    };
+    let photo = record("vendor.p02");
+    let video = record("vendor.p03");
+    let on_photo = Some(iris_api::MediaKind::Photo);
+    assert!(
+        win_a
+            .set_media_trigger("vendor.p02", &photo.installation_id, [0; 32], on_photo)
+            .is_err()
+    );
+    win_a
+        .set_media_trigger("vendor.p02", &photo.installation_id, photo.digest, on_photo)
+        .unwrap();
+    win_a
+        .set_media_trigger(
+            "vendor.p03",
+            &video.installation_id,
+            video.digest,
+            Some(iris_api::MediaKind::Video),
+        )
+        .unwrap();
+    let snapshot = PlaybackSnapshot {
+        kind: on_photo,
+        ..Default::default()
+    };
+    assert!(win_b.announce_media_opened(snapshot.clone()).is_some());
+    assert!(win_a.announce_media_opened(snapshot.clone()).is_some());
+    assert!(win_a.announce_media_opened(snapshot).is_none());
+    wait(|| {
+        win_a.poll();
+        win_b.poll();
+        win_a.is_ready("vendor.p02")
+    });
+    assert!(!win_b.is_ready("vendor.p02"));
+    assert!(!win_a.is_ready("vendor.p03"));
+    assert!(!win_a.is_ready("vendor.p04"));
+    assert_eq!(host.telemetry().wasm_instantiations, 3);
+    win_a
+        .set_media_trigger("vendor.p02", &photo.installation_id, photo.digest, None)
+        .unwrap();
+    let info = win_a.list().iter().find(|p| p.id == "vendor.p02").unwrap();
+    assert_eq!(win_a.media_trigger(info), None);
 
     win_a.shutdown();
     win_b.shutdown();
