@@ -1,15 +1,17 @@
 //! Content-addressed immutable package asset cache keyed strictly by
 //! `(installation_id, content_digest)`. An old or foreign address NEVER falls
 //! back to another plugin's or newer digest's same-named asset.
-use super::{PACKAGE_LIMIT, Package, Provenance, read_bounded, validate_path};
+use super::{EXPANDED_LIMIT, PACKAGE_LIMIT, Package, Provenance, read_bounded, validate_path};
+use crate::ledger::{Ledger, Resource};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
 
 const MAX_CACHED_PACKAGES: usize = 64;
 const MAX_CACHED_ASSET_BYTES: usize = 32 << 20;
+const MAX_TOMBSTONES: usize = 1024;
 
 pub(crate) type PackageAssetMap = Arc<BTreeMap<String, Arc<[u8]>>>;
 
@@ -29,6 +31,37 @@ struct AssetStoreInner {
     entries: BTreeMap<AssetCacheKey, CachedPackageAssets>,
     order: VecDeque<AssetCacheKey>,
     total_bytes: usize,
+    generation: u64,
+    tombstoned_installations: BTreeSet<String>,
+    tombstoned_versions: BTreeSet<AssetCacheKey>,
+}
+
+impl AssetStoreInner {
+    fn is_tombstoned(&self, key: &AssetCacheKey) -> bool {
+        self.tombstoned_installations.contains(&key.installation_id)
+            || self.tombstoned_versions.contains(key)
+    }
+
+    fn insert_entry(&mut self, key: AssetCacheKey, assets: PackageAssetMap, bytes: usize) {
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+            self.order.retain(|k| k != &key);
+        }
+        while self.entries.len() >= MAX_CACHED_PACKAGES
+            || self.total_bytes.saturating_add(bytes) > MAX_CACHED_ASSET_BYTES
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.order.push_back(key.clone());
+        self.entries
+            .insert(key, CachedPackageAssets { assets, bytes });
+    }
 }
 
 #[derive(Clone)]
@@ -64,7 +97,20 @@ impl AssetStore {
             .iter()
             .map(|(k, v)| k.len().saturating_add(v.len()))
             .sum::<usize>();
-        if bytes > MAX_CACHED_ASSET_BYTES {
+        let key = AssetCacheKey {
+            installation_id: installation_id.to_owned(),
+            content_digest,
+        };
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.tombstoned_installations.remove(installation_id);
+        inner.tombstoned_versions.remove(&key);
+        if bytes <= MAX_CACHED_ASSET_BYTES {
+            inner.insert_entry(key, assets, bytes);
+        }
+    }
+
+    pub(crate) fn allow_version(&self, installation_id: &str, content_digest: [u8; 32]) {
+        if !crate::crypto::valid_identity(installation_id) {
             return;
         }
         let key = AssetCacheKey {
@@ -72,29 +118,19 @@ impl AssetStore {
             content_digest,
         };
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = inner.entries.remove(&key) {
-            inner.total_bytes = inner.total_bytes.saturating_sub(prev.bytes);
-            inner.order.retain(|k| k != &key);
-        }
-        while inner.entries.len() >= MAX_CACHED_PACKAGES
-            || inner.total_bytes.saturating_add(bytes) > MAX_CACHED_ASSET_BYTES
-        {
-            let Some(oldest) = inner.order.pop_front() else {
-                break;
-            };
-            if let Some(removed) = inner.entries.remove(&oldest) {
-                inner.total_bytes = inner.total_bytes.saturating_sub(removed.bytes);
-            }
-        }
-        inner.total_bytes = inner.total_bytes.saturating_add(bytes);
-        inner.order.push_back(key.clone());
-        inner
-            .entries
-            .insert(key, CachedPackageAssets { assets, bytes });
+        inner.tombstoned_installations.remove(installation_id);
+        inner.tombstoned_versions.remove(&key);
     }
 
     pub(crate) fn invalidate_installation(&self, installation_id: &str) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.generation = inner.generation.wrapping_add(1);
+        if inner.tombstoned_installations.len() >= MAX_TOMBSTONES {
+            inner.tombstoned_installations.clear();
+        }
+        inner
+            .tombstoned_installations
+            .insert(installation_id.to_owned());
         let to_remove: Vec<AssetCacheKey> = inner
             .entries
             .keys()
@@ -115,6 +151,11 @@ impl AssetStore {
             content_digest,
         };
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.generation = inner.generation.wrapping_add(1);
+        if inner.tombstoned_versions.len() >= MAX_TOMBSTONES {
+            inner.tombstoned_versions.clear();
+        }
+        inner.tombstoned_versions.insert(key.clone());
         if let Some(removed) = inner.entries.remove(&key) {
             inner.total_bytes = inner.total_bytes.saturating_sub(removed.bytes);
             inner.order.retain(|k| k != &key);
@@ -123,28 +164,44 @@ impl AssetStore {
 
     /// Loads an immutable package asset strictly addressed by
     /// `(installation_id, content_digest, normalized_path)`.
-    /// Never falls back to another installation or another digest.
+    /// Never falls back to another installation or another digest, rejects
+    /// tombstoned/invalidated versions, and charges transient ZIP decode to `ledger`.
     pub(crate) fn load(
         &self,
         installation_id: &str,
         content_digest: [u8; 32],
         normalized_path: &str,
+        ledger: &Ledger,
+        is_active: impl Fn() -> bool,
     ) -> Option<Arc<[u8]>> {
         if !crate::crypto::valid_identity(installation_id) {
             return None;
         }
         let path = normalize_asset_path(normalized_path)?;
+        if !is_active() {
+            return None;
+        }
         let key = AssetCacheKey {
             installation_id: installation_id.to_owned(),
             content_digest,
         };
-        {
+        let observed_gen = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.is_tombstoned(&key) {
+                return None;
+            }
             if let Some(entry) = inner.entries.get(&key) {
                 return entry.assets.get(path).cloned();
             }
-        }
+            inner.generation
+        };
         let objects_dir = self.objects_dir.as_ref()?;
+        let _scratch = ledger
+            .reserve(
+                &format!("asset-load-{installation_id}"),
+                &[(Resource::HostBytes, (PACKAGE_LIMIT + EXPANDED_LIMIT) as u64)],
+            )
+            .ok()?;
         let object_name = format!(
             "{}-{}.irisplugin",
             installation_id,
@@ -167,8 +224,34 @@ impl AssetStore {
         }
         let assets = pkg.assets();
         let found = assets.get(path).cloned();
-        self.insert(installation_id, content_digest, assets);
+        if !is_active() {
+            return None;
+        }
+        let cached_bytes = assets
+            .iter()
+            .map(|(k, v)| k.len().saturating_add(v.len()))
+            .sum::<usize>();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.generation != observed_gen || inner.is_tombstoned(&key) {
+            return None;
+        }
+        if cached_bytes <= MAX_CACHED_ASSET_BYTES {
+            inner.insert_entry(key, assets, cached_bytes);
+        }
         found
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_cached(&self, installation_id: &str, content_digest: [u8; 32]) -> bool {
+        let key = AssetCacheKey {
+            installation_id: installation_id.to_owned(),
+            content_digest,
+        };
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .contains_key(&key)
     }
 }
 
@@ -182,4 +265,130 @@ pub(crate) fn normalize_asset_path(raw: &str) -> Option<&str> {
 
 fn hex_digest(digest: &[u8; 32]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn build_asset_archive(id: &str, svg: &str) -> (Vec<u8>, [u8; 32]) {
+        let manifest = serde_json::json!({
+            "id": id,
+            "name": "Asset Fixture",
+            "version": "1.0.0",
+            "api_version": iris_api::PLUGIN_API_VERSION,
+            "protocol": 2,
+            "abi": 2,
+            "entry": null,
+            "permissions": [],
+            "workbench": {
+                "view": "assets/view.json",
+                "icons": { "icon": "assets/icon.svg" }
+            }
+        });
+        let view = serde_json::to_vec(&iris_api::WorkbenchViewDoc::new(
+            iris_api::ViewNode::Viewport { id: "stage".into() },
+        ))
+        .unwrap();
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, data) in [
+            ("plugin.json", serde_json::to_vec(&manifest).unwrap()),
+            ("assets/view.json", view),
+            ("assets/icon.svg", svg.as_bytes().to_vec()),
+        ] {
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(&data).unwrap();
+        }
+        let bytes = writer.finish().unwrap().into_inner();
+        let pkg = Package::from_zip(&bytes, Provenance::User).unwrap();
+        (bytes, pkg.digest)
+    }
+
+    #[test]
+    fn asset_store_enforces_tombstones_concurrent_invalidation_and_host_bytes_budget() {
+        let root = std::env::temp_dir().join(format!(
+            "iris-asset-store-test-{}",
+            crate::instance::next_id().unwrap()
+        ));
+        let objects = root.join("objects");
+        std::fs::create_dir_all(&objects).unwrap();
+
+        let (bytes, digest) = build_asset_archive(
+            "vendor.asset_gate",
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16"/></svg>"#,
+        );
+        let inst_id = "0123456789abcdef0123456789abcdef";
+        let obj_path = objects.join(format!("{inst_id}-{}.irisplugin", hex_digest(&digest)));
+        std::fs::write(&obj_path, &bytes).unwrap();
+
+        let store = AssetStore::new(Some(objects));
+        let ledger = Ledger::default();
+
+        // 1. Exhausted Ledger HostBytes rejects transient ZIP decode before opening archive.
+        let _drain = ledger
+            .reserve(
+                &format!("asset-load-{inst_id}"),
+                &[(Resource::HostBytes, 128 << 20)],
+            )
+            .unwrap();
+        assert!(
+            store
+                .load(inst_id, digest, "assets/icon.svg", &ledger, || true)
+                .is_none(),
+            "exhausted HostBytes budget must fail closed on asset decode"
+        );
+        assert!(!store.is_cached(inst_id, digest));
+        drop(_drain);
+
+        // 2. Concurrent invalidation during load (between pre-check and insert) rejects caching.
+        let calls = AtomicUsize::new(0);
+        let res = store.load(inst_id, digest, "assets/icon.svg", &ledger, || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                store.invalidate_version(inst_id, digest);
+            }
+            true
+        });
+        assert!(
+            res.is_none(),
+            "invalidation racing with ZIP decode must reject cache insertion"
+        );
+        assert!(!store.is_cached(inst_id, digest));
+
+        // 3. Tombstoned version refuses disk resurrection even if object file remains on disk.
+        assert!(
+            store
+                .load(inst_id, digest, "assets/icon.svg", &ledger, || true)
+                .is_none(),
+            "tombstoned version must not resurrect from disk"
+        );
+        assert!(!store.is_cached(inst_id, digest));
+
+        // 4. Re-allowing version permits loading and caching, then installation tombstone blocks it.
+        store.allow_version(inst_id, digest);
+        let loaded = store
+            .load(inst_id, digest, "assets/icon.svg", &ledger, || true)
+            .expect("re-allowed active asset must load");
+        assert!(std::str::from_utf8(&loaded).unwrap().contains("<rect"));
+        assert!(store.is_cached(inst_id, digest));
+        assert_eq!(
+            ledger.used(None, Resource::HostBytes),
+            0,
+            "transient ZIP decode reservation must be released after load"
+        );
+
+        store.invalidate_installation(inst_id);
+        assert!(!store.is_cached(inst_id, digest));
+        assert!(
+            store
+                .load(inst_id, digest, "assets/icon.svg", &ledger, || true)
+                .is_none(),
+            "tombstoned installation must never reload from disk"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

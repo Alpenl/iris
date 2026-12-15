@@ -217,6 +217,7 @@ fn bounded_poll_enforces_action_limits_rearms_wake_and_drops_stale_generations()
                 digest: pkg.digest,
                 grants: pkg.manifest.permissions.into_iter().collect(),
                 network: pkg.manifest.network,
+                subtitle_transfer: None,
                 previous: None,
             },
         )
@@ -319,6 +320,7 @@ fn window_session_registers_and_clears_active_stream_on_open_failure_switch_stop
                 digest: pkg.digest,
                 grants: pkg.manifest.permissions.into_iter().collect(),
                 network: pkg.manifest.network,
+                subtitle_transfer: None,
                 previous: None,
             },
         )
@@ -942,6 +944,7 @@ fn install_approved(installer: &mut Installer, zip_bytes: &[u8]) {
                 digest: pkg.digest,
                 grants: pkg.manifest.permissions.into_iter().collect(),
                 network: pkg.manifest.network,
+                subtitle_transfer: None,
                 previous: None,
             },
         )
@@ -1370,6 +1373,7 @@ fn set_statuses_and_clear_all_overlays_detect_opaque_cover_without_flagging_beni
                     digest: pkg.digest,
                     grants: pkg.manifest.permissions.into_iter().collect(),
                     network: pkg.manifest.network,
+                    subtitle_transfer: None,
                     previous: None,
                 },
             )
@@ -2415,6 +2419,166 @@ fn api_0_0_2_modal_actions_conditional_widgets_provider_short_name_and_structure
         })
     );
 
+    ws.shutdown();
+    drop((ws, hub));
+    wait(|| resources.ledger.used(None, Resource::HostBytes) == 0);
+}
+
+#[test]
+fn overlay_revocation_survives_bank_lock_contention_during_same_id_reload() {
+    use iris_api::v2::{
+        HostCommand, Reply,
+        enhance::{CueContent, CueLayout, TimedCue},
+    };
+
+    let dir = TestDir::new("overlay-revocation-contention");
+    let resources = Resources::new().unwrap();
+    let mut installer = Installer::new(dir.0.join("packages"), resources.ledger.clone());
+    let noop = serde_json::to_string(&Reply::<HostCommand>::Ok { ok: Vec::new() }).unwrap();
+    let pkg = build_plugin_zip_with_theme(
+        "test.ov_reload",
+        &[Capability::UiOverlay],
+        None,
+        &command_two_reply_wat(&noop, &noop),
+    );
+    install_approved(&mut installer, &pkg);
+    let rec = installer.record("test.ov_reload").unwrap().unwrap();
+    let owner = rec.installation_id.clone();
+
+    let hub = Hub::new(Config {
+        installer,
+        bootstrap: None,
+        disabled: BTreeSet::new(),
+        runtime: Setup {
+            resources: resources.clone(),
+            state_directory: dir.0.join("state"),
+            temporary_directory: dir.0.join("temp"),
+            vault: CredentialVault::in_memory(),
+            wake: Arc::new(|| {}),
+        },
+    })
+    .unwrap();
+    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    let mut ws = WindowSession::new(client, None);
+    activate_ws(&mut ws, "test.ov_reload");
+    wait(|| {
+        ws.poll();
+        ws.list()
+            .iter()
+            .any(|p| p.id == "test.ov_reload" && p.status == crate::hub::PluginStatus::Ready)
+    });
+
+    let now = Instant::now();
+    ws.update_overlay_clock(0.5, 1.0, false, false, 60.0, now);
+    let _ = ws.reconcile_enhancements(true, 500, now);
+    let bank = ws
+        .enhance
+        .bank
+        .clone()
+        .expect("reconcile_enhancements must allocate OverlayBank for ready UiOverlay plugin");
+
+    // Seed an active cue owned by v1 binding into OverlayBank.
+    let old_binding = ws.enhance.bindings.get(&owner).unwrap().clone();
+    {
+        let mut guard = bank.lock().unwrap();
+        let revision = guard.window().revision;
+        let cues = vec![TimedCue {
+            id: "stale-cue-1".into(),
+            start_ms: 0.into(),
+            duration_ms: 10_000.into(),
+            layout: CueLayout::Top,
+            content: CueContent::Text {
+                text: "STALE".into(),
+                size: 16,
+                color: iris_api::Color::Accent,
+                bold: false,
+                opacity: None,
+                bg: None,
+            },
+        }];
+        let blob_bytes = serde_json::to_vec(&cues).unwrap();
+        let blob =
+            Arc::new(crate::instance::Blob::new(&resources.ledger, &owner, blob_bytes).unwrap());
+        guard
+            .submit(
+                &owner,
+                ws.generation().media,
+                ws.generation(),
+                "danmaku",
+                revision,
+                &blob,
+                false,
+            )
+            .unwrap();
+    }
+    assert!(
+        matches!(
+            ws.step_overlay_frame(true, now),
+            super::effects::OverlayStep::Updated {
+                frame: Some(ref f),
+                ..
+            } if !f.cues.is_empty()
+        ),
+        "seeded cue must be visible before reload"
+    );
+
+    // Disable & re-enable `test.ov_reload` so the same `installation_id` gets a fresh live
+    // Binding while `old_binding` (retained in `ws.enhance.bindings`) is now dead!
+    ws.client.set_enabled("test.ov_reload", false).unwrap();
+    wait(|| {
+        ws.poll();
+        !old_binding.is_live()
+    });
+    ws.client.set_enabled("test.ov_reload", true).unwrap();
+    activate_ws(&mut ws, "test.ov_reload");
+    wait(|| {
+        ws.poll();
+        ws.list().iter().any(|p| {
+            p.id == "test.ov_reload"
+                && p.status == crate::hub::PluginStatus::Ready
+                && p.binding
+                    .as_ref()
+                    .is_some_and(|b| b.is_live() && !Arc::ptr_eq(b, &old_binding))
+        })
+    });
+
+    // Simulate background worker holding `bank.lock()` right when `reconcile_enhancements` runs.
+    let held_lock = bank.lock().unwrap();
+    let (revoked, _) = ws.reconcile_enhancements(true, 500, now);
+    assert!(revoked.revoked_owners.contains(&owner));
+    assert!(
+        ws.enhance.pending_overlay_revocations.contains(&owner),
+        "contended revocation must be recorded in pending_overlay_revocations"
+    );
+    assert!(
+        !ws.enhance.bindings.contains_key(&owner),
+        "same-id reloaded binding must NOT be inserted while revocation is still pending"
+    );
+    drop(held_lock);
+
+    // Once lock is released, reconciling drains pending revocation, removes stale cues,
+    // and registers the reloaded live binding.
+    let _ = ws.reconcile_enhancements(true, 500, now);
+    assert!(ws.enhance.pending_overlay_revocations.is_empty());
+    assert!(
+        ws.enhance
+            .bindings
+            .get(&owner)
+            .is_some_and(|b| b.is_live() && !Arc::ptr_eq(b, &old_binding))
+    );
+    let step = ws.step_overlay_frame(true, now);
+    assert!(
+        match step {
+            super::effects::OverlayStep::Empty => true,
+            super::effects::OverlayStep::Updated { frame, .. } => {
+                frame.is_none_or(|f| f.cues.is_empty())
+            }
+            super::effects::OverlayStep::Busy { .. } => false,
+        },
+        "stale v1 overlay cues must be completely revoked before v2 renders"
+    );
+
+    drop(old_binding);
     ws.shutdown();
     drop((ws, hub));
     wait(|| resources.ledger.used(None, Resource::HostBytes) == 0);

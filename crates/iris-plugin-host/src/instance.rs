@@ -10,7 +10,7 @@ use iris_api::v2::{
 };
 use iris_base::net::http_client::HttpCancel;
 use iris_base::rt::{CancelToken, Deadline};
-use iris_core::bounded_json::{decode, decode_exact};
+use iris_core::bounded_json::decode_exact;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -286,7 +286,9 @@ impl Instance {
         if input.is_empty() {
             return Err(ErrorCode::InvalidArgument);
         }
-        decode::<serde::de::IgnoredAny>(input, MESSAGE_LIMIT).map_err(json_error)?;
+        if input.len() > MESSAGE_LIMIT {
+            return Err(ErrorCode::QuotaExceeded);
+        }
         let _scratch = self.store.data().ledger.reserve(
             &self.store.data().owner,
             &[(Resource::HostBytes, (MESSAGE_LIMIT * 2) as u64)],

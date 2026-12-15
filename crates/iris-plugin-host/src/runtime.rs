@@ -272,7 +272,7 @@ impl Control {
                 capabilities: installed.grants.clone(),
                 snapshot: None,
             };
-            actor.send(
+            actor.send_init(
                 iris_core::bounded_json::encode(&event, iris_api::v2::MESSAGE_LIMIT)
                     .map_err(json_error)?,
             )?;
@@ -342,7 +342,10 @@ impl Control {
         let ledger = &self.setup.resources.ledger;
         (ledger.used(owner, Resource::PlaybackSession)
             + ledger.used(owner, Resource::EnhancementTrack)
-            + ledger.used(owner, Resource::StreamStore)) as usize
+            + ledger.used(owner, Resource::StreamStore)
+            + ledger.used(owner, Resource::WebSocket)
+            + ledger.used(owner, Resource::Tcp)
+            + ledger.used(owner, Resource::Http)) as usize
     }
     pub(crate) fn active_tasks_count(&self) -> usize {
         let owner = Some(self.installed.installation_id.as_str());

@@ -333,9 +333,18 @@ impl MediaTrigger {
     }
 }
 
+pub(super) struct SubtitleWindowState {
+    pub session_id: Id,
+    pub media_id: Id,
+    pub track_id: Option<i64>,
+    pub track_revisions: BTreeMap<i64, u64>,
+    pub alive_workbenches: BTreeSet<Id>,
+}
+
 pub(super) struct InboxState {
     media_triggers: BTreeMap<String, MediaTrigger>,
     pub generation: Generation,
+    pub subtitle: SubtitleWindowState,
     pub ready: BTreeSet<String>,
     pub retained_session_owners: BTreeSet<String>,
     pub access: BTreeMap<String, super::runtime::WindowAccess>,
@@ -483,14 +492,6 @@ enum Command {
     RetrySuspended {
         window: Id,
         plugin: String,
-    },
-    SyncSubtitleWindow {
-        window: Id,
-        session_id: Id,
-        media_id: Id,
-        track_id: Option<i64>,
-        track_revisions: BTreeMap<i64, u64>,
-        alive_workbenches: BTreeSet<Id>,
     },
     #[cfg(test)]
     SetStandbyTtl(Duration),
@@ -670,6 +671,13 @@ impl Hub {
             state: Mutex::new(InboxState {
                 media_triggers: BTreeMap::new(),
                 generation,
+                subtitle: SubtitleWindowState {
+                    session_id: id,
+                    media_id: generation.media,
+                    track_id: None,
+                    track_revisions: BTreeMap::new(),
+                    alive_workbenches: BTreeSet::new(),
+                },
                 ready: BTreeSet::new(),
                 retained_session_owners: BTreeSet::new(),
                 access: BTreeMap::new(),
@@ -725,10 +733,22 @@ impl Hub {
         content_digest: [u8; 32],
         normalized_path: &str,
     ) -> Option<Arc<[u8]>> {
-        self.0
-            .0
-            .assets
-            .load(installation_id, content_digest, normalized_path)
+        let is_active = || {
+            self.catalog().plugins.iter().any(|p| {
+                p.status != PluginStatus::Stopping
+                    && p.manifest.is_some()
+                    && p.installed.as_ref().is_some_and(|r| {
+                        r.installation_id == installation_id && r.digest == content_digest
+                    })
+            })
+        };
+        self.0.0.assets.load(
+            installation_id,
+            content_digest,
+            normalized_path,
+            &self.0.0.ledger,
+            is_active,
+        )
     }
 
     pub(crate) fn subtitle_transfers(&self) -> SubtitleTransferRegistry {

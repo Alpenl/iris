@@ -74,7 +74,7 @@ impl StreamReadMemoryProbe {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        actor.send(br#"{"event":"init","role":"stream"}"#.to_vec())?;
+        actor.send_init(br#"{"event":"init","role":"stream"}"#.to_vec())?;
         while !actor.initialized() {
             if Instant::now() >= deadline {
                 return Err(ErrorCode::Timeout);
@@ -139,12 +139,16 @@ pub fn open_host_with_bundled_package(
     let package = Package::from_zip(package_bytes, Provenance::Bundled(&index))?;
     let mut installer =
         Installer::with_bundled(data_dir.join("packages"), resources.ledger.clone(), index);
+    let subtitle_transfer = crate::url_resolver::canonicalize_optional_subtitle_transfer(
+        package.manifest.subtitle_transfer.as_ref(),
+    )?;
     installer.install_bundled(
         package_bytes,
         Approval {
             digest,
             grants: package.manifest.permissions.into_iter().collect(),
             network: package.manifest.network,
+            subtitle_transfer,
             previous: None,
         },
     )?;

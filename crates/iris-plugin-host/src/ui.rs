@@ -394,9 +394,13 @@ impl WindowSession {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_allow_loopback_subtitle_http(&self, allow: bool) {
+    pub(crate) fn set_test_subtitle_loopback_target(
+        &self,
+        approved_endpoint: &str,
+        loopback_port: u16,
+    ) {
         if let Some(transfers) = self.client.subtitle_transfers() {
-            transfers.set_allow_loopback_http(allow);
+            transfers.set_test_loopback_target(approved_endpoint, loopback_port);
         }
     }
 
@@ -428,7 +432,9 @@ impl WindowSession {
             .map(|b| &b.installed)
             .or(info.installed.as_ref())
             .ok_or(ErrorCode::StaleHandle)?;
-        let manifest = info.manifest.as_ref().ok_or(ErrorCode::StaleHandle)?;
+        if info.manifest.is_none() {
+            return Err(ErrorCode::StaleHandle);
+        }
 
         // A delayed confirmation cannot rebind a grant to a different window,
         // media item, subtitle revision or a workbench which has already closed.
@@ -453,7 +459,7 @@ impl WindowSession {
             installed.installation_id.clone(),
             installed.digest,
             &installed.grants,
-            manifest.subtitle_transfer.as_ref(),
+            installed.subtitle_transfer.as_ref(),
             &ledger,
             diagnostics.as_ref(),
         )?;
@@ -468,7 +474,7 @@ impl WindowSession {
     }
 
     fn sync_subtitle_window_to_hub(&self) {
-        let _ = self.client.sync_subtitle_window(
+        self.client.sync_subtitle_window(
             self.subtitle_session_id,
             self.generation().media,
             self.active_subtitle_track_id,
@@ -769,8 +775,12 @@ impl WindowSession {
             owners.insert(lease.owner().to_owned());
         }
         if let Some(bank) = &self.enhance.bank {
-            let guard = bank.lock().unwrap_or_else(PoisonError::into_inner);
-            owners.extend(guard.active_owners());
+            if let Ok(guard) = bank.try_lock() {
+                owners.extend(guard.active_owners());
+            } else {
+                owners.extend(self.enhance.bindings.keys().cloned());
+                owners.extend(self.enhance.pending_overlay_revocations.iter().cloned());
+            }
         }
         for (owner, _) in self.enhance.pending.keys() {
             owners.insert(owner.clone());
@@ -1125,7 +1135,7 @@ impl WindowSession {
     }
 
     /// Lists enabled plugins capable of scoped subtitle translation (`SubtitleTranslate`
-    /// granted, zero raw network capabilities, valid `Manifest.subtitle_transfer`).
+    /// granted, zero raw network capabilities, persisted approved `subtitle_transfer`).
     pub fn subtitle_translators(&self) -> Vec<(&str, &str, &SubtitleTransferSpec)> {
         self.catalog
             .plugins
@@ -1139,7 +1149,13 @@ impl WindowSession {
             })
             .filter_map(|p| {
                 let manifest = p.manifest.as_ref()?;
-                let transfer = manifest.subtitle_transfer.as_ref()?;
+                let installed = p
+                    .binding
+                    .as_ref()
+                    .filter(|b| b.is_live())
+                    .map(|b| &b.installed)
+                    .or(p.installed.as_ref())?;
+                let transfer = installed.subtitle_transfer.as_ref()?;
                 Some((p.id.as_str(), manifest.name.as_str(), transfer))
             })
             .collect()

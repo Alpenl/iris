@@ -269,16 +269,18 @@ impl Client {
         track_id: Option<i64>,
         track_revisions: BTreeMap<i64, u64>,
         alive_workbenches: BTreeSet<Id>,
-    ) -> Result<(), ErrorCode> {
-        let (_, inbox) = self.live()?;
-        self.queue(Command::SyncSubtitleWindow {
-            window: inbox.id,
-            session_id,
-            media_id,
-            track_id,
-            track_revisions,
-            alive_workbenches,
-        })
+    ) {
+        let ClientState::Connected { inbox, .. } = &self.state else {
+            return;
+        };
+        let mut state = inbox.lock();
+        if !state.closed {
+            state.subtitle.session_id = session_id;
+            state.subtitle.media_id = media_id;
+            state.subtitle.track_id = track_id;
+            state.subtitle.track_revisions = track_revisions;
+            state.subtitle.alive_workbenches = alive_workbenches;
+        }
     }
 
     pub(crate) fn access(
@@ -622,6 +624,11 @@ impl Client {
                 generation,
             });
             state.generation = generation;
+            if generation.media != old.media {
+                state.subtitle.media_id = generation.media;
+                state.subtitle.track_id = None;
+                state.subtitle.track_revisions.clear();
+            }
             for owner in &owners {
                 if generation.context != old.context {
                     state.requests.cancel_owner(owner);

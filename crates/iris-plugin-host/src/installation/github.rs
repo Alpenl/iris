@@ -158,9 +158,17 @@ impl Installer {
             .filter(|cap| !prior.grants.contains(cap) && !prior_declared.contains(cap))
             .collect();
         let network_changed = prior.network != package.manifest.network;
+        let manifest_subtitle_transfer =
+            crate::url_resolver::canonicalize_optional_subtitle_transfer(
+                package.manifest.subtitle_transfer.as_ref(),
+            )
+            .map_err(|err| (err, None))?;
+        let subtitle_transfer_changed = prior.subtitle_transfer != manifest_subtitle_transfer;
+        let network_or_transfer_changed = network_changed || subtitle_transfer_changed;
 
         let prior_manifest_unavailable = prior_manifest.is_none();
-        if prior_manifest_unavailable || !new_permissions.is_empty() || network_changed {
+        if prior_manifest_unavailable || !new_permissions.is_empty() || network_or_transfer_changed
+        {
             let version = package.manifest.version.clone();
             drop(package);
             // Only build and retain a compiled Review when the user explicitly opened
@@ -179,7 +187,7 @@ impl Installer {
                 plugin_id,
                 version,
                 new_permissions,
-                network_changed,
+                network_changed: network_or_transfer_changed,
                 prior_manifest_unavailable,
                 review,
             });
@@ -205,16 +213,18 @@ impl Installer {
         let version = package.manifest.version.clone();
         let digest = package.digest;
         let network = prior.network.clone();
+        let subtitle_transfer = prior.subtitle_transfer.clone();
         let prev_pin = Some((prior.installation_id.clone(), prior.digest));
-        drop(package);
 
         let installed = self
-            .install_from(
+            .install_package(
                 &bytes,
+                package,
                 Approval {
                     digest,
                     grants,
                     network,
+                    subtitle_transfer,
                     previous: prev_pin,
                 },
                 Provenance::User,

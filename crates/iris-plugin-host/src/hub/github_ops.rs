@@ -1,24 +1,19 @@
 //! Coordinator worker operations for GitHub plugin package review, silent
 //! same-origin upgrade with capability/network escalation gating, and policy updates.
 
-use std::sync::Arc;
-use std::time::Duration;
-
 use iris_api::v2::{ErrorCode, Id};
-use iris_base::rt::{CancelToken, Deadline};
+use iris_base::rt::CancelToken;
 
 use super::{
-    Notice, PluginStatus, ReviewSummary, RuntimeState,
+    Notice,
     jobs::{DecisionResult, Work, guarded, guarded_detailed},
-    worker::{PendingReview, PendingUpgrade, Worker},
+    worker::{PendingUpgrade, Worker},
 };
 use crate::{
     github::GithubSourceRecord,
-    installation::{GithubUpgradeDecision, Installed, Review, SourceSummaryStore},
-    ledger::Resource,
+    installation::{GithubUpgradeDecision, Installed, Review},
     package::PACKAGE_LIMIT,
 };
-use std::collections::BTreeMap;
 
 impl Worker {
     pub(crate) fn review_github(
@@ -31,34 +26,15 @@ impl Worker {
         if bytes.len() > PACKAGE_LIMIT {
             return Err(ErrorCode::QuotaExceeded);
         }
-        if self.review_slots.len() >= 2 {
-            return Err(ErrorCode::Backpressure);
-        }
-        if self.active_window(window).is_none() {
-            return Err(ErrorCode::Cancelled);
-        }
-        let cancel = CancelToken::new();
-        let worker_cancel = cancel.clone();
-        let installer = self.config.installer.clone();
-        let resources = self.config.runtime.resources.clone();
-        self.submit(true, "review-github", move || Work::Reviewed {
+        self.submit_package_review(
+            window,
             id,
-            result: guarded_detailed(|| {
-                Review::from_github_detailed(bytes, github, &installer, &resources, &worker_cancel)
-            })
-            .map(Box::new),
-        })?;
-        self.reviews.insert(
-            id,
-            PendingReview {
-                window,
-                cancel,
-                expires: Deadline::after(Duration::from_secs(300)),
-                review: None,
+            "review-github",
+            None,
+            move |installer, resources, cancel| {
+                Review::from_github_detailed(bytes, github, &installer, &resources, &cancel)
             },
-        );
-        self.review_slots.insert(id);
-        Ok(())
+        )
     }
 
     pub(crate) fn submit_github_upgrade(
@@ -133,70 +109,9 @@ impl Worker {
                 {
                     return;
                 }
-                let telemetry = self.config.runtime.resources.telemetry.clone();
-                let manifest = meta.as_ref().map(|m| m.manifest.clone());
-                let workbench = meta.as_ref().and_then(|m| m.workbench.clone());
-                if let Some(m) = &meta {
-                    self.shared.assets.insert(
-                        &installed.installation_id,
-                        installed.digest,
-                        m.assets.clone(),
-                    );
-                }
-                let is_declarative = manifest.as_ref().is_some_and(|m| m.entry.is_none());
-                let Some(state) = self.plugins.get_mut(&installed.plugin_id) else {
+                if !self.apply_updated_installation(&installed, meta, false) {
                     return;
-                };
-                let enabled = !self.config.disabled.contains(&installed.plugin_id);
-                let old_identity = state
-                    .record
-                    .as_ref()
-                    .ok()
-                    .map(|r| (r.installation_id.clone(), r.digest));
-                let prev_ui = state.ui_windows.clone();
-                state.stop_with_telemetry(&telemetry);
-                if let Some(control) = state.control.take()
-                    && !control.is_quiescent()
-                {
-                    self.retiring.push(control);
                 }
-                state.record = Ok(installed.clone());
-                state.manifest = manifest;
-                state.workbench = workbench;
-                state.source_summaries = BTreeMap::new();
-                let _ = SourceSummaryStore::invalidate(
-                    &self.config.runtime.state_directory,
-                    &installed.installation_id,
-                );
-                state.enabled = enabled;
-                state.failure = None;
-                state.fault_suspended = false;
-                state.consecutive_init_failures = 0;
-                state.last_fault_error = None;
-                state.runtime_auto_paused = false;
-                state.status = if enabled {
-                    PluginStatus::Dormant
-                } else {
-                    PluginStatus::Disabled
-                };
-                state.runtime_state = if enabled {
-                    RuntimeState::Dormant
-                } else {
-                    RuntimeState::Disabled
-                };
-                state.restart = enabled && is_declarative;
-                if enabled && !is_declarative && !prev_ui.is_empty() {
-                    state.want_windows = prev_ui.clone();
-                    state.ui_windows = prev_ui;
-                }
-                if let Some((old_id, old_digest)) = old_identity {
-                    if old_digest != installed.digest {
-                        self.shared.assets.invalidate_version(&old_id, old_digest);
-                    }
-                    self.shared.subtitle_transfers.revoke_installation(&old_id);
-                    self.fail_plugin_requests(&installed.plugin_id, &old_id, ErrorCode::Cancelled);
-                }
-                self.dirty = true;
                 if let Some(win) = self.active_window(window)
                     && let Err(err) = win.inbox.push(Notice::GithubUpdated {
                         installed,
@@ -226,7 +141,7 @@ impl Worker {
                     return;
                 }
                 let presented = if let Some(review) = review {
-                    match self.present_github_review(window, *review) {
+                    match self.present_package_review(window, *review, None) {
                         Ok(()) => true,
                         Err(err) => {
                             self.error(window, Some(plugin_id.clone()), None, err, None);
@@ -260,43 +175,6 @@ impl Worker {
                 }
             }
         }
-    }
-
-    fn present_github_review(&mut self, window: Id, mut review: Review) -> Result<(), ErrorCode> {
-        if self.review_slots.len() >= 2 {
-            return Err(ErrorCode::Backpressure);
-        }
-        let Some(win) = self.active_window(window) else {
-            return Err(ErrorCode::Cancelled);
-        };
-        let inbox = win.inbox.clone();
-        let id = super::super::instance::next_id().map(Id)?;
-        let lease = self
-            .shared
-            .ledger
-            .reserve("host-coordinator", &[(Resource::HostBytes, 2 << 20)])?;
-        let summary = Arc::new(ReviewSummary {
-            id,
-            manifest: review.manifest().clone(),
-            digest: review.digest(),
-            previous: review.previous().cloned(),
-            archived: review.archived().cloned(),
-            github: review.github().cloned(),
-            _lease: lease,
-        });
-        inbox.push(Notice::Review(summary))?;
-        review.refresh_expiry();
-        self.reviews.insert(
-            id,
-            PendingReview {
-                window,
-                cancel: CancelToken::new(),
-                expires: Deadline::after(Duration::from_secs(300)),
-                review: Some(review),
-            },
-        );
-        self.review_slots.insert(id);
-        Ok(())
     }
 
     pub(crate) fn submit_github_policy(

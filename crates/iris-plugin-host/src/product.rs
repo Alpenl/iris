@@ -265,9 +265,11 @@ impl PluginHost {
         if shutdown.load(Ordering::Acquire) {
             return None;
         }
-        let slot = hub.lock().unwrap_or_else(|e| e.into_inner());
-        slot.as_ref()?
-            .load_package_asset(installation_id, content_digest, normalized_path)
+        let hub = {
+            let slot = hub.lock().unwrap_or_else(|e| e.into_inner());
+            slot.clone()?
+        };
+        hub.load_package_asset(installation_id, content_digest, normalized_path)
     }
 
     /// Inspects installed plugins and fault records read-only without spawning

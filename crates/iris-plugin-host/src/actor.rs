@@ -244,6 +244,10 @@ impl Actor {
         Ok(Self { shared, updates })
     }
 
+    pub(crate) fn send_init(&self, bytes: Vec<u8>) -> Result<(), ErrorCode> {
+        self.shared.send_trusted(bytes, true, None)
+    }
+    #[cfg(test)]
     pub(crate) fn send(&self, bytes: Vec<u8>) -> Result<(), ErrorCode> {
         self.shared.send(bytes, None)
     }
@@ -300,7 +304,7 @@ impl Actor {
         let blob = DetachedBlob::reserve(&self.shared.ledger, &self.shared.owner, blob)?;
         object.insert("context_blob".into(), serde_json::json!(id));
         let bytes = iris_core::bounded_json::encode(&event, MESSAGE_LIMIT).map_err(json_error)?;
-        self.shared.send(bytes, Some((id, blob)))
+        self.shared.send_trusted(bytes, false, Some((id, blob)))
     }
     pub(crate) fn poll(&self) -> Option<Update> {
         let (lock, cv) = &*self.updates;

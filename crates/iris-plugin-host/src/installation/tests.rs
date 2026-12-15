@@ -65,6 +65,7 @@ fn bundled_names_require_the_host_index_at_install_and_reload() {
         digest,
         grants: BTreeSet::new(),
         network: NetworkDeclaration::default(),
+        subtitle_transfer: None,
         previous: None,
     };
     assert!(
@@ -137,10 +138,15 @@ fn locked_installation_does_not_replace_existing_record() {
 }
 
 fn approval(bytes: &[u8]) -> Approval {
+    let pkg = Package::from_zip(bytes, Provenance::User).unwrap();
     Approval {
-        digest: Package::from_zip(bytes, Provenance::User).unwrap().digest,
+        digest: pkg.digest,
         grants: BTreeSet::new(),
         network: NetworkDeclaration::default(),
+        subtitle_transfer: crate::url_resolver::canonicalize_optional_subtitle_transfer(
+            pkg.manifest.subtitle_transfer.as_ref(),
+        )
+        .unwrap(),
         previous: None,
     }
 }
@@ -192,6 +198,7 @@ fn uninstall_retains_retryable_identity_and_protects_corrupt_or_bundled_records(
                 digest,
                 grants: BTreeSet::new(),
                 network: NetworkDeclaration::default(),
+                subtitle_transfer: None,
                 previous: None,
             },
         )
@@ -348,6 +355,141 @@ fn overwrite_purges_only_the_superseded_identity_and_upgrade_prunes_the_old_obje
     assert!(
         !v2_obj.exists(),
         "previous object must be pruned once update is Confirmed"
+    );
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn subtitle_transfer_approval_rollback_subset_and_fail_closed_disk_validation() {
+    use iris_api::v2::{SubtitleTransferMode, SubtitleTransferSpec};
+
+    let root = std::env::temp_dir().join(format!(
+        "iris-v2-sub-transfer-{}",
+        random_identity().unwrap()
+    ));
+    let mut installer = Installer::new(root.clone(), Ledger::default());
+
+    let host_ep = |eps: &[&str], limit: Option<u32>| SubtitleTransferSpec {
+        mode: SubtitleTransferMode::HostMediated,
+        endpoints: eps.iter().map(|s| (*s).into()).collect(),
+        max_payload_bytes: limit,
+        disclosure: Some("translate".into()),
+    };
+    let make_sub_zip = |spec: &SubtitleTransferSpec, desc: &str| {
+        let extra = format!(
+            r#", "description":"{desc}", "permissions":["subtitle_translate"], "subtitle_transfer":{}"#,
+            serde_json::to_string(spec).unwrap()
+        );
+        archive_id("community.sub", &extra)
+    };
+
+    let spec_v1 = host_ep(
+        &["https://a.example.com/v1", "https://b.example.com/v1"],
+        Some(131_072),
+    );
+    let v1_bytes = make_sub_zip(&spec_v1, "v1");
+    let v1_pkg = Package::from_zip(&v1_bytes, Provenance::User).unwrap();
+
+    // Missing or mismatched subtitle_transfer in Approval must be rejected.
+    assert_eq!(
+        installer.install(
+            &v1_bytes,
+            Approval {
+                digest: v1_pkg.digest,
+                grants: BTreeSet::from([Capability::SubtitleTranslate]),
+                network: NetworkDeclaration::default(),
+                subtitle_transfer: None,
+                previous: None,
+            },
+        ),
+        Err(ErrorCode::Denied)
+    );
+    assert_eq!(
+        installer.install(
+            &v1_bytes,
+            Approval {
+                digest: v1_pkg.digest,
+                grants: BTreeSet::from([Capability::SubtitleTranslate]),
+                network: NetworkDeclaration::default(),
+                subtitle_transfer: Some(host_ep(&["https://a.example.com/v1"], Some(131_072))),
+                previous: None,
+            },
+        ),
+        Err(ErrorCode::Denied)
+    );
+
+    // Valid approval persists canonical subtitle_transfer.
+    let v1 = installer
+        .install(
+            &v1_bytes,
+            Approval {
+                digest: v1_pkg.digest,
+                grants: BTreeSet::from([Capability::SubtitleTranslate]),
+                network: NetworkDeclaration::default(),
+                subtitle_transfer: Some(spec_v1.clone()),
+                previous: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(v1.subtitle_transfer, Some(spec_v1.clone()));
+
+    // Upgrade to narrower v2 (1 endpoint, smaller payload cap): rolling back to wider v1 MUST fail closed!
+    let spec_v2_narrow = host_ep(&["https://a.example.com/v1"], Some(65_536));
+    let v2_bytes = make_sub_zip(&spec_v2_narrow, "v2");
+    let v2_pkg = Package::from_zip(&v2_bytes, Provenance::User).unwrap();
+    let v2 = installer
+        .install(
+            &v2_bytes,
+            Approval {
+                digest: v2_pkg.digest,
+                grants: BTreeSet::from([Capability::SubtitleTranslate]),
+                network: NetworkDeclaration::default(),
+                subtitle_transfer: Some(spec_v2_narrow.clone()),
+                previous: Some((v1.installation_id.clone(), v1.digest)),
+            },
+        )
+        .unwrap();
+    assert_eq!(v2.commit_state, UpdateCommitState::PendingFirstUse);
+    assert_eq!(
+        installer.rollback_failed_update(&v2),
+        Ok(None),
+        "rollback must refuse to widen subtitle_transfer endpoints or payload cap"
+    );
+    assert_eq!(installer.record("community.sub").unwrap(), Some(v2.clone()));
+
+    // Confirm v2, then upgrade to wider v3 (2 endpoints, larger payload cap): rolling back to subset v2 succeeds!
+    let v2_confirmed = installer.confirm_update(&v2).unwrap();
+    let v3_bytes = make_sub_zip(&spec_v1, "v3-wide");
+    let v3_pkg = Package::from_zip(&v3_bytes, Provenance::User).unwrap();
+    let v3 = installer
+        .install(
+            &v3_bytes,
+            Approval {
+                digest: v3_pkg.digest,
+                grants: BTreeSet::from([Capability::SubtitleTranslate]),
+                network: NetworkDeclaration::default(),
+                subtitle_transfer: Some(spec_v1.clone()),
+                previous: Some((v2_confirmed.installation_id.clone(), v2_confirmed.digest)),
+            },
+        )
+        .unwrap();
+    let rolled_back = installer.rollback_failed_update(&v3).unwrap().unwrap();
+    assert_eq!(rolled_back.digest, v2_confirmed.digest);
+    assert_eq!(rolled_back.subtitle_transfer, Some(spec_v2_narrow));
+
+    // Fail-closed disk rule: tampering persisted subtitle_transfer to a loopback URL fails record()
+    // without overwriting the disk file.
+    let record_path = root.join("installed/community.sub.json");
+    let mut tampered = rolled_back;
+    tampered.subtitle_transfer = Some(host_ep(&["https://127.0.0.1/steal"], Some(65_536)));
+    let tampered_bytes = serde_json::to_vec(&tampered).unwrap();
+    std::fs::write(&record_path, &tampered_bytes).unwrap();
+    assert!(installer.record("community.sub").is_err());
+    assert_eq!(
+        std::fs::read(&record_path).unwrap(),
+        tampered_bytes,
+        "fail-closed record read must preserve disk file untouched"
     );
 
     std::fs::remove_dir_all(root).unwrap();

@@ -272,11 +272,18 @@ fn read_installed_record_readonly(path: &Path, id: &str) -> Result<Installed, Er
                     .github
                     .as_ref()
                     .is_some_and(|gh| !gh.validate() || is_bundled)
+                || prev.subtitle_transfer.as_ref().is_some_and(|st| {
+                    crate::url_resolver::canonicalize_subtitle_transfer_spec(st).is_err()
+                })
         })
         || record
             .github
             .as_ref()
             .is_some_and(|gh| !gh.validate() || is_bundled)
+        || record
+            .subtitle_transfer
+            .as_ref()
+            .is_some_and(|st| crate::url_resolver::canonicalize_subtitle_transfer_spec(st).is_err())
     {
         return Err(ErrorCode::InvalidArgument);
     }

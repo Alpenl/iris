@@ -18,23 +18,26 @@ use crate::{
     diagnostics::{DiagnosticSource, DiagnosticsStore},
     instance::{Blob, next_id},
     ledger::{Ledger, Resource},
-    url_resolver::validate_headers,
+    url_resolver::{
+        canonicalize_subtitle_transfer_spec, has_forbidden_encoded_path_chars,
+        is_non_public_transfer_host, normalize_subtitle_transfer_url, validate_headers,
+    },
 };
 use iris_api::v2::{
     Capability, ErrorCode, Generation, HostEvent, Id, SubtitleTransferMode, SubtitleTransferSpec,
     enhance::SubtitleFormat,
 };
 use iris_base::net::http_client::{
-    AddressKind, ConnectionPolicy, HttpBody, HttpCancel, HttpClientError, HttpProxyMode,
-    NetworkScope, address_kind, connect_http_transport, http_request_target,
-    is_public_or_tun_domain_ip,
+    AddressKind, ChunkedReader, ConnectionPolicy, HttpCancel, HttpClientError, HttpProxyMode,
+    NetworkScope, ParsedResponseHead, address_kind, connect_http_transport, http_request_target,
+    is_public_or_tun_domain_ip, parse_response_head,
 };
 use std::{
     any::Any,
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     io::{Read, Write},
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -114,7 +117,8 @@ pub(crate) struct PreparedSubtitleTransfer {
     pub cancel: HttpCancel,
     pub ledger: Ledger,
     pub owner: String,
-    pub allow_loopback_http: bool,
+    #[cfg(test)]
+    pub test_loopback_port: Option<u16>,
 }
 
 #[derive(Clone, Debug)]
@@ -139,7 +143,7 @@ struct GrantEntry {
 struct RegistryInner {
     grants: BTreeMap<Id, GrantEntry>,
     #[cfg(test)]
-    allow_loopback_http: bool,
+    test_loopback_ports: BTreeMap<String, u16>,
 }
 
 #[derive(Clone, Default)]
@@ -149,11 +153,18 @@ pub(crate) struct SubtitleTransferRegistry {
 
 impl SubtitleTransferRegistry {
     #[cfg(test)]
-    pub(crate) fn set_allow_loopback_http(&self, allow: bool) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .allow_loopback_http = allow;
+    pub(crate) fn set_test_loopback_target(&self, approved_endpoint: &str, loopback_port: u16) {
+        if let Ok(url) = normalize_subtitle_transfer_url(approved_endpoint)
+            && let Some(host) = url.host_str()
+            && let Some(port) = url.port_or_known_default()
+        {
+            let key = format!("{}:{port}", host.to_ascii_lowercase());
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .test_loopback_ports
+                .insert(key, loopback_port);
+        }
     }
 
     /// Validates all preconditions and issues a single-use [`SubtitleTransferGrant`]
@@ -189,27 +200,8 @@ impl SubtitleTransferRegistry {
         let Some(spec) = transfer_spec else {
             return Err(reject(ErrorCode::Denied, "subtitle_transfer_spec_missing"));
         };
-        let allow_loopback = self.allow_loopback_http();
-        let spec_valid = if allow_loopback {
-            match spec.mode {
-                SubtitleTransferMode::LocalOnly => spec.endpoints.is_empty(),
-                SubtitleTransferMode::HostMediated => {
-                    !spec.endpoints.is_empty()
-                        && spec
-                            .endpoints
-                            .iter()
-                            .all(|ep| normalize_transfer_url(ep, true).is_ok())
-                }
-            }
-        } else {
-            spec.validate().is_ok()
-        };
-        if !spec_valid {
-            return Err(reject(
-                ErrorCode::InvalidArgument,
-                "subtitle_transfer_spec_invalid",
-            ));
-        }
+        let spec = canonicalize_subtitle_transfer_spec(spec)
+            .map_err(|_| reject(ErrorCode::InvalidArgument, "subtitle_transfer_spec_invalid"))?;
         if !is_valid_lang_tag(&params.target_lang)
             || params
                 .source_lang
@@ -251,19 +243,17 @@ impl SubtitleTransferRegistry {
                         "subtitle_host_mediated_destination_required",
                     ));
                 };
-                let normalized_dest = normalize_transfer_url(dest, allow_loopback)
+                let normalized_dest = normalize_subtitle_transfer_url(dest)
                     .map_err(|code| reject(code, "subtitle_destination_invalid"))?;
-                let declared_match = spec.endpoints.iter().any(|ep| {
-                    normalize_transfer_url(ep, allow_loopback)
-                        .is_ok_and(|cand| cand == normalized_dest)
-                });
+                let normalized_dest_str = normalized_dest.to_string();
+                let declared_match = spec.endpoints.iter().any(|ep| ep == &normalized_dest_str);
                 if !declared_match {
                     return Err(reject(
                         ErrorCode::Denied,
                         "subtitle_destination_not_declared",
                     ));
                 }
-                Some(normalized_dest.to_string())
+                Some(normalized_dest_str)
             }
         };
 
@@ -388,16 +378,8 @@ impl SubtitleTransferRegistry {
 
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let allow_loopback = {
-            #[cfg(test)]
-            {
-                inner.allow_loopback_http
-            }
-            #[cfg(not(test))]
-            {
-                false
-            }
-        };
+        #[cfg(test)]
+        let loopback_ports = inner.test_loopback_ports.clone();
         let Some(entry) = inner.grants.get_mut(&request_id) else {
             return Err(reject(
                 ErrorCode::Denied,
@@ -425,7 +407,7 @@ impl SubtitleTransferRegistry {
                 "subtitle_transfer_missing_destination",
             ));
         };
-        let pinned_url = resolve_pinned_endpoint(approved_raw, endpoint, allow_loopback)
+        let pinned_url = resolve_pinned_endpoint(approved_raw, endpoint)
             .map_err(|code| reject(code, "subtitle_transfer_destination_mismatch"))?;
 
         let effective_content_type = resolve_content_type(content_type, headers)
@@ -451,8 +433,15 @@ impl SubtitleTransferRegistry {
             .map_err(|code| reject(code, "subtitle_transfer_invalid_headers"))?;
 
         // Single-use lock-in before releasing mutex and starting network I/O.
-        entry.grant.transfer_executed = true;
         let cancel = entry.cancel.child().map_err(|_| ErrorCode::Cancelled)?;
+        entry.grant.transfer_executed = true;
+        #[cfg(test)]
+        let test_loopback_port = pinned_url.host_str().and_then(|host| {
+            let port = pinned_url.port_or_known_default()?;
+            loopback_ports
+                .get(&format!("{}:{port}", host.to_ascii_lowercase()))
+                .copied()
+        });
         Ok(PreparedSubtitleTransfer {
             request_id,
             transfer_id,
@@ -462,8 +451,22 @@ impl SubtitleTransferRegistry {
             cancel,
             ledger: entry.ledger.clone(),
             owner: entry.grant.installation_id.clone(),
-            allow_loopback_http: allow_loopback,
+            #[cfg(test)]
+            test_loopback_port,
         })
+    }
+
+    /// Rolls back `transfer_executed` when background submission fails (e.g. `IoPool`
+    /// backpressure) before any network I/O has started.
+    pub(crate) fn release_unstarted_transfer(&self, request_id: Id, transfer_id: Id) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = inner.grants.get_mut(&request_id)
+            && entry.grant.transfer_ref == Some(transfer_id)
+            && !entry.grant.completed
+            && !entry.grant.revoked
+        {
+            entry.grant.transfer_executed = false;
+        }
     }
 
     /// Re-verifies every binding on `HostCommand::SubmitTranslatedSubtitle` and
@@ -698,20 +701,6 @@ impl SubtitleTransferRegistry {
             })
             .count()
     }
-
-    fn allow_loopback_http(&self) -> bool {
-        #[cfg(test)]
-        {
-            self.inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .allow_loopback_http
-        }
-        #[cfg(not(test))]
-        {
-            false
-        }
-    }
 }
 
 /// Executes ONE strictly pinned, non-redirecting bounded HTTP POST request on
@@ -842,13 +831,16 @@ fn run_pinned_post(plan: &PreparedSubtitleTransfer) -> Result<(u16, Vec<u8>), Er
         return Err(ErrorCode::Cancelled);
     }
     let deadline = Instant::now() + SUBTITLE_HTTP_TIMEOUT;
-    let mut connect_url = plan.url.clone();
-    let scope = if cfg!(test) && plan.allow_loopback_http && is_loopback_url(&plan.url) {
-        if connect_url.scheme() == "https" {
-            let _ = connect_url.set_scheme("http");
-        }
-        NetworkScope::new(connect_url.clone())
+    #[cfg(test)]
+    let (connect_url, scope) = if let Some(port) = plan.test_loopback_port {
+        let mut url = Url::parse(&format!("http://127.0.0.1:{port}"))
+            .map_err(|_| ErrorCode::InvalidArgument)?;
+        url.set_path(plan.url.path());
+        url.set_query(plan.url.query());
+        let scope = NetworkScope::new(url.clone());
+        (url, scope)
     } else {
+        let connect_url = plan.url.clone();
         if connect_url.scheme() != "https" {
             return Err(ErrorCode::Denied);
         }
@@ -858,8 +850,25 @@ fn run_pinned_post(plan: &PreparedSubtitleTransfer) -> Result<(u16, Vec<u8>), Er
             plan.ledger.clone(),
             plan.owner.clone(),
         )?);
-        NetworkScope::authorized(connect_url.clone(), policy)
-            .map_err(|err| map_transport_error(&err, &plan.cancel))?
+        let scope = NetworkScope::authorized(connect_url.clone(), policy)
+            .map_err(|err| map_transport_error(&err, &plan.cancel))?;
+        (connect_url, scope)
+    };
+    #[cfg(not(test))]
+    let (connect_url, scope) = {
+        let connect_url = plan.url.clone();
+        if connect_url.scheme() != "https" {
+            return Err(ErrorCode::Denied);
+        }
+        let policy = Arc::new(PinnedPublicPolicy::for_url(
+            &connect_url,
+            plan.cancel.clone(),
+            plan.ledger.clone(),
+            plan.owner.clone(),
+        )?);
+        let scope = NetworkScope::authorized(connect_url.clone(), policy)
+            .map_err(|err| map_transport_error(&err, &plan.cancel))?;
+        (connect_url, scope)
     };
     let (mut transport, _registration, proxy_mode) =
         connect_http_transport(&connect_url, &scope, &plan.cancel, Some(deadline))
@@ -912,77 +921,128 @@ fn run_pinned_post(plan: &PreparedSubtitleTransfer) -> Result<(u16, Vec<u8>), Er
             }
         })?;
 
-    // Read response head + bounded body (NO redirect following — 3xx is returned raw/rejected).
+    read_pinned_http_response(transport, &plan.cancel, deadline)
+}
+
+fn read_pinned_http_response<R: Read>(
+    mut transport: R,
+    cancel: &HttpCancel,
+    deadline: Instant,
+) -> Result<(u16, Vec<u8>), ErrorCode> {
+    // Read response head + bounded body (NO redirect following — 3xx is returned raw).
     let mut raw = Vec::with_capacity(4096);
     let mut buf = [0u8; 4096];
-    let header_end = loop {
-        if plan.cancel.is_cancelled() {
+    let ParsedResponseHead {
+        status,
+        header_end,
+        headers: resp_headers,
+        ..
+    } = loop {
+        if cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
         }
         if Instant::now() >= deadline {
             return Err(ErrorCode::Timeout);
         }
-        let n = transport.read(&mut buf).map_err(|_| ErrorCode::IoError)?;
+        if !raw.is_empty() {
+            match parse_response_head(&raw) {
+                Ok(Some(parsed)) => break parsed,
+                Ok(None) => {}
+                Err(_) => return Err(ErrorCode::IoError),
+            }
+        }
+        if raw.len() >= SUBTITLE_RESPONSE_HEADER_LIMIT {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        let max_read = (SUBTITLE_RESPONSE_HEADER_LIMIT - raw.len()).min(buf.len());
+        let n = transport.read(&mut buf[..max_read]).map_err(|_| {
+            if cancel.is_cancelled() {
+                ErrorCode::Cancelled
+            } else if Instant::now() >= deadline {
+                ErrorCode::Timeout
+            } else {
+                ErrorCode::IoError
+            }
+        })?;
         if n == 0 {
             return Err(ErrorCode::IoError);
         }
-        if raw.len().saturating_add(n) > SUBTITLE_RESPONSE_HEADER_LIMIT {
-            return Err(ErrorCode::QuotaExceeded);
-        }
         raw.extend_from_slice(&buf[..n]);
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
     };
-    let mut header_slots = [httparse::EMPTY_HEADER; 64];
-    let mut parsed = httparse::Response::new(&mut header_slots);
-    if !parsed
-        .parse(&raw[..header_end])
-        .map_err(|_| ErrorCode::IoError)?
-        .is_complete()
+
+    if let Some(ce) = resp_headers.get("content-encoding")
+        && !ce.trim().is_empty()
+        && !ce.trim().eq_ignore_ascii_case("identity")
     {
+        return Err(ErrorCode::Unsupported);
+    }
+
+    let is_chunked = match resp_headers.get("transfer-encoding").map(|s| s.trim()) {
+        Some(te) if te.eq_ignore_ascii_case("chunked") => true,
+        Some(_) => return Err(ErrorCode::IoError),
+        None => false,
+    };
+    if is_chunked && resp_headers.contains_key("content-length") {
         return Err(ErrorCode::IoError);
     }
-    let status = parsed.code.ok_or(ErrorCode::IoError)?;
-    let mut content_length: Option<u64> = None;
-    let mut chunked = false;
-    for h in parsed.headers {
-        if h.name.eq_ignore_ascii_case("content-length") {
-            let val = std::str::from_utf8(h.value).map_err(|_| ErrorCode::IoError)?;
-            content_length = Some(val.trim().parse::<u64>().map_err(|_| ErrorCode::IoError)?);
-        } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
-            let val = std::str::from_utf8(h.value).map_err(|_| ErrorCode::IoError)?;
-            if val.to_ascii_lowercase().contains("chunked") {
-                chunked = true;
+    let content_length = match resp_headers.get("content-length").map(|s| s.trim()) {
+        Some(val) => {
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ErrorCode::IoError);
+            }
+            Some(val.parse::<u64>().map_err(|_| ErrorCode::IoError)?)
+        }
+        None => None,
+    };
+
+    if matches!(status, 204 | 304) {
+        return Ok((status, Vec::new()));
+    }
+
+    let prefix = raw.split_off(header_end);
+    let reader = std::io::Cursor::new(prefix).chain(transport);
+    enum TransferBody<R: Read> {
+        Chunked(Box<ChunkedReader<R>>),
+        Fixed(std::io::Take<R>),
+        CloseDelimited(R),
+    }
+    impl<R: Read> Read for TransferBody<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self {
+                Self::Chunked(r) => r.read(buf),
+                Self::Fixed(r) => r.read(buf),
+                Self::CloseDelimited(r) => r.read(buf),
             }
         }
     }
-    let prefix = raw.split_off(header_end);
-    let reader = std::io::Cursor::new(prefix).chain(transport);
-    let mut body_stream = if chunked {
-        HttpBody::Chunked(Box::new(iris_base::net::http_client::ChunkedReader::new(
-            reader,
-        )))
+    let mut body_stream = if is_chunked {
+        TransferBody::Chunked(Box::new(ChunkedReader::new(reader)))
     } else if let Some(len) = content_length {
         if len > SUBTITLE_TRANSFER_MAX_BYTES as u64 {
             return Err(ErrorCode::QuotaExceeded);
         }
-        HttpBody::Fixed(reader, len)
+        TransferBody::Fixed(reader.take(len))
     } else {
-        HttpBody::CloseDelimited(reader)
+        TransferBody::CloseDelimited(reader)
     };
     let mut body = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
-        if plan.cancel.is_cancelled() {
+        if cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
         }
         if Instant::now() >= deadline {
             return Err(ErrorCode::Timeout);
         }
-        let n = body_stream
-            .read(&mut chunk)
-            .map_err(|_| ErrorCode::IoError)?;
+        let n = body_stream.read(&mut chunk).map_err(|_| {
+            if cancel.is_cancelled() {
+                ErrorCode::Cancelled
+            } else if Instant::now() >= deadline {
+                ErrorCode::Timeout
+            } else {
+                ErrorCode::IoError
+            }
+        })?;
         if n == 0 {
             break;
         }
@@ -990,6 +1050,12 @@ fn run_pinned_post(plan: &PreparedSubtitleTransfer) -> Result<(u16, Vec<u8>), Er
             return Err(ErrorCode::QuotaExceeded);
         }
         body.extend_from_slice(&chunk[..n]);
+    }
+    if !is_chunked
+        && let Some(expected_len) = content_length
+        && (body.len() as u64) < expected_len
+    {
+        return Err(ErrorCode::IoError);
     }
     Ok((status, body))
 }
@@ -1081,53 +1147,6 @@ fn is_valid_lang_tag(lang: &str) -> bool {
         && lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-fn is_loopback_url(url: &Url) -> bool {
-    matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
-}
-
-fn is_non_public_transfer_host(url: &Url) -> bool {
-    match url.host() {
-        Some(Host::Ipv4(v4)) => address_kind(IpAddr::V4(v4)) != AddressKind::Public,
-        Some(Host::Ipv6(v6)) => address_kind(IpAddr::V6(v6)) != AddressKind::Public,
-        Some(Host::Domain(domain)) => {
-            let d = domain.trim_end_matches('.').to_ascii_lowercase();
-            d.is_empty()
-                || d == "localhost"
-                || d.ends_with(".localhost")
-                || d.ends_with(".local")
-                || d.ends_with(".internal")
-                || !d.contains('.')
-        }
-        None => true,
-    }
-}
-
-fn has_forbidden_encoded_path_chars(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return true;
-            }
-            let Some(hi) = (bytes[i + 1] as char).to_digit(16) else {
-                return true;
-            };
-            let Some(lo) = (bytes[i + 2] as char).to_digit(16) else {
-                return true;
-            };
-            let decoded = ((hi << 4) | lo) as u8;
-            if matches!(decoded, b'.' | b'/' | b'\\' | 0x00..=0x1f | 0x7f) {
-                return true;
-            }
-            i += 3;
-            continue;
-        }
-        i += 1;
-    }
-    false
-}
-
 fn resolve_content_type(
     content_type: Option<&str>,
     headers: &[(String, String)],
@@ -1158,42 +1177,14 @@ fn resolve_content_type(
     Ok(resolved)
 }
 
-fn normalize_transfer_url(raw: &str, allow_loopback_http: bool) -> Result<Url, ErrorCode> {
-    if raw.is_empty()
-        || raw.len() > 2048
-        || raw
-            .bytes()
-            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'@' | b'\\' | b'#' | b'*'))
-    {
-        return Err(ErrorCode::InvalidArgument);
-    }
-    let url = Url::parse(raw).map_err(|_| ErrorCode::InvalidArgument)?;
-    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
-        return Err(ErrorCode::Denied);
-    }
-    let scheme_ok = url.scheme() == "https"
-        || (allow_loopback_http && url.scheme() == "http" && is_loopback_url(&url));
-    if !scheme_ok || url.host_str().is_none() {
-        return Err(ErrorCode::Denied);
-    }
-    if !(allow_loopback_http && is_loopback_url(&url)) && is_non_public_transfer_host(&url) {
-        return Err(ErrorCode::Denied);
-    }
-    if has_forbidden_encoded_path_chars(url.path()) {
-        return Err(ErrorCode::Denied);
-    }
-    Ok(url)
-}
-
 /// Strictly pins `requested_endpoint` to `approved_destination`'s exact
 /// `(scheme, host, port)` and approved path prefix. Structurally impossible to
 /// target any host other than `approved_destination`.
 fn resolve_pinned_endpoint(
     approved_destination: &str,
     requested_endpoint: &str,
-    allow_loopback_http: bool,
 ) -> Result<Url, ErrorCode> {
-    let approved = normalize_transfer_url(approved_destination, allow_loopback_http)?;
+    let approved = normalize_subtitle_transfer_url(approved_destination)?;
     if requested_endpoint.is_empty()
         || requested_endpoint.len() > 2048
         || requested_endpoint
@@ -1222,7 +1213,7 @@ fn resolve_pinned_endpoint(
         }
         (joined.path().to_owned(), joined.query().map(str::to_owned))
     } else {
-        let requested = normalize_transfer_url(requested_endpoint, allow_loopback_http)?;
+        let requested = normalize_subtitle_transfer_url(requested_endpoint)?;
         if requested.scheme() != approved.scheme()
             || requested.host_str() != approved.host_str()
             || requested.port_or_known_default() != approved.port_or_known_default()
@@ -1344,7 +1335,7 @@ fn record_transfer_diag(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     #[test]
     fn pinned_public_policy_blocks_rfc1918_and_loopback_dns_rebinding() {
@@ -1392,7 +1383,7 @@ mod tests {
             "https://router.local/v1/translate",
         ] {
             assert_eq!(
-                normalize_transfer_url(raw, false),
+                normalize_subtitle_transfer_url(raw),
                 Err(ErrorCode::Denied),
                 "must reject non-public transfer endpoint {raw}"
             );
@@ -1414,13 +1405,13 @@ mod tests {
             "/v1/translate/%zz",
         ] {
             assert_eq!(
-                resolve_pinned_endpoint(approved, bad, false),
+                resolve_pinned_endpoint(approved, bad),
                 Err(ErrorCode::Denied),
                 "must reject encoded traversal endpoint {bad}"
             );
         }
         // Legitimate sub-path with encoded query param stays allowed.
-        assert!(resolve_pinned_endpoint(approved, "/v1/translate/batch?next=%2fok", false).is_ok());
+        assert!(resolve_pinned_endpoint(approved, "/v1/translate/batch?next=%2fok").is_ok());
 
         // Content-Type resolution from headers + conflict rejection.
         let reg = SubtitleTransferRegistry::default();
@@ -1551,5 +1542,182 @@ mod tests {
         assert!(!cancel.is_cancelled());
         reg.revoke_session(grant.session_id);
         assert!(cancel.is_cancelled());
+    }
+
+    #[test]
+    fn read_pinned_http_response_handles_100_204_304_strict_framing_and_many_headers() {
+        let cancel = HttpCancel::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let read_raw = |wire: &[u8]| {
+            read_pinned_http_response(std::io::Cursor::new(wire.to_vec()), &cancel, deadline)
+        };
+
+        // 100 Continue followed by 200 OK succeeds and yields final body.
+        let (status, body) = read_raw(
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"hello");
+
+        // 204 No Content and 304 Not Modified return empty body immediately without hanging on body.
+        assert_eq!(
+            read_raw(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap(),
+            (204, Vec::new())
+        );
+        assert_eq!(
+            read_raw(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 99\r\n\r\n").unwrap(),
+            (304, Vec::new())
+        );
+
+        // Chunked transfer encoding decodes cleanly.
+        let (status, body) = read_raw(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"hello world");
+
+        // More than 64 response headers (up to 128) accepted by canonical parse_response_head.
+        let mut many_headers = String::from("HTTP/1.1 200 OK\r\n");
+        for i in 0..80 {
+            let _ = write!(many_headers, "X-Test-{i}: v{i}\r\n");
+        }
+        many_headers.push_str("Content-Length: 2\r\n\r\nok");
+        assert_eq!(
+            read_raw(many_headers.as_bytes()).unwrap(),
+            (200, b"ok".to_vec())
+        );
+
+        // Strict framing rejections:
+        // - 101 Switching Protocols rejected
+        assert_eq!(
+            read_raw(b"HTTP/1.1 101 Switching Protocols\r\n\r\n"),
+            Err(ErrorCode::IoError)
+        );
+        // - Duplicate Content-Length rejected
+        assert_eq!(
+            read_raw(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok"),
+            Err(ErrorCode::IoError)
+        );
+        // - Transfer-Encoding: gzip, chunked rejected
+        assert_eq!(
+            read_raw(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"),
+            Err(ErrorCode::IoError)
+        );
+        // - Transfer-Encoding: chunked + Content-Length smuggling rejected
+        assert_eq!(
+            read_raw(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n2\r\nok\r\n0\r\n\r\n"
+            ),
+            Err(ErrorCode::IoError)
+        );
+        // - Non-identity Content-Encoding rejected with Unsupported
+        assert_eq!(
+            read_raw(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\nok"),
+            Err(ErrorCode::Unsupported)
+        );
+        // - Truncated Content-Length body rejected
+        assert_eq!(
+            read_raw(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort"),
+            Err(ErrorCode::IoError)
+        );
+    }
+
+    #[test]
+    fn release_unstarted_transfer_restores_single_use_grant_only_before_completion() {
+        let approved = "https://translate.example.com/v1/translate";
+        let reg = SubtitleTransferRegistry::default();
+        let ledger = Ledger::default();
+        let spec = SubtitleTransferSpec {
+            mode: SubtitleTransferMode::HostMediated,
+            endpoints: vec![approved.into()],
+            max_payload_bytes: None,
+            disclosure: None,
+        };
+        let issued = reg
+            .begin(
+                BeginSubtitleTranslationParams {
+                    plugin_id: "vendor.tr".into(),
+                    session_id: Id(1),
+                    media_id: Id(1),
+                    generation: Generation {
+                        media: Id(1),
+                        seek: Id(0),
+                        context: Id(0),
+                    },
+                    track_id: 1,
+                    track_revision: 1,
+                    source_lang: Some("en".into()),
+                    target_lang: "zh".into(),
+                    format: SubtitleFormat::WebVtt,
+                    source_text: "WEBVTT\n\n00:00.000 --> 00:01.000\nHello\n".into(),
+                    approved_destination: Some(approved.into()),
+                    workbench_instance_id: None,
+                },
+                "inst-rollback".into(),
+                [2u8; 32],
+                &BTreeSet::from([Capability::SubtitleTranslate]),
+                Some(&spec),
+                &ledger,
+                None,
+            )
+            .unwrap();
+        let ctx = SubtitleBindingContext {
+            session_id: Id(1),
+            media_id: Id(1),
+            media_generation: Id(1),
+            track_id: 1,
+            track_revision: 1,
+            installation_id: "inst-rollback".into(),
+            content_digest: [2u8; 32],
+            workbench_alive: true,
+        };
+        let transfer_ref = issued.grant.transfer_ref.unwrap();
+        let _plan = reg
+            .prepare_scoped_transfer(
+                "vendor.tr",
+                issued.grant.request_id,
+                transfer_ref,
+                approved,
+                Some("text/plain"),
+                &[],
+                b"{{subtitle}}",
+                &ctx,
+                None,
+            )
+            .unwrap();
+        // Second prepare while in-flight is rejected (single-use).
+        assert_eq!(
+            reg.prepare_scoped_transfer(
+                "vendor.tr",
+                issued.grant.request_id,
+                transfer_ref,
+                approved,
+                Some("text/plain"),
+                &[],
+                b"{{subtitle}}",
+                &ctx,
+                None,
+            )
+            .err(),
+            Some(ErrorCode::Denied)
+        );
+        // Rolling back an unstarted transfer (e.g. io.submit failure) re-enables the single-use grant.
+        reg.release_unstarted_transfer(issued.grant.request_id, transfer_ref);
+        assert!(
+            reg.prepare_scoped_transfer(
+                "vendor.tr",
+                issued.grant.request_id,
+                transfer_ref,
+                approved,
+                Some("text/plain"),
+                &[],
+                b"{{subtitle}}",
+                &ctx,
+                None,
+            )
+            .is_ok()
+        );
     }
 }

@@ -150,19 +150,24 @@ impl FaultStore {
     pub(crate) fn version_state(
         &self,
         installation_id: &str,
-        version: &str,
+        version: Option<&str>,
         content_digest: [u8; 32],
     ) -> Result<Option<FaultVersionRecord>, ErrorCode> {
         let record = self.read(installation_id)?;
-        Ok(record.entry(version, content_digest).cloned())
+        Ok(record
+            .entries
+            .iter()
+            .find(|e| matches_entry(e, version, content_digest))
+            .cloned())
     }
 
     /// Records a single initialization attempt failure for `(installation_id, version, content_digest)`.
-    /// Non-attributable causes never increment counters or suspend the plugin.
+    /// When `version` is `None` (e.g. corrupt archive with unreadable manifest), keys strictly by
+    /// `content_digest`. Non-attributable causes never increment counters or suspend the plugin.
     pub(crate) fn record_init_failure(
         &self,
         installation_id: &str,
-        version: &str,
+        version: Option<&str>,
         content_digest: [u8; 32],
         cause: InitFailureCause,
         pending_first_use: bool,
@@ -170,10 +175,12 @@ impl FaultStore {
         let mut record = self.read(installation_id)?;
         if !cause.is_attributable() {
             return Ok(record
-                .entry(version, content_digest)
+                .entries
+                .iter()
+                .find(|e| matches_entry(e, version, content_digest))
                 .cloned()
                 .unwrap_or_else(|| FaultVersionRecord {
-                    version: version.to_owned(),
+                    version: version.unwrap_or_default().to_owned(),
                     content_digest,
                     consecutive_init_failures: 0,
                     suspended: false,
@@ -190,8 +197,13 @@ impl FaultStore {
         let entry = if let Some(existing) = record
             .entries
             .iter_mut()
-            .find(|e| e.version == version && e.content_digest == content_digest)
+            .find(|e| matches_entry(e, version, content_digest))
         {
+            if existing.version.is_empty()
+                && let Some(v) = version
+            {
+                existing.version = v.to_owned();
+            }
             existing.consecutive_init_failures =
                 existing.consecutive_init_failures.saturating_add(1);
             if existing.consecutive_init_failures >= threshold {
@@ -202,7 +214,7 @@ impl FaultStore {
             existing.clone()
         } else {
             let entry = FaultVersionRecord {
-                version: version.to_owned(),
+                version: version.unwrap_or_default().to_owned(),
                 content_digest,
                 consecutive_init_failures: 1,
                 suspended: 1 >= threshold,
@@ -225,14 +237,14 @@ impl FaultStore {
     pub(crate) fn record_init_success(
         &self,
         installation_id: &str,
-        version: &str,
+        version: Option<&str>,
         content_digest: [u8; 32],
     ) -> Result<(), ErrorCode> {
         let mut record = self.read(installation_id)?;
         let Some(existing) = record
             .entries
             .iter_mut()
-            .find(|e| e.version == version && e.content_digest == content_digest)
+            .find(|e| matches_entry(e, version, content_digest))
         else {
             return Ok(());
         };
@@ -252,14 +264,14 @@ impl FaultStore {
     pub(crate) fn prepare_manual_retry(
         &self,
         installation_id: &str,
-        version: &str,
+        version: Option<&str>,
         content_digest: [u8; 32],
     ) -> Result<(), ErrorCode> {
         let mut record = self.read(installation_id)?;
         if let Some(existing) = record
             .entries
             .iter_mut()
-            .find(|e| e.version == version && e.content_digest == content_digest)
+            .find(|e| matches_entry(e, version, content_digest))
         {
             existing.suspended = false;
             existing.consecutive_init_failures = existing
@@ -279,6 +291,20 @@ impl FaultStore {
             return Err(ErrorCode::IoError);
         }
         Ok(())
+    }
+}
+
+fn matches_entry(
+    entry: &FaultVersionRecord,
+    version: Option<&str>,
+    content_digest: [u8; 32],
+) -> bool {
+    if entry.content_digest != content_digest {
+        return false;
+    }
+    match version {
+        Some(v) => entry.version == v || entry.version.is_empty(),
+        None => true,
     }
 }
 

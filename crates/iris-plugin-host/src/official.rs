@@ -173,7 +173,7 @@ impl Bootstrap {
             &[(super::ledger::Resource::HostBytes, 64 << 20)],
         )?;
         let bytes = pin.bytes.as_ref();
-        let (digest, meta) = if let Some((digest, meta)) = pin.verified.get() {
+        let (digest, meta, parsed_package) = if let Some((digest, meta)) = pin.verified.get() {
             (
                 *digest,
                 PackageMetadata {
@@ -181,6 +181,7 @@ impl Bootstrap {
                     workbench: meta.workbench.clone(),
                     assets: meta.assets.clone(),
                 },
+                None,
             )
         } else {
             if ring::digest::digest(&ring::digest::SHA256, bytes).as_ref() != pin.sha256 {
@@ -196,8 +197,8 @@ impl Bootstrap {
             let digest = package.digest;
             let assets = package.assets();
             let meta = PackageMetadata {
-                manifest: Arc::new(package.manifest),
-                workbench: package.workbench,
+                manifest: Arc::new(package.manifest.clone()),
+                workbench: package.workbench.clone(),
                 assets,
             };
             let _ = pin.verified.set((
@@ -208,9 +209,13 @@ impl Bootstrap {
                     assets: meta.assets.clone(),
                 },
             ));
-            (digest, meta)
+            (digest, meta, Some(package))
         };
         let manifest = &meta.manifest;
+        let manifest_subtitle_transfer =
+            crate::url_resolver::canonicalize_optional_subtitle_transfer(
+                manifest.subtitle_transfer.as_ref(),
+            )?;
         setup.resources.telemetry.inc_manifest_reads();
         let previous = installer.record(id)?;
         // An application update does not silently enlarge an existing grant.
@@ -222,6 +227,7 @@ impl Bootstrap {
                 .read_prior_permissions(p)
                 .unwrap_or_else(|| p.grants.clone());
             if p.network != manifest.network
+                || p.subtitle_transfer != manifest_subtitle_transfer
                 || manifest
                     .permissions
                     .iter()
@@ -248,9 +254,14 @@ impl Bootstrap {
                 },
             ),
             network: manifest.network.clone(),
+            subtitle_transfer: manifest_subtitle_transfer.clone(),
             previous: previous
                 .as_ref()
                 .map(|p| (p.installation_id.clone(), p.digest)),
+        };
+        let install_now = |installer: &mut Installer, parsed: Option<Package>| match parsed {
+            Some(pkg) => installer.install_bundled_package(bytes, pkg, approval()),
+            None => installer.install_bundled(bytes, approval()),
         };
         let installed = match previous.as_ref() {
             Some(record) if record.digest == digest => {
@@ -264,12 +275,12 @@ impl Bootstrap {
                 } else if installer.load(record).is_err() {
                     // Reconstruct a missing immutable object. Existing corrupt
                     // objects still fail Installer's collision verification.
-                    installer.install_bundled(bytes, approval())?
+                    install_now(installer, parsed_package)?
                 } else {
                     record.clone()
                 }
             }
-            _ => installer.install_bundled(bytes, approval())?,
+            _ => install_now(installer, parsed_package)?,
         };
         Ok(Ensured::Ready(Box::new(installed), meta))
     }

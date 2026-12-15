@@ -20,7 +20,9 @@ pub(crate) use faults::{
     FaultStore, InitFailureCause, NORMAL_INIT_FAILURE_THRESHOLD, UPDATE_CANDIDATE_FAILURE_THRESHOLD,
 };
 pub(crate) use github::GithubUpgradeDecision;
-use iris_api::v2::{Capability, ErrorCode, MESSAGE_LIMIT, Manifest, NetworkDeclaration};
+use iris_api::v2::{
+    Capability, ErrorCode, MESSAGE_LIMIT, Manifest, NetworkDeclaration, SubtitleTransferSpec,
+};
 use iris_core::bounded_json::decode;
 pub(crate) use review::Review;
 pub use safe_mode::{SafeModeInventory, SafeModePluginRecord};
@@ -57,6 +59,8 @@ pub struct PreviousGoodRecord {
     pub grants: BTreeSet<Capability>,
     pub network: NetworkDeclaration,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_transfer: Option<SubtitleTransferSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<Box<GithubSourceRecord>>,
 }
 
@@ -69,6 +73,8 @@ pub struct Installed {
     pub(crate) object: String,
     pub grants: BTreeSet<Capability>,
     pub network: NetworkDeclaration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_transfer: Option<SubtitleTransferSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<Box<GithubSourceRecord>>,
     #[serde(default)]
@@ -85,6 +91,7 @@ impl Installed {
             && self.object == other.object
             && self.grants == other.grants
             && self.network == other.network
+            && self.subtitle_transfer == other.subtitle_transfer
     }
 }
 
@@ -130,6 +137,7 @@ pub(crate) struct Approval {
     pub digest: [u8; 32],
     pub grants: BTreeSet<Capability>,
     pub network: NetworkDeclaration,
+    pub subtitle_transfer: Option<SubtitleTransferSpec>,
     pub previous: Option<(String, [u8; 32])>,
 }
 
@@ -181,6 +189,23 @@ impl Installer {
     ) -> Result<Installed, ErrorCode> {
         self.install_from(
             bytes,
+            approval,
+            Provenance::Bundled(&self.bundled),
+            None,
+            None,
+            |_| Err(ErrorCode::StaleHandle),
+        )
+    }
+
+    pub(crate) fn install_bundled_package(
+        &mut self,
+        bytes: &[u8],
+        package: Package,
+        approval: Approval,
+    ) -> Result<Installed, ErrorCode> {
+        self.install_package(
+            bytes,
+            package,
             approval,
             Provenance::Bundled(&self.bundled),
             None,
@@ -323,6 +348,31 @@ impl Installer {
             .ledger
             .reserve("package-installer", &[(Resource::HostBytes, scratch)])?;
         let package = Package::from_zip(bytes, provenance)?;
+        self.install_package(
+            bytes,
+            package,
+            approval,
+            provenance,
+            github,
+            expected,
+            remove_data,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_package(
+        &self,
+        bytes: &[u8],
+        package: Package,
+        approval: Approval,
+        provenance: Provenance<'_>,
+        github: Option<GithubSourceRecord>,
+        expected: Option<InstallationState>,
+        remove_data: impl FnOnce(&str) -> Result<(), ErrorCode>,
+    ) -> Result<Installed, ErrorCode> {
+        if github.as_ref().is_some_and(|gh| !gh.validate()) {
+            return Err(ErrorCode::InvalidArgument);
+        }
         if github.is_some() && self.is_bundled(&package.manifest.id) {
             return Err(ErrorCode::Denied);
         }
@@ -401,6 +451,7 @@ impl Installer {
                         object: prior.object.clone(),
                         grants: prior.grants.clone(),
                         network: prior.network.clone(),
+                        subtitle_transfer: prior.subtitle_transfer.clone(),
                         github: prior.github.clone(),
                     }))
                 } else {
@@ -417,6 +468,7 @@ impl Installer {
             object,
             grants: approval.grants,
             network: approval.network,
+            subtitle_transfer: approval.subtitle_transfer,
             github: github.map(Box::new),
             commit_state,
             previous_good,
@@ -585,7 +637,7 @@ impl Installer {
         }
         match FaultStore::new(&self.root).version_state(
             &current.installation_id,
-            &prev_pkg.manifest.version,
+            Some(&prev_pkg.manifest.version),
             prev.digest,
         ) {
             Ok(Some(entry)) if entry.suspended => return Ok(None),
@@ -610,7 +662,23 @@ impl Installer {
         {
             return Ok(None);
         }
-        if validate_approval_parts(&prev_pkg.manifest, &safe_grants, &prev.network).is_err() {
+        if (safe_grants.contains(&Capability::SubtitleTranslate)
+            || prev.subtitle_transfer.is_some())
+            && !crate::url_resolver::subtitle_transfer_is_subset(
+                prev.subtitle_transfer.as_ref(),
+                current.subtitle_transfer.as_ref(),
+            )
+        {
+            return Ok(None);
+        }
+        if validate_approval_parts(
+            &prev_pkg.manifest,
+            &safe_grants,
+            &prev.network,
+            &prev.subtitle_transfer,
+        )
+        .is_err()
+        {
             return Ok(None);
         }
         let restored = Installed {
@@ -620,6 +688,7 @@ impl Installer {
             object: prev.object.clone(),
             grants: safe_grants,
             network: prev.network.clone(),
+            subtitle_transfer: prev.subtitle_transfer.clone(),
             github: prev.github.clone(),
             commit_state: UpdateCommitState::Confirmed,
             previous_good: None,
@@ -681,11 +750,17 @@ impl Installer {
                         .github
                         .as_ref()
                         .is_some_and(|gh| !gh.validate() || self.is_bundled(id))
+                    || prev.subtitle_transfer.as_ref().is_some_and(|st| {
+                        crate::url_resolver::canonicalize_subtitle_transfer_spec(st).is_err()
+                    })
             })
             || record
                 .github
                 .as_ref()
                 .is_some_and(|gh| !gh.validate() || self.is_bundled(id))
+            || record.subtitle_transfer.as_ref().is_some_and(|st| {
+                crate::url_resolver::canonicalize_subtitle_transfer_spec(st).is_err()
+            })
         {
             return Err(ErrorCode::InvalidArgument);
         }
@@ -723,6 +798,7 @@ impl Installer {
                 digest: current.digest,
                 grants: current.grants,
                 network: current.network,
+                subtitle_transfer: current.subtitle_transfer,
                 previous: None,
             },
         )?;
@@ -738,7 +814,12 @@ impl Installer {
         bundled_bytes: &[u8],
         manifest: &Manifest,
     ) -> Result<(), ErrorCode> {
-        validate_approval_parts(manifest, &record.grants, &record.network)?;
+        validate_approval_parts(
+            manifest,
+            &record.grants,
+            &record.network,
+            &record.subtitle_transfer,
+        )?;
         let path = self.root.join("objects").join(&record.object);
         let file = iris_core::fs_util::retry_sharing_violation(|| std::fs::File::open(&path))
             .map_err(|_| ErrorCode::IoError)?;
@@ -874,15 +955,27 @@ impl Installer {
 }
 
 fn validate_approval(manifest: &Manifest, approval: &Approval) -> Result<(), ErrorCode> {
-    validate_approval_parts(manifest, &approval.grants, &approval.network)
+    validate_approval_parts(
+        manifest,
+        &approval.grants,
+        &approval.network,
+        &approval.subtitle_transfer,
+    )
 }
 
 fn validate_approval_parts(
     manifest: &Manifest,
     grants: &BTreeSet<Capability>,
     network: &NetworkDeclaration,
+    subtitle_transfer: &Option<SubtitleTransferSpec>,
 ) -> Result<(), ErrorCode> {
-    if grants.iter().any(|cap| !manifest.permissions.contains(cap)) || *network != manifest.network
+    let expected_transfer = crate::url_resolver::canonicalize_optional_subtitle_transfer(
+        manifest.subtitle_transfer.as_ref(),
+    )?;
+    if grants.iter().any(|cap| !manifest.permissions.contains(cap))
+        || *network != manifest.network
+        || *subtitle_transfer != expected_transfer
+        || (grants.contains(&Capability::SubtitleTranslate) && subtitle_transfer.is_none())
     {
         return Err(ErrorCode::Denied);
     }

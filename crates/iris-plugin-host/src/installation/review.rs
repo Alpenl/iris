@@ -196,12 +196,16 @@ impl Review {
         } else {
             Provenance::User
         };
+        let subtitle_transfer = crate::url_resolver::canonicalize_optional_subtitle_transfer(
+            self.manifest.subtitle_transfer.as_ref(),
+        )?;
         installer.install_from(
             &self.bytes,
             Approval {
                 digest: self.digest,
                 grants,
                 network: self.manifest.network,
+                subtitle_transfer,
                 previous,
             },
             provenance,

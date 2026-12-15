@@ -113,10 +113,6 @@ impl LoopbackServer {
         }
     }
 
-    fn https_url(&self) -> String {
-        format!("https://127.0.0.1:{}/translate", self.port)
-    }
-
     fn hits(&self) -> usize {
         self.hits.load(Ordering::Acquire)
     }
@@ -698,6 +694,10 @@ fn subtitle_transfer_exfiltration_firewall_and_local_only_delivery() {
         ("plugin.wasm", &build_local_only_translator_wasm()),
     ]);
     let pkg = Package::from_zip(&archive, Provenance::User).unwrap();
+    let subtitle_transfer = crate::url_resolver::canonicalize_optional_subtitle_transfer(
+        pkg.manifest.subtitle_transfer.as_ref(),
+    )
+    .unwrap();
     installer
         .install(
             &archive,
@@ -705,6 +705,7 @@ fn subtitle_transfer_exfiltration_firewall_and_local_only_delivery() {
                 digest: pkg.digest,
                 grants: pkg.manifest.permissions.into_iter().collect(),
                 network: pkg.manifest.network,
+                subtitle_transfer,
                 previous: None,
             },
         )
@@ -779,8 +780,8 @@ fn subtitle_transfer_host_mediated_loopback_pinning_seek_tolerance_and_all_revoc
 
     let server_a = LoopbackServer::start(true);
     let server_b = LoopbackServer::start(false);
-    let url_a = server_a.https_url();
-    let url_b = server_b.https_url();
+    let url_a = "https://translate-a.example.com/translate".to_owned();
+    let url_b = "https://translate-b.example.com/translate".to_owned();
 
     let dir = TestDir::new("host-mediated");
     let mut installer = Installer::new(dir.0.join("plugins-v2"), Ledger::default());
@@ -808,6 +809,10 @@ fn subtitle_transfer_host_mediated_loopback_pinning_seek_tolerance_and_all_revoc
         ),
     ]);
     let pkg = Package::from_zip(&archive, Provenance::User).unwrap();
+    let subtitle_transfer = crate::url_resolver::canonicalize_optional_subtitle_transfer(
+        pkg.manifest.subtitle_transfer.as_ref(),
+    )
+    .unwrap();
     let installed = installer
         .install(
             &archive,
@@ -815,6 +820,7 @@ fn subtitle_transfer_host_mediated_loopback_pinning_seek_tolerance_and_all_revoc
                 digest: pkg.digest,
                 grants: pkg.manifest.permissions.into_iter().collect(),
                 network: pkg.manifest.network,
+                subtitle_transfer,
                 previous: None,
             },
         )
@@ -822,7 +828,8 @@ fn subtitle_transfer_host_mediated_loopback_pinning_seek_tolerance_and_all_revoc
 
     let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
     let (mut ws, _) = host.open_window(&[], "dark");
-    ws.set_allow_loopback_subtitle_http(true);
+    ws.set_test_subtitle_loopback_target(&url_a, server_a.port);
+    ws.set_test_subtitle_loopback_target(&url_b, server_b.port);
     wait(|| {
         ws.poll();
         ws.subtitle_translators()

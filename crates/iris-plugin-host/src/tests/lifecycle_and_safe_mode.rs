@@ -234,6 +234,10 @@ fn install_user_archive(
 ) -> crate::installation::Installed {
     let pkg = Package::from_zip(bytes, Provenance::User).unwrap();
     let granted = grants.unwrap_or_else(|| pkg.manifest.permissions.iter().copied().collect());
+    let subtitle_transfer = crate::url_resolver::canonicalize_optional_subtitle_transfer(
+        pkg.manifest.subtitle_transfer.as_ref(),
+    )
+    .unwrap();
     installer
         .install(
             bytes,
@@ -241,6 +245,7 @@ fn install_user_archive(
                 digest: pkg.digest,
                 grants: granted,
                 network: pkg.manifest.network,
+                subtitle_transfer,
                 previous,
             },
         )
@@ -385,7 +390,7 @@ fn safe_mode_zero_host_guarantee_annotations_inventory_and_uninstall() {
     let _ = faults
         .record_init_failure(
             &installed.installation_id,
-            "1.0.0",
+            Some("1.0.0"),
             installed.digest,
             InitFailureCause::WasmFault(ErrorCode::Internal),
             false,
@@ -394,7 +399,7 @@ fn safe_mode_zero_host_guarantee_annotations_inventory_and_uninstall() {
     let _ = faults
         .record_init_failure(
             &installed.installation_id,
-            "1.0.0",
+            Some("1.0.0"),
             installed.digest,
             InitFailureCause::WasmFault(ErrorCode::Internal),
             false,
@@ -811,7 +816,7 @@ fn fault_isolation_two_strike_persistence_update_one_strike_rollback_and_runtime
     let non_attr = fault_store
         .record_init_failure(
             &trap_rec.installation_id,
-            "1.0.0",
+            Some("1.0.0"),
             trap_rec.digest,
             InitFailureCause::ExternalOrHost(ErrorCode::Cancelled),
             false,
@@ -2319,4 +2324,293 @@ fn rollback_refuses_widening_network_declaration_and_staged_storage_protects_sec
         recovered.read_state("k", &cancel).unwrap().0.as_deref(),
         Some("v2-newer")
     );
+}
+
+#[test]
+fn host_load_package_asset_rejects_previous_good_during_pending_and_after_uninstall() {
+    let dir = TestDir::new("asset-gate-pending-uninstall");
+    let plugins_root = dir.0.join("plugins-v2");
+    let mut installer = Installer::new(plugins_root.clone(), Ledger::default());
+
+    let v1_bytes = declarative_workbench_archive(
+        "vendor.asset_life",
+        "1.0.0",
+        "v1-svg",
+        Some(&noop_wasm()),
+        &[],
+    );
+    let v1 = install_user_archive(&mut installer, &v1_bytes, None, None);
+
+    // Upgrade to v2 in PendingFirstUse: v1's `.irisplugin` still exists in `objects/`.
+    let v2_bytes = declarative_workbench_archive(
+        "vendor.asset_life",
+        "2.0.0",
+        "v2-svg",
+        Some(&noop_wasm()),
+        &[],
+    );
+    let v2 = install_user_archive(
+        &mut installer,
+        &v2_bytes,
+        None,
+        Some((v1.installation_id.clone(), v1.digest)),
+    );
+    assert_eq!(v2.commit_state, UpdateCommitState::PendingFirstUse);
+    assert!(
+        plugins_root.join("objects").join(&v1.object).exists(),
+        "previous_good object stays on disk during PendingFirstUse"
+    );
+
+    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
+    let (mut ws, _) = host.open_window(&[], "dark");
+    wait(|| {
+        ws.poll();
+        ws.list().iter().any(|p| p.id == "vendor.asset_life")
+    });
+
+    // Active v2 asset loads; previous_good v1 digest MUST be rejected even though on disk.
+    let v2_icon = ws
+        .load_package_asset(&v2.installation_id, v2.digest, "assets/icon.svg")
+        .expect("active installed v2 digest must load");
+    assert!(std::str::from_utf8(&v2_icon).unwrap().contains("v2-svg"));
+    assert!(
+        ws.load_package_asset(&v1.installation_id, v1.digest, "assets/icon.svg")
+            .is_none(),
+        "previous_good digest must not be accessible via load_package_asset"
+    );
+
+    // Uninstalling immediately tombstones and blocks asset access.
+    let _ = ws.uninstall("vendor.asset_life", false);
+    wait(|| {
+        ws.poll();
+        ws.list().is_empty()
+    });
+    assert!(
+        ws.load_package_asset(&v2.installation_id, v2.digest, "assets/icon.svg")
+            .is_none(),
+        "uninstalled plugin assets must be blocked"
+    );
+    host.shutdown();
+}
+
+#[test]
+fn corrupt_pending_first_use_archive_records_digest_fault_and_rolls_back_on_restart() {
+    let dir = TestDir::new("corrupt-pending-rollback");
+    let plugins_root = dir.0.join("plugins-v2");
+    let mut installer = Installer::new(plugins_root.clone(), Ledger::default());
+
+    let make_wasm_pkg = |id: &str, version: &str| {
+        let manifest = serde_json::json!({
+            "id": id,
+            "name": format!("CorruptTest {version}"),
+            "version": version,
+            "api_version": iris_api::PLUGIN_API_VERSION,
+            "protocol": 2,
+            "abi": 2,
+            "entry": "plugin.wasm",
+            "permissions": []
+        });
+        zip_entries(&[
+            ("plugin.json", &serde_json::to_vec(&manifest).unwrap()),
+            ("plugin.wasm", &noop_wasm()),
+        ])
+    };
+
+    // Case 1: v1 -> v2 (PendingFirstUse), corrupt v2 archive on disk so `manifest == None` on scan.
+    let v1_bytes = make_wasm_pkg("vendor.corrupt_rb", "1.0.0");
+    let v1 = install_user_archive(&mut installer, &v1_bytes, None, None);
+    let v2_bytes = make_wasm_pkg("vendor.corrupt_rb", "2.0.0");
+    let v2 = install_user_archive(
+        &mut installer,
+        &v2_bytes,
+        None,
+        Some((v1.installation_id.clone(), v1.digest)),
+    );
+    assert_eq!(v2.commit_state, UpdateCommitState::PendingFirstUse);
+    std::fs::write(
+        plugins_root.join("objects").join(&v2.object),
+        b"corrupt-zip",
+    )
+    .unwrap();
+
+    // Case 2: Corrupt PendingFirstUse whose `previous_good` is also missing -> must become FaultSuspended!
+    let orphan_v1_bytes = make_wasm_pkg("vendor.corrupt_orphan", "1.0.0");
+    let orphan_v1 = install_user_archive(&mut installer, &orphan_v1_bytes, None, None);
+    let orphan_v2_bytes = make_wasm_pkg("vendor.corrupt_orphan", "2.0.0");
+    let orphan_v2 = install_user_archive(
+        &mut installer,
+        &orphan_v2_bytes,
+        None,
+        Some((orphan_v1.installation_id.clone(), orphan_v1.digest)),
+    );
+    std::fs::write(
+        plugins_root.join("objects").join(&orphan_v2.object),
+        b"corrupt-zip",
+    )
+    .unwrap();
+    std::fs::remove_file(plugins_root.join("objects").join(&orphan_v1.object)).unwrap();
+
+    {
+        let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
+        let (mut ws, _) = host.open_window(&[], "dark");
+        wait(|| {
+            ws.poll();
+            ws.list().len() == 2
+        });
+
+        // Activating `vendor.corrupt_rb` must fail load, record digest-keyed fault, and auto-rollback to v1!
+        ws.activate_plugin("vendor.corrupt_rb").unwrap();
+        wait(|| {
+            ws.poll();
+            ws.list().iter().any(|p| {
+                p.id == "vendor.corrupt_rb"
+                    && p.manifest.as_ref().map(|m| m.version.as_str()) == Some("1.0.0")
+                    && p.runtime_state == RuntimeState::Dormant
+            })
+        });
+        let restored = installer.record("vendor.corrupt_rb").unwrap().unwrap();
+        assert_eq!(restored.digest, v1.digest);
+        assert_eq!(restored.commit_state, UpdateCommitState::Confirmed);
+
+        let faults = FaultStore::new(&plugins_root);
+        assert!(
+            faults
+                .version_state(&v2.installation_id, None, v2.digest)
+                .unwrap()
+                .is_some(),
+            "fault must be recorded keyed by digest when corrupt candidate has manifest == None"
+        );
+
+        // Activating `vendor.corrupt_orphan` cannot rollback (previous_good missing) -> FaultSuspended!
+        ws.activate_plugin("vendor.corrupt_orphan").unwrap();
+        wait(|| {
+            ws.poll();
+            ws.list().iter().any(|p| {
+                p.id == "vendor.corrupt_orphan"
+                    && matches!(p.runtime_state, RuntimeState::FaultSuspended { .. })
+            })
+        });
+        host.shutdown();
+    }
+
+    // Restarting host keeps `vendor.corrupt_orphan` FaultSuspended (recognized by digest even with manifest == None).
+    {
+        let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
+        let (mut ws, _) = host.open_window(&[], "dark");
+        wait(|| {
+            ws.poll();
+            ws.list().iter().any(|p| {
+                p.id == "vendor.corrupt_orphan"
+                    && matches!(p.runtime_state, RuntimeState::FaultSuspended { .. })
+            })
+        });
+        host.shutdown();
+    }
+}
+
+#[test]
+fn pending_first_use_rollback_preserves_and_reloads_source_summaries() {
+    let dir = TestDir::new("rollback-preserves-summaries");
+    let plugins_root = dir.0.join("plugins-v2");
+    let mut installer = Installer::new(plugins_root, Ledger::default());
+
+    let pub_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::PublishSourceSummaries {
+            source_id: "nas".into(),
+            folder_id: None,
+            entries: vec![SourceEntrySummary {
+                entry_id: "saved-ep1".into(),
+                display_name: "Saved Episode 1".into(),
+                icon: Some("video".into()),
+            }],
+        }],
+    })
+    .unwrap();
+    let v1_manifest = serde_json::json!({
+        "id": "vendor.rb_summaries",
+        "name": "Summaries v1",
+        "version": "1.0.0",
+        "api_version": iris_api::PLUGIN_API_VERSION,
+        "protocol": 2,
+        "abi": 2,
+        "entry": "plugin.wasm",
+        "permissions": ["media_source"],
+    });
+    let v1_pkg = zip_entries(&[
+        ("plugin.json", &serde_json::to_vec(&v1_manifest).unwrap()),
+        ("plugin.wasm", &reply_on_tag_wasm(b":\"init\",", &pub_reply)),
+    ]);
+    let v1 = install_user_archive(&mut installer, &v1_pkg, None, None);
+
+    // Step 1: Run v1 so it persists its `SourceEntrySummary` cache to disk.
+    {
+        let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
+        let (mut ws, _) = host.open_window(&[], "dark");
+        wait(|| {
+            ws.poll();
+            ws.list().iter().any(|p| p.id == "vendor.rb_summaries")
+        });
+        ws.activate_plugin("vendor.rb_summaries").unwrap();
+        wait(|| {
+            ws.poll();
+            ws.source_summaries().iter().any(|(pid, sid, entries)| {
+                *pid == "vendor.rb_summaries"
+                    && *sid == "nas"
+                    && entries.len() == 1
+                    && entries[0].entry_id == "saved-ep1"
+            })
+        });
+        host.shutdown();
+    }
+
+    // Step 2: Upgrade to a trapping v2 (PendingFirstUse).
+    let v2_manifest = serde_json::json!({
+        "id": "vendor.rb_summaries",
+        "name": "Summaries v2 (traps)",
+        "version": "2.0.0",
+        "api_version": iris_api::PLUGIN_API_VERSION,
+        "protocol": 2,
+        "abi": 2,
+        "entry": "plugin.wasm",
+        "permissions": ["media_source"],
+    });
+    let v2_pkg = zip_entries(&[
+        ("plugin.json", &serde_json::to_vec(&v2_manifest).unwrap()),
+        ("plugin.wasm", &trap_on_init_wasm()),
+    ]);
+    let v2 = install_user_archive(
+        &mut installer,
+        &v2_pkg,
+        None,
+        Some((v1.installation_id.clone(), v1.digest)),
+    );
+    assert_eq!(v2.commit_state, UpdateCommitState::PendingFirstUse);
+
+    // Step 3: Open host and activate trapping v2 -> auto-rollback to v1 must PRESERVE and
+    // immediately reload v1's cached `source_summaries` without waking v1 Wasm!
+    {
+        let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
+        let (mut ws, _) = host.open_window(&[], "dark");
+        wait(|| {
+            ws.poll();
+            ws.list().iter().any(|p| p.id == "vendor.rb_summaries")
+        });
+        ws.activate_plugin("vendor.rb_summaries").unwrap();
+        wait(|| {
+            ws.poll();
+            let rolled_back = ws.list().iter().any(|p| {
+                p.id == "vendor.rb_summaries"
+                    && p.manifest.as_ref().map(|m| m.version.as_str()) == Some("1.0.0")
+                    && p.runtime_state == RuntimeState::Dormant
+            });
+            let summaries_restored = ws.source_summaries().iter().any(|(pid, sid, entries)| {
+                *pid == "vendor.rb_summaries"
+                    && *sid == "nas"
+                    && entries.len() == 1
+                    && entries[0].entry_id == "saved-ep1"
+            });
+            rolled_back && summaries_restored
+        });
+        host.shutdown();
+    }
 }

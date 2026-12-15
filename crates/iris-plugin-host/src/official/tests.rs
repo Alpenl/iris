@@ -346,3 +346,75 @@ fn expanded_official_upgrade_surfaces_review_and_upgrades_in_place() {
             .any(|e| e.plugin_id == "iris.expand" && e.record.is_ok())
     );
 }
+
+#[test]
+fn official_upgrade_escalates_when_subtitle_transfer_changes() {
+    let fixture = Fixture::new();
+    let make_sub_official = |version: &str, transfer: serde_json::Value| {
+        let manifest = json!({
+            "id": "iris.subdemo",
+            "name": "Official Sub Demo",
+            "version": version,
+            "api_version": iris_api::PLUGIN_API_VERSION,
+            "protocol": 2,
+            "abi": 2,
+            "entry": null,
+            "permissions": ["subtitle_translate"],
+            "subtitle_transfer": transfer,
+            "theme": {"name": "Official", "accent": "#4ea1ff"}
+        });
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file("plugin.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer
+            .write_all(&serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        writer.finish().unwrap().into_inner()
+    };
+
+    // Fresh bootstrap installs LocalOnly cleanly via single-parse bundled package path.
+    let v1_bytes = make_sub_official(
+        "1.0.0",
+        json!({ "mode": "local_only", "disclosure": "Local" }),
+    );
+    let b1 = Bootstrap::custom(vec![("iris.subdemo".into(), "1.0.0".into(), v1_bytes)]).unwrap();
+    let i1 = Installer::with_bundled(
+        fixture.root.join("packages"),
+        fixture.setup.resources.ledger.clone(),
+        b1.pins(),
+    );
+    let scan1 = b1
+        .scan(i1.clone(), &fixture.setup, &CancelToken::new())
+        .unwrap();
+    assert!(scan1.pending_reviews.is_empty());
+    let rec1 = i1.record("iris.subdemo").unwrap().unwrap();
+    assert_eq!(
+        rec1.subtitle_transfer.as_ref().map(|s| s.mode),
+        Some(iris_api::v2::SubtitleTransferMode::LocalOnly)
+    );
+
+    // Bundled upgrade switching LocalOnly -> HostMediated must NOT auto-upgrade silently.
+    let v2_bytes = make_sub_official(
+        "2.0.0",
+        json!({
+            "mode": "host_mediated",
+            "endpoints": ["https://translate.example.com/v1/sub"],
+            "max_payload_bytes": 65536,
+            "disclosure": "Remote"
+        }),
+    );
+    let b2 = Bootstrap::custom(vec![("iris.subdemo".into(), "2.0.0".into(), v2_bytes)]).unwrap();
+    let i2 = Installer::with_bundled(
+        fixture.root.join("packages"),
+        fixture.setup.resources.ledger.clone(),
+        b2.pins(),
+    );
+    let scan2 = b2.scan(i2, &fixture.setup, &CancelToken::new()).unwrap();
+    assert_eq!(
+        scan2.pending_reviews.len(),
+        1,
+        "official upgrade changing subtitle_transfer must require explicit review"
+    );
+    assert_eq!(scan2.pending_reviews[0].plugin_id, "iris.subdemo");
+}

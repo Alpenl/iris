@@ -127,6 +127,7 @@ impl WatFixture {
                     digest,
                     grants: grants.into_iter().collect(),
                     network: NetworkDeclaration::default(),
+                    subtitle_transfer: None,
                     previous: None,
                 },
             )

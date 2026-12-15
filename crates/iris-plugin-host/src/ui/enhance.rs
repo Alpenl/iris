@@ -31,7 +31,7 @@ use iris_core::{
     store::{AnnotationError, AnnotationSnapshot, AnnotationTarget},
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -89,6 +89,7 @@ pub(super) struct EnhancementState {
     pub lut_owner: Option<String>,
     pub timeline: Option<TimelineLease>,
     pub bank: Option<Arc<Mutex<OverlayBank>>>,
+    pub pending_overlay_revocations: BTreeSet<String>,
     pub clock: OverlayClock,
     pub overlay_generation: Generation,
     pub selections: BTreeMap<String, SelectionGrants>,
@@ -107,6 +108,7 @@ impl EnhancementState {
             lut_owner: None,
             timeline: None,
             bank: None,
+            pending_overlay_revocations: BTreeSet::new(),
             clock: OverlayClock::default(),
             overlay_generation: generation,
             selections: BTreeMap::new(),
@@ -136,6 +138,7 @@ impl EnhancementState {
 
     pub(super) fn reset_overlays(&mut self) {
         self.bank = None;
+        self.pending_overlay_revocations.clear();
         self.announced.clear();
     }
 
@@ -640,12 +643,17 @@ impl WindowSession {
                     .data
                     .clone();
                 let track = track.clone();
+                let revoke_first = self.enhance.pending_overlay_revocations.remove(&owner);
                 self.submit_enhancement_job(
                     request,
                     access,
                     format!("overlay:{track}"),
                     move |access| {
-                        bank.lock().unwrap_or_else(PoisonError::into_inner).submit(
+                        let mut guard = bank.lock().unwrap_or_else(PoisonError::into_inner);
+                        if revoke_first {
+                            guard.revoke(&access.owner);
+                        }
+                        guard.submit(
                             &access.owner,
                             media,
                             generation,
@@ -669,17 +677,17 @@ impl WindowSession {
                 check_overlay(media, generation)?;
                 let bank = self.ensure_overlay_bank(&access, position_ms);
                 let track = track.clone();
+                let revoke_first = self.enhance.pending_overlay_revocations.remove(&owner);
                 self.submit_enhancement_job(
                     request,
                     access,
                     format!("overlay:{track}"),
                     move |access| {
-                        bank.lock().unwrap_or_else(PoisonError::into_inner).clear(
-                            &access.owner,
-                            media,
-                            generation,
-                            &track,
-                        )?;
+                        let mut guard = bank.lock().unwrap_or_else(PoisonError::into_inner);
+                        if revoke_first {
+                            guard.revoke(&access.owner);
+                        }
+                        guard.clear(&access.owner, media, generation, &track)?;
                         Ok(WorkerPayload::Overlay)
                     },
                 )

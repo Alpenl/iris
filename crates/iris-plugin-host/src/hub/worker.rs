@@ -85,7 +85,7 @@ impl Plugin {
         if let Some((_, cancel)) = &self.loading {
             cancel.cancel();
         }
-        if let Some(binding) = &self.binding {
+        if let Some(binding) = self.binding.take() {
             binding.alive.store(false, Ordering::Release);
         }
         if let Some(control) = &mut self.control {
@@ -124,11 +124,6 @@ pub(super) struct Window {
     pub inbox: Arc<Inbox>,
     pub snapshot: Option<PlaybackSnapshot>,
     pub generation: Generation,
-    pub subtitle_session_id: Id,
-    pub subtitle_media_id: Id,
-    pub subtitle_track_id: Option<i64>,
-    pub subtitle_track_revisions: BTreeMap<i64, u64>,
-    pub alive_workbenches: BTreeSet<Id>,
 }
 pub(super) struct PendingReview {
     pub window: Id,
@@ -341,13 +336,7 @@ impl Worker {
 
     pub(super) fn close_window(&mut self, id: Id) {
         if let Some(window) = self.windows.remove(&id) {
-            self.shared
-                .subtitle_transfers
-                .revoke_session(window.subtitle_session_id);
-            for &wb_id in &window.alive_workbenches {
-                self.shared.subtitle_transfers.revoke_workbench(wb_id);
-            }
-            {
+            let (subtitle_session_id, alive_workbenches) = {
                 let mut state = window.inbox.lock();
                 state.closed = true;
                 for plugin in self.plugins.values() {
@@ -355,6 +344,16 @@ impl Worker {
                         state.requests.cancel_owner(&record.installation_id);
                     }
                 }
+                (
+                    state.subtitle.session_id,
+                    std::mem::take(&mut state.subtitle.alive_workbenches),
+                )
+            };
+            self.shared
+                .subtitle_transfers
+                .revoke_session(subtitle_session_id);
+            for wb_id in alive_workbenches {
+                self.shared.subtitle_transfers.revoke_workbench(wb_id);
             }
             for plugin in self.plugins.values_mut() {
                 plugin.want_windows.remove(&id);
@@ -678,13 +677,26 @@ impl Worker {
                 if let Some(control) = plugin.control.as_mut() {
                     control.mark_confirmed(confirmed.clone());
                 }
+                if confirmed.grants.contains(&Capability::MediaSource)
+                    && plugin.source_summaries.is_empty()
+                {
+                    plugin.source_summaries = self
+                        .summary_store
+                        .load_for_version(&confirmed.installation_id, confirmed.digest);
+                } else if !confirmed.grants.contains(&Capability::MediaSource) {
+                    let _ = SourceSummaryStore::invalidate(
+                        &self.config.runtime.state_directory,
+                        &confirmed.installation_id,
+                    );
+                }
                 plugin.record = Ok(confirmed);
             }
         }
-        if let Err(err) =
-            self.fault_store
-                .record_init_success(&record.installation_id, &version, record.digest)
-        {
+        if let Err(err) = self.fault_store.record_init_success(
+            &record.installation_id,
+            Some(&version),
+            record.digest,
+        ) {
             log::warn!("failed to clear fault record for {id} ({err:?}); preserving disk file");
         }
         if let Some(plugin) = self.plugins.get_mut(id) {
@@ -808,11 +820,11 @@ impl Worker {
             self.error(send.window, Some(id.to_owned()), req_id, error, None);
         }
 
-        if let (Some(record), Some(version)) = (record_opt, version_opt) {
+        if let Some(record) = record_opt {
             let pending_first_use = record.commit_state == UpdateCommitState::PendingFirstUse;
             let (suspended, failures) = match self.fault_store.record_init_failure(
                 &record.installation_id,
-                &version,
+                version_opt.as_deref(),
                 record.digest,
                 cause,
                 pending_first_use,
@@ -845,10 +857,6 @@ impl Worker {
                 self.shared
                     .assets
                     .invalidate_version(&record.installation_id, record.digest);
-                let _ = SourceSummaryStore::invalidate(
-                    &self.config.runtime.state_directory,
-                    &record.installation_id,
-                );
                 self.shared
                     .subtitle_transfers
                     .revoke_installation(&record.installation_id);
@@ -866,6 +874,10 @@ impl Worker {
                         self.summary_store
                             .load_for_version(&restored.installation_id, restored.digest)
                     } else {
+                        let _ = SourceSummaryStore::invalidate(
+                            &self.config.runtime.state_directory,
+                            &restored.installation_id,
+                        );
                         BTreeMap::new()
                     };
                     if let Some(plugin) = self.plugins.get_mut(id) {
@@ -889,6 +901,10 @@ impl Worker {
                     self.dirty = true;
                     return;
                 }
+                let _ = SourceSummaryStore::invalidate(
+                    &self.config.runtime.state_directory,
+                    &record.installation_id,
+                );
             }
 
             if let Some(plugin) = self.plugins.get_mut(id) {
@@ -1178,6 +1194,7 @@ impl Worker {
                     } else {
                         BTreeMap::new()
                     };
+                    let live_binding = plugin.binding.as_ref().filter(|b| b.is_live());
                     PluginInfo {
                         id: id.clone(),
                         enabled: plugin.enabled,
@@ -1185,17 +1202,13 @@ impl Worker {
                         runtime_state: plugin.runtime_state.clone(),
                         runtime_auto_paused: plugin.runtime_auto_paused,
                         installed: plugin.record.as_ref().ok().cloned(),
-                        manifest: plugin
-                            .binding
-                            .as_ref()
+                        manifest: live_binding
                             .map(|b| b.manifest.clone())
                             .or_else(|| plugin.manifest.clone()),
-                        workbench: plugin
-                            .binding
-                            .as_ref()
+                        workbench: live_binding
                             .and_then(|b| b.workbench.clone())
                             .or_else(|| plugin.workbench.clone()),
-                        binding: plugin.binding.clone(),
+                        binding: live_binding.cloned(),
                         sources: plugin.sources.clone(),
                         source_summaries: summaries,
                     }

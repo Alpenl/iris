@@ -67,6 +67,23 @@ impl WindowSession {
             .update(position_secs, speed, paused, buffering, duration, now);
     }
 
+    fn drain_pending_overlay_revocations(&mut self) -> bool {
+        if self.enhance.pending_overlay_revocations.is_empty() {
+            return true;
+        }
+        let Some(bank) = &self.enhance.bank else {
+            self.enhance.pending_overlay_revocations.clear();
+            return true;
+        };
+        let Ok(mut guard) = bank.try_lock() else {
+            return false;
+        };
+        for owner in std::mem::take(&mut self.enhance.pending_overlay_revocations) {
+            guard.revoke(&owner);
+        }
+        true
+    }
+
     /// Reconciles dead enhancement `Binding`s and initializes `OverlayBank` for ready
     /// `UiOverlay` plugins.
     pub fn reconcile_enhancements(
@@ -75,6 +92,7 @@ impl WindowSession {
         position_ms: u64,
         now: Instant,
     ) -> (RevokedEnhancements, Vec<PollReport>) {
+        self.drain_pending_overlay_revocations();
         let dead: Vec<_> = self
             .enhance
             .bindings
@@ -85,6 +103,7 @@ impl WindowSession {
         let mut out = RevokedEnhancements::default();
         for owner in dead {
             self.enhance.selections.remove(&owner);
+            self.enhance.announced.remove(&owner);
             if self
                 .enhance
                 .timeline
@@ -100,10 +119,13 @@ impl WindowSession {
             }
             self.enhance.pending.retain(|(id, _), _| *id != owner);
             if let Some(bank) = &self.enhance.bank {
-                let Ok(mut guard) = bank.try_lock() else {
-                    continue;
-                };
-                guard.revoke(&owner);
+                if let Ok(mut guard) = bank.try_lock() {
+                    guard.revoke(&owner);
+                } else {
+                    self.enhance
+                        .pending_overlay_revocations
+                        .insert(owner.clone());
+                }
             }
             self.enhance.bindings.remove(&owner);
             out.revoked_owners.push(owner);
@@ -124,6 +146,11 @@ impl WindowSession {
             .collect();
         for binding in overlays {
             let owner = binding.installed.installation_id.clone();
+            if self.enhance.pending_overlay_revocations.contains(&owner)
+                && !self.drain_pending_overlay_revocations()
+            {
+                continue;
+            }
             let Ok(access) = self.client.access(&binding.installed.plugin_id) else {
                 continue;
             };
@@ -147,6 +174,9 @@ impl WindowSession {
             let Ok(mut guard) = bank.try_lock() else {
                 return Vec::new();
             };
+            for owner in std::mem::take(&mut self.enhance.pending_overlay_revocations) {
+                guard.revoke(&owner);
+            }
             let changed = guard
                 .advance(
                     self.generation().media,
@@ -184,6 +214,9 @@ impl WindowSession {
                     retry_after: (!paused).then_some(Duration::from_millis(16)),
                 };
             };
+            for owner in std::mem::take(&mut self.enhance.pending_overlay_revocations) {
+                guard.revoke(&owner);
+            }
             let changed = guard
                 .advance(self.generation().media, generation, position)
                 .unwrap_or(false);
@@ -202,10 +235,15 @@ impl WindowSession {
             };
         };
         frame.cues.retain(|cue| {
-            self.enhance
-                .bindings
-                .get(&cue.owner)
-                .is_some_and(|b| b.is_live())
+            !self
+                .enhance
+                .pending_overlay_revocations
+                .contains(&cue.owner)
+                && self
+                    .enhance
+                    .bindings
+                    .get(&cue.owner)
+                    .is_some_and(|b| b.is_live())
         });
         OverlayStep::Updated {
             frame: Some(Arc::new(frame)),

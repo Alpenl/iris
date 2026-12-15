@@ -84,6 +84,9 @@ pub(crate) fn manifest(manifest: &iris_api::v2::Manifest) -> Result<(), ErrorCod
         preset(value)?;
     }
     super::url_resolver::validate_declaration(&mut manifest.network.clone())?;
+    if let Some(spec) = &manifest.subtitle_transfer {
+        super::url_resolver::canonicalize_subtitle_transfer_spec(spec)?;
+    }
     for pattern in &manifest.url_patterns {
         if !super::url_resolver::valid_pattern(pattern) {
             return Err(ErrorCode::InvalidArgument);
@@ -1200,5 +1203,81 @@ mod tests {
         assert_eq!(manifest(&m), Err(ErrorCode::InvalidArgument));
         m.source_provider.as_mut().unwrap().short_name = Some("   ".into());
         assert_eq!(manifest(&m), Err(ErrorCode::InvalidArgument));
+    }
+
+    #[test]
+    fn manifest_rejects_non_public_traversal_malformed_and_colliding_subtitle_transfer_urls() {
+        let make_manifest = |endpoints: &[&str]| -> iris_api::v2::Manifest {
+            serde_json::from_value(serde_json::json!({
+                "id": "vendor.sub",
+                "name": "Subtitle Translator",
+                "version": "1.0.0",
+                "api_version": iris_api::PLUGIN_API_VERSION,
+                "protocol": 2,
+                "abi": 2,
+                "entry": null,
+                "permissions": ["subtitle_translate"],
+                "subtitle_transfer": {
+                    "mode": "host_mediated",
+                    "endpoints": endpoints,
+                    "disclosure": "Test"
+                }
+            }))
+            .unwrap()
+        };
+
+        // Valid public HTTPS endpoints succeed.
+        assert_eq!(
+            manifest(&make_manifest(&[
+                "https://translate.example.com/v1/sub",
+                "https://[2606:4700:4700::1111]:8443/v1/sub",
+                "https://93.184.216.34/v1/sub",
+            ])),
+            Ok(())
+        );
+
+        // Non-public, loopback, RFC1918, local/internal/single-label, numeric TLD,
+        // percent-encoded traversal, raw dot segments, malformed IPv6, and bad DNS labels fail.
+        for bad in [
+            "https://127.0.0.1/v1",
+            "https://127.0.0.1:8443/v1",
+            "https://[::1]/v1",
+            "https://[::ffff:127.0.0.1]/v1",
+            "https://localhost/v1",
+            "https://api.localhost/v1",
+            "https://10.0.0.1/v1",
+            "https://192.168.1.10/v1",
+            "https://172.16.0.1/v1",
+            "https://169.254.169.254/latest/meta-data",
+            "https://printer.local/v1",
+            "https://svc.internal/v1",
+            "https://intranet/v1",
+            "https://foo.123/v1",
+            "https://foo.0x10/v1",
+            "https://translate.example.com/v1/%2e%2e/admin",
+            "https://translate.example.com/v1/%2E%2E/admin",
+            "https://translate.example.com/v1/%2fadmin",
+            "https://translate.example.com/v1/%5cadmin",
+            "https://translate.example.com/v1/../admin",
+            "https://translate.example.com/v1/./admin",
+            "https://[::::]/v1",
+            "https://---.example.com/v1",
+            "http://translate.example.com/v1",
+        ] {
+            assert!(
+                manifest(&make_manifest(&[bad])).is_err(),
+                "manifest validation must reject invalid subtitle_transfer endpoint: {bad}"
+            );
+        }
+
+        // Endpoints that collide after stripping default :443 / case folding must be rejected.
+        assert!(
+            manifest(&make_manifest(&[
+                "https://translate.example.com:443/v1/sub",
+                "https://TRANSLATE.EXAMPLE.COM/v1/sub",
+            ]))
+            .is_err(),
+            "colliding canonical endpoints must be rejected"
+        );
     }
 }

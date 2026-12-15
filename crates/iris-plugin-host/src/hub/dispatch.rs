@@ -8,12 +8,11 @@ use crate::diagnostics::DiagnosticSource;
 use crate::instance::Blob;
 use crate::ledger::Resource;
 use crate::requests::RequestTicket;
-use crate::subtitle_transfer::{SubtitleBindingContext, execute_scoped_transfer_http};
-use iris_api::v2::{Capability, ErrorCode, Generation, HostCommand, HostEvent, Id, Role};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+use crate::subtitle_transfer::{
+    ExecutedSubtitleTransfer, SubtitleBindingContext, execute_scoped_transfer_http,
 };
+use iris_api::v2::{Capability, ErrorCode, Generation, HostCommand, HostEvent, Id, Role};
+use std::{collections::BTreeSet, sync::Arc};
 
 impl Worker {
     pub(crate) fn command(&mut self, command: Command) {
@@ -56,11 +55,6 @@ impl Worker {
                         inbox,
                         snapshot,
                         generation,
-                        subtitle_session_id: id,
-                        subtitle_media_id: generation.media,
-                        subtitle_track_id: None,
-                        subtitle_track_revisions: BTreeMap::new(),
-                        alive_workbenches: BTreeSet::new(),
                     },
                 );
                 self.dirty = true;
@@ -72,12 +66,18 @@ impl Worker {
                     };
                     let old_generation = state.generation;
                     state.generation = generation;
-                    let subtitle_session = state.subtitle_session_id;
                     if generation.media != old_generation.media {
                         state.snapshot = None;
-                        state.subtitle_media_id = generation.media;
                     }
-                    (old_generation, subtitle_session, state.inbox.clone())
+                    let inbox = state.inbox.clone();
+                    let subtitle_session = {
+                        let mut inbox_state = inbox.lock();
+                        if generation.media != old_generation.media {
+                            inbox_state.subtitle.media_id = generation.media;
+                        }
+                        inbox_state.subtitle.session_id
+                    };
+                    (old_generation, subtitle_session, inbox)
                 };
                 if generation.media != old_generation.media {
                     self.shared
@@ -254,10 +254,10 @@ impl Worker {
                         state.fault_suspended,
                     )
                 };
-                if let (Some(rec), Some(ver), true) = precheck
+                if let (Some(rec), ver, true) = precheck
                     && let Err(err) = self.fault_store.prepare_manual_retry(
                         &rec.installation_id,
-                        &ver,
+                        ver.as_deref(),
                         rec.digest,
                     )
                 {
@@ -286,22 +286,6 @@ impl Worker {
                 }
                 self.dirty = true;
             }
-            Command::SyncSubtitleWindow {
-                window,
-                session_id,
-                media_id,
-                track_id,
-                track_revisions,
-                alive_workbenches,
-            } => {
-                if let Some(win) = self.active_window_mut(window) {
-                    win.subtitle_session_id = session_id;
-                    win.subtitle_media_id = media_id;
-                    win.subtitle_track_id = track_id;
-                    win.subtitle_track_revisions = track_revisions;
-                    win.alive_workbenches = alive_workbenches;
-                }
-            }
             #[cfg(test)]
             Command::SetStandbyTtl(ttl) => {
                 self.standby_ttl = ttl;
@@ -309,6 +293,7 @@ impl Worker {
             Command::Enabled { plugin, enabled } => {
                 let telemetry = self.config.runtime.resources.telemetry.clone();
                 let mut disabled_target = None;
+                let mut enabled_asset = None;
                 if let Some(state) = self.plugins.get_mut(&plugin) {
                     state.enabled = enabled;
                     if enabled {
@@ -316,6 +301,11 @@ impl Worker {
                         state.runtime_auto_paused = false;
                         state.init_retryable = false;
                         state.restart = state.is_declarative();
+                        if state.manifest.is_some()
+                            && let Ok(rec) = &state.record
+                        {
+                            enabled_asset = Some((rec.installation_id.clone(), rec.digest));
+                        }
                         self.config.disabled.remove(&plugin);
                     } else {
                         disabled_target = state
@@ -328,6 +318,9 @@ impl Worker {
                         self.config.disabled.insert(plugin);
                     }
                     self.dirty = true;
+                }
+                if let Some((inst_id, digest)) = enabled_asset {
+                    self.shared.assets.allow_version(&inst_id, digest);
                 }
                 if let Some((plugin_id, inst_id)) = disabled_target {
                     self.shared.subtitle_transfers.revoke_installation(&inst_id);
@@ -418,6 +411,7 @@ impl Worker {
                 self.config.disabled = disabled;
                 let telemetry = self.config.runtime.resources.telemetry.clone();
                 let mut disabled_targets = Vec::new();
+                let mut enabled_assets = Vec::new();
                 for (id, plugin) in &mut self.plugins {
                     let enabled = !self.config.disabled.contains(id);
                     if plugin.enabled != enabled {
@@ -427,6 +421,11 @@ impl Worker {
                             plugin.runtime_auto_paused = false;
                             plugin.init_retryable = false;
                             plugin.restart = plugin.is_declarative();
+                            if plugin.manifest.is_some()
+                                && let Ok(rec) = &plugin.record
+                            {
+                                enabled_assets.push((rec.installation_id.clone(), rec.digest));
+                            }
                         } else {
                             plugin.restart = false;
                             plugin.stop_with_telemetry(&telemetry);
@@ -436,6 +435,9 @@ impl Worker {
                         }
                         self.dirty = true;
                     }
+                }
+                for (inst_id, digest) in enabled_assets {
+                    self.shared.assets.allow_version(&inst_id, digest);
                 }
                 for (id, inst_id) in disabled_targets {
                     self.shared.subtitle_transfers.revoke_installation(&inst_id);
@@ -1271,28 +1273,35 @@ impl Worker {
             return Ok(());
         };
         let grant_track_wb = self.shared.subtitle_transfers.get_grant(request_id);
-        let (track_id, workbench_alive) = match grant_track_wb {
-            Some(g) => (
-                g.track_id,
-                g.workbench_instance_id
-                    .is_none_or(|wb| win.alive_workbenches.contains(&wb)),
-            ),
-            None => (win.subtitle_track_id.unwrap_or(0), true),
+        let ctx = {
+            let inbox_state = win.inbox.lock();
+            let sub = &inbox_state.subtitle;
+            let (track_id, workbench_alive) = match grant_track_wb {
+                Some(g) => (
+                    g.track_id,
+                    g.workbench_instance_id
+                        .is_none_or(|wb| sub.alive_workbenches.contains(&wb)),
+                ),
+                None => (sub.track_id.unwrap_or(0), true),
+            };
+            let track_revision = sub.track_revisions.get(&track_id).copied().unwrap_or(0);
+            SubtitleBindingContext {
+                session_id: sub.session_id,
+                media_id: sub.media_id,
+                media_generation: inbox_state.generation.media,
+                track_id,
+                track_revision,
+                installation_id: binding.installed.installation_id.clone(),
+                content_digest: binding.installed.digest,
+                workbench_alive,
+            }
         };
-        let track_revision = win
-            .subtitle_track_revisions
-            .get(&track_id)
-            .copied()
-            .unwrap_or(0);
-        let ctx = SubtitleBindingContext {
-            session_id: win.subtitle_session_id,
-            media_id: win.subtitle_media_id,
-            media_generation: win.generation.media,
-            track_id,
-            track_revision,
-            installation_id: binding.installed.installation_id.clone(),
-            content_digest: binding.installed.digest,
-            workbench_alive,
+        let lease = match self.reserve_job_lease() {
+            Ok(lease) => lease,
+            Err(code) => {
+                self.send_transfer_error(window, plugin, request_id, transfer_id, code);
+                return Ok(());
+            }
         };
         let diagnostics = self.config.runtime.resources.diagnostics.clone();
         let plan = match self.shared.subtitle_transfers.prepare_scoped_transfer(
@@ -1312,15 +1321,23 @@ impl Worker {
                 return Ok(());
             }
         };
-        let lease = self.reserve_job_lease()?;
         let shared = self.shared.clone();
         let plugin_owned = plugin.to_owned();
         let owner = binding.installed.installation_id.clone();
-        self.config.runtime.resources.io.submit(
+        if let Err(code) = self.config.runtime.resources.io.submit(
             Role::Control,
             &owner,
             Box::new(move || {
-                let outcome = execute_scoped_transfer_http(plan);
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    execute_scoped_transfer_http(plan)
+                }))
+                .unwrap_or(ExecutedSubtitleTransfer {
+                    request_id,
+                    transfer_id,
+                    status: None,
+                    response_body: None,
+                    error_code: Some(ErrorCode::Internal),
+                });
                 let mut gate = shared.gate.lock().unwrap_or_else(|e| e.into_inner());
                 gate.completed.push_back(super::jobs::Completed {
                     work: Work::SubtitleTransferDone {
@@ -1334,7 +1351,13 @@ impl Worker {
                 gate.wake = true;
                 shared.changed.notify_one();
             }),
-        )?;
+        ) {
+            self.shared
+                .subtitle_transfers
+                .release_unstarted_transfer(request_id, transfer_id);
+            self.send_transfer_error(window, plugin, request_id, transfer_id, code);
+            return Ok(());
+        }
         self.jobs += 1;
         if let Some(state) = self.plugins.get_mut(plugin) {
             state.in_flight_transfers = state.in_flight_transfers.saturating_add(1);
