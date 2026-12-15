@@ -462,9 +462,11 @@ cargo test --release --locked -p iris-plugin-host --lib stream::tests::bench::lo
 
 本节记录 `gpui-0.3.0` 分支上 Issue #269 的实现、Linux 无头验证和 macOS 原生复审。关闭条件需要结合各平台实际验收结果判断。
 
-#### 7 项关闭条件映射
+当前按 Issue 原文顺序维护[七项验收清单](plugin-workbench/12-acceptance.md)，时延、内存、唤醒和体积的测量方法与样本见 [GPUI 发布构建对照](plugin-workbench/13-gpui-performance.md)。下面的模块表保留首次移植时各套件的覆盖情况，表内待跑项以清单中的后续记录为准。
 
-| 关闭条件 | 核心契约与验证套件 | Linux 无头自动化状态 | 原生平台 / 实机状态 |
+#### 按模块整理的历史测试
+
+| 测试主题 | 核心契约与验证套件 | Linux 无头自动化状态 | 原生平台 / 实机状态 |
 |---|---|---|---|
 | 1. API `0.0.3` 声明式工作台、本地化与规范校验一致 | `iris-api`（`workbench_view`、`i18n`、`svg`、`v2/{manifest,wire,source,enhance}`）、`iris-plugin-sdk`（`workbench_view` 构建器与 `examples/validate-manifest.rs`）、`iris-plugin-host`（单一复用 `iris-api` 校验器与 `check_archive_bytes_with_options`）、`iris --check-plugin-archive [--allow-official]`、`scripts/test_iris_plugin_cli.py`（`check`/`pack`/`preview`/`--template workbench` 与 `UNVERIFIED` 语义）、`scripts/build-official-plugins.py --check --output Resources/Plugins`、4 个新示例包（`example.amber-dial`、`example.amber-dial-marks`、`example.deep-cinema`、`example.subtitle-translator`） | 已实测通过（`iris-api` 38、`iris-plugin-sdk` 18、官方与示例包 13/13 归档校验通过、`test_iris_plugin_cli.py` 26/26） | 需 macOS / Windows CI 全量重跑 |
 | 2. 安全模式零插件运行与单实例 / Fail-Closed 保护 | `iris-core::safe_mode`（`StartupHealthStore` 2 次崩溃循环、零 PII、Fail-Closed 损坏保护）、`iris-plugin-host::tests::lifecycle_and_safe_mode`（零 `Hub`/`RuntimeEngine`/`IoPool`/`PluginCoordinator`/Wasm 断言、只读 `SafeModeInventory`、安全卸载与 `begin_host_annotation` 可用性）、`iris-app` 安全模式编排、`crates/iris/src/{main,instance,platform,ui/settings/plugins,ui/window_manager}.rs`（`--safe-mode`、Shift/弹窗/单实例冲突守卫、安全退出刷盘后重启与跨窗禁用同步） | 已合入并通过严格 Clippy / `check-project`；`iris-core`/`iris-plugin-host`/`iris-app`/`iris` 含 `libmpv`/GUI 的测试二进制待双平台 CI 链接执行 | 需 macOS (`NSAlert`/`CGEventSourceFlagsState`) 与 Windows (`MessageBoxW`/`GetAsyncKeyState`/命名管道互斥) 实机点验 |
@@ -494,13 +496,11 @@ cargo test --release --locked -p iris-plugin-host --lib stream::tests::bench::lo
 - **工作台与外观**。`scripts/plugin-ui-harness.py` 通过 132 组界面组合，隐藏面板后 2 秒内新增绘制为 0。另用真实 GPUI 窗口验证首次进入琥珀唱盘需要确认，两次请求歌词辅助窗仅打开一扇，切换深海影院后该窗关闭，重返唱盘后再次打开并退出恢复单窗。
 - **自动化回归**。新增或修正了损坏包阻断与审核修复、多窗按需激活、工作台确认失效、整轨字幕读取边界、旧会话与旧轨道拒绝、回环目标限制及单次授权重放测试。回环测试使用合成字幕和测试服，未访问外部翻译服务。
 
-#### 尚待验收
+#### 复测范围与待验收项
 
-1. **双平台 CI 和 Windows 原生验证**。本轮只在 macOS 本机运行。Windows 完整编译、`libmpv` 链接、全量测试及原生安全模式单实例行为仍需验证。
-2. **GPUI `0.2.2` vs `0.3.0` 发布构建性能对照**：同机 `--release` 下启动延迟、播放期 CPU/GPU、空闲重绘率与工作台渲染帧时间对照测量。
-3. **真实屏幕阅读器无障碍实测**：macOS VoiceOver 与 Windows Narrator 下对主窗口、自定义工作台（弧形 `Range`、圆形 `Button`、虚拟化 `Grid`、多页 `Pages` 与辅助窗）及原生安全模式恢复弹窗的焦点朗读、角色/值播报与键盘可达性验证。
-4. **双平台原生视频合成、多窗口与显示拓扑实测**：Windows D3D11 / DirectComposition（`WinVideoUnderlay`）与 macOS `NSView` / `CAOpenGLLayer` 下的双窗口并发播放、自定义工作台主/辅窗交互（含迷你工作台尺寸恢复）、跨 DPI 拖拽与显示器热拔插/断开恢复。
-5. **真实网络 WebDAV 大目录基准**：真实 NAS / 公网 WebDAV 环境下大目录分页吞吐、游标失效后的 2 页有界重查体验与懒激活唤醒延迟实测。
+- 真实播放进度环可用 `python3 -B scripts/test-window-interactions.py --bin target/debug/iris --workbench-dial <example.amber-dial.irisplugin>` 单独复测。使用带 devtools 的构建和打包后的示例。脚本检查命中、预览、提交、键盘与取消后的延迟松手。
+- 官方 WebDAV 的回环测试同时覆盖一万条目录和超限拒绝。使用内嵌官方包，显式运行默认忽略的集成测试，命令见[七项验收清单](plugin-workbench/12-acceptance.md)。
+- 需另行记录 Windows 桌面和发布构建、两端原生恢复入口、VoiceOver 与讲述人、跨屏和热拔插、真实网络只读 WebDAV。CI 的桌面环境探测、模拟动作、回环服务都只计入对应的自动化证据。
 
 ### 对抗式代码审查回归（Windows x64）
 
