@@ -481,14 +481,16 @@ pub(super) fn compute_button_meaning(
     }
 }
 
-/// Returns `true` if `node` (respecting the currently active page of any `Pages` container)
-/// contains a visible `ViewNode::Viewport`.
-pub(super) fn active_subtree_has_viewport(node: &ViewNode, current_page: Option<&str>) -> bool {
+/// Hit testing and accessible actions must use the same page as the viewport.
+fn active_subtree_contains(
+    node: &ViewNode,
+    current_page: Option<&str>,
+    matches_node: &impl Fn(&ViewNode) -> bool,
+) -> bool {
     match node {
-        ViewNode::Viewport { .. } => true,
         ViewNode::Canvas { children, .. } | ViewNode::Flow { children, .. } => children
             .iter()
-            .any(|child| active_subtree_has_viewport(child, current_page)),
+            .any(|child| active_subtree_contains(child, current_page, matches_node)),
         ViewNode::Pages {
             start, children, ..
         } => {
@@ -498,32 +500,12 @@ pub(super) fn active_subtree_has_viewport(node: &ViewNode, current_page: Option<
                 .find(|c| c.id() == Some(wanted))
                 .or_else(|| children.iter().find(|c| c.id() == Some(start.as_str())))
                 .or_else(|| children.first())
-                .is_some_and(|page| active_subtree_has_viewport(page, current_page))
-        }
-        _ => false,
-    }
-}
-
-/// Returns `true` if `node_id` exists as a `ViewNode::Range` inside `bundle.main_view`.
-pub(super) fn bundle_has_range_node(bundle: &ValidatedWorkbenchBundle, node_id: &str) -> bool {
-    bundle
-        .main_view
-        .as_ref()
-        .is_some_and(|doc| node_contains_range(&doc.root, node_id))
-}
-
-fn node_contains_range(node: &ViewNode, target_id: &str) -> bool {
-    match node {
-        ViewNode::Range { id, .. } => id == target_id,
-        ViewNode::Canvas { children, .. }
-        | ViewNode::Flow { children, .. }
-        | ViewNode::Pages { children, .. } => {
-            children.iter().any(|c| node_contains_range(c, target_id))
+                .is_some_and(|page| active_subtree_contains(page, current_page, matches_node))
         }
         ViewNode::List { item, .. } | ViewNode::Grid { item, .. } => {
-            node_contains_range(item, target_id)
+            active_subtree_contains(item, current_page, matches_node)
         }
-        _ => false,
+        _ => matches_node(node),
     }
 }
 
@@ -559,10 +541,11 @@ pub(in crate::ui) fn render_custom_workbench(
         };
         #[cfg(any(debug_assertions, feature = "devtools"))]
         m.workbench_ui.arc_geometry.set(None);
-        let has_vp =
-            wb.bundle.main_view.as_ref().is_some_and(|doc| {
-                active_subtree_has_viewport(&doc.root, wb.pages.current_page_id())
-            });
+        let has_vp = wb.bundle.main_view.as_ref().is_some_and(|doc| {
+            active_subtree_contains(&doc.root, wb.pages.current_page_id(), &|n| {
+                matches!(n, ViewNode::Viewport { .. })
+            })
+        });
 
         let media_gen = m.plugins().generation().media;
         let st = m.playback_view().state();
@@ -640,6 +623,7 @@ pub(in crate::ui) fn render_custom_workbench(
             &rctx,
             &doc.root,
             None,
+            true,
             allocated_w,
             allocated_h,
             window,
@@ -767,51 +751,50 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
-    /// Executes discrete step (`step_dial`) after re-verifying live workbench instance & node ID.
-    pub(super) fn step_workbench_range(
+    fn accepts_range_input(&self, wb_id: Id, media: Id, node_id: &str) -> bool {
+        !self.has_active_modal()
+            && self.plugins().generation().media == media
+            && self.app.active_custom_workbench().is_some_and(|wb| {
+                wb.workbench_instance_id == wb_id
+                    && wb.bundle.main_view.as_ref().is_some_and(|doc| {
+                        active_subtree_contains(
+                            &doc.root,
+                            wb.pages.current_page_id(),
+                            &|n| matches!(n, ViewNode::Range {id, ..} if id == node_id),
+                        )
+                    })
+            })
+    }
+
+    fn adjust_workbench_range(
         &mut self,
-        expected_workbench_id: Id,
+        wb_id: Id,
+        media: Id,
         node_id: &str,
-        delta_steps: i32,
-        step_secs: f64,
+        adjustment: iris_app::DialAdjustment,
         cx: &mut Context<Self>,
-    ) -> bool {
-        let (pos, duration, seekable, media_gen) = {
+    ) {
+        if !self.accepts_range_input(wb_id, media, node_id) || self.workbench_ui.bar_drag.is_some()
+        {
+            return;
+        }
+        let (pos, duration, seekable) = {
             let st = self.playback_view().state();
             let seekable = st.loaded && !st.is_live && st.duration.is_finite() && st.duration > 0.0;
-            (
-                st.time_pos,
-                st.duration,
-                seekable,
-                self.plugins().generation().media,
-            )
+            (st.time_pos, st.duration, seekable)
         };
-        let outcome = {
-            let Some(wb) = self.app.active_custom_workbench_mut() else {
-                return false;
-            };
-            if wb.workbench_instance_id != expected_workbench_id
-                || !bundle_has_range_node(&wb.bundle, node_id)
-            {
-                return false;
-            }
-            wb.dial.step_dial(
+        if let Some(wb) = self.app.active_custom_workbench_mut()
+            && let DialStepOutcome::SeekAbsolute(target_secs) = wb.dial.adjust_dial(
                 node_id,
-                delta_steps,
-                step_secs,
+                adjustment,
                 pos,
                 duration,
                 seekable,
-                media_gen,
+                media,
                 Instant::now(),
             )
-        };
-        match outcome {
-            DialStepOutcome::SeekAbsolute(target_secs) => {
-                self.commit_workbench_seek(target_secs, cx);
-                true
-            }
-            DialStepOutcome::AtBoundary | DialStepOutcome::Noop => false,
+        {
+            self.commit_workbench_seek(target_secs, cx);
         }
     }
 
@@ -828,6 +811,8 @@ impl WindowShell {
             let seekable = st.loaded && !st.is_live && st.duration.is_finite() && st.duration > 0.0;
             (st.duration, seekable, self.plugins().generation().media)
         };
+        let seekable =
+            seekable && self.accepts_range_input(expected_workbench_id, media_gen, node_id);
         let outcome = {
             let Some(wb) = self.app.active_custom_workbench_mut() else {
                 return;
@@ -946,10 +931,13 @@ impl WindowShell {
                     filter: BTreeMap::new(),
                     sort: None,
                 });
-                let dest_page = target.unwrap_or("catalog").to_owned();
-                if let Some(wb) = self.app.active_custom_workbench_mut() {
-                    wb.pages.navigate_to(&dest_page, Some(visit_id), None);
-                }
+                self.navigate_workbench_to(
+                    target.unwrap_or("catalog"),
+                    Some(visit_id),
+                    None,
+                    window,
+                    cx,
+                );
                 self.browse_plugin_source(&pid, &sid, None, None, None, cx);
                 self.notify_ui(cx);
             }
@@ -984,9 +972,7 @@ impl WindowShell {
                         .and_then(|wb| wb.pages.current_page_id())
                         .unwrap_or("catalog")
                         .to_owned();
-                    if let Some(wb) = self.app.active_custom_workbench_mut() {
-                        wb.pages.navigate_to(&dest_page, Some(next_vid), None);
-                    }
+                    self.navigate_workbench_to(&dest_page, Some(next_vid), None, window, cx);
                     self.browse_plugin_source(&pid, &sid, Some(key.entry_id), None, None, cx);
                 } else {
                     if let Some(vid) = active_vid {
@@ -997,10 +983,13 @@ impl WindowShell {
                             Some(key.clone()),
                         );
                     }
-                    let dest_page = target.unwrap_or("detail").to_owned();
-                    if let Some(wb) = self.app.active_custom_workbench_mut() {
-                        wb.pages.navigate_to(&dest_page, active_vid, Some(key));
-                    }
+                    self.navigate_workbench_to(
+                        target.unwrap_or("detail"),
+                        active_vid,
+                        Some(key),
+                        window,
+                        cx,
+                    );
                 }
                 self.notify_ui(cx);
             }
@@ -1054,9 +1043,7 @@ impl WindowShell {
                 }
                 if let Some(dest) = target {
                     let active_vid = self.app.catalog_visits().active_visit_id();
-                    if let Some(wb) = self.app.active_custom_workbench_mut() {
-                        wb.pages.navigate_to(dest, active_vid, Some(key.clone()));
-                    }
+                    self.navigate_workbench_to(dest, active_vid, Some(key.clone()), window, cx);
                 }
                 self.resolve_plugin_entry(&pid, &sid, &key.entry_id, title, None, cx);
                 self.notify_ui(cx);
@@ -1079,7 +1066,7 @@ impl WindowShell {
                 self.open_subtitle_transfer_prompt(window, cx);
             }
             ViewAction::NavigateBack => {
-                self.navigate_workbench_back(cx);
+                self.navigate_workbench_back(window, cx);
             }
             ViewAction::NavigateTo => {
                 if let Some(dest) = target {
@@ -1089,9 +1076,7 @@ impl WindowShell {
                         .active_custom_workbench()
                         .and_then(|wb| wb.pages.current.as_ref())
                         .and_then(|p| p.selected_entry.clone());
-                    if let Some(wb) = self.app.active_custom_workbench_mut() {
-                        wb.pages.navigate_to(dest, active_vid, sel);
-                    }
+                    self.navigate_workbench_to(dest, active_vid, sel, window, cx);
                     self.notify_ui(cx);
                 }
             }
@@ -1188,32 +1173,63 @@ impl WindowShell {
         );
     }
 
+    fn navigate_workbench_to(
+        &mut self,
+        dest: &str,
+        visit: Option<u64>,
+        selection: Option<CatalogEntryKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .app
+            .active_custom_workbench_mut()
+            .is_some_and(|wb| wb.pages.navigate_to(dest, visit, selection))
+        {
+            self.workbench_page_changed(window, cx);
+        }
+    }
+
+    fn workbench_page_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The activating button disappears with its page. Keep shortcuts on
+        // the live dispatch path and discard pointer state from the old page.
+        self.cancel_workbench_interactions(DialCancelReason::TargetReplaced, cx);
+        self.focus_surface(window, cx);
+    }
+
     /// Pure presentation navigation Back (ZERO replayed `play_entry` / `translate_track` side effects).
-    pub(super) fn navigate_workbench_back(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn navigate_workbench_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let restored = self
             .app
             .active_custom_workbench_mut()
             .and_then(|wb| wb.pages.navigate_back());
-        self.restore_workbench_visit(restored, cx);
+        self.restore_workbench_visit(restored, window, cx);
     }
 
     /// Pure presentation navigation Forward (ZERO replayed `play_entry` / `translate_track` side effects).
-    pub(super) fn navigate_workbench_forward(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn navigate_workbench_forward(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let restored = self
             .app
             .active_custom_workbench_mut()
             .and_then(|wb| wb.pages.navigate_forward());
-        self.restore_workbench_visit(restored, cx);
+        self.restore_workbench_visit(restored, window, cx);
     }
 
     fn restore_workbench_visit(
         &mut self,
         page: Option<iris_app::WorkbenchPageEntry>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(page) = page
-            && let Some(vid) = page.visit_id
-        {
+        let Some(page) = page else {
+            return;
+        };
+        self.workbench_page_changed(window, cx);
+        if let Some(vid) = page.visit_id {
             let visits = self.app.catalog_visits_mut();
             visits.activate_visit(vid);
             if let Some(sel) = page.selected_entry {
@@ -1555,6 +1571,39 @@ fn read_subtitle_document(source: &str, limit: usize) -> Option<(SubtitleFormat,
 mod tests {
     use super::*;
     use iris_api::FlowDirection;
+
+    #[test]
+    fn inactive_pages_cannot_receive_range_adjustments() {
+        let page = |id: &str| ViewNode::Canvas {
+            id: Some(id.into()),
+            size: [100., 100.],
+            background: None,
+            children: vec![ViewNode::Range {
+                id: format!("{id}-slider"),
+                bind: ViewBinding::PlaybackPosition,
+                action: ViewAction::SeekAbsolute,
+                step: 5.,
+                shape: iris_api::RangeShape::Bar {
+                    width: 80.,
+                    height: 12.,
+                    radius: None,
+                },
+                hit_width: None,
+                track: None,
+                fill: None,
+                label: None,
+            }],
+        };
+        let pages = ViewNode::Pages {
+            id: None,
+            start: "first".into(),
+            children: vec![page("first"), page("second")],
+        };
+        let first =
+            |node: &ViewNode| matches!(node, ViewNode::Range {id, ..} if id == "first-slider");
+        assert!(active_subtree_contains(&pages, None, &first));
+        assert!(!active_subtree_contains(&pages, Some("second"), &first));
+    }
 
     #[test]
     fn action_confirmation_is_bound_to_the_visible_row_and_exact_choices() {

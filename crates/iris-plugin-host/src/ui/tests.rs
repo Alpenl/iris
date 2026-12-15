@@ -1074,12 +1074,18 @@ fn non_selected_set_theme_is_not_dirty_and_selected_clear_does_not_fallback_to_m
         .notices
         .is_empty()
     );
-    wait(|| wake_rx.try_recv().is_ok());
-    let report = ws.poll();
-    assert!(
-        !report.dirty.theme,
-        "non-selected plugin SetTheme must not set dirty.theme"
-    );
+    // The same wake channel also carries lifecycle updates. Observe the
+    // report which actually applies this command, checking every prior poll.
+    wait(|| {
+        if wake_rx.try_recv().is_err() {
+            return false;
+        }
+        assert!(
+            !ws.poll().dirty.theme,
+            "non-selected plugin SetTheme must not set dirty.theme"
+        );
+        ws.slots.get("test.theme-b").and_then(|slot| slot.theme()) == Some(&theme_b1)
+    });
     assert_eq!(ws.active_theme(), Some(theme_a0));
 
     // Selecting `test.theme-b` immediately exposes its cached runtime theme B1.
@@ -1104,12 +1110,21 @@ fn non_selected_set_theme_is_not_dirty_and_selected_clear_does_not_fallback_to_m
         .notices
         .is_empty()
     );
-    wait(|| wake_rx.try_recv().is_ok());
-    let clear_report = ws.poll();
-    assert!(
-        clear_report.dirty.theme,
-        "selected plugin SetTheme(None) must set dirty.theme"
-    );
+    wait(|| {
+        if wake_rx.try_recv().is_err() {
+            return false;
+        }
+        let report = ws.poll();
+        let cleared = ws
+            .slots
+            .get("test.theme-b")
+            .is_some_and(|slot| slot.theme().is_none());
+        assert_eq!(
+            report.dirty.theme, cleared,
+            "only clearing the selected slot must dirty the theme"
+        );
+        cleared
+    });
     assert_eq!(
         ws.active_theme(),
         None,

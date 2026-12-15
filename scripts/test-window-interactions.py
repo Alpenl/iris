@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 from threading import Event, Thread
 import time
 
@@ -72,11 +73,17 @@ def open_private_photo(session, path):
     check(reply(session, f"photo-path-matches {path}") == "false", "private path exposed")
 
 
-def show_test_window(session):
+def focus_test_window(session):
     # An occluded macOS window can change model state without painting a new frame.
-    reply(session, "focus-window 0")
-    wait(lambda: reply(session, "window-visibility"), lambda v: v in ("visible", "shown"),
-         "visible test window")
+    def activate():
+        reply(session, "focus-window 0")
+        return reply(session, "window-visibility")
+
+    wait(activate, lambda v: v in ("visible", "shown"), "visible test window", interval=0.4)
+
+
+def show_test_window(session):
+    focus_test_window(session)
     if " top=true " not in session.query_ui_line():
         key(session, "t")
     check(" top=true " in session.query_ui_line(), "test window is not pinned")
@@ -233,8 +240,8 @@ def check_rapid_window_turnover(session):
 
 def check_inline_focus(session):
     """Exercise a real inline plugin form without submitting it or inspecting any field text."""
-    reply(session, "focus-window 0")
-    reply(session, "resize 1100 720")
+    session.resize(1100, 720)
+    focus_test_window(session)
     home = wait(session.query_ui_json, lambda s: (
         abs(s["window"]["w"] - 1100) <= 2 and abs(s["window"]["h"] - 720) <= 2
         and "iris.webdav" in s["installed_plugins"] and s["bounds"]["sidebar_toggle"]
@@ -496,7 +503,8 @@ def check_toolbar(session):
             and len(s["plugins"]["toolbar_buttons"]) == s["plugins"]["toolbar_visible"]
             and s["plugins"]["toolbar_buttons"] and s["bounds"]["plugin_overflow"]
         ), f"measured toolbar at width {width} and size {size}")
-        errors = ui["validate_ui_snapshot"](snap, expect_dock_visible=True)
+        # Independently rounded logical bounds at fractional display scales.
+        errors = ui["validate_ui_snapshot"](snap, expect_dock_visible=True, bounds_tolerance=0.5)
         check(not errors, errors)
         buttons = snap["plugins"]["toolbar_buttons"]
         check(len(buttons) == expected and snap["plugins"]["toolbar_total"] == 10, buttons)
@@ -875,9 +883,231 @@ def perf_cycles(session, movie, count, sample_rss, row):
         row["values"]["window." + metric] = [step[field] for step in row["cycles"]]
 
 
-def check_workbench_dial(session, package):
+def plugin_counters(session):
+    reason, safe, *values = reply(session, "plugin-lifecycle").split()
+    fields = ("discovered", "compiles", "instances", "calls", "active", "standby")
+    return dict(reason=reason, safe=safe, **dict(zip(fields, map(int, values), strict=True)))
+
+
+def check_plugin_lifecycle(binary, package):
+    """Install through native review, then exercise fresh processes on the same disposable profile."""
+    report = {}
+    profile = tempfile.TemporaryDirectory(prefix="iris-lifecycle-")
+
+    def observe(session, label, *, safe=False, triggered=False):
+        image = ui["write_synthetic_test_png"](session.private_dir / f"{label}.png")
+        session.open_and_wait(image)
+        check(interaction(session)["photo_native"], "expected a native photo")
+        # Let the initial media fit finish before opening a menu. A window
+        # resize dismisses overlays even when the pointer hit was correct.
+        session.resize(960, 640)
+        show_test_window(session)
+        x, y, width, height = wait(lambda: video_rect(session), lambda r: r and min(r[2:]) > 0,
+                                   "photo viewport")
+        reply(session, f"right-click {x + width / 2:.1f} {y + height / 2:.1f}")
+        wait(lambda: interaction(session), lambda r: r["context_menu_scene"], "photo menu")
+        key(session, "escape")
+        wait(lambda: interaction(session), lambda r: not r["context_menu_scene"], "dismiss photo menu")
+        if triggered:
+            wait(lambda: plugin_counters(session), lambda c: c["calls"] > 0, "matched automation")
+        time.sleep(0.5)
+        snapshot = plugin_counters(session)
+        report[label] = snapshot
+        check(snapshot["safe"] == str(safe).lower(), snapshot)
+        check(snapshot["reason"] == ("Some(CliFlag)" if safe else "None"), snapshot)
+        check(snapshot["compiles"] == snapshot["instances"] == int(triggered), snapshot)
+        check(bool(snapshot["calls"]) == triggered, snapshot)
+        if safe:
+            check(snapshot["active"] == snapshot["standby"] == 0, snapshot)
+
+    with profile as folder, zipfile.ZipFile(package) as source:
+        manifest = json.loads(source.read("plugin.json"))
+        check(manifest["id"] == "example.watch-stats", "expected the watch-stats example")
+        manifest["auto_rules"] = [dict(id="speed", title="Speed", controls=["playback_speed"],
+                                       default_enabled=True)]
+        with IrisHarnessSession(binary, profile=profile) as session:
+            observe(session, "empty")
+            for index in range(50):
+                manifest["id"] = f"sample.auto{index:02}"
+                path = Path(folder) / (manifest["id"] + ".irisplugin")
+                with zipfile.ZipFile(path, "w") as archive:
+                    archive.writestr("plugin.json", json.dumps(manifest))
+                    archive.writestr("plugin.wasm", source.read("plugin.wasm"))
+                session.install_dev_plugin(path, settle_s=0)
+        with IrisHarnessSession(binary, profile=profile) as session:
+            wait(lambda: plugin_counters(session), lambda c: c["discovered"] == report["empty"]["discovered"] + 50,
+                 "50 discovered plugins")
+            observe(session, "unrelated")
+            check(reply(session, "plugin-photo-trigger sample.auto02") == "true", "photo opt-in rejected")
+            observe(session, "one_match", triggered=True)
+        with IrisHarnessSession(binary, profile=profile, safe_mode=True) as session:
+            observe(session, "safe", safe=True)
+            check(reply(session, "safe-disable-plugin sample.auto02") == "true",
+                  "safe recovery failed to disable the installed automation")
+            primary = interaction(session)["window_id"]
+            check(reply(session, "new-window") == "ok", "new window failed")
+            wait(lambda: interaction(session), lambda r: r["window_id"] != primary, "safe second window")
+            observe(session, "safe_second", safe=True)
+        with IrisHarnessSession(binary, profile=profile) as session:
+            observe(session, "reopened")
+            check(report["reopened"]["discovered"] == report["unrelated"]["discovered"], report)
+            check(reply(session, "plugin-photo-trigger sample.auto02") == "false",
+                  "disabled plugin accepted a trigger on restart")
+            check(reply(session, "plugin-photo-trigger sample.auto03") == "true",
+                  "recovery disabled an unrelated plugin")
+            report["disabled_after_restart"] = "sample.auto02"
+    return report
+
+
+def set_windows_slider(session, movie, seconds):
+    """Keep a native UIA reference across a media change, then acquire the new slider."""
+    script = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$element = [System.Windows.Automation.AutomationElement]
+$scope = [System.Windows.Automation.TreeScope]
+$property = 'System.Windows.Automation.PropertyCondition'
+$process = New-Object $property($element::ProcessIdProperty, [int]$env:IRIS_SLIDER_PID)
+$slider = New-Object $property($element::ControlTypeProperty, [System.Windows.Automation.ControlType]::Slider)
+$window = $element::RootElement.FindFirst($scope::Children, $process)
+$target = [double]$env:IRIS_SLIDER_TARGET
+# AccessKit creates the tree on the first native query.
+for ($i = 0; $i -lt 40; $i++) {
+    $control = $window.FindFirst($scope::Descendants, $slider)
+    if ($control) { break }
+    Start-Sleep -Milliseconds 100
+}
+if (!$control -or !$control.Current.Name) { throw 'Missing labelled slider' }
+$range = $control.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern)
+if ($range.Current.IsReadOnly -or $range.Current.Minimum -ne 0 -or $range.Current.Maximum -lt $target) {
+    throw 'Incorrect slider bounds or permission'
+}
+[IO.File]::WriteAllText($env:IRIS_SLIDER_READY, 'ready')
+if ([Console]::ReadLine() -ne 'changed') { throw 'Media change failed' }
+try {
+    $range.SetValue($target)
+    throw 'Old slider still accepted SetValue'
+} catch [System.Windows.Automation.ElementNotAvailableException] {}
+$control = $window.FindFirst($scope::Descendants, $slider)
+if (!$control -or !$control.Current.Name) { throw 'Missing replacement slider' }
+$range = $control.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern)
+$control.SetFocus()
+$range.SetValue($target)
+for ($i = 0; $i -lt 40; $i++) {
+    if ($control.Current.HasKeyboardFocus -and [Math]::Abs($range.Current.Value - $target) -lt 0.4) { exit 0 }
+    Start-Sleep -Milliseconds 100
+}
+throw 'Slider focus or value was not updated'
+"""
+    # Opening a console would steal focus and cancel the next GPUI drag.
+    ready = session.private_dir / "slider.ready"
+    other = movie.with_name("other.mp4")
+    shutil.copyfile(movie, other)
+    env = dict(os.environ, IRIS_SLIDER_PID=str(session.proc.pid), IRIS_SLIDER_TARGET=str(seconds),
+               IRIS_SLIDER_READY=str(ready))
+    with subprocess.Popen(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                          creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.PIPE,
+                          env=env) as provider:
+        try:
+            wait(ready.exists, bool, "native slider", timeout=12)
+            session.open_and_wait(other)
+            check(session.pause_playback(), "pause replacement media")
+            wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "replacement pause")
+            provider.communicate(input=b"changed\r\n", timeout=12)
+            check(provider.returncode == 0, "UI Automation slider replacement failed")
+        finally:
+            if provider.poll() is None:
+                provider.kill()
+
+
+def check_workbench_video(session, package):
+    """Exercise the real cinema player layout without requiring a network account."""
+    plugin = "example.deep-cinema"
+    fixture = session.private_dir / (plugin + ".irisplugin")
+    with zipfile.ZipFile(package) as source, zipfile.ZipFile(fixture, "w") as out:
+        manifest = json.loads(source.read("plugin.json"))
+        check(manifest["id"] == plugin and not manifest["permissions"], "expected Deep Cinema")
+        for entry in source.namelist():
+            data = source.read(entry)
+            if entry == manifest["workbench"]["view"]:
+                view = json.loads(data)
+                # Replace the network source picker, keeping normal page navigation.
+                home = next(page for page in view["children"] if page["id"] == view["start"])
+                home["children"] = [{"kind": "button", "id": "watch", "action": "navigate_to",
+                                     "target": "player", "label": {"value": "Play movie"}}]
+                data = json.dumps(view).encode()
+            out.writestr(entry, data)
+    session.install_dev_plugin(fixture, expected_plugin_id=plugin)
+    show_test_window(session)
+    reply(session, f"workbench open {plugin}")
+    wait(lambda: reply(session, "workbench"), lambda v: v == "- true 1", "cinema consent")
+    key(session, "enter")
+    wait(lambda: reply(session, "workbench"), lambda v: v == f"{plugin} false 1", "cinema home")
+    session.resize(1140, 700)
+    wait(lambda: video_rect(session), lambda rect: not rect, "home without viewport")
+    reply(session, "click 55 108")
+    wait(lambda: video_rect(session), bool, "navigate to player")
+    wait(lambda: interaction(session), lambda state: state["viewport_focus"], "player keyboard focus")
+    for expected in ("no", "yes"):
+        key(session, "space")
+        wait(lambda: session.get_prop("pause"), lambda value: value == expected, "player shortcut")
+
+
+    frame = session.private_dir / "cinema.png"
+    heights = []
+    for width in (1140, 564, 1140):
+        size = session.resize(width, 700)["window"]
+        x, y, w, h = wait(lambda: video_rect(session), lambda rect: (
+            rect and abs(rect[2] - size["w"]) < 2 and rect[3] > 0
+        ), "resized cinema viewport")
+        heights.append(h)
+
+        def red_frame():
+            if not session.snap(frame):
+                return False
+            image = ui["load_image_rgb"](frame)
+            col = int((x + w / 2) * image.width / size["w"])
+            row = int((y + h / 2) * image.height / size["h"])
+            offset = 3 * (row * image.width + col)
+            red, green, blue = image.rgb[offset:offset + 3]
+            return red > 160 and green < 80 and blue < 80
+
+        wait(red_frame, bool, "native red frame through the workbench background", interval=0.1)
+    check(min(heights[0], heights[2]) > 700 * 0.7, "control row took over the video area")
+    check(0 < heights[1] < heights[0], "narrow layout did not stack controls")
+    reply(session, "workbench exit")
+    check(session.get_prop("pause") == "yes", "workbench changed playback")
+    return {"red_frames": len(heights), "viewport_heights": heights}
+
+
+def concentric_dial_fixture(session, package):
+    """Keep the original arc last so the probe reports its full radius."""
+    fixture = session.private_dir / "example.concentric.irisplugin"
+    with zipfile.ZipFile(package) as source, zipfile.ZipFile(fixture, "w") as out:
+        manifest = json.loads(source.read("plugin.json"))
+        check(not manifest["permissions"] and not manifest["entry"], "expected declarative dial")
+        manifest["id"] = fixture.stem
+        for entry in source.namelist():
+            data = source.read(entry)
+            if entry == "plugin.json":
+                data = json.dumps(manifest).encode()
+            elif entry == manifest["workbench"]["view"]:
+                view = json.loads(data)
+                canvas = next(n for n in view["children"] if n["kind"] == "canvas")
+                outer = next(n for n in canvas["children"] if n.get("id") == "position")
+                shape = outer["shape"]
+                inner = {**outer, "id": "inner", "shape": {**shape, "radius": shape["radius"] / 2}}
+                canvas["children"] = [inner, outer]
+                data = json.dumps(view).encode()
+            out.writestr(entry, data)
+    return fixture
+
+
+def check_workbench_dial(session, package, movie):
     """Exercise the installed declarative arc through GPUI, with a paused real mpv session."""
-    plugin = "example.amber-dial"
+    plugin = ui["read_plugin_manifest"](package)["id"]
+    check(plugin in ("example.amber-dial", "example.amber-dial-marks"), "expected Amber Dial")
     session.install_dev_plugin(package.resolve(), expected_plugin_id=plugin)
     primary = interaction(session)["window_id"]
     normal = session.resize(960, 640)["window"]
@@ -896,20 +1126,30 @@ def check_workbench_dial(session, package):
         x, y = cx + radius * r * math.cos(angle), cy + radius * r * math.sin(angle)
         check(reply(session, f"{command} {x:.3f} {y:.3f}") != "failed", f"{command} failed")
 
-    reply(session, f"workbench open {plugin}")
-    wait(lambda: reply(session, "workbench"), lambda s: s == "- true 1", "workbench consent")
-    key(session, "enter")
-    # Applying the workbench window size is asynchronous. Wait for the new
-    # geometry before interpreting pointer coordinates from the render probe.
-    wait(lambda: session.query_ui_json()["window"], lambda w: abs(w["w"]-680) <= 2,
-         "workbench width")
-    seeks, _, cx, cy, r, start, sweep = wait(dial, lambda d: d[4] > 0, "visible dial")
+    def open_dial(plugin_id):
+        reply(session, f"workbench open {plugin_id}")
+        wait(lambda: reply(session, "workbench"), lambda s: s == "- true 1", "workbench consent")
+        key(session, "enter")
+        # Applying the workbench window size is asynchronous. Wait for the new
+        # geometry before interpreting pointer coordinates from the render probe.
+        size = wait(lambda: session.query_ui_json()["window"],
+                    lambda w: abs(w["w"] - 680) <= 2 and abs(w["h"] - 360) <= 2,
+                    "workbench size")
+        # The first paint can still be centered in the previous window.
+        return wait(dial, lambda d: d[4] > 0 and abs(d[3] - size["h"] / 2) <= 2,
+                    "dial centered in resized window")
+
+    seeks, _, cx, cy, r, start, sweep = open_dial(plugin)
+    if plugin == "example.amber-dial-marks":
+        wait(lambda: plugin_counters(session),
+             lambda c: c["instances"] == 1 and c["calls"] > 0, "chapter marks guest")
     # A normal secondary window must not inherit the temporary workbench size.
     check(reply(session, "new-window") == "ok", "new window failed")
     wait(lambda: interaction(session), lambda r: r["window_id"] != primary, "second primary")
     wait(lambda: session.query_ui_json()["window"], normal_size, "independent secondary size")
     check(reply(session, "workbench") == "- false 2", "workbench leaked to new window")
-    key(session, f"{MOD}-w")
+    # Windows closes through the system menu. Ctrl+W is not an Iris binding.
+    check(reply(session, "close-window") == "ok", "close secondary window")
     wait(lambda: json.loads(reply(session, "windows")),
          lambda ws: len(ws) == 1 and ws[0]["id"] == primary, "primary survives")
     focus_window(session, primary)
@@ -935,6 +1175,14 @@ def check_workbench_dial(session, package):
     key(session, "left")
     wait(position, lambda p: abs(p - landed) < 0.4, "slider focus restored")
     check(dial()[0] == seeks + 3, "left arrow did not dispatch exactly once")
+    target = landed
+    dispatched = seeks + 3
+    if sys.platform == "win32":
+        target = 12.5
+        set_windows_slider(session, movie, target)
+        wait(position, lambda p: abs(p - target) < 0.4, "UI Automation seek")
+        dispatched += 1
+        check(dial()[0] == dispatched, "SetValue did not dispatch exactly once")
     for cancel in ("escape", "resize", "exit"):
         _, _, cx, cy, r, start, sweep = dial()
         mouse("drag-start", 0.5)
@@ -949,13 +1197,34 @@ def check_workbench_dial(session, package):
             reply(session, "workbench exit")
         wait(dial, lambda d: d[1] < 0, cancel)
         mouse("drag-end", 0.4)
-        check(dial()[:2] == (seeks + 3, -1), f"late release after {cancel} committed")
-        check(abs(position() - landed) < 0.4 and session.get_prop("pause") == "yes",
+        check(dial()[:2] == (dispatched, -1), f"late release after {cancel} committed")
+        check(abs(position() - target) < 0.4 and session.get_prop("pause") == "yes",
               f"playback changed after {cancel}")
     wait(lambda: session.query_ui_json()["window"], normal_size, "restored normal size")
-    return {"normal_window": normal, "pointer_seeks": 1, "keyboard_steps": 2,
-            "dispatches": int(dial()[0] - seeks), "time_pos": landed, "duration": DURATION,
-            "cancelled": ["escape", "resize", "exit"]}
+    report = {"normal_window": normal, "pointer_seeks": 1, "keyboard_steps": 2,
+              "dispatches": int(dial()[0] - seeks), "time_pos": landed, "duration": DURATION,
+              "uia_set_value": target if sys.platform == "win32" else None,
+              "cancelled": ["escape", "resize", "exit"]}
+    if plugin == "example.amber-dial":
+        fixture = concentric_dial_fixture(session, package)
+        session.install_dev_plugin(fixture, expected_plugin_id=fixture.stem)
+        count, _, cx, cy, r, start, sweep = open_dial(fixture.stem)
+        report["concentric_landings"] = {}
+        for ring, radius, end in (("inner", 0.5, 0.8), ("outer", 1, 0.4)):
+            before = position()
+            mouse("drag-start", 0.2, radius)
+            wait(dial, lambda d: abs(d[1] - 0.2) < 0.01, f"{ring} press")
+            mouse("drag-move", 0.6, radius)
+            wait(dial, lambda d: abs(d[1] - 0.6) < 0.01, f"{ring} preview")
+            check(dial()[0] == count and abs(position() - before) < 0.3, "premature seek")
+            mouse("drag-end", end, radius)
+            count += 1
+            wait(dial, lambda d: d[:2] == (count, -1), f"{ring} single commit")
+            report["concentric_landings"][ring] = wait(
+                position, lambda p: abs(p - DURATION * end) < 0.4, f"{ring} landing")
+        reply(session, "workbench exit")
+        wait(lambda: session.query_ui_json()["window"], normal_size, "restored after two rings")
+    return report
 
 
 def main():
@@ -964,7 +1233,9 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--sweep", type=int, default=0, help="Only run N oversubscribed timeline passes")
     mode.add_argument("--covers", type=int, default=0, help="Only run N full directory passes")
+    mode.add_argument("--workbench-video", type=Path, metavar="PACKAGE", help="Check Deep Cinema native pixels on an unobstructed test desktop")
     mode.add_argument("--workbench-dial", type=Path, metavar="PACKAGE", help="Test the Amber Dial .irisplugin with real playback")
+    mode.add_argument("--plugin-lifecycle", type=Path, metavar="WATCH_STATS", help="Test lazy activation and safe launch with 50 copies of the watch-stats example")
     mode.add_argument("--inline-focus", action="store_true", help="Only test inline WebDAV field focus")
     mode.add_argument("--close-first", action="store_true", help="On macOS, close the older window first")
     parser.add_argument("--output-report", type=Path)
@@ -972,6 +1243,8 @@ def main():
     if args.sweep < 0 or args.covers < 0:
         parser.error("pass counts must be nonnegative")
     log = args.output_report.with_suffix(".log") if args.output_report else None
+    if args.plugin_lifecycle:
+        return write_report(check_plugin_lifecycle(args.bin.resolve(), args.plugin_lifecycle), args.output_report)
     if args.inline_focus:
         profile = tempfile.TemporaryDirectory(prefix="iris-inline-focus-")
         with profile as folder:
@@ -984,30 +1257,35 @@ def main():
                 report["inline_focus"] = check_inline_focus(session)
                 if sys.platform == "darwin":
                     key(session, "cmd-w")
-                    check(session.proc.wait(timeout=8) == 0, "last window did not exit cleanly")
-                    report["last_window_exit"] = True
+                else:
+                    reply(session, "close-window")
+                check(session.proc.wait(timeout=8) == 0, "last window did not exit cleanly")
+                report["last_window_exit"] = True
         return write_report(report, args.output_report)
 
     with IrisHarnessSession(args.bin.resolve(), log_path=log) as session:
         folder = session.private_dir / "media"
         folder.mkdir()
         movie = folder / "clip-000.mp4"
+        source = "color=c=red:" if args.workbench_video else "testsrc2="
         subprocess.run([
             "ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i",
-            f"testsrc2=duration={DURATION}:size=256x144:rate=4", "-an", "-c:v", "libx264",
+            f"{source}duration={DURATION}:size=256x144:rate=4", "-an", "-c:v", "libx264",
             "-g", "4", "-crf", "28", "-preset", "veryfast", "-pix_fmt", "yuv420p",
             "-movflags", "+faststart", str(movie),
         ], check=True)
         if args.covers:
             for i in range(1, COVERS):
                 os.link(movie, folder / f"clip-{i:03}.mp4")
-        if not (args.sweep or args.covers or args.workbench_dial):
+        if not (args.sweep or args.covers or args.workbench_dial or args.workbench_video):
             pending_fit = check_frameless_during_load(session, movie)
         session.open_and_wait(movie)
         check(session.pause_playback(), "pause failed")
         wait(lambda: session.get_prop("pause"), lambda value: value == "yes", "initial pause")
+        if args.workbench_video:
+            return write_report(check_workbench_video(session, args.workbench_video), args.output_report)
         if args.workbench_dial:
-            return write_report(check_workbench_dial(session, args.workbench_dial), args.output_report)
+            return write_report(check_workbench_dial(session, args.workbench_dial, movie), args.output_report)
         show_test_window(session)
         session.resize(1200, 660)
         if args.sweep:

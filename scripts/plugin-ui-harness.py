@@ -1476,6 +1476,7 @@ class IrisHarnessSession:
         timeout: float = 20.0,
         log_path: Path | None = None,
         profile: tempfile.TemporaryDirectory[str] | None = None,
+        safe_mode: bool = False,
     ) -> None:
         # Path.name drops all parent directories. Reject that mistake before
         # launching Iris with a profile relative to the caller's checkout.
@@ -1531,7 +1532,7 @@ class IrisHarnessSession:
                 env.pop(stale_var, None)
             self.launch_started_ns = time.perf_counter_ns()
             self.proc = subprocess.Popen(
-                [str(self.binary)],
+                [str(self.binary), "--safe-mode"] if safe_mode else [str(self.binary)],
                 env=env,
                 stderr=subprocess.PIPE,
                 text=True,

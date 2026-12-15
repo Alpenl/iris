@@ -760,6 +760,10 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
 
     // 5. Two-phase shutdown coordinator enforces `VideoSurface` drop strictly BEFORE `Session::shutdown()`
     // while persisting `Store` progress and `settings.conf` first.
+    let session = app.playback.session_mut();
+    session.state.paused = false;
+    session.state.ended = false;
+    session.commands.clear();
     let mut coord = WindowShutdownCoordinator::default();
     let run_window_shutdown = |coord: &mut WindowShutdownCoordinator,
                                app: &mut AppModel<MockAppSession>| {
@@ -782,6 +786,7 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
     assert!(run_window_shutdown(&mut coord, &mut app));
     // Re-entrant quit / Drop invocations are strict no-ops.
     assert!(!run_window_shutdown(&mut coord, &mut app));
+    assert_eq!(app.playback.session().commands, ["SetPaused(true)"]);
     assert!(
         app.plugins()
             .window()

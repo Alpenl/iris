@@ -152,9 +152,13 @@ class IgnoredCoverageTests(unittest.TestCase):
               patch.object(ci, "resolve_workspace_test_executables", return_value=bins),
               patch.object(ci, "list_ignored", return_value=inventory),
               patch.object(ci, "_run_buffered_command", side_effect=execute),
+              patch.object(ci, "check_archives") as archives,
               patch.object(ci, "subprocess") as processes, contextlib.redirect_stdout(io.StringIO())):
             processes.run.side_effect = invoke
             ci.main([])
+            archives.assert_called_once()
+            self.assertEqual(archives.call_args.args[:3],
+                             (executable, root.resolve() / "bundle/examples", root.resolve() / "official"))
             directory = root / "target/v2-ci"
             jit, receipt = run_evidence.load_evidence(directory / "jit-smoke.json", "jit-smoke")
             audit, cases = run_evidence.load_evidence(directory / "ignored-tests.json", "ignored-tests")

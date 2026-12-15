@@ -320,6 +320,8 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let mut parts = line.splitn(2, ' ');
+        let disposable_profile =
+            || platform::is_disposable_devtools_profile(|key| std::env::var_os(key).is_some());
         let (cmd, arg) = (
             parts.next().unwrap_or(""),
             parts.next().unwrap_or("").trim(),
@@ -352,6 +354,10 @@ impl WindowShell {
                     "[iris/control] window-visibility {}",
                     platform::window_visibility(window)
                 );
+            }
+            "close-window" => {
+                self.close_window(window, cx);
+                eprintln!("[iris/control] close-window ok");
             }
             "snap" => {
                 platform::snapshot_window(window, Path::new(arg), |path, result| match result {
@@ -800,6 +806,50 @@ impl WindowShell {
                 self.apply_plugin_outcome(out, Some(window), cx);
                 let consumed = !self.plugins().modal().focus_pending();
                 eprintln!("[iris/control] refresh-plugin-modal {consumed}");
+            }
+            "safe-disable-plugin" if disposable_profile() && self.app.is_safe_mode() => {
+                let installed = self
+                    .app
+                    .safe_mode_inventory()
+                    .plugins
+                    .iter()
+                    .any(|p| p.plugin_id == arg);
+                let ok = installed && self.app.safe_mode_disable_plugin(arg).is_ok();
+                eprintln!("[iris/control] safe-disable-plugin {ok}");
+            }
+            "plugin-photo-trigger" if disposable_profile() => {
+                // Exercise the same session-scoped opt-in as the settings chip.
+                let session = self.plugins().window();
+                let ok = session
+                    .list()
+                    .iter()
+                    .find(|info| info.id == arg && info.allows_media_trigger())
+                    .and_then(|info| info.installed.as_ref())
+                    .is_some_and(|installed| {
+                        session
+                            .set_media_trigger(
+                                arg,
+                                &installed.installation_id,
+                                installed.digest,
+                                Some(iris_api::MediaKind::Photo),
+                            )
+                            .is_ok()
+                    });
+                eprintln!("[iris/control] plugin-photo-trigger {ok}");
+            }
+            "plugin-lifecycle" => {
+                let counts = self.app.plugin_lifecycle_telemetry();
+                let reason = self.app.launch_mode().safe_mode_reason();
+                eprintln!(
+                    "[iris/control] plugin-lifecycle {reason:?} {} {} {} {} {} {} {}",
+                    counts.safe_mode_active,
+                    counts.discovered_count,
+                    counts.wasm_compiles,
+                    counts.wasm_instantiations,
+                    counts.guest_entry_calls,
+                    counts.active_control_instances,
+                    counts.standby_instances,
+                );
             }
             "workbench-dial" => {
                 let wb = self.app.active_custom_workbench();

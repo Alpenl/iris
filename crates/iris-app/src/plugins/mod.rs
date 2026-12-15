@@ -57,11 +57,12 @@ pub use commands::PluginPlaylistStep;
 pub use consent::REVIEW_EXPIRY;
 pub use custom_workbench::{
     ActiveCustomWorkbench, AuxiliaryAction, ButtonMeaning, ButtonReleaseOutcome,
-    DIAL_CONFIRM_TIMEOUT, DIAL_CONFIRM_TOLERANCE_SECS, DialCancelReason, DialDragState,
-    DialPendingConfirm, DialReleaseOutcome, DialStepOutcome, MAX_AUXILIARY_WINDOWS_PER_WORKBENCH,
-    WorkbenchButtonState, WorkbenchConsentPrompt, WorkbenchDialState, WorkbenchEnterOutcome,
-    WorkbenchExitOutcome, WorkbenchExitReason, WorkbenchPageEntry, WorkbenchPageState,
-    build_workbench_consent_prompt, format_workbench_numeric_binding, resolve_workbench_text,
+    DIAL_CONFIRM_TIMEOUT, DIAL_CONFIRM_TOLERANCE_SECS, DialAdjustment, DialCancelReason,
+    DialDragState, DialPendingConfirm, DialReleaseOutcome, DialStepOutcome,
+    MAX_AUXILIARY_WINDOWS_PER_WORKBENCH, WorkbenchButtonState, WorkbenchConsentPrompt,
+    WorkbenchDialState, WorkbenchEnterOutcome, WorkbenchExitOutcome, WorkbenchExitReason,
+    WorkbenchPageEntry, WorkbenchPageState, build_workbench_consent_prompt,
+    format_workbench_numeric_binding, resolve_workbench_text,
 };
 pub use directory::{
     AuditCapabilityGroup, CapabilityAuditEntry, CapabilityAuditGroup, PluginDirectoryState,

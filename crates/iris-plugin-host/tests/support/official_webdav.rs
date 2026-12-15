@@ -253,7 +253,69 @@ fn official_webdav_wasm_requires_host_consent_and_preserves_sources_across_reope
     let page = await_page(&mut one, request);
     assert_eq!(page.folder_id.as_deref(), Some("/"));
     assert_eq!(page.entries[0].id, "/movie.mp4");
-    let request = one
+    let playback = resolve_movie(&mut one);
+    assert!(playback.url.starts_with("http://127.0.0.1:"));
+    let bytes = fetch_loopback_body(&playback.url, 4096);
+    assert_eq!(bytes, b"fixture-video-content");
+    assert_eq!(playback.attachments.len(), 1);
+    // The second window shares the control store, but cancelling its
+    // directory request must leave the first window's relay usable.
+    let mut browser = open_configured_window(&fixture);
+    let (_, request) = browser.browse("iris.webdav", target()).unwrap();
+    await_page(&mut browser, request);
+    let other = resolve_movie(&mut browser);
+    assert_ne!(playback.url, other.url);
+    assert_eq!(fetch_loopback_body(&other.url, 4096), bytes);
+    other.stream.advance_seek().unwrap();
+    assert_eq!(fixture.host.control_stores_used(), 1);
+    let (view, _) = browser.browse("iris.webdav", target()).unwrap();
+    browser.close_view("iris.webdav", view).unwrap();
+    assert_eq!(
+        fetch_loopback_body(&other.stream.root_url().unwrap(), 4096),
+        bytes
+    );
+    assert_eq!(fetch_loopback_body(&playback.url, 4096), bytes);
+    drop(browser);
+    wait(|| other.stream.is_cancelled());
+    drop(other);
+    assert!(!playback.stream.is_cancelled());
+    assert_eq!(fetch_loopback_body(&playback.url, 4096), bytes);
+    check_errors(&one.poll().notices);
+    one.clear_active_stream();
+    drop(playback);
+    // Native seek does not replace the ControlStore scope. Reopening a window
+    // reloads persisted state and separately persisted host Origin consent.
+    drop(one);
+    wait(|| fixture.host.control_stores_used() == 0);
+    let mut reopened = open_configured_window(&fixture);
+    let (_, request) = reopened.browse("iris.webdav", target()).unwrap();
+    assert_eq!(
+        await_page(&mut reopened, request).entries[0].id,
+        "/movie.mp4"
+    );
+    // Disable from a different window while both relays are admitted.
+    let first = resolve_movie(&mut reopened);
+    let mut sibling = open_configured_window(&fixture);
+    let (_, request) = sibling.browse("iris.webdav", target()).unwrap();
+    await_page(&mut sibling, request);
+    let second = resolve_movie(&mut sibling);
+    assert!(!first.stream.is_cancelled() && !second.stream.is_cancelled());
+    check_errors(
+        &sibling
+            .set_enabled_with_snapshot("iris.webdav", false, PlaybackSnapshot::default())
+            .notices,
+    );
+    wait(|| {
+        check_errors(&reopened.poll().notices);
+        check_errors(&sibling.poll().notices);
+        first.stream.is_cancelled() && second.stream.is_cancelled()
+    });
+    drop((first, second, sibling, reopened));
+    fixture.shutdown();
+}
+
+fn resolve_movie(window: &mut WindowSession) -> Arc<iris_core::player::ScopedPlayback> {
+    let request = window
         .resolve(
             "iris.webdav",
             "fixture-nas",
@@ -264,10 +326,11 @@ fn official_webdav_wasm_requires_host_consent_and_preserves_sources_across_reope
         .unwrap();
     let mut playback = None;
     wait(|| {
-        let notices = one.poll().notices;
+        let notices = window.poll().notices;
         check_errors(&notices);
         for notice in notices {
             if let Notice::Playback {
+                generation,
                 ticket,
                 playback: p,
                 playlist,
@@ -276,21 +339,20 @@ fn official_webdav_wasm_requires_host_consent_and_preserves_sources_across_reope
             {
                 assert_eq!(ticket.id, request);
                 assert_eq!(playlist[0].entry_id, "/movie.mp4");
-                playback = Some(p);
+                playback = Some(
+                    window
+                        .admit_playback("iris.webdav", generation, p, Ok::<_, ()>)
+                        .unwrap()
+                        .unwrap(),
+                );
             }
         }
         playback.is_some()
     });
-    let playback = playback.take().unwrap();
-    assert!(playback.url.starts_with("http://127.0.0.1:"));
-    let bytes = fetch_loopback_body(&playback.url, 4096);
-    assert_eq!(bytes, b"fixture-video-content");
-    assert_eq!(playback.attachments.len(), 1);
-    drop(playback);
-    // Native seek does not replace the ControlStore scope. Reopening a window
-    // reloads persisted state and separately persisted host Origin consent.
-    drop(one);
-    wait(|| fixture.host.control_stores_used() == 0);
+    playback.unwrap()
+}
+
+fn open_configured_window(fixture: &Fixture) -> WindowSession {
     let mut reopened = fixture.open_window();
     wait(|| {
         check_errors(&reopened.poll().notices);
@@ -310,13 +372,7 @@ fn official_webdav_wasm_requires_host_consent_and_preserves_sources_across_reope
                 .any(|p| p.id == "iris.webdav" && p.status == PluginStatus::Ready)
             && !reopened.media_sources().is_empty()
     });
-    let (_, request) = reopened.browse("iris.webdav", target()).unwrap();
-    assert_eq!(
-        await_page(&mut reopened, request).entries[0].id,
-        "/movie.mp4"
-    );
-    drop(reopened);
-    fixture.shutdown();
+    reopened
 }
 
 fn configure_source(server: &Server, one: &mut WindowSession) {

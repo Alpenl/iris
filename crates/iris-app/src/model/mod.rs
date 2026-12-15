@@ -616,6 +616,17 @@ impl<S: SessionPort> AppModel<S> {
         release_media_keys: impl FnOnce(),
         drop_video_surface_first: impl FnOnce(),
     ) -> bool {
+        if coordinator.is_done() {
+            return false;
+        }
+        // Once the UI stops presenting frames, mpv can starve its audio
+        // output while plugins and stores finish. Freeze playback before
+        // draining them, keeping the surface alive until native teardown.
+        let session = self.playback.session_mut();
+        let state = session.state();
+        if state.loaded && !state.paused && !state.ended {
+            let _ = session.execute(Command::SetPaused(true));
+        }
         let effective_window_state = sanitize_window_state_for_custom_workbench(
             window_state_to_save,
             self.custom_workbench.as_ref(),

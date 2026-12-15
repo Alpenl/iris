@@ -6,10 +6,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AccessibleAction, AnyElement, App, Context, Entity, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, ObjectFit, ParentElement, Role,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
-    prelude::FluentBuilder, px, svg,
+    AccessibleAction, AnyElement, App, Bounds, Context, Entity, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
+    Role, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, fill, img,
+    point, prelude::FluentBuilder, px, svg,
 };
 use iris_api::v2::SubtitleTransferMode;
 use iris_api::{
@@ -59,6 +59,7 @@ pub(super) fn render_view_node(
     rctx: &WorkbenchRenderCtx,
     node: &ViewNode,
     item: Option<&ItemBindContext>,
+    fill_parent: bool,
     allocated_w: f32,
     allocated_h: f32,
     window: &mut Window,
@@ -101,6 +102,7 @@ pub(super) fn render_view_node(
             background.as_ref(),
             children,
             item,
+            fill_parent,
             allocated_w,
             allocated_h,
             window,
@@ -387,6 +389,25 @@ pub(super) fn render_auxiliary_view_node(
     }
 }
 
+/// Partition the background without overlapping translucent strips.
+fn background_outside_video(bounds: Bounds<Pixels>, video: Bounds<Pixels>) -> [Bounds<Pixels>; 4] {
+    let clip = bounds.intersect(&video);
+    if clip.is_empty() {
+        return [
+            bounds,
+            Bounds::default(),
+            Bounds::default(),
+            Bounds::default(),
+        ];
+    }
+    [
+        Bounds::from_corners(bounds.origin, point(bounds.right(), clip.top())),
+        Bounds::from_corners(point(bounds.left(), clip.bottom()), bounds.bottom_right()),
+        Bounds::from_corners(point(bounds.left(), clip.top()), clip.bottom_left()),
+        Bounds::from_corners(clip.top_right(), point(bounds.right(), clip.bottom())),
+    ]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_flow(
     model: &Entity<WindowShell>,
@@ -399,6 +420,7 @@ fn render_flow(
     background: Option<&Color>,
     children: &[ViewNode],
     item: Option<&ItemBindContext>,
+    fill_parent: bool,
     allocated_w: f32,
     allocated_h: f32,
     window: &mut Window,
@@ -431,10 +453,50 @@ fn render_flow(
         .min_h(px(0.))
         .flex()
         .gap(px(g))
-        .p(px(pad))
-        .when_some(bg, |d, c| d.bg(c));
+        .p(px(pad));
+    // libmpv composites below GPUI. A Flow's background must leave the
+    // native viewport transparent. The viewport probe runs in prepaint,
+    // so even a resize uses the current frame's bounds, not the last layout.
+    if let Some(color) = bg {
+        let shell = model.read(cx);
+        let page = shell
+            .app
+            .active_custom_workbench()
+            .and_then(|wb| wb.pages.current_page_id());
+        let has_video = children.iter().any(|child| {
+            super::active_subtree_contains(child, page, &|node| {
+                matches!(node, ViewNode::Viewport { .. })
+            })
+        });
+        if has_video {
+            let rect = shell.active().rect.clone();
+            container = container.relative().child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let Some(video) = rect.get() else {
+                            window.paint_quad(fill(bounds, color));
+                            return;
+                        };
+                        let [x, y, w, h] = video.0.map(|n| px(n as f32));
+                        let cutout = Bounds::new(point(x, y), gpui::size(w, h));
+                        for tile in background_outside_video(bounds, cutout) {
+                            if !tile.is_empty() {
+                                window.paint_quad(fill(tile, color));
+                            }
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            );
+        } else {
+            container = container.bg(color);
+        }
+    }
 
-    if has_flex_child || id.is_none() || background.is_some() {
+    if has_flex_child || fill_parent {
         container = container.flex_1().w_full();
     }
 
@@ -467,7 +529,7 @@ fn render_flow(
                 ViewNode::Canvas { size, .. } => size[1].min(inner_h),
                 _ => child_h,
             };
-            render_view_node(model, rctx, child, item, cw, ch, window, cx)
+            render_view_node(model, rctx, child, item, false, cw, ch, window, cx)
         })
         .collect();
 
@@ -580,13 +642,13 @@ fn render_pages(
                     "wb-host-back",
                     loc.pick("后退", "Back"),
                     can_back,
-                    Rc::new(|shell, _, cx| shell.navigate_workbench_back(cx)),
+                    Rc::new(|shell, window, cx| shell.navigate_workbench_back(window, cx)),
                 ))
                 .child(nav_btn(
                     "wb-host-forward",
                     loc.pick("前进", "Forward"),
                     can_fwd,
-                    Rc::new(|shell, _, cx| shell.navigate_workbench_forward(cx)),
+                    Rc::new(|shell, window, cx| shell.navigate_workbench_forward(window, cx)),
                 )),
         )
         .child(
@@ -659,7 +721,17 @@ fn render_pages(
 
     let page_h = (allocated_h - host_bar_h).max(1.0);
     let page_content = match page_node {
-        Some(node) => render_view_node(model, rctx, node, None, allocated_w, page_h, window, cx),
+        Some(node) => render_view_node(
+            model,
+            rctx,
+            node,
+            None,
+            true,
+            allocated_w,
+            page_h,
+            window,
+            cx,
+        ),
         None => render_empty_workbench_fallback(model, t, cx),
     };
 
@@ -678,6 +750,8 @@ fn render_pages(
         .child(host_bar)
         .child(
             div()
+                // Interactive ids are unique only within their own page.
+                .id(SharedString::from(format!("wb-page-{active_page_id}")))
                 .flex_1()
                 .min_w(px(0.))
                 .min_h(px(0.))
@@ -888,6 +962,7 @@ fn render_list(
             rctx,
             item_tpl,
             Some(it),
+            true,
             allocated_w,
             40.0,
             window,
@@ -1098,6 +1173,7 @@ fn render_grid(
                 rctx,
                 item_tpl,
                 Some(it),
+                true,
                 column_width,
                 card_h,
                 window,
@@ -1725,6 +1801,7 @@ fn render_slot(
             &slot_ctx,
             &doc.root,
             None,
+            true,
             allocated_w,
             allocated_h,
             window,
@@ -2285,4 +2362,37 @@ fn format_digest_chunks(digest: &[u8; 32]) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flow_background_preserves_the_video_and_paints_each_other_pixel_once() {
+        let bounds = Bounds::from_corners(point(px(2.), px(3.)), point(px(12.), px(11.)));
+        for (left, top, right, bottom) in [
+            (4., 5., 9., 10.),
+            (0., 1., 7., 6.),
+            (9., 7., 16., 14.),
+            (0., 0., 14., 14.),
+            (15., 15., 17., 17.),
+            (6., 6., 6., 6.),
+        ] {
+            let video =
+                Bounds::from_corners(point(px(left), px(top)), point(px(right), px(bottom)));
+            let tiles = background_outside_video(bounds, video);
+            for x in 0..18 {
+                for y in 0..18 {
+                    let pt = point(px(x as f32 + 0.5), px(y as f32 + 0.5));
+                    let expected = bounds.contains(&pt) && !video.contains(&pt);
+                    assert_eq!(
+                        tiles.iter().filter(|tile| tile.contains(&pt)).count(),
+                        usize::from(expected),
+                        "{pt:?} for {video:?}"
+                    );
+                }
+            }
+        }
+    }
 }

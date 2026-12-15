@@ -11,6 +11,8 @@ devtools = ["iris-core/devtools", "iris-app/devtools"]
 
 [dependencies]
 gpui.workspace = true
+# GPUI reexports Action, but not the numeric SetValue payload used by Windows UI Automation.
+accesskit = "0.24.1"
 anyhow.workspace = true
 iris-mpv = { path = "../iris-mpv" }
 iris-api = { path = "../iris-api" }

@@ -467,37 +467,16 @@ impl<S> AppModel<S> {
         self.exit_custom_workbench(WorkbenchExitReason::FatalFault(reason.into()))
     }
 
-    /// Reconciles an active custom workbench against live plugin health and region updates:
-    /// auto-tears down on disable/uninstall/fault, and refreshes `region_nodes`.
+    /// Keep the validated layout independent of optional guest decoration.
+    /// Disabled, suspended or replaced installations lose the entire workbench.
     pub fn reconcile_custom_workbench(&mut self) -> Option<WorkbenchExitOutcome> {
-        let (plugin_id, installation_id, content_digest, region_ids) = {
-            let wb = self.custom_workbench.as_ref()?;
-            (
-                wb.plugin_id.clone(),
-                wb.installation_id.clone(),
-                wb.content_digest,
-                wb.bundle.derived_scope.region_ids.clone(),
-            )
-        };
-        let Some(info) = self.plugins.list().iter().find(|p| p.id == plugin_id) else {
+        let wb = self.custom_workbench.as_mut()?;
+        let plugin_id = &wb.plugin_id;
+        let Some(info) = self.plugins.list().iter().find(|p| &p.id == plugin_id) else {
             return self.exit_custom_workbench(WorkbenchExitReason::PluginUninstalled);
         };
         if !info.enabled {
             return self.exit_custom_workbench(WorkbenchExitReason::PluginDisabled);
-        }
-        match info.status {
-            PluginStatus::FaultSuspended => {
-                let reason = self
-                    .active_locale
-                    .pick("插件因异常已暂停", "Plugin was suspended after fault")
-                    .to_owned();
-                return self.fallback_custom_workbench_on_fault(reason);
-            }
-            PluginStatus::Failed(code) => {
-                let reason = crate::i18n::error_code_label(self.active_locale, code).to_owned();
-                return self.fallback_custom_workbench_on_fault(reason);
-            }
-            _ => {}
         }
         let installed = info
             .binding
@@ -505,8 +484,8 @@ impl<S> AppModel<S> {
             .filter(|b| b.is_live())
             .map(|b| &b.installed)
             .or(info.installed.as_ref());
-        let identity_changed = installed.is_some_and(|ins| {
-            ins.installation_id != installation_id || ins.digest != content_digest
+        let identity_changed = installed.is_none_or(|ins| {
+            ins.installation_id != wb.installation_id || ins.digest != wb.content_digest
         });
         if identity_changed {
             let reason = self
@@ -518,16 +497,30 @@ impl<S> AppModel<S> {
                 .to_owned();
             return self.fallback_custom_workbench_on_fault(reason);
         }
-        if let Some(wb) = self.custom_workbench.as_mut() {
-            wb.region_nodes.clear();
-            for region_id in &region_ids {
-                let nodes = self
-                    .plugins
-                    .workbench_region_nodes(&plugin_id, region_id)
-                    .to_vec();
-                if !nodes.is_empty() {
-                    wb.region_nodes.insert(region_id.clone(), nodes);
-                }
+        wb.region_nodes.clear();
+        match info.status {
+            PluginStatus::FaultSuspended => {
+                let reason = self
+                    .active_locale
+                    .pick("插件因异常已暂停", "Plugin was suspended after fault")
+                    .to_owned();
+                return self.fallback_custom_workbench_on_fault(reason);
+            }
+            PluginStatus::Failed(_) if !wb.bundle.derived_scope.region_ids.is_empty() => {
+                // The host blocks further guest calls. Drop dynamic nodes so the
+                // same approved controls render with the static region fallback.
+                return None;
+            }
+            PluginStatus::Failed(code) => {
+                let reason = crate::i18n::error_code_label(self.active_locale, code).to_owned();
+                return self.fallback_custom_workbench_on_fault(reason);
+            }
+            _ => {}
+        }
+        for region_id in &wb.bundle.derived_scope.region_ids {
+            let nodes = self.plugins.workbench_region_nodes(plugin_id, region_id);
+            if !nodes.is_empty() {
+                wb.region_nodes.insert(region_id.clone(), nodes.to_vec());
             }
         }
         None

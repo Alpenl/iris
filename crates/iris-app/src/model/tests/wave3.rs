@@ -14,12 +14,13 @@ use crate::plugins::{
 };
 use crate::workbench::{StartupWorkbench, WindowStateSnapshot, WorkbenchController};
 
-fn make_declarative_workbench_zip(
+fn make_workbench_zip(
     id: &str,
     name: &str,
     frame: &str,
     initial_size: [u32; 2],
     with_aux: bool,
+    guest: Option<&[u8]>,
 ) -> Vec<u8> {
     let mut aux_list = Vec::new();
     if with_aux {
@@ -36,7 +37,7 @@ fn make_declarative_workbench_zip(
         "protocol": 2,
         "abi": 2,
         "api_version": "0.0.3",
-        "entry": null,
+        "entry": guest.map(|_| "plugin.wasm"),
         "permissions": [],
         "workbench": {
             "view": "assets/main.json",
@@ -70,6 +71,9 @@ fn make_declarative_workbench_zip(
             "label": { "value": "Inspector" }
         }));
     }
+    if guest.is_some() {
+        main_children.push(serde_json::json!({"kind": "region", "id": "marks"}));
+    }
     let main_view = serde_json::json!({
         "kind": "flow",
         "id": "root",
@@ -100,29 +104,18 @@ fn make_declarative_workbench_zip(
             zip.start_file("assets/inspector.json", opts).unwrap();
             zip.write_all(aux_view.to_string().as_bytes()).unwrap();
         }
+        if let Some(wasm) = guest {
+            zip.start_file("plugin.wasm", opts).unwrap();
+            zip.write_all(wasm).unwrap();
+        }
         zip.finish().unwrap();
     }
     buf.into_inner()
 }
 
-fn make_dormant_wasm_zip(id: &str, command_id: &str, perms: &[&str]) -> Vec<u8> {
-    let manifest = serde_json::json!({
-        "id": id,
-        "name": id,
-        "version": "0.0.1",
-        "protocol": 2,
-        "abi": 2,
-        "api_version": "0.0.3",
-        "entry": "plugin.wasm",
-        "permissions": perms,
-        "commands": [
-            { "id": command_id, "title": "Run" }
-        ]
-    });
-    // Minimal valid Wasm module returning `{"ok":[{"command":"show_toast","message":"ran"}]}`
-    // ONLY when the incoming event JSON contains `"ping"` (0x676e6970 little-endian), and
-    // `{"ok":[]}` for Init/WindowOpened/other events.
-    let reply = br#"{"ok":[{"command":"show_toast","message":"ran"}]}"#;
+// Reply to a four-byte marker in the test event, acknowledge all other events.
+fn fixture_guest(marker: [u8; 4], reply: &[u8]) -> Vec<u8> {
+    let marker = i32::from_le_bytes(marker);
     let reply_len = reply.len();
     let escaped: String = reply.iter().map(|b| format!("\\{b:02x}")).collect();
     let empty_reply = br#"{"ok":[]}"#;
@@ -146,7 +139,7 @@ fn make_dormant_wasm_zip(id: &str, command_id: &str, perms: &[&str]) -> Vec<u8> 
             (block $done
               (loop $scan
                 (br_if $done (i32.gt_u (i32.add (local.get $i) (i32.const 4)) (local.get $len)))
-                (if (i32.eq (i32.load (i32.add (local.get $ptr) (local.get $i))) (i32.const 0x676e6970))
+                (if (i32.eq (i32.load (i32.add (local.get $ptr) (local.get $i))) (i32.const {marker}))
                   (then
                     (return (i64.or
                       (i64.shl (i64.const 65536) (i64.const 32))
@@ -157,7 +150,27 @@ fn make_dormant_wasm_zip(id: &str, command_id: &str, perms: &[&str]) -> Vec<u8> 
               (i64.shl (i64.const 66000) (i64.const 32))
               (i64.const {empty_len}))))"#
     );
-    let wasm = wat::parse_str(&wat_src).unwrap();
+    wat::parse_str(&wat_src).unwrap()
+}
+
+fn make_dormant_wasm_zip(id: &str, command_id: &str, perms: &[&str]) -> Vec<u8> {
+    let manifest = serde_json::json!({
+        "id": id,
+        "name": id,
+        "version": "0.0.1",
+        "protocol": 2,
+        "abi": 2,
+        "api_version": "0.0.3",
+        "entry": "plugin.wasm",
+        "permissions": perms,
+        "commands": [
+            { "id": command_id, "title": "Run" }
+        ]
+    });
+    let wasm = fixture_guest(
+        *b"ping",
+        br#"{"ok":[{"command":"show_toast","message":"ran"}]}"#,
+    );
     let mut buf = std::io::Cursor::new(Vec::new());
     {
         let mut zip = zip::ZipWriter::new(&mut buf);
@@ -283,12 +296,13 @@ fn safe_mode_orchestration_fail_closed_disable_inventory_and_native_photo_annota
             PluginHost::open_in(&data_dir, CredentialVault::in_memory(), &[], false).unwrap();
         let (mut ctrl, _wake) =
             PluginController::open_window(normal_host, &[], "graphite", Instant::now());
-        let zip = make_declarative_workbench_zip(
+        let zip = make_workbench_zip(
             "vendor.safe-target",
             "Safe Target",
             "frameless",
             [360, 220],
             false,
+            None,
         );
         let pkg = dir.join("vendor.safe-target.irisplugin");
         std::fs::write(&pkg, zip).unwrap();
@@ -521,19 +535,21 @@ fn custom_workbench_is_window_local_preserves_normal_size_and_tears_down_on_faul
     let mut win_a = build_win(startup.workbench);
     let mut win_b = build_win(win_a.clone_workbench_for_secondary_window().workbench);
 
-    let amber_zip = make_declarative_workbench_zip(
+    let amber_zip = make_workbench_zip(
         "example.amber-dial",
         "Amber Dial",
         "frameless",
         [360, 220],
         true,
+        None,
     );
-    let cinema_zip = make_declarative_workbench_zip(
+    let cinema_zip = make_workbench_zip(
         "example.deep-cinema",
         "Deep Cinema",
         "standard",
         [1100, 720],
         false,
+        None,
     );
     install_plugin_with_grants(
         &mut win_a,
@@ -687,6 +703,43 @@ fn custom_workbench_is_window_local_preserves_normal_size_and_tears_down_on_faul
     win_b.shutdown_plugins();
     win_a.shutdown_plugins();
     host.shutdown();
+}
+
+#[test]
+fn failed_decoration_keeps_the_approved_workbench_without_retrying_the_guest() {
+    let dir = TempAppDir::new("failed-decoration");
+    let (mut app, _, _, _) = build_test_app_model(&dir, Rc::new(RefCell::new(Vec::new())));
+    let id = "vendor.dial";
+    // Fail only the optional marks request with an invalid guest response.
+    let wasm = fixture_guest(*b"mark", b"{}");
+    let zip = make_workbench_zip(id, "Dial", "frameless", [680, 360], false, Some(&wasm));
+    install_plugin_with_grants(&mut app, &dir, id, &zip, BTreeSet::new());
+    let prompt = app.workbench_consent_prompt(id).unwrap();
+    app.select_custom_workbench(id, Some((1024, 768)), Some(&prompt))
+        .unwrap();
+    let instance = app.active_custom_workbench().unwrap().workbench_instance_id;
+    app.request_workbench_region(id, "marks", [240., 240.], 100., &[], Instant::now())
+        .unwrap();
+    wait_until_app("decoration failed", || {
+        let _ = app.poll_plugins(Instant::now());
+        app.plugins()
+            .list()
+            .iter()
+            .any(|p| p.id == id && matches!(p.status, PluginStatus::Failed(_)))
+    });
+    let wb = app.active_custom_workbench().unwrap();
+    assert_eq!(wb.workbench_instance_id, instance);
+    assert!(wb.region_nodes.is_empty());
+    assert_eq!(app.effective_shell_config().frame, WindowFrame::Frameless);
+    assert!(
+        app.request_workbench_region(id, "marks", [240., 240.], 100., &[], Instant::now())
+            .is_err()
+    );
+    let exited = app
+        .exit_custom_workbench(WorkbenchExitReason::UserExit)
+        .unwrap();
+    assert_eq!(exited.restore_normal_size, Some((1024, 768)));
+    app.shutdown_plugins();
 }
 
 #[test]

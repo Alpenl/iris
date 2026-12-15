@@ -324,22 +324,29 @@ impl WindowShell {
             // The first frame is the empty window with a full titlebar.
             platform::sync_traffic_lights(window, true, f32::from(initial_tokens.titlebar_h));
         }
-        if app.settings().always_on_top && !(platform::IS_MACOS && opening_fullscreen) {
+        // AppKit can switch Spaces after makeKeyAndOrderFront, even after
+        // the first visible frame. Raising a restored window to floating
+        // level during that transition can leave it off the active Space.
+        // Use the same startup grace as native fullscreen restoration.
+        let restore_floating = platform::IS_MACOS && app.settings().always_on_top;
+        if !platform::IS_MACOS && app.settings().always_on_top {
             platform::set_always_on_top(window, true);
         }
-        if opening_fullscreen || opening_maximized {
+        if opening_fullscreen || opening_maximized || restore_floating {
             cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 let _ = this.update_in(cx, |this, window, cx| {
                     let was_pending_fs = this.chrome.geometry.finish_startup_grace();
-                    if was_pending_fs
+                    if (was_pending_fs || restore_floating)
                         && platform::IS_MACOS
                         && !window.is_fullscreen()
                         && this.settings().always_on_top
                     {
                         platform::set_always_on_top(window, true);
                     }
-                    this.snapshot_window_state(window, cx);
+                    if opening_fullscreen || opening_maximized {
+                        this.snapshot_window_state(window, cx);
+                    }
                 });
             })
             .detach();

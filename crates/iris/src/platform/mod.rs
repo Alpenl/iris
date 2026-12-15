@@ -172,7 +172,7 @@ pub(crate) const fn reveal_in_file_manager_label(locale: UiLocale) -> &'static s
 }
 
 #[cfg(any(test, debug_assertions, feature = "devtools"))]
-fn is_disposable_devtools_profile(has: impl Fn(&str) -> bool) -> bool {
+pub(crate) fn is_disposable_devtools_profile(has: impl Fn(&str) -> bool) -> bool {
     has("IRIS_CONTROL") && has("IRIS_TEST_VAULT") && has("IRIS_SETTINGS")
 }
 

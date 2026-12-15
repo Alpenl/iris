@@ -432,7 +432,14 @@ pub enum DialReleaseOutcome {
     SeekAbsolute(f64),
 }
 
-/// Result of discrete keyboard / AccessKit stepping on [`WorkbenchDialState`].
+/// Keyboard and AccessKit steps are relative. UI Automation sends absolute seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DialAdjustment {
+    By(f64),
+    To(f64),
+}
+
+/// Result of a keyboard or accessibility adjustment on [`WorkbenchDialState`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DialStepOutcome {
     /// Target is not seekable or step parameters are invalid; emit ZERO seeks.
@@ -449,7 +456,7 @@ pub enum DialStepOutcome {
 /// - Release re-verifies `(media_generation, target_id, seekable)` -> emits AT MOST ONE `SeekAbsolute`
 ///   and holds `PendingConfirm` until landing or timeout/error.
 /// - Cancel (`Esc`, media change, focus loss, modal open, layout discontinuity, target replaced) -> 0 seeks.
-/// - Discrete step (`step_dial`) clamps `[0, duration]` and emits 0 seeks when already at boundary.
+/// - Discrete adjustment (`adjust_dial`) clamps `[0, duration]` and emits 0 seeks when already at boundary.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorkbenchDialState {
     dragging: Option<DialDragState>,
@@ -590,14 +597,13 @@ impl WorkbenchDialState {
         }
     }
 
-    /// Discrete keyboard / AccessKit increment or decrement by `delta_steps * step_secs`.
+    /// Apply a keyboard or accessibility action against the last confirmed or pending position.
     /// Clamps to `[0.0, duration_secs]` and emits ZERO seeks when already at a boundary.
     #[allow(clippy::too_many_arguments)]
-    pub fn step_dial(
+    pub fn adjust_dial(
         &mut self,
         target_id: &str,
-        delta_steps: i32,
-        step_secs: f64,
+        adjustment: DialAdjustment,
         current_secs: f64,
         duration_secs: f64,
         seekable: bool,
@@ -607,9 +613,7 @@ impl WorkbenchDialState {
         if !seekable
             || !duration_secs.is_finite()
             || duration_secs <= 0.0
-            || !step_secs.is_finite()
-            || step_secs <= 0.0
-            || delta_steps == 0
+            || self.dragging.is_some()
         {
             return DialStepOutcome::Noop;
         }
@@ -630,8 +634,13 @@ impl WorkbenchDialState {
                 }
             }
         };
-        let target_secs =
-            (base_secs + f64::from(delta_steps) * step_secs).clamp(0.0, duration_secs);
+        let target_secs = match adjustment {
+            DialAdjustment::By(delta) if delta.is_finite() && delta != 0.0 => {
+                (base_secs + delta).clamp(0.0, duration_secs)
+            }
+            DialAdjustment::To(seconds) if (0.0..=duration_secs).contains(&seconds) => seconds,
+            _ => return DialStepOutcome::Noop,
+        };
         if (target_secs - base_secs).abs() <= 1e-6 {
             return DialStepOutcome::AtBoundary;
         }
@@ -1270,6 +1279,28 @@ mod tests {
     }
 
     #[test]
+    fn absolute_accessibility_adjustment_rejects_invalid_values_and_coalesces_repeat() {
+        let mut dial = WorkbenchDialState::default();
+        let now = Instant::now();
+        let mut adjust = |value| dial.adjust_dial("position", value, 10.0, 100.0, true, Id(9), now);
+        for invalid in [f64::NAN, f64::INFINITY, -1.0, 101.0] {
+            assert_eq!(adjust(DialAdjustment::To(invalid)), DialStepOutcome::Noop);
+        }
+        assert_eq!(
+            adjust(DialAdjustment::To(71.5)),
+            DialStepOutcome::SeekAbsolute(71.5)
+        );
+        assert_eq!(
+            adjust(DialAdjustment::To(71.5)),
+            DialStepOutcome::AtBoundary
+        );
+        assert_eq!(
+            adjust(DialAdjustment::By(-5.0)),
+            DialStepOutcome::SeekAbsolute(66.5)
+        );
+    }
+
+    #[test]
     fn arc_dial_discrete_step_clamps_and_emits_zero_seeks_at_boundaries() {
         let mut dial = WorkbenchDialState::default();
         let now = Instant::now();
@@ -1277,22 +1308,54 @@ mod tests {
 
         // Already at 0.0 stepping backward -> AtBoundary (0 seeks!).
         assert_eq!(
-            dial.step_dial("seek-dial", -1, 5.0, 0.0, 100.0, true, media_gen, now),
+            dial.adjust_dial(
+                "seek-dial",
+                DialAdjustment::By(-5.0),
+                0.0,
+                100.0,
+                true,
+                media_gen,
+                now
+            ),
             DialStepOutcome::AtBoundary
         );
         // Already at duration stepping forward -> AtBoundary (0 seeks!).
         assert_eq!(
-            dial.step_dial("seek-dial", 1, 5.0, 100.0, 100.0, true, media_gen, now),
+            dial.adjust_dial(
+                "seek-dial",
+                DialAdjustment::By(5.0),
+                100.0,
+                100.0,
+                true,
+                media_gen,
+                now
+            ),
             DialStepOutcome::AtBoundary
         );
         // Stepping forward clamps cleanly at duration.
         assert_eq!(
-            dial.step_dial("seek-dial", 3, 5.0, 92.0, 100.0, true, media_gen, now),
+            dial.adjust_dial(
+                "seek-dial",
+                DialAdjustment::By(15.0),
+                92.0,
+                100.0,
+                true,
+                media_gen,
+                now
+            ),
             DialStepOutcome::SeekAbsolute(100.0)
         );
         // Subsequent forward step at clamped pending boundary -> AtBoundary (0 seeks!).
         assert_eq!(
-            dial.step_dial("seek-dial", 1, 5.0, 92.0, 100.0, true, media_gen, now),
+            dial.adjust_dial(
+                "seek-dial",
+                DialAdjustment::By(5.0),
+                92.0,
+                100.0,
+                true,
+                media_gen,
+                now
+            ),
             DialStepOutcome::AtBoundary
         );
     }
