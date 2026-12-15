@@ -1161,10 +1161,14 @@ fn locale_preference_resolves_and_propagates_across_controllers() {
         Some("Speed · 1.50×")
     );
     assert_eq!(app.catalog().sidebar_header_title(), "Local Folder");
-    let tr = app.on_updater_event(UpdaterEvent::StateChanged(UpdaterState::UpToDate {
-        current_version: "0.0.10".into(),
-        manual: true,
-    }));
+    app.updater.set_active_job_id_for_test(Some(1));
+    let tr = app.on_updater_event(UpdaterEvent::StateChanged {
+        job_id: 1,
+        state: UpdaterState::UpToDate {
+            current_version: "0.0.10".into(),
+            manual: true,
+        },
+    });
     assert_eq!(
         tr.toast.as_ref().map(|(msg, _)| msg.as_str()),
         Some("Already up to date (v0.0.10)")

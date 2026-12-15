@@ -409,7 +409,7 @@ fn sign_manifest(key: &Ed25519KeyPair, manifest: &[u8]) -> Vec<u8> {
 fn wait_for_terminal_state(rx: &mut UnboundedReceiver<UpdaterEvent>) -> UpdaterState {
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        if let Ok(UpdaterEvent::StateChanged(state)) = rx.try_recv()
+        if let Ok(UpdaterEvent::StateChanged { state, .. }) = rx.try_recv()
             && !matches!(
                 state,
                 UpdaterState::Checking { .. } | UpdaterState::Downloading { .. }
@@ -588,7 +588,7 @@ fn loopback_end_to_end_requires_signed_manifest_for_auto_install() {
     let run = |config: UpdaterConfig| {
         wait_for_app_updater_idle();
         let (handle, mut rx) = UpdaterHandle::new(config);
-        assert!(handle.start_check(true, true));
+        assert!(handle.start_check(true, true).is_some());
         let state = wait_for_terminal_state(&mut rx);
         wait_for_app_updater_idle();
         state
@@ -1339,7 +1339,7 @@ fn cancelled_updater_job_never_clobbers_newer_job_slot_or_sticks_on_would_block(
         manifest_keys: Vec::new(),
     };
     let (handle, mut rx) = UpdaterHandle::new(cfg);
-    assert!(handle.start_check(true, false));
+    let job1 = handle.start_check(true, false).expect("job 1 started");
     // Wait until the worker has connected so the AppUpdater thread slot is actively occupied.
     accepted_rx
         .recv_timeout(Duration::from_secs(5))
@@ -1347,24 +1347,25 @@ fn cancelled_updater_job_never_clobbers_newer_job_slot_or_sticks_on_would_block(
     // Drain the initial Checking event from job 1.
     assert!(matches!(
         rx.try_recv(),
-        Ok(UpdaterEvent::StateChanged(UpdaterState::Checking {
-            manual: true
-        }))
+        Ok(UpdaterEvent::StateChanged {
+            job_id,
+            state: UpdaterState::Checking { manual: true },
+        }) if job_id == job1
     ));
 
     // Cancel job 1 and immediately try to start job 2 while the singleton thread slot may
-    // still be winding down (`WouldBlock`): if `start_check` returns `false`, it must NOT emit
+    // still be winding down (`WouldBlock`): if `start_check` returns `None`, it must NOT emit
     // a spurious `Checking` event that wedges the UI.
     handle.shutdown();
-    let started_second = handle.start_check(true, false);
-    if !started_second {
+    if let Some(job2) = handle.start_check(true, false) {
+        assert!(job2 > job1);
+        handle.shutdown();
+    } else {
         assert!(!handle.is_busy());
         assert!(
             rx.try_recv().is_err(),
             "WouldBlock must not leave Checking stuck in channel"
         );
-    } else {
-        handle.shutdown();
     }
     let _ = release_tx.send(());
     let _ = server.join();
@@ -1767,7 +1768,7 @@ fn signed_incremental_update_reconstructs_and_falls_back_to_full_on_base_mismatc
         manifest_keys: vec![public_key(&key)],
     };
     let (handle, mut rx) = UpdaterHandle::new(cfg.clone());
-    assert!(handle.start_check(true, true));
+    assert!(handle.start_check(true, true).is_some());
     let state = wait_for_terminal_state(&mut rx);
     match state {
         UpdaterState::ReadyToRestart { staged, .. } => {
@@ -1803,7 +1804,7 @@ fn signed_incremental_update_reconstructs_and_falls_back_to_full_on_base_mismatc
     let mut cfg_fallback = cfg;
     cfg_fallback.updates_root = Some(updates_fallback);
     let (handle2, mut rx2) = UpdaterHandle::new(cfg_fallback);
-    assert!(handle2.start_check(true, true));
+    assert!(handle2.start_check(true, true).is_some());
     let state2 = wait_for_terminal_state(&mut rx2);
     match state2 {
         UpdaterState::ReadyToRestart { staged, .. } => {
@@ -2730,4 +2731,63 @@ fn macos_zip_staging_uses_pure_rust_extractor_and_ignores_lfh_path_divergence() 
         std::fs::read(extract_dir.join(cd_name)).unwrap(),
         b"payload"
     );
+}
+
+#[test]
+fn non_would_block_spawn_failure_emits_tagged_error_while_would_block_is_silent() {
+    let cfg = UpdaterConfig {
+        current_version: "0.0.4".into(),
+        latest_json_url: String::new(),
+        github_api_latest_url: String::new(),
+        updates_root: None,
+        install_target: InstallTargetKind::Unsupported {
+            reason: "test".into(),
+        },
+        platform_target: None,
+        allow_loopback_http: false,
+        manifest_keys: Vec::new(),
+    };
+    let (handle, mut rx) = UpdaterHandle::new(cfg);
+
+    // 1. WouldBlock returns None, releases busy slot, and emits nothing.
+    let would_block = handle.start_job_with_spawner(
+        UpdaterState::Checking { manual: true },
+        super::UpdaterErrorKind::SpawnCheckThread,
+        None,
+        true,
+        |_, _, _| unreachable!(),
+        |_| Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "busy")),
+    );
+    assert_eq!(would_block, None);
+    assert!(!handle.is_busy());
+    assert!(rx.try_recv().is_err());
+
+    // 2. Non-WouldBlock OS spawn error returns Some(job_id), releases busy slot, and emits
+    //    a matching StateChanged { job_id, state: Error { SpawnCheckThread, .. } } so callers
+    //    fencing on job_id never swallow the spawn failure.
+    let failed_job = handle
+        .start_job_with_spawner(
+            UpdaterState::Checking { manual: true },
+            super::UpdaterErrorKind::SpawnCheckThread,
+            None,
+            true,
+            |_, _, _| unreachable!(),
+            |_| Err(std::io::Error::other("os thread exhaustion")),
+        )
+        .expect("non-WouldBlock spawn failure must return assigned job_id");
+    assert!(!handle.is_busy());
+    let event = rx.try_recv().expect("spawn failure event emitted");
+    assert!(matches!(
+        event,
+        UpdaterEvent::StateChanged {
+            job_id,
+            state: UpdaterState::Error {
+                kind: super::UpdaterErrorKind::SpawnCheckThread,
+                ref message,
+                retry_info: None,
+                manual: true,
+            },
+        } if job_id == failed_job && message.contains("os thread exhaustion")
+    ));
+    assert!(rx.try_recv().is_err());
 }
