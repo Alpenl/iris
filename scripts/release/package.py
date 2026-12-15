@@ -314,7 +314,8 @@ def windows_dependencies(executable, prefix, manifest, destination, *, debug_exe
     # OS components only. Third party runtimes must come from our checksum manifest.
     system = set("advapi32 avrt bcrypt cabinet cfgmgr32 comctl32 comdlg32 crypt32 cryptbase cryptnet d2d1 d3d11 d3d12 d3dcompiler_47 dcomp dbghelp dnsapi dwrite dwmapi dxgi dxva2 gdi32 hid imm32 iphlpapi kernel32 kernelbase mf mfplat mfreadwrite mfuuid mmdevapi mpr msimg32 msvcrt ncrypt netapi32 normaliz ntdll ole32 oleacc oleaut32 opengl32 powrprof propsys psapi rpcrt4 secur32 setupapi shell32 shcore shlwapi synchronization ucrtbase user32 userenv usp10 uxtheme version windowscodecs winhttp wininet winmm winscard winspool wintrust ws2_32 wtsapi32".split())
     # The Windows photo renderer calls GetStandardColorSpaceProfileW from mscms.dll.
-    system.update({"bcryptprimitives", "icuuc", "mscms"})
+    # GPUI's AccessKit backend calls UiaReturnRawElementProvider from UIAutomationCore.dll.
+    system.update({"bcryptprimitives", "icuuc", "mscms", "uiautomationcore"})
     queue = [executable]
     seen = set()
     graph = {}
