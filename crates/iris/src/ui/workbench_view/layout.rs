@@ -158,26 +158,23 @@ pub(super) fn render_view_node(
         ),
         ViewNode::Range {
             id,
-            step,
             shape,
             hit_width,
-            track,
-            fill,
-            label,
             ..
-        } => canvas::render_flow_range(
-            model,
-            rctx,
-            id,
-            *step,
-            shape,
-            *hit_width,
-            track.as_ref(),
-            fill.as_ref(),
-            label.as_ref(),
-            allocated_w,
-            cx,
-        ),
+        } => {
+            let size = canvas::flow_range_size(shape, *hit_width, allocated_w);
+            canvas::render_canvas(
+                model,
+                rctx,
+                Some(id),
+                size,
+                None,
+                std::slice::from_ref(node),
+                allocated_w,
+                size[1],
+                cx,
+            )
+        }
         ViewNode::Button {
             id,
             action,
@@ -263,16 +260,28 @@ pub(super) fn render_view_node(
             tint,
             rotate_clock,
             ..
-        } => canvas::render_flow_svg_decor(
-            model,
-            rctx,
-            id.as_deref(),
-            asset,
-            *size,
-            tint.as_ref(),
-            rotate_clock.as_ref(),
-            cx,
-        ),
+        } => {
+            let sz = size.unwrap_or([48.0, 48.0]);
+            let single = [ViewNode::SvgDecor {
+                id: id.clone(),
+                asset: asset.clone(),
+                center: Some([sz[0] * 0.5, sz[1] * 0.5]),
+                size: Some(sz),
+                tint: tint.clone(),
+                rotate_clock: rotate_clock.clone(),
+            }];
+            canvas::render_canvas(
+                model,
+                rctx,
+                id.as_deref(),
+                sz,
+                None,
+                &single,
+                sz[0],
+                sz[1],
+                cx,
+            )
+        }
         ViewNode::Line {
             x1,
             y1,
@@ -511,12 +520,11 @@ fn render_pages(
 
     // Host fallback & navigation bar: ALWAYS present even if a plugin page is empty!
     let host_bar_h = 34.0_f32;
+    type NavigationAction = Rc<dyn Fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>)>;
     let nav_btn = |btn_id: &'static str,
                    label: &'static str,
                    enabled: bool,
-                   on_trigger: Rc<
-        dyn Fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>),
-    >| {
+                   on_trigger: NavigationAction| {
         let trigger_click = on_trigger.clone();
         let trigger_a11y = on_trigger;
         let weak_a11y = model.downgrade();
@@ -1693,7 +1701,6 @@ fn render_slot(
             active_locale: rctx.active_locale.clone(),
             system_locale: rctx.system_locale.clone(),
             tokens: rctx.tokens,
-            is_auxiliary: false,
         };
         let node_el = render_view_node(
             model,
@@ -1951,7 +1958,7 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
                 loc.pick("待翻译字幕轨道", "Subtitle Track"),
                 format!(
                     "{} (#{}, rev {})",
-                    sub.track_label, sub.track_id, sub.track_revision
+                    sub.track_label, sub.track.id, sub.track_revision
                 ),
                 false,
                 t,
@@ -1971,6 +1978,13 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
                 t,
                 &mono_font,
             ));
+        info_card = info_card.child(meta_line(
+            loc.pick("目标语言与上限", "Target language and limit"),
+            format!("{} · {} bytes", sub.target_lang, sub.max_bytes),
+            false,
+            t,
+            &mono_font,
+        ));
         if let Some(dest) = sub.destination.as_deref() {
             info_card = info_card.child(meta_line(
                 loc.pick(

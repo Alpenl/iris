@@ -183,10 +183,9 @@ impl WindowSession {
                         .copied()
                         .unwrap_or(0)
                         == guard.track_revision;
-                    let wb_ok = guard.workbench_instance_id.is_none_or(|wb| {
-                        self.alive_workbenches.contains(&wb)
-                            && !self.closed_workbenches.contains(&wb)
-                    });
+                    let wb_ok = guard
+                        .workbench_instance_id
+                        .is_none_or(|wb| self.alive_workbenches.contains(&wb));
                     if guard.grant_cancel.is_cancelled() || !rev_ok || !wb_ok {
                         continue;
                     }
@@ -807,10 +806,8 @@ impl WindowSession {
                 let (track_id, workbench_alive) = match grant_meta {
                     Some(g) => (
                         g.track_id,
-                        g.workbench_instance_id.is_none_or(|wb| {
-                            self.alive_workbenches.contains(&wb)
-                                && !self.closed_workbenches.contains(&wb)
-                        }),
+                        g.workbench_instance_id
+                            .is_none_or(|wb| self.alive_workbenches.contains(&wb)),
                     ),
                     None => (self.active_subtitle_track_id.unwrap_or(0), true),
                 };

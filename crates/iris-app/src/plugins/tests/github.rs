@@ -25,8 +25,9 @@ fn declarative_plugin_zip(id: &str, version: &str, permissions_json: &str) -> Ve
     let mut buf = Cursor::new(Vec::new());
     {
         let mut writer = zip::ZipWriter::new(&mut buf);
+        let api_version = iris_api::PLUGIN_API_VERSION;
         let manifest = format!(
-            r##"{{"id":"{id}","name":"GitHub Demo","version":"{version}","protocol":2,"abi":2,"api_version":"0.0.2","entry":null,"permissions":{permissions_json},"theme":{{"name":"GitHub Demo","accent":"#4ea1ff"}}}}"##
+            r##"{{"id":"{id}","name":"GitHub Demo","version":"{version}","protocol":2,"abi":2,"api_version":"{api_version}","entry":null,"permissions":{permissions_json},"theme":{{"name":"GitHub Demo","accent":"#4ea1ff"}}}}"##
         );
         writer
             .start_file("plugin.json", SimpleFileOptions::default())

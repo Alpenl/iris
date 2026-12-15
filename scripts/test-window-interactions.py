@@ -466,6 +466,8 @@ def check_toolbar(session):
     build = runpy.run_path(str(SCRIPTS / "tests" / "toolbar_fixture.py"))["build_toolbar_fixture"]
     plugin = build(session.private_dir / "fixtures")
     session.install_dev_plugin(plugin, expected_plugin_id="test.toolbar")
+    check(not session.query_ui_json()["plugins"]["toolbar_buttons"], "toolbar ran before first use")
+    session.start_plugin("test.toolbar")
     results = []
 
     def visible_dock():
@@ -481,12 +483,17 @@ def check_toolbar(session):
         (1440, "large", "=", 4), (1440, "xlarge", "=", 2),
         (960, "standard", "0", 2),
     ]:
-        before = session.resize(width, 700)["renders"]
+        before = session.query_ui_json()["renders"]
         key(session, f"{MOD}-{shortcut}")
+        # The setting changes synchronously. Let resize wait for the resulting
+        # paint before comparing the measured titlebar and toolbar to that size.
+        session.resize(width, 700)
         session.reveal_dock()
         snap = wait(visible_dock, lambda s: (
             s["renders"] > before and s["ui_size"] == size
             and abs(s["window"]["w"] - width) <= 2
+            # Layout probes are published on paint, one frame after the size setting.
+            and len(s["plugins"]["toolbar_buttons"]) == s["plugins"]["toolbar_visible"]
             and s["plugins"]["toolbar_buttons"] and s["bounds"]["plugin_overflow"]
         ), f"measured toolbar at width {width} and size {size}")
         errors = ui["validate_ui_snapshot"](snap, expect_dock_visible=True)

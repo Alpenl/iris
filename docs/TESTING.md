@@ -460,7 +460,7 @@ cargo test --release --locked -p iris-plugin-host --lib stream::tests::bench::lo
 
 ### 插件生态与工作台契约验证（Issue #269 / API 0.0.3）
 
-基于 `gpui-0.3.0` 分支完成 Issue #269（API `0.0.3`）Wave 1–4 全部实现与双轮只读审计加固。本节严格区分**Linux 无头环境已实测通过的自动化验证结果**与**尚待 macOS / Windows CI 及实体机验收的原生平台项**（未在本机编译/运行的平台项绝不宣称通过）。
+本节记录 `gpui-0.3.0` 分支上 Issue #269 的实现、Linux 无头验证和 macOS 原生复审。关闭条件需要结合各平台实际验收结果判断。
 
 #### 7 项关闭条件映射
 
@@ -482,9 +482,21 @@ cargo test --release --locked -p iris-plugin-host --lib stream::tests::bench::lo
 - **官方与示例插件包确定性构建与规范校验**：`scripts/build-official-plugins.py --check --output Resources/Plugins` **通过**（`source_sha256: 6b10dcddc6563fafdc93b951850d733dbdbd3bcfb3d671077926a8d397e62415`）；`scripts/build-example-plugins.py` 构建全部 11 个示例包，全部 **13 个 `.irisplugin` 归档**（11 示例 + 2 官方）经 `scripts/iris-plugin.py check` 统一 Rust 校验器 **100% VERIFIED**。
 - **仓库静态门禁与 Python 离线单测（Python 3.12 运行 `scripts/check-project.py`）**：全部静态架构/安全门禁（分层 DAG、模块零环、`iris-app` 零传递 `gpui*`、`iris-api` 仅 `serde`、UI 无 `target_os`、锁中毒与 22 类 `ThreadRole` 登记、`bounded_json` 一致性、图标双向校验、官方包确定性与工具链同步）**100% 通过**；**26 / 27 个 Python 套件（399 项测试，1 跳过）通过**（含 `test_package.py` 108、`test_plugin_ui_harness.py` 39、`test_dev.py` 32、`test_iris_plugin_cli.py` 26、`test_macos_workflow.py` 5 等）；仅 `scripts/test_dev_disk.py` 因本机 Ubuntu 22.04 预装 `git 2.34` 不支持 `git worktree list --porcelain -z`（需 git ≥ 2.36）而报错，非代码回归。
 
-#### 未验证项（待 macOS / Windows CI 与实体设备验收，未验证前不得宣称通过）
+#### macOS 复审与原生验证（2026-12-15）
 
-1. **双平台完整构建、`libmpv` 链接与全量测试验收**：本机 Linux 环境未安装 `libmpv` 且无法编译 `crates/iris` 的 macOS / Windows 原生图形后端；`iris-core`、`iris-plugin-host`、`iris-app`、`iris` 的完整 `cargo test --locked --workspace` 与含 `crates/iris` 的全工作区严格 Clippy（`--features iris/devtools -- -D warnings`）一律以 GitHub Actions 的 macOS / Windows 全量 CI 为准。
+基于 `d19a4b68` 和本轮修正，在 macOS 上使用独立临时配置与开发构建复测。
+
+`cargo test --locked --workspace --no-fail-fast` 通过 1,349 项，失败 0 项，默认跳过 20 项。含 `iris/devtools` 的全工作区全目标严格 Clippy、`cargo fmt --all -- --check` 和 `python3 -B scripts/check-project.py` 均通过。下列官方和示例插件集成测试单独运行。
+
+- **进程与配置保护**。分别让普通模式和安全模式先占用配置目录，再以两种模式启动第二个进程。第二个普通进程返回失败并提示占用，安全模式进程退出且不转发请求。首个窗口保持可用，退出后同一配置可重新打开。
+- **真实插件**。`scripts/test-plugin-v2-official.py` 通过 4 项，`scripts/test-plugin-v2-examples.py --debug` 通过 1 项。官方 Wasm 产物一致性检查通过。
+- **原生交互**。`scripts/test-window-interactions.py` 默认套件和 `--inline-focus` 通过，覆盖 WebDAV 表单焦点、工具栏显式启动、五组尺寸与按钮点击、窗口切换和关闭。
+- **工作台与外观**。`scripts/plugin-ui-harness.py` 通过 132 组界面组合，隐藏面板后 2 秒内新增绘制为 0。另用真实 GPUI 窗口验证首次进入琥珀唱盘需要确认，两次请求歌词辅助窗仅打开一扇，切换深海影院后该窗关闭，重返唱盘后再次打开并退出恢复单窗。
+- **自动化回归**。新增或修正了损坏包阻断与审核修复、多窗按需激活、工作台确认失效、整轨字幕读取边界、旧会话与旧轨道拒绝、回环目标限制及单次授权重放测试。回环测试使用合成字幕和测试服，未访问外部翻译服务。
+
+#### 尚待验收
+
+1. **双平台 CI 和 Windows 原生验证**。本轮只在 macOS 本机运行。Windows 完整编译、`libmpv` 链接、全量测试及原生安全模式单实例行为仍需验证。
 2. **GPUI `0.2.2` vs `0.3.0` 发布构建性能对照**：同机 `--release` 下启动延迟、播放期 CPU/GPU、空闲重绘率与工作台渲染帧时间对照测量。
 3. **真实屏幕阅读器无障碍实测**：macOS VoiceOver 与 Windows Narrator 下对主窗口、自定义工作台（弧形 `Range`、圆形 `Button`、虚拟化 `Grid`、多页 `Pages` 与辅助窗）及原生安全模式恢复弹窗的焦点朗读、角色/值播报与键盘可达性验证。
 4. **双平台原生视频合成、多窗口与显示拓扑实测**：Windows D3D11 / DirectComposition（`WinVideoUnderlay`）与 macOS `NSView` / `CAOpenGLLayer` 下的双窗口并发播放、自定义工作台主/辅窗交互（含迷你工作台尺寸恢复）、跨 DPI 拖拽与显示器热拔插/断开恢复。

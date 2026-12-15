@@ -241,7 +241,15 @@ fn window_closed_is_delivered_even_after_global_generation_advances() {
             ..Generation::default()
         })
         .unwrap();
-    actor.send(br#"{"event":"probe"}"#.to_vec()).unwrap();
+    // A toast must target a live window. The closed window cannot receive it.
+    actor.open_window(Id(2), Generation::default()).unwrap();
+    actor
+        .send_window(
+            Id(2),
+            Generation::default(),
+            br#"{"event":"probe"}"#.to_vec(),
+        )
+        .unwrap();
     let mut saw_closed = false;
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while !saw_closed && std::time::Instant::now() < deadline {
@@ -418,7 +426,7 @@ fn context_scoped_io_survives_media_advance_and_clipboard_requires_user_initiate
         "ctx-scope".into(),
         Role::Control,
         Generation::default(),
-        BTreeSet::new(),
+        BTreeSet::from([Capability::MediaSource]),
         Ledger::default(),
         Arc::new(Reject),
         Arc::new(|| {}),

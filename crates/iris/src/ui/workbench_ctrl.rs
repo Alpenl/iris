@@ -421,14 +421,18 @@ impl WindowShell {
     fn enter_custom_workbench_inner(
         &mut self,
         plugin_id: &str,
-        user_approved: bool,
+        approved_prompt: Option<&iris_app::WorkbenchConsentPrompt>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let normal_size = self.normal_window_size_u32(window);
+        let previous_id = self
+            .app
+            .active_custom_workbench()
+            .map(|wb| wb.workbench_instance_id);
         match self
             .app
-            .select_custom_workbench(plugin_id, normal_size, user_approved)
+            .select_custom_workbench(plugin_id, normal_size, approved_prompt)
         {
             Ok(WorkbenchEnterOutcome::ConsentRequired(prompt)) => {
                 self.overlays.close_menus();
@@ -445,11 +449,13 @@ impl WindowShell {
             }) => {
                 self.pending_workbench_consent = None;
                 self.overlays.close_all();
-                if !closed_auxiliary.is_empty() {
+                if let Some(previous_id) = previous_id
+                    && !closed_auxiliary.is_empty()
+                {
                     let wid = self.window_id;
                     cx.defer(move |cx| {
                         for target_id in closed_auxiliary {
-                            WindowManager::close_auxiliary_window(wid, &target_id, cx);
+                            WindowManager::close_auxiliary_window(wid, previous_id, &target_id, cx);
                         }
                     });
                 }
@@ -495,7 +501,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.enter_custom_workbench_inner(plugin_id, false, window, cx);
+        self.enter_custom_workbench_inner(plugin_id, None, window, cx);
     }
 
     /// Approves the pending custom workbench consent modal and enters the custom workbench.
@@ -507,7 +513,7 @@ impl WindowShell {
         let Some(prompt) = self.pending_workbench_consent.take() else {
             return;
         };
-        self.enter_custom_workbench_inner(&prompt.plugin_id, true, window, cx);
+        self.enter_custom_workbench_inner(&prompt.plugin_id, Some(&prompt), window, cx);
     }
 
     /// Dismisses the pending custom workbench consent modal without entering the workbench.

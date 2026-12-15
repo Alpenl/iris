@@ -1195,6 +1195,34 @@ fn render_detail_header(
     } else {
         None
     };
+    // Toolbar/status-only guests have no static command to trigger first use.
+    // A process-wide Ready guest may still be detached from this window.
+    let start_btn = (enabled
+        && !attention
+        && matches!(f.info.status, PluginStatus::Dormant | PluginStatus::Ready)
+        && f.manifest.is_some_and(|mf| mf.entry.is_some())
+        && !m.plugins().is_ready(&f.info.id))
+    .then(|| {
+        let pid = f.info.id.clone();
+        let label = s_ws::plugin_start_btn(loc);
+        a11y_action_button(
+            "plugin-detail-start",
+            label,
+            format!("{label} · {}", f.name),
+            ButtonVariant::Secondary,
+            t,
+        )
+        .on_click(model_listener(model, move |this, _, _, cx| {
+            if let Err(code) = this.app.activate_plugin(&pid) {
+                this.show_error_toast(
+                    iris_app::error_code_label(this.ui_locale(), code).to_owned(),
+                    cx,
+                );
+            }
+            this.notify_ui(cx);
+        }))
+        .into_any_element()
+    });
     let settings_btn = if enabled
         && matches!(
             f.info.status,
@@ -1224,7 +1252,10 @@ fn render_detail_header(
     } else {
         None
     };
-    let has_actions_row = workbench_btn.is_some() || settings_btn.is_some() || dev_reload.is_some();
+    let has_actions_row = start_btn.is_some()
+        || workbench_btn.is_some()
+        || settings_btn.is_some()
+        || dev_reload.is_some();
 
     surface_card(10., t)
         .p(px(12.))
@@ -1337,6 +1368,7 @@ fn render_detail_header(
                 hstack(6.)
                     .flex_wrap()
                     .when_some(workbench_btn, |row, btn| row.child(btn))
+                    .when_some(start_btn, |row, btn| row.child(btn))
                     .when_some(settings_btn, |row, btn| row.child(btn))
                     .when_some(dev_reload, |row, chip| row.child(chip)),
             )

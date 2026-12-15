@@ -403,9 +403,17 @@ fn build_host_mediated_translator_wasm(server_a_url: &str, server_b_url: &str) -
                 (call $append (i32.const {off_sub_3}) (i32.const {len_sub_3}))
                 (call $pack_out))
 
+            ;; A reply transfers ownership of each Blob once. Replay the grant,
+            ;; never the payload handle, so all three requests reach the broker.
+            (func $append_payload
+                (local $pid i64)
+                (local.set $pid (call $blob_new (i32.const {off_tpl}) (i32.const {len_tpl})))
+                (if (i64.lt_s (local.get $pid) (i64.const 0)) (then unreachable))
+                (call $append (i32.const 8320) (call $fmt_u64 (local.get $pid) (i32.const 8320))))
+
             (func (export "iris_on_event") (param $ptr i32) (param $len i32) (result i64)
                 (local $pos i32) (local $req_len i32) (local $ref_len i32)
-                (local $ref_val i64) (local $pid i64) (local $plen i32)
+                (local $ref_val i64)
                 (local $end i32)
                 (local.set $end (i32.add (local.get $ptr) (local.get $len)))
 
@@ -423,10 +431,6 @@ fn build_host_mediated_translator_wasm(server_a_url: &str, server_b_url: &str) -
                         (if (i64.ge_s (call $blob_len (local.get $ref_val)) (i64.const 0))
                             (then unreachable))
 
-                        (local.set $pid (call $blob_new (i32.const {off_tpl}) (i32.const {len_tpl})))
-                        (if (i64.lt_s (local.get $pid) (i64.const 0)) (then unreachable))
-                        (local.set $plen (call $fmt_u64 (local.get $pid) (i32.const 8320)))
-
                         (global.set $out_pos (i32.const 16384))
                         (call $append (i32.const {off_ok_open}) (i32.const {len_ok_open}))
 
@@ -436,7 +440,7 @@ fn build_host_mediated_translator_wasm(server_a_url: &str, server_b_url: &str) -
                         (call $append (i32.const {off_exec_2}) (i32.const {len_exec_2}))
                         (call $append (i32.const 8256) (local.get $ref_len))
                         (call $append (i32.const {off_exec_3b}) (i32.const {len_exec_3b}))
-                        (call $append (i32.const 8320) (local.get $plen))
+                        (call $append_payload)
                         (call $append (i32.const {off_exec_4}) (i32.const {len_exec_4}))
 
                         (call $append (i32.const {off_comma}) (i32.const {len_comma}))
@@ -447,7 +451,7 @@ fn build_host_mediated_translator_wasm(server_a_url: &str, server_b_url: &str) -
                         (call $append (i32.const {off_exec_2}) (i32.const {len_exec_2}))
                         (call $append (i32.const 8256) (local.get $ref_len))
                         (call $append (i32.const {off_exec_3a}) (i32.const {len_exec_3a}))
-                        (call $append (i32.const 8320) (local.get $plen))
+                        (call $append_payload)
                         (call $append (i32.const {off_exec_4}) (i32.const {len_exec_4}))
 
                         (call $append (i32.const {off_comma}) (i32.const {len_comma}))
@@ -458,7 +462,7 @@ fn build_host_mediated_translator_wasm(server_a_url: &str, server_b_url: &str) -
                         (call $append (i32.const {off_exec_2}) (i32.const {len_exec_2}))
                         (call $append (i32.const 8256) (local.get $ref_len))
                         (call $append (i32.const {off_exec_3a}) (i32.const {len_exec_3a}))
-                        (call $append (i32.const 8320) (local.get $plen))
+                        (call $append_payload)
                         (call $append (i32.const {off_exec_4}) (i32.const {len_exec_4}))
 
                         (call $append (i32.const {off_ok_close}) (i32.const {len_ok_close}))
@@ -826,44 +830,70 @@ fn subtitle_transfer_host_mediated_loopback_pinning_seek_tolerance_and_all_revoc
             .any(|(pid, _, _)| *pid == "vendor.remote_tr")
     });
 
-    // Reject unapproved destination at begin().
-    assert_eq!(
-        ws.begin_subtitle_translation(BeginSubtitleTranslationParams {
-            plugin_id: "vendor.remote_tr".into(),
-            session_id: Id(0),
-            media_id: Id(0),
-            generation: ws.generation(),
-            track_id: 3,
-            track_revision: 4,
-            source_lang: Some("en".into()),
-            target_lang: "zh-Hans".into(),
-            format: SubtitleFormat::WebVtt,
-            source_text: source_vtt.clone(),
+    ws.set_subtitle_track_revision(3, 4);
+    // A stale confirmation cannot replace the host's live bindings or register
+    // an unknown workbench. Only the following freshly approved request may run.
+    let valid = BeginSubtitleTranslationParams {
+        plugin_id: "vendor.remote_tr".into(),
+        session_id: Id(0),
+        media_id: Id(0),
+        generation: ws.generation(),
+        track_id: 3,
+        track_revision: 4,
+        source_lang: Some("en".into()),
+        target_lang: "zh-Hans".into(),
+        format: SubtitleFormat::WebVtt,
+        source_text: source_vtt.clone(),
+        approved_destination: Some(url_a.clone()),
+        workbench_instance_id: None,
+    };
+    let mut stale_generation = valid.generation;
+    stale_generation.media = Id(42);
+    for invalid in [
+        BeginSubtitleTranslationParams {
+            generation: stale_generation,
+            ..valid.clone()
+        },
+        BeginSubtitleTranslationParams {
+            media_id: Id(42),
+            ..valid.clone()
+        },
+        BeginSubtitleTranslationParams {
+            session_id: Id(u64::MAX),
+            ..valid.clone()
+        },
+        BeginSubtitleTranslationParams {
+            track_revision: 3,
+            ..valid.clone()
+        },
+        BeginSubtitleTranslationParams {
+            track_id: 55,
+            ..valid.clone()
+        },
+        BeginSubtitleTranslationParams {
+            workbench_instance_id: Some(Id(u64::MAX)),
+            ..valid.clone()
+        },
+        BeginSubtitleTranslationParams {
             approved_destination: Some(url_b.clone()),
-            workbench_instance_id: None,
-        })
-        .err(),
-        Some(ErrorCode::Denied)
-    );
+            ..valid.clone()
+        },
+    ] {
+        assert_eq!(
+            ws.begin_subtitle_translation(invalid).err(),
+            Some(ErrorCode::Denied)
+        );
+    }
+    assert_eq!(server_a.hits(), 0);
+    assert_eq!(server_b.hits(), 0);
 
     // Scenario 1: Server A gets 1 POST with substituted plaintext, Server B gets 0,
     // ordinary seek succeeds and attaches ONCE, replay produces 0 attachments, zero plaintext in logs.
     let wb_ok = ws.open_workbench_instance().unwrap();
-    ws.set_subtitle_track_revision(3, 4);
     let _grant1 = ws
         .begin_subtitle_translation(BeginSubtitleTranslationParams {
-            plugin_id: "vendor.remote_tr".into(),
-            session_id: Id(0),
-            media_id: Id(0),
-            generation: ws.generation(),
-            track_id: 3,
-            track_revision: 4,
-            source_lang: Some("en".into()),
-            target_lang: "zh-Hans".into(),
-            format: SubtitleFormat::WebVtt,
-            source_text: source_vtt.clone(),
-            approved_destination: Some(url_a.clone()),
             workbench_instance_id: Some(wb_ok),
+            ..valid
         })
         .unwrap();
 

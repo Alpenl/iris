@@ -141,7 +141,15 @@ Rust Guest 使用 `iris-plugin-sdk` 的 `export_typed_plugin!`、`guest::dispatc
 
 **安全模式（Safe Mode）**：通过 `--safe-mode`、冷启动按住 Shift 或连续 2 次未完成正常启动弹窗（`STARTUP_CRASH_LOOP_THRESHOLD = 2`）进入时，宿主调用 `PluginHost::open_safe_mode`：不启动 `Hub`、`RuntimeEngine`、`IoPool` 或 `PluginCoordinator`，零 Wasm 编译与执行，禁用插件主题、插件预设、自定义工作台与后台插件自动更新器；仅提供原生只读插件清单核查（`SafeModeInventory`，损坏目录 Fail-Closed 保留原件）、持久化禁用与安全卸载（同时保持原生照片标注可用）。若已有常规实例运行，单实例冲突守卫拒绝转发或并发写盘并提示先退出旧实例。
 
+普通启动和安全模式共用当前配置目录的实例锁。第二个进程无法获得锁时会在读取启动健康记录和恢复设置前退出。Windows 上普通打开请求仍优先交给现有实例，安全模式请求不转发。
+
 **按需懒激活与运行依赖透明化**：常规启动与目录扫描仅执行静态包发现（解析 `plugin.json`、预校验 `ValidatedWorkbenchBundle` 与加载不透明 `SourceEntrySummary`），不触发任何 Wasm 编译或实例化；纯声明式主题/预设/工作台进入 `DeclarativeApplied`，未使用的 Wasm 插件保持 `Dormant`。首次用户交互（命令、数据源浏览、URL 匹配、工作台区域请求、字幕翻译）按需唤醒目标插件，多窗口并发请求合并为单次加载。宿主在 `PluginInfo.runtime_state` 向 UI 透明呈现结构化状态：`DeclarativeApplied` / `Dormant` / `Loading` / `Running { reasons }`（列出精确存活原因与计数 `RuntimeReason::{ActiveUi(usize), Streaming(usize), InFlightRequests(usize), BackgroundTasks(usize)}`） / `Standby { since_ms }` / `FaultSuspended { consecutive_init_failures, last_error }` / `SecurityBlocked { code }` / `Disabled`。当全部活跃依赖归零后，控制面进入 `Standby` 并在宿主固定不可配置的 `STANDBY_TTL = 30s` 到期后自动回收 `ControlStore`（保留已编译 `Module` 缓存以加速再唤醒）；任何活跃 `StreamSession` 或媒体增强附件存在时绝不触发回收。
+
+只有工具栏、状态栏等动态入口的 Wasm 插件，可以从插件详情页选择“在此窗口启动”。其他窗口已经运行同一个插件时，本窗口首次操作仍需建立自己的会话。一次性请求完成后，宿主按存活的界面、任务、授权等依赖判断是否进入待机。安装记录有效但无法验证插件包时，保留安装身份供修复审核，禁止激活。
+
+工作台确认只适用于当前窗口中用户看到的安装身份和内容摘要。替换或重装插件后需要重新确认。辅助窗归属于打开它的工作台实例，重复打开同一目标只聚焦已有窗口。退出或切换工作台时一并关闭辅助窗。
+
+工作台的整轨翻译入口只读取当前选中的完整外部 WebVTT 或 SRT 文本字幕。用户确认后在后台读取，大小上限取插件声明与 1 MiB 中较小者。无法取得整轨时停止请求。切换媒体、字幕内容版本变化、提供者被替换或工作台退出后，旧确认失效。普通跳转保留当前轨道授权。
 
 **可归因故障隔离与 `PendingFirstUse` 更新提交边界**：可归因的 Wasm 初始化失败（trap、超时、非法 ABI/命令或 Guest 初始化报错）按 `(version, content_digest)` 持久化于 `plugins-v2/faults/<installation_id>.json`（`FaultStore`），非可归因的外部/宿主错误（取消、网络、配额、撤销、I/O）不计次，多窗共享初始化失败只计 1 次；正常安装连续 2 次可归因失败进入 `FaultSuspended`（用户可在插件详情页触发显式单次手动重试）。原地更新写入 `UpdateCommitState::PendingFirstUse` 并保留 `PreviousGoodRecord`：候选版本在首次激活即发生 1 次可归因失败时，宿主立即丢弃该候选的暂存状态写入，仅在旧包仍满足当前接口校验且未封禁时回滚至旧包——绝不覆写更新后已确认的新数据，也绝不复活更新后被用户撤销的权限；首次激活成功后原子晋升为 `UpdateCommitState::Confirmed`。
 

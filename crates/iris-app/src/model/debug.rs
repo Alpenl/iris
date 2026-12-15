@@ -464,25 +464,26 @@ mod tests {
         std::fs::create_dir_all(&store_dir).expect("create store dir");
         std::fs::write(
             dev_dir.join("plugin.json"),
-            r##"{
-  "id": "example.debug-theme",
-  "name": "Debug Theme",
-  "version": "0.0.15",
-  "protocol": 2,
-  "abi": 2,
-  "api_version": "0.0.2",
-  "entry": null,
-  "permissions": ["ui_theme"],
-  "theme": {
-    "name": "Debug Theme",
-    "mode": "dark",
-    "window_bg": "#161310",
-    "text": "#F4EEE5",
-    "accent": "#E7AB55",
-    "danger": "#F87171",
-    "dock_bg": "#1E1813EB"
-  }
-}"##,
+            serde_json::to_vec(&serde_json::json!({
+              "id": "example.debug-theme",
+              "name": "Debug Theme",
+              "version": "0.0.15",
+              "protocol": 2,
+              "abi": 2,
+              "api_version": iris_api::PLUGIN_API_VERSION,
+              "entry": null,
+              "permissions": ["ui_theme"],
+              "theme": {
+                "name": "Debug Theme",
+                "mode": "dark",
+                "window_bg": "#161310",
+                "text": "#F4EEE5",
+                "accent": "#E7AB55",
+                "danger": "#F87171",
+                "dock_bg": "#1E1813EB"
+              }
+            }))
+            .unwrap(),
         )
         .expect("write dev theme manifest");
 

@@ -249,7 +249,7 @@ impl<S> AppModel<S> {
         &mut self,
         plugin_id: &str,
         current_normal_window_size: Option<(u32, u32)>,
-        user_approved: bool,
+        approved_prompt: Option<&WorkbenchConsentPrompt>,
     ) -> Result<WorkbenchEnterOutcome, String> {
         if self.is_safe_mode() {
             return Err(self
@@ -327,8 +327,10 @@ impl<S> AppModel<S> {
         let installation_id = installed.installation_id.clone();
         let content_digest = installed.digest;
 
-        let approval_key = (plugin_id.to_owned(), content_digest);
-        if !user_approved && !self.approved_custom_workbenches.contains(&approval_key) {
+        // The same plugin ID can be replaced or reinstalled while a consent
+        // dialog is open. Only approve the exact package the user reviewed.
+        let identity = (installation_id.clone(), content_digest);
+        if self.approved_custom_workbenches.get(plugin_id) != Some(&identity) {
             let prompt =
                 build_workbench_consent_prompt(info, manifest, &bundle, self.active_locale)
                     .ok_or_else(|| {
@@ -339,11 +341,18 @@ impl<S> AppModel<S> {
                             )
                             .to_owned()
                     })?;
-            return Ok(WorkbenchEnterOutcome::ConsentRequired(Box::new(prompt)));
+            if approved_prompt != Some(&prompt) {
+                return Ok(WorkbenchEnterOutcome::ConsentRequired(Box::new(prompt)));
+            }
         }
-        if user_approved {
-            self.approved_custom_workbenches.insert(approval_key);
-        }
+
+        // Reserve the new instance before revoking the current one.
+        let workbench_instance_id = self
+            .plugins
+            .open_workbench_instance()
+            .map_err(|code| crate::i18n::error_code_label(self.active_locale, code).to_owned())?;
+        self.approved_custom_workbenches
+            .insert(plugin_id.to_owned(), identity);
 
         // Preserve pre-enter normal window size ONCE across workbench-to-workbench switches.
         let mut closed_auxiliary = Vec::new();
@@ -357,10 +366,6 @@ impl<S> AppModel<S> {
             current_normal_window_size
         };
 
-        let workbench_instance_id = self
-            .plugins
-            .open_workbench_instance()
-            .map_err(|code| crate::i18n::error_code_label(self.active_locale, code).to_owned())?;
         let frame_override = spec
             .window
             .as_ref()

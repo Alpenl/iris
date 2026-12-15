@@ -24,6 +24,7 @@ use gpui::{
     TitlebarOptions, WeakEntity, WindowBackgroundAppearance, WindowBounds, WindowHandle,
     WindowOptions, point, px, size,
 };
+use iris_api::v2::Id as WorkbenchId;
 use iris_api::workbench_view::{
     WORKBENCH_MAX_AUXILIARY_WINDOWS, WORKBENCH_MIN_HEIGHT, WORKBENCH_MIN_WIDTH,
 };
@@ -37,9 +38,7 @@ use iris_core::media_uri::MediaUri;
 use iris_core::player::Session;
 use iris_core::safe_mode::{LaunchMode, StartupHealthStore, current_unix_ms};
 use iris_core::settings::AutoUpdateMode;
-use iris_plugin_host::{
-    PluginHost, PluginRegistry, PluginUpdaterConfig, PluginUpdaterHandle, ValidatedWorkbenchBundle,
-};
+use iris_plugin_host::{PluginHost, PluginRegistry, PluginUpdaterConfig, PluginUpdaterHandle};
 
 use super::{IrisWindow, WindowShell};
 use crate::platform;
@@ -112,8 +111,9 @@ pub(crate) struct WindowManager {
     updater: UpdaterController,
     media_keys: Option<platform::MediaKeyBridge>,
     now_playing_owner: Option<u64>,
-    auxiliary_windows: BTreeMap<(u64, String), AnyWindowHandle>,
-    pending_auxiliary_opens: usize,
+    // A pending native open reserves the same slot as its eventual handle.
+    // Workbench instances can reuse a target name, including after a package update.
+    auxiliary_windows: BTreeMap<(u64, WorkbenchId, String), Option<AnyWindowHandle>>,
     shutting_down_app: bool,
     syncing_workbench: bool,
     syncing_stores: bool,
@@ -384,7 +384,6 @@ impl WindowManager {
             media_keys,
             now_playing_owner: None,
             auxiliary_windows: BTreeMap::new(),
-            pending_auxiliary_opens: 0,
             shutting_down_app: false,
             syncing_workbench: false,
             syncing_stores: false,
@@ -538,83 +537,59 @@ impl WindowManager {
         active
     }
 
-    /// Opens or focuses a declarative custom workbench auxiliary window for
-    /// `(parent_window_id, target_id)`. Enforces at most 1 instance per `(parent, target_id)`
-    /// and a global cap of `<= 8` open auxiliary windows.
+    /// Open or focus one auxiliary view of this exact parent workbench.
     pub(in crate::ui) fn open_or_focus_auxiliary_window(
         parent_window_id: u64,
-        plugin_id: String,
+        workbench_id: WorkbenchId,
         target_id: String,
-        bundle: Arc<ValidatedWorkbenchBundle>,
         cx: &mut App,
     ) {
         cx.defer(move |cx| {
-            Self::open_or_focus_auxiliary_window_now(
-                parent_window_id,
-                plugin_id,
-                target_id,
-                bundle,
-                cx,
-            );
+            Self::open_or_focus_auxiliary_window_now(parent_window_id, workbench_id, target_id, cx);
         });
     }
 
     fn open_or_focus_auxiliary_window_now(
         parent_window_id: u64,
-        plugin_id: String,
+        workbench_id: WorkbenchId,
         target_id: String,
-        bundle: Arc<ValidatedWorkbenchBundle>,
         cx: &mut App,
     ) {
         if !cx.has_global::<Self>() {
             return;
         }
-        let key = (parent_window_id, target_id.clone());
-        let existing_handle = {
-            let mgr = cx.global::<Self>();
-            if mgr.shutting_down_app || mgr.launch_mode.is_safe_mode() {
-                return;
-            }
-            mgr.auxiliary_windows.get(&key).copied()
-        };
-        if let Some(existing) = existing_handle {
-            let focused = existing
-                .update(cx, |_, window, cx| {
-                    window.activate_window();
-                    cx.activate(true);
-                })
-                .is_ok();
-            if focused {
-                return;
-            }
-            if cx.has_global::<Self>() {
-                cx.global_mut::<Self>().auxiliary_windows.remove(&key);
-            }
+        let key = (parent_window_id, workbench_id, target_id.clone());
+        let mgr = cx.global::<Self>();
+        if mgr.shutting_down_app || mgr.launch_mode.is_safe_mode() {
+            return;
         }
-
-        let live_handles: BTreeSet<_> = cx.windows().into_iter().map(|h| h.window_id()).collect();
-        let (parent, budget_exceeded) = {
-            let mgr = cx.global_mut::<Self>();
-            if mgr.shutting_down_app || mgr.launch_mode.is_safe_mode() {
-                return;
-            }
-            mgr.auxiliary_windows
-                .retain(|_, h| live_handles.contains(&h.window_id()));
-            let parent = mgr
-                .windows
-                .iter()
-                .find(|w| w.id == parent_window_id)
-                .cloned();
-            let over_cap = mgr.auxiliary_windows.len() + mgr.pending_auxiliary_opens
-                >= MAX_TOTAL_AUXILIARY_WINDOWS;
-            (parent, over_cap)
-        };
-        let Some(parent) = parent else {
+        let Some(parent) = mgr
+            .windows
+            .iter()
+            .find(|w| w.id == parent_window_id)
+            .cloned()
+        else {
             return;
         };
         let Some(parent_shell) = parent.shell.upgrade() else {
             return;
         };
+        let shell = parent_shell.read(cx);
+        let Some(wb) = shell.app.active_custom_workbench().filter(|wb| {
+            wb.workbench_instance_id == workbench_id && wb.auxiliary_open.contains(&target_id)
+        }) else {
+            return;
+        };
+        if let Some(existing) = mgr.auxiliary_windows.get(&key).copied() {
+            if let Some(handle) = existing {
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    cx.activate(true);
+                });
+            }
+            return;
+        }
+        let budget_exceeded = mgr.auxiliary_windows.len() >= MAX_TOTAL_AUXILIARY_WINDOWS;
         if budget_exceeded {
             parent_shell.update(cx, |shell, cx| {
                 shell.app.close_auxiliary_window(&target_id);
@@ -633,13 +608,6 @@ impl WindowManager {
         }
 
         let (initial_size, aux_title) = {
-            let shell = parent_shell.read(cx);
-            let Some(wb) = shell.app.active_custom_workbench() else {
-                return;
-            };
-            if wb.plugin_id != plugin_id {
-                return;
-            }
             let init_sz = wb
                 .spec
                 .auxiliary
@@ -648,7 +616,7 @@ impl WindowManager {
                 .and_then(|a| a.initial_size)
                 .map(|[w, h]| size(px(w as f32), px(h as f32)))
                 .unwrap_or_else(|| size(px(420.), px(320.)));
-            let plugin_name = shell.plugins().display_name(&plugin_id);
+            let plugin_name = shell.plugins().display_name(&wb.plugin_id);
             let title = format!("{plugin_name} · {target_id} — Iris");
             (init_sz, title)
         };
@@ -690,111 +658,82 @@ impl WindowManager {
             ..Default::default()
         };
 
-        cx.global_mut::<Self>().pending_auxiliary_opens += 1;
+        cx.global_mut::<Self>()
+            .auxiliary_windows
+            .insert(key.clone(), None);
         let parent_root = parent.root;
-        let target_id_view = target_id.clone();
         let key_in_builder = key.clone();
         let open_task = cx.open_window(options, move |window, cx| {
             let view = cx.new(|cx| {
                 super::workbench_view::AuxiliaryWorkbenchWindow::new(
                     parent_root,
-                    target_id_view,
-                    bundle,
+                    target_id,
+                    workbench_id,
                     cx,
                 )
             });
-            let reject = if cx.has_global::<Self>() {
-                let mgr = cx.global_mut::<Self>();
-                let parent_alive = mgr.windows.iter().any(|w| w.id == parent_window_id);
-                if mgr.shutting_down_app
-                    || !parent_alive
-                    || mgr.auxiliary_windows.contains_key(&key_in_builder)
-                {
-                    true
-                } else {
-                    mgr.auxiliary_windows
-                        .insert(key_in_builder, window.window_handle());
-                    false
-                }
+            // The parent may have switched workbenches while GPUI opened the window.
+            if cx.has_global::<Self>()
+                && let Some(slot) = cx
+                    .global_mut::<Self>()
+                    .auxiliary_windows
+                    .get_mut(&key_in_builder)
+                && slot.is_none()
+            {
+                *slot = Some(window.window_handle());
             } else {
-                true
-            };
-            if reject {
                 window.remove_window();
             }
             view
         });
 
-        let parent_shell_weak = parent.shell;
         cx.spawn(async move |cx| {
             let opened = open_task.await;
             cx.update(|cx| {
+                let still_matching = parent.shell.upgrade().is_some_and(|shell| {
+                    shell
+                        .read(cx)
+                        .app
+                        .active_custom_workbench()
+                        .is_some_and(|wb| {
+                            wb.workbench_instance_id == workbench_id
+                                && wb.auxiliary_open.contains(&key.2)
+                        })
+                });
                 if !cx.has_global::<Self>() {
                     if let Ok(handle) = opened {
                         let _ = handle.update(cx, |_, window, _| window.remove_window());
                     }
                     return;
                 }
-                let (shutting_down, parent_still_alive) = {
-                    let mgr = cx.global_mut::<Self>();
-                    mgr.pending_auxiliary_opens = mgr.pending_auxiliary_opens.saturating_sub(1);
-                    let alive = mgr.windows.iter().any(|w| w.id == parent_window_id);
-                    (mgr.shutting_down_app, alive)
-                };
-                let handle = match opened {
-                    Ok(handle) => handle,
+                let mgr = cx.global_mut::<Self>();
+                match opened {
+                    Ok(handle) => {
+                        let registered =
+                            mgr.auxiliary_windows.get(&key) == Some(&Some(handle.into()));
+                        if registered && !still_matching {
+                            mgr.auxiliary_windows.remove(&key);
+                        }
+                        let _ = handle.update(cx, |_, window, _| {
+                            if registered && still_matching {
+                                window.activate_window();
+                            } else {
+                                window.remove_window();
+                            }
+                        });
+                    }
                     Err(err) => {
                         log::warn!("opening auxiliary workbench window failed: {err:#}");
-                        cx.global_mut::<Self>().auxiliary_windows.remove(&key);
-                        if let Some(shell) = parent_shell_weak.upgrade() {
+                        if mgr.auxiliary_windows.remove(&key).is_some()
+                            && still_matching
+                            && let Some(shell) = parent.shell.upgrade()
+                        {
                             shell.update(cx, |shell, cx| {
-                                shell.app.close_auxiliary_window(&target_id);
+                                shell.app.close_auxiliary_window(&key.2);
                                 shell.notify_ui(cx);
                             });
                         }
-                        return;
                     }
-                };
-                let any_handle = AnyWindowHandle::from(handle);
-                let still_matching = !shutting_down
-                    && parent_still_alive
-                    && parent_shell_weak.upgrade().is_some_and(|shell| {
-                        shell
-                            .read(cx)
-                            .app
-                            .active_custom_workbench()
-                            .is_some_and(|wb| wb.plugin_id == plugin_id)
-                    });
-                let registered_existing = {
-                    let mgr = cx.global_mut::<Self>();
-                    match mgr.auxiliary_windows.get(&key).copied() {
-                        Some(existing) if existing == any_handle => {
-                            if !still_matching {
-                                mgr.auxiliary_windows.remove(&key);
-                            }
-                            None
-                        }
-                        Some(existing) => Some(existing),
-                        None => {
-                            if still_matching {
-                                mgr.auxiliary_windows.insert(key, any_handle);
-                            }
-                            None
-                        }
-                    }
-                };
-                if let Some(existing) = registered_existing {
-                    let _ = handle.update(cx, |_, window, _| window.remove_window());
-                    if still_matching {
-                        let _ = existing.update(cx, |_, window, cx| {
-                            window.activate_window();
-                            cx.activate(true);
-                        });
-                    }
-                } else if !still_matching {
-                    let _ = handle.update(cx, |_, window, _| window.remove_window());
-                } else {
-                    let _ = handle.update(cx, |_, window, _| window.activate_window());
                 }
             });
         })
@@ -804,17 +743,19 @@ impl WindowManager {
     /// Closes a single auxiliary workbench window belonging to `parent_window_id`.
     pub(in crate::ui) fn close_auxiliary_window(
         parent_window_id: u64,
+        workbench_id: WorkbenchId,
         target_id: &str,
         cx: &mut App,
     ) {
         if !cx.has_global::<Self>() {
             return;
         }
-        let removed = cx
-            .global_mut::<Self>()
-            .auxiliary_windows
-            .remove(&(parent_window_id, target_id.to_owned()));
-        if let Some(handle) = removed {
+        let removed = cx.global_mut::<Self>().auxiliary_windows.remove(&(
+            parent_window_id,
+            workbench_id,
+            target_id.to_owned(),
+        ));
+        if let Some(Some(handle)) = removed {
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             });
@@ -841,15 +782,15 @@ impl WindowManager {
             return Vec::new();
         }
         let mgr = cx.global_mut::<Self>();
-        let keys: Vec<(u64, String)> = mgr
+        let keys: Vec<_> = mgr
             .auxiliary_windows
             .keys()
-            .filter(|(pid, _)| *pid == parent_window_id)
+            .filter(|(pid, _, _)| *pid == parent_window_id)
             .cloned()
             .collect();
         let mut handles = Vec::with_capacity(keys.len());
         for key in keys {
-            if let Some(handle) = mgr.auxiliary_windows.remove(&key) {
+            if let Some(Some(handle)) = mgr.auxiliary_windows.remove(&key) {
                 handles.push(handle);
             }
         }
@@ -1349,10 +1290,10 @@ impl WindowManager {
             if mgr.shutting_down_app {
                 return;
             }
-            let aux_key = mgr
-                .auxiliary_windows
-                .iter()
-                .find_map(|(k, h)| (h.window_id() == closed).then(|| k.clone()));
+            let aux_key = mgr.auxiliary_windows.iter().find_map(|(k, h)| {
+                h.is_some_and(|h| h.window_id() == closed)
+                    .then(|| k.clone())
+            });
             if let Some(key) = aux_key {
                 mgr.auxiliary_windows.remove(&key);
                 let parent_shell = mgr
@@ -1360,7 +1301,7 @@ impl WindowManager {
                     .iter()
                     .find(|w| w.id == key.0)
                     .map(|w| w.shell.clone());
-                (Some((key.1, parent_shell)), None)
+                (Some((key, parent_shell)), None)
             } else if let Some(index) = mgr
                 .windows
                 .iter()
@@ -1379,11 +1320,20 @@ impl WindowManager {
             }
         };
 
-        if let Some((target_id, Some(parent_shell))) = closed_aux {
+        if let Some((key, Some(parent_shell))) = closed_aux {
             cx.defer(move |cx| {
-                if let Some(shell) = parent_shell.upgrade() {
+                if let Some(shell) = parent_shell.upgrade()
+                    && cx
+                        .try_global::<Self>()
+                        .is_some_and(|mgr| !mgr.auxiliary_windows.contains_key(&key))
+                {
                     shell.update(cx, |shell, cx| {
-                        if shell.app.close_auxiliary_window(&target_id) {
+                        if shell
+                            .app
+                            .active_custom_workbench()
+                            .is_some_and(|wb| wb.workbench_instance_id == key.1)
+                            && shell.app.close_auxiliary_window(&key.2)
+                        {
                             shell.notify_ui(cx);
                         }
                     });
@@ -1433,7 +1383,7 @@ impl WindowManager {
             )
         };
 
-        for handle in aux_handles.into_values() {
+        for handle in aux_handles.into_values().flatten() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
 

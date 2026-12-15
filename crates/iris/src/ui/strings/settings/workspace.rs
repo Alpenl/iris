@@ -727,6 +727,10 @@ pub(in crate::ui) const fn plugin_remove_hint(loc: UiLocale) -> &'static str {
     )
 }
 
+pub(in crate::ui) const fn plugin_start_btn(loc: UiLocale) -> &'static str {
+    loc.pick("在此窗口启动", "Start in this window")
+}
+
 pub(in crate::ui) const fn plugin_settings_btn(loc: UiLocale) -> &'static str {
     loc.pick("插件设置", "Settings")
 }

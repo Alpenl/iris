@@ -4,9 +4,9 @@
 //!   file opens to a running normal instance. Safe Mode launches detect an existing
 //!   instance via the same mutex and return `InstanceOutcome::SafeModeConflict` without
 //!   forwarding files or mutating config.
-//! - macOS / other Unix: LaunchServices handles normal file opens, while an advisory
-//!   0-byte lockfile (`.iris-instance.lock` in the active data directory) lets Safe Mode
-//!   launches detect an already-running instance without forwarding or concurrent writes.
+//! - macOS: LaunchServices handles ordinary file opens.
+//! - Both platforms: after forwarding, a per-profile advisory lock excludes competing
+//!   writers, including explicit CLI launches and isolated profiles.
 
 mod lockfile {
     use std::fs::{File, OpenOptions, TryLockError};
@@ -68,8 +68,7 @@ mod lockfile {
 
     /// Returns the advisory instance lockfile path inside the active Iris data directory
     /// (respecting `IRIS_SETTINGS` via `iris_base::fs_util::data_dir()`).
-    #[allow(dead_code)]
-    pub(crate) fn safe_mode_instance_lock_path() -> Option<PathBuf> {
+    fn instance_lock_path() -> Option<PathBuf> {
         iris_base::fs_util::data_dir().map(|dir| dir.join(INSTANCE_LOCK_FILE_NAME))
     }
 
@@ -132,24 +131,9 @@ mod lockfile {
         }
     }
 
-    /// Acquires the process-wide advisory instance lockfile for a normal launch on
-    /// macOS/Unix so subsequent Safe Mode launches detect the running instance.
-    #[allow(dead_code)]
+    /// Only one process may restore or write this profile, in either launch mode.
     pub(crate) fn acquire_primary_instance_lock() -> InstanceLockOutcome {
-        let Some(path) = safe_mode_instance_lock_path() else {
-            return InstanceLockOutcome::Unavailable;
-        };
-        acquire_primary_at(&path)
-    }
-
-    /// Atomically checks for an already-running Iris instance during a Safe Mode launch
-    /// and, if none is running, acquires the primary advisory lock for this Safe Mode process.
-    ///
-    /// Returns [`InstanceLockOutcome::AlreadyRunning`] without forwarding files or modifying
-    /// any profile/health state when another instance is already active.
-    #[allow(dead_code)]
-    pub(crate) fn try_check_running_instance_for_safe_mode() -> InstanceLockOutcome {
-        let Some(path) = safe_mode_instance_lock_path() else {
+        let Some(path) = instance_lock_path() else {
             return InstanceLockOutcome::Unavailable;
         };
         acquire_primary_at(&path)
@@ -752,8 +736,7 @@ mod imp {
 #[allow(unused_imports)]
 pub(crate) use lockfile::{
     INSTANCE_LOCK_FILE_NAME, InstanceLockGuard, InstanceLockOutcome, acquire_primary_instance_lock,
-    is_running_instance_locked_at, safe_mode_instance_lock_path, try_acquire_instance_lock_at,
-    try_check_running_instance_for_safe_mode,
+    is_running_instance_locked_at, try_acquire_instance_lock_at,
 };
 
 /// Releases any primary single-instance lock held by this process (Windows mutex/pipe

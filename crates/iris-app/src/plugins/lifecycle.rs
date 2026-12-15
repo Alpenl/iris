@@ -237,22 +237,21 @@ impl PluginController {
             return PluginBatchOutcome::default();
         }
         if !self.window.is_ready(plugin_id) {
-            if let Some(info) = self.window.list().iter().find(|p| p.id == plugin_id)
-                && info.enabled
-                && matches!(info.status, PluginStatus::Dormant | PluginStatus::Loading)
-                && self
-                    .enqueue_pending_intent_for_plugin(
-                        plugin_id,
-                        PendingIntentKind::Command {
-                            command_id: command_id.to_owned(),
-                        },
-                        now,
-                    )
-                    .is_ok()
-            {
-                let _ = self.window.activate_plugin(plugin_id);
+            // Ready is shared by all windows. This window may still need to attach.
+            let mut out = PluginBatchOutcome::default();
+            if let Err(code) = self.enqueue_pending_intent_for_plugin(
+                plugin_id,
+                PendingIntentKind::Command {
+                    command_id: command_id.to_owned(),
+                },
+                now,
+            ) {
+                out.push_toast(
+                    crate::i18n::error_code_label(self.locale, code).to_owned(),
+                    true,
+                );
             }
-            return PluginBatchOutcome::default();
+            return out;
         }
         let mut out = self.grant_current_annotations_ref(ctx, plugin_id, now);
         let snap = self.playback_snapshot(ctx.player, ctx.store);
@@ -380,10 +379,18 @@ impl PluginController {
             .find(|p| p.id == plugin_id)
             .ok_or(ErrorCode::StaleHandle)?;
         if !info.enabled
-            || matches!(
+            || !matches!(
                 info.status,
-                PluginStatus::Disabled | PluginStatus::Failed(_) | PluginStatus::FaultSuspended
+                PluginStatus::Dormant | PluginStatus::Loading | PluginStatus::Ready
             )
+        {
+            return Err(ErrorCode::Denied);
+        }
+        if let PendingIntentKind::Command { command_id } = &kind
+            && !info
+                .manifest
+                .as_ref()
+                .is_some_and(|m| m.commands.iter().any(|c| c.id == *command_id))
         {
             return Err(ErrorCode::Denied);
         }
@@ -397,6 +404,8 @@ impl PluginController {
             kind,
             created_at: now,
         };
+        // Do not keep undeliverable work if the host queue rejects activation.
+        self.window.wake_for_request(plugin_id)?;
         self.enqueue_pending_intent(intent);
         Ok(())
     }
@@ -434,25 +443,38 @@ impl PluginController {
         {
             return Err(ErrorCode::Denied);
         }
+        if params.generation.media != self.generation().media
+            || params.media_id != self.generation().media
+            || self.subtitle_track_revisions.get(&params.track_id) != Some(&params.track_revision)
+        {
+            return Err(ErrorCode::StaleHandle);
+        }
         if self.window.is_ready(&plugin_id) {
             return self.begin_subtitle_translation(params).map(Some);
         }
         match info.status {
-            PluginStatus::Dormant | PluginStatus::Loading => {
-                self.subtitle_track_revisions
-                    .insert(params.track_id, params.track_revision);
+            PluginStatus::Dormant | PluginStatus::Loading | PluginStatus::Ready => {
                 self.enqueue_pending_intent_for_plugin(
                     &plugin_id,
                     PendingIntentKind::SubtitleTranslate { params },
                     now,
                 )?;
-                let _ = self.window.activate_plugin(&plugin_id);
                 Ok(None)
             }
             PluginStatus::FaultSuspended => Err(ErrorCode::Denied),
             PluginStatus::Failed(code) => Err(code),
             _ => Err(ErrorCode::StaleHandle),
         }
+    }
+
+    /// Consent and deferred activation must refer to the same installed package.
+    pub fn plugin_identity(&self, plugin_id: &str) -> Option<(&str, [u8; 32])> {
+        let info = self
+            .window
+            .list()
+            .iter()
+            .find(|p| p.id == plugin_id && p.enabled)?;
+        plugin_security_identity(info)
     }
 
     /// Cancels queued pending intents for `plugin_id` (or all plugins when `None`).
@@ -693,7 +715,7 @@ impl PluginController {
                         && self
                             .subtitle_track_revisions
                             .get(&params.track_id)
-                            .is_none_or(|&rev| rev == params.track_revision)
+                            .is_some_and(|&rev| rev == params.track_revision)
                 }
             };
             if !capability_ok {

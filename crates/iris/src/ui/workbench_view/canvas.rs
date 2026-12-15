@@ -55,14 +55,14 @@ impl CanvasTransform {
         }
     }
 
-    pub(super) fn to_screen(&self, logical: [f32; 2]) -> Point<Pixels> {
+    pub(super) fn to_screen(self, logical: [f32; 2]) -> Point<Pixels> {
         point(
             px(self.origin_x + logical[0] * self.scale),
             px(self.origin_y + logical[1] * self.scale),
         )
     }
 
-    pub(super) fn to_logical(&self, screen: Point<Pixels>) -> Option<[f32; 2]> {
+    pub(super) fn to_logical(self, screen: Point<Pixels>) -> Option<[f32; 2]> {
         if !self.scale.is_finite() || self.scale <= 1e-6 {
             return None;
         }
@@ -1118,21 +1118,13 @@ fn render_canvas_bar_range_overlay(
         .into_any_element()
 }
 
-/// Renders a standalone `ViewNode::Range` outside of a `Canvas` (inside a `Flow` container).
-pub(super) fn render_flow_range(
-    model: &Entity<WindowShell>,
-    rctx: &WorkbenchRenderCtx,
-    node_id: &str,
-    step: f64,
+/// Logical extent of a range laid out directly in a flow.
+pub(super) fn flow_range_size(
     shape: &RangeShape,
     hit_width: Option<f32>,
-    track: Option<&Color>,
-    fill: Option<&Color>,
-    label: Option<&TextSpec>,
     allocated_w: f32,
-    cx: &gpui::App,
-) -> AnyElement {
-    let synthetic_size = match shape {
+) -> [f32; 2] {
+    match shape {
         RangeShape::Arc {
             center,
             radius,
@@ -1148,29 +1140,7 @@ pub(super) fn render_flow_range(
         RangeShape::Bar { width, height, .. } => {
             [width.min(allocated_w.max(80.0)), height.max(24.0)]
         }
-    };
-    let single = [ViewNode::Range {
-        id: node_id.to_owned(),
-        bind: iris_api::ViewBinding::PlaybackPosition,
-        action: ViewAction::SeekAbsolute,
-        step,
-        shape: shape.clone(),
-        hit_width,
-        track: track.cloned(),
-        fill: fill.cloned(),
-        label: label.cloned(),
-    }];
-    render_canvas(
-        model,
-        rctx,
-        Some(node_id),
-        synthetic_size,
-        None,
-        &single,
-        allocated_w,
-        synthetic_size[1],
-        cx,
-    )
+    }
 }
 
 fn commit_bar_drag_release(
@@ -1396,29 +1366,6 @@ fn render_canvas_button(
     }
 
     btn.into_any_element()
-}
-
-/// Renders a standalone `ViewNode::SvgDecor` outside of a `Canvas`.
-pub(super) fn render_flow_svg_decor(
-    model: &Entity<WindowShell>,
-    rctx: &WorkbenchRenderCtx,
-    node_id: Option<&str>,
-    asset: &str,
-    size: Option<[f32; 2]>,
-    tint: Option<&Color>,
-    rotate_clock: Option<&DecorClock>,
-    cx: &gpui::App,
-) -> AnyElement {
-    let sz = size.unwrap_or([48.0, 48.0]);
-    let single = [ViewNode::SvgDecor {
-        id: node_id.map(str::to_owned),
-        asset: asset.to_owned(),
-        center: Some([sz[0] * 0.5, sz[1] * 0.5]),
-        size: Some(sz),
-        tint: tint.cloned(),
-        rotate_clock: rotate_clock.cloned(),
-    }];
-    render_canvas(model, rctx, node_id, sz, None, &single, sz[0], sz[1], cx)
 }
 
 /// Renders a standalone `ViewNode::Region` outside of a `Canvas` (decorative only).

@@ -79,7 +79,6 @@ pub struct WindowSession {
     pub(super) subtitle_track_revisions: BTreeMap<i64, u64>,
     pub(super) active_subtitle_track_id: Option<i64>,
     pub(super) alive_workbenches: BTreeSet<Id>,
-    pub(super) closed_workbenches: BTreeSet<Id>,
     modal_order: u64,
     selected_theme: Option<String>,
     overrides: RefCell<Option<UiOverrides>>,
@@ -103,7 +102,6 @@ impl WindowSession {
             subtitle_track_revisions: BTreeMap::new(),
             active_subtitle_track_id: None,
             alive_workbenches: BTreeSet::new(),
-            closed_workbenches: BTreeSet::new(),
             modal_order: 0,
             selected_theme,
             overrides: RefCell::new(None),
@@ -204,6 +202,8 @@ impl WindowSession {
     /// revoking prior-media enhancement and subtitle translation state.
     pub fn advance_media(&mut self) -> Result<(), ErrorCode> {
         self.clear_active_stream();
+        self.active_subtitle_track_id = None;
+        self.subtitle_track_revisions.clear();
         self.active_workbench_regions.clear();
         for slots in self.slots.values_mut() {
             slots.clear_workbench_regions();
@@ -249,6 +249,12 @@ impl WindowSession {
     /// (coalescing concurrent multi-window activations into one compile/instantiate).
     pub fn activate_plugin(&self, plugin_id: &str) -> Result<(), ErrorCode> {
         self.client.activate_plugin(plugin_id, true)
+    }
+
+    /// Attach for a single pending request. Only live content, tasks and grants
+    /// keep the instance running after delivery, so it can return to Standby.
+    pub fn wake_for_request(&self, plugin_id: &str) -> Result<(), ErrorCode> {
+        self.client.activate_plugin(plugin_id, false)
     }
 
     /// Releases this window's active UI dependency on `plugin_id` so the host
@@ -363,7 +369,6 @@ impl WindowSession {
     /// subtitle translation grants bound to it.
     pub fn close_workbench_instance(&mut self, workbench_instance_id: Id) {
         self.alive_workbenches.remove(&workbench_instance_id);
-        self.closed_workbenches.insert(workbench_instance_id);
         if let Some(transfers) = self.client.subtitle_transfers() {
             transfers.revoke_workbench(workbench_instance_id);
         }
@@ -425,23 +430,22 @@ impl WindowSession {
             .ok_or(ErrorCode::StaleHandle)?;
         let manifest = info.manifest.as_ref().ok_or(ErrorCode::StaleHandle)?;
 
-        if let Some(wb_id) = params.workbench_instance_id {
-            if self.closed_workbenches.contains(&wb_id) {
-                return Err(ErrorCode::Denied);
-            }
-            self.alive_workbenches.insert(wb_id);
+        // A delayed confirmation cannot rebind a grant to a different window,
+        // media item, subtitle revision or a workbench which has already closed.
+        let current = self.generation();
+        if (params.session_id != Id(0) && params.session_id != self.subtitle_session_id)
+            || params.generation.media != current.media
+            || params.media_id != current.media
+            || self.subtitle_track_revisions.get(&params.track_id) != Some(&params.track_revision)
+            || params
+                .workbench_instance_id
+                .is_some_and(|id| !self.alive_workbenches.contains(&id))
+        {
+            return Err(ErrorCode::Denied);
         }
-        if params.session_id == Id(0) {
-            params.session_id = self.subtitle_session_id;
-        } else {
-            self.subtitle_session_id = params.session_id;
-        }
-        let current_gen = self.generation();
-        params.generation = current_gen;
-        params.media_id = current_gen.media;
-        let session_id = params.session_id;
-        let track_id = params.track_id;
-        let track_revision = params.track_revision;
+        params.session_id = self.subtitle_session_id;
+        // Seeking within this item preserves a track-scoped authorization.
+        params.generation = current;
         let plugin_id = params.plugin_id.clone();
 
         let issued = registry.begin(
@@ -453,11 +457,6 @@ impl WindowSession {
             &ledger,
             diagnostics.as_ref(),
         )?;
-        self.active_subtitle_track_id = Some(track_id);
-        self.subtitle_track_revisions
-            .insert(track_id, track_revision);
-        registry.on_track_revision_changed(session_id, track_id, track_revision);
-        self.sync_subtitle_window_to_hub();
         if let Err(err) =
             self.client
                 .send_wake_with_blob(&plugin_id, issued.event, true, issued.attachment)

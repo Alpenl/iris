@@ -249,7 +249,7 @@ fn install_user_archive(
 
 fn safe_svg(label: &str) -> String {
     format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 4h16v16H4z"/><!-- {label} --></svg>"#
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path id="{label}" d="M4 4h16v16H4z"/></svg>"#
     )
 }
 
@@ -422,9 +422,10 @@ fn safe_mode_zero_host_guarantee_annotations_inventory_and_uninstall() {
     let ann_job = safe_host
         .begin_host_annotation()
         .expect("Safe Mode must permit local host annotations without spawning Hub");
-    assert!(safe_host.host_bytes_used() > 0);
+    // HostAnnotationJob reserves a task slot, not a byte buffer.
+    assert!(!safe_host.is_ledger_empty());
     drop(ann_job);
-    assert_eq!(safe_host.host_bytes_used(), 0);
+    assert!(safe_host.is_ledger_empty());
 
     // Read-only inventory surfaces installed plugin + persisted fault metadata.
     let inv = safe_host.read_safe_mode_inventory();
@@ -538,7 +539,11 @@ fn fifty_enabled_wasm_plugins_discover_statically_with_zero_wasm_and_coalesce_wi
     }
     // Static manifest contributions are visible while Dormant.
     assert_eq!(win_a.source_providers().len(), 50);
-    assert_eq!(win_a.url_resolvers(None).len(), 1);
+    // Manual selection lists all resolvers. URL matching only lists p00.
+    assert_eq!(win_a.url_resolvers(None).len(), 50);
+    let matching = win_a.url_resolvers(Some("https://example.test/video"));
+    assert_eq!(matching.len(), 1);
+    assert_eq!(matching[0].0, "vendor.p00");
     assert_eq!(win_a.workbenches().len(), 1);
     assert!(win_a.workbench_bundle("vendor.decl_wb").is_some());
     assert_eq!(win_a.component_slots(None).len(), 1);

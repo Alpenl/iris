@@ -439,21 +439,30 @@ fn run(initial: Vec<PathBuf>, cli_safe_mode: bool, cli_locale: UiLocale) -> Exit
         }
     };
 
-    #[cfg(not(target_os = "windows"))]
-    let _instance_lock = if explicit_safe_mode.is_some() {
-        match instance::try_check_running_instance_for_safe_mode() {
-            instance::InstanceLockOutcome::Acquired(guard) => Some(guard),
-            instance::InstanceLockOutcome::AlreadyRunning => {
-                platform::show_safe_mode_instance_conflict(cli_locale);
-                return ExitCode::SUCCESS;
-            }
-            instance::InstanceLockOutcome::Unavailable => None,
+    // LaunchServices, the Windows forwarding endpoint and the CLI can all open the
+    // same profile. Every non-forwarded launch needs exclusive access before it
+    // reads startup health or restores settings, regardless of its launch mode.
+    let _instance_lock = match instance::acquire_primary_instance_lock() {
+        instance::InstanceLockOutcome::Acquired(guard) => guard,
+        instance::InstanceLockOutcome::AlreadyRunning if explicit_safe_mode.is_some() => {
+            platform::show_safe_mode_instance_conflict(cli_locale);
+            return ExitCode::SUCCESS;
         }
-    } else {
-        match instance::acquire_primary_instance_lock() {
-            instance::InstanceLockOutcome::Acquired(guard) => Some(guard),
-            instance::InstanceLockOutcome::AlreadyRunning
-            | instance::InstanceLockOutcome::Unavailable => None,
+        failure => {
+            let message = match failure {
+                instance::InstanceLockOutcome::AlreadyRunning => cli_locale.pick(
+                    "已有 Iris 实例正在使用此配置，请退出后重试。",
+                    "Another Iris instance is using this profile. Quit it before trying again.",
+                ),
+                _ => cli_locale.pick(
+                    "无法锁定 Iris 配置目录，请检查目录权限后重试。",
+                    "Unable to lock the Iris profile. Check the directory permissions and try again.",
+                ),
+            };
+            attach_parent_console(true);
+            let _ = writeln!(io::stderr(), "Iris: {message}");
+            platform::show_profile_error(message);
+            return ExitCode::FAILURE;
         }
     };
 
@@ -877,7 +886,7 @@ mod tests {
             Ok(Invocation::CheckPluginArchive {
                 path,
                 allow_official: false
-            }) if path == PathBuf::from("demo.irisplugin")
+            }) if path == std::path::Path::new("demo.irisplugin")
         ));
         assert!(matches!(
             parse(&[
@@ -888,7 +897,7 @@ mod tests {
             Ok(Invocation::CheckPluginArchive {
                 path,
                 allow_official: true
-            }) if path == PathBuf::from("iris.guides.irisplugin")
+            }) if path == std::path::Path::new("iris.guides.irisplugin")
         ));
         assert!(parse(&["--check-plugin-archive"]).is_err());
         assert!(parse(&["--check-plugin-archive", ""]).is_err());

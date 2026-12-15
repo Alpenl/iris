@@ -214,6 +214,22 @@ pub(crate) fn validate_declaration(value: &mut NetworkDeclaration) -> Result<(),
     {
         return Err(ErrorCode::QuotaExceeded);
     }
+    // Runtime grants may come from user-entered internationalized domains.
+    // Convert just those names to DNS form before the shared ASCII policy check.
+    // Do not canonicalize ambiguous ASCII IP spellings before validation.
+    for rule in value.net_hosts.iter_mut().chain(&mut value.tcp_targets) {
+        if !rule.host.is_ascii() {
+            let (prefix, name) = rule
+                .host
+                .strip_prefix("*.")
+                .map_or(("", rule.host.as_str()), |name| ("*.", name));
+            let Host::Domain(domain) = Host::parse(name).map_err(|_| ErrorCode::InvalidArgument)?
+            else {
+                return Err(ErrorCode::InvalidArgument);
+            };
+            rule.host = format!("{prefix}{domain}");
+        }
+    }
     iris_api::v2::manifest::validate_network_declaration(value)
         .map_err(|_| ErrorCode::InvalidArgument)?;
     for rule in &mut value.net_hosts {

@@ -15,7 +15,7 @@ fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
     zip.finish().unwrap().into_inner()
 }
 
-const MANIFEST: &[u8] = br#"{"id":"test.example","name":"test","version":"1","api_version":"0.0.2","protocol":2,"abi":2,"entry":"plugin.wasm"}"#;
+const MANIFEST: &[u8] = br#"{"id":"test.example","name":"test","version":"1","api_version":"0.0.3","protocol":2,"abi":2,"entry":"plugin.wasm"}"#;
 
 #[test]
 fn validates_whole_package_and_rejects_ambiguous_paths() {
@@ -109,7 +109,7 @@ fn manifest_strictly_rejects_unknown_and_removed_theme_preset_and_top_level_keys
             "id": "test.unknown_theme_key",
             "name": "Unknown Theme",
             "version": "1.0.0",
-            "api_version": "0.0.2",
+            "api_version": "0.0.3",
             "protocol": 2,
             "abi": 2,
             "entry": null,
@@ -121,7 +121,7 @@ fn manifest_strictly_rejects_unknown_and_removed_theme_preset_and_top_level_keys
             "id": "test.legacy_density",
             "name": "Legacy Density",
             "version": "1.0.0",
-            "api_version": "0.0.2",
+            "api_version": "0.0.3",
             "protocol": 2,
             "abi": 2,
             "entry": null,
@@ -132,7 +132,7 @@ fn manifest_strictly_rejects_unknown_and_removed_theme_preset_and_top_level_keys
             "id": "test.legacy_shell",
             "name": "Legacy Shell",
             "version": "1.0.0",
-            "api_version": "0.0.2",
+            "api_version": "0.0.3",
             "protocol": 2,
             "abi": 2,
             "entry": null,
@@ -143,7 +143,7 @@ fn manifest_strictly_rejects_unknown_and_removed_theme_preset_and_top_level_keys
             "id": "test.legacy_preset_chrome",
             "name": "Legacy Preset",
             "version": "1.0.0",
-            "api_version": "0.0.2",
+            "api_version": "0.0.3",
             "protocol": 2,
             "abi": 2,
             "entry": null,
@@ -159,7 +159,7 @@ fn manifest_strictly_rejects_unknown_and_removed_theme_preset_and_top_level_keys
         "id": "test.valid_decl",
         "name": "Valid Decl",
         "version": "1.0.0",
-        "api_version": "0.0.2",
+        "api_version": "0.0.3",
         "protocol": 2,
         "abi": 2,
         "entry": null,
@@ -189,7 +189,7 @@ fn manifest_strictly_rejects_unknown_and_removed_theme_preset_and_top_level_keys
             "id": "test.legacy_chrome",
             "name": "Legacy",
             "version": "1.0.0",
-            "api_version": "0.0.2",
+            "api_version": "0.0.3",
             "protocol": 2,
             "abi": 2,
             "entry": "plugin.wasm",
@@ -209,7 +209,7 @@ fn manifest_strictly_rejects_unknown_and_removed_theme_preset_and_top_level_keys
             "id": "test.unknown_top",
             "name": "Unknown",
             "version": "1.0.0",
-            "api_version": "0.0.2",
+            "api_version": "0.0.3",
             "protocol": 2,
             "abi": 2,
             "entry": "plugin.wasm",
@@ -227,7 +227,7 @@ fn explicit_null_preset_and_api_version_parse_cleanly() {
         "id": "test.null_preset",
         "name": "Null Preset",
         "version": "1.0.0",
-        "api_version": "0.0.2",
+        "api_version": "0.0.3",
         "protocol": 2,
         "abi": 2,
         "entry": "plugin.wasm",

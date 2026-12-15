@@ -1089,7 +1089,10 @@ fn non_selected_set_theme_is_not_dirty_and_selected_clear_does_not_fallback_to_m
     // Respect the 500ms SetTheme rate limit, then have selected `test.theme-b` emit
     // `SetTheme { theme: None }` -> must mark dirty.theme and clear to `None` (NOT manifest B0).
     std::thread::sleep(Duration::from_millis(520));
-    while wake_rx.try_recv().is_ok() {}
+    // Acknowledging a coalesced wake requires polling the client.
+    while wake_rx.try_recv().is_ok() {
+        ws.poll();
+    }
     assert!(
         ws.send_to(
             "test.theme-b",

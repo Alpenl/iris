@@ -131,6 +131,8 @@ fn make_dormant_wasm_zip(id: &str, command_id: &str, perms: &[&str]) -> Vec<u8> 
     let wat_src = format!(
         r#"(module
           (memory (export "memory") 2)
+          (func (export "iris_abi_version") (result i32) i32.const 2)
+          (func (export "iris_dealloc") (param i32 i32))
           (global $hp (mut i32) (i32.const 4096))
           (data (i32.const 65536) "{escaped}")
           (data (i32.const 66000) "{empty_escaped}")
@@ -374,7 +376,7 @@ fn safe_mode_orchestration_fail_closed_disable_inventory_and_native_photo_annota
     assert!(app.active_plugin_theme().is_none());
     assert!(app.workbenches().is_empty());
     assert!(
-        app.select_custom_workbench("vendor.safe-target", Some((1280, 800)), true)
+        app.select_custom_workbench("vendor.safe-target", Some((1280, 800)), None)
             .is_err()
     );
     let (resolved_theme, plugin_spec, _) = app.select_active_theme();
@@ -550,7 +552,7 @@ fn custom_workbench_is_window_local_preserves_normal_size_and_tears_down_on_faul
 
     // 1. First entry requires host-derived consent prompt.
     let consent_out = win_a
-        .select_custom_workbench("example.amber-dial", Some((1280, 800)), false)
+        .select_custom_workbench("example.amber-dial", Some((1280, 800)), None)
         .unwrap();
     assert!(matches!(
         consent_out,
@@ -559,9 +561,25 @@ fn custom_workbench_is_window_local_preserves_normal_size_and_tears_down_on_faul
     ));
     assert!(win_a.active_custom_workbench().is_none());
 
+    let WorkbenchEnterOutcome::ConsentRequired(prompt) = consent_out else {
+        unreachable!()
+    };
+    let mut stale = prompt.clone();
+    stale.content_digest[0] ^= 1;
+    let mut replaced = prompt.clone();
+    replaced.installation_id.push('x');
+    for previous in [stale, replaced] {
+        let result = win_a
+            .select_custom_workbench("example.amber-dial", Some((1280, 800)), Some(&previous))
+            .unwrap();
+        assert!(
+            matches!(result, WorkbenchEnterOutcome::ConsentRequired(ref fresh) if fresh == &prompt)
+        );
+        assert!(win_a.active_custom_workbench().is_none());
+    }
     // 2. User approves -> enters Amber Dial ONLY in Window A.
     let entered = win_a
-        .select_custom_workbench("example.amber-dial", Some((1280, 800)), true)
+        .select_custom_workbench("example.amber-dial", Some((1280, 800)), Some(&prompt))
         .unwrap();
     assert!(matches!(
         entered,
@@ -617,8 +635,15 @@ fn custom_workbench_is_window_local_preserves_normal_size_and_tears_down_on_faul
     assert_eq!(saved.window_height, Some(800.0));
 
     // 6. Direct switch to second custom workbench closes previous auxiliary targets and keeps 1280x800!
+    let cinema_prompt = win_a
+        .workbench_consent_prompt("example.deep-cinema")
+        .unwrap();
     let sw2 = win_a
-        .select_custom_workbench("example.deep-cinema", Some((420, 260)), true)
+        .select_custom_workbench(
+            "example.deep-cinema",
+            Some((420, 260)),
+            Some(&cinema_prompt),
+        )
         .unwrap();
     assert!(matches!(
         sw2,
@@ -650,7 +675,7 @@ fn custom_workbench_is_window_local_preserves_normal_size_and_tears_down_on_faul
 
     // 8. Re-entering after approval skips consent prompt and manual exit restores 1280x800 cleanly.
     let reenter = win_a
-        .select_custom_workbench("example.amber-dial", Some((1280, 800)), false)
+        .select_custom_workbench("example.amber-dial", Some((1280, 800)), None)
         .unwrap();
     assert!(matches!(reenter, WorkbenchEnterOutcome::Entered { .. }));
     let exited = win_a
@@ -915,5 +940,34 @@ fn lazy_activation_scoped_pending_intent_delivers_once_and_drops_on_invalidation
             .any(|e| matches!(e, crate::plugins::PluginSideEffect::ShowToast { message, .. } if message == "ran"))
     );
 
+    // A ready process is not the same as a second window being attached.
+    // The second command must wake only its own window and reuse the guest.
+    let (other, _rx) = PluginController::open_shared_window(
+        app.plugins().shared_host(),
+        Arc::new(PluginUpdaterHandle::disabled()),
+        &[],
+        "graphite",
+        Instant::now(),
+    );
+    let primary = std::mem::replace(&mut app.plugins, other);
+    wait_until_app("shared catalog ready", || {
+        let _ = app.poll_plugins(Instant::now());
+        app.plugins()
+            .list()
+            .iter()
+            .any(|p| p.id == "vendor.lazy-cmd" && p.status == PluginStatus::Ready)
+    });
+    assert!(!app.plugins().is_ready("vendor.lazy-cmd"));
+    let before = app.plugins().host().telemetry().wasm_instantiations;
+    let _ = app.invoke_plugin_command("vendor.lazy-cmd", "ping", Instant::now());
+    assert_eq!(app.plugins().pending_intents().len(), 1);
+    wait_until_app("second window receives its command", || {
+        let (out, _) = app.poll_plugins(Instant::now());
+        out.effects.iter().any(|e| matches!(e, crate::plugins::PluginSideEffect::ShowToast {message, ..} if message == "ran"))
+    });
+    assert!(app.plugins().pending_intents().is_empty());
+    assert_eq!(app.plugins().host().telemetry().wasm_instantiations, before);
+    app.shutdown_plugins();
+    app.plugins = primary;
     app.shutdown_plugins();
 }

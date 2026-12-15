@@ -608,6 +608,14 @@ impl Worker {
                 continue;
             }
             let enabled = !self.config.disabled.contains(&entry.plugin_id);
+            // Keep a valid installation record for explicit repair, but never advertise
+            // a missing or unverified package as a dormant, activatable plugin.
+            let scan_error = entry.record.as_ref().err().copied().or_else(|| {
+                entry
+                    .manifest
+                    .is_none()
+                    .then_some(ErrorCode::InvalidArgument)
+            });
             let is_declarative = entry.manifest.as_ref().is_some_and(|m| m.entry.is_none());
             if let (Ok(rec), Some(assets)) = (&entry.record, &entry.assets) {
                 self.shared
@@ -644,7 +652,8 @@ impl Worker {
 
             if let Some(plugin) = self.plugins.get_mut(&entry.plugin_id) {
                 plugin.enabled = enabled;
-                let record_changed = plugin.record != entry.record;
+                let record_changed = plugin.record != entry.record
+                    || plugin.manifest.is_some() != entry.manifest.is_some();
                 let stopped_inst = if record_changed || !enabled {
                     let old_inst = plugin
                         .record
@@ -665,8 +674,8 @@ impl Worker {
                 plugin.fault_suspended = fault_suspended;
                 plugin.consecutive_init_failures = consecutive_init_failures;
                 plugin.last_fault_error = last_fault_error;
-                if record_changed || !enabled || plugin.record.is_err() {
-                    plugin.failure = plugin.record.as_ref().err().copied();
+                if record_changed || !enabled || scan_error.is_some() {
+                    plugin.failure = scan_error;
                 }
                 // Static discovery NEVER starts Wasm plugins unconditionally.
                 // Pure declarative packages apply immediately with 0 Wasm.
@@ -684,6 +693,9 @@ impl Worker {
                 }
                 if let Some(old_inst) = stopped_inst {
                     let plugin_id = entry.plugin_id.clone();
+                    if plugin.manifest.is_none() || !enabled {
+                        self.shared.assets.invalidate_installation(&old_inst);
+                    }
                     self.shared
                         .subtitle_transfers
                         .revoke_installation(&old_inst);
@@ -692,10 +704,10 @@ impl Worker {
             } else {
                 let (status, runtime_state) = if !enabled {
                     (PluginStatus::Disabled, RuntimeState::Disabled)
-                } else if let Err(code) = &entry.record {
+                } else if let Some(code) = scan_error {
                     (
-                        PluginStatus::Failed(*code),
-                        RuntimeState::SecurityBlocked { code: *code },
+                        PluginStatus::Failed(code),
+                        RuntimeState::SecurityBlocked { code },
                     )
                 } else if fault_suspended {
                     (
@@ -711,7 +723,7 @@ impl Worker {
                 self.plugins.insert(
                     entry.plugin_id,
                     Plugin {
-                        failure: entry.record.as_ref().err().copied(),
+                        failure: scan_error,
                         record: entry.record,
                         manifest: entry.manifest,
                         workbench: entry.workbench,
@@ -729,7 +741,7 @@ impl Worker {
                         sources: None,
                         control: None,
                         loading: None,
-                        restart: enabled && is_declarative,
+                        restart: enabled && is_declarative && !fault_suspended,
                         want_windows: BTreeSet::new(),
                         ui_windows: BTreeSet::new(),
                         attached: BTreeSet::new(),

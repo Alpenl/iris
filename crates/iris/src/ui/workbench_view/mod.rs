@@ -38,7 +38,9 @@ use iris_app::{
     format_workbench_numeric_binding, resolve_workbench_text,
 };
 use iris_core::media_uri::MediaUri;
-use iris_plugin_host::{BeginSubtitleTranslationParams, ValidatedWorkbenchBundle};
+use iris_plugin_host::{
+    BeginSubtitleTranslationParams, SUBTITLE_TRANSFER_MAX_BYTES, ValidatedWorkbenchBundle,
+};
 
 use super::actions::OpenFile;
 use super::state::PopoverKind;
@@ -54,14 +56,15 @@ pub(super) const DEFAULT_RANGE_TRACK: u32 = 0x374049FF;
 /// Trusted host-owned state for the single-use subtitle transfer consent modal.
 #[derive(Clone, Debug)]
 pub(in crate::ui) struct SubtitleTransferPromptState {
-    pub(in crate::ui) track_id: i64,
+    pub(in crate::ui) track: iris_core::player::Track,
     pub(in crate::ui) track_label: String,
     pub(in crate::ui) track_revision: u64,
     pub(in crate::ui) generation: iris_api::v2::Generation,
     pub(in crate::ui) source_lang: Option<String>,
     pub(in crate::ui) target_lang: String,
-    pub(in crate::ui) source_text: String,
-    pub(in crate::ui) format: SubtitleFormat,
+    provider_installation_id: String,
+    provider_digest: [u8; 32],
+    max_bytes: usize,
     pub(in crate::ui) provider_plugin_id: String,
     pub(in crate::ui) provider_name: String,
     pub(in crate::ui) mode: SubtitleTransferMode,
@@ -158,7 +161,6 @@ pub(super) struct WorkbenchRenderCtx {
     pub(super) active_locale: String,
     pub(super) system_locale: Option<String>,
     pub(super) tokens: ThemeTokens,
-    pub(super) is_auxiliary: bool,
 }
 
 /// Resolves a declarative [`Color`] against host [`ThemeTokens`] or `#RRGGBB[AA]`.
@@ -405,7 +407,6 @@ pub(super) fn compute_button_meaning(
             let track_sig = tracks
                 .iter()
                 .find(|t| t.track.selected)
-                .or_else(|| tracks.first())
                 .map(|t| format!("{}:{}", t.track.id, t.content_revision))
                 .unwrap_or_else(|| "none".to_owned());
             format!("translate:{track_sig}:{}", translators.len())
@@ -544,7 +545,6 @@ pub(in crate::ui) fn render_custom_workbench(
             active_locale: wb.active_locale.clone(),
             system_locale: crate::platform::system_locale_tag(),
             tokens: t,
-            is_auxiliary: false,
         };
         (
             rctx,
@@ -818,21 +818,22 @@ impl WindowShell {
                 let Some(target_id) = target else {
                     return;
                 };
-                let (plugin_id, bundle) = {
-                    let Some(wb) = self.app.active_custom_workbench() else {
-                        return;
-                    };
-                    (wb.plugin_id.clone(), Arc::clone(&wb.bundle))
+                let Some(workbench_id) = self
+                    .app
+                    .active_custom_workbench()
+                    .map(|wb| wb.workbench_instance_id)
+                else {
+                    return;
                 };
                 match self.app.open_auxiliary_window(target_id) {
                     AuxiliaryAction::OpenNew { target_id, .. }
                     | AuxiliaryAction::FocusExisting { target_id } => {
-                        let parent_wid = self.window_id;
-                        cx.defer(move |cx| {
-                            WindowManager::open_or_focus_auxiliary_window(
-                                parent_wid, plugin_id, target_id, bundle, cx,
-                            );
-                        });
+                        WindowManager::open_or_focus_auxiliary_window(
+                            self.window_id,
+                            workbench_id,
+                            target_id,
+                            cx,
+                        );
                     }
                     AuxiliaryAction::BudgetExceeded { max_open } => {
                         let loc = self.ui_locale();
@@ -1082,20 +1083,7 @@ impl WindowShell {
             .app
             .active_custom_workbench_mut()
             .and_then(|wb| wb.pages.navigate_back());
-        if let Some(prev) = restored {
-            if let Some(vid) = prev.visit_id {
-                self.app.catalog_visits_mut().activate_visit(vid);
-                if let Some(sel) = prev.selected_entry {
-                    self.app.catalog_visits_mut().set_visit_focus(
-                        vid,
-                        Some(sel.clone()),
-                        Some(sel.clone()),
-                        Some(sel),
-                    );
-                }
-            }
-        }
-        self.notify_ui(cx);
+        self.restore_workbench_visit(restored, cx);
     }
 
     /// Pure presentation navigation Forward (ZERO replayed `play_entry` / `translate_track` side effects).
@@ -1104,17 +1092,21 @@ impl WindowShell {
             .app
             .active_custom_workbench_mut()
             .and_then(|wb| wb.pages.navigate_forward());
-        if let Some(next) = restored {
-            if let Some(vid) = next.visit_id {
-                self.app.catalog_visits_mut().activate_visit(vid);
-                if let Some(sel) = next.selected_entry {
-                    self.app.catalog_visits_mut().set_visit_focus(
-                        vid,
-                        Some(sel.clone()),
-                        Some(sel.clone()),
-                        Some(sel),
-                    );
-                }
+        self.restore_workbench_visit(restored, cx);
+    }
+
+    fn restore_workbench_visit(
+        &mut self,
+        page: Option<iris_app::WorkbenchPageEntry>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(page) = page
+            && let Some(vid) = page.visit_id
+        {
+            let visits = self.app.catalog_visits_mut();
+            visits.activate_visit(vid);
+            if let Some(sel) = page.selected_entry {
+                visits.set_visit_focus(vid, Some(sel.clone()), Some(sel.clone()), Some(sel));
             }
         }
         self.notify_ui(cx);
@@ -1142,33 +1134,36 @@ impl WindowShell {
             return;
         };
         let tracks = self.app.readable_subtitle_tracks();
-        let Some(selected) = tracks
-            .iter()
-            .find(|t| t.track.selected)
-            .or_else(|| tracks.first())
-            .cloned()
-        else {
+        let Some(selected) = tracks.iter().find(|t| t.track.selected).cloned() else {
             self.show_toast(
                 loc.pick(
-                    "当前媒体没有可读取的文本字幕轨道",
-                    "No readable text subtitle track in current media",
+                    "请先选择可读取的文本字幕轨道",
+                    "Select a readable text subtitle track first",
                 ),
                 cx,
             );
             return;
         };
-        let source_text = self.read_subtitle_track_text(&selected.track);
-        let Some(source_text) = source_text else {
+        if !selected.track.external
+            || selected
+                .track
+                .external_path
+                .as_deref()
+                .is_none_or(str::is_empty)
+        {
             self.show_toast(
                 loc.pick(
-                    "无法读取所选字幕轨道的文本内容",
-                    "Unable to read text content for the selected subtitle track",
+                    "无法读取整轨字幕，请选择外部 WebVTT 或 SRT 文本字幕",
+                    "Full track unavailable. Select an external WebVTT or SRT track",
                 ),
                 cx,
             );
             return;
+        }
+        let Some((installation_id, provider_digest)) = self.plugins().plugin_identity(&pid) else {
+            return;
         };
-        let format = infer_subtitle_format(&selected.track, &source_text);
+        let provider_installation_id = installation_id.to_owned();
         let track_label = super::strings::chrome::track_label(loc, &selected.track);
         let target_lang = match loc {
             iris_core::locale::UiLocale::ZhHans => "zh-Hans".to_owned(),
@@ -1185,14 +1180,18 @@ impl WindowShell {
         let captured_generation = self.plugins().generation();
         self.cancel_workbench_interactions(DialCancelReason::ModalOpened, cx);
         self.pending_subtitle_transfer = Some(SubtitleTransferPromptState {
-            track_id: selected.track.id,
+            track: selected.track,
             track_label,
             track_revision: selected.content_revision,
             generation: captured_generation,
             source_lang,
             target_lang,
-            source_text,
-            format,
+            provider_installation_id,
+            provider_digest,
+            max_bytes: spec
+                .max_payload_bytes
+                .map_or(SUBTITLE_TRANSFER_MAX_BYTES, |n| n as usize)
+                .min(SUBTITLE_TRANSFER_MAX_BYTES),
             provider_plugin_id: pid,
             provider_name: pname,
             mode: spec.mode,
@@ -1204,23 +1203,28 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
-    fn read_subtitle_track_text(&self, track: &iris_core::player::Track) -> Option<String> {
-        if let Some(path) = track.external_path.as_deref()
-            && !path.is_empty()
-            && !path.starts_with("memory://")
-            && let Ok(bytes) = std::fs::read(path)
-            && bytes.len() <= 1024 * 1024
-            && let Ok(text) = String::from_utf8(bytes)
-            && !text.trim().is_empty()
-        {
-            return Some(text);
-        }
-        if let Some(cue) = self.playback_view().current_sub_text()
-            && !cue.trim().is_empty()
-        {
-            return Some(format!("WEBVTT\n\n00:00:00.000 --> 00:00:05.000\n{cue}\n"));
-        }
-        None
+    fn subtitle_prompt_live(&self, prompt: &SubtitleTransferPromptState) -> bool {
+        self.plugins().generation().media == prompt.generation.media
+            && self
+                .app
+                .active_custom_workbench()
+                .map(|wb| wb.workbench_instance_id)
+                == prompt.workbench_instance_id
+            && self.plugins().plugin_identity(&prompt.provider_plugin_id)
+                == Some((
+                    prompt.provider_installation_id.as_str(),
+                    prompt.provider_digest,
+                ))
+            && self
+                .app
+                .subtitle_translators()
+                .iter()
+                .any(|(id, _, _)| *id == prompt.provider_plugin_id)
+            && self
+                .app
+                .readable_subtitle_tracks()
+                .iter()
+                .any(|t| t.track == prompt.track && t.content_revision == prompt.track_revision)
     }
 
     /// Approves the pending subtitle transfer prompt and submits a single-use translation request.
@@ -1234,36 +1238,71 @@ impl WindowShell {
         };
         self.reconcile_input_focus(window, cx);
         let loc = self.ui_locale();
-        let live_gen = self.plugins().generation();
-        let live_wb_id = self
-            .app
-            .active_custom_workbench()
-            .map(|wb| wb.workbench_instance_id);
-        if prompt.generation.media != live_gen.media
-            || (prompt.workbench_instance_id.is_some()
-                && prompt.workbench_instance_id != live_wb_id)
-        {
+        self.notify_ui(cx);
+        if !self.subtitle_prompt_live(&prompt) {
             self.show_toast(
                 loc.pick(
-                    "媒体或工作台上下文已变更，本次字幕翻译授权已自动取消",
-                    "Media or workbench context changed; subtitle translation grant cancelled",
+                    "字幕或翻译提供者已变更，请重新确认",
+                    "Subtitle or translator changed. Confirm again.",
                 ),
                 cx,
             );
-            self.notify_ui(cx);
             return;
         }
+        // Do not reopen local files before consent or use a single mpv cue as a whole track.
+        let task = cx.background_executor().spawn(async move {
+            let content =
+                read_subtitle_document(prompt.track.external_path.as_deref()?, prompt.max_bytes)?;
+            Some((prompt, content))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded = task.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                let Some((prompt, (format, source_text))) = loaded else {
+                    this.show_toast(
+                        loc.pick(
+                            "无法读取完整字幕，请检查格式和文件大小",
+                            "Cannot read the full subtitle. Check format and size.",
+                        ),
+                        cx,
+                    );
+                    return;
+                };
+                if !this.subtitle_prompt_live(&prompt) {
+                    this.show_toast(
+                        loc.pick(
+                            "字幕或翻译提供者已变更，已取消传输",
+                            "Subtitle or translator changed. Transfer cancelled.",
+                        ),
+                        cx,
+                    );
+                    return;
+                }
+                this.submit_subtitle_translation(prompt, format, source_text, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn submit_subtitle_translation(
+        &mut self,
+        prompt: SubtitleTransferPromptState,
+        format: SubtitleFormat,
+        source_text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let loc = self.ui_locale();
         let params = BeginSubtitleTranslationParams {
             plugin_id: prompt.provider_plugin_id.clone(),
             session_id: Id(0),
             media_id: prompt.generation.media,
             generation: prompt.generation,
-            track_id: prompt.track_id,
+            track_id: prompt.track.id,
             track_revision: prompt.track_revision,
             source_lang: prompt.source_lang,
             target_lang: prompt.target_lang,
-            format: prompt.format,
-            source_text: prompt.source_text,
+            format,
+            source_text,
             approved_destination: prompt.destination,
             workbench_instance_id: prompt.workbench_instance_id,
         };
@@ -1333,24 +1372,75 @@ impl WindowShell {
     }
 }
 
-fn infer_subtitle_format(track: &iris_core::player::Track, text: &str) -> SubtitleFormat {
+fn read_subtitle_document(source: &str, limit: usize) -> Option<(SubtitleFormat, String)> {
+    use std::io::Read as _;
+    use std::path::Path;
+    let limit = limit.min(SUBTITLE_TRANSFER_MAX_BYTES);
+    let text = if let Some(text) = source.strip_prefix("memory://") {
+        if text.len() > limit {
+            return None;
+        }
+        text.to_owned()
+    } else {
+        let path = Path::new(source);
+        let ext = path.extension()?.to_str()?;
+        if !path.is_absolute()
+            || source.starts_with(r"\\")
+            || source.starts_with("//")
+            || !(ext.eq_ignore_ascii_case("vtt") || ext.eq_ignore_ascii_case("srt"))
+            || !path.is_file()
+        {
+            return None;
+        }
+        let file = std::fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > limit as u64 {
+            return None;
+        }
+        let mut text = String::new();
+        file.take(limit as u64 + 1).read_to_string(&mut text).ok()?;
+        if text.len() > limit {
+            return None;
+        }
+        text
+    };
     let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-    if trimmed.starts_with("WEBVTT") {
-        return SubtitleFormat::WebVtt;
+    if text.contains('\0') || !trimmed.contains("-->") {
+        return None;
     }
-    if trimmed.starts_with("[Script Info]")
-        || track.codec.eq_ignore_ascii_case("ass")
-        || track.codec.eq_ignore_ascii_case("ssa")
-    {
-        return SubtitleFormat::Ass;
-    }
-    SubtitleFormat::SubRip
+    let format = if trimmed.starts_with("WEBVTT") {
+        SubtitleFormat::WebVtt
+    } else if trimmed.lines().next()?.trim().parse::<u32>().is_ok() {
+        SubtitleFormat::SubRip
+    } else {
+        return None;
+    };
+    Some((format, text))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use iris_api::FlowDirection;
+
+    #[test]
+    fn translation_requires_a_complete_bounded_document() {
+        let cue = "WEBVTT\n\n00:00:10.000 --> 00:00:17.000\nLine one\n";
+        let src = format!("memory://{cue}");
+        assert_eq!(
+            read_subtitle_document(&src, cue.len()),
+            Some((SubtitleFormat::WebVtt, cue.to_owned()))
+        );
+        assert!(read_subtitle_document(&src, cue.len() - 1).is_none());
+        for invalid in [
+            "memory://just the current cue",
+            "https://example.org/demo.srt",
+            "local.srt",
+            "memory://[Script Info]",
+        ] {
+            assert!(read_subtitle_document(invalid, 512).is_none());
+        }
+    }
 
     #[test]
     fn flow_compact_below_switches_strictly_below_threshold() {

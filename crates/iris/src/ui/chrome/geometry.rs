@@ -882,17 +882,6 @@ impl WindowGeometryState {
         }
     }
 
-    /// Plans a preset-driven window resize, clamping strictly within `display.usable_work_rect()`,
-    /// atomically synchronizing `FitTracker` baseline state so follow-up `plan_window_fit` passes
-    /// never fight the resize, and deferring via `AwaitingFullscreenExit` while fullscreen.
-    pub(super) fn plan_preset_resize(
-        &mut self,
-        input: PresetResizeInput,
-        now: Instant,
-    ) -> WindowFitPlan {
-        self.plan_window_resize_with_min(input, (480., 300.), now)
-    }
-
     /// Plans a preset or custom-workbench window resize with an explicit minimum size floor
     /// (standard presets use `480x300`; compact custom workbenches allow down to
     /// `WORKBENCH_MIN_WIDTH x WORKBENCH_MIN_HEIGHT`).
@@ -1974,7 +1963,7 @@ mod tests {
             w: 500.,
             h: 320.,
         };
-        let plan = geom.plan_preset_resize(
+        let plan = geom.plan_window_resize_with_min(
             PresetResizeInput {
                 desired: (640., 360.),
                 fullscreen: false,
@@ -1985,6 +1974,7 @@ mod tests {
                 active_video: None,
                 chrome_insets: (0., 0.),
             },
+            (480., 300.),
             t0,
         );
         let target = plan
@@ -2001,7 +1991,7 @@ mod tests {
             size: (1920., 1080.),
             key: (7, 1920, 1080),
         };
-        let fit_plan = geom.plan_preset_resize(
+        let fit_plan = geom.plan_window_resize_with_min(
             PresetResizeInput {
                 desired: (640., 360.),
                 fullscreen: false,
@@ -2017,6 +2007,7 @@ mod tests {
                 active_video: Some(video),
                 chrome_insets: (0., 0.),
             },
+            (480., 300.),
             t0 + Duration::from_millis(10),
         );
         let fitted = fit_plan.schedule_bounds.expect("fitted preset target");
@@ -2047,7 +2038,7 @@ mod tests {
             ),
             FullscreenTransitionAction::EnteredFullscreen
         );
-        let fs_plan = geom.plan_preset_resize(
+        let fs_plan = geom.plan_window_resize_with_min(
             PresetResizeInput {
                 desired: (640., 360.),
                 fullscreen: true,
@@ -2063,6 +2054,7 @@ mod tests {
                 active_video: Some(video),
                 chrome_insets: (0., 0.),
             },
+            (480., 300.),
             t0 + Duration::from_millis(40),
         );
         assert_eq!(fs_plan.schedule_bounds, None);
@@ -2086,7 +2078,7 @@ mod tests {
 
         // 4. Invalid / undersized desired sizes are ignored cleanly.
         assert_eq!(
-            geom.plan_preset_resize(
+            geom.plan_window_resize_with_min(
                 PresetResizeInput {
                     desired: (200., 200.),
                     fullscreen: false,
@@ -2097,6 +2089,7 @@ mod tests {
                     active_video: None,
                     chrome_insets: (0., 0.),
                 },
+                (480., 300.),
                 t0 + Duration::from_millis(60),
             ),
             WindowFitPlan::noop()

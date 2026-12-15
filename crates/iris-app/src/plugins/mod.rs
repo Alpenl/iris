@@ -624,8 +624,6 @@ impl PluginController {
         if self.safe_mode {
             return Err(ErrorCode::Denied);
         }
-        self.subtitle_track_revisions
-            .insert(params.track_id, params.track_revision);
         self.window.begin_subtitle_translation(params)
     }
 
@@ -689,7 +687,9 @@ impl PluginController {
             );
         }
         match info.status {
-            iris_plugin_host::PluginStatus::Dormant | iris_plugin_host::PluginStatus::Loading => {
+            iris_plugin_host::PluginStatus::Dormant
+            | iris_plugin_host::PluginStatus::Loading
+            | iris_plugin_host::PluginStatus::Ready => {
                 self.enqueue_pending_intent_for_plugin(
                     plugin_id,
                     PendingIntentKind::WorkbenchRegion {
@@ -700,7 +700,6 @@ impl PluginController {
                     },
                     now,
                 )?;
-                let _ = self.window.activate_plugin(plugin_id);
                 Ok(())
             }
             iris_plugin_host::PluginStatus::FaultSuspended => Err(ErrorCode::Denied),

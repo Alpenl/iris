@@ -1713,6 +1713,13 @@ class IrisHarnessSession:
         except Exception as exc:  # noqa: BLE001
             return f"<unavailable: {exc}>"
 
+    def start_plugin(self, plugin_id: str) -> None:
+        """Explicit first use of a guest whose UI only exists after WindowOpened."""
+        self.send(f"plugin-start {plugin_id}")
+        _, line = self.wait_for("[iris/control] plugin-start ")
+        if line != "[iris/control] plugin-start true":
+            raise RuntimeError(f"Host rejected activation for {plugin_id}")
+
     def install_dev_plugin(
         self,
         artifact: Path,
@@ -1929,6 +1936,49 @@ def _select_theme_with_retry(
     )
 
 
+def check_workbench_windows(
+    iris: IrisHarnessSession, repo_root: Path, plugins_dir: Path | None
+) -> None:
+    """Exercise first approval, auxiliary reuse, switching and exit on native windows."""
+    dial, cinema = "example.amber-dial", "example.deep-cinema"
+    for plugin in (dial, cinema):
+        package = discover_plugin_artifact(repo_root, plugin.removeprefix("example."), plugin, plugins_dir)
+        if package is None:
+            raise FileNotFoundError(f"Missing workbench package {plugin}")
+        iris.install_dev_plugin(package, expected_plugin_id=plugin)
+
+    def state(command: str = "") -> str:
+        iris.send(f"workbench {command}".strip())
+        prefix = "[iris/control] workbench "
+        return iris.wait_for(prefix)[1].removeprefix(prefix)
+
+    def expect(expected: str) -> None:
+        deadline = time.monotonic() + iris.timeout
+        while (actual := state()) != expected:
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"Expected workbench {expected!r}, observed {actual!r}")
+            time.sleep(0.03)
+
+    expect("- false 1")
+    state(f"open {dial}")
+    expect("- true 1")
+    iris.send_key("enter")
+    expect(f"{dial} false 1")
+    state("aux lyrics")
+    state("aux lyrics")
+    expect(f"{dial} false 2")
+    state(f"open {cinema}")
+    expect(f"{dial} true 2")
+    iris.send_key("enter")
+    expect(f"{cinema} false 1")
+    state(f"open {dial}")
+    expect(f"{dial} false 1")
+    state("aux lyrics")
+    expect(f"{dial} false 2")
+    state("exit")
+    expect("- false 1")
+
+
 def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     repo_root = Path(args.repo).resolve()
     default_bin = repo_root / "target" / "release" / ("iris.exe" if os.name == "nt" else "iris")
@@ -2083,6 +2133,7 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     expected_plugin_id=WATCH_STATS_PLUGIN_ID,
                     settle_s=resize_settle_s,
                 )
+                iris.start_plugin(WATCH_STATS_PLUGIN_ID)
                 watch_stats_loaded = True
                 watch_stats_info = {"loaded": True, "artifact": str(watch_stats_artifact)}
             except Exception as exc:  # noqa: BLE001
@@ -2373,6 +2424,13 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "errors": plugin_errors,
         }
         report["failures"].extend(f"plugins_and_idle: {e}" for e in plugin_errors)
+
+        try:
+            check_workbench_windows(iris, repo_root, plugins_dir)
+            report["stages"]["workbench_windows"] = {"ok": True}
+        except (AssertionError, OSError, RuntimeError, ValueError) as exc:
+            report["stages"]["workbench_windows"] = {"ok": False}
+            report["failures"].append(f"workbench_windows: {exc}")
 
         if report["failures"]:
             report["stderr_tail"] = list(iris.stderr_tail[-30:])

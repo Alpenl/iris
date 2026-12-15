@@ -1058,6 +1058,10 @@ state = {{
     "installed": set(),
     "pending_review": None,
     "watch_stats": False,
+    "approved_workbenches": set(),
+    "pending_workbench": None,
+    "workbench": "-",
+    "aux": set(),
     "hovered": False,
     "bottom_hovered": False,
     "overlay_nodes": 0,
@@ -1147,6 +1151,28 @@ while True:
                 emit(f"[iris/control] get {{arg}} failed: unavailable")
         elif cmd == "mpv":
             emit(f"[iris/control] mpv {{arg}} ok")
+        elif cmd == "plugin-start":
+            ok = arg in state["installed"]
+            if ok and arg == "example.watch-stats":
+                state["watch_stats"] = True
+                state["overlay_nodes"] = 3
+                state["timed_cues"] = 1
+            emit("[iris/control] plugin-start " + str(ok).lower())
+        elif cmd == "workbench":
+            action, _, target = arg.partition(" ")
+            if action == "open" and target in state["installed"]:
+                if target in state["approved_workbenches"]:
+                    state["workbench"] = target
+                    state["aux"].clear()
+                else:
+                    state["pending_workbench"] = target
+            elif action == "aux" and state["workbench"] != "-":
+                state["aux"].add(target)
+            elif action == "exit":
+                state["workbench"] = "-"
+                state["aux"].clear()
+            pending = str(state["pending_workbench"] is not None).lower()
+            emit(f"[iris/control] workbench {{state['workbench']}} {{pending}} {{1 + len(state['aux'])}}")
         elif cmd == "plugin_dev_open":
             pid = load_plugin_id(arg)
             if not state["no_consent"]:
@@ -1165,10 +1191,13 @@ while True:
                         json.dumps({{"plugin_id": pid, "installation_id": "mock-inst"}}),
                         encoding="utf-8",
                     )
-                if pid == "example.watch-stats" and not state["consent_no_catalog"]:
-                    state["watch_stats"] = True
-                    state["overlay_nodes"] = 3
-                    state["timed_cues"] = 1
+                state["renders"] += 1
+                emit("[iris/control] key enter handled=true")
+            elif arg == "enter" and state["pending_workbench"]:
+                state["workbench"] = state["pending_workbench"]
+                state["approved_workbenches"].add(state["workbench"])
+                state["pending_workbench"] = None
+                state["aux"].clear()
                 state["renders"] += 1
                 emit("[iris/control] key enter handled=true")
             elif arg == "enter":
@@ -1334,7 +1363,7 @@ class EndToEndMockIpcTests(unittest.TestCase):
             zf.writestr("plugin.wasm", b"\x00asm\x01\x00\x00\x00")
         return fake_bin, plugins_dir
 
-    def test_full_six_stage_sweep_and_redraw_storm_detection(self):
+    def test_full_sweep_and_redraw_storm_detection(self):
         if os.name == "nt":
             self.skipTest("Unix domain socket mock IPC test")
 
@@ -1372,6 +1401,7 @@ class EndToEndMockIpcTests(unittest.TestCase):
             self.assertEqual(data["stages"]["reset_appearance"]["metrics"]["baseline_vs_restored_mad"], 0.0)
             self.assertGreater(data["stages"]["reset_appearance"]["metrics"]["baseline_vs_changed_mad"], 100.0)
             self.assertTrue(data["stages"]["plugins_and_idle"]["watch_stats_loaded"])
+            self.assertTrue(data["stages"]["workbench_windows"]["ok"])
             self.assertEqual(data["stages"]["plugins_and_idle"]["renders_delta"], 0)
 
             # Verify a leaked overlay after ResetAppearance and a hidden-panel redraw storm

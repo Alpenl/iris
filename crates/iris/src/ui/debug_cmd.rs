@@ -801,6 +801,43 @@ impl WindowShell {
                 let consumed = !self.plugins().modal().focus_pending();
                 eprintln!("[iris/control] refresh-plugin-modal {consumed}");
             }
+            "workbench" => {
+                // Route through the real modal and action checks. The harness must
+                // approve a new installation using a separate interactive key event.
+                match arg.split_once(' ') {
+                    Some(("open", id)) if !self.has_active_modal() => {
+                        self.open_custom_workbench_from_ui(id, window, cx);
+                    }
+                    Some(("aux", target)) => {
+                        if let Some(wb) = self.app.active_custom_workbench() {
+                            self.execute_workbench_action(
+                                wb.workbench_instance_id,
+                                iris_api::ViewAction::OpenAuxiliary,
+                                Some(target),
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    None if arg == "exit" => {
+                        self.dispatch_action_id("exit_custom_workbench", window, cx);
+                    }
+                    _ => {}
+                }
+                let active = self
+                    .app
+                    .active_custom_workbench()
+                    .map_or("-", |wb| wb.plugin_id.as_str());
+                let consent = self.pending_workbench_consent.is_some();
+                let windows = cx.windows().len();
+                eprintln!("[iris/control] workbench {active} {consent} {windows}");
+            }
+            "plugin-start" => {
+                // Exercise the same explicit per-window activation as plugin details.
+                let result = self.app.activate_plugin(arg.trim());
+                eprintln!("[iris/control] plugin-start {}", result.is_ok());
+            }
             "plugin_dev_open" => {
                 if arg.is_empty() {
                     eprintln!("[iris/control] plugin_dev_open failed: missing path");

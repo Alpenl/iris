@@ -225,7 +225,7 @@ impl PluginHost {
         }
     }
 
-    /// Returns `true` when all dynamic memory, temp-file, stream, relay, and track reservations are zero.
+    /// Returns `true` when all dynamic memory, task, temp-file, stream, relay, and track reservations are zero.
     pub fn is_ledger_empty(&self) -> bool {
         let ledger = match &self.mode {
             HostMode::Normal {
@@ -239,6 +239,7 @@ impl PluginHost {
         };
         [
             Resource::HostBytes,
+            Resource::Task,
             Resource::TempBytes,
             Resource::PlaybackSession,
             Resource::RelayWorker,

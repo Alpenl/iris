@@ -741,7 +741,10 @@ pub(super) fn select_url_resolver(
                 && window.list().iter().any(|info| {
                     info.id == plugin
                         && info.enabled
-                        && matches!(info.status, PluginStatus::Dormant | PluginStatus::Loading)
+                        && matches!(
+                            info.status,
+                            PluginStatus::Dormant | PluginStatus::Loading | PluginStatus::Ready
+                        )
                         && info.has_capability(Capability::UrlResolver)
                 });
             if !can_lazy_activate {

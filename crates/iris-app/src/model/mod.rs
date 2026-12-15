@@ -12,7 +12,7 @@ mod plugin_ops;
 mod presets_ops;
 mod workbench_ops;
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -68,7 +68,7 @@ pub struct AppModel<S = Session> {
     pub(crate) launch_mode: LaunchMode,
     startup_settled: bool,
     pub(crate) custom_workbench: Option<ActiveCustomWorkbench>,
-    pub(crate) approved_custom_workbenches: BTreeSet<(String, [u8; 32])>,
+    pub(crate) approved_custom_workbenches: BTreeMap<String, (String, [u8; 32])>,
     pub(crate) last_workbench_fault_notice: Option<String>,
     pub(crate) catalog_visits: CatalogVisitManager,
     pub(crate) system_locale_tag: Option<String>,
@@ -230,7 +230,7 @@ impl<S> AppModel<S> {
             launch_mode,
             startup_settled: true,
             custom_workbench: None,
-            approved_custom_workbenches: BTreeSet::new(),
+            approved_custom_workbenches: BTreeMap::new(),
             last_workbench_fault_notice: None,
             catalog_visits: CatalogVisitManager::new(),
             system_locale_tag: None,

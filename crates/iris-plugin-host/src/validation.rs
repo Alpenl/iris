@@ -1169,17 +1169,15 @@ mod tests {
         );
 
         // 3. Manifest validates SourceProviderSpec.short_name (including bidi control chars).
-        let mut m: Manifest = serde_json::from_str(
-            r#"{
-                "id": "vendor.dav",
-                "name": "WebDAV",
-                "version": "1.0.0",
-                "api_version": "0.0.2",
-                "protocol": 2,
-                "abi": 2,
-                "entry": "plugin.wasm"
-            }"#,
-        )
+        let mut m: Manifest = serde_json::from_value(serde_json::json!({
+            "id": "vendor.dav",
+            "name": "WebDAV",
+            "version": "1.0.0",
+            "api_version": iris_api::PLUGIN_API_VERSION,
+            "protocol": 2,
+            "abi": 2,
+            "entry": "plugin.wasm"
+        }))
         .unwrap();
         m.commands.push(CommandSpec {
             id: "add_server".into(),

@@ -216,7 +216,6 @@ impl PluginController {
                     );
                     return (false, out);
                 }
-                let _ = self.window.activate_plugin(&pid);
                 out.domain.catalog_changed = true;
                 if same_location && let ActiveSource::Plugin(ps) = active_source {
                     ps.loading = true;
@@ -700,7 +699,6 @@ impl PluginController {
                     out,
                 );
             }
-            let _ = self.window.activate_plugin(&plugin);
             out.effects.push(PluginSideEffect::MediaResolveStarted);
             out.domain.playback_changed = true;
             return (OpenUrlOutcome::ResolvedByPlugin, out);
