@@ -58,7 +58,7 @@ pub(super) struct ProbeJob {
     grant: Option<Id>,
     url: url::Url,
     handle: Option<Id>,
-    body: Vec<u8>,
+    propfind: protocol::Propfind,
 }
 
 impl ProbeJob {
@@ -73,6 +73,7 @@ impl ProbeJob {
             .conn
             .build_url("/", true)
             .map_err(|_| ErrorCode::InvalidArgument)?;
+        let propfind = protocol::Propfind::new(&url, "/")?;
         let origin = url.origin().ascii_serialization();
         let op = ops::origin_lookup(host, origin.clone())?;
         Ok((
@@ -87,7 +88,7 @@ impl ProbeJob {
                 grant: None,
                 url,
                 handle: None,
-                body: Vec::new(),
+                propfind,
             },
             op,
         ))
@@ -181,7 +182,11 @@ impl ProbeJob {
 
     fn read(&mut self, host: &mut impl Host) -> Result<Id, ErrorCode> {
         self.phase = Phase::Read;
-        ops::http_read(host, self.handle.ok_or(ErrorCode::BadState)?, 256 * 1024)
+        ops::http_read(
+            host,
+            self.handle.ok_or(ErrorCode::BadState)?,
+            protocol::PROPFIND_READ_BYTES,
+        )
     }
 
     pub fn complete(&mut self, value: Value, host: &mut impl Host) -> Result<Progress, ErrorCode> {
@@ -269,26 +274,10 @@ impl ProbeJob {
             Phase::Read => {
                 let response: ReadResult = completed(value)?;
                 let bytes = host.take_blob(response.blob)?;
-                if self.body.len() + bytes.len() > protocol::MAX_PROPFIND_XML_BYTES {
-                    return Err(ErrorCode::QuotaExceeded);
-                }
-                self.body.extend_from_slice(&bytes);
-                if response.eof {
+                if let Some(listing) = self.propfind.push(&self.url, &bytes, response.eof)? {
                     host.close(self.handle.take().ok_or(ErrorCode::BadState)?);
-                    let xml =
-                        std::str::from_utf8(&self.body).map_err(|_| ErrorCode::InvalidArgument)?;
-                    let (_, root) = self
-                        .validated
-                        .conn
-                        .root_segments()
-                        .map_err(|_| ErrorCode::InvalidArgument)?;
-                    let listing = protocol::parse_propfind_xml(xml, &self.url, &root, "/")?;
-                    self.body = Vec::new();
                     let item_count = listing.subfolders.len() + listing.entries.len();
                     return Ok(Progress::Ready { item_count });
-                }
-                if bytes.is_empty() {
-                    return Err(ErrorCode::IoError);
                 }
                 self.read(host)?
             }

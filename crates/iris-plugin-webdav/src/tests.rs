@@ -481,10 +481,20 @@ fn credentials_are_versioned_before_config_commit_and_uncertain_writes_reload() 
         "unconfirmed old credential must not be deleted"
     );
 }
+fn parse_listing(
+    xml: &str,
+    url: &url::Url,
+    path: &str,
+) -> Result<protocol::WebDavListResult, ErrorCode> {
+    protocol::Propfind::new(url, path)?
+        .push(url, xml.as_bytes(), true)?
+        .ok_or(ErrorCode::BadState)
+}
+
 #[test]
 fn directory_children_use_one_authority_and_one_decoded_path_level() {
     let (plugin, _) = fixture("https://nas.example/dav/");
-    let (url, root) = plugin.servers[0].root_segments().unwrap();
+    let (url, _) = plugin.servers[0].root_segments().unwrap();
     let mut xml = String::from("<d:multistatus xmlns:d='DAV:'>");
     for href in [
         "/dav/movie%201.mp4?opaque",
@@ -512,7 +522,7 @@ fn directory_children_use_one_authority_and_one_decoded_path_level() {
         ));
     }
     xml.push_str("</d:multistatus>");
-    let listing = protocol::parse_propfind_xml(&xml, &url, &root, "/").unwrap();
+    let listing = parse_listing(&xml, &url, "/").unwrap();
     assert_eq!(
         listing
             .entries
@@ -536,16 +546,15 @@ fn directory_children_use_one_authority_and_one_decoded_path_level() {
 fn xml_and_modal_reject_scope_escape_and_dtd() {
     let (plugin, _) = fixture("https://nas.example/dav/");
     let conn = &plugin.servers[0];
-    let (url, root) = conn.root_segments().unwrap();
+    let (url, _) = conn.root_segments().unwrap();
     let xml = "<d:multistatus xmlns:d='DAV:'><d:response><d:href>https://evil.example/dav/steal.mp4</d:href><d:prop/></d:response><d:response><d:href>/dav/a%2fb.mp4</d:href><d:prop/></d:response><d:response><d:href>/other/hidden.mp4</d:href><d:prop/></d:response><d:response><d:href>/dav/ok.mp4</d:href><d:prop/></d:response></d:multistatus>";
-    let listing = protocol::parse_propfind_xml(xml, &url, &root, "/").unwrap();
+    let listing = parse_listing(xml, &url, "/").unwrap();
     assert_eq!(listing.entries.len(), 1);
     assert_eq!(listing.entries[0].path, "/ok.mp4");
     assert!(
-        protocol::parse_propfind_xml(
+        parse_listing(
             "<!DOCTYPE a [<!ENTITY x SYSTEM 'file:///secret'>]><a>&x;</a>",
             &url,
-            &root,
             "/"
         )
         .is_err()
@@ -563,14 +572,14 @@ fn xml_and_modal_reject_scope_escape_and_dtd() {
     assert!(media::is_subtitle(std::path::Path::new("/Movies/ep1.ssa")));
     assert!(media::is_subtitle(std::path::Path::new("/Movies/ep1.SSA")));
     let sub_xml = "<d:multistatus xmlns:d='DAV:'><d:response><d:href>/dav/ep1.mkv</d:href><d:prop/></d:response><d:response><d:href>/dav/ep1.zh.ssa</d:href><d:prop/></d:response></d:multistatus>";
-    let sub_listing = protocol::parse_propfind_xml(sub_xml, &url, &root, "/").unwrap();
+    let sub_listing = parse_listing(sub_xml, &url, "/").unwrap();
     assert_eq!(sub_listing.subtitles.len(), 1);
     assert_eq!(sub_listing.subtitles[0].name, "ep1.zh.ssa");
 
     // Folders emitted by WebDAV browse cache are navigable only (not directly playable via
     // `SourceResolve`, which resolves individual media entries + sibling playlists).
     let folder_xml = "<d:multistatus xmlns:d='DAV:'><d:response><d:href>/dav/Season1/</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response><d:response><d:href>/dav/ep1.mp4</d:href><d:prop/></d:response></d:multistatus>";
-    let folder_listing = protocol::parse_propfind_xml(folder_xml, &url, &root, "/").unwrap();
+    let folder_listing = parse_listing(folder_xml, &url, "/").unwrap();
     let cache =
         browse::Cache::new(conn.clone(), std::rc::Rc::new(folder_listing), Id(1), None).unwrap();
     let page_cmds = cache.first_page(Id(1), None).unwrap();
@@ -585,8 +594,7 @@ fn xml_and_modal_reject_scope_escape_and_dtd() {
     // Subfolder listings emit clickable path breadcrumbs.
     let sub_url = conn.build_url("/Movies/4K", true).unwrap();
     let sub_folder_xml = "<d:multistatus xmlns:d='DAV:'><d:response><d:href>/dav/Movies/4K/film.mkv</d:href><d:prop/></d:response></d:multistatus>";
-    let sub_folder_listing =
-        protocol::parse_propfind_xml(sub_folder_xml, &sub_url, &root, "/Movies/4K").unwrap();
+    let sub_folder_listing = parse_listing(sub_folder_xml, &sub_url, "/Movies/4K").unwrap();
     let sub_cache = browse::Cache::new(
         conn.clone(),
         std::rc::Rc::new(sub_folder_listing),
