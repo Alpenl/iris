@@ -404,6 +404,18 @@ pub(super) fn runtime_bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
         }
     }
 
+    // GPUI resolves shortcuts before KeyDown. Let focused workbench controls
+    // consume their own keys instead of dispatching a second player action.
+    for (context, keys) in [
+        ("WorkbenchRange", &["left", "right", "up", "down"][..]),
+        ("WorkbenchButton", &["enter", "space"][..]),
+        ("WorkbenchNavigation", &["tab", "shift-tab"][..]),
+    ] {
+        bindings.extend(
+            keys.iter()
+                .map(|key| KeyBinding::new(key, gpui::NoAction {}, Some(context))),
+        );
+    }
     bindings
 }
 

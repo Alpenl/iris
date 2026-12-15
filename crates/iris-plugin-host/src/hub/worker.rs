@@ -698,7 +698,7 @@ impl Worker {
         self.dirty = true;
     }
 
-    fn evaluate_standby(&mut self, id: &str) {
+    pub(super) fn evaluate_standby(&mut self, id: &str) {
         let dep = self.compute_dependency(id);
         let telemetry = self.config.runtime.resources.telemetry.clone();
         let standby_ttl = self.standby_ttl;

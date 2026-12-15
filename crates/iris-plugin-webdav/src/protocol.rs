@@ -146,14 +146,53 @@ fn clean_segments(raw_path: &str) -> Vec<&str> {
     stack
 }
 
+fn decoded_segment(part: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let decoded = percent_decode_str(part).decode_utf8().ok()?;
+    (!matches!(decoded.as_ref(), "." | "..") && !decoded.contains(['/', '\\', '\0']))
+        .then_some(decoded)
+}
+
 fn href_segments(path: &str) -> Option<Vec<String>> {
     path.split('/')
         .filter(|part| !part.is_empty())
-        .map(|part| {
-            let decoded = percent_decode_str(part).decode_utf8().ok()?;
-            (!decoded.contains(['/', '\\', '\0'])).then(|| decoded.into_owned())
-        })
+        .map(|part| decoded_segment(part).map(|segment| segment.into_owned()))
         .collect()
+}
+
+/// A DAV response can use an absolute path or a URI reference. Paths carry no
+/// authority. Resolve every other form (including //host) against the request.
+/// Both use the same decoded, exactly-one-child scope check.
+fn listing_child(request: &Url, parent: &[String], href: &str) -> Option<(String, bool)> {
+    if href.contains('\\') || href.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let resolved;
+    let path = if href.starts_with('/') && !href.starts_with("//") {
+        href.split(['?', '#']).next()?
+    } else {
+        resolved = request.join(href).ok()?;
+        let same_authority = resolved.host_str() == request.host_str()
+            && ((resolved.scheme() == request.scheme() && resolved.port() == request.port())
+                || (request.scheme() == "https"
+                    && resolved.scheme() == "http"
+                    && request.port().is_none()
+                    && resolved.port().is_none()));
+        if !same_authority || has_userinfo(&resolved) {
+            return None;
+        }
+        resolved.path()
+    };
+    let mut segments = path.split('/').filter(|s| !s.is_empty());
+    for expected in parent {
+        if !decoded_segment(segments.next()?)?.eq_ignore_ascii_case(expected) {
+            return None;
+        }
+    }
+    let name = decoded_segment(segments.next()?)?;
+    if segments.next().is_some() || name.starts_with('.') {
+        return None;
+    }
+    Some((name.into_owned(), path.ends_with('/')))
 }
 
 pub(super) fn has_userinfo(url: &Url) -> bool {
@@ -357,21 +396,27 @@ pub(super) fn parse_propfind_xml(
             continue;
         };
 
-        let (mut ok_props, mut saw_propstat) = (Vec::new(), false);
-        for ps in resp_node.children().filter(|n| is_tag(*n, "propstat")) {
-            saw_propstat = true;
-            if child_by_tag(ps, "status")
-                .and_then(|s| s.text())
-                .is_none_or(status_is_ok)
-                && let Some(prop) = child_by_tag(ps, "prop")
-            {
-                ok_props.push(prop);
-            }
-        }
-        if !saw_propstat && let Some(prop) = child_by_tag(resp_node, "prop") {
-            ok_props.push(prop);
-        }
-        if saw_propstat && ok_props.is_empty() {
+        let mut statuses = resp_node
+            .children()
+            .filter(|n| is_tag(*n, "propstat"))
+            .peekable();
+        let has_statuses = statuses.peek().is_some();
+        let direct = (!has_statuses)
+            .then(|| child_by_tag(resp_node, "prop"))
+            .flatten();
+        let mut ok_props = direct
+            .into_iter()
+            .chain(statuses.filter_map(|status| {
+                if child_by_tag(status, "status")
+                    .and_then(|s| s.text())
+                    .is_some_and(|s| !status_is_ok(s))
+                {
+                    return None;
+                }
+                child_by_tag(status, "prop")
+            }))
+            .peekable();
+        if has_statuses && ok_props.peek().is_none() {
             continue;
         }
 
@@ -415,38 +460,12 @@ pub(super) fn parse_propfind_xml(
         {
             continue;
         }
-        if href_raw.contains('\\') {
-            continue;
-        }
-        let Ok(href) = request_url.join(href_raw) else {
-            continue;
-        };
-        let same_authority = matches!(href.scheme(), "http" | "https")
-            && href.host_str() == request_url.host_str()
-            && (href.origin() == request_url.origin()
-                || (request_url.scheme() == "https"
-                    && href.scheme() == "http"
-                    && request_url.port().is_none()
-                    && href.port().is_none()));
-        if !same_authority || has_userinfo(&href) {
-            continue;
-        }
-        let Some(mut href_segs) = href_segments(href.path()) else {
+        let Some((child_name, directory_href)) =
+            listing_child(request_url, &queried_full, href_raw)
+        else {
             continue;
         };
-        if href_segs.len() != queried_full.len() + 1 {
-            continue;
-        }
-        let child_name = href_segs.pop().unwrap();
-        if !href_segs
-            .iter()
-            .zip(&queried_full)
-            .all(|(a, b)| a.eq_ignore_ascii_case(b))
-            || child_name.starts_with('.')
-        {
-            continue;
-        }
-        is_collection |= href.path().ends_with('/');
+        is_collection |= directory_href;
         let item_rel = if normalized_dir == "/" {
             format!("/{child_name}")
         } else {
@@ -469,18 +488,18 @@ pub(super) fn parse_propfind_xml(
             continue;
         }
 
-        let known = |s: &str| {
-            library::kind_of(Path::new(s)).is_some() || library::is_subtitle(Path::new(s))
+        let classify = |name: String| {
+            let path = Path::new(&name);
+            let kind = library::kind_of(path);
+            (kind.is_some() || library::is_subtitle(path)).then_some((name, kind))
         };
-        let Some(classify_name) = known(&child_name).then_some(child_name).or_else(|| {
-            display_name
-                .map(|s| s.replace(['/', '\\', '\0', '\r', '\n'], ""))
-                .filter(|dn| !dn.is_empty() && known(dn))
-        }) else {
+        let Some((classify_name, kind)) = classify(child_name)
+            .or_else(|| classify(display_name?.replace(['/', '\\', '\0', '\r', '\n'], "")))
+        else {
             continue;
         };
 
-        if let Some(kind) = library::kind_of(Path::new(&classify_name)) {
+        if let Some(kind) = kind {
             if seen.insert(item_rel.clone()) {
                 entries.push(WebDavEntry {
                     path: item_rel,
@@ -490,7 +509,7 @@ pub(super) fn parse_propfind_xml(
                     modified_secs,
                 });
             }
-        } else if library::is_subtitle(Path::new(&classify_name)) && seen.insert(item_rel.clone()) {
+        } else if seen.insert(item_rel.clone()) {
             subtitles.push(WebDavSubtitle {
                 path: item_rel,
                 name: classify_name,

@@ -583,8 +583,26 @@ impl Worker {
         {
             state.snapshot = Some(snapshot.clone());
         }
-        let latest_snapshot = state.snapshot.clone();
         let current_generation = state.generation;
+        let latest_snapshot = state.snapshot.clone();
+        // Observe idleness BEFORE queueing passive work. If the last callback
+        // finished between two ticks, sampling only after dispatch can see a
+        // busy mailbox forever. Keep the same lease and pending-work checks as
+        // the normal poll, and never evict in front of a foreground request.
+        if !wake_if_dormant
+            && self.plugins.get(plugin).is_some_and(|entry| {
+                entry.init_confirmed_in_process
+                    && entry.standby_since.is_none()
+                    && entry.ui_windows.is_empty()
+                    && entry.attached.contains(&window)
+                    && entry
+                        .control
+                        .as_ref()
+                        .is_some_and(|c| c.status() == Status::Ready)
+            })
+        {
+            self.evaluate_standby(plugin);
+        }
         let telemetry = self.config.runtime.resources.telemetry.clone();
         let Some(entry) = self.plugins.get_mut(plugin) else {
             return Err((ErrorCode::StaleHandle, request));

@@ -482,6 +482,45 @@ fn credentials_are_versioned_before_config_commit_and_uncertain_writes_reload() 
     );
 }
 #[test]
+fn directory_children_use_one_authority_and_one_decoded_path_level() {
+    let (plugin, _) = fixture("https://nas.example/dav/");
+    let (url, root) = plugin.servers[0].root_segments().unwrap();
+    let mut xml = String::from("<d:multistatus xmlns:d='DAV:'>");
+    for href in [
+        "/dav/movie%201.mp4?opaque",
+        "/DAV/a%20b/",
+        "two.mp4",
+        "//nas.example/dav/three.mp4",
+        "https://nas.example/dav/four.mp4",
+        "//other.example/dav/foreign.mp4",
+        "//nas.example:9443/dav/port.mp4",
+        "//user@nas.example/dav/user.mp4",
+        "/dav/sub/nested.mp4",
+        "/dav/bad%5Cname.mp4",
+        "/dav/%2e%2e/escaped.mp4",
+        "/dav/bad%2Fname.mp4",
+        "/dav/bad%00.mp4",
+        "/other/foreign.mp4",
+    ] {
+        xml.push_str(&format!(
+            "<d:response><d:href>{href}</d:href><d:prop/></d:response>"
+        ));
+    }
+    xml.push_str("</d:multistatus>");
+    let listing = protocol::parse_propfind_xml(&xml, &url, &root, "/").unwrap();
+    assert_eq!(
+        listing
+            .entries
+            .iter()
+            .map(|e| e.path.as_str())
+            .collect::<Vec<_>>(),
+        ["/four.mp4", "/movie 1.mp4", "/three.mp4", "/two.mp4"]
+    );
+    assert_eq!(listing.subfolders.len(), 1);
+    assert_eq!(listing.subfolders[0].path, "/a b");
+}
+
+#[test]
 fn xml_and_modal_reject_scope_escape_and_dtd() {
     let (plugin, _) = fixture("https://nas.example/dav/");
     let conn = &plugin.servers[0];

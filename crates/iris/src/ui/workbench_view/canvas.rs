@@ -642,6 +642,7 @@ fn collect_canvas_child(
                         display_secs,
                         duration_secs,
                         aria_label,
+                        t.accent,
                         canvas_size,
                     ));
                 }
@@ -671,6 +672,7 @@ fn collect_canvas_child(
                         display_secs,
                         duration_secs,
                         aria_label,
+                        t.accent,
                         canvas_size,
                     ));
                 }
@@ -825,6 +827,7 @@ fn render_canvas_arc_range_overlay(
     display_secs: f64,
     duration_secs: f64,
     aria_label: String,
+    focus_color: Rgba,
     canvas_size: [f32; 2],
 ) -> AnyElement {
     let [lw, lh] = canvas_size;
@@ -855,6 +858,9 @@ fn render_canvas_arc_range_overlay(
         .w(relative(w_rel))
         .h(relative(h_rel))
         .focusable()
+        .tab_stop(true)
+        .key_context("WorkbenchRange")
+        .focus_visible(|s| s.border_1().border_color(focus_color))
         .role(Role::Slider)
         .aria_label(aria_label)
         .aria_numeric_value(display_secs)
@@ -909,7 +915,6 @@ fn render_canvas_arc_range_overlay(
                         )
                     });
                 if started {
-                    cx.stop_propagation();
                     shell.notify_ui(cx);
                 }
             }),
@@ -953,6 +958,7 @@ fn render_canvas_bar_range_overlay(
     display_secs: f64,
     duration_secs: f64,
     aria_label: String,
+    focus_color: Rgba,
     canvas_size: [f32; 2],
 ) -> AnyElement {
     let [lw, lh] = canvas_size;
@@ -992,6 +998,9 @@ fn render_canvas_bar_range_overlay(
         .h(relative(h_rel))
         .cursor_pointer()
         .focusable()
+        .tab_stop(true)
+        .key_context("WorkbenchRange")
+        .focus_visible(|s| s.border_1().border_color(focus_color))
         .role(Role::Slider)
         .aria_label(aria_label)
         .aria_numeric_value(display_secs)
@@ -1110,7 +1119,6 @@ fn render_canvas_bar_range_overlay(
                     duration_secs: st.duration,
                     preview_ratio: ratio,
                 });
-                cx.stop_propagation();
                 shell.notify_ui(cx);
             }),
         )
@@ -1286,6 +1294,9 @@ fn render_canvas_button(
         .text_color(fg)
         .cursor_pointer()
         .focusable()
+        .tab_stop(true)
+        .key_context("WorkbenchButton")
+        .focus_visible(|s| s.border_1().border_color(t.accent))
         .role(Role::Button)
         .aria_label(aria_label)
         .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
@@ -1316,7 +1327,6 @@ fn render_canvas_button(
                     && wb.workbench_instance_id == wb_id
                 {
                     wb.button.press(meaning);
-                    cx.stop_propagation();
                     shell.notify_ui(cx);
                 }
             }),

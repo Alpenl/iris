@@ -852,8 +852,9 @@ mod tests {
                 InstanceOutcome::SafeModeConflict
             ));
 
-            // Releasing the primary lock before relaunch allows immediate re-claim.
-            super::super::release_primary_instance_lock();
+            // This fixture owns only the Windows mutex. The file-lock test
+            // may be exercising a different profile on another test thread.
+            release_primary_windows_instance();
             let (tx3, _rx3) = mpsc::channel(1);
             let reclaimed = claim_named_with_mode(&mutex_name, &endpoint, session, &[], tx3, true);
             assert!(matches!(reclaimed, InstanceOutcome::Primary(_)));
@@ -961,9 +962,9 @@ mod tests {
             super::InstanceLockOutcome::AlreadyRunning
         ));
 
-        // Simulate `release_primary_instance_lock()` right before `relaunch_normal()`,
-        // while `guard1` is still alive in `main::run`.
-        super::release_primary_instance_lock();
+        // Release only this fixture's lock, while guard1 is still alive.
+        // The concurrent Windows relaunch test owns the named mutex.
+        super::lockfile::release_primary_lockfile();
         let guard2 = match super::lockfile::acquire_primary_at(&lock_path) {
             super::InstanceLockOutcome::Acquired(g) => g,
             other => panic!("expected immediate re-acquire after release, got {other:?}"),

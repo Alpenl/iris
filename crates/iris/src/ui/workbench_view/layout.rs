@@ -545,6 +545,9 @@ fn render_pages(
             .when(enabled, |d| {
                 d.cursor_pointer()
                     .focusable()
+                    .tab_stop(true)
+                    .key_context("WorkbenchButton")
+                    .focus_visible(|s| s.border_1().border_color(t.accent))
                     .hover(|s| s.bg(t.hover))
                     .on_click(move |_, window, cx| {
                         let _ = weak_click.update(cx, |shell, cx| trigger_click(shell, window, cx));
@@ -625,6 +628,9 @@ fn render_pages(
                     .text_color(if active { t.text } else { t.text_muted })
                     .cursor_pointer()
                     .focusable()
+                    .tab_stop(true)
+                    .key_context("WorkbenchButton")
+                    .focus_visible(|s| s.border_1().border_color(t.accent))
                     .role(Role::Tab)
                     .aria_label(label_a11y)
                     .aria_selected(active)
@@ -724,6 +730,9 @@ pub(super) fn render_empty_workbench_fallback(
                         .text_color(t.text)
                         .cursor_pointer()
                         .focusable()
+                        .tab_stop(true)
+                        .key_context("WorkbenchButton")
+                        .focus_visible(|s| s.border_1().border_color(t.accent))
                         .role(Role::Button)
                         .aria_label(loc.pick("打开本地文件", "Open Local File"))
                         .on_click(move |_, window, cx| {
@@ -744,6 +753,9 @@ pub(super) fn render_empty_workbench_fallback(
                         .text_color(t.accent_text)
                         .cursor_pointer()
                         .focusable()
+                        .tab_stop(true)
+                        .key_context("WorkbenchButton")
+                        .focus_visible(|s| s.border_1().border_color(t.accent))
                         .role(Role::Button)
                         .aria_label(loc.pick("退出工作台", "Exit Workbench"))
                         .on_click(move |_, window, cx| {
@@ -1226,6 +1238,9 @@ fn render_visit_footer(
                     .text_color(t.text)
                     .cursor_pointer()
                     .focusable()
+                    .tab_stop(true)
+                    .key_context("WorkbenchButton")
+                    .focus_visible(|s| s.border_1().border_color(t.accent))
                     .role(Role::Button)
                     .aria_label(loc.pick("重试", "Retry"))
                     .on_click(move |_, _, cx| {
@@ -1266,6 +1281,9 @@ fn render_visit_footer(
                 .text_color(t.text)
                 .cursor_pointer()
                 .focusable()
+                .tab_stop(true)
+                .key_context("WorkbenchButton")
+                .focus_visible(|s| s.border_1().border_color(t.accent))
                 .role(Role::Button)
                 .aria_label(label)
                 .on_click(move |_, _, cx| {
@@ -1517,6 +1535,9 @@ fn render_flow_button(
         btn = btn
             .cursor_pointer()
             .focusable()
+            .tab_stop(true)
+            .key_context("WorkbenchButton")
+            .focus_visible(|s| s.border_1().border_color(t.accent))
             .hover(|s| s.opacity(0.9))
             .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
                 let target_ref = target_a11y.as_deref();
@@ -1527,7 +1548,7 @@ fn render_flow_button(
             })
             .on_mouse_down(
                 MouseButton::Left,
-                model_listener(model, move |shell, _: &MouseDownEvent, _, cx| {
+                model_listener(model, move |shell, _: &MouseDownEvent, _, _| {
                     if shell.has_active_modal() {
                         return;
                     }
@@ -1542,7 +1563,6 @@ fn render_flow_button(
                         && wb.workbench_instance_id == wb_id
                     {
                         wb.button.press(meaning);
-                        cx.stop_propagation();
                     }
                 }),
             )

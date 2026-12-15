@@ -1004,10 +1004,22 @@ impl WindowManager {
             .cloned()?;
         target
             .handle
-            .update(cx, |_, window, cx| {
-                let normal = !window.is_fullscreen() && !window.is_maximized();
+            .update(cx, |iris, window, cx| {
+                let mut bounds = window.bounds();
+                let mut normal = !window.is_fullscreen() && !window.is_maximized();
+                // Cascade from the same normal size that exiting the workbench
+                // restores. Its temporary frame belongs only to the source window.
+                if normal
+                    && let Some(wb) = iris.shell_entity().read(cx).app.active_custom_workbench()
+                {
+                    if let Some((width, height)) = wb.pre_enter_normal_size {
+                        bounds.size = size(px(width as f32), px(height as f32));
+                    } else {
+                        normal = false;
+                    }
+                }
                 let display_id = window.display(cx).map(|d| d.id());
-                (window.bounds(), normal, display_id)
+                (bounds, normal, display_id)
             })
             .ok()
     }

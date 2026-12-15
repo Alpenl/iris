@@ -154,7 +154,23 @@ impl WindowShell {
             return;
         }
         let mods = &event.keystroke.modifiers;
-        if mods.control || mods.alt || mods.platform || mods.shift || mods.function {
+        if mods.control || mods.alt || mods.platform || mods.function {
+            return;
+        }
+        if event.keystroke.key == "tab"
+            && self.app.active_custom_workbench().is_some()
+            && !self.has_blocking_overlay()
+            && !self.text_inputs.is_any_focused(window)
+        {
+            if mods.shift {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if mods.shift {
             return;
         }
         if event.keystroke.key == "enter" {
@@ -1440,12 +1456,19 @@ impl Render for IrisWindow {
         let recording = m.overlays.is_recording(recorder_focused);
         let probes_reset = m.chrome.probes.clone();
 
-        let root_ctx = build_root_key_context(
+        let mut root_ctx = build_root_key_context(
             recording,
             m.has_blocking_overlay(),
             m.text_inputs.is_any_focused(window),
         );
 
+        if m.app.active_custom_workbench().is_some()
+            && !m.has_blocking_overlay()
+            && !recording
+            && !m.text_inputs.is_any_focused(window)
+        {
+            root_ctx.add("WorkbenchNavigation");
+        }
         let show_overlay_tb = m.show_overlay_titlebar();
         let show_app_menu = m.app_menu_visible();
         let show_drop_overlay = has_active_drag && !m.has_active_modal();
@@ -1495,7 +1518,11 @@ impl Render for IrisWindow {
                     if this.text_inputs.active_form_key.take().is_some() {
                         this.notify_ui(cx);
                     }
-                    this.focus.focus(window, cx);
+                    // A GPUI focusable child prevents the default after taking focus.
+                    // Re-focusing the surface would discard slider and button navigation.
+                    if this.app.active_custom_workbench().is_none() || !window.default_prevented() {
+                        this.focus.focus(window, cx);
+                    }
                 },
             ))
             .size_full()

@@ -879,6 +879,8 @@ def check_workbench_dial(session, package):
     """Exercise the installed declarative arc through GPUI, with a paused real mpv session."""
     plugin = "example.amber-dial"
     session.install_dev_plugin(package.resolve(), expected_plugin_id=plugin)
+    primary = interaction(session)["window_id"]
+    normal = session.resize(960, 640)["window"]
 
     def dial():
         return tuple(map(float, reply(session, "workbench-dial").split()))
@@ -886,9 +888,12 @@ def check_workbench_dial(session, package):
     def position():
         return float(session.get_prop("time-pos"))
 
+    def normal_size(w):
+        return all(abs(w[k] - normal[k]) <= 2 for k in ("w", "h"))
+
     def mouse(command, ratio, radius=1):
         angle = math.radians(start + sweep * ratio)
-        x, y = cx + radius*r*math.cos(angle), cy + radius*r*math.sin(angle)
+        x, y = cx + radius * r * math.cos(angle), cy + radius * r * math.sin(angle)
         check(reply(session, f"{command} {x:.3f} {y:.3f}") != "failed", f"{command} failed")
 
     reply(session, f"workbench open {plugin}")
@@ -899,6 +904,15 @@ def check_workbench_dial(session, package):
     wait(lambda: session.query_ui_json()["window"], lambda w: abs(w["w"]-680) <= 2,
          "workbench width")
     seeks, _, cx, cy, r, start, sweep = wait(dial, lambda d: d[4] > 0, "visible dial")
+    # A normal secondary window must not inherit the temporary workbench size.
+    check(reply(session, "new-window") == "ok", "new window failed")
+    wait(lambda: interaction(session), lambda r: r["window_id"] != primary, "second primary")
+    wait(lambda: session.query_ui_json()["window"], normal_size, "independent secondary size")
+    check(reply(session, "workbench") == "- false 2", "workbench leaked to new window")
+    key(session, f"{MOD}-w")
+    wait(lambda: json.loads(reply(session, "windows")),
+         lambda ws: len(ws) == 1 and ws[0]["id"] == primary, "primary survives")
+    focus_window(session, primary)
     before = position()
     mouse("click", 0.5, 0.60)
     check(dial()[:2] == (seeks, -1), "miss outside ring started a seek")
@@ -906,11 +920,21 @@ def check_workbench_dial(session, package):
     wait(dial, lambda d: abs(d[1] - 0.20) < 0.01, "arc press")
     mouse("drag-move", 0.50)
     wait(dial, lambda d: abs(d[1] - 0.50) < 0.01, "arc preview")
-    check(dial()[0] == seeks and abs(position()-before) < 0.3, "preview changed playback")
+    check(dial()[0] == seeks and abs(position() - before) < 0.3, "preview changed playback")
     # A release can differ from the last pointer move. The release position wins.
     mouse("drag-end", 0.75)
-    wait(dial, lambda d: d[:2] == (seeks+1, -1), "one commit")
-    landed = wait(position, lambda p: abs(p - DURATION*0.75) < 0.4, "actual mpv landing")
+    wait(dial, lambda d: d[:2] == (seeks + 1, -1), "one commit")
+    landed = wait(position, lambda p: abs(p - DURATION * 0.75) < 0.4, "actual mpv landing")
+    # A focused slider must consume the arrow exactly once. Moving focus
+    # away and back must not turn this into a global playback shortcut.
+    key(session, "right")
+    wait(position, lambda p: abs(p - (landed + 5)) < 0.4, "one keyboard step")
+    check(dial()[0] == seeks + 2, "right arrow did not dispatch exactly once")
+    key(session, "tab")
+    key(session, "shift-tab")
+    key(session, "left")
+    wait(position, lambda p: abs(p - landed) < 0.4, "slider focus restored")
+    check(dial()[0] == seeks + 3, "left arrow did not dispatch exactly once")
     for cancel in ("escape", "resize", "exit"):
         _, _, cx, cy, r, start, sweep = dial()
         mouse("drag-start", 0.5)
@@ -925,10 +949,12 @@ def check_workbench_dial(session, package):
             reply(session, "workbench exit")
         wait(dial, lambda d: d[1] < 0, cancel)
         mouse("drag-end", 0.4)
-        check(dial()[:2] == (seeks+1, -1), f"late release after {cancel} committed")
-        check(abs(position()-landed) < 0.4 and session.get_prop("pause") == "yes",
+        check(dial()[:2] == (seeks + 3, -1), f"late release after {cancel} committed")
+        check(abs(position() - landed) < 0.4 and session.get_prop("pause") == "yes",
               f"playback changed after {cancel}")
-    return {"dispatches": int(dial()[0]-seeks), "time_pos": landed, "duration": DURATION,
+    wait(lambda: session.query_ui_json()["window"], normal_size, "restored normal size")
+    return {"normal_window": normal, "pointer_seeks": 1, "keyboard_steps": 2,
+            "dispatches": int(dial()[0] - seeks), "time_pos": landed, "duration": DURATION,
             "cancelled": ["escape", "resize", "exit"]}
 
 
