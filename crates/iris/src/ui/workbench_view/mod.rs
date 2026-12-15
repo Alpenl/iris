@@ -47,7 +47,7 @@ use super::actions::OpenFile;
 use super::state::PopoverKind;
 use super::window_manager::WindowManager;
 use super::{IrisWindow, WindowShell};
-use crate::theme::{ThemeTokens, parse_hex_rgba};
+use crate::theme::ThemeTokens;
 
 /// Default amber progress accent (`#F3B85F`) when a `Range` node omits explicit `fill`.
 pub(super) const DEFAULT_RANGE_FILL: u32 = 0xF3B85FFF;
@@ -85,8 +85,53 @@ impl SubtitleTransferPromptState {
         self.routes.get(self.selected?)
     }
 
-    pub(in crate::ui) fn involves(&self, plugin: &str) -> bool {
-        self.routes.iter().any(|route| route.plugin_id == plugin)
+    pub(in crate::ui) fn involves_any(&self, mut pred: impl FnMut(&str) -> bool) -> bool {
+        self.routes.iter().any(|route| pred(&route.plugin_id))
+    }
+
+    pub(in crate::ui) fn all_routes_match(
+        &self,
+        mut pred: impl FnMut(&str, &str, [u8; 32]) -> bool,
+    ) -> bool {
+        !self.routes.is_empty()
+            && self
+                .routes
+                .iter()
+                .all(|route| pred(&route.plugin_id, &route.installation_id, route.digest))
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn test_for_plugin(plugin_id: &str) -> Self {
+        Self {
+            track: iris_core::player::Track {
+                id: 1,
+                kind: iris_core::player::TrackKind::Sub,
+                title: String::new(),
+                lang: "en".into(),
+                codec: "srt".into(),
+                selected: true,
+                external: true,
+                external_path: None,
+                is_text_codec: true,
+            },
+            track_label: String::new(),
+            track_revision: 1,
+            generation: Default::default(),
+            source_lang: Some("en".into()),
+            workbench_instance_id: Some(Id(1)),
+            target_lang: Some("zh-Hans"),
+            selected: Some(0),
+            routes: vec![TranslationRoute {
+                plugin_id: plugin_id.to_owned(),
+                name: "Translate".into(),
+                installation_id: format!("install-{plugin_id}"),
+                digest: [7; 32],
+                max_bytes: 1024,
+                mode: SubtitleTransferMode::LocalOnly,
+                destination: None,
+                disclosure: None,
+            }],
+        }
     }
 
     fn can_submit(&self) -> bool {
@@ -210,31 +255,40 @@ pub(super) struct WorkbenchRenderCtx {
     pub(super) active_locale: String,
     pub(super) system_locale: Option<String>,
     pub(super) tokens: ThemeTokens,
+    pub(super) in_slot: bool,
 }
 
-/// Resolves a declarative [`Color`] against host [`ThemeTokens`] or `#RRGGBB[AA]`.
-pub(super) fn resolve_view_color(color: Option<&Color>, fallback: Rgba, t: ThemeTokens) -> Rgba {
-    match color {
-        Some(Color::White) => t.text,
-        Some(Color::Muted) => t.text_muted,
-        Some(Color::Dim) => t.text_dim,
-        Some(Color::Dark) => t.window_bg,
-        Some(Color::Accent) => t.accent,
-        Some(Color::Hex(hex)) => parse_hex_rgba(hex).unwrap_or(fallback),
-        None => fallback,
+impl WorkbenchRenderCtx {
+    /// Derives a child context for rendering a component slot view.
+    /// Returns `None` if already inside a component slot, enforcing non-reentrant slot expansion.
+    pub(super) fn enter_slot(
+        &self,
+        plugin_id: String,
+        digest_hex: String,
+        bundle: Arc<ValidatedWorkbenchBundle>,
+    ) -> Option<Self> {
+        if self.in_slot {
+            return None;
+        }
+        Some(Self {
+            plugin_id,
+            digest_hex,
+            workbench_instance_id: self.workbench_instance_id,
+            bundle,
+            active_locale: self.active_locale.clone(),
+            system_locale: self.system_locale.clone(),
+            tokens: self.tokens,
+            in_slot: true,
+        })
     }
 }
 
+/// Resolves a declarative [`Color`] against host [`ThemeTokens`] or `#RRGGBB[AA]`.
+pub(super) use super::plugin_ui::overlay::resolve_plugin_color as resolve_view_color;
+
 /// Resolves a declarative [`Color`] scaled by `opacity` (`0.0..=1.0`).
 pub(super) fn resolve_decor_color(color: &Color, opacity: f32, t: ThemeTokens) -> Rgba {
-    let mut c = resolve_view_color(Some(color), t.accent, t);
-    let op = if opacity.is_finite() {
-        opacity.clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
-    c.a = (c.a * op).clamp(0.0, 1.0);
-    c
+    super::plugin_ui::overlay::resolve_plugin_color_alpha(color, opacity, 1.0, t)
 }
 
 /// Builds host-side reactive text bindings (strictly host-rendered; zero plaintext crosses into Wasm).
@@ -579,6 +633,7 @@ pub(in crate::ui) fn render_custom_workbench(
             active_locale: wb.active_locale.clone(),
             system_locale: crate::platform::system_locale_tag(),
             tokens: t,
+            in_slot: false,
         };
         (
             rctx,

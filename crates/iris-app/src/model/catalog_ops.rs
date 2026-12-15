@@ -208,19 +208,6 @@ impl<S: SessionPort> AppModel<S> {
         crate::sidebar_pages::PlaylistView::new(&self.catalog, &self.plugins, cur.as_ref())
     }
 
-    /// Data of the 播放列表 sidebar page for the media now playing or loading.
-    ///
-    /// TEMPORARY (Wave 2A): Wave 2B switches `crates/iris` to [`Self::playlist_view`] and removes this.
-    pub fn playlist_page(&self) -> crate::sidebar_pages::PlaylistPage {
-        let cur = self
-            .playback
-            .pending_path()
-            .map(Path::to_path_buf)
-            .map(MediaUri::Local)
-            .or_else(|| self.playback.session().current_media_uri());
-        crate::sidebar_pages::PlaylistPage::build(&self.catalog, &self.plugins, cur.as_ref())
-    }
-
     /// Continue-watching / recent items visible on the Browse home and empty-state surfaces.
     /// Returns an empty list whenever `settings.privacy_mode` is enabled.
     pub fn browse_home_recent_items(

@@ -21,6 +21,9 @@ use iris_api::{
 use iris_app::{ButtonReleaseOutcome, format_workbench_numeric_binding};
 
 use super::super::WindowShell;
+use super::super::plugin_ui::overlay::{
+    paint_circle_path, paint_polyline_path, paint_segment_path,
+};
 use super::super::views::model_listener;
 use super::{
     DEFAULT_RANGE_FILL, DEFAULT_RANGE_TRACK, LinearRangeDragState, WorkbenchRenderCtx,
@@ -182,14 +185,15 @@ pub(super) fn render_canvas(
     let mut overlay_elements: Vec<AnyElement> = Vec::new();
     let mut arc_ranges = Vec::new();
 
-    for (idx, child) in children.iter().enumerate() {
+    let mut next_child_id = 0usize;
+    for child in children {
         collect_canvas_child(
             model,
             shell,
             rctx,
             &shared_transform,
             child,
-            idx,
+            &mut next_child_id,
             logical_size,
             display_secs,
             display_ratio,
@@ -287,12 +291,13 @@ pub(super) fn render_canvas(
                         width,
                         color,
                     } => {
-                        paint_line(
+                        paint_segment_path(
                             window,
                             tx.to_screen([*x1, *y1]),
                             tx.to_screen([*x2, *y2]),
                             (*width * tx.scale).max(0.75),
                             *color,
+                            LineCap::Butt,
                         );
                     }
                     CanvasPaintOp::Arc {
@@ -321,7 +326,7 @@ pub(super) fn render_canvas(
                         fill,
                         stroke,
                     } => {
-                        paint_circle(
+                        paint_circle_path(
                             window,
                             tx.to_screen(*center),
                             *radius * tx.scale,
@@ -337,11 +342,11 @@ pub(super) fn render_canvas(
                     } => {
                         let screen_pts: Vec<Point<Pixels>> =
                             points.iter().map(|p| tx.to_screen(*p)).collect();
-                        paint_polyline(
+                        paint_polyline_path(
                             window,
                             &screen_pts,
-                            (*width * tx.scale).max(0.75),
-                            *color,
+                            None,
+                            Some((*color, (*width * tx.scale).max(0.75), LineCap::Round)),
                             *closed,
                         );
                     }
@@ -363,11 +368,11 @@ pub(super) fn render_canvas(
                         } else {
                             LineCap::Butt
                         };
-                        paint_segment_with_cap(window, p0, p1, stroke_h, *track, cap);
+                        paint_segment_path(window, p0, p1, stroke_h, *track, cap);
                         if *ratio > 0.001 {
                             let fill_end =
                                 tx.to_screen([origin[0] + *width * (*ratio as f32), mid_y]);
-                            paint_segment_with_cap(window, p0, fill_end, stroke_h, *fill, cap);
+                            paint_segment_path(window, p0, fill_end, stroke_h, *fill, cap);
                         }
                     }
                 }
@@ -449,6 +454,12 @@ pub(super) fn render_canvas(
         .into_any_element()
 }
 
+fn alloc_canvas_child_id(next_child_id: &mut usize) -> usize {
+    let id = *next_child_id;
+    *next_child_id = id.saturating_add(1);
+    id
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_canvas_child(
     model: &Entity<WindowShell>,
@@ -456,7 +467,7 @@ fn collect_canvas_child(
     rctx: &WorkbenchRenderCtx,
     shared_transform: &Rc<Cell<Option<CanvasTransform>>>,
     node: &ViewNode,
-    idx: usize,
+    next_child_id: &mut usize,
     canvas_size: [f32; 2],
     display_secs: f64,
     display_ratio: f64,
@@ -468,6 +479,7 @@ fn collect_canvas_child(
     overlay_elements: &mut Vec<AnyElement>,
     arc_ranges: &mut Vec<(String, ArcSpec)>,
 ) {
+    let idx = alloc_canvas_child_id(next_child_id);
     let t = rctx.tokens;
     let [lw, lh] = canvas_size;
 
@@ -526,14 +538,14 @@ fn collect_canvas_child(
                     push_decor_node_paint_op(decor, t, paint_ops);
                 }
             } else {
-                for (fb_idx, fb) in fallback.iter().enumerate() {
+                for fb in fallback {
                     collect_canvas_child(
                         model,
                         shell,
                         rctx,
                         shared_transform,
                         fb,
-                        idx * 100 + fb_idx,
+                        next_child_id,
                         canvas_size,
                         display_secs,
                         display_ratio,
@@ -1414,40 +1426,12 @@ pub(super) fn render_flow_line(
         move |bounds, _, window, _| {
             let p1 = point(bounds.origin.x + px(x1), bounds.origin.y + px(y1));
             let p2 = point(bounds.origin.x + px(x2), bounds.origin.y + px(y2));
-            paint_line(window, p1, p2, width.max(1.0), c);
+            paint_segment_path(window, p1, p2, width.max(1.0), c, LineCap::Butt);
         },
     )
     .w(px(max_x))
     .h(px(max_y))
     .into_any_element()
-}
-
-fn paint_line(window: &mut Window, p1: Point<Pixels>, p2: Point<Pixels>, width: f32, color: Rgba) {
-    paint_segment_with_cap(window, p1, p2, width, color, LineCap::Butt);
-}
-
-fn paint_segment_with_cap(
-    window: &mut Window,
-    p1: Point<Pixels>,
-    p2: Point<Pixels>,
-    width: f32,
-    color: Rgba,
-    cap: LineCap,
-) {
-    if (p2.x - p1.x).abs() < px(0.05) && (p2.y - p1.y).abs() < px(0.05) {
-        return;
-    }
-    let mut builder = PathBuilder::fill().with_style(PathStyle::Stroke(StrokeOptions {
-        line_width: width.max(0.5),
-        line_cap: cap,
-        line_join: LineJoin::Round,
-        miter_limit: 4.0,
-    }));
-    builder.move_to(p1);
-    builder.line_to(p2);
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, color);
-    }
 }
 
 /// Paints a smooth circular arc using `PathBuilder::arc_to` split into `<= 120°` segments
@@ -1500,75 +1484,59 @@ fn paint_arc(
     }
 }
 
-fn paint_circle(
-    window: &mut Window,
-    center: Point<Pixels>,
-    radius: f32,
-    fill: Option<Rgba>,
-    stroke: Option<(Rgba, f32)>,
-) {
-    if !radius.is_finite() || radius <= 0.5 {
-        return;
-    }
-    let build_circle = |mut builder: PathBuilder| -> Option<gpui::Path> {
-        let radii = point(px(radius), px(radius));
-        builder.move_to(point(center.x + px(radius), center.y));
-        for deg in [120.0_f32, 240.0, 360.0] {
-            let rad = deg.to_radians();
-            builder.arc_to(
-                radii,
-                px(0.0),
-                false,
-                true,
-                point(
-                    center.x + px(radius * rad.cos()),
-                    center.y + px(radius * rad.sin()),
-                ),
-            );
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect_fallback_child_ids(nodes: &[ViewNode], next_id: &mut usize, out: &mut Vec<usize>) {
+        for node in nodes {
+            let idx = alloc_canvas_child_id(next_id);
+            match node {
+                ViewNode::Region { fallback, .. } => {
+                    collect_fallback_child_ids(fallback, next_id, out);
+                }
+                ViewNode::Text { .. } => out.push(idx),
+                _ => {}
+            }
         }
-        builder.close();
-        builder.build().ok()
-    };
+    }
 
-    if let Some(fill_color) = fill
-        && let Some(path) = build_circle(PathBuilder::fill())
-    {
-        window.paint_path(path, fill_color);
-    }
-    if let Some((stroke_color, width)) = stroke
-        && let Some(path) = build_circle(PathBuilder::stroke(px(width.max(0.5))))
-    {
-        window.paint_path(path, stroke_color);
-    }
-}
-
-fn paint_polyline(
-    window: &mut Window,
-    points: &[Point<Pixels>],
-    width: f32,
-    color: Rgba,
-    closed: bool,
-) {
-    let Some((first, rest)) = points.split_first() else {
-        return;
-    };
-    if rest.is_empty() {
-        return;
-    }
-    let mut builder = PathBuilder::fill().with_style(PathStyle::Stroke(StrokeOptions {
-        line_width: width.max(0.5),
-        line_cap: LineCap::Round,
-        line_join: LineJoin::Round,
-        miter_limit: 4.0,
-    }));
-    builder.move_to(*first);
-    for pt in rest {
-        builder.line_to(*pt);
-    }
-    if closed {
-        builder.close();
-    }
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, color);
+    #[test]
+    fn deeply_nested_region_fallbacks_assign_monotonic_ids_without_overflow() {
+        // Depth 16 would overflow `idx * 100 + fb_idx` (`100^10 > u64::MAX`) starting from child #1.
+        let mut nested = ViewNode::Text {
+            id: Some("leaf".into()),
+            bind: None,
+            value: Some("ok".into()),
+            message_key: None,
+            format: None,
+            center: None,
+            foreground: None,
+            font_size: None,
+        };
+        for depth in 0..16 {
+            nested = ViewNode::Region {
+                id: format!("r{depth}"),
+                fallback: vec![nested],
+            };
+        }
+        let children = vec![
+            ViewNode::Text {
+                id: Some("first".into()),
+                bind: None,
+                value: Some("0".into()),
+                message_key: None,
+                format: None,
+                center: None,
+                foreground: None,
+                font_size: None,
+            },
+            nested,
+        ];
+        let mut next_id = 0usize;
+        let mut leaf_ids = Vec::new();
+        collect_fallback_child_ids(&children, &mut next_id, &mut leaf_ids);
+        assert_eq!(leaf_ids, vec![0, 17]);
+        assert_eq!(next_id, 18);
     }
 }

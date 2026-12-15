@@ -4,6 +4,7 @@ use iris_api::v2::Capability;
 pub(in crate::ui) use iris_app::{aspect_label, track_label};
 use iris_core::catalog::SidebarMode;
 use iris_core::locale::UiLocale;
+
 use iris_core::player::AudioDevice;
 
 pub(in crate::ui) const fn sidebar_mode_label(locale: UiLocale, mode: SidebarMode) -> &'static str {
@@ -13,16 +14,10 @@ pub(in crate::ui) const fn sidebar_mode_label(locale: UiLocale, mode: SidebarMod
     }
 }
 
-pub(crate) const fn open_stream_label(locale: UiLocale) -> &'static str {
-    locale.pick("打开网络流…", "Open Network Stream…")
-}
-
-pub(in crate::ui) const fn open_stream_dialog_title(locale: UiLocale) -> &'static str {
-    locale.pick("打开网络流", "Open Network Stream")
-}
-
-pub(crate) const fn media_info_label(locale: UiLocale) -> &'static str {
-    locale.pick("媒体详情", "Media Info")
+l10n! {
+    pub(crate) open_stream_label => ("打开网络流…", "Open Network Stream…");
+    pub(in crate::ui) open_stream_dialog_title => ("打开网络流", "Open Network Stream");
+    pub(crate) media_info_label => ("媒体详情", "Media Info");
 }
 
 pub(in crate::ui) const fn frame_toggle_label(locale: UiLocale, frameless: bool) -> &'static str {
@@ -33,9 +28,7 @@ pub(in crate::ui) const fn frame_toggle_label(locale: UiLocale, frameless: bool)
     }
 }
 
-pub(crate) const fn reset_appearance_label(locale: UiLocale) -> &'static str {
-    locale.pick("恢复默认外观", "Reset Default Appearance")
-}
+l10n!(pub(crate) reset_appearance_label => ("恢复默认外观", "Reset Default Appearance"););
 
 pub(in crate::ui) fn audio_device_label(
     locale: UiLocale,

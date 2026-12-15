@@ -5,9 +5,7 @@ use iris_core::settings::AutoUpdateMode;
 
 // ── Software Version & Auto-Update section ────────────────────────────────────
 
-pub(in crate::ui) const fn update_section_label(loc: UiLocale) -> &'static str {
-    loc.pick("软件版本与自动更新", "Software Version & Auto-Update")
-}
+l10n!(pub(in crate::ui) update_section_label => ("软件版本与自动更新", "Software Version & Auto-Update"););
 
 pub(in crate::ui) fn client_version_title(loc: UiLocale, ver: &str) -> String {
     match loc {
@@ -33,19 +31,12 @@ pub(in crate::ui) const fn update_idle_desc(loc: UiLocale, mode: AutoUpdateMode)
     }
 }
 
-pub(in crate::ui) const fn update_check_btn(loc: UiLocale) -> &'static str {
-    loc.pick("检查更新", "Check Updates")
-}
-
-pub(in crate::ui) const fn update_checking_desc(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "正在连接更新源检查最新稳定版本…",
-        "Contacting release feed for the latest stable version…",
-    )
-}
-
-pub(in crate::ui) const fn update_checking_btn(loc: UiLocale) -> &'static str {
-    loc.pick("检查中…", "Checking…")
+l10n! {
+    pub(in crate::ui), {
+        update_check_btn => ("检查更新", "Check Updates");
+        update_checking_desc => ("正在连接更新源检查最新稳定版本…", "Contacting release feed for the latest stable version…");
+        update_checking_btn => ("检查中…", "Checking…");
+    }
 }
 
 pub(in crate::ui) fn update_up_to_date_desc(loc: UiLocale, ver: &str) -> String {
@@ -55,9 +46,7 @@ pub(in crate::ui) fn update_up_to_date_desc(loc: UiLocale, ver: &str) -> String 
     }
 }
 
-pub(in crate::ui) const fn update_recheck_btn(loc: UiLocale) -> &'static str {
-    loc.pick("重新检查", "Check Again")
-}
+l10n!(pub(in crate::ui) update_recheck_btn => ("重新检查", "Check Again"););
 
 pub(in crate::ui) fn update_available_download_desc(
     loc: UiLocale,
@@ -95,9 +84,7 @@ pub(in crate::ui) fn update_available_download_desc(
     }
 }
 
-pub(in crate::ui) const fn update_download_btn(loc: UiLocale) -> &'static str {
-    loc.pick("下载并准备更新", "Download Update")
-}
+l10n!(pub(in crate::ui) update_download_btn => ("下载并准备更新", "Download Update"););
 
 pub(in crate::ui) fn update_available_fallback_desc(
     loc: UiLocale,
@@ -116,9 +103,7 @@ pub(in crate::ui) fn update_available_fallback_desc(
     }
 }
 
-pub(in crate::ui) const fn update_open_release_btn(loc: UiLocale) -> &'static str {
-    loc.pick("前往发布页", "Open Release Page")
-}
+l10n!(pub(in crate::ui) update_open_release_btn => ("前往发布页", "Open Release Page"););
 
 pub(in crate::ui) fn update_downloading_desc(
     loc: UiLocale,
@@ -163,9 +148,7 @@ pub(in crate::ui) fn update_downloading_desc(
     }
 }
 
-pub(in crate::ui) const fn update_downloading_btn(loc: UiLocale) -> &'static str {
-    loc.pick("下载中…", "Downloading…")
-}
+l10n!(pub(in crate::ui) update_downloading_btn => ("下载中…", "Downloading…"););
 
 pub(in crate::ui) fn update_ready_restart_desc(
     loc: UiLocale,
@@ -192,9 +175,7 @@ pub(in crate::ui) fn update_ready_restart_desc(
     }
 }
 
-pub(in crate::ui) const fn update_restart_btn(loc: UiLocale) -> &'static str {
-    loc.pick("立即重启更新", "Restart to Update")
-}
+l10n!(pub(in crate::ui) update_restart_btn => ("立即重启更新", "Restart to Update"););
 
 pub(in crate::ui) fn update_ready_fallback_desc(
     loc: UiLocale,
@@ -221,9 +202,7 @@ pub(in crate::ui) const fn update_retry_btn(loc: UiLocale, has_retry: bool) -> &
     }
 }
 
-pub(in crate::ui) const fn auto_update_policy_title(loc: UiLocale) -> &'static str {
-    loc.pick("自动检查与更新策略", "Auto-Update Policy")
-}
+l10n!(pub(in crate::ui) auto_update_policy_title => ("自动检查与更新策略", "Auto-Update Policy"););
 
 pub(in crate::ui) const fn auto_update_policy_hint(loc: UiLocale, is_macos: bool) -> &'static str {
     if is_macos {
@@ -257,16 +236,12 @@ pub(in crate::ui) const fn auto_update_options(
 
 // ── File Associations section ─────────────────────────────────────────────────
 
-pub(in crate::ui) const fn file_assoc_section_title(loc: UiLocale) -> &'static str {
-    loc.pick("文件关联与默认播放器", "File Associations & Default Player")
-}
-
-pub(in crate::ui) const fn file_assoc_win_row_title(loc: UiLocale) -> &'static str {
-    loc.pick("系统文件关联", "System File Associations")
-}
-
-pub(in crate::ui) const fn file_assoc_registered_badge(loc: UiLocale) -> &'static str {
-    loc.pick("已注册", "Registered")
+l10n! {
+    pub(in crate::ui), {
+        file_assoc_section_title => ("文件关联与默认播放器", "File Associations & Default Player");
+        file_assoc_win_row_title => ("系统文件关联", "System File Associations");
+        file_assoc_registered_badge => ("已注册", "Registered");
+    }
 }
 
 pub(in crate::ui) fn file_assoc_registered_desc(loc: UiLocale, ext_count: usize) -> String {
@@ -280,19 +255,12 @@ pub(in crate::ui) fn file_assoc_registered_desc(loc: UiLocale, ext_count: usize)
     }
 }
 
-pub(in crate::ui) const fn file_assoc_other_path_badge(loc: UiLocale) -> &'static str {
-    loc.pick("指向其他位置", "Other Location")
-}
-
-pub(in crate::ui) const fn file_assoc_other_path_desc(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "当前系统文件关联指向其他目录的 Iris 程序，点击下方按钮可更新为当前程序并打开默认应用设置",
-        "Current file associations point to another Iris executable. Click below to update to this build and open Default Apps.",
-    )
-}
-
-pub(in crate::ui) const fn file_assoc_unregistered_badge(loc: UiLocale) -> &'static str {
-    loc.pick("未注册", "Not Registered")
+l10n! {
+    pub(in crate::ui), {
+        file_assoc_other_path_badge => ("指向其他位置", "Other Location");
+        file_assoc_other_path_desc => ("当前系统文件关联指向其他目录的 Iris 程序，点击下方按钮可更新为当前程序并打开默认应用设置", "Current file associations point to another Iris executable. Click below to update to this build and open Default Apps.");
+        file_assoc_unregistered_badge => ("未注册", "Not Registered");
+    }
 }
 
 pub(in crate::ui) fn file_assoc_unregistered_desc(loc: UiLocale, ext_count: usize) -> String {
@@ -306,22 +274,12 @@ pub(in crate::ui) fn file_assoc_unregistered_desc(loc: UiLocale, ext_count: usiz
     }
 }
 
-pub(in crate::ui) const fn file_assoc_register_open_btn(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "注册文件关联并打开默认应用设置",
-        "Register & Open Default Apps",
-    )
-}
-
-pub(in crate::ui) const fn file_assoc_unregister_btn(loc: UiLocale) -> &'static str {
-    loc.pick("移除文件关联", "Remove Associations")
-}
-
-pub(in crate::ui) const fn file_assoc_register_ok_toast(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "已注册文件关联，请在系统默认应用中将 Iris 设为默认播放器",
-        "Registered file associations. Choose Iris in Default Apps.",
-    )
+l10n! {
+    pub(in crate::ui), {
+        file_assoc_register_open_btn => ("注册文件关联并打开默认应用设置", "Register & Open Default Apps");
+        file_assoc_unregister_btn => ("移除文件关联", "Remove Associations");
+        file_assoc_register_ok_toast => ("已注册文件关联，请在系统默认应用中将 Iris 设为默认播放器", "Registered file associations. Choose Iris in Default Apps.");
+    }
 }
 
 pub(in crate::ui) fn file_assoc_open_default_err_toast(
@@ -344,9 +302,7 @@ pub(in crate::ui) fn file_assoc_register_err_toast(
     }
 }
 
-pub(in crate::ui) const fn file_assoc_unregister_ok_toast(loc: UiLocale) -> &'static str {
-    loc.pick("已移除文件关联", "Removed file associations")
-}
+l10n!(pub(in crate::ui) file_assoc_unregister_ok_toast => ("已移除文件关联", "Removed file associations"););
 
 pub(in crate::ui) fn file_assoc_unregister_err_toast(
     loc: UiLocale,
@@ -358,12 +314,11 @@ pub(in crate::ui) fn file_assoc_unregister_err_toast(
     }
 }
 
-pub(in crate::ui) const fn file_assoc_macos_row_title(loc: UiLocale) -> &'static str {
-    loc.pick("系统默认打开方式", "System Default Handler")
-}
-
-pub(in crate::ui) const fn file_assoc_macos_badge(loc: UiLocale) -> &'static str {
-    loc.pick("系统管理", "System Managed")
+l10n! {
+    pub(in crate::ui), {
+        file_assoc_macos_row_title => ("系统默认打开方式", "System Default Handler");
+        file_assoc_macos_badge => ("系统管理", "System Managed");
+    }
 }
 
 pub(in crate::ui) fn file_assoc_macos_desc(loc: UiLocale, ext_count: usize) -> String {
@@ -377,84 +332,23 @@ pub(in crate::ui) fn file_assoc_macos_desc(loc: UiLocale, ext_count: usize) -> S
     }
 }
 
-pub(in crate::ui) const fn file_assoc_macos_guidance(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "访达 → 文件右键显示简介 → 打开方式选择 Iris → 全部更改",
-        "Finder → Right-click file → Get Info → Open with: Iris → Change All",
-    )
-}
+l10n! {
+    pub(in crate::ui), {
+        file_assoc_macos_guidance => ("访达 → 文件右键显示简介 → 打开方式选择 Iris → 全部更改", "Finder → Right-click file → Get Info → Open with: Iris → Change All");
 
-// ── About tab ─────────────────────────────────────────────────────────────────
-
-pub(in crate::ui) const fn about_tagline(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "面向视频、音频与图片的跨平台原生桌面播放器",
-        "Cross-platform native desktop media player for video, audio, and photos",
-    )
-}
-
-pub(in crate::ui) const fn about_links_section_label(loc: UiLocale) -> &'static str {
-    loc.pick("项目与社区链接", "Project & Community Links")
-}
-
-pub(in crate::ui) const fn about_open_link_btn(loc: UiLocale) -> &'static str {
-    loc.pick("打开", "Open")
-}
-
-pub(in crate::ui) const fn about_repo_title(loc: UiLocale) -> &'static str {
-    loc.pick("GitHub 主仓库", "GitHub Repository")
-}
-
-pub(in crate::ui) const fn about_repo_desc(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "查看源码、架构文档与开发进度",
-        "Browse source code, architecture docs, and roadmap",
-    )
-}
-
-pub(in crate::ui) const fn about_org_title(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "插件组织（iris-plugins）",
-        "Plugin Organization (iris-plugins)",
-    )
-}
-
-pub(in crate::ui) const fn about_org_desc(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "社区插件仓库、目录索引与插件开发模板",
-        "Community plugins, directory registry, and plugin templates",
-    )
-}
-
-pub(in crate::ui) const fn about_releases_title(loc: UiLocale) -> &'static str {
-    loc.pick("版本发布与更新日志", "Releases & Changelog")
-}
-
-pub(in crate::ui) const fn about_releases_desc(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "下载各平台安装包、便携包与对应源码归档",
-        "Download platform installers, portable zips, and source archives",
-    )
-}
-
-pub(in crate::ui) const fn about_issues_title(loc: UiLocale) -> &'static str {
-    loc.pick("问题反馈与功能建议", "Issues & Feature Requests")
-}
-
-pub(in crate::ui) const fn about_issues_desc(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "提交 Bug 报告或参与新功能讨论",
-        "Report bugs or suggest improvements on GitHub",
-    )
-}
-
-pub(in crate::ui) const fn about_security_title(loc: UiLocale) -> &'static str {
-    loc.pick("安全漏洞私密报告", "Report a Security Vulnerability")
-}
-
-pub(in crate::ui) const fn about_security_desc(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "通过 GitHub Security Advisories 私密提交安全问题",
-        "Privately report security issues via GitHub Security Advisories",
-    )
+        // ── About tab ─────────────────────────────────────────────────────────────────
+        about_tagline => ("面向视频、音频与图片的跨平台原生桌面播放器", "Cross-platform native desktop media player for video, audio, and photos");
+        about_links_section_label => ("项目与社区链接", "Project & Community Links");
+        about_open_link_btn => ("打开", "Open");
+        about_repo_title => ("GitHub 主仓库", "GitHub Repository");
+        about_repo_desc => ("查看源码、架构文档与开发进度", "Browse source code, architecture docs, and roadmap");
+        about_org_title => ("插件组织（iris-plugins）", "Plugin Organization (iris-plugins)");
+        about_org_desc => ("社区插件仓库、目录索引与插件开发模板", "Community plugins, directory registry, and plugin templates");
+        about_releases_title => ("版本发布与更新日志", "Releases & Changelog");
+        about_releases_desc => ("下载各平台安装包、便携包与对应源码归档", "Download platform installers, portable zips, and source archives");
+        about_issues_title => ("问题反馈与功能建议", "Issues & Feature Requests");
+        about_issues_desc => ("提交 Bug 报告或参与新功能讨论", "Report bugs or suggest improvements on GitHub");
+        about_security_title => ("安全漏洞私密报告", "Report a Security Vulnerability");
+        about_security_desc => ("通过 GitHub Security Advisories 私密提交安全问题", "Privately report security issues via GitHub Security Advisories");
+    }
 }

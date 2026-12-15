@@ -161,6 +161,25 @@ pub(crate) struct NativeLightSlot {
     pub(crate) flat: bool,
 }
 
+/// Shared bounds sanity gate for native `prepare_set_window_bounds` (macOS + Windows).
+/// Allows compact custom workbench initial sizes down to `WORKBENCH_MIN_WIDTH × WORKBENCH_MIN_HEIGHT`
+/// while standard `480×300` floors stay enforced in `ui/chrome/geometry.rs`.
+pub(super) fn valid_window_bounds_request(
+    is_fullscreen: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) -> bool {
+    !is_fullscreen
+        && x.is_finite()
+        && y.is_finite()
+        && w.is_finite()
+        && h.is_finite()
+        && w >= iris_api::workbench_view::WORKBENCH_MIN_WIDTH as f32
+        && h >= iris_api::workbench_view::WORKBENCH_MIN_HEIGHT as f32
+}
+
 pub(crate) const IS_MACOS: bool = cfg!(target_os = "macos");
 
 pub(crate) const fn reveal_in_file_manager_label(locale: UiLocale) -> &'static str {
@@ -1236,5 +1255,53 @@ mod tests {
             vec!["--", "--safe-mode"]
         );
         assert_eq!(filter(&["--safe-mode", "--"]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn valid_window_bounds_request_accepts_compact_workbench_sizes_and_rejects_under_min() {
+        let min_w = iris_api::workbench_view::WORKBENCH_MIN_WIDTH as f32;
+        let min_h = iris_api::workbench_view::WORKBENCH_MIN_HEIGHT as f32;
+        // Compact custom workbench initial_size (e.g. 240x120, 240x240, 360x220) must be allowed.
+        assert!(super::valid_window_bounds_request(
+            false, 100., 100., min_w, min_h
+        ));
+        assert!(super::valid_window_bounds_request(
+            false, 100., 100., 240., 240.
+        ));
+        assert!(super::valid_window_bounds_request(
+            false, -1600., 80., 360., 220.
+        ));
+        // Below workbench minimum, fullscreen, or non-finite bounds must be rejected.
+        assert!(!super::valid_window_bounds_request(
+            false,
+            100.,
+            100.,
+            min_w - 1.,
+            min_h
+        ));
+        assert!(!super::valid_window_bounds_request(
+            false,
+            100.,
+            100.,
+            min_w,
+            min_h - 1.
+        ));
+        assert!(!super::valid_window_bounds_request(
+            true, 100., 100., 640., 480.
+        ));
+        assert!(!super::valid_window_bounds_request(
+            false,
+            f32::NAN,
+            100.,
+            640.,
+            480.
+        ));
+        assert!(!super::valid_window_bounds_request(
+            false,
+            100.,
+            100.,
+            f32::INFINITY,
+            480.
+        ));
     }
 }

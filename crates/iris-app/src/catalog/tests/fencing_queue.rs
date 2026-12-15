@@ -605,19 +605,19 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         other => panic!("expected the queue head to cut in, got {other:?}"),
     }
     assert_eq!(rig.catalog.queue_return_anchor(), Some(&p1_uri));
-    let page = crate::sidebar_pages::PlaylistPage::build(&rig.catalog, &rig.plugins, Some(&u2));
-    assert!(page.playing_queue_item);
+    let view = crate::sidebar_pages::PlaylistView::new(&rig.catalog, &rig.plugins, Some(&u2));
+    assert!(view.playing_queue_item());
     assert!(
-        page.queue.is_empty(),
+        view.queue_is_empty(),
         "the playing queue item is not listed again"
     );
     assert_eq!(
-        page.position(),
+        view.position(),
         Some((1, 2)),
         "header counts the source item cut in on"
     );
-    assert_eq!(page.upcoming().len(), 1);
-    assert!(!page.number_grid);
+    assert_eq!(view.upcoming_range().len(), 1);
+    assert!(!view.number_grid());
     assert!(rig.catalog.can_step_media(&rig.plugins, Some(&u2), 1));
     match next(&mut rig, &u2) {
         StepAction::OpenCatalogItem(CatalogItem { uri, .. }) => assert_eq!(uri, p2_uri),

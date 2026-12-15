@@ -816,83 +816,6 @@ fn plugin_playlist_source_title<'a>(plugins: &'a PluginController, pid: &str) ->
         .map(|m| m.name.as_str())
 }
 
-/// Everything the 播放列表 page shows, in display order.
-///
-/// TEMPORARY (Wave 2A): `crates/iris` still consumes `PlaylistPage::build` until Wave 2B
-/// switches `ui/sidebar/playlist.rs` & `ui/nav.rs` to [`PlaylistView`] and removes this
-/// owned projection in the same PR (zero dual path per AGENTS.md §0).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct PlaylistPage {
-    /// Source name for the header (plugin name or captured view title).
-    pub source_title: Option<String>,
-    /// Plugin owning the current item; its context-menu commands form the action row.
-    pub action_plugin: Option<String>,
-    /// Every item of the source list.
-    pub source_rows: Vec<PlaylistRow>,
-    /// Index in `source_rows` of the source item playback is on (or returns to after
-    /// the queue that cut in).
-    pub anchor: Option<usize>,
-    /// Whether the current item is a queued item cutting in on the source.
-    pub playing_queue_item: bool,
-    /// 你排的队列: queue index and item, without the item now playing.
-    pub queue: Vec<(usize, QueueItem)>,
-    /// Queued items already played after cutting in (oldest first).
-    pub played_queue: Vec<QueueItem>,
-    /// Render `source_rows` as a number grid.
-    pub number_grid: bool,
-}
-
-impl PlaylistPage {
-    /// 「第 n / N」 of the source, 1-based.
-    pub fn position(&self) -> Option<(usize, usize)> {
-        self.anchor.map(|ix| (ix + 1, self.source_rows.len()))
-    }
-
-    /// 接下来 · 来自来源: source rows after the anchor (all of them with no anchor).
-    pub fn upcoming(&self) -> &[PlaylistRow] {
-        match self.anchor {
-            Some(ix) => self.source_rows.get(ix + 1..).unwrap_or(&[]),
-            None => &self.source_rows,
-        }
-    }
-
-    /// Source rows before the anchor (shown under 已播放).
-    pub fn played_source(&self) -> &[PlaylistRow] {
-        match self.anchor {
-            Some(ix) => &self.source_rows[..ix.min(self.source_rows.len())],
-            None => &[],
-        }
-    }
-
-    /// Builds the page for `current` (the media now playing or loading).
-    ///
-    /// TEMPORARY (Wave 2A): delegates to [`PlaylistView`]; Wave 2B removes this method
-    /// after migrating `crates/iris/src/ui/sidebar/playlist.rs` and `nav.rs`.
-    pub fn build(
-        catalog: &CatalogController,
-        plugins: &PluginController,
-        current: Option<&MediaUri>,
-    ) -> Self {
-        let view = PlaylistView::new(catalog, plugins, current);
-        let queue = (0..view.queue_len())
-            .filter_map(|pos| view.queue_entry(pos).map(|(ix, q)| (ix, q.clone())))
-            .collect();
-        let source_rows = (0..view.source_len())
-            .filter_map(|ix| view.source_row(ix))
-            .collect();
-        PlaylistPage {
-            source_title: view.source_title().map(str::to_owned),
-            action_plugin: view.action_plugin().map(str::to_owned),
-            source_rows,
-            anchor: view.anchor(),
-            playing_queue_item: view.playing_queue_item(),
-            queue,
-            played_queue: view.played_queue().to_vec(),
-            number_grid: view.number_grid(),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use iris_core::catalog::SidebarMode;
@@ -1028,52 +951,73 @@ mod tests {
         assert!(wants_number_grid(parts.iter().map(String::as_str)));
     }
 
-    fn row(title: &str) -> PlaylistRow {
-        PlaylistRow {
-            title: title.into(),
-            target: PlaylistTarget::Catalog(CatalogItem::from_local_entry(
-                &iris_core::library::Entry {
-                    path: title.into(),
-                    name: title.into(),
-                    kind: iris_core::library::Kind::Video,
-                    size: 0,
-                    modified_secs: 0,
-                },
-            )),
-            watched_ratio: None,
-            watched: false,
-        }
-    }
-
     #[test]
-    fn page_splits_source_rows_around_the_anchor() {
-        let page = PlaylistPage {
-            source_rows: vec![row("a"), row("b"), row("c"), row("d")],
-            anchor: Some(1),
-            ..Default::default()
-        };
-        assert_eq!(page.position(), Some((2, 4)));
-        assert_eq!(
-            page.upcoming()
-                .iter()
-                .map(|r| r.title.as_str())
-                .collect::<Vec<_>>(),
-            ["c", "d"]
+    fn view_splits_source_rows_around_the_anchor() {
+        use std::time::Instant;
+
+        use iris_core::bookmarks::LocationStore;
+        use iris_core::catalog::LocalDirectory;
+        use iris_core::library::{Entry, Kind, SortBy, SortOrder};
+        use iris_core::store::Store;
+        use iris_core::vault::CredentialVault;
+        use iris_plugin_host::PluginHost;
+
+        let dir =
+            std::env::temp_dir().join(format!("iris-sidebar-pages-split-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data_dir = dir.join("app-data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let now = Instant::now();
+        let host = PluginHost::open_in(&data_dir, CredentialVault::in_memory(), &[], true)
+            .expect("open test PluginHost");
+        let (plugins, _wake_rx) = PluginController::open_window(host, &[], "graphite", now);
+        let mut catalog = CatalogController::with_stores(
+            LocationStore::load_from(&data_dir.join("locations.json")),
+            Store::load_from_dir(&data_dir),
+            SidebarMode::Playlist,
+            SortBy::Name,
+            SortOrder::Asc,
+            now,
         );
-        assert_eq!(
-            page.played_source()
-                .iter()
-                .map(|r| r.title.as_str())
-                .collect::<Vec<_>>(),
-            ["a"]
+        let entries: Vec<Entry> = ["a", "b", "c", "d"]
+            .into_iter()
+            .map(|name| Entry {
+                path: dir.join(format!("{name}.mp4")),
+                name: name.into(),
+                kind: Kind::Video,
+                size: 0,
+                modified_secs: 0,
+            })
+            .collect();
+        let uri_b = MediaUri::Local(dir.join("b.mp4"));
+        catalog.set_local_directory(
+            LocalDirectory {
+                folder: Some(dir.clone()),
+                entries,
+                subfolders: Vec::new(),
+            },
+            &plugins,
+            Some(&uri_b),
+            uri_b.as_local_path(),
         );
-        let idle = PlaylistPage {
-            source_rows: vec![row("a"), row("b")],
-            ..Default::default()
-        };
+        let view = PlaylistView::new(&catalog, &plugins, Some(&uri_b));
+        assert_eq!(view.position(), Some((2, 4)));
+        let upcoming: Vec<_> = view
+            .upcoming_range()
+            .filter_map(|ix| view.source_title_at(ix))
+            .collect();
+        assert_eq!(upcoming, ["c", "d"]);
+        let played: Vec<_> = view
+            .played_source_range()
+            .filter_map(|ix| view.source_title_at(ix))
+            .collect();
+        assert_eq!(played, ["a"]);
+
+        let idle = PlaylistView::new(&catalog, &plugins, None);
         assert_eq!(idle.position(), None);
-        assert_eq!(idle.upcoming().len(), 2);
-        assert!(idle.played_source().is_empty());
+        assert_eq!(idle.upcoming_range().len(), 4);
+        assert!(idle.played_source_range().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1180,7 +1124,7 @@ mod tests {
         assert!(is_row_watched(2, Some(1), Some(0.3)));
         assert!(!is_row_watched(2, Some(1), None));
 
-        // End-to-end `PlaylistPage::build`: anchor is ep2 (index 1).
+        // End-to-end `PlaylistView::new`: anchor is ep2 (index 1).
         let now = Instant::now();
         let host = PluginHost::open_in(&data_dir, CredentialVault::in_memory(), &[], false)
             .expect("open test PluginHost");
@@ -1203,27 +1147,31 @@ mod tests {
             Some(&uris[1]),
             uris[1].as_local_path(),
         );
-        let page = PlaylistPage::build(&catalog, &plugins, Some(&uris[1]));
-        assert_eq!(page.anchor, Some(1));
-        assert_eq!(page.source_rows.len(), 4);
+        let view = PlaylistView::new(&catalog, &plugins, Some(&uris[1]));
+        assert_eq!(view.anchor(), Some(1));
+        assert_eq!(view.source_len(), 4);
+        let r0 = view.source_row(0).unwrap();
+        let r1 = view.source_row(1).unwrap();
+        let r2 = view.source_row(2).unwrap();
+        let r3 = view.source_row(3).unwrap();
         // ep1: before anchor -> dimmed even without Store record.
-        assert!(page.source_rows[0].watched);
-        assert_eq!(page.source_rows[0].watched_ratio, None);
+        assert!(r0.watched);
+        assert_eq!(r0.watched_ratio, None);
         // ep2: active anchor -> NEVER dimmed as watched even with Store progress.
-        assert!(!page.source_rows[1].watched);
-        assert!(page.source_rows[1].watched_ratio.is_some());
+        assert!(!r1.watched);
+        assert!(r1.watched_ratio.is_some());
         // ep3: after anchor, mid-video Store progress -> dimmed + ratio populated.
-        assert!(page.source_rows[2].watched);
-        assert!((page.source_rows[2].watched_ratio.unwrap() - 0.3).abs() < 0.01);
+        assert!(r2.watched);
+        assert!((r2.watched_ratio.unwrap() - 0.3).abs() < 0.01);
         // ep4: after anchor, near-end Store completion -> dimmed + high ratio populated.
-        assert!(page.source_rows[3].watched);
-        assert!(page.source_rows[3].watched_ratio.unwrap() > 0.95);
+        assert!(r3.watched);
+        assert!(r3.watched_ratio.unwrap() > 0.95);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn playlist_view_zero_clone_indexing_matches_playlist_page_and_virtual_rows() {
+    fn playlist_view_zero_clone_indexing_and_virtual_rows() {
         use std::time::Instant;
 
         use iris_core::bookmarks::LocationStore;
@@ -1286,7 +1234,6 @@ mod tests {
 
         // Playing q1 skips queue index 1 while keeping indices 0 and 2 visible.
         let view = PlaylistView::new(&catalog, &plugins, Some(&q1));
-        let page = PlaylistPage::build(&catalog, &plugins, Some(&q1));
         assert!(view.playing_queue_item());
         assert_eq!(view.queue_len(), 2);
         assert_eq!(view.first_queue_index(), Some(0));
@@ -1298,20 +1245,21 @@ mod tests {
         assert_eq!(view.next_queue_index_at_or_after(3), None);
         assert!(view.queue_item_by_index(1).is_none());
         assert_eq!(view.queue_item_by_index(2).unwrap().uri, q2);
-        assert_eq!(page.queue.len(), 2);
-        assert_eq!(page.queue[0].0, 0);
-        assert_eq!(page.queue[1].0, 2);
+        assert_eq!(view.queue_entry(0).map(|(ix, _)| ix), Some(0));
+        assert_eq!(view.queue_entry(1).map(|(ix, _)| ix), Some(2));
+        assert!(view.queue_entry(2).is_none());
 
         // Playing source item uris[2] (anchor = 2) verifies lazy source_row & virtual row math.
         let src_view = PlaylistView::new(&catalog, &plugins, Some(&uris[2]));
-        let src_page = PlaylistPage::build(&catalog, &plugins, Some(&uris[2]));
         assert_eq!(src_view.anchor(), Some(2));
         assert_eq!(src_view.position(), Some((3, 5)));
         assert_eq!(src_view.upcoming_range(), 3..5);
         assert_eq!(src_view.played_source_range(), 0..2);
-        for (ix, row) in src_page.source_rows.iter().enumerate() {
-            assert_eq!(src_view.source_row(ix).as_ref(), Some(row));
-            assert_eq!(src_view.source_title_at(ix), Some(row.title.as_str()));
+        for ix in 0..5 {
+            let expected_title = format!("Episode {}", ix + 1);
+            let row = src_view.source_row(ix).expect("source row in range");
+            assert_eq!(row.title, expected_title);
+            assert_eq!(src_view.source_title_at(ix), Some(expected_title.as_str()));
         }
         assert!(src_view.source_row(5).is_none());
 

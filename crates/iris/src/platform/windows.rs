@@ -1717,14 +1717,7 @@ pub(crate) fn prepare_set_window_bounds(
     w: f32,
     h: f32,
 ) -> Option<Box<dyn FnOnce()>> {
-    if window.is_fullscreen()
-        || !x.is_finite()
-        || !y.is_finite()
-        || !w.is_finite()
-        || !h.is_finite()
-        || w < 480.
-        || h < 300.
-    {
+    if !super::valid_window_bounds_request(window.is_fullscreen(), x, y, w, h) {
         return None;
     }
     let handle = hwnd(window)?.0 as isize;

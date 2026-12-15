@@ -10,8 +10,8 @@ use super::super::{
 };
 use crate::theme::{ThemeFonts, ThemeTokens};
 use gpui::{
-    AnyElement, App, Context, Entity, IntoElement, ParentElement, PathPromptOptions, Styled,
-    Window, div, px,
+    AnyElement, App, Context, Div, Entity, IntoElement, ParentElement, PathPromptOptions,
+    SharedString, Styled, Window, div, px,
 };
 use iris_api::v2::NetworkDeclaration;
 use iris_core::locale::UiLocale;
@@ -107,25 +107,7 @@ pub(in crate::ui) fn render_host_consent(
             .child(text)
     };
     let meta_field = |label: &'static str, value: String, mono: bool| {
-        let mut val_div = div()
-            .flex_1()
-            .min_w(px(0.))
-            .text_size(if mono { t.text_sm } else { t.text_md })
-            .text_color(t.text)
-            .child(value);
-        if mono {
-            val_div = val_div.font_family(mono_font.clone());
-        }
-        vstack(2.)
-            .w_full()
-            .min_w(px(0.))
-            .child(
-                div()
-                    .text_size(t.text_xs)
-                    .text_color(t.text_dim)
-                    .child(label),
-            )
-            .child(hstack(0.).w_full().min_w(px(0.)).child(val_div))
+        meta_field(label, value, mono, t, &mono_font)
     };
     let mut body = div().w_full().min_w(px(0.)).flex().flex_col().gap(px(10.));
     let title;
@@ -465,7 +447,36 @@ fn format_ports(loc: UiLocale, ports: &[u16]) -> String {
     }
 }
 
-fn format_digest_chunks(digest: &[u8]) -> String {
+/// Shared labeled metadata row for host-trusted security & consent modals.
+pub(in crate::ui) fn meta_field(
+    label: &'static str,
+    value: String,
+    mono: bool,
+    t: ThemeTokens,
+    mono_font: &SharedString,
+) -> Div {
+    let mut val_div = div()
+        .flex_1()
+        .min_w(px(0.))
+        .text_size(if mono { t.text_sm } else { t.text_md })
+        .text_color(t.text)
+        .child(value);
+    if mono {
+        val_div = val_div.font_family(mono_font.clone());
+    }
+    vstack(2.)
+        .w_full()
+        .min_w(px(0.))
+        .child(
+            div()
+                .text_size(t.text_xs)
+                .text_color(t.text_dim)
+                .child(label),
+        )
+        .child(hstack(0.).w_full().min_w(px(0.)).child(val_div))
+}
+
+pub(in crate::ui) fn format_digest_chunks(digest: &[u8]) -> String {
     let mut out = String::with_capacity(digest.len() * 2 + digest.len() / 4);
     for (i, byte) in digest.iter().enumerate() {
         if i > 0 && i.is_multiple_of(4) {

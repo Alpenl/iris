@@ -5,8 +5,8 @@ use crate::ui::kit::IconSize;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_app::{PlaybackActionOutcome, WorkbenchDomainChanges};
 use iris_core::locale::UiLocale;
@@ -23,9 +23,7 @@ use super::super::kit::form::{
     StepAvailability, chip_button, segmented, setting_row, stepper_for, toggle,
 };
 use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
-use super::super::kit::{
-    ellipsis_text, hbetween, hstack, icon, section_label, tab_strip_item, vstack,
-};
+use super::super::kit::{ellipsis_text, hbetween, hstack, icon, section_label, vstack};
 use super::super::state::{TracksView, settings_keys};
 use super::super::strings::settings::{self as s_str, media as s_media};
 use super::super::views::model_listener;
@@ -48,38 +46,7 @@ impl WindowShell {
     }
 }
 
-fn render_view_tabs(
-    model: &Entity<WindowShell>,
-    current: TracksView,
-    loc: UiLocale,
-    t: ThemeTokens,
-    cx: &App,
-) -> Div {
-    super::sub_view_strip_container(t).children(VIEWS.into_iter().map(|view| {
-        tab_strip_item(
-            ("tracks-view", view as usize),
-            s_media::tracks_view_label(loc, view),
-            None,
-            view == current,
-            t,
-            cx,
-        )
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(model_listener(model, move |this, _, w, cx| {
-            this.show_tracks_view(view, w, cx);
-        }))
-    }))
-}
-
-fn wb_listener<E: 'static>(
-    model: &Entity<WindowShell>,
-    mutate: impl Fn(&mut WindowShell) -> WorkbenchDomainChanges + 'static,
-) -> impl Fn(&E, &mut Window, &mut App) + 'static {
-    model_listener(model, move |this, _, _, cx| {
-        let wb = mutate(this);
-        this.apply_workbench_changes(wb, None, cx);
-    })
-}
+use super::wb_listener;
 
 fn playback_setting_listener<E: 'static>(
     model: &Entity<WindowShell>,
@@ -618,6 +585,17 @@ pub(super) fn settings_tracks(
 
     vstack(14.)
         .w_full()
-        .child(render_view_tabs(model, view, loc, t, cx))
+        .child(super::render_sub_view_tabs(
+            model,
+            "tracks-view",
+            &VIEWS,
+            view,
+            |v| v as usize,
+            |v| s_media::tracks_view_label(loc, v),
+            |_| None,
+            WindowShell::show_tracks_view,
+            t,
+            cx,
+        ))
         .child(page)
 }

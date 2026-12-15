@@ -84,6 +84,7 @@ impl Render for AuxiliaryWorkbenchWindow {
                 active_locale: wb.active_locale.clone(),
                 system_locale: crate::platform::system_locale_tag(),
                 tokens: t,
+                in_slot: true,
             };
             (is_open, loc, rctx)
         };

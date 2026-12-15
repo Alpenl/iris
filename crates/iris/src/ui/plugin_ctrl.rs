@@ -102,9 +102,12 @@ impl WindowShell {
             || self.pending_automation_conflict.is_some()
     }
 
+    pub(in crate::ui) fn has_trusted_modal(&self) -> bool {
+        self.has_host_consent() || self.has_trusted_workbench_modal()
+    }
+
     pub(super) fn has_active_modal(&self) -> bool {
-        self.has_host_consent()
-            || self.has_trusted_workbench_modal()
+        self.has_trusted_modal()
             || self.overlays.settings_open
             || self.overlays.palette_open
             || self.overlays.dialog.is_some()
@@ -194,17 +197,14 @@ impl WindowShell {
             }
             dirty = true;
         }
-        if self.has_host_consent()
-            || self.has_floating_plugin_modal()
-            || self.has_trusted_workbench_modal()
-        {
+        if self.has_trusted_modal() || self.has_floating_plugin_modal() {
             self.overlays.close_app_menu();
             self.cancel_workbench_interactions(DialCancelReason::ModalOpened, cx);
         }
         let clear_slider_drag = should_clear_slider_drag(
             self.plugin_ui.active_slider_drag.as_deref(),
             d.close_overlays,
-            self.has_host_consent(),
+            self.has_trusted_modal(),
             self.plugins().active_modal().is_some(),
             |owner| {
                 self.plugins().is_ready(owner)
@@ -450,16 +450,16 @@ impl WindowShell {
                     dirty = true;
                 }
                 PluginSideEffect::ScheduleOverlayWake { delay } => {
-                    if self.plugin_ui.overlay_wake.is_none() {
+                    arm_overlay_wake(&mut self.plugin_ui.overlay_wake, || {
                         let timer = cx.background_executor().timer(delay);
-                        self.plugin_ui.overlay_wake = Some(cx.spawn(async move |this, cx| {
+                        cx.spawn(async move |this, cx| {
                             timer.await;
                             let _ = this.update(cx, |this, cx| {
                                 this.plugin_ui.overlay_wake = None;
                                 this.step_timed_overlay_frame(cx);
                             });
-                        }));
-                    }
+                        })
+                    });
                 }
                 PluginSideEffect::ClearOverlayWake => {
                     self.plugin_ui.overlay_wake = None;
@@ -541,6 +541,9 @@ impl WindowShell {
         }
         if outcome.status_changed && self.app.active_custom_workbench().is_some() {
             self.sync_custom_workbench_assets();
+        }
+        if outcome.status_changed || d.uninstalled_changed {
+            self.reconcile_plugin_workbench_pending(None);
         }
         if outcome.dirty_slots.workbench_region
             || d.workbench_region_changed
@@ -649,7 +652,7 @@ impl WindowShell {
     }
 
     pub(super) fn sync_plugin_modal_focus(&mut self, window: &mut Window, cx: &mut App) {
-        if self.has_host_consent() || self.has_trusted_workbench_modal() {
+        if self.has_trusted_modal() {
             self.overlays.close_app_menu();
             if !self.text_inputs.overlay_focus.is_focused(window) {
                 self.begin_overlay_focus(window, cx);
@@ -928,20 +931,90 @@ impl WindowShell {
         }
     }
 
+    fn is_plugin_enabled_live(&self, plugin_id: &str) -> bool {
+        let disabled_in_prefs = self
+            .app
+            .settings()
+            .disabled_plugins
+            .iter()
+            .any(|d| d == plugin_id);
+        !disabled_in_prefs
+            && self
+                .app
+                .plugins()
+                .list()
+                .iter()
+                .any(|info| info.id == plugin_id && is_plugin_info_live(info))
+    }
+
+    pub(in crate::ui) fn resolve_pending_automation_conflict(
+        &mut self,
+        key: iris_core::ownership::ControlledStateKey,
+        winner: iris_core::ownership::AutomationOwner,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_automation_conflict = None;
+        if self.is_plugin_enabled_live(&winner.plugin_id) {
+            self.app.resolve_automation_conflict(key, winner);
+        }
+        self.reconcile_input_focus(window, cx);
+        self.notify_ui(cx);
+    }
+
     fn clear_plugin_workbench_pending(&mut self, plugin_id: &str) {
         self.app.catalog_visits_mut().clear_for_plugin(plugin_id);
-        if self
-            .pending_workbench_consent
-            .as_ref()
-            .is_some_and(|p| p.plugin_id == plugin_id)
-        {
+        reconcile_pending_workbench_modals(
+            &mut self.pending_workbench_consent,
+            &mut self.pending_preset_stream_guard,
+            &mut self.pending_subtitle_transfer,
+            &mut self.pending_automation_conflict,
+            |pid| pid != plugin_id,
+        );
+    }
+
+    fn reconcile_plugin_workbench_pending(&mut self, enabled_ids: Option<&[String]>) {
+        let live_plugins: Vec<(String, Option<[u8; 32]>)> = self
+            .app
+            .plugins()
+            .list()
+            .iter()
+            .filter(|info| {
+                is_plugin_info_live(info)
+                    && !self
+                        .app
+                        .settings()
+                        .disabled_plugins
+                        .iter()
+                        .any(|d| d == &info.id)
+                    && enabled_ids.is_none_or(|ids| ids.iter().any(|id| id == &info.id))
+            })
+            .map(|info| {
+                (
+                    info.id.clone(),
+                    info.installed.as_ref().map(|inst| inst.digest),
+                )
+            })
+            .collect();
+        reconcile_pending_workbench_modals(
+            &mut self.pending_workbench_consent,
+            &mut self.pending_preset_stream_guard,
+            &mut self.pending_subtitle_transfer,
+            &mut self.pending_automation_conflict,
+            |pid| live_plugins.iter().any(|(id, _)| id == pid),
+        );
+        if self.pending_workbench_consent.as_ref().is_some_and(|p| {
+            !live_plugins
+                .iter()
+                .any(|(id, digest)| id == &p.plugin_id && *digest == Some(p.content_digest))
+        }) {
             self.pending_workbench_consent = None;
         }
-        if self
-            .pending_subtitle_transfer
-            .as_ref()
-            .is_some_and(|p| p.involves(plugin_id))
-        {
+        if self.pending_subtitle_transfer.as_ref().is_some_and(|p| {
+            !p.all_routes_match(|pid, inst_id, digest| {
+                self.plugins().plugin_identity(pid) == Some((inst_id, digest))
+            })
+        }) {
             self.pending_subtitle_transfer = None;
         }
     }
@@ -1164,6 +1237,7 @@ impl WindowShell {
         self.apply_plugin_outcome(out, None, cx);
         self.reconcile_plugin_presets(None, cx);
         self.reconcile_custom_workbench_ui(None, cx);
+        self.reconcile_plugin_workbench_pending(Some(&enabled_ids));
         self.text_inputs
             .retain_enabled_sidebar_fields(|pid| enabled_ids.iter().any(|id| id == pid));
         let detail_missing = self
@@ -1211,12 +1285,14 @@ impl WindowShell {
             PluginLifecycleBroadcast::Reloaded(enabled_ids) => {
                 self.plugin_ui.active_slider_drag = None;
                 self.plugin_ui.inline_svgs.clear_all();
+                self.reconcile_plugin_workbench_pending(Some(enabled_ids));
                 self.text_inputs
                     .retain_enabled_sidebar_fields(|pid| enabled_ids.iter().any(|id| id == pid));
             }
             PluginLifecycleBroadcast::ResetAppearance(cleared_ids) => {
                 for pid in cleared_ids {
                     self.clear_plugin_sidebar_runtime(pid);
+                    self.clear_plugin_workbench_pending(pid);
                 }
                 self.plugin_ui.active_slider_drag = None;
             }
@@ -1323,9 +1399,67 @@ impl WindowShell {
     }
 }
 
+fn arm_overlay_wake<T>(slot: &mut Option<T>, make_task: impl FnOnce() -> T) {
+    // Unconditionally replace any armed wake task so shorter retry timers cancel longer cues.
+    *slot = Some(make_task());
+}
+
+fn is_plugin_info_live(info: &iris_plugin_host::PluginInfo) -> bool {
+    info.enabled
+        && !info.runtime_auto_paused
+        && matches!(
+            info.status,
+            iris_plugin_host::PluginStatus::Dormant
+                | iris_plugin_host::PluginStatus::Loading
+                | iris_plugin_host::PluginStatus::Ready
+        )
+}
+
+fn reconcile_pending_workbench_modals(
+    pending_workbench_consent: &mut Option<iris_app::WorkbenchConsentPrompt>,
+    pending_preset_stream_guard: &mut Option<(String, Vec<String>)>,
+    pending_subtitle_transfer: &mut Option<super::workbench_view::SubtitleTransferPromptState>,
+    pending_automation_conflict: &mut Option<(
+        iris_core::ownership::ControlledStateKey,
+        iris_core::ownership::AutomationOwner,
+        iris_core::ownership::AutomationOwner,
+    )>,
+    mut keep_plugin: impl FnMut(&str) -> bool,
+) {
+    if pending_workbench_consent
+        .as_ref()
+        .is_some_and(|p| !keep_plugin(&p.plugin_id))
+    {
+        *pending_workbench_consent = None;
+    }
+    if pending_preset_stream_guard
+        .as_ref()
+        .is_some_and(|(_, affected)| affected.iter().any(|pid| !keep_plugin(pid)))
+    {
+        *pending_preset_stream_guard = None;
+    }
+    if pending_subtitle_transfer
+        .as_ref()
+        .is_some_and(|p| p.involves_any(|pid| !keep_plugin(pid)))
+    {
+        *pending_subtitle_transfer = None;
+    }
+    if pending_automation_conflict
+        .as_ref()
+        .is_some_and(|(_, active, challenger)| {
+            !keep_plugin(&active.plugin_id) || !keep_plugin(&challenger.plugin_id)
+        })
+    {
+        *pending_automation_conflict = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{should_clear_slider_drag, sidebar_slider_drag_owner};
+    use super::{
+        arm_overlay_wake, is_plugin_info_live, reconcile_pending_workbench_modals,
+        should_clear_slider_drag, sidebar_slider_drag_owner,
+    };
 
     #[test]
     fn sidebar_slider_drag_owner_parses_length_prefixed_plugin_ids() {
@@ -1416,5 +1550,176 @@ mod tests {
             true,
             |_| true
         ));
+    }
+
+    #[test]
+    fn reconcile_pending_workbench_modals_clears_all_four_stale_modals_on_disable_and_reload() {
+        use iris_core::ownership::{AutomationOwner, ControlledStateKey};
+
+        let make_consent = |pid: &str| iris_app::WorkbenchConsentPrompt {
+            plugin_id: pid.to_owned(),
+            plugin_name: pid.to_owned(),
+            installation_id: format!("inst-{pid}"),
+            content_digest: [3; 32],
+            has_wasm_code: true,
+            permissions: Default::default(),
+            derived_scope: Default::default(),
+            title: "Consent".into(),
+            summary: String::new(),
+            capabilities_lines: Vec::new(),
+            boundary_guarantees: Vec::new(),
+        };
+
+        let mut consent = Some(make_consent("plugin.a"));
+        let mut stream_guard = Some((
+            "preset.1".to_owned(),
+            vec!["plugin.b".to_owned(), "plugin.c".to_owned()],
+        ));
+        let mut sub_transfer = Some(
+            super::super::workbench_view::SubtitleTransferPromptState::test_for_plugin("plugin.d"),
+        );
+        let mut conflict = Some((
+            ControlledStateKey::PlaybackSpeed,
+            AutomationOwner::new("plugin.a", "rule.1"),
+            AutomationOwner::new("plugin.b", "rule.2"),
+        ));
+
+        // Disabling an unrelated plugin leaves all 4 pending modals intact.
+        reconcile_pending_workbench_modals(
+            &mut consent,
+            &mut stream_guard,
+            &mut sub_transfer,
+            &mut conflict,
+            |pid| pid != "plugin.other",
+        );
+        assert!(consent.is_some());
+        assert!(stream_guard.is_some());
+        assert!(sub_transfer.is_some());
+        assert!(conflict.is_some());
+
+        // Disabling plugin.b clears both pending_preset_stream_guard and pending_automation_conflict
+        // (matching challenger), while keeping unrelated consent and subtitle transfer.
+        reconcile_pending_workbench_modals(
+            &mut consent,
+            &mut stream_guard,
+            &mut sub_transfer,
+            &mut conflict,
+            |pid| pid != "plugin.b",
+        );
+        assert!(consent.is_some());
+        assert!(stream_guard.is_none());
+        assert!(sub_transfer.is_some());
+        assert!(conflict.is_none());
+
+        // Reload leaving only plugin.c enabled clears consent (plugin.a), subtitle transfer
+        // (plugin.d), and any conflict where active_owner is disabled.
+        let mut conflict_active_dead = Some((
+            ControlledStateKey::PlaybackSpeed,
+            AutomationOwner::new("plugin.a", "rule.1"),
+            AutomationOwner::new("plugin.c", "rule.2"),
+        ));
+        reconcile_pending_workbench_modals(
+            &mut consent,
+            &mut stream_guard,
+            &mut sub_transfer,
+            &mut conflict_active_dead,
+            |pid| pid == "plugin.c",
+        );
+        assert!(consent.is_none());
+        assert!(sub_transfer.is_none());
+        assert!(conflict_active_dead.is_none());
+    }
+
+    #[test]
+    fn is_plugin_info_live_rejects_disabled_paused_stopping_and_faulted_plugins() {
+        use iris_api::v2::ErrorCode;
+        use iris_plugin_host::{PluginInfo, PluginStatus, RuntimeState};
+
+        let make_info = |enabled: bool, auto_paused: bool, status: PluginStatus| PluginInfo {
+            id: "plugin.auto".into(),
+            enabled,
+            status,
+            runtime_state: RuntimeState::Dormant,
+            runtime_auto_paused: auto_paused,
+            installed: None,
+            manifest: None,
+            workbench: None,
+            binding: None,
+            sources: None,
+            source_summaries: Default::default(),
+        };
+
+        assert!(is_plugin_info_live(&make_info(
+            true,
+            false,
+            PluginStatus::Ready
+        )));
+        assert!(is_plugin_info_live(&make_info(
+            true,
+            false,
+            PluginStatus::Dormant
+        )));
+        assert!(is_plugin_info_live(&make_info(
+            true,
+            false,
+            PluginStatus::Loading
+        )));
+        assert!(!is_plugin_info_live(&make_info(
+            false,
+            false,
+            PluginStatus::Ready
+        )));
+        assert!(!is_plugin_info_live(&make_info(
+            true,
+            true,
+            PluginStatus::Ready
+        )));
+        assert!(!is_plugin_info_live(&make_info(
+            true,
+            false,
+            PluginStatus::Disabled
+        )));
+        assert!(!is_plugin_info_live(&make_info(
+            true,
+            false,
+            PluginStatus::Stopping
+        )));
+        assert!(!is_plugin_info_live(&make_info(
+            true,
+            false,
+            PluginStatus::FaultSuspended
+        )));
+        assert!(!is_plugin_info_live(&make_info(
+            true,
+            false,
+            PluginStatus::Failed(ErrorCode::Internal)
+        )));
+    }
+
+    #[test]
+    fn arm_overlay_wake_unconditionally_replaces_and_drops_previous_timer() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let long_dropped = Arc::new(AtomicBool::new(false));
+        let short_dropped = Arc::new(AtomicBool::new(false));
+        let mut slot: Option<DropFlag> = None;
+
+        arm_overlay_wake(&mut slot, || DropFlag(Arc::clone(&long_dropped)));
+        assert!(!long_dropped.load(Ordering::SeqCst));
+
+        // Scheduling a shorter retry wake while a long wake is armed must cancel/drop the long one.
+        arm_overlay_wake(&mut slot, || DropFlag(Arc::clone(&short_dropped)));
+        assert!(long_dropped.load(Ordering::SeqCst));
+        assert!(!short_dropped.load(Ordering::SeqCst));
     }
 }

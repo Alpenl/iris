@@ -301,6 +301,9 @@ impl Renderer {
         if self.photos.as_ref().is_some_and(|s| {
             s.request.ptr_eq(&request) && s.rect == layout.rect && s.scale == layout.scale
         }) {
+            // Re-attach the DComp visual if a prior zero-area frame detached it.
+            // SAFETY: Only this render worker owns the DComp visual tree.
+            unsafe { self.attach_visual(true)? };
             return Ok(());
         }
         let (ox, oy, viewport) =
@@ -382,6 +385,7 @@ impl Renderer {
             self.visual.SetOffsetX2(ox)?;
             self.visual.SetOffsetY2(oy)?;
             self.visual.AddVisual(&group, false, None)?;
+            self.attach_visual(false)?;
             self.comp.Commit()?;
         }
         Ok(())

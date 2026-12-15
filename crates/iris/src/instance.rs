@@ -749,11 +749,17 @@ pub(crate) fn release_primary_instance_lock() {
     lockfile::release_primary_lockfile();
 }
 
+/// Stops any active Windows single-instance IPC pipe listener while keeping the
+/// primary single-instance mutex held (no-op on non-Windows platforms).
+#[allow(dead_code)]
+pub(crate) fn stop_windows_ipc_listener() {
+    #[cfg(target_os = "windows")]
+    imp::stop_windows_ipc_listener();
+}
+
 #[cfg(target_os = "windows")]
 #[allow(unused_imports)]
-pub(crate) use imp::{
-    Guard, InstanceOutcome, OpenRequest, claim_with_mode, stop_windows_ipc_listener,
-};
+pub(crate) use imp::{Guard, InstanceOutcome, OpenRequest, claim_with_mode};
 
 #[cfg(test)]
 mod tests {

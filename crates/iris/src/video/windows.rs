@@ -569,6 +569,7 @@ struct Renderer {
     photos: Option<photo::Scene>,
     size: (u32, u32),
     has_frame: bool,
+    visual_attached: bool,
 }
 
 impl Renderer {
@@ -673,7 +674,36 @@ impl Renderer {
             photos: None,
             size: (1, 1),
             has_frame: false,
+            visual_attached: true,
         })
+    }
+
+    unsafe fn detach_visual(&mut self) -> Result<()> {
+        if self.visual_attached {
+            // SAFETY: Only this render worker owns the DComp device and visual tree.
+            // Detach only `self.visual`, preserving `_backdrop_visual` underneath.
+            unsafe {
+                self._root_visual.RemoveVisual(&self.visual)?;
+                self.visual_attached = false;
+                self.comp.Commit()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) unsafe fn attach_visual(&mut self, commit: bool) -> Result<()> {
+        if !self.visual_attached {
+            // SAFETY: Only this render worker owns the DComp device and visual tree.
+            unsafe {
+                self._root_visual
+                    .AddVisual(&self.visual, true, &self._backdrop_visual)?;
+                self.visual_attached = true;
+                if commit {
+                    self.comp.Commit()?;
+                }
+            }
+        }
+        Ok(())
     }
 
     unsafe fn draw(
@@ -690,6 +720,12 @@ impl Renderer {
             && layout.rect[2] > 0.
             && layout.rect[3] > 0.;
         if !valid_geometry || minimized {
+            if !valid_geometry {
+                // Hide stale video/photo content behind non-player custom workbench
+                // pages while preserving the opaque black `_backdrop_visual`.
+                // SAFETY: Only this render worker owns the DComp visual tree.
+                unsafe { self.detach_visual()? };
+            }
             // Keep the latest image in mpv's current frame and redraw it with
             // the restored geometry even if no new frame arrives.
             self.layout = None;
@@ -704,10 +740,12 @@ impl Renderer {
         let geometry_changed = self
             .layout
             .is_none_or(|prev| prev.rect != layout.rect || prev.scale != layout.scale);
+        let needs_attach = !self.visual_attached;
         // SAFETY: This is D3D11 and runs on the sole render worker.
         let update = unsafe { self.render.update() };
         let new_frame = update & RenderContext::UPDATE_FRAME != 0;
-        let repaint = new_frame || geometry_changed || (handoff.is_some() && self.has_frame);
+        let repaint =
+            new_frame || geometry_changed || needs_attach || (handoff.is_some() && self.has_frame);
         if !repaint {
             return Ok(());
         }
@@ -729,7 +767,7 @@ impl Renderer {
             }
             self.size = size;
         }
-        let immediate_present = geometry_changed || size_changed;
+        let immediate_present = geometry_changed || size_changed || needs_attach;
         if new_frame || self.has_frame {
             let texture: ID3D11Texture2D = unsafe { self.swap.GetBuffer(0)? };
             unsafe {
@@ -757,6 +795,7 @@ impl Renderer {
             unsafe {
                 self.visual.SetOffsetX2(ox)?;
                 self.visual.SetOffsetY2(oy)?;
+                self.attach_visual(false)?;
                 self.comp.Commit()?;
             }
             self.layout = Some(layout);

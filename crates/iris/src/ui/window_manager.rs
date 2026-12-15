@@ -121,31 +121,42 @@ pub(crate) struct WindowManager {
 
 impl Global for WindowManager {}
 
+fn bounds_to_fit_rect(b: Bounds<Pixels>) -> iris_app::FitWindowRect {
+    iris_app::FitWindowRect {
+        x: f32::from(b.origin.x),
+        y: f32::from(b.origin.y),
+        w: f32::from(b.size.width),
+        h: f32::from(b.size.height),
+    }
+}
+
 pub(crate) fn centered_on_display(
     desired_size: Size<Pixels>,
     display: Option<Bounds<Pixels>>,
 ) -> Bounds<Pixels> {
     if let Some(d) = display {
-        let w = desired_size
-            .width
-            .min((d.size.width - px(24.)).max(px(480.)));
-        let h = desired_size
-            .height
-            .min((d.size.height - px(48.)).max(px(300.)));
-        Bounds::centered_at(d.center(), size(w, h))
+        let (w, h) = super::chrome::geometry::clamp_centered_size_in_display(
+            (
+                f32::from(desired_size.width),
+                f32::from(desired_size.height),
+            ),
+            f32::from(d.size.width),
+            f32::from(d.size.height),
+            false,
+        );
+        Bounds::centered_at(d.center(), size(px(w), px(h)))
     } else {
         Bounds::new(point(px(0.), px(0.)), desired_size)
     }
 }
 
 fn display_matches_candidate(d: Bounds<Pixels>, candidate: Bounds<Pixels>) -> bool {
-    if d.contains(&candidate.center()) {
-        return true;
-    }
-    let overlap_x = candidate.right().min(d.right()) - candidate.left().max(d.left());
-    let top_min = d.origin.y - px(8.);
-    let top_max = d.origin.y + d.size.height - px(60.);
-    overlap_x >= px(120.) && candidate.top() >= top_min && candidate.top() <= top_max
+    d.contains(&candidate.center())
+        || super::chrome::geometry::rect_overlaps_display(
+            bounds_to_fit_rect(candidate),
+            bounds_to_fit_rect(d),
+            f32::from(d.origin.y),
+        )
 }
 
 pub(crate) fn resolve_window_placement<Id: Copy>(
@@ -169,13 +180,17 @@ pub(crate) fn resolve_window_placement<Id: Copy>(
                     .find(|&(_, d)| display_matches_candidate(d, candidate))
             });
         if let Some((id, d)) = matched {
-            let w = desired.width.clamp(px(480.), d.size.width.max(px(480.)));
-            let h = desired.height.clamp(px(300.), d.size.height.max(px(300.)));
-            let min_y = d.origin.y;
-            let max_y = (d.origin.y + d.size.height - px(60.)).max(min_y);
-            let clamped_y = candidate.origin.y.clamp(min_y, max_y);
+            let clamped = super::chrome::geometry::clamp_rect_on_display(
+                (x, y),
+                initial.size,
+                bounds_to_fit_rect(d),
+                0.,
+            );
             (
-                Bounds::new(point(candidate.origin.x, clamped_y), size(w, h)),
+                Bounds::new(
+                    point(px(clamped.x), px(clamped.y)),
+                    size(px(clamped.w), px(clamped.h)),
+                ),
                 Some(id),
             )
         } else {
@@ -1416,6 +1431,7 @@ impl WindowManager {
                 std::mem::take(&mut mgr.auxiliary_windows),
             )
         };
+        crate::instance::stop_windows_ipc_listener();
 
         for handle in aux_handles.into_values().flatten() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());

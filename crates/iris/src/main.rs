@@ -624,12 +624,10 @@ fn run(initial: Vec<PathBuf>, cli_safe_mode: bool, cli_locale: UiLocale) -> Exit
                 if !launch_mode.is_safe_mode() {
                     cx.spawn(async move |cx| {
                         while let Some(request) = instance_rx.next().await {
-                            if request.ack.send(()).is_ok() {
-                                cx.update(|cx| {
-                                    ui::WindowManager::route_external_open(request.paths, cx)
-                                })
-                                .await;
-                            }
+                            let route = cx.update(|cx| {
+                                ui::WindowManager::route_external_open(request.paths, cx)
+                            });
+                            handle_forwarded_open_ack(request.ack, route).await;
                         }
                     })
                     .detach();
@@ -641,6 +639,21 @@ fn run(initial: Vec<PathBuf>, cli_safe_mode: bool, cli_locale: UiLocale) -> Exit
     });
     logging::shutdown();
     ExitCode::SUCCESS
+}
+
+/// Awaits external-open routing before acknowledging the secondary instance so
+/// forwarded paths dropped during quit/shutdown never receive a false `ACCEPTED`.
+#[cfg(any(target_os = "windows", test))]
+async fn handle_forwarded_open_ack(
+    ack: futures::channel::oneshot::Sender<()>,
+    route: impl std::future::Future<Output = bool>,
+) -> bool {
+    if route.await {
+        let _ = ack.send(());
+        true
+    } else {
+        false
+    }
 }
 
 /// Runs `f` with a minimal headless `gpui::App` on any test worker thread (no AppKit main-thread
@@ -1213,5 +1226,34 @@ mod tests {
                 size(px(1400.), px(820.))
             ))
         );
+    }
+
+    #[test]
+    fn forwarded_open_ack_only_succeeds_after_routing_returns_true() {
+        use futures::channel::oneshot;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // 1. ACK must not be sent while routing is still pending, and sends once routing resolves true.
+        let (ack_tx, mut ack_rx) = oneshot::channel();
+        let (route_tx, route_rx) = oneshot::channel::<bool>();
+        let mut fut = Box::pin(super::handle_forwarded_open_ack(ack_tx, async move {
+            route_rx.await.unwrap_or(false)
+        }));
+        assert_eq!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Pending);
+        assert_eq!(ack_rx.try_recv(), Ok(None));
+        route_tx.send(true).unwrap();
+        assert_eq!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Ready(true));
+        assert_eq!(ack_rx.try_recv(), Ok(Some(())));
+
+        // 2. When routing returns false (e.g. app shutting down), ACK is dropped (rejected).
+        let (ack_tx, mut ack_rx) = oneshot::channel();
+        let mut fut = Box::pin(super::handle_forwarded_open_ack(ack_tx, async { false }));
+        assert_eq!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Ready(false));
+        assert!(ack_rx.try_recv().is_err());
     }
 }

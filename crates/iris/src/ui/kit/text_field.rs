@@ -1055,7 +1055,7 @@ impl WindowShell {
         match kind {
             TextFieldKind::Form { key, .. } => self.is_form_key_visible(key),
             TextFieldKind::Search => self.search_visible(),
-            TextFieldKind::Palette => self.overlays.palette_open && !self.has_host_consent(),
+            TextFieldKind::Palette => self.overlays.palette_open && !self.has_trusted_modal(),
         }
     }
 
@@ -1064,11 +1064,11 @@ impl WindowShell {
         if let Some(preview) = &self.control_preview {
             return preview.field_visible(key);
         }
-        let modal_visible = self.has_host_consent() || self.has_floating_plugin_modal();
+        let modal_visible = self.has_trusted_modal() || self.has_floating_plugin_modal();
         if key.starts_with("modal:") {
             let blocked_by_overlay =
                 self.is_active_plugin_modal_inline() && self.overlays.has_menu_or_modal();
-            !self.has_host_consent()
+            !self.has_trusted_modal()
                 && !blocked_by_overlay
                 && self.plugins().active_modal().is_some_and(|(pid, modal)| {
                     self.text_inputs.is_current_modal(pid, modal)

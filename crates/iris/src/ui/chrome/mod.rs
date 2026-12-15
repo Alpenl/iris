@@ -2,7 +2,7 @@
 //! fullscreen sidebar edge hover, window geometry / Fit-to-Video coordination, and
 //! toast/OSD feedback timers.
 
-mod geometry;
+pub(in crate::ui) mod geometry;
 mod pointer;
 mod shell;
 
@@ -22,7 +22,7 @@ use iris_core::settings::{DEFAULT_WINDOW_SIZE, Side};
 use self::geometry::{
     ActiveVideoFit, FullscreenExitContext, FullscreenTransitionAction, PresetResizeInput,
     WindowCycleInput, WindowCyclePlan, WindowFitInput, WindowGeometryState, WindowRect,
-    WindowSnapshotInput,
+    WindowSnapshotInput, rect_approx_eq_within, rect_has_positive_geometry,
 };
 pub(super) use self::pointer::render_top_pill;
 use self::shell::should_poll_titlebar_hover;
@@ -917,7 +917,7 @@ impl WindowShell {
                         return;
                     }
                     let current = bounds_to_window_rect(window.bounds());
-                    if !current.has_positive_geometry() {
+                    if !rect_has_positive_geometry(current) {
                         return;
                     }
                     let raw = active_display_work_bounds(window, cx);
@@ -932,15 +932,15 @@ impl WindowShell {
                         return;
                     }
                     let cur_vh = (cur_vw / (video.0 / video.1)).max(1.0);
-                    let target = WindowRect::from_fit(compute_fitted_window_rect(
+                    let target = compute_fitted_window_rect(
                         video,
                         Some((cur_vw, cur_vh)),
                         (cw, ch),
                         work,
                         MIN_WINDOW_SIZE,
-                        WindowFitAnchor::KeepCenter(current.to_fit()),
-                    ));
-                    if !current.approx_eq_within(target, 1.0) {
+                        WindowFitAnchor::KeepCenter(current),
+                    );
+                    if !rect_approx_eq_within(current, target, 1.0) {
                         this.schedule_set_window_bounds(window, target, cx);
                     }
                 });

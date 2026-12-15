@@ -1,7 +1,6 @@
 //! Layout container renderer (`Flow`, `Pages`, virtualized `List`/`Grid`, `Viewport`, `Slot`,
 //! `Text`, and Flow `Button`) plus host-trusted `"graphite"` consent & guard modals.
 
-use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -26,6 +25,7 @@ use super::super::kit::{
     modal::{ModalCallback, ModalShellSpec, modal_shell},
     section_label, surface_card, vstack,
 };
+use super::super::plugin_runtime::{format_digest_chunks, meta_field as meta_line};
 use super::super::views::model_listener;
 use super::super::{IrisWindow, WindowShell};
 use super::{
@@ -1754,6 +1754,11 @@ fn render_slot(
     window: &mut Window,
     cx: &mut Context<IrisWindow>,
 ) -> AnyElement {
+    if rctx.in_slot {
+        return div()
+            .id(SharedString::from(format!("wb-slot-nested-{id}")))
+            .into_any_element();
+    }
     let matching: Vec<(
         String,
         String,
@@ -1787,14 +1792,8 @@ fn render_slot(
         let Some(doc) = slot_bundle.component_slot_views.get(&slot_view_id).cloned() else {
             continue;
         };
-        let slot_ctx = WorkbenchRenderCtx {
-            plugin_id: slot_pid.clone(),
-            digest_hex: slot_digest_hex,
-            workbench_instance_id: rctx.workbench_instance_id,
-            bundle: slot_bundle,
-            active_locale: rctx.active_locale.clone(),
-            system_locale: rctx.system_locale.clone(),
-            tokens: rctx.tokens,
+        let Some(slot_ctx) = rctx.enter_slot(slot_pid.clone(), slot_digest_hex, slot_bundle) else {
+            continue;
         };
         let node_el = render_view_node(
             model,
@@ -1850,10 +1849,11 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
     let mut modals = Vec::new();
 
     if let Some((preset_id, affected_plugins)) = m.pending_preset_stream_guard.as_ref() {
+        use super::super::strings::presets as p_str;
         let preset_name = m
             .app
             .find_preset(preset_id)
-            .map(|p| super::super::strings::presets::preset_display_name(loc, &p))
+            .map(|p| p_str::preset_display_name(loc, &p))
             .unwrap_or_else(|| preset_id.clone());
         let affected_names: Vec<String> = affected_plugins
             .iter()
@@ -1866,22 +1866,14 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
                 }
             })
             .collect();
-        let mut body = vstack(10.)
-            .w_full()
-            .min_w(px(0.))
-            .child(
-                div()
-                    .text_size(t.text_md)
-                    .text_color(t.text)
-                    .child(match loc {
-                        UiLocale::ZhHans => format!(
-                            "切换到工作区预设「{preset_name}」将禁用以下正在其他窗口或当前窗口供流的插件，并中断其正在进行的播放："
-                        ),
-                        UiLocale::En => format!(
-                            "Switching to preset \"{preset_name}\" will disable the following actively streaming plugin(s) and interrupt their playback:"
-                        ),
-                    }),
-            );
+        let mut body =
+            vstack(10.)
+                .w_full()
+                .min_w(px(0.))
+                .child(div().text_size(t.text_md).text_color(t.text).child(
+                    p_str::stream_guard_desc(loc, &preset_name, affected_names.len()),
+                ))
+                .child(section_label(p_str::stream_guard_plugins_heading(loc), t));
         let mut list_card = surface_card(6., t).min_w(px(0.)).border_color(t.danger);
         for item in affected_names {
             list_card = list_card.child(
@@ -1910,14 +1902,11 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
             model,
             ModalShellSpec::dialog(
                 "host-preset-stream-guard",
-                loc.pick(
-                    "Iris · 确认中断活动流媒体并切换预设",
-                    "Iris · Confirm Preset Switch Affecting Active Streams",
-                ),
+                p_str::stream_guard_title(loc),
                 modal_w,
                 modal_max_h,
-                loc.pick("取消", "Cancel"),
-                loc.pick("确认切换并中断", "Switch Anyway"),
+                p_str::stream_guard_cancel_btn(loc),
+                p_str::stream_guard_confirm_btn(loc),
                 body.into_any_element(),
                 cancel,
                 confirm,
@@ -2025,8 +2014,8 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
                 prompt.title.clone(),
                 modal_w,
                 modal_max_h,
-                loc.pick("取消", "Cancel"),
-                loc.pick("切换到工作台", "Enter Workbench"),
+                super::super::strings::settings::workspace::workbench_consent_cancel_btn(loc),
+                super::super::strings::settings::workspace::workbench_consent_confirm_btn(loc),
                 body.into_any_element(),
                 cancel,
                 confirm,
@@ -2236,14 +2225,11 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
             model,
             ModalShellSpec::dialog(
                 "host-subtitle-transfer-consent",
-                loc.pick(
-                    "Iris · 确认单次字幕翻译传输",
-                    "Iris · Confirm Subtitle Translation",
-                ),
+                super::super::strings::settings::workspace::subtitle_transfer_consent_title(loc),
                 modal_w,
                 modal_max_h,
-                loc.pick("取消", "Cancel"),
-                loc.pick("授权本次翻译", "Approve this translation"),
+                super::super::strings::settings::workspace::subtitle_transfer_cancel_btn(loc),
+                super::super::strings::settings::workspace::subtitle_transfer_confirm_btn(loc),
                 body.into_any_element(),
                 cancel,
                 confirm,
@@ -2288,18 +2274,15 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
         let keep_owner = active_owner.clone();
         let switch_owner = challenger.clone();
         let cancel: ModalCallback<WindowShell> = Rc::new(move |this, window, cx| {
-            this.pending_automation_conflict = None;
-            this.app
-                .resolve_automation_conflict(conflict_key, keep_owner.clone());
-            this.reconcile_input_focus(window, cx);
-            this.notify_ui(cx);
+            this.resolve_pending_automation_conflict(conflict_key, keep_owner.clone(), window, cx);
         });
         let confirm: ModalCallback<WindowShell> = Rc::new(move |this, window, cx| {
-            this.pending_automation_conflict = None;
-            this.app
-                .resolve_automation_conflict(conflict_key, switch_owner.clone());
-            this.reconcile_input_focus(window, cx);
-            this.notify_ui(cx);
+            this.resolve_pending_automation_conflict(
+                conflict_key,
+                switch_owner.clone(),
+                window,
+                cx,
+            );
         });
         modals.push(modal_shell(
             model,
@@ -2323,45 +2306,6 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
     }
 
     modals
-}
-
-fn meta_line(
-    label: &'static str,
-    value: String,
-    mono: bool,
-    t: ThemeTokens,
-    mono_font: &SharedString,
-) -> gpui::Div {
-    let mut val_div = div()
-        .w_full()
-        .min_w(px(0.))
-        .text_size(if mono { t.text_sm } else { t.text_md })
-        .text_color(t.text)
-        .child(value);
-    if mono {
-        val_div = val_div.font_family(mono_font.clone());
-    }
-    vstack(2.)
-        .w_full()
-        .min_w(px(0.))
-        .child(
-            div()
-                .text_size(t.text_xs)
-                .text_color(t.text_dim)
-                .child(label),
-        )
-        .child(val_div)
-}
-
-fn format_digest_chunks(digest: &[u8; 32]) -> String {
-    let mut out = String::with_capacity(digest.len() * 2 + digest.len() / 4);
-    for (i, byte) in digest.iter().enumerate() {
-        if i > 0 && i.is_multiple_of(4) {
-            out.push(' ');
-        }
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }
 
 #[cfg(test)]
@@ -2394,5 +2338,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn slot_render_context_is_non_reentrant() {
+        let bundle = Arc::new(iris_plugin_host::ValidatedWorkbenchBundle {
+            main_view: None,
+            auxiliary_views: Default::default(),
+            derived_scope: Default::default(),
+            locales: Default::default(),
+            default_locale: None,
+            icon_svgs: Default::default(),
+            decor_svgs: Default::default(),
+            component_slot_views: Default::default(),
+        });
+        let root_ctx = WorkbenchRenderCtx {
+            plugin_id: "host.workbench".into(),
+            digest_hex: "00".repeat(32),
+            workbench_instance_id: iris_api::v2::Id(1),
+            bundle: Arc::clone(&bundle),
+            active_locale: "en".into(),
+            system_locale: None,
+            tokens: ThemeTokens::resolve("graphite", None),
+            in_slot: false,
+        };
+        let slot_ctx = root_ctx
+            .enter_slot("plugin.slot".into(), "11".repeat(32), Arc::clone(&bundle))
+            .expect("top-level view may enter a component slot");
+        assert!(slot_ctx.in_slot);
+        // Re-entering any slot from within a slot view must be rejected to prevent recursion.
+        assert!(
+            slot_ctx
+                .enter_slot("plugin.slot".into(), "11".repeat(32), bundle)
+                .is_none()
+        );
     }
 }

@@ -3,10 +3,9 @@
 //! (click/wheel/side-button actions), and `Photo` (view defaults & filmstrip).
 
 use gpui::{
-    AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
+    AnyElement, App, Context, Div, Entity, IntoElement, ParentElement, Styled, Window, div,
+    prelude::FluentBuilder,
 };
-use iris_app::WorkbenchDomainChanges;
 use iris_core::locale::UiLocale;
 use iris_core::settings::Settings;
 use iris_core::store::FolderSkip;
@@ -15,7 +14,7 @@ use super::super::WindowShell;
 use super::super::kit::form::{
     StepAvailability, chip_button, segmented, setting_row, stepper_box, toggle,
 };
-use super::super::kit::{hstack, section_label, tab_strip_item, vstack};
+use super::super::kit::{hstack, section_label, vstack};
 use super::super::state::PlaybackView;
 use super::super::strings::settings::{self as s_str, media as s_media};
 use super::super::views::model_listener;
@@ -43,40 +42,7 @@ impl WindowShell {
     }
 }
 
-// These commands toggle the latest setting, even when a second click arrives
-// before the previous change has been painted.
-fn wb_listener(
-    model: &Entity<WindowShell>,
-    mutate: impl Fn(&mut WindowShell) -> WorkbenchDomainChanges + 'static,
-) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
-    model_listener(model, move |this, _, _, cx| {
-        let wb = mutate(this);
-        this.apply_workbench_changes(wb, None, cx);
-    })
-}
-
-fn render_view_tabs(
-    model: &Entity<WindowShell>,
-    current: PlaybackView,
-    loc: UiLocale,
-    t: ThemeTokens,
-    cx: &App,
-) -> Div {
-    super::sub_view_strip_container(t).children(VIEWS.into_iter().map(|view| {
-        tab_strip_item(
-            ("playback-view", view as usize),
-            s_media::playback_view_label(loc, view),
-            None,
-            view == current,
-            t,
-            cx,
-        )
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(model_listener(model, move |this, _, w, cx| {
-            this.show_playback_view(view, w, cx);
-        }))
-    }))
-}
+use super::wb_listener;
 
 fn folder_skip_controls(
     model: &Entity<WindowShell>,
@@ -558,6 +524,17 @@ pub(super) fn settings_playback(
 
     vstack(14.)
         .w_full()
-        .child(render_view_tabs(model, view, loc, t, cx))
+        .child(super::render_sub_view_tabs(
+            model,
+            "playback-view",
+            &VIEWS,
+            view,
+            |v| v as usize,
+            |v| s_media::playback_view_label(loc, v),
+            |_| None,
+            WindowShell::show_playback_view,
+            t,
+            cx,
+        ))
         .child(page)
 }

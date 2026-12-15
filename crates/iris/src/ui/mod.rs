@@ -1397,7 +1397,7 @@ impl Render for IrisWindow {
         let (updated_title, show_traffic_lights, needs_focus_reconcile, needs_viewport_unhide) = {
             let m = self.model.read(cx);
             let show_tl = platform::IS_MACOS && m.should_show_macos_traffic_lights();
-            let has_trusted_modal = m.has_host_consent() || m.has_trusted_workbench_modal();
+            let has_trusted_modal = m.has_trusted_modal();
             let reconcile = m.chrome.pending_focus_reconcile
                 || (!has_trusted_modal && m.plugins().modal().focus_pending())
                 || (has_trusted_modal && m.text_inputs.is_any_focused(window))

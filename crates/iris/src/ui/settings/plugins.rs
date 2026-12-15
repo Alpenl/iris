@@ -21,7 +21,7 @@ use super::super::WindowShell;
 use super::super::kit::form::{chip_button, setting_row, toggle};
 use super::super::kit::{
     Button, ButtonSize, ButtonVariant, badge_pill, ellipsis_text, hbetween, hstack, icon,
-    section_label, surface_card, tab_strip_item, vstack,
+    section_label, surface_card, vstack,
 };
 use super::super::state::{
     AppearanceView, BrowsePage, BuiltinDialog, PluginsView, SettingsTab, settings_keys,
@@ -137,41 +137,23 @@ pub(super) fn settings_plugins(
         (PluginsView::Permissions, _) => render_permissions_audit(model, m, loc, t, cx),
     };
 
+    let installed = list.len();
     vstack(14.)
         .w_full()
-        .child(render_view_tabs(model, view, list.len(), loc, t, cx))
-        .child(page)
-        .into_any_element()
-}
-
-fn render_view_tabs(
-    model: &Entity<WindowShell>,
-    current: PluginsView,
-    installed: usize,
-    loc: UiLocale,
-    t: ThemeTokens,
-    cx: &App,
-) -> Div {
-    super::sub_view_strip_container(t).children(VIEWS.into_iter().map(|view| {
-        let label = s_ws::plugins_view_label(loc, view);
-        let badge =
-            (view == PluginsView::Installed).then(|| SharedString::from(installed.to_string()));
-        tab_strip_item(
-            ("plugins-view", view as usize),
-            label,
-            badge,
-            view == current,
+        .child(super::render_sub_view_tabs(
+            model,
+            "plugins-view",
+            &VIEWS,
+            view,
+            |v| v as usize,
+            |v| s_ws::plugins_view_label(loc, v),
+            |v| (v == PluginsView::Installed).then(|| SharedString::from(installed.to_string())),
+            WindowShell::show_plugins_view,
             t,
             cx,
-        )
-        .role(Role::Tab)
-        .aria_label(label)
-        .aria_selected(view == current)
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(model_listener(model, move |this, _, w, cx| {
-            this.show_plugins_view(view, w, cx);
-        }))
-    }))
+        ))
+        .child(page)
+        .into_any_element()
 }
 
 // ── Safe Mode Plugin Management ───────────────────────────────────────────────

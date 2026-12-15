@@ -516,14 +516,14 @@ pub(super) fn render_app_menu(
                 AppMenuAction::ManagePlugins => (
                     "app-menu-manage-plugins".into(),
                     Icon::Puzzle,
-                    loc.pick("管理插件", "Manage Plugins").into(),
+                    super::strings::settings::workspace::safe_mode_manage_plugins_btn(loc).into(),
                     None,
                     false,
                 ),
                 AppMenuAction::RelaunchNormal => (
                     "app-menu-relaunch-normal".into(),
                     Icon::Refresh,
-                    loc.pick("正常重新启动", "Relaunch Normally").into(),
+                    super::strings::settings::workspace::safe_mode_relaunch_normal_btn(loc).into(),
                     None,
                     true,
                 ),
@@ -1137,7 +1137,7 @@ fn render_safe_mode_controls(
         return Vec::new();
     }
     let loc = m.ui_locale();
-    let badge_label = loc.pick("安全模式", "Safe Mode");
+    let badge_label = super::strings::settings::workspace::safe_mode_pill_label(loc);
     let reason_tip = match m.app.launch_mode().safe_mode_reason() {
         Some(SafeModeReason::CliFlag) => loc.pick(
             "已通过 --safe-mode 进入安全模式，插件与第三方主题均已禁用",
@@ -1193,10 +1193,11 @@ fn render_safe_mode_controls(
             label: if compact {
                 loc.pick("插件", "Plugins")
             } else {
-                loc.pick("管理插件", "Manage Plugins")
+                super::strings::settings::workspace::safe_mode_manage_plugins_btn(loc)
             }
             .into(),
-            aria_label: loc.pick("管理插件", "Manage Plugins").into(),
+            aria_label: super::strings::settings::workspace::safe_mode_manage_plugins_btn(loc)
+                .into(),
             tooltip_text: loc
                 .pick(
                     "打开插件设置以禁用或卸载异常插件",

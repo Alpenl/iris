@@ -21,12 +21,11 @@ use crate::ui::state::{
 /// Bilingual title so users can always locate the language switcher even in an unfamiliar language.
 pub(in crate::ui) const LANGUAGE_ROW_TITLE: &str = "语言 / Language";
 
-pub(in crate::ui) const fn modal_title(loc: UiLocale) -> &'static str {
-    loc.pick("设置", "Settings")
-}
-
-pub(in crate::ui) const fn search_placeholder(loc: UiLocale) -> &'static str {
-    loc.pick("搜索设置…", "Search settings…")
+l10n! {
+    pub(in crate::ui), {
+        modal_title => ("设置", "Settings");
+        search_placeholder => ("搜索设置…", "Search settings…");
+    }
 }
 
 pub(in crate::ui) const fn tab_label(loc: UiLocale, tab: SettingsTab) -> &'static str {
@@ -302,40 +301,18 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
 
 // ── Shared action labels ──────────────────────────────────────────────────────
 
-pub(in crate::ui) const fn confirm_again(loc: UiLocale) -> &'static str {
-    loc.pick("再次点击确认", "Click Again to Confirm")
-}
-
-pub(in crate::ui) const fn reset_default(loc: UiLocale) -> &'static str {
-    loc.pick("恢复默认", "Reset Default")
-}
-
-pub(in crate::ui) const fn apply_label(loc: UiLocale) -> &'static str {
-    loc.pick("应用", "Apply")
-}
-
-pub(in crate::ui) const fn cancel_label(loc: UiLocale) -> &'static str {
-    loc.pick("取消", "Cancel")
-}
-
-pub(in crate::ui) const fn clear_label(loc: UiLocale) -> &'static str {
-    loc.pick("清除", "Clear")
-}
-
-pub(in crate::ui) const fn unknown_value(loc: UiLocale) -> &'static str {
-    loc.pick("未知", "Unknown")
-}
-
-pub(in crate::ui) const fn clipboard_no_text(loc: UiLocale) -> &'static str {
-    loc.pick("剪贴板中没有文本内容", "Clipboard contains no text")
-}
-
-pub(in crate::ui) const fn export_json_btn(loc: UiLocale) -> &'static str {
-    loc.pick("导出 JSON", "Export JSON")
-}
-
-pub(in crate::ui) const fn import_json_btn(loc: UiLocale) -> &'static str {
-    loc.pick("导入 JSON", "Import JSON")
+l10n! {
+    pub(in crate::ui), {
+        confirm_again => ("再次点击确认", "Click Again to Confirm");
+        reset_default => ("恢复默认", "Reset Default");
+        apply_label => ("应用", "Apply");
+        cancel_label => ("取消", "Cancel");
+        clear_label => ("清除", "Clear");
+        unknown_value => ("未知", "Unknown");
+        clipboard_no_text => ("剪贴板中没有文本内容", "Clipboard contains no text");
+        export_json_btn => ("导出 JSON", "Export JSON");
+        import_json_btn => ("导入 JSON", "Import JSON");
+    }
 }
 
 // ── Settings modal chrome & search ────────────────────────────────────────────
@@ -347,26 +324,13 @@ pub(in crate::ui) fn write_blocked_title(loc: UiLocale, names: &str) -> String {
     }
 }
 
-pub(in crate::ui) const fn write_blocked_desc(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "无法安全读取或恢复这些配置。请先备份并检查原件，修复后重启 Iris。",
-        "Iris could not safely read or restore this configuration. Back up and check the files, then restart Iris after correcting the problem.",
-    )
-}
-
-pub(in crate::ui) const fn retry_settings_save(loc: UiLocale) -> &'static str {
-    loc.pick("重试保存", "Retry Save")
-}
-
-pub(in crate::ui) const fn settings_saved(loc: UiLocale) -> &'static str {
-    loc.pick("设置已保存", "Settings saved")
-}
-
-pub(in crate::ui) const fn settings_not_saved(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "设置已在本次使用中生效，但未能保存到 settings.conf。请检查可用空间和写入权限。",
-        "Changes are active for this session. Iris could not save settings.conf. Check free space and write permissions.",
-    )
+l10n! {
+    pub(in crate::ui), {
+        write_blocked_desc => ("无法安全读取或恢复这些配置。请先备份并检查原件，修复后重启 Iris。", "Iris could not safely read or restore this configuration. Back up and check the files, then restart Iris after correcting the problem.");
+        retry_settings_save => ("重试保存", "Retry Save");
+        settings_saved => ("设置已保存", "Settings saved");
+        settings_not_saved => ("设置已在本次使用中生效，但未能保存到 settings.conf。请检查可用空间和写入权限。", "Changes are active for this session. Iris could not save settings.conf. Check free space and write permissions.");
+    }
 }
 
 pub(in crate::ui) fn search_results_heading(loc: UiLocale, count: usize) -> String {
@@ -376,15 +340,11 @@ pub(in crate::ui) fn search_results_heading(loc: UiLocale, count: usize) -> Stri
     }
 }
 
-pub(in crate::ui) const fn clear_search_label(loc: UiLocale) -> &'static str {
-    loc.pick("清除搜索", "Clear Search")
-}
-
-pub(in crate::ui) const fn search_empty_hint(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "未找到匹配的设置项，试试输入“语言 / 主题 / 样式 / 字幕 / 快捷键 / 插件”",
-        "No matching settings. Try \"language / theme / style / subtitle / shortcut / plugin\".",
-    )
+l10n! {
+    pub(in crate::ui), {
+        clear_search_label => ("清除搜索", "Clear Search");
+        search_empty_hint => ("未找到匹配的设置项，试试输入“语言 / 主题 / 样式 / 字幕 / 快捷键 / 插件”", "No matching settings. Try \"language / theme / style / subtitle / shortcut / plugin\".");
+    }
 }
 
 // ── General & Appearance tabs ─────────────────────────────────────────────────
@@ -403,9 +363,7 @@ pub(in crate::ui) const fn language_row_desc(loc: UiLocale, is_macos: bool) -> &
     }
 }
 
-pub(in crate::ui) const fn locale_system_label(loc: UiLocale) -> &'static str {
-    loc.pick("跟随系统", "System")
-}
+l10n!(pub(in crate::ui) locale_system_label => ("跟随系统", "System"););
 
 pub(in crate::ui) fn locale_switched_toast(active: UiLocale, pref: AppLocale) -> String {
     let target = match pref {
@@ -433,53 +391,19 @@ pub(in crate::ui) fn plugin_theme_switched_toast(loc: UiLocale, name: &str) -> S
     }
 }
 
-pub(in crate::ui) const fn plugin_theme_override_badge(loc: UiLocale) -> &'static str {
-    loc.pick("插件主题生效中", "Plugin Theme Active")
-}
-
-pub(in crate::ui) const fn theme_section_title(loc: UiLocale) -> &'static str {
-    loc.pick("色彩与面板主题", "Color & Panel Themes")
-}
-
-pub(in crate::ui) const fn theme_section_hint(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "内置深色 / 浅色工作台配色与已授权插件主题，实时无重启切换",
-        "Built-in dark / light palettes and granted plugin themes, applied live",
-    )
-}
-
-pub(in crate::ui) const fn enabled_plugin_themes_label(loc: UiLocale) -> &'static str {
-    loc.pick("已授权的插件主题", "Granted Plugin Themes")
-}
-
-pub(in crate::ui) const fn window_layout_section_title(loc: UiLocale) -> &'static str {
-    loc.pick("窗口与控制栏", "Window & Controls")
-}
-
-pub(in crate::ui) const fn window_layout_section_hint(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "无边框播放时，将指针移到顶部可显示工具栏，拖动画面可移动窗口。展开停靠侧栏后，工具栏保持显示。",
-        "In frameless playback, move to the top to show the toolbar or drag the picture to move the window. The toolbar stays visible with a docked sidebar.",
-    )
-}
-
-pub(in crate::ui) const fn window_frame_label(loc: UiLocale) -> &'static str {
-    loc.pick("窗口", "Window")
-}
-
-pub(in crate::ui) const fn dock_style_label(loc: UiLocale) -> &'static str {
-    loc.pick("控制栏", "Controls")
-}
-
-pub(in crate::ui) const fn dock_precision_controls_label(loc: UiLocale) -> &'static str {
-    loc.pick("控制栏精修工具", "Dock Precision Controls")
-}
-
-pub(in crate::ui) const fn dock_precision_controls_hint(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "在底部控制栏显示逐帧步进（-1f / +1f）与 A-B 循环按钮",
-        "Show frame-step (-1f / +1f) and A-B loop buttons on the dock",
-    )
+l10n! {
+    pub(in crate::ui), {
+        plugin_theme_override_badge => ("插件主题生效中", "Plugin Theme Active");
+        theme_section_title => ("色彩与面板主题", "Color & Panel Themes");
+        theme_section_hint => ("内置深色 / 浅色工作台配色与已授权插件主题，实时无重启切换", "Built-in dark / light palettes and granted plugin themes, applied live");
+        enabled_plugin_themes_label => ("已授权的插件主题", "Granted Plugin Themes");
+        window_layout_section_title => ("窗口与控制栏", "Window & Controls");
+        window_layout_section_hint => ("无边框播放时，将指针移到顶部可显示工具栏，拖动画面可移动窗口。展开停靠侧栏后，工具栏保持显示。", "In frameless playback, move to the top to show the toolbar or drag the picture to move the window. The toolbar stays visible with a docked sidebar.");
+        window_frame_label => ("窗口", "Window");
+        dock_style_label => ("控制栏", "Controls");
+        dock_precision_controls_label => ("控制栏精修工具", "Dock Precision Controls");
+        dock_precision_controls_hint => ("在底部控制栏显示逐帧步进（-1f / +1f）与 A-B 循环按钮", "Show frame-step (-1f / +1f) and A-B loop buttons on the dock");
+    }
 }
 
 pub(in crate::ui) const fn window_frame_options(loc: UiLocale) -> [(&'static str, WindowFrame); 2] {
@@ -505,26 +429,13 @@ pub(in crate::ui) fn ui_size_detail(loc: UiLocale, text: f32, icon: f32) -> Stri
     )
 }
 
-pub(in crate::ui) const fn ui_size_title(loc: UiLocale) -> &'static str {
-    loc.pick("界面大小", "Interface Size")
-}
-
-pub(in crate::ui) const fn ui_size_hint(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "文字、图标和按钮一起变，不影响画面和字幕",
-        "Text, icons and buttons resize together; video and subtitles stay unchanged",
-    )
-}
-
-pub(in crate::ui) const fn sidebar_side_title(loc: UiLocale) -> &'static str {
-    loc.pick("侧栏停靠位置", "Sidebar Dock Side")
-}
-
-pub(in crate::ui) const fn sidebar_side_hint(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "全屏时将鼠标移到这一侧的屏幕边缘可展开侧栏，移回画面可收起",
-        "Move the cursor to this screen edge in fullscreen to reveal the sidebar",
-    )
+l10n! {
+    pub(in crate::ui), {
+        ui_size_title => ("界面大小", "Interface Size");
+        ui_size_hint => ("文字、图标和按钮一起变，不影响画面和字幕", "Text, icons and buttons resize together; video and subtitles stay unchanged");
+        sidebar_side_title => ("侧栏停靠位置", "Sidebar Dock Side");
+        sidebar_side_hint => ("全屏时将鼠标移到这一侧的屏幕边缘可展开侧栏，移回画面可收起", "Move the cursor to this screen edge in fullscreen to reveal the sidebar");
+    }
 }
 
 pub(in crate::ui) const fn side_options(loc: UiLocale) -> [(&'static str, Side); 2] {
@@ -534,30 +445,14 @@ pub(in crate::ui) const fn side_options(loc: UiLocale) -> [(&'static str, Side);
     ]
 }
 
-pub(in crate::ui) const fn sidebar_width_title(loc: UiLocale) -> &'static str {
-    loc.pick("侧栏面板宽度", "Sidebar Width")
-}
-
-pub(in crate::ui) const fn sidebar_width_hint(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "默认随窗口宽度自适应；可拖拽侧栏边缘手动调节，双击分隔边恢复自动",
-        "Adapts automatically to window width; drag the sidebar edge to customize, or double-click the resize handle to restore Auto",
-    )
-}
-
-pub(in crate::ui) const fn sidebar_width_auto_label(loc: UiLocale) -> &'static str {
-    loc.pick("自动", "Auto")
-}
-
-pub(in crate::ui) const fn sidebar_row_density_title(loc: UiLocale) -> &'static str {
-    loc.pick("侧栏列表行高", "Sidebar List Height")
-}
-
-pub(in crate::ui) const fn sidebar_row_density_hint(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "在 2× 大封面视图（16:9 缩略图与双行标题）与 1× 紧凑单行列表之间切换",
-        "Switch between 2× large cover rows (16:9 thumbnails and 2-line titles) and 1× compact single-line rows",
-    )
+l10n! {
+    pub(in crate::ui), {
+        sidebar_width_title => ("侧栏面板宽度", "Sidebar Width");
+        sidebar_width_hint => ("默认随窗口宽度自适应；可拖拽侧栏边缘手动调节，双击分隔边恢复自动", "Adapts automatically to window width; drag the sidebar edge to customize, or double-click the resize handle to restore Auto");
+        sidebar_width_auto_label => ("自动", "Auto");
+        sidebar_row_density_title => ("侧栏列表行高", "Sidebar List Height");
+        sidebar_row_density_hint => ("在 2× 大封面视图（16:9 缩略图与双行标题）与 1× 紧凑单行列表之间切换", "Switch between 2× large cover rows (16:9 thumbnails and 2-line titles) and 1× compact single-line rows");
+    }
 }
 
 pub(in crate::ui) const fn sidebar_row_density_options(
@@ -592,15 +487,11 @@ pub(in crate::ui) const fn window_startup_options(loc: UiLocale) -> [(&'static s
     ]
 }
 
-pub(in crate::ui) const fn privacy_mode_title(loc: UiLocale) -> &'static str {
-    loc.pick("隐私模式", "Privacy Mode")
-}
-
-pub(in crate::ui) const fn privacy_mode_hint(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "开启后不再记录最近打开与播放进度，隐藏欢迎页及侧栏中的历史记录，并清理系统任务栏 / 最近文档列表（不会删除既有历史文件）",
-        "Pause recording recent items and playback progress, hide history lists in the welcome screen and sidebar, and clear OS taskbar / recent documents (keeps existing saved records intact)",
-    )
+l10n! {
+    pub(in crate::ui), {
+        privacy_mode_title => ("隐私模式", "Privacy Mode");
+        privacy_mode_hint => ("开启后不再记录最近打开与播放进度，隐藏欢迎页及侧栏中的历史记录，并清理系统任务栏 / 最近文档列表（不会删除既有历史文件）", "Pause recording recent items and playback progress, hide history lists in the welcome screen and sidebar, and clear OS taskbar / recent documents (keeps existing saved records intact)");
+    }
 }
 
 pub(in crate::ui) const fn privacy_mode_options(loc: UiLocale) -> [(&'static str, bool); 2] {
@@ -610,15 +501,11 @@ pub(in crate::ui) const fn privacy_mode_options(loc: UiLocale) -> [(&'static str
     ]
 }
 
-pub(in crate::ui) const fn clear_recent_and_taskbar_btn(loc: UiLocale) -> &'static str {
-    loc.pick("清除最近播放与任务栏记录", "Clear Recent & Taskbar History")
-}
-
-pub(in crate::ui) const fn recent_history_cleared(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "已清空最近播放记录，并已请求系统清理最近项目。",
-        "Cleared recent items in Iris and asked the system to clear its list.",
-    )
+l10n! {
+    pub(in crate::ui), {
+        clear_recent_and_taskbar_btn => ("清除最近播放与任务栏记录", "Clear Recent & Taskbar History");
+        recent_history_cleared => ("已清空最近播放记录，并已请求系统清理最近项目。", "Cleared recent items in Iris and asked the system to clear its list.");
+    }
 }
 
 pub(in crate::ui) const fn recent_history_clear_error(
@@ -641,15 +528,11 @@ pub(in crate::ui) const fn recent_history_clear_error(
     }
 }
 
-pub(in crate::ui) const fn fit_window_to_video_title(loc: UiLocale) -> &'static str {
-    loc.pick("窗口贴合视频", "Fit Window to Video")
-}
-
-pub(in crate::ui) const fn fit_window_to_video_hint(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "窗口模式下按视频比例调整尺寸并在拖边缩放时保持比例（仅视频；展开侧栏浏览时自动暂停）",
-        "Match windowed frame to video aspect ratio and lock proportion while resizing (video only; paused while sidebar is open)",
-    )
+l10n! {
+    pub(in crate::ui), {
+        fit_window_to_video_title => ("窗口贴合视频", "Fit Window to Video");
+        fit_window_to_video_hint => ("窗口模式下按视频比例调整尺寸并在拖边缩放时保持比例（仅视频；展开侧栏浏览时自动暂停）", "Match windowed frame to video aspect ratio and lock proportion while resizing (video only; paused while sidebar is open)");
+    }
 }
 
 pub(in crate::ui) const fn fit_window_to_video_options(
@@ -661,15 +544,11 @@ pub(in crate::ui) const fn fit_window_to_video_options(
     ]
 }
 
-pub(in crate::ui) const fn osd_anchor_title(loc: UiLocale) -> &'static str {
-    loc.pick("OSD 提示位置", "OSD Position")
-}
-
-pub(in crate::ui) const fn osd_anchor_hint(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "音量、倍速与提示消息在视口中的停靠锚点",
-        "Viewport anchor for volume, speed, and status OSD notifications",
-    )
+l10n! {
+    pub(in crate::ui), {
+        osd_anchor_title => ("OSD 提示位置", "OSD Position");
+        osd_anchor_hint => ("音量、倍速与提示消息在视口中的停靠锚点", "Viewport anchor for volume, speed, and status OSD notifications");
+    }
 }
 
 pub(in crate::ui) const fn osd_anchor_options(loc: UiLocale) -> [(&'static str, OsdAnchor); 4] {
@@ -684,77 +563,25 @@ pub(in crate::ui) const fn osd_anchor_options(loc: UiLocale) -> [(&'static str, 
     ]
 }
 
-pub(in crate::ui) const fn fullscreen_hide_title(loc: UiLocale) -> &'static str {
-    loc.pick("自动隐藏延迟", "Controls Auto-Hide Delay")
-}
-
-pub(in crate::ui) const fn fullscreen_hide_hint(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "鼠标静止多久后自动隐藏播放控制栏与光标",
-        "Idle delay before auto-hiding the playback controls and cursor",
-    )
-}
-
-pub(in crate::ui) const fn custom_fonts_title(loc: UiLocale) -> &'static str {
-    loc.pick("界面与等宽字体", "UI & Monospace Fonts")
-}
-
-pub(in crate::ui) const fn custom_fonts_hint(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "留空时使用内置 Space Grotesk / IBM Plex Mono，可填写系统已安装字体家族名",
-        "Leave blank for built-in Space Grotesk / IBM Plex Mono, or enter an installed font family",
-    )
-}
-
-pub(in crate::ui) const fn apply_fonts_btn(loc: UiLocale) -> &'static str {
-    loc.pick("应用字体", "Apply Fonts")
-}
-
-pub(in crate::ui) const fn fonts_applied_toast(loc: UiLocale) -> &'static str {
-    loc.pick("已应用字体设置", "Applied font settings")
-}
-
-pub(in crate::ui) const fn fonts_reset_toast(loc: UiLocale) -> &'static str {
-    loc.pick("已恢复默认内置字体", "Restored built-in fonts")
-}
-
-pub(in crate::ui) const fn ui_font_label(loc: UiLocale) -> &'static str {
-    loc.pick("界面字体 (UI Font)", "UI Font")
-}
-
-pub(in crate::ui) const fn ui_font_placeholder(loc: UiLocale) -> &'static str {
-    loc.pick("默认：Space Grotesk", "Default: Space Grotesk")
-}
-
-pub(in crate::ui) const fn mono_font_label(loc: UiLocale) -> &'static str {
-    loc.pick("等宽字体 (Mono Font)", "Monospace Font")
-}
-
-pub(in crate::ui) const fn mono_font_placeholder(loc: UiLocale) -> &'static str {
-    loc.pick("默认：IBM Plex Mono", "Default: IBM Plex Mono")
-}
-
-pub(in crate::ui) const fn config_paths_section_label(loc: UiLocale) -> &'static str {
-    loc.pick("配置与日志路径", "Config & Log Paths")
-}
-
-pub(in crate::ui) const fn history_cleanup_section_label(loc: UiLocale) -> &'static str {
-    loc.pick("历史清理", "History Cleanup")
-}
-
-pub(in crate::ui) const fn config_dir_title(loc: UiLocale) -> &'static str {
-    loc.pick("配置与数据目录", "Config & Data Folder")
-}
-
-pub(in crate::ui) const fn runtime_log_title(loc: UiLocale) -> &'static str {
-    loc.pick("运行日志（自动轮转）", "Runtime Log (Rotating)")
-}
-
-pub(in crate::ui) const fn events_log_title(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "结构化诊断事件（JSONL）",
-        "Structured Diagnostic Events (JSONL)",
-    )
+l10n! {
+    pub(in crate::ui), {
+        fullscreen_hide_title => ("自动隐藏延迟", "Controls Auto-Hide Delay");
+        fullscreen_hide_hint => ("鼠标静止多久后自动隐藏播放控制栏与光标", "Idle delay before auto-hiding the playback controls and cursor");
+        custom_fonts_title => ("界面与等宽字体", "UI & Monospace Fonts");
+        custom_fonts_hint => ("留空时使用内置 Space Grotesk / IBM Plex Mono，可填写系统已安装字体家族名", "Leave blank for built-in Space Grotesk / IBM Plex Mono, or enter an installed font family");
+        apply_fonts_btn => ("应用字体", "Apply Fonts");
+        fonts_applied_toast => ("已应用字体设置", "Applied font settings");
+        fonts_reset_toast => ("已恢复默认内置字体", "Restored built-in fonts");
+        ui_font_label => ("界面字体 (UI Font)", "UI Font");
+        ui_font_placeholder => ("默认：Space Grotesk", "Default: Space Grotesk");
+        mono_font_label => ("等宽字体 (Mono Font)", "Monospace Font");
+        mono_font_placeholder => ("默认：IBM Plex Mono", "Default: IBM Plex Mono");
+        config_paths_section_label => ("配置与日志路径", "Config & Log Paths");
+        history_cleanup_section_label => ("历史清理", "History Cleanup");
+        config_dir_title => ("配置与数据目录", "Config & Data Folder");
+        runtime_log_title => ("运行日志（自动轮转）", "Runtime Log (Rotating)");
+        events_log_title => ("结构化诊断事件（JSONL）", "Structured Diagnostic Events (JSONL)");
+    }
 }
 
 pub(in crate::ui) fn log_write_notice(
@@ -791,19 +618,12 @@ pub(in crate::ui) fn log_write_notice(
     })
 }
 
-pub(in crate::ui) const fn recent_history_title(loc: UiLocale) -> &'static str {
-    loc.pick("最近打开记录", "Recent History")
-}
-
-pub(in crate::ui) const fn recent_history_hint(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "管理欢迎页、侧栏「继续观看」与系统任务栏 / 最近文档中的历史记录，支持清理失效本地条目或全部清除",
-        "Manage recent items shown on the welcome screen, Continue Watching sidebar, and OS taskbar / recent documents; prune missing local files or clear all",
-    )
-}
-
-pub(in crate::ui) const fn prune_missing_btn(loc: UiLocale) -> &'static str {
-    loc.pick("清理失效", "Prune Missing")
+l10n! {
+    pub(in crate::ui), {
+        recent_history_title => ("最近打开记录", "Recent History");
+        recent_history_hint => ("管理欢迎页、侧栏「继续观看」与系统任务栏 / 最近文档中的历史记录，支持清理失效本地条目或全部清除", "Manage recent items shown on the welcome screen, Continue Watching sidebar, and OS taskbar / recent documents; prune missing local files or clear all");
+        prune_missing_btn => ("清理失效", "Prune Missing");
+    }
 }
 
 pub(in crate::ui) fn pruned_missing_toast(loc: UiLocale, count: usize) -> String {
@@ -821,19 +641,12 @@ pub(in crate::ui) fn pruned_missing_toast(loc: UiLocale, count: usize) -> String
     }
 }
 
-pub(in crate::ui) const fn progress_history_title(loc: UiLocale) -> &'static str {
-    loc.pick("播放进度历史", "Playback Progress History")
-}
-
-pub(in crate::ui) const fn progress_history_hint(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "清除所有本地与远程媒体的续播时间点，收藏列表不受影响",
-        "Clear saved resume timestamps for local and remote media; favorites stay intact",
-    )
-}
-
-pub(in crate::ui) const fn clear_progress_btn(loc: UiLocale) -> &'static str {
-    loc.pick("清除进度", "Clear Progress")
+l10n! {
+    pub(in crate::ui), {
+        progress_history_title => ("播放进度历史", "Playback Progress History");
+        progress_history_hint => ("清除所有本地与远程媒体的续播时间点，收藏列表不受影响", "Clear saved resume timestamps for local and remote media; favorites stay intact");
+        clear_progress_btn => ("清除进度", "Clear Progress");
+    }
 }
 
 pub(in crate::ui) fn cleared_progress_toast(loc: UiLocale, count: usize) -> String {
@@ -1248,10 +1061,6 @@ mod tests {
                 workspace::plugin_workbench_exit_btn(UiLocale::En),
             ),
             (
-                workspace::workbench_consent_title(UiLocale::ZhHans),
-                workspace::workbench_consent_title(UiLocale::En),
-            ),
-            (
                 workspace::workbench_consent_confirm_btn(UiLocale::ZhHans),
                 workspace::workbench_consent_confirm_btn(UiLocale::En),
             ),
@@ -1380,26 +1189,10 @@ mod tests {
             workspace::plugin_retry_started_toast(UiLocale::En, "Demo"),
             workspace::plugin_workbench_desc(UiLocale::En, false, 1, true),
             workspace::plugin_workbench_desc(UiLocale::En, true, 0, true),
-            workspace::workbench_consent_desc(UiLocale::En, "Amber Dial"),
-            workspace::workbench_exit_reason_notice(
-                UiLocale::En,
-                &iris_app::WorkbenchExitReason::UserExit,
-            ),
-            workspace::workbench_exit_reason_notice(
-                UiLocale::En,
-                &iris_app::WorkbenchExitReason::FatalFault("trap".into()),
-            ),
             workspace::safe_mode_inventory_summary(UiLocale::En, 3, 1),
             workspace::safe_mode_record_corrupt_badge(UiLocale::En, "I/O error"),
             workspace::safe_mode_disabled_toast(UiLocale::En, "Demo"),
             workspace::safe_mode_uninstalled_toast(UiLocale::En, "Demo"),
-            workspace::subtitle_transfer_consent_local_desc(UiLocale::En, "Sub", "Track 1"),
-            workspace::subtitle_transfer_consent_hosted_desc(
-                UiLocale::En,
-                "Sub",
-                "Track 1",
-                "https://api.example.com/translate",
-            ),
             workspace::plugin_sources_desc(UiLocale::En, 0, 2),
             workspace::plugin_sources_summary_more(UiLocale::En, 3),
         ] {

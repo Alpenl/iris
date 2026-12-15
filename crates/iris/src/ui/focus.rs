@@ -141,7 +141,7 @@ impl WindowShell {
             || palette_closed
             || form_focused
             || (recorder_focused && !recording);
-        let covering_form = self.has_host_consent() || self.overlays.dialog.is_some() || recording;
+        let covering_form = self.has_trusted_modal() || self.overlays.dialog.is_some() || recording;
         let focused_field = if form_focused {
             ti.active_form_key.as_deref()
         } else {
@@ -403,6 +403,50 @@ mod tests {
         assert_eq!(
             FocusTarget::Form(field.into()).validated(&inputs, true, |_| true),
             FocusTarget::Viewport
+        );
+    }
+
+    #[test]
+    fn trusted_workbench_modal_keeps_covered_settings_field_parked_until_dismissed() {
+        let mut overlays = OverlayState {
+            settings_open: true,
+            ..Default::default()
+        };
+        let mut inputs = TextInputBuffers::default();
+        // 1. Settings opens (establishing `origin`), then user focuses Global Search.
+        overlays.focus.capture(&mut inputs, false, false);
+        let field = settings_keys::GLOBAL_SEARCH;
+        inputs
+            .form_fields
+            .insert(field.into(), TextInputState::with_text("query"));
+        inputs.active_form_key = Some(field.into());
+
+        // 2. Trusted workbench modal opens over focused Settings Global Search:
+        //    capture saves `covered_field`, and while `has_trusted_modal` is true
+        //    (`covering_form == true`) `release` must NOT pop and refocus `form_focus`.
+        overlays.focus.capture(&mut inputs, false, true);
+        let has_trusted_modal = true;
+        let blocking = overlays.has_menu_or_modal() || has_trusted_modal;
+        let covering_form = has_trusted_modal || overlays.dialog.is_some();
+        assert_eq!(
+            overlays.focus.release(blocking, covering_form, true, None),
+            None
+        );
+        assert!(overlays.focus.active());
+
+        // 3. Once the trusted workbench modal closes, focus returns cleanly to Settings search.
+        let has_trusted_modal = false;
+        let blocking = overlays.has_menu_or_modal() || has_trusted_modal;
+        let covering_form = has_trusted_modal || overlays.dialog.is_some();
+        let target = overlays
+            .focus
+            .release(blocking, covering_form, true, None)
+            .expect("restores covered settings field");
+        assert_eq!(
+            target.validated(&inputs, false, |key| {
+                !has_trusted_modal && overlays.is_settings_form_key_visible(key, true)
+            }),
+            FocusTarget::Form(field.into())
         );
     }
 }
