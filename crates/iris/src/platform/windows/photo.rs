@@ -336,7 +336,10 @@ mod tests {
         assert_eq!(frame.source, (192, 128));
         assert_eq!(frame.size, (96, 64));
         assert_eq!(frame.bytes, 96 * 64 * 4);
-        assert!(frame.bgra.chunks_exact(4).all(|p| p == [0, 255, 255, 255]));
+        let (pixels, remainder) = frame.bgra.as_chunks::<4>();
+        assert!(remainder.is_empty());
+        assert_eq!(pixels.len(), 96 * 64);
+        assert!(pixels.iter().all(|&p| p == [0, 255, 255, 255]));
 
         // RGB fits in 32 MiB at 4096 x 2049, but the full BGRA plane does not.
         data[21..25].copy_from_slice(&(4095_u32 | (2048 << 14)).to_le_bytes());
