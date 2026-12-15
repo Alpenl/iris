@@ -120,16 +120,28 @@ pub fn atomic_write(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()>
 }
 
 /// Reads a regular file up to `max_bytes`, returning `Ok(None)` if absent.
-/// Fails closed with `InvalidData` on symlinks, directories, special files, or size overflow.
+///
+/// Matches `std::fs::read_to_string` / `Settings::save_to` error semantics so callers can
+/// distinguish non-regular I/O targets from corrupt/oversized file contents:
+/// - Directory target -> `io::ErrorKind::IsADirectory`
+/// - Symlink or other non-regular object -> `io::ErrorKind::InvalidInput`
+/// - Regular file exceeding `max_bytes` -> `io::ErrorKind::InvalidData`
 pub fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
     let meta = match retry_sharing_violation(|| std::fs::symlink_metadata(path)) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    if !meta.file_type().is_file() {
+    let ft = meta.file_type();
+    if ft.is_dir() {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+            io::ErrorKind::IsADirectory,
+            "path is a directory",
+        ));
+    }
+    if !ft.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
             "path is not a regular file",
         ));
     }
@@ -145,9 +157,16 @@ pub fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> io::Result<Op
         Err(e) => return Err(e),
     };
     let open_meta = file.metadata()?;
-    if !open_meta.file_type().is_file() {
+    let open_ft = open_meta.file_type();
+    if open_ft.is_dir() {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+            io::ErrorKind::IsADirectory,
+            "opened target is a directory",
+        ));
+    }
+    if !open_ft.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
             "opened target is not a regular file",
         ));
     }
@@ -166,7 +185,8 @@ pub fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> io::Result<Op
 }
 
 /// Reads a regular UTF-8 text file up to `max_bytes`, returning `Ok(None)` if absent.
-/// Fails closed with `InvalidData` on symlinks, directories, size overflow, or invalid UTF-8.
+/// Returns `IsADirectory` / `InvalidInput` on non-regular paths and `InvalidData` on size
+/// overflow or invalid UTF-8.
 pub fn read_regular_utf8_bounded(path: &Path, max_bytes: usize) -> io::Result<Option<String>> {
     let Some(bytes) = read_regular_file_bounded(path, max_bytes)? else {
         return Ok(None);
@@ -378,6 +398,55 @@ mod tests {
         for bad in ["", ".", "..", "/"] {
             let err = atomic_write(Path::new(bad), b"x").unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn read_regular_bounded_distinguishes_non_regular_targets_from_invalid_data() {
+        use super::{read_regular_file_bounded, read_regular_utf8_bounded};
+
+        let dir = TestDir::new("fs-read-regular");
+        let missing = dir.join("missing.json");
+        assert_eq!(read_regular_file_bounded(&missing, 64).unwrap(), None);
+        assert_eq!(read_regular_utf8_bounded(&missing, 64).unwrap(), None);
+
+        let subdir = dir.join("as-dir.json");
+        std::fs::create_dir_all(&subdir).unwrap();
+        assert_eq!(
+            read_regular_file_bounded(&subdir, 64).unwrap_err().kind(),
+            io::ErrorKind::IsADirectory
+        );
+        assert_eq!(
+            read_regular_utf8_bounded(&subdir, 64).unwrap_err().kind(),
+            io::ErrorKind::IsADirectory
+        );
+
+        let regular = dir.join("ok.json");
+        std::fs::write(&regular, "hello").unwrap();
+        assert_eq!(
+            read_regular_utf8_bounded(&regular, 64).unwrap().as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            read_regular_file_bounded(&regular, 4).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let bad_utf8 = dir.join("bad-utf8.json");
+        std::fs::write(&bad_utf8, [0xFF, 0xFE]).unwrap();
+        assert_eq!(
+            read_regular_utf8_bounded(&bad_utf8, 64).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.json");
+            std::os::unix::fs::symlink(&regular, &link).unwrap();
+            assert_eq!(
+                read_regular_file_bounded(&link, 64).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
         }
     }
 }

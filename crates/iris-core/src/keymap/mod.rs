@@ -870,8 +870,7 @@ impl Keymap {
             scheme: self.scheme,
             overrides: self.overrides.clone(),
         };
-        serde_json::to_string_pretty(&payload)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        serde_json::to_string_pretty(&payload).map_err(std::io::Error::other)
     }
 
     /// Validates a serialized keymap JSON payload using bounded JSON decoding (`<= 256 KiB`,
@@ -910,6 +909,11 @@ impl Keymap {
         {
             if next.is_write_blocked() {
                 self.write_blocked.block();
+                log::warn!(
+                    "saving keymap to {} blocked due to unreadable or incompatible disk file: {err}",
+                    path.display()
+                );
+                return Err(KeymapImportError::WriteBlocked);
             }
             log::error!("saving keymap to {} failed: {err}", path.display());
             return Err(KeymapImportError::Io(err));
@@ -1501,8 +1505,19 @@ mod tests {
             .import_json(payload)
             .expect_err("unwritable keymap target must fail closed");
         assert!(matches!(err, KeymapImportError::Io(_)));
+        assert!(!km.is_write_blocked());
         assert_eq!(km.scheme, prior_scheme);
         assert_eq!(km.overrides, prior_overrides);
+
+        // Repeated I/O failure on a directory target stays `Io` (not permanently write-blocked),
+        // and recovers cleanly once the obstruction is removed.
+        assert!(matches!(
+            km.import_json(payload),
+            Err(KeymapImportError::Io(_))
+        ));
+        std::fs::remove_dir_all(&target).unwrap();
+        assert_eq!(km.import_json(payload).unwrap(), 1);
+        assert_eq!(km.scheme, KeymapScheme::Iina);
     }
 
     #[test]
@@ -1520,6 +1535,20 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(km.is_write_blocked());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), future_json);
+
+        // Late corruption discovered during `import_json` immediately returns `WriteBlocked`.
+        let mut live_import = Keymap::load_from(&dir.join("keymap-late-import.json"));
+        live_import.set_binding("toggle_favorite", "shift-f".into());
+        std::fs::write(dir.join("keymap-late-import.json"), future_json).unwrap();
+        assert!(matches!(
+            live_import.import_json(r#"{"scheme":"mpv_classic","overrides":{}}"#),
+            Err(KeymapImportError::WriteBlocked)
+        ));
+        assert!(live_import.is_write_blocked());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("keymap-late-import.json")).unwrap(),
+            future_json
+        );
 
         // Subsequent mutations via save() remain blocked.
         km.set_binding("toggle_loop", "m".into());

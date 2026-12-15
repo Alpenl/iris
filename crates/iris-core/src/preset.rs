@@ -1539,9 +1539,20 @@ mod tests {
             plugins: None,
             open_source: None,
         };
-        assert!(mgr.save_custom(second).is_err());
+        assert!(mgr.save_custom(second.clone()).is_err());
         assert!(mgr.is_write_blocked());
         assert!(mgr.get("beta").is_none());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), future_json);
+
+        // Replacing presets.json with a directory fails the save without latching write_blocked,
+        // and recovers once the directory obstruction is removed.
+        let io_path = dir.join("presets-io.json");
+        let mut io_mgr = PresetManager::load_from(&io_path);
+        std::fs::create_dir_all(&io_path).unwrap();
+        assert!(io_mgr.save_custom(second.clone()).is_err());
+        assert!(!io_mgr.is_write_blocked());
+        assert!(io_mgr.get("beta").is_none());
+        std::fs::remove_dir_all(&io_path).unwrap();
+        assert_eq!(io_mgr.save_custom(second).unwrap(), "beta");
     }
 }

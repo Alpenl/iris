@@ -296,7 +296,7 @@ impl LocationStore {
         let json = serde_json::to_string_pretty(&PersistedLocationsRef {
             bookmarks: &self.bookmarks,
         })
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        .map_err(std::io::Error::other)?;
         if json.len() > MAX_LOCATIONS_JSON_BYTES {
             return Err(std::io::Error::other(format!(
                 "locations.json exceeds {MAX_LOCATIONS_JSON_BYTES} bytes"
@@ -470,10 +470,16 @@ mod tests {
             folder_id: None,
         }];
         let err = store
-            .replace_bookmarks(replacement)
+            .replace_bookmarks(replacement.clone())
             .expect_err("unwritable locations.json target must fail closed");
-        assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(err.kind(), std::io::ErrorKind::IsADirectory);
+        assert!(!store.is_write_blocked());
         assert_eq!(store.bookmarks, vec![original]);
+
+        // Removing the directory obstruction allows subsequent saves to succeed without restart.
+        std::fs::remove_dir_all(&file).unwrap();
+        assert_eq!(store.replace_bookmarks(replacement.clone()).unwrap(), 1);
+        assert_eq!(store.bookmarks, replacement);
     }
 
     #[test]
