@@ -1,4 +1,4 @@
-//! Bounded WIC and transparent WebP decoding. No COM object or borrowed memory crosses to the render thread.
+//! Bounded WIC and WebP decoding. No COM object or borrowed memory crosses to the render thread.
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek};
@@ -135,16 +135,16 @@ fn srgb(
     }
 }
 
-/// WIC's WebP extension is optional. The mpv YUVA fallback also darkens
-/// partially transparent colours. Use the bundled codec for bounded, untagged
-/// alpha stills and premultiply *before* scaling, just as WIC does for PNG.
-fn transparent_webp(
+/// WIC's WebP extension is optional. Keep untagged RGB and RGBA stills on
+/// the same native plane to avoid a cold mpv handoff just for opaque images.
+/// Premultiply before scaling, just as WIC does for PNG.
+fn still_webp(
     path: &Path,
     original: (u32, u32),
     size: (u32, u32),
     exif: OrientationTransform,
 ) -> Option<PhotoPixels> {
-    use image::{ColorType, ImageDecoder, RgbaImage, codecs::webp::WebPDecoder};
+    use image::{DynamicImage, ImageDecoder, codecs::webp::WebPDecoder};
     let file = File::open(path).ok()?;
     let length = file.metadata().ok()?.len();
     let mut input = BufReader::new(file);
@@ -156,20 +156,19 @@ fn transparent_webp(
     input.rewind().ok()?;
     let decoder = WebPDecoder::new(input).ok()?;
     if decoder.has_animation()
-        || decoder.color_type() != ColorType::Rgba8
         || decoder.dimensions() != original
-        // Unlike the WIC scaler, this decoder needs the full image first.
-        || decoder.total_bytes() > 32 << 20
+        // Bound the full four-channel plane before decoding, even for RGB
+        // input (three bytes per pixel) and downscaled previews.
+        || u64::from(original.0) * u64::from(original.1) * 4 > 32 << 20
     {
         return None;
     }
-    let mut bytes = vec![0; decoder.total_bytes() as usize];
-    decoder.read_image(&mut bytes).ok()?;
-    crate::platform::photo::premultiply_bgra(&mut bytes);
+    let mut pixels = DynamicImage::from_decoder(decoder).ok()?.into_rgba8();
+    crate::platform::photo::premultiply_bgra(pixels.as_mut());
     if original != size {
-        let pixels = RgbaImage::from_raw(original.0, original.1, bytes)?;
-        bytes = image::imageops::thumbnail(&pixels, size.0, size.1).into_raw();
+        pixels = image::imageops::thumbnail(&pixels, size.0, size.1);
     }
+    let bytes = pixels.into_raw();
     Some(PhotoPixels {
         source: exif.transformed_dimensions(original.0, original.1),
         size: exif.transformed_dimensions(size.0, size.1),
@@ -189,7 +188,7 @@ pub(crate) fn decode_photo(path: &Path, max_edge: u32) -> Option<PhotoPixels> {
         image::ImageFormat::Jpeg => GUID_ContainerFormatJpeg,
         image::ImageFormat::Png => GUID_ContainerFormatPng,
         image::ImageFormat::WebP if header.colour.is_none() => {
-            return transparent_webp(path, original, (w, h), exif);
+            return still_webp(path, original, (w, h), exif);
         }
         _ => return None,
     };
@@ -325,6 +324,23 @@ mod tests {
         assert_eq!(frame.size, (2, 1));
         assert_eq!(frame.bytes, 8);
         assert_eq!(&*frame.bgra, &[0, 0, 255, 255, 128, 0, 0, 128]);
+    }
+
+    #[test]
+    fn opaque_webp_uses_the_native_plane_and_bounds_expanded_pixels() {
+        // The animation suite's opaque yellow VP8L still. Its single-symbol
+        // Huffman tables encode the same colour for any canvas dimensions.
+        let mut data =
+            *b"RIFF\x18\0\0\0WEBPVP8L\x0b\0\0\0\x2f\xbf\xc0\x1f\0\xe8\x7f\xff\xa3\xff\x01\0";
+        let frame = decode(&data, 96).expect("opaque RGB WebP should stay native");
+        assert_eq!(frame.source, (192, 128));
+        assert_eq!(frame.size, (96, 64));
+        assert_eq!(frame.bytes, 96 * 64 * 4);
+        assert!(frame.bgra.chunks_exact(4).all(|p| p == [0, 255, 255, 255]));
+
+        // RGB fits in 32 MiB at 4096 x 2049, but the full BGRA plane does not.
+        data[21..25].copy_from_slice(&(4095_u32 | (2048 << 14)).to_le_bytes());
+        assert!(decode(&data, 96).is_none());
     }
 
     #[test]

@@ -18,7 +18,8 @@ def observations():
     for name, layouts in CHECKS["LAYOUTS"].items():
         playback = ((1, 100), (2, 550), (2, 1650), (3, 2300), (4, 3100)) if len(layouts) == 5 else ((0, 100), (0, 1200))
         samples[name] = [
-            dict(frame=i, paused=i == 2, ms=ms, rgb=[list(CHECKS["COLORS"][key]) for key in layout])
+            dict(frame=i, paused=i == 2, ms=ms, native=name != "fallback.bmp",
+                 rgb=[list(CHECKS["COLORS"][key]) for key in layout])
             for (i, ms), layout in zip(playback, layouts, strict=True)
         ]
     foreground = {"pixels": [list(CHECKS["COLORS"]["G"])] * 2}
@@ -47,6 +48,25 @@ class Animation(unittest.TestCase):
         self.assertEqual(data["motion.webp"].count(b"ANMF"), 3)
         self.assertNotIn(b"acTL", data["still.png"])
         self.assertNotIn(b"ANMF", data["still.webp"])
+        self.assertEqual(data["fallback.bmp"][:2], b"BM")
+
+    def test_native_webp_and_real_mpv_handoff_must_both_be_observed(self):
+        verify = CHECKS["verify_observations"]
+        for name, native in (("still.webp", False), ("still.webp", 1), ("fallback.bmp", True)):
+            data = observations()
+            data["handoffs"][-1][name][-1]["native"] = native
+            with self.subTest(name=name, native=native), self.assertRaises(ValueError):
+                verify(data)
+        data = observations()
+        del data["samples"]["fallback.bmp"]
+        with self.assertRaises(ValueError):
+            verify(data)
+        for name in ("still.webp", "fallback.bmp"):
+            data = observations()
+            for row in data["handoffs"][0][name]:
+                row["ms"] += CHECKS["PRESENTATION_LIMIT_MS"]
+            with self.subTest(late=name), self.assertRaises(ValueError):
+                verify(data)
 
     def test_foreground_retains_pause_privacy_and_frame_identity_across_failed_opens(self):
         verify = CHECKS["verify_observations"]
@@ -73,7 +93,7 @@ class Animation(unittest.TestCase):
         verify = CHECKS["verify_observations"]
         data = observations()
         rows = data["samples"]["still.png"]
-        rows.insert(0, dict(frame=0, paused=False, ms=20, rgb=[[255, 0, 0]] * 2))
+        rows.insert(0, dict(frame=0, paused=False, ms=20, native=True, rgb=[[255, 0, 0]] * 2))
         verify(data)
         for index, pixels in ((0, [[0, 255, 0]] * 2), (1, [[255, 0, 0]] * 2)):
             bad = deepcopy(data)
@@ -94,9 +114,9 @@ class Animation(unittest.TestCase):
             if change == "omit":
                 data["handoffs"].pop()
             elif change == "black":
-                rows.insert(0, dict(frame=0, paused=False, ms=20, rgb=[[0, 0, 0]] * 2))
+                rows.insert(0, dict(frame=0, paused=False, ms=20, native=True, rgb=[[0, 0, 0]] * 2))
             elif change == "old-swap":
-                rows.insert(0, dict(frame=0, paused=False, ms=20, rgb=[[255, 255, 0]] * 2))
+                rows.insert(0, dict(frame=0, paused=False, ms=20, native=True, rgb=[[0, 255, 0]] * 2))
             elif change == "stale":
                 rows[-1]["rgb"] = [[255, 0, 0]] * 2
             else:
@@ -109,8 +129,8 @@ class Animation(unittest.TestCase):
         data = observations()
         cover = [[14, 15, 17]] * 2
         rows = data["samples"]["still.png"]
-        rows.insert(0, dict(frame=0, paused=False, ms=28, rgb=cover))
-        rows.insert(0, dict(frame=0, paused=False, ms=11, rgb=[[255, 0, 0]] * 2))
+        rows.insert(0, dict(frame=0, paused=False, ms=28, native=True, rgb=cover))
+        rows.insert(0, dict(frame=0, paused=False, ms=11, native=True, rgb=[[255, 0, 0]] * 2))
         verify(data)
         for i, pixels in ((1, [[0, 0, 0]] * 2), (1, [[14, 15, 17], [255, 0, 0]]),
                           (1, [[14.0, 15, 17]] * 2), (2, cover), (3, cover)):

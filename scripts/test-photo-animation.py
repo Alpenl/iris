@@ -32,17 +32,18 @@ LAYOUTS = {
     "motion.webp": ("RR", "GR", "GR", "GB", "RR"),
     "still.png": ("MM", "MM"),
     "still.webp": ("YY", "YY"),
+    "fallback.bmp": ("GG", "GG"),
 }
 PAUSE_MS = max(HOLDS) + 200
 # The mpv load event precedes presentation. Track any outgoing surface until
 # the first new pixels, then require another matching still after a full hold.
-OUTGOING = {"still.png": "RR", "still.webp": "MM"}
+OUTGOING = {"still.png": "RR", "still.webp": "MM", "fallback.bmp": "YY"}
 PRESENTATION_LIMIT_MS = 1000
 # The first transition exercises a cold swap chain. Repeat with a populated
 # buffer so a previous still cannot stand in for the next native scene.
-# Leave yellow in mpv after each round. Accidentally revealing it during
+# Leave green in mpv after each round. Accidentally revealing it during
 # the next red → magenta handoff must fail, even on the third iteration.
-HANDOFF = ("motion.webp", "still.png", "still.webp")
+HANDOFF = ("motion.webp", *STILLS)
 REPEATS = 2
 
 
@@ -121,6 +122,7 @@ def verify_observations(data):
 def verify_samples(samples):
     for name, rows in samples.items():
         layouts = LAYOUTS[name]
+        expected_native = name != "fallback.bmp"
         if not isinstance(rows, list) or not 2 <= len(rows) <= 64:
             raise ValueError(f"missing or excessive captures for {name}")
         if name in MOTION:
@@ -130,7 +132,8 @@ def verify_samples(samples):
             layouts = (None,) * (len(rows) - 2) + layouts
         previous = -1
         for row, index, layout in zip(rows, sequence, layouts, strict=True):
-            if (not isinstance(row, dict) or set(row) != {"frame", "paused", "ms", "rgb"}
+            if (not isinstance(row, dict) or set(row) != {"frame", "paused", "ms", "rgb", "native"}
+                    or row["native"] is not expected_native
                     or type(row["frame"]) is not int or row["frame"] != index
                     or row["paused"] is not (index == 2)
                     or type(row["ms"]) is not int or not previous < row["ms"] <= 60_000):
@@ -202,12 +205,14 @@ def observe(s, path, foreground):
     animated = path.name in MOTION
     first = PIPELINE["opened"](s, path, native=True if animated else None)
     generation = first["photo_generation"]
+    native = first["photo_native"]
     start = time.monotonic()
     shots = []
 
     def state():
         current = interaction(s)
         check(current["photo_generation"] == generation and current["media_ready"], "media changed during sample")
+        check(current["photo_native"] is native, f"display backend changed for {path.name}")
         check(current["photo_animated"] is animated, f"wrong animation detection for {path.name}")
         return current["photo_animation_frame"], current["photo_animation_paused"]
 
@@ -235,7 +240,7 @@ def observe(s, path, foreground):
         after = state()
         check(after == (frame, frozen),
               f"{path.name} advanced from {(frame, frozen)} to {after} during {duration} ms capture")
-        shots.append((destination, rect, width, dict(frame=frame, paused=frozen, ms=elapsed)))
+        shots.append((destination, rect, width, dict(frame=frame, paused=frozen, ms=elapsed, native=native)))
 
     def read_pixels(shot):
         screenshot, (x, y, w, h), width, row = shot
@@ -262,8 +267,10 @@ def observe(s, path, foreground):
     else:
         # The session can be ready while GPUI's most recent scene is still
         # the loading cover. Require this generation's exposed scene first.
+        backend = "native" if native else "mpv"
         wait(lambda: interaction(s)["photo_viewport_scene"], lambda v: v == [generation, True],
-             f"exposed scene for {path.name}", timeout=PRESENTATION_LIMIT_MS / 1000)
+             f"exposed scene for {path.name} ({backend}, generation {generation})", timeout=PRESENTATION_LIMIT_MS / 1000)
+        print(f"{path.name} {backend} scene exposed at +{round((time.monotonic() - start) * 1000)} ms", flush=True)
         samples = []
 
         def presented():
