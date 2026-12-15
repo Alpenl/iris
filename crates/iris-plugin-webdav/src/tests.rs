@@ -488,6 +488,11 @@ fn directory_children_use_one_authority_and_one_decoded_path_level() {
     let mut xml = String::from("<d:multistatus xmlns:d='DAV:'>");
     for href in [
         "/dav/movie%201.mp4?opaque",
+        "/dav/movie 1.mp4#duplicate",
+        "/dav/影片%3F1.mp4#fragment",
+        "dav/?self",
+        "./dav/?child",
+        "/dav/%FF.mp4",
         "/DAV/a%20b/",
         "two.mp4",
         "//nas.example/dav/three.mp4",
@@ -514,10 +519,17 @@ fn directory_children_use_one_authority_and_one_decoded_path_level() {
             .iter()
             .map(|e| e.path.as_str())
             .collect::<Vec<_>>(),
-        ["/four.mp4", "/movie 1.mp4", "/three.mp4", "/two.mp4"]
+        [
+            "/four.mp4",
+            "/movie 1.mp4",
+            "/three.mp4",
+            "/two.mp4",
+            "/影片?1.mp4"
+        ]
     );
-    assert_eq!(listing.subfolders.len(), 1);
+    assert_eq!(listing.subfolders.len(), 2);
     assert_eq!(listing.subfolders[0].path, "/a b");
+    assert_eq!(listing.subfolders[1].path, "/dav");
 }
 
 #[test]

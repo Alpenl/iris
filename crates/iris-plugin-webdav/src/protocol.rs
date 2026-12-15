@@ -147,9 +147,14 @@ fn clean_segments(raw_path: &str) -> Vec<&str> {
 }
 
 fn decoded_segment(part: &str) -> Option<std::borrow::Cow<'_, str>> {
-    let decoded = percent_decode_str(part).decode_utf8().ok()?;
-    (!matches!(decoded.as_ref(), "." | "..") && !decoded.contains(['/', '\\', '\0']))
-        .then_some(decoded)
+    let decoded = if part.as_bytes().contains(&b'%') {
+        percent_decode_str(part).decode_utf8().ok()?
+    } else {
+        std::borrow::Cow::Borrowed(part)
+    };
+    (!matches!(decoded.as_ref(), "." | "..")
+        && !decoded.bytes().any(|b| matches!(b, b'/' | b'\\' | 0)))
+    .then_some(decoded)
 }
 
 fn href_segments(path: &str) -> Option<Vec<String>> {
@@ -163,13 +168,27 @@ fn href_segments(path: &str) -> Option<Vec<String>> {
 /// authority. Resolve every other form (including //host) against the request.
 /// Both use the same decoded, exactly-one-child scope check.
 fn listing_child(request: &Url, parent: &[String], href: &str) -> Option<(String, bool)> {
-    if href.contains('\\') || href.bytes().any(|b| b.is_ascii_control()) {
+    if href.bytes().any(|b| b == b'\\' || b.is_ascii_control()) {
         return None;
     }
+    let raw_path = href
+        .bytes()
+        .position(|b| matches!(b, b'?' | b'#'))
+        .map_or(href, |end| &href[..end]);
     let resolved;
-    let path = if href.starts_with('/') && !href.starts_with("//") {
-        href.split(['?', '#']).next()?
+    let path = if raw_path.starts_with('/') && !raw_path.starts_with("//") {
+        raw_path
     } else {
+        // A bare trailing component can denote the directory itself. An
+        // explicit ./name/ still identifies a child of the same name.
+        if let Some(component) = raw_path.strip_suffix('/')
+            && !component.contains('/')
+            && parent.last().is_some_and(|last| {
+                decoded_segment(component).is_some_and(|name| name.eq_ignore_ascii_case(last))
+            })
+        {
+            return None;
+        }
         resolved = request.join(href).ok()?;
         let same_authority = resolved.host_str() == request.host_str()
             && ((resolved.scheme() == request.scheme() && resolved.port() == request.port())
@@ -375,13 +394,17 @@ pub(super) fn parse_propfind_xml(
         _ => ErrorCode::InvalidArgument,
     })?;
     let (mut subfolders, mut entries, mut subtitles) = (Vec::new(), Vec::new(), Vec::new());
-    let mut seen = HashSet::new();
+
     let root = doc.root_element();
     if !is_tag(root, "multistatus") {
         return Err(ErrorCode::InvalidArgument);
     }
 
-    for resp_node in root.children().filter(|n| is_tag(*n, "response")) {
+    const MAX_ITEMS: usize = 10_000;
+    // Bound preallocation by the same quota as the final deduplicated result.
+    let responses = root.children().filter(|n| is_tag(*n, "response"));
+    let mut seen = HashSet::with_capacity(responses.clone().take(MAX_ITEMS).count());
+    for resp_node in responses {
         if child_by_tag(resp_node, "status")
             .and_then(|status| status.text())
             .is_some_and(|status| !status_is_ok(status))
@@ -447,34 +470,22 @@ pub(super) fn parse_propfind_xml(
             }
         }
 
-        // Some servers spell the self response as a bare last path component.
-        // Explicit forms such as ./name/ still identify a real child of the same name.
-        let bare = href_raw.split(['?', '#']).next().unwrap_or(href_raw);
-        if let Some(component) = bare.strip_suffix('/')
-            && !component.contains('/')
-            && queried_full.last().is_some_and(|last| {
-                percent_decode_str(component)
-                    .decode_utf8()
-                    .is_ok_and(|name| name.eq_ignore_ascii_case(last))
-            })
-        {
-            continue;
-        }
         let Some((child_name, directory_href)) =
             listing_child(request_url, &queried_full, href_raw)
         else {
             continue;
         };
         is_collection |= directory_href;
-        let item_rel = if normalized_dir == "/" {
-            format!("/{child_name}")
-        } else {
-            format!("{normalized_dir}/{child_name}")
-        };
+        let mut item_rel = String::with_capacity(normalized_dir.len() + 1 + child_name.len());
+        item_rel.push_str(&normalized_dir);
+        if normalized_dir != "/" {
+            item_rel.push('/');
+        }
+        item_rel.push_str(&child_name);
         if item_rel.len() > 4096 || child_name.len() > 256 {
             return Err(ErrorCode::InvalidArgument);
         }
-        if seen.len() >= 10_000 && !seen.contains(&item_rel) {
+        if seen.len() >= MAX_ITEMS && !seen.contains(&item_rel) {
             return Err(ErrorCode::QuotaExceeded);
         }
         if is_collection {
