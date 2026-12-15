@@ -462,7 +462,7 @@ cargo test --release --locked -p iris-plugin-host --lib stream::tests::bench::lo
 
 本节记录 `gpui-0.3.0` 分支上 Issue #269 的实现、Linux 无头验证和 macOS 原生复审。关闭条件需要结合各平台实际验收结果判断。
 
-当前按 Issue 原文顺序维护[七项验收清单](plugin-workbench/12-acceptance.md)，时延、内存、唤醒和体积的测量方法与样本见 [GPUI 发布构建对照](plugin-workbench/13-gpui-performance.md)。下面的模块表保留首次移植时各套件的覆盖情况，表内待跑项以清单中的后续记录为准。
+当前按 Issue 原文顺序维护[七项验收清单](plugin-workbench/12-acceptance.md)，时延、内存、唤醒和体积的测量方法与样本见 [GPUI 发布构建对照](plugin-workbench/13-gpui-performance.md)及[启动、输入与体积复测](plugin-workbench/14-performance-followup.md)。下面的模块表保留首次移植时各套件的覆盖情况，表内待跑项以清单中的后续记录为准。
 
 #### 按模块整理的历史测试
 

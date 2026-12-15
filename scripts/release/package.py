@@ -450,6 +450,11 @@ def mac_dependencies(executable, prefix, manifest, frameworks, arch, root_source
             run(["install_name_tool", "-delete_rpath", rpath, binary])
         rpath_target = "@executable_path/../Frameworks" if root_source is None and binary == executable else "@loader_path"
         run(["install_name_tool", "-add_rpath", rpath_target, binary])
+    if root_source is None:
+        # Drop the build-machine debug map from the staged app before signing.
+        # Keep local function names for Iris's panic backtraces and leave both
+        # the unsigned build checkpoint and the pinned media dylibs untouched.
+        run(["strip", "-S", executable])
     return graph
 
 

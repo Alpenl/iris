@@ -269,7 +269,9 @@ NSWindow contentView
 
 ## 5. Wasm 插件、授权网络与媒体管道
 
-GPUI 0.3.0 异步开窗。应用选择 `QuitMode::Explicit`，由 `WindowManager` 跟踪已发起、尚未返回结果的开窗请求。在根视图构造时登记已挂接视频的窗口，首帧后才向调用方确认激活。GPUI 的 `on_window_closed` 负责注销。普通关窗要等实际窗口和开窗请求都清零才退出，开窗失败也会重新判断。显式退出和更新交接统一经 `shutdown_all_for_quit`，先关闭窗口会话，再停止共享插件宿主与更新服务。
+GPUI 0.3.0 异步开窗。进程取得配置锁、完成安全启动判定和配置恢复后，首个播放器的 `Session::new` 使用 GPUI 现有后台执行器，与应用启动回调、菜单和插件目录初始化重叠。后续播放器也在后台准备会话。窗口 ID 和待开窗计数在等待会话前登记。会话就绪后在主线程重新检查退出状态，读取窗口与显示器信息并创建原生窗口，视频挂接仍在主线程完成。会话准备或建窗失败都释放同一笔待开窗计数。
+
+应用选择 `QuitMode::Explicit`，由 `WindowManager` 跟踪已发起、尚未返回结果的开窗请求。在根视图构造时登记已挂接视频的窗口，首帧后才向调用方确认激活。GPUI 的 `on_window_closed` 负责注销。普通关窗要等实际窗口和开窗请求都清零才退出，开窗失败也会重新判断。显式退出和更新交接统一经 `shutdown_all_for_quit`，先关闭窗口会话，再停止共享插件宿主与更新服务。
 
 `iris-api::v2` 定义包和控制消息，`iris-plugin-sdk` 提供 Guest ABI；独立的 `iris-plugin-host` 负责 Pulley64 字节码执行、安装、资源账本、网络与流。进程级 `WindowManager` 显式持有共享 `Arc<PluginHost>`（无全局静态单例）供多个独立播放器窗口复用，支持最多 `MAX_PLUGIN_WINDOWS = 4` 个并发插件窗口会话（第 5+ 窗口优雅降级为原生播放），每安装身份一个 ControlStore，每路 Guest 流独立 StreamStore；插件内联 SVG 光栅缓存（`InlineSvgCache`）归各自 `WindowShell` 持有并在关窗时随窗口释放纹理。所有耗时 I/O 返回请求 ID 后在后台完成，UI 不等待线程退出。
 

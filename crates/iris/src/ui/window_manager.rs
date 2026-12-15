@@ -336,6 +336,7 @@ impl WindowManager {
         initial_paths: Vec<PathBuf>,
         launch_mode: LaunchMode,
         startup_health: Option<StartupHealthStore>,
+        first_session: Task<anyhow::Result<Session>>,
         cx: &mut App,
     ) -> Task<anyhow::Result<()>> {
         let ui_locale = iris_core::locale::resolve_locale(
@@ -392,6 +393,7 @@ impl WindowManager {
         cx.on_window_closed(Self::on_window_closed).detach();
 
         let open_first = Self::open_window_inner(
+            first_session,
             startup,
             WindowLaunchAction::Paths(initial_paths),
             None,
@@ -849,37 +851,82 @@ impl WindowManager {
     }
 
     fn open_window_inner(
+        session: Task<anyhow::Result<Session>>,
         startup: StartupWorkbench,
         launch_action: WindowLaunchAction,
         anchor_id: Option<u64>,
         is_secondary: bool,
         cx: &mut App,
     ) -> Task<anyhow::Result<u64>> {
-        let session = match Session::new() {
-            Ok(session) => session,
-            Err(err) => return Task::ready(Err(err)),
-        };
-        let (
-            window_id,
-            launch_mode,
-            plugin_host,
-            plugin_updater,
-            current_updater_state,
-            initial_gh_mirror,
-        ) = {
-            let mgr = cx.global_mut::<Self>();
-            mgr.pending_opens += 1;
-            let id = mgr.next_id;
-            mgr.next_id = mgr.next_id.wrapping_add(1).max(1);
-            let mode = mgr.launch_mode;
-            let host = Arc::clone(&mgr.plugin_host);
-            let gh = mgr.plugin_updater.as_ref().map(Arc::clone);
-            let upd_state = mgr.updater.state().clone();
-            let first_shell = (!mode.is_safe_mode())
-                .then(|| mgr.windows.first().and_then(|w| w.shell.upgrade()))
-                .flatten();
-            (id, mode, host, gh, upd_state, first_shell)
-        };
+        // Reserve the id and keep the app alive across *both* async operations.
+        // A failed session must release this reservation just like a failed window.
+        let mgr = cx.global_mut::<Self>();
+        mgr.pending_opens += 1;
+        let window_id = mgr.next_id;
+        mgr.next_id = mgr.next_id.wrapping_add(1).max(1);
+        cx.spawn(async move |cx| {
+            let opened = match session.await {
+                Ok(session) => {
+                    cx.update(|cx| {
+                        Self::create_window(
+                            window_id,
+                            session,
+                            startup,
+                            launch_action,
+                            anchor_id,
+                            is_secondary,
+                            cx,
+                        )
+                    })
+                    .await
+                }
+                Err(err) => Err(err),
+            };
+            cx.update(|cx| {
+                let mgr = cx.global_mut::<Self>();
+                mgr.pending_opens -= 1;
+                anyhow::ensure!(!mgr.shutting_down_app, "application is shutting down");
+                let result = opened.and_then(|handle| {
+                    anyhow::ensure!(
+                        cx.global::<Self>()
+                            .windows
+                            .iter()
+                            .any(|w| w.handle == handle),
+                        "window was closed or failed to initialize before activation"
+                    );
+                    handle.update(cx, |_, window, _| window.activate_window())?;
+                    cx.activate(true);
+                    Self::refresh_macos_now_playing(cx);
+                    Ok(window_id)
+                });
+                if is_secondary && result.is_err() {
+                    Self::quit_if_idle(cx);
+                }
+                result
+            })
+        })
+    }
+
+    fn create_window(
+        window_id: u64,
+        session: Session,
+        startup: StartupWorkbench,
+        launch_action: WindowLaunchAction,
+        anchor_id: Option<u64>,
+        is_secondary: bool,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<WindowHandle<IrisWindow>>> {
+        let mgr = cx.global::<Self>();
+        if mgr.shutting_down_app {
+            return Task::ready(Err(anyhow::anyhow!("application is shutting down")));
+        }
+        let launch_mode = mgr.launch_mode;
+        let plugin_host = Arc::clone(&mgr.plugin_host);
+        let plugin_updater = mgr.plugin_updater.as_ref().map(Arc::clone);
+        let current_updater_state = mgr.updater.state().clone();
+        let initial_gh_mirror = (!launch_mode.is_safe_mode())
+            .then(|| mgr.windows.first().and_then(|w| w.shell.upgrade()))
+            .flatten();
         let gh_mirror = initial_gh_mirror.map(|e| e.read(cx).app.export_plugin_github_mirror());
 
         let displays: Vec<(DisplayId, Bounds<Pixels>)> = cx
@@ -919,7 +966,7 @@ impl WindowManager {
         };
 
         let options = Self::build_window_options(window_bounds, display_id, cx);
-        let open_task = cx.open_window(options, move |window, cx| {
+        cx.open_window(options, move |window, cx| {
             let view = cx.new(|cx| {
                 IrisWindow::new_with_mode(
                     window_id,
@@ -964,32 +1011,6 @@ impl WindowManager {
                 },
             );
             view
-        });
-
-        cx.spawn(async move |cx| {
-            let opened = open_task.await;
-            cx.update(|cx| {
-                let mgr = cx.global_mut::<Self>();
-                mgr.pending_opens -= 1;
-                anyhow::ensure!(!mgr.shutting_down_app, "application is shutting down");
-                let result = opened.and_then(|handle| {
-                    anyhow::ensure!(
-                        cx.global::<Self>()
-                            .windows
-                            .iter()
-                            .any(|w| w.handle == handle),
-                        "window was closed or failed to initialize before activation"
-                    );
-                    handle.update(cx, |_, window, _| window.activate_window())?;
-                    cx.activate(true);
-                    Self::refresh_macos_now_playing(cx);
-                    Ok(window_id)
-                });
-                if is_secondary && result.is_err() {
-                    Self::quit_if_idle(cx);
-                }
-                result
-            })
         })
     }
 
@@ -1072,7 +1093,8 @@ impl WindowManager {
                 return Task::ready(false);
             }
         };
-        let open_task = Self::open_window_inner(startup, action, anchor_id, true, cx);
+        let session = cx.background_executor().spawn(async { Session::new() });
+        let open_task = Self::open_window_inner(session, startup, action, anchor_id, true, cx);
         cx.spawn(async move |cx| {
             if let Err(err) = open_task.await {
                 cx.update(|cx| Self::report_spawn_window_failure(&err, cx));

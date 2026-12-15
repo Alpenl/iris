@@ -882,6 +882,9 @@ class MacDependencyTests(unittest.TestCase):
                 return header + "".join(f"\t{dep} (compatibility version 1.0.0, current version 1.0.0)\n"
                                         for dep in self.dependencies[binary.name])
             return header + "cmd LC_RPATH\ncmdsize 32\npath /old build/prefix/lib (offset 12)\n"
+        if args[0] == "strip":
+            self.assertEqual(args, ["strip", "-S", self.executable])
+            return ""
         self.assertEqual(args[0], "install_name_tool")
         return ""
 
@@ -898,6 +901,8 @@ class MacDependencyTests(unittest.TestCase):
         self.dylib("lib/private/libhelper.dylib", "@rpath/private/libhelper.dylib")
         self.dependencies["libmpv.2.dylib"].append(dep)
         graph = self.resolve([mpv_id, system])
+        self.assertEqual([cmd for cmd in self.commands if cmd[0] == "strip"],
+                         [["strip", "-S", self.executable]])
         self.assertEqual(graph[self.executable.name], [mpv_id, system])
         self.assertEqual({path.name for path in self.frameworks.iterdir()}, {"libmpv.2.dylib", "libhelper.dylib"})
         self.assertIn(["install_name_tool", "-change", mpv_id, "@rpath/libmpv.2.dylib", self.executable], self.commands)
@@ -984,6 +989,7 @@ class MacDependencyTests(unittest.TestCase):
                         {"target": "macos-arm64", "files": self.files},
                         stage_dir,
                     )
+            self.assertFalse(any(cmd[0] == "strip" for cmd in self.commands))
             expected_mpv = "libmpv.1.dylib" if used_symlinks else "libmpv.dylib"
             if used_symlinks:
                 self.assertTrue((stage_dir / "libmpv.dylib").is_symlink())
