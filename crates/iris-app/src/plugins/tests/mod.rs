@@ -1079,3 +1079,183 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
         PluginSideEffect::ShowToast { message, .. } if message == "Removed plugin vendor.gone"
     )));
 }
+
+#[test]
+fn stop_playback_advances_media_cancels_pending_resolve_and_clears_stream_meta() {
+    use crate::plugins::{ActiveStreamMeta, PendingIntentKind, ScopedPendingIntent};
+
+    let empty = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+    let stop_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::StopPlayback],
+    })
+    .unwrap();
+    let wat = build_routed_wat(&[(b"stop_now", &stop_reply)], &empty);
+    let zip = package_zip(
+        "demo.stopper",
+        &[Capability::ControlPlayback],
+        &[CommandSpec {
+            id: "stop_now".into(),
+            title: "Stop".into(),
+            subtitle: None,
+            shortcut_hint: None,
+            context_menu: false,
+        }],
+        &[],
+        None,
+        &wat,
+    );
+    let mut rig = AppRig::new("stop-playback-cleanup");
+    rig.install_zip("demo.stopper", &zip);
+
+    let now = Instant::now();
+    let installed = rig
+        .ctrl
+        .list()
+        .iter()
+        .find(|p| p.id == "demo.stopper")
+        .unwrap()
+        .installed
+        .clone()
+        .unwrap();
+    let gen_before = rig.ctrl.generation();
+    rig.ctrl.stream.active_stream_meta = Some(ActiveStreamMeta {
+        plugin_id: Some("demo.stopper".into()),
+        source_id: Some("feed".into()),
+        entry_id: Some("ep1".into()),
+        variants: Vec::new(),
+        active_variant: None,
+    });
+    rig.ctrl.enqueue_pending_intent(ScopedPendingIntent {
+        plugin_id: "demo.stopper".into(),
+        installation_id: installed.installation_id.clone(),
+        content_digest: installed.digest,
+        generation: gen_before,
+        kind: PendingIntentKind::ResolveUrl {
+            url: "https://example.com/v/1".into(),
+        },
+        created_at: now,
+    });
+    assert!(!rig.ctrl.pending_intents().is_empty());
+
+    let _ = rig.ctrl.invoke_command(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        "demo.stopper",
+        "stop_now",
+        now,
+    );
+    let mut saw_stopped = false;
+    let mut saw_cancelled = false;
+    let mut saw_stream_meta_cleared = false;
+    wait_until("StopPlayback advances media and cleans up", || {
+        let out = rig.poll(Instant::now());
+        saw_stopped |= out.effects.contains(&PluginSideEffect::PlaybackStopped);
+        saw_cancelled |= out.effects.contains(&PluginSideEffect::MediaLoadCancelled);
+        saw_stream_meta_cleared |= out.domain.stream_meta_cleared;
+        saw_stopped
+    });
+    assert!(saw_cancelled);
+    assert!(saw_stream_meta_cleared);
+    assert!(rig.ctrl.generation().media.0 > gen_before.media.0);
+    assert!(rig.ctrl.pending_intents().is_empty());
+    assert!(rig.ctrl.active_stream_meta().is_none());
+    assert!(rig.player.ops.contains(&RecordedOp::Stop));
+
+    // CORE-31: `sync_media_open_state` also clears stale `active_stream_meta` when no scoped stream exists.
+    rig.ctrl.stream.active_stream_meta = Some(ActiveStreamMeta {
+        plugin_id: Some("demo.stopper".into()),
+        source_id: None,
+        entry_id: None,
+        variants: Vec::new(),
+        active_variant: None,
+    });
+    rig.ctrl.sync_media_open_state(&rig.player);
+    assert!(rig.ctrl.active_stream_meta().is_none());
+
+    // CORE-31: `advance_media` clears `active_stream_meta` and flags `stream_meta_cleared`.
+    rig.ctrl.stream.active_stream_meta = Some(ActiveStreamMeta {
+        plugin_id: Some("demo.stopper".into()),
+        source_id: None,
+        entry_id: None,
+        variants: Vec::new(),
+        active_variant: None,
+    });
+    let (_, adv_out) = rig.ctrl.advance_media(&mut rig.player);
+    assert!(adv_out.domain.stream_meta_cleared);
+    assert!(rig.ctrl.active_stream_meta().is_none());
+}
+
+#[test]
+fn dormant_wasm_manifest_theme_preserves_mode_and_shell_hints_until_disabled() {
+    use iris_api::{ThemeMode, UiShellSpec, UiThemeSpec};
+    use iris_plugin_host::PluginStatus;
+
+    let empty = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+    let wat = build_routed_wat(&[], &empty);
+    let theme = UiThemeSpec {
+        name: Some("Paper Light".into()),
+        mode: Some(ThemeMode::Light),
+        accent: Some("#2563eb".into()),
+        shell: Some(UiShellSpec {
+            hide_dividers: Some(true),
+            floating_dock_max_width: Some(640.0),
+            dock_margin: Some(14.0),
+        }),
+        ..UiThemeSpec::default()
+    };
+    let zip = package_zip(
+        "demo.dormant_theme",
+        &[Capability::UiTheme],
+        &[],
+        &[],
+        Some(theme),
+        &wat,
+    );
+
+    let mut rig = AppRig::new("dormant-theme-hints");
+    rig.install_zip_dormant("demo.dormant_theme", &zip);
+
+    // Confirm the Wasm plugin is genuinely Dormant with `binding == None`.
+    let info = rig
+        .ctrl
+        .list()
+        .iter()
+        .find(|p| p.id == "demo.dormant_theme")
+        .unwrap();
+    assert_eq!(info.status, PluginStatus::Dormant);
+    assert!(info.binding.is_none());
+
+    let _ = rig.ctrl.select_theme("plugin:demo.dormant_theme");
+    let summary = rig
+        .ctrl
+        .active_theme_summary()
+        .expect("dormant manifest theme must populate active_theme_summary");
+    assert_eq!(summary.mode, Some(ThemeMode::Light));
+    let shell = summary.shell.as_ref().expect("shell hints preserved");
+    assert_eq!(shell.hide_dividers, Some(true));
+    assert_eq!(shell.floating_dock_max_width, Some(640.0));
+    assert_eq!(shell.dock_margin, Some(14.0));
+
+    // Disabling the plugin must immediately invalidate the cached manifest theme summary.
+    let _ = rig.ctrl.toggle_plugin_enabled(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        "demo.dormant_theme",
+        false,
+        Instant::now(),
+    );
+    wait_until("dormant theme disabled invalidates summary", || {
+        let _ = rig.poll(Instant::now());
+        rig.ctrl.active_theme_summary().is_none()
+    });
+}

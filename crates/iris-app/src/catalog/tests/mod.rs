@@ -1407,3 +1407,143 @@ fn catalog_cache_coherence_lazy_index_favorites_and_unicode_search() {
 
     plugins.shutdown();
 }
+
+#[test]
+fn name_sort_flip_in_place_matches_full_sort_with_case_ties_and_photos() {
+    use iris_core::catalog::CatalogItem;
+    use iris_core::library::{FolderEntry, Kind};
+
+    let mut rig = CatalogRig::new("name-flip-parity");
+    let folder = rig.dir.0.join("album");
+    std::fs::create_dir_all(folder.join("sub_b")).unwrap();
+    std::fs::create_dir_all(folder.join("sub_a")).unwrap();
+    // Deliberately include case-insensitive natural-name ties plus mixed media kinds.
+    let raw_entries = vec![
+        library::Entry {
+            path: folder.join("b_2.jpg"),
+            name: "b_2.jpg".into(),
+            kind: Kind::Photo,
+            size: 20,
+            modified_secs: 20,
+        },
+        library::Entry {
+            path: folder.join("a.mp4"),
+            name: "a.mp4".into(),
+            kind: Kind::Video,
+            size: 10,
+            modified_secs: 10,
+        },
+        library::Entry {
+            path: folder.join("A.mp4"),
+            name: "A.mp4".into(),
+            kind: Kind::Video,
+            size: 11,
+            modified_secs: 11,
+        },
+        library::Entry {
+            path: folder.join("b_10.jpg"),
+            name: "b_10.jpg".into(),
+            kind: Kind::Photo,
+            size: 30,
+            modified_secs: 30,
+        },
+        library::Entry {
+            path: folder.join("c.png"),
+            name: "c.png".into(),
+            kind: Kind::Photo,
+            size: 40,
+            modified_secs: 40,
+        },
+    ];
+    let local_dir = LocalDirectory {
+        folder: Some(folder.clone()),
+        entries: raw_entries,
+        subfolders: vec![
+            FolderEntry {
+                path: folder.join("sub_b"),
+                name: "sub_b".into(),
+            },
+            FolderEntry {
+                path: folder.join("sub_a"),
+                name: "sub_a".into(),
+            },
+        ],
+    };
+    let cur = MediaUri::Local(folder.join("b_10.jpg"));
+    rig.catalog
+        .set_local_directory(local_dir, &rig.plugins, Some(&cur), cur.as_local_path());
+
+    let mut expected_asc: Vec<CatalogItem> = rig.catalog.items().to_vec();
+    let mut expected_desc = expected_asc.clone();
+    iris_core::catalog::sort_catalog_items_with_order(
+        &mut expected_asc,
+        SortBy::Name,
+        SortOrder::Asc,
+    );
+    iris_core::catalog::sort_catalog_items_with_order(
+        &mut expected_desc,
+        SortBy::Name,
+        SortOrder::Desc,
+    );
+
+    assert_eq!(rig.catalog.items(), expected_asc.as_slice());
+
+    // Flip Name Asc -> Desc (hits O(N) tie-stable reverse path).
+    rig.catalog.set_sort(
+        SortBy::Name,
+        SortOrder::Desc,
+        &rig.plugins,
+        Some(&cur),
+        cur.as_local_path(),
+    );
+    assert_eq!(
+        rig.catalog.items(),
+        expected_desc.as_slice(),
+        "Name Desc in-place reverse must match full sort including case-insensitive tie order"
+    );
+    let desc_row_items: Vec<&CatalogItem> = rig
+        .catalog
+        .rows()
+        .iter()
+        .filter_map(|r| match r {
+            DirRow::Item(it) => Some(it),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(desc_row_items, expected_desc.iter().collect::<Vec<_>>());
+    assert_eq!(
+        rig.catalog.photo_paths(),
+        &[
+            folder.join("c.png"),
+            folder.join("b_10.jpg"),
+            folder.join("b_2.jpg"),
+        ]
+    );
+    assert_eq!(rig.catalog.filmstrip_index(), 1);
+    assert_eq!(
+        rig.catalog.current_row_index(Some(&cur)),
+        rig.catalog
+            .rows()
+            .iter()
+            .position(|r| matches!(r, DirRow::Item(it) if it.uri == cur))
+    );
+
+    // Flip Name Desc -> Asc (returns bit-for-bit to expected_asc).
+    rig.catalog.set_sort(
+        SortBy::Name,
+        SortOrder::Asc,
+        &rig.plugins,
+        Some(&cur),
+        cur.as_local_path(),
+    );
+    assert_eq!(rig.catalog.items(), expected_asc.as_slice());
+    assert_eq!(
+        rig.catalog.photo_paths(),
+        &[
+            folder.join("b_2.jpg"),
+            folder.join("b_10.jpg"),
+            folder.join("c.png"),
+        ]
+    );
+    assert_eq!(rig.catalog.filmstrip_index(), 1);
+}

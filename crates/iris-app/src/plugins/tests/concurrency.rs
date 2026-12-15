@@ -699,3 +699,661 @@ fn monitor_lut_artifact_workflow_delivers_filter_and_rolls_back_on_failure() {
         rig.player.ops.contains(&RecordedOp::SetLut(false))
     });
 }
+
+#[test]
+fn resolve_entry_lazy_wakes_dormant_source_and_emits_cancel_on_reject() {
+    use iris_api::v2::{
+        source::ResolvedMedia,
+        stream::{RemoteResource, StreamSource, StreamSpec},
+    };
+
+    use super::support::{LoopbackMediaServer, package_zip_with_sources};
+
+    let server = LoopbackMediaServer::start(b"DORMANTVIDEO".to_vec());
+    let empty = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+    let req_origin = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::RequestOrigin {
+            request_id: Id(1),
+            origin: server.url.clone(),
+        }],
+    })
+    .unwrap();
+    let resolve_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::ResolveStream {
+            request_id: Id(999_999_991),
+            media: Box::new(ResolvedMedia {
+                stream: StreamSpec {
+                    source_id: Some("feed".into()),
+                    entry_id: Some("ep1".into()),
+                    title: Some("Dormant Ep 1".into()),
+                    kind: Some(iris_api::SourceEntryKind::Video),
+                    is_live: false,
+                    source: StreamSource::DirectHttp {
+                        primary: RemoteResource {
+                            url: format!("{}/ep1.mp4", server.url),
+                            headers: Vec::new(),
+                            origin_grant: Some(Id(999_999_992)),
+                        },
+                        fallback_urls: Vec::new(),
+                        identity: None,
+                    },
+                    variants: Vec::new(),
+                    active_variant: None,
+                    audio_tracks: Vec::new(),
+                    subtitles: Vec::new(),
+                },
+                playlist: Vec::new(),
+                start_position_secs: None,
+                chapters: Vec::new(),
+                heat: Vec::new(),
+                skip: Vec::new(),
+            }),
+        }],
+    })
+    .unwrap()
+    .replace("999999991", "{{REQ}}")
+    .replace("999999992", "{{GRANT}}");
+
+    let wat = build_routed_wat(
+        &[(b"auth_org", &req_origin), (b"ve_entry", &resolve_reply)],
+        &empty,
+    );
+    let zip = package_zip_with_sources(
+        "demo.lazy_src",
+        &[
+            Capability::MediaSource,
+            Capability::NetHttp,
+            Capability::UiModal,
+        ],
+        &[CommandSpec {
+            id: "auth_org".into(),
+            title: "Auth".into(),
+            subtitle: None,
+            shortcut_hint: None,
+            context_menu: false,
+        }],
+        &[],
+        &[SourceDescriptor {
+            id: "feed".into(),
+            name: "Feed".into(),
+            ..SourceDescriptor::default()
+        }],
+        None,
+        &wat,
+    );
+
+    let mut rig = AppRig::new("resolve-entry-lazy-wake");
+    rig.install_zip_dormant("demo.lazy_src", &zip);
+    assert!(!rig.ctrl.is_ready("demo.lazy_src"));
+
+    // 1. Rejected resolve_entry (empty entry_id / unknown plugin) must emit MediaLoadCancelled.
+    let bad_empty = rig.ctrl.resolve_entry(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        "demo.lazy_src",
+        "feed",
+        "",
+        None,
+        None,
+        Instant::now(),
+    );
+    assert!(
+        bad_empty
+            .effects
+            .contains(&PluginSideEffect::MediaLoadCancelled)
+    );
+
+    let bad_unknown = rig.ctrl.resolve_entry(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        "demo.missing",
+        "feed",
+        "ep1",
+        None,
+        None,
+        Instant::now(),
+    );
+    assert!(
+        bad_unknown
+            .effects
+            .contains(&PluginSideEffect::MediaLoadCancelled)
+    );
+
+    // 2. Calling resolve_entry on a Dormant enabled MediaSource plugin enqueues ResolveEntry,
+    //    activates the plugin, and dispatches once Ready (no premature MediaLoadCancelled).
+    let wake_out = rig.ctrl.resolve_entry(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        "demo.lazy_src",
+        "feed",
+        "ep1",
+        Some("Dormant Ep 1".into()),
+        None,
+        Instant::now(),
+    );
+    assert!(
+        !wake_out
+            .effects
+            .contains(&PluginSideEffect::MediaLoadCancelled)
+    );
+    assert_eq!(rig.ctrl.pending_intents().len(), 1);
+
+    wait_until("dormant source wakes and dispatches ResolveEntry", || {
+        let _ = rig.poll(Instant::now());
+        rig.ctrl.is_ready("demo.lazy_src") && rig.ctrl.pending_intents().is_empty()
+    });
+}
+
+#[test]
+fn dropped_pending_resolve_and_browse_intents_cancel_loading_and_reconcile_source() {
+    use super::support::package_zip_with_sources;
+    use crate::plugins::{
+        PENDING_INTENT_TTL, PendingIntentKind, PluginSourceView, ScopedPendingIntent,
+    };
+
+    let empty = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+    let wat = build_routed_wat(&[], &empty);
+    let zip = package_zip_with_sources(
+        "demo.drop_pending",
+        &[Capability::MediaSource, Capability::UrlResolver],
+        &[],
+        &["https://example.com/*"],
+        &[SourceDescriptor {
+            id: "feed".into(),
+            name: "Feed".into(),
+            ..SourceDescriptor::default()
+        }],
+        None,
+        &wat,
+    );
+    let mut rig = AppRig::new("pending-drop-cleanup");
+    rig.install_zip_dormant("demo.drop_pending", &zip);
+    let installed = rig
+        .ctrl
+        .list()
+        .iter()
+        .find(|p| p.id == "demo.drop_pending")
+        .unwrap()
+        .installed
+        .clone()
+        .unwrap();
+    let now = Instant::now();
+
+    // 1. TTL-expired ResolveUrl emits MediaLoadCancelled + error toast + playback_changed.
+    let cur_gen = rig.ctrl.generation();
+    rig.ctrl.enqueue_pending_intent(ScopedPendingIntent {
+        plugin_id: "demo.drop_pending".into(),
+        installation_id: installed.installation_id.clone(),
+        content_digest: installed.digest,
+        generation: cur_gen,
+        kind: PendingIntentKind::ResolveUrl {
+            url: "https://example.com/watch/1".into(),
+        },
+        created_at: now,
+    });
+    let out_url = rig.poll(now + PENDING_INTENT_TTL);
+    assert!(out_url.domain.playback_changed);
+    assert!(
+        out_url
+            .effects
+            .contains(&PluginSideEffect::MediaLoadCancelled)
+    );
+    assert!(
+        out_url
+            .effects
+            .iter()
+            .any(|e| matches!(e, PluginSideEffect::ShowToast { is_error: true, .. }))
+    );
+
+    // 2. TTL-expired BrowseSource clears `ps.loading`, populates `ps.error`, and emits error toast.
+    rig.active_source = ActiveSource::Plugin(Box::new(PluginSourceView {
+        plugin_id: "demo.drop_pending".into(),
+        plugin_name: "Plugin demo.drop_pending".into(),
+        source_id: "feed".into(),
+        source_name: "Feed".into(),
+        supports_search: false,
+        auth_command_id: None,
+        folder_id: None,
+        parent_id: None,
+        title: "Feed".into(),
+        breadcrumbs: Vec::new(),
+        next_page: None,
+        authenticated: true,
+        auth_hint: None,
+        loading: true,
+        error: None,
+        has_loaded: false,
+        stale_listing: false,
+        remote_search_query: None,
+    }));
+    rig.ctrl.enqueue_pending_intent(ScopedPendingIntent {
+        plugin_id: "demo.drop_pending".into(),
+        installation_id: installed.installation_id.clone(),
+        content_digest: installed.digest,
+        generation: rig.ctrl.generation(),
+        kind: PendingIntentKind::BrowseSource {
+            source_id: "feed".into(),
+            folder_id: None,
+            page: None,
+            query: None,
+        },
+        created_at: now,
+    });
+    let out_browse = rig.poll(now + PENDING_INTENT_TTL);
+    assert!(out_browse.domain.catalog_changed);
+    assert!(
+        out_browse
+            .effects
+            .iter()
+            .any(|e| matches!(e, PluginSideEffect::ShowToast { is_error: true, .. }))
+    );
+    match &rig.active_source {
+        ActiveSource::Plugin(ps) => {
+            assert!(!ps.loading);
+            assert!(ps.error.is_some());
+        }
+        ActiveSource::Local => panic!("plugin is still enabled, source should remain with error"),
+    }
+
+    // 3. Disabling the plugin while ResolveEntry + BrowseSource intents are queued drops both,
+    //    emits MediaLoadCancelled, and reconciles `active_source` back to Local.
+    rig.ctrl.enqueue_pending_intent(ScopedPendingIntent {
+        plugin_id: "demo.drop_pending".into(),
+        installation_id: installed.installation_id.clone(),
+        content_digest: installed.digest,
+        generation: rig.ctrl.generation(),
+        kind: PendingIntentKind::ResolveEntry {
+            source_id: "feed".into(),
+            folder_id: None,
+            entry_id: "ep9".into(),
+            title: None,
+            variant: None,
+        },
+        created_at: now,
+    });
+    rig.ctrl.enqueue_pending_intent(ScopedPendingIntent {
+        plugin_id: "demo.drop_pending".into(),
+        installation_id: installed.installation_id,
+        content_digest: installed.digest,
+        generation: rig.ctrl.generation(),
+        kind: PendingIntentKind::BrowseSource {
+            source_id: "feed".into(),
+            folder_id: None,
+            page: None,
+            query: None,
+        },
+        created_at: now,
+    });
+    let toggle_out = rig.ctrl.toggle_plugin_enabled(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        "demo.drop_pending",
+        false,
+        now,
+    );
+    let mut saw_cancel = toggle_out
+        .effects
+        .contains(&PluginSideEffect::MediaLoadCancelled);
+    wait_until(
+        "disable drops intents and reconciles active_source to Local",
+        || {
+            let out = rig.poll(Instant::now());
+            saw_cancel |= out.effects.contains(&PluginSideEffect::MediaLoadCancelled);
+            rig.ctrl.pending_intents().is_empty() && rig.active_source.is_local()
+        },
+    );
+    assert!(saw_cancel);
+}
+
+#[test]
+fn browse_and_reconcile_refresh_dynamic_source_metadata_and_preserve_view_on_error() {
+    use super::support::package_zip_with_sources;
+
+    let init_sources = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetSources {
+            sources: vec![SourceDescriptor {
+                id: "feed".into(),
+                name: "Fresh Feed".into(),
+                subtitle: None,
+                badge: None,
+                icon: None,
+                supports_search: true,
+                requires_auth: true,
+                auth_command_id: Some("do_login".into()),
+                configurable: false,
+                removable: false,
+            }],
+        }],
+    })
+    .unwrap();
+    let root_page = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::ProvideSourcePage {
+            request_id: Id(999_999_991),
+            page: Box::new(SourcePage {
+                source_id: "feed".into(),
+                folder_id: Some("folder_a".into()),
+                parent_id: None,
+                title: "Folder A".into(),
+                entries: vec![SourceEntry {
+                    id: "vid_a".into(),
+                    name: "Video A".into(),
+                    kind: iris_api::SourceEntryKind::Video,
+                    size: None,
+                    modified_secs: None,
+                    duration: None,
+                    subtitle: None,
+                    variants: Vec::new(),
+                    thumbnail: None,
+                    badge: None,
+                    description: None,
+                    watched_ratio: None,
+                    actions: Vec::new(),
+                    playable_folder: false,
+                }],
+                next_page: None,
+                authenticated: true,
+                auth_hint: None,
+                filters: Vec::new(),
+                breadcrumbs: Vec::new(),
+            }),
+        }],
+    })
+    .unwrap()
+    .replace("999999991", "{{REQ}}");
+
+    let wat = build_routed_wat(&[(b"source_b", &root_page)], &init_sources);
+    let zip = package_zip_with_sources(
+        "demo.dynmeta",
+        &[Capability::MediaSource],
+        &[CommandSpec {
+            id: "do_login".into(),
+            title: "Login".into(),
+            subtitle: None,
+            shortcut_hint: None,
+            context_menu: false,
+        }],
+        &[],
+        &[SourceDescriptor {
+            id: "feed".into(),
+            name: "Manifest Feed".into(),
+            ..SourceDescriptor::default()
+        }],
+        None,
+        &wat,
+    );
+
+    let mut rig = AppRig::new("dyn-source-meta-and-view-guard");
+    rig.install_zip_dormant("demo.dynmeta", &zip);
+
+    // 1. CORE-20: browse while Dormant seeds ActiveSource from manifest descriptor
+    //    (`supports_search = false`, `auth_command_id = None`).
+    let _ = rig.ctrl.browse_source(
+        &mut rig.active_source,
+        "demo.dynmeta",
+        "feed",
+        Some("folder_a".into()),
+        None,
+        None,
+        Instant::now(),
+    );
+    match &rig.active_source {
+        ActiveSource::Plugin(ps) => {
+            assert!(!ps.supports_search);
+            assert_eq!(ps.auth_command_id, None);
+        }
+        ActiveSource::Local => panic!("expected plugin source"),
+    }
+
+    // After waking, SetSources + ProvideSourcePage must refresh `source_name`, `supports_search`,
+    // and `auth_command_id` on the active PluginSourceView.
+    wait_until(
+        "dynamic source metadata refreshed and folder_a loaded",
+        || {
+            let _ = rig.poll(Instant::now());
+            matches!(
+                &rig.active_source,
+                ActiveSource::Plugin(ps)
+                    if !ps.loading
+                        && ps.source_name == "Fresh Feed"
+                        && ps.supports_search
+                        && ps.auth_command_id.as_deref() == Some("do_login")
+            ) && rig.ctrl.source_entries("feed").next().is_some()
+        },
+    );
+
+    // 2. CORE-34: failing browse (oversized folder_id > 4096 bytes -> InvalidArgument)
+    //    must preserve the existing open browse view and loaded entries!
+    let prev_view = rig
+        .ctrl
+        .active_browse_view()
+        .map(|(p, id)| (p.to_owned(), *id));
+    assert!(prev_view.is_some());
+    let oversized_folder = "x".repeat(5000);
+    let (_, err_out) = rig.ctrl.browse_source(
+        &mut rig.active_source,
+        "demo.dynmeta",
+        "feed",
+        Some(oversized_folder),
+        None,
+        None,
+        Instant::now(),
+    );
+    assert!(
+        err_out
+            .effects
+            .iter()
+            .any(|e| matches!(e, PluginSideEffect::ShowToast { is_error: true, .. }))
+    );
+    assert_eq!(
+        rig.ctrl
+            .active_browse_view()
+            .map(|(p, id)| (p.to_owned(), *id)),
+        prev_view,
+        "failed browse must not close the previous view"
+    );
+    let entries: Vec<&SourceEntry> = rig.ctrl.source_entries("feed").collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id, "vid_a");
+    assert!(matches!(
+        &rig.active_source,
+        ActiveSource::Plugin(ps) if ps.folder_id.as_deref() == Some("folder_a") && !ps.loading
+    ));
+}
+
+#[test]
+fn thumbnail_cache_refetches_when_cached_binding_dies_and_fences_stale_fetch() {
+    use iris_api::RemoteResource;
+
+    use super::support::LoopbackMediaServer;
+    use crate::plugins::ThumbnailCache;
+
+    let server = LoopbackMediaServer::start(b"PNGDATA".to_vec());
+    let empty = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+    let req_origin = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::RequestOrigin {
+            request_id: Id(1),
+            origin: server.url.clone(),
+        }],
+    })
+    .unwrap();
+    let echo_grant = r#"{"ok":[{"command":"show_toast","message":"grant:{{GRANT}}"}]}"#;
+    let wat = build_routed_wat(
+        &[(b"auth_org", &req_origin), (b"get_grnt", echo_grant)],
+        &empty,
+    );
+    let zip = package_zip(
+        "demo.thumb",
+        &[
+            Capability::NetHttp,
+            Capability::UiSidebar,
+            Capability::UiModal,
+            Capability::Notifications,
+        ],
+        &[
+            CommandSpec {
+                id: "auth_org".into(),
+                title: "Auth".into(),
+                subtitle: None,
+                shortcut_hint: None,
+                context_menu: false,
+            },
+            CommandSpec {
+                id: "get_grnt".into(),
+                title: "Grant".into(),
+                subtitle: None,
+                shortcut_hint: None,
+                context_menu: false,
+            },
+        ],
+        &[],
+        None,
+        &wat,
+    );
+    let mut rig = AppRig::new("thumb-binding-fence");
+    rig.install_zip("demo.thumb", &zip);
+    rig.authorize_loopback_origin("demo.thumb", "auth_org");
+
+    let _ = rig.ctrl.invoke_command(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        "demo.thumb",
+        "get_grnt",
+        Instant::now(),
+    );
+    let mut grant_id: Option<Id> = None;
+    wait_until("echoed origin grant id", || {
+        let out = rig.poll(Instant::now());
+        for eff in &out.effects {
+            if let PluginSideEffect::ShowToast { message, .. } = eff
+                && let Some(raw) = message.strip_prefix("grant:")
+                && let Ok(num) = raw.parse::<u64>()
+            {
+                grant_id = Some(Id(num));
+            }
+        }
+        grant_id.is_some()
+    });
+    let resource = RemoteResource {
+        url: format!("{}/thumb.png", server.url),
+        headers: Vec::new(),
+        origin_grant: grant_id,
+    };
+
+    let now = Instant::now();
+    let mut cache: ThumbnailCache<Vec<u8>> = ThumbnailCache::default();
+    assert!(cache.needs_widget_fetch(&rig.ctrl, "demo.thumb", &resource, now));
+
+    // 1. CORE-17: start fetch #1, reset cache, start fetch #2 -> stale fetch #1 completion
+    //    must be ignored and must not disturb fetch #2.
+    let f1 = cache
+        .begin_widget_fetch(&rig.ctrl, "demo.thumb", resource.clone(), now, |b| {
+            Some(b.to_vec())
+        })
+        .expect("start fetch 1");
+    let res1 = futures::executor::block_on(f1.rx);
+    cache.reset();
+    let f2 = cache
+        .begin_widget_fetch(&rig.ctrl, "demo.thumb", resource.clone(), now, |b| {
+            Some(b.to_vec())
+        })
+        .expect("start fetch 2 after reset");
+    assert!(f2.key.fetch_id() > f1.key.fetch_id());
+    assert!(
+        !cache.finish_widget_fetch(&rig.ctrl, &f1.binding, f1.generation, f1.key, res1, now),
+        "stale fetch #1 must be rejected after reset + replacement fetch #2"
+    );
+    assert!(
+        cache
+            .cached_widget(&rig.ctrl, "demo.thumb", &resource)
+            .is_none()
+    );
+
+    let res2 = futures::executor::block_on(f2.rx);
+    assert!(cache.finish_widget_fetch(&rig.ctrl, &f2.binding, f2.generation, f2.key, res2, now));
+    assert_eq!(
+        cache.cached_widget(&rig.ctrl, "demo.thumb", &resource),
+        Some(&b"PNGDATA".to_vec())
+    );
+    assert!(!cache.needs_widget_fetch(&rig.ctrl, "demo.thumb", &resource, now));
+
+    // 2. CORE-18: disabling & re-enabling the plugin replaces its Binding (old binding is dead).
+    //    Without pruning, `needs_widget_fetch` must recognize the stale binding and return `true`!
+    let _ = rig.ctrl.toggle_plugin_enabled(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        "demo.thumb",
+        false,
+        Instant::now(),
+    );
+    wait_until("thumb plugin disabled", || {
+        let _ = rig.poll(Instant::now());
+        rig.ctrl
+            .list()
+            .iter()
+            .find(|p| p.id == "demo.thumb")
+            .is_some_and(|p| !p.enabled)
+    });
+    let _ = rig.ctrl.toggle_plugin_enabled(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        "demo.thumb",
+        true,
+        Instant::now(),
+    );
+    let _ = rig.ctrl.activate_plugin("demo.thumb");
+    wait_until("thumb plugin re-activated with fresh binding", || {
+        let _ = rig.poll(Instant::now());
+        rig.ctrl.is_ready("demo.thumb")
+            && rig
+                .ctrl
+                .list()
+                .iter()
+                .find(|p| p.id == "demo.thumb")
+                .and_then(|p| p.binding.as_ref())
+                .is_some_and(|b| b.is_live() && !std::sync::Arc::ptr_eq(b, &f2.binding))
+    });
+    assert!(
+        cache
+            .cached_widget(&rig.ctrl, "demo.thumb", &resource)
+            .is_none()
+    );
+    assert!(
+        cache.needs_widget_fetch(&rig.ctrl, "demo.thumb", &resource, Instant::now()),
+        "needs_widget_fetch must return true when cached entry belongs to a dead/replaced binding"
+    );
+}

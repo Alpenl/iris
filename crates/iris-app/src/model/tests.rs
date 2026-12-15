@@ -3529,3 +3529,148 @@ fn folder_skip_single_and_batch_preserve_resume_until_a_real_eof() {
     );
     app.shutdown_plugins();
 }
+
+#[test]
+fn apply_plugin_playback_stopped_clears_playback_orchestrator_and_rebuilds_rows() {
+    use crate::plugins::PluginSideEffect;
+    use iris_core::ownership::{AutomationOutcome, ControlledStateKey};
+    use iris_core::store::FolderSkip;
+
+    let dir = TempAppDir::new("plugin-stop-model-reset");
+    let (mut app, _, _, media) = build_test_app_model(&dir, Default::default());
+    let now = Instant::now();
+    let folder = media.parent().unwrap().to_path_buf();
+    let scan = iris_core::library::scan_local_or_share(&folder);
+    app.catalog.set_local_directory(
+        iris_core::catalog::LocalDirectory {
+            folder: Some(folder.clone()),
+            entries: scan.entries,
+            subfolders: scan.subfolders,
+        },
+        &app.plugins,
+        Some(&MediaUri::Local(media.clone())),
+        Some(&media),
+    );
+    app.finish_local_media_open(0.0);
+    assert!(app.set_folder_skip(
+        &folder,
+        FolderSkip::default(),
+        FolderSkip {
+            intro_seconds: 15,
+            outro_seconds: 5,
+        }
+    ));
+    let (auto_out, _, _) =
+        app.apply_plugin_automation_command("vendor.auto", "r1", Command::SetSpeed(1.5));
+    assert_eq!(auto_out, AutomationOutcome::Applied);
+    assert!(app.playback_ownership().is_speed_owned_by_automation());
+    assert!(app.current_folder_skip().is_some());
+    assert_eq!(app.catalog().current_playable_number(), Some(1));
+
+    // Simulate `StopPlayback` stopping session and delivering `PlaybackStopped` side effect.
+    let _ = app.playback.session_mut().stop();
+    app.playback.session_mut().local_path = None;
+    app.apply_plugin_media_side_effect(&PluginSideEffect::PlaybackStopped, now);
+
+    assert!(!app.playback_ownership().is_speed_owned_by_automation());
+    assert!(
+        !app.playback_ownership()
+            .is_manual_takeover(ControlledStateKey::PlaybackSpeed)
+    );
+    assert_eq!(app.current_folder_skip(), None);
+    assert_eq!(app.catalog().current_playable_number(), None);
+    app.shutdown_plugins();
+}
+
+#[test]
+fn safe_mode_profile_import_preserves_plugin_theme_and_skips_plugin_preset_replay() {
+    let dir = TempAppDir::new("safe-mode-import-guard");
+    let settings_file = dir.join("settings.conf");
+    let keymap_file = dir.join("keymap.json");
+    let presets_file = dir.join("presets.json");
+    let locations_file = dir.join("locations.json");
+    let store_dir = dir.join("store");
+    let media = dir.join("clip.mp4");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::write(&media, b"mp4").unwrap();
+
+    let now = Instant::now();
+    let wb =
+        StartupWorkbench::from_paths_with_presets(settings_file.clone(), keymap_file, presets_file)
+            .workbench;
+    let safe_host = Arc::new(PluginHost::open_safe_mode(Some(dir.path.clone())));
+    let (plugins, _wake) = PluginController::open_safe_mode_window(Arc::clone(&safe_host), now);
+    let catalog = CatalogController::with_stores(
+        LocationStore::load_from(&locations_file),
+        Store::load_from_dir(&store_dir),
+        SidebarMode::Browse,
+        SortBy::Name,
+        SortOrder::Asc,
+        now,
+    );
+    let playback = PlaybackOrchestrator::new(MockAppSession::new(media, Default::default()), now);
+    let mut app = AppModel::from_parts(playback, catalog, plugins, wb);
+    assert!(app.is_safe_mode());
+
+    let bundle = br#"{
+        "schema_version": 1,
+        "app_version": "0.0.43",
+        "sections": {
+            "settings_conf": "theme_id = plugin:vendor.paper\nactive_preset = plugin:vendor.work\ndisabled_plugins = vendor.foo\n"
+        }
+    }"#;
+    let sel = iris_core::backup::BackupSelection {
+        settings: true,
+        keymap: false,
+        bookmarks: false,
+        presets: false,
+    };
+    let (outcome, _) = app
+        .import_profile_bundle_bytes(bundle, sel, now)
+        .expect("safe mode profile import succeeds");
+    assert!(outcome.settings_changed);
+    assert_eq!(
+        Settings::load_from(&settings_file).theme_id,
+        "plugin:vendor.paper",
+        "Safe Mode import must NOT clobber imported plugin theme_id back to graphite"
+    );
+    assert_eq!(
+        Settings::load_from(&settings_file).active_preset,
+        "plugin:vendor.work"
+    );
+    assert!(
+        app.workbench.pending_startup_preset.is_none(),
+        "Safe Mode import must not schedule plugin preset activation"
+    );
+
+    app.shutdown_plugins();
+}
+
+#[test]
+fn toggle_single_loop_never_clobbers_saved_on_eof_when_live_loop_desyncs() {
+    let dir = TempAppDir::new("toggle-single-loop-desync");
+    let (mut app, _, _, _) = build_test_app_model(&dir, Default::default());
+
+    let _ = app.set_playback_mode(OnEof::RepeatAll);
+    assert_eq!(app.settings().on_eof, OnEof::RepeatAll);
+
+    // Enable single loop -> saves RepeatAll as `last_non_loop_on_eof`.
+    assert_eq!(app.toggle_single_loop().0, OnEof::Loop);
+    assert_eq!(app.settings().on_eof, OnEof::Loop);
+    assert!(app.playback_view().state().loop_file);
+
+    // Simulate external mpv desync where live `loop_file` dropped to false while `settings.on_eof`
+    // is still `OnEof::Loop`.
+    app.playback.session_mut().state.loop_file = false;
+
+    // Re-enabling single loop must NOT overwrite `last_non_loop_on_eof` with `OnEof::Loop`.
+    assert_eq!(app.toggle_single_loop().0, OnEof::Loop);
+    assert!(app.playback_view().state().loop_file);
+
+    // Disabling single loop must restore `OnEof::RepeatAll` (not fall back to `OnEof::Pause`).
+    assert_eq!(app.toggle_single_loop().0, OnEof::RepeatAll);
+    assert_eq!(app.settings().on_eof, OnEof::RepeatAll);
+    assert!(!app.playback_view().state().loop_file);
+
+    app.shutdown_plugins();
+}

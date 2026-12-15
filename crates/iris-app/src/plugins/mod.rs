@@ -92,7 +92,7 @@ pub use sources::{
 };
 pub use thumbnails::{
     MAX_REMOTE_THUMB_CONCURRENT, QUOTA_RETRY_COOLDOWN, StartedThumbnailFetch, ThumbKey,
-    ThumbnailCache,
+    ThumbnailCache, ThumbnailFetchKey,
 };
 
 use consent::HostConsentState;
@@ -172,7 +172,11 @@ pub struct PluginController {
     directory: PluginDirectoryState,
     workspace_meta: WorkspaceSnapshotMeta,
     selected_theme_plugin: Option<String>,
-    cached_theme_summary: Option<(Arc<iris_plugin_host::Binding>, ActiveThemeSummary)>,
+    cached_theme_summary: Option<(
+        String,
+        Option<Arc<iris_plugin_host::Binding>>,
+        ActiveThemeSummary,
+    )>,
     cached_state_listener_bindings: Vec<Arc<iris_plugin_host::Binding>>,
     last_state_snapshot: Option<PlaybackSnapshot>,
     last_state_media_uri: Option<iris_core::media_uri::MediaUri>,
@@ -412,13 +416,34 @@ impl PluginController {
             .any(|b| b.is_live())
     }
 
+    fn is_static_theme_plugin_available(&self, plugin_id: &str) -> bool {
+        self.window.list().iter().any(|p| {
+            p.id == plugin_id
+                && p.enabled
+                && matches!(
+                    p.status,
+                    iris_plugin_host::PluginStatus::Dormant
+                        | iris_plugin_host::PluginStatus::Loading
+                        | iris_plugin_host::PluginStatus::Ready
+                )
+                && p.has_ui_theme_grant()
+        })
+    }
+
     pub(crate) fn active_theme_summary(&self) -> Option<&ActiveThemeSummary> {
         if self.safe_mode {
             return None;
         }
-        self.cached_theme_summary
-            .as_ref()
-            .and_then(|(b, s)| b.is_live().then_some(s))
+        let selected = self.selected_theme_plugin.as_deref()?;
+        let (pid, binding, summary) = self.cached_theme_summary.as_ref()?;
+        if pid != selected {
+            return None;
+        }
+        let valid = match binding {
+            Some(b) => b.is_live(),
+            None => self.is_static_theme_plugin_available(pid),
+        };
+        valid.then_some(summary)
     }
 
     pub(super) fn refresh_theme_summary(&mut self) {
@@ -436,15 +461,20 @@ impl PluginController {
     fn refresh_theme_summary_with(&mut self, active: Option<&UiThemeSpec>) {
         self.cached_theme_summary = active.and_then(|t| {
             let pid = self.selected_theme_plugin.as_deref()?;
-            let binding = self
-                .window
-                .list()
-                .iter()
-                .find(|p| p.id == pid)
-                .and_then(|p| p.binding.as_ref())
-                .filter(|b| b.is_live())?
-                .clone();
+            let info = self.window.list().iter().find(|p| {
+                p.id == pid
+                    && p.enabled
+                    && matches!(
+                        p.status,
+                        iris_plugin_host::PluginStatus::Dormant
+                            | iris_plugin_host::PluginStatus::Loading
+                            | iris_plugin_host::PluginStatus::Ready
+                    )
+                    && p.has_ui_theme_grant()
+            })?;
+            let binding = info.binding.as_ref().filter(|b| b.is_live()).cloned();
             Some((
+                pid.to_owned(),
                 binding,
                 ActiveThemeSummary {
                     mode: t.mode,
@@ -1189,6 +1219,7 @@ impl PluginController {
         if !player.has_scoped_stream() {
             self.window.clear_active_stream();
             self.stream.stream_plugin = None;
+            self.stream.active_stream_meta = None;
             self.stream.clear_playlist();
             self.stream.clear_resolved_timeline();
         }
@@ -1201,7 +1232,7 @@ impl PluginController {
 
     /// Cancels any in-flight plugin `resolve` request without disturbing directory browsing.
     pub fn cancel_resolve_load(&mut self) -> bool {
-        let cancelled_intent = self.cancel_pending_resolve_intents(None);
+        let cancelled_intent = self.cancel_pending_resolve_intents(None, None);
         let Some(pending) = self.browse.cancel_resolve() else {
             return cancelled_intent;
         };
@@ -1230,7 +1261,7 @@ impl PluginController {
         {
             out.merge(self.close_browse(active_source));
         }
-        let had_resolve_intent = sid.is_none() && self.cancel_pending_resolve_intents(pid);
+        let had_resolve_intent = self.cancel_pending_resolve_intents(pid, sid);
         if had_resolve_intent
             || (self.browse.has_media_load_for(pid, sid) && self.cancel_resolve_load())
         {
@@ -1249,11 +1280,20 @@ impl PluginController {
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
         // Prune cached last-seen listings / health for sources that no longer exist.
-        let live_sources: Vec<(String, String, String)> = self
+        let live_sources: Vec<(String, String, String, String, bool, Option<String>)> = self
             .window
             .media_sources()
             .into_iter()
-            .map(|(pid, _, src)| (pid.to_owned(), src.id.clone(), src.name.clone()))
+            .map(|(pid, pname, src)| {
+                (
+                    pid.to_owned(),
+                    pname.to_owned(),
+                    src.id.clone(),
+                    src.name.clone(),
+                    src.supports_search,
+                    src.auth_command_id.clone(),
+                )
+            })
             .collect();
         let live_summaries: Vec<(String, String)> = self
             .source_summaries()
@@ -1267,7 +1307,7 @@ impl PluginController {
         self.browse.retain_live_sources(|pid, sid| {
             live_sources
                 .iter()
-                .any(|(live_pid, live_sid, _)| live_pid == pid && live_sid == sid)
+                .any(|(live_pid, _, live_sid, _, _, _)| live_pid == pid && live_sid == sid)
                 || live_summaries
                     .iter()
                     .any(|(sum_pid, sum_sid)| sum_pid == pid && sum_sid == sid)
@@ -1275,15 +1315,31 @@ impl PluginController {
         let ActiveSource::Plugin(ps) = active_source else {
             return out;
         };
-        if let Some((_, _, fresh_name)) = live_sources
+        if let Some((_, fresh_pname, _, fresh_name, fresh_search, fresh_auth)) = live_sources
             .iter()
-            .find(|(pid, sid, _)| pid == &ps.plugin_id && sid == &ps.source_id)
+            .find(|(pid, _, sid, _, _, _)| pid == &ps.plugin_id && sid == &ps.source_id)
         {
+            let mut updated = false;
+            if ps.plugin_name != *fresh_pname {
+                ps.plugin_name = fresh_pname.clone();
+                updated = true;
+            }
             if ps.source_name != *fresh_name {
                 if ps.folder_id.is_none() || ps.folder_id.as_deref() == Some("/") {
                     ps.title = fresh_name.clone();
                 }
                 ps.source_name = fresh_name.clone();
+                updated = true;
+            }
+            if ps.supports_search != *fresh_search {
+                ps.supports_search = *fresh_search;
+                updated = true;
+            }
+            if ps.auth_command_id != *fresh_auth {
+                ps.auth_command_id = fresh_auth.clone();
+                updated = true;
+            }
+            if updated {
                 out.domain.catalog_changed = true;
             }
         } else if self.has_pending_browse_intent_for(&ps.plugin_id, &ps.source_id)
@@ -1321,6 +1377,9 @@ impl PluginController {
                     out.domain.playback_changed = true;
                 }
                 self.stream.stream_plugin = None;
+                if self.stream.active_stream_meta.take().is_some() {
+                    out.domain.stream_meta_cleared = true;
+                }
                 self.stream.clear_playlist();
                 self.stream.clear_resolved_timeline();
                 out.merge(self.reset_timed_overlays());
@@ -1330,6 +1389,9 @@ impl PluginController {
                 if had_scoped {
                     self.stream.scoped_released = true;
                     out.domain.playback_changed = true;
+                    if self.stream.active_stream_meta.take().is_some() {
+                        out.domain.stream_meta_cleared = true;
+                    }
                 }
                 log::warn!("advance_plugin_media failed: {error:?}");
                 let prefix = self
@@ -1481,7 +1543,9 @@ impl PluginController {
         mut ctx: PluginContext<'_, P>,
         now: Instant,
     ) -> PluginBatchOutcome {
-        self.reconcile_lifetimes_ref(&mut ctx, now)
+        let mut out = self.reconcile_lifetimes_ref(&mut ctx, now);
+        out.merge(self.drain_pending_intents_ref(&mut ctx, now));
+        out
     }
 
     fn reconcile_lifetimes_ref<P: SessionPort>(

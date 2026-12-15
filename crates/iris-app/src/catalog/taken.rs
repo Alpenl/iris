@@ -145,7 +145,8 @@ impl CatalogController {
         self.capture_sort = CaptureSort::Ready;
         let mut destinations = completed.destinations;
         let start = self.sorted_source_items.len() - destinations.len();
-        let media = &mut self.sorted_source_items[start..];
+        let source = Arc::make_mut(&mut self.sorted_source_items);
+        let media = &mut source[start..];
         let mut changed = false;
         // Each swap puts one row in its final slot. Preserve the original
         // LocalDirectory snapshot used by same-folder opens and explicit queues.
@@ -158,6 +159,7 @@ impl CatalogController {
             }
         }
         if changed {
+            self.catalog_shuffle_plan.clear();
             self.filter_rows(current);
         }
         changed

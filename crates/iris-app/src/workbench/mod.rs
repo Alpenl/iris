@@ -523,12 +523,14 @@ impl WorkbenchController {
         settings.always_on_top = false;
         settings.window_fullscreen = false;
         settings.window_maximized = false;
+        let mut preset_rt = self.preset_rt.clone();
+        preset_rt.sync_external_runtime(&self.preset_rt, &settings);
         StartupWorkbench {
             locations: None,
             workbench: Self {
                 settings,
                 presets: self.presets.clone(),
-                preset_rt: self.preset_rt.clone(),
+                preset_rt,
                 pending_startup_preset: None,
                 startup_preset_transition: None,
                 pending_startup_open_source: None,

@@ -615,3 +615,88 @@ fn p2_state_changed_dedup_source_ownership_and_fresh_stream_variants() {
         stale
     );
 }
+
+#[test]
+fn on_installed_for_unrelated_plugin_or_digest_preserves_active_review() {
+    use iris_core::locale::UiLocale;
+    use iris_plugin_host::ReviewSummary;
+
+    use crate::plugins::consent::HostConsentState;
+    use crate::plugins::modal::PluginModalState;
+
+    let mut rig = AppRig::new("consent-digest-match");
+    let pkg_b = package_zip(
+        "demo.review_b",
+        &[],
+        &[],
+        &[],
+        None,
+        &build_routed_wat(&[], r#"{"ok":[]}"#),
+    );
+    let pkg_path = rig.dir.0.join("demo.review_b.irisplugin");
+    std::fs::write(&pkg_path, &pkg_b).unwrap();
+    let _ = rig.ctrl.review_package_path(pkg_path);
+    wait_until("review_b opens", || {
+        let _ = rig.poll(Instant::now());
+        rig.ctrl.review_summary().is_some()
+    });
+    let review_b: std::sync::Arc<ReviewSummary> =
+        std::sync::Arc::clone(rig.ctrl.review_summary().unwrap());
+    let expected_digest = review_b.digest;
+    let mut wrong_digest = expected_digest;
+    wrong_digest[0] ^= 0xFF;
+
+    let mut consent = HostConsentState {
+        review: Some(review_b.clone()),
+        review_created: Some(Instant::now()),
+        ..Default::default()
+    };
+    consent.consent_busy.insert(review_b.id);
+    let mut modal = PluginModalState::default();
+
+    // 1. Sibling plugin finishes installing -> must NOT clear review_b.
+    let out_other = consent.on_installed(
+        "demo.other_a",
+        expected_digest,
+        "Plugin A",
+        false,
+        &mut modal,
+        UiLocale::En,
+    );
+    assert!(!out_other.domain.consent_changed);
+    assert!(consent.review.is_some());
+    assert!(consent.review_created.is_some());
+    assert!(consent.is_busy(review_b.id));
+    assert!(out_other.effects.iter().any(|e| matches!(
+        e,
+        PluginSideEffect::ShowToast { message, is_error: false } if message == "Installed Plugin A"
+    )));
+
+    // 2. Same plugin_id with a different digest -> must NOT clear review_b.
+    let out_wrong_digest = consent.on_installed(
+        "demo.review_b",
+        wrong_digest,
+        "Plugin B Old",
+        false,
+        &mut modal,
+        UiLocale::En,
+    );
+    assert!(!out_wrong_digest.domain.consent_changed);
+    assert!(consent.review.is_some());
+    assert!(consent.review_created.is_some());
+    assert!(consent.is_busy(review_b.id));
+
+    // 3. Matching (plugin_id, digest) clears review_b, review_created, and consent_busy.
+    let out_match = consent.on_installed(
+        "demo.review_b",
+        expected_digest,
+        "Plugin B",
+        false,
+        &mut modal,
+        UiLocale::En,
+    );
+    assert!(out_match.domain.consent_changed);
+    assert!(consent.review.is_none());
+    assert!(consent.review_created.is_none());
+    assert!(!consent.is_busy(review_b.id));
+}

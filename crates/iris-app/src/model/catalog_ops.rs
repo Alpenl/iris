@@ -197,7 +197,20 @@ impl<S: SessionPort> AppModel<S> {
         action
     }
 
+    /// Zero-clone indexed view of the 播放列表 sidebar page for the media now playing or loading.
+    pub fn playlist_view(&self) -> crate::sidebar_pages::PlaylistView<'_> {
+        let cur = self
+            .playback
+            .pending_path()
+            .map(Path::to_path_buf)
+            .map(MediaUri::Local)
+            .or_else(|| self.playback.session().current_media_uri());
+        crate::sidebar_pages::PlaylistView::new(&self.catalog, &self.plugins, cur.as_ref())
+    }
+
     /// Data of the 播放列表 sidebar page for the media now playing or loading.
+    ///
+    /// TEMPORARY (Wave 2A): Wave 2B switches `crates/iris` to [`Self::playlist_view`] and removes this.
     pub fn playlist_page(&self) -> crate::sidebar_pages::PlaylistPage {
         let cur = self
             .playback

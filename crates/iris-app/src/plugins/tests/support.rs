@@ -587,6 +587,19 @@ pub(super) fn package_zip(
     theme: Option<UiThemeSpec>,
     wat_src: &str,
 ) -> Vec<u8> {
+    package_zip_with_sources(id, perms, commands, url_patterns, &[], theme, wat_src)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn package_zip_with_sources(
+    id: &str,
+    perms: &[Capability],
+    commands: &[CommandSpec],
+    url_patterns: &[&str],
+    sources: &[iris_api::v2::source::SourceDescriptor],
+    theme: Option<UiThemeSpec>,
+    wat_src: &str,
+) -> Vec<u8> {
     let wasm = wat::parse_str(wat_src).expect("valid WAT");
     let mut manifest = serde_json::json!({
         "id": id,
@@ -599,6 +612,7 @@ pub(super) fn package_zip(
         "permissions": perms,
         "commands": commands,
         "url_patterns": url_patterns,
+        "sources": sources,
     });
     if let Some(t) = theme {
         manifest["theme"] = serde_json::to_value(t).unwrap();

@@ -270,10 +270,12 @@ impl PluginController {
         if status_changed {
             out.domain.locations_reloaded = true;
             self.refresh_window_slot_cache();
-        } else {
-            if dirty.theme {
-                self.refresh_theme_summary();
-            }
+        } else if dirty.theme {
+            self.refresh_theme_summary();
+        }
+        if dirty.modal {
+            self.modal.on_presentation(self.window.active_modal());
+            out.domain.modal_changed = true;
         }
         for action in actions {
             if action.is_live(self.window.generation()) {
@@ -281,19 +283,7 @@ impl PluginController {
             }
         }
         for effect in effects {
-            let (nested, eff_out) = apply_ready_effect_step(
-                &mut self.window,
-                ctx.player,
-                ctx.store,
-                &mut self.overlay_frame,
-                effect,
-                now,
-                self.locale,
-            );
-            out.merge(eff_out);
-            for rep in nested {
-                out.merge(self.apply_poll_report_ref(ctx, rep, now));
-            }
+            out.merge(self.apply_ready_effect_ref(ctx, effect, now));
         }
         for notice in notices {
             out.merge(self.apply_notice_ref(ctx, notice, now));
@@ -313,17 +303,66 @@ impl PluginController {
                 out.domain.catalog_changed = true;
             }
         }
-        if dirty.modal
-            || (active_modal_replied
-                && self
-                    .window
-                    .active_modal()
-                    .is_some_and(|(pid, modal)| self.modal.is_submitting(pid, &modal.id)))
+        if !dirty.modal
+            && active_modal_replied
+            && self
+                .window
+                .active_modal()
+                .is_some_and(|(pid, modal)| self.modal.is_submitting(pid, &modal.id))
         {
             self.modal.on_presentation(self.window.active_modal());
             out.domain.modal_changed = true;
         }
         out
+    }
+
+    fn apply_ready_effect_ref<P: SessionPort>(
+        &mut self,
+        ctx: &mut PluginContext<'_, P>,
+        effect: iris_plugin_host::ReadyEffect,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        let (nested, mut out) = apply_ready_effect_step(
+            &mut self.window,
+            ctx.player,
+            ctx.store,
+            &mut self.overlay_frame,
+            effect,
+            now,
+            self.locale,
+        );
+        for rep in nested {
+            out.merge(self.apply_poll_report_ref(ctx, rep, now));
+        }
+        out
+    }
+
+    fn check_plugin_automation<P: SessionPort>(
+        &self,
+        ctx: &mut PluginContext<'_, P>,
+        pid: &str,
+        key: ControlledStateKey,
+        out: &mut PluginBatchOutcome,
+    ) -> bool {
+        let Some(ownership) = ctx.ownership.as_deref_mut() else {
+            return true;
+        };
+        match self.arbitrate_plugin_automation(ownership, pid, key) {
+            AutomationOutcome::Applied => true,
+            AutomationOutcome::IgnoredManualTakeover
+            | AutomationOutcome::IgnoredByPreference { .. } => false,
+            AutomationOutcome::ConflictPending {
+                active_owner,
+                challenger,
+            } => {
+                out.effects.push(PluginSideEffect::AutomationConflict {
+                    key,
+                    active_owner,
+                    challenger,
+                });
+                false
+            }
+        }
     }
 
     fn resolve_plugin_rule_id(&self, plugin_id: &str, key: ControlledStateKey) -> String {
@@ -364,26 +403,9 @@ impl PluginController {
         match action.kind {
             ActionKind::Player(cmd) => {
                 if let Some(key) = crate::playback::controlled_state_key_for_command(&cmd)
-                    && let Some(ownership) = ctx.ownership.as_deref_mut()
+                    && !self.check_plugin_automation(ctx, &pid, key, &mut out)
                 {
-                    match self.arbitrate_plugin_automation(ownership, &pid, key) {
-                        AutomationOutcome::Applied => {}
-                        AutomationOutcome::IgnoredManualTakeover
-                        | AutomationOutcome::IgnoredByPreference { .. } => {
-                            return out;
-                        }
-                        AutomationOutcome::ConflictPending {
-                            active_owner,
-                            challenger,
-                        } => {
-                            out.effects.push(PluginSideEffect::AutomationConflict {
-                                key,
-                                active_owner,
-                                challenger,
-                            });
-                            return out;
-                        }
-                    }
+                    return out;
                 }
                 out.domain.playback_changed = true;
                 if let Err(err) = ctx.player.execute(cmd) {
@@ -395,32 +417,7 @@ impl PluginController {
                 }
             }
             ActionKind::StopPlayback => {
-                save_player_progress_sync(
-                    ctx.player,
-                    ctx.store,
-                    ctx.settings.resume_playback,
-                    self.stream.scoped_released,
-                    ctx.settings.privacy_mode,
-                );
-                if let Err(err) = ctx.player.stop() {
-                    log::warn!("stop playback command failed: {err:#}");
-                }
-                ctx.player.release_scoped();
-                self.window.clear_active_stream();
-                self.stream.scoped_released = false;
-                self.stream.stream_plugin = None;
-                self.stream.clear_playlist();
-                self.stream.clear_resolved_timeline();
-                self.stream.active_stream_meta = None;
-                self.clear_last_state_snapshot();
-                out.merge(self.reset_timed_overlays());
-                out.domain.stream_meta_cleared = true;
-                out.domain.playback_changed = true;
-                out.effects.push(PluginSideEffect::PlaybackStopped);
-                let closed = self.window.broadcast(&HostEvent::MediaClosed {
-                    generation: self.window.generation(),
-                });
-                out.merge(self.apply_poll_report_ref(ctx, closed, now));
+                out.merge(self.stop_active_playback_ref(ctx, now));
             }
             ActionKind::StepQueue { delta } => {
                 out.domain.playback_changed = true;
@@ -437,29 +434,13 @@ impl PluginController {
                 }
             }
             ActionKind::CycleAspect => {
-                if let Some(ownership) = ctx.ownership.as_deref_mut() {
-                    match self.arbitrate_plugin_automation(
-                        ownership,
-                        &pid,
-                        ControlledStateKey::AspectRatio,
-                    ) {
-                        AutomationOutcome::Applied => {}
-                        AutomationOutcome::IgnoredManualTakeover
-                        | AutomationOutcome::IgnoredByPreference { .. } => {
-                            return out;
-                        }
-                        AutomationOutcome::ConflictPending {
-                            active_owner,
-                            challenger,
-                        } => {
-                            out.effects.push(PluginSideEffect::AutomationConflict {
-                                key: ControlledStateKey::AspectRatio,
-                                active_owner,
-                                challenger,
-                            });
-                            return out;
-                        }
-                    }
+                if !self.check_plugin_automation(
+                    ctx,
+                    &pid,
+                    ControlledStateKey::AspectRatio,
+                    &mut out,
+                ) {
+                    return out;
                 }
                 let next = ctx.player.state().aspect.next();
                 out.domain.playback_changed = true;
@@ -603,19 +584,7 @@ impl PluginController {
                     EnhancementStep::Done(step_out) => out.merge(step_out),
                     EnhancementStep::Effect(effect, step_out) => {
                         out.merge(step_out);
-                        let (nested, eff_out) = apply_ready_effect_step(
-                            &mut self.window,
-                            ctx.player,
-                            ctx.store,
-                            &mut self.overlay_frame,
-                            effect,
-                            now,
-                            self.locale,
-                        );
-                        out.merge(eff_out);
-                        for rep in nested {
-                            out.merge(self.apply_poll_report_ref(ctx, rep, now));
-                        }
+                        out.merge(self.apply_ready_effect_ref(ctx, effect, now));
                     }
                     EnhancementStep::NestedReports(reports, step_out) => {
                         out.merge(step_out);
@@ -1031,6 +1000,8 @@ impl PluginController {
                 let has_modal = self.window.active_modal().is_some();
                 let name = self.display_name(&record.plugin_id);
                 out.merge(self.consent.on_installed(
+                    &record.plugin_id,
+                    record.digest,
                     &name,
                     has_modal,
                     &mut self.modal,
@@ -1066,9 +1037,9 @@ impl PluginController {
             }
             Notice::Uninstalled(plugin_id) => {
                 let name = self.display_name(&plugin_id);
+                out.merge(self.cleanup_playback_ref(ctx, Some(&plugin_id), None, now));
                 self.cancel_pending_intents(Some(&plugin_id));
                 self.clear_plugin_github_state(&plugin_id);
-                out.merge(self.cleanup_playback_ref(ctx, Some(&plugin_id), None, now));
                 out.merge(self.reconcile_active_source(ctx.active_source));
                 out.domain.theme_changed = true;
                 out.domain.presets_changed = true;
@@ -1151,10 +1122,23 @@ impl PluginController {
     }
 }
 
+/// Exhaustive diff of all meaningful [`PlaybackSnapshot`] fields (skipping only high-frequency
+/// `position` and `cache_duration`). Adding a field to `PlaybackSnapshot` fails compilation here
+/// so both [`state_changed_meaningfully`] and [`snapshot_matches_live_state`] stay in sync.
+macro_rules! diff_meaningful_snapshot {
+    ($prev:expr, $next:expr; $($field:ident),+ $(,)?) => {{
+        let PlaybackSnapshot {
+            position: _,
+            cache_duration: _,
+            $($field),+
+        } = $prev;
+        $(*$field != $next.$field)||+
+    }};
+}
+
 /// Compares `prev` against live playback + workspace state by reference without building a
 /// [`PlaybackSnapshot`], skipping only `position` and `cache_duration` (matching
-/// [`state_changed_meaningfully`]). Exhaustive destructuring guarantees any newly added
-/// `PlaybackSnapshot` field must be wired here at compile time.
+/// [`state_changed_meaningfully`]).
 fn snapshot_matches_live_state<P: SessionPort>(
     prev: &PlaybackSnapshot,
     last_media_uri: Option<&MediaUri>,
@@ -1171,120 +1155,69 @@ fn snapshot_matches_live_state<P: SessionPort>(
     });
     let expected_media = expected_kind.map(|_| media_id);
 
-    let PlaybackSnapshot {
-        media,
-        uri,
-        title,
-        kind,
-        position: _,
-        duration,
-        paused,
-        volume,
-        muted,
-        speed,
-        favorite,
-        chapter,
-        is_live,
-        buffering,
-        tracks,
-        video_width,
-        video_height,
-        hwdec,
-        subs_visible,
-        sub_delay,
-        fullscreen,
-        ab_start,
-        ab_end,
-        chapters,
-        loop_file,
-        on_eof,
-        aspect,
-        rotation,
-        hflip,
-        vflip,
-        audio_delay,
-        sub_pos,
-        secondary_subs_visible,
-        secondary_sub_track,
-        ended,
-        cache_duration: _,
-        max_volume,
-        video_fps,
-        video_codec,
-        audio_codec,
-        always_on_top,
-        sidebar_open,
-        sidebar_mode,
-        locale,
-        theme_mode,
-        queue_len,
-        queue_index,
-        queue_order,
-    } = prev;
-
     // Cheap scalar checks first so mismatches bail before touching strings, tracks, or `Store`.
-    if *media != expected_media
-        || *kind != expected_kind
-        || *duration != st.duration
-        || *paused != st.paused
-        || *volume != st.volume
-        || *muted != st.muted
-        || *speed != st.speed
-        || *chapter != u32::try_from(st.current_chapter).ok()
-        || *is_live != st.is_live
-        || *buffering != st.buffering
-        || *video_width != u32::try_from(st.video_size.0).ok().filter(|&v| v > 0)
-        || *video_height != u32::try_from(st.video_size.1).ok().filter(|&v| v > 0)
-        || *subs_visible != st.subs_visible
-        || *sub_delay != st.sub_delay
-        || *fullscreen != meta.fullscreen
-        || *ab_start != st.ab_start
-        || *ab_end != st.ab_end
-        || *loop_file != st.loop_file
-        || *rotation != st.rotation as i32
-        || *hflip != st.hflip
-        || *vflip != st.vflip
-        || *audio_delay != st.audio_delay
-        || *sub_pos != st.sub_pos
-        || *secondary_subs_visible != st.secondary_subs_visible
-        || *secondary_sub_track != st.secondary_sub.parse::<i64>().ok()
-        || *ended != st.ended
-        || *max_volume != st.max_volume
-        || *video_fps != meta.video_fps
-        || *always_on_top != meta.always_on_top
-        || *sidebar_open != meta.sidebar_open
-        || *queue_len != meta.queue_len
-        || *queue_index != meta.queue_index
-        || tracks.len() != st.tracks.len()
-        || chapters.len() != st.chapters.len()
+    if prev.media != expected_media
+        || prev.kind != expected_kind
+        || prev.duration != st.duration
+        || prev.paused != st.paused
+        || prev.volume != st.volume
+        || prev.muted != st.muted
+        || prev.speed != st.speed
+        || prev.chapter != u32::try_from(st.current_chapter).ok()
+        || prev.is_live != st.is_live
+        || prev.buffering != st.buffering
+        || prev.video_width != u32::try_from(st.video_size.0).ok().filter(|&v| v > 0)
+        || prev.video_height != u32::try_from(st.video_size.1).ok().filter(|&v| v > 0)
+        || prev.subs_visible != st.subs_visible
+        || prev.sub_delay != st.sub_delay
+        || prev.fullscreen != meta.fullscreen
+        || prev.ab_start != st.ab_start
+        || prev.ab_end != st.ab_end
+        || prev.loop_file != st.loop_file
+        || prev.rotation != st.rotation as i32
+        || prev.hflip != st.hflip
+        || prev.vflip != st.vflip
+        || prev.audio_delay != st.audio_delay
+        || prev.sub_pos != st.sub_pos
+        || prev.secondary_subs_visible != st.secondary_subs_visible
+        || prev.secondary_sub_track != st.secondary_sub.parse::<i64>().ok()
+        || prev.ended != st.ended
+        || prev.max_volume != st.max_volume
+        || prev.video_fps != meta.video_fps
+        || prev.always_on_top != meta.always_on_top
+        || prev.sidebar_open != meta.sidebar_open
+        || prev.queue_len != meta.queue_len
+        || prev.queue_index != meta.queue_index
+        || prev.tracks.len() != st.tracks.len()
+        || prev.chapters.len() != st.chapters.len()
     {
         return false;
     }
 
-    if hwdec.as_deref() != (!st.hwdec.trim().is_empty()).then_some(st.hwdec.as_str())
-        || aspect.as_deref() != Some(aspect_wire_name(st.aspect))
-        || *video_codec != meta.video_codec
-        || *audio_codec != meta.audio_codec
-        || sidebar_mode.as_deref() != Some(sidebar_wire_name(meta.sidebar_mode))
-        || locale.as_deref() != (!meta.locale.is_empty()).then_some(meta.locale.as_str())
-        || theme_mode.as_deref()
+    if prev.hwdec.as_deref() != (!st.hwdec.trim().is_empty()).then_some(st.hwdec.as_str())
+        || prev.aspect.as_deref() != Some(aspect_wire_name(st.aspect))
+        || prev.video_codec != meta.video_codec
+        || prev.audio_codec != meta.audio_codec
+        || prev.sidebar_mode.as_deref() != Some(sidebar_wire_name(meta.sidebar_mode))
+        || prev.locale.as_deref() != (!meta.locale.is_empty()).then_some(meta.locale.as_str())
+        || prev.theme_mode.as_deref()
             != (!meta.theme_mode.is_empty()).then_some(meta.theme_mode.as_str())
-        || queue_order.as_deref() != Some(queue_order_wire_name(meta.queue_order))
-        || on_eof.as_deref() != Some(meta.on_eof.wire_name())
+        || prev.queue_order.as_deref() != Some(queue_order_wire_name(meta.queue_order))
+        || prev.on_eof.as_deref() != Some(meta.on_eof.wire_name())
     {
         return false;
     }
 
     let cur_uri = player.current_media_uri();
     let cur_fav = cur_uri.as_ref().is_some_and(|u| store.is_favorite(u));
-    if *favorite != cur_fav {
+    if prev.favorite != cur_fav {
         return false;
     }
 
     let identity = cur_uri
         .as_ref()
         .filter(|u| player.may_share_current_identity() && u.may_share_identity());
-    match (uri.as_ref(), identity) {
+    match (prev.uri.as_ref(), identity) {
         (None, None) => {}
         (Some(_), Some(cur)) if last_media_uri == Some(cur) => {}
         _ => return false,
@@ -1299,12 +1232,12 @@ fn snapshot_matches_live_state<P: SessionPort>(
     } else {
         None
     };
-    if title.as_deref() != expected_title.as_deref() {
+    if prev.title.as_deref() != expected_title.as_deref() {
         return false;
     }
 
     let hide_external_titles = identity.is_none();
-    for (pt, st_t) in tracks.iter().zip(st.tracks.iter()) {
+    for (pt, st_t) in prev.tracks.iter().zip(st.tracks.iter()) {
         let kind_str = match st_t.kind {
             TrackKind::Audio => "audio",
             TrackKind::Sub => "sub",
@@ -1326,7 +1259,7 @@ fn snapshot_matches_live_state<P: SessionPort>(
         }
     }
 
-    for (pc, sc) in chapters.iter().zip(st.chapters.iter()) {
+    for (pc, sc) in prev.chapters.iter().zip(st.chapters.iter()) {
         if pc.start_ms.0 != (sc.time.max(0.) * 1000.) as u64 || pc.title != sc.title {
             return false;
         }
@@ -1336,103 +1269,16 @@ fn snapshot_matches_live_state<P: SessionPort>(
 }
 
 pub(super) fn state_changed_meaningfully(prev: &PlaybackSnapshot, next: &PlaybackSnapshot) -> bool {
-    let PlaybackSnapshot {
-        media,
-        uri,
-        title,
-        kind,
-        position: _,
-        duration,
-        paused,
-        volume,
-        muted,
-        speed,
-        favorite,
-        chapter,
-        is_live,
-        buffering,
-        tracks,
-        video_width,
-        video_height,
-        hwdec,
-        subs_visible,
-        sub_delay,
-        fullscreen,
-        ab_start,
-        ab_end,
-        chapters,
-        loop_file,
-        on_eof,
-        aspect,
-        rotation,
-        hflip,
-        vflip,
-        audio_delay,
-        sub_pos,
-        secondary_subs_visible,
-        secondary_sub_track,
-        ended,
-        cache_duration: _,
-        max_volume,
-        video_fps,
-        video_codec,
-        audio_codec,
-        always_on_top,
-        sidebar_open,
-        sidebar_mode,
-        locale,
-        theme_mode,
-        queue_len,
-        queue_index,
-        queue_order,
-    } = prev;
-
-    *media != next.media
-        || *uri != next.uri
-        || *title != next.title
-        || *kind != next.kind
-        || *duration != next.duration
-        || *paused != next.paused
-        || *volume != next.volume
-        || *muted != next.muted
-        || *speed != next.speed
-        || *favorite != next.favorite
-        || *chapter != next.chapter
-        || *is_live != next.is_live
-        || *buffering != next.buffering
-        || *tracks != next.tracks
-        || *video_width != next.video_width
-        || *video_height != next.video_height
-        || *hwdec != next.hwdec
-        || *subs_visible != next.subs_visible
-        || *sub_delay != next.sub_delay
-        || *fullscreen != next.fullscreen
-        || *ab_start != next.ab_start
-        || *ab_end != next.ab_end
-        || *chapters != next.chapters
-        || *loop_file != next.loop_file
-        || *on_eof != next.on_eof
-        || *aspect != next.aspect
-        || *rotation != next.rotation
-        || *hflip != next.hflip
-        || *vflip != next.vflip
-        || *audio_delay != next.audio_delay
-        || *sub_pos != next.sub_pos
-        || *secondary_subs_visible != next.secondary_subs_visible
-        || *secondary_sub_track != next.secondary_sub_track
-        || *ended != next.ended
-        || *max_volume != next.max_volume
-        || *video_fps != next.video_fps
-        || *video_codec != next.video_codec
-        || *audio_codec != next.audio_codec
-        || *always_on_top != next.always_on_top
-        || *sidebar_open != next.sidebar_open
-        || *sidebar_mode != next.sidebar_mode
-        || *locale != next.locale
-        || *theme_mode != next.theme_mode
-        || *queue_len != next.queue_len
-        || *queue_index != next.queue_index
-        || *queue_order != next.queue_order
+    diff_meaningful_snapshot!(
+        prev,
+        next;
+        media, uri, title, kind, duration, paused, volume, muted, speed, favorite, chapter,
+        is_live, buffering, tracks, video_width, video_height, hwdec, subs_visible, sub_delay,
+        fullscreen, ab_start, ab_end, chapters, loop_file, on_eof, aspect, rotation, hflip,
+        vflip, audio_delay, sub_pos, secondary_subs_visible, secondary_sub_track, ended,
+        max_volume, video_fps, video_codec, audio_codec, always_on_top, sidebar_open,
+        sidebar_mode, locale, theme_mode, queue_len, queue_index, queue_order
+    )
 }
 
 pub(super) fn owns_media_source(

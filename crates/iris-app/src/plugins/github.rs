@@ -225,6 +225,15 @@ impl PluginController {
                 )
                 .to_owned());
         }
+        if self.github.installing_spec.is_some() {
+            return Err(self
+                .locale
+                .pick(
+                    "已有 GitHub 插件正在下载或等待审核，请稍候",
+                    "Another GitHub plugin download or review is already in progress",
+                )
+                .to_owned());
+        }
         let Some(handle) = self.github.handle.as_ref() else {
             return Err(self
                 .locale
@@ -513,6 +522,10 @@ impl PluginController {
             .collect();
         for pid in ready_ids {
             if let Some(staged) = self.github.deferred_idle.remove(&pid) {
+                if self.window.list().iter().all(|info| info.id != pid) {
+                    self.clear_plugin_github_state(&pid);
+                    continue;
+                }
                 self.github.in_flight_upgrade_meta.insert(
                     pid.clone(),
                     PendingGithubReviewMeta {
@@ -617,6 +630,10 @@ impl PluginController {
                     source,
                     manual,
                 } => {
+                    if self.window.list().iter().all(|info| info.id != plugin_id) {
+                        self.clear_plugin_github_state(&plugin_id);
+                        continue;
+                    }
                     if !manual
                         && (self.github.blocked_auto_updates.contains(&plugin_id)
                             || self.window.list().iter().any(|info| {

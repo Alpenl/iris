@@ -128,9 +128,9 @@ impl CatalogController {
             return None;
         }
         let source = if self.filter == MediaFilter::FavoritesOnly {
-            &self.favorite_items
+            self.favorite_items.as_slice()
         } else {
-            &self.sorted_source_items
+            self.sorted_source_items.as_slice()
         };
         let anchor = source.iter().position(|item| &item.uri == current)?;
         let slots = self.uri_slots();

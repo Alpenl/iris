@@ -293,8 +293,11 @@ impl<S: SessionPort> AppModel<S> {
             let still_loading = !source_ready
                 && (just_enabled || self.is_plugin_source_still_loading(&src_pid, wanted_enabled));
             if still_loading {
-                // Plugin was just enabled (or is still initializing); defer navigation until ready
-                // so `reconcile_plugin_presets` opens it cleanly without a spurious error toast.
+                // Plugin was just enabled (or is still initializing / dormant); wake dormant plugins
+                // and defer navigation until ready so `reconcile_plugin_presets` opens it cleanly.
+                if self.is_plugin_dormant(&src_pid) {
+                    let _ = self.plugins.activate_plugin(&src_pid);
+                }
                 self.workbench.pending_startup_open_source = Some((src_pid, src_id));
             } else {
                 let (_, browse_out) =
@@ -576,6 +579,13 @@ impl<S: SessionPort> AppModel<S> {
         }
     }
 
+    fn is_plugin_dormant(&self, plugin_id: &str) -> bool {
+        self.plugins
+            .list()
+            .iter()
+            .any(|p| p.id == plugin_id && p.enabled && p.status == PluginStatus::Dormant)
+    }
+
     fn is_plugin_source_still_loading(&self, src_pid: &str, wanted_enabled: bool) -> bool {
         self.plugins.list().iter().any(|p| {
             p.id == src_pid
@@ -644,7 +654,11 @@ impl<S: SessionPort> AppModel<S> {
                     plugin_outcome: browse_out,
                     workbench: WorkbenchDomainChanges::changed(),
                 });
-            } else if !still_loading {
+            } else if still_loading {
+                if self.is_plugin_dormant(&src_pid) {
+                    let _ = self.plugins.activate_plugin(&src_pid);
+                }
+            } else {
                 self.workbench.pending_startup_open_source = None;
             }
         }
@@ -667,6 +681,9 @@ impl<S: SessionPort> AppModel<S> {
                     ));
                 }
                 if self.plugins.is_plugin_attaching_or_loading(owner_pid) {
+                    if self.is_plugin_dormant(owner_pid) {
+                        let _ = self.plugins.activate_plugin(owner_pid);
+                    }
                     return None;
                 }
             }
@@ -676,12 +693,16 @@ impl<S: SessionPort> AppModel<S> {
 
         // 2. Live active plugin preset disappeared (plugin disabled/uninstalled/removed via SetPresets).
         let active_id = self.workbench.settings.active_preset.clone();
-        if let Some(owner_pid) = parse_plugin_preset_id(&active_id)
-            && (!wanted_enabled(owner_pid)
+        if let Some(owner_pid) = parse_plugin_preset_id(&active_id) {
+            if !wanted_enabled(owner_pid)
                 || (self.find_preset(&active_id).is_none()
-                    && !self.plugins.is_plugin_attaching_or_loading(owner_pid)))
-        {
-            return self.switch_preset("default", window_size, now);
+                    && !self.plugins.is_plugin_attaching_or_loading(owner_pid))
+            {
+                return self.switch_preset("default", window_size, now);
+            }
+            if self.find_preset(&active_id).is_none() && self.is_plugin_dormant(owner_pid) {
+                let _ = self.plugins.activate_plugin(owner_pid);
+            }
         }
         None
     }

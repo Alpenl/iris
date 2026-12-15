@@ -921,6 +921,7 @@ impl<S: SessionPort> AppModel<S> {
         if let Some(mode) = reverted_tr.sidebar_mode {
             self.set_sidebar_mode(mode);
         }
+        self.reconcile_automation_owners();
         self.reconcile_plugin_outcome(&mut plugin_outcome);
         ResetAppearanceOutcome {
             cleared_sidebar_plugins,
@@ -975,27 +976,33 @@ impl<S: SessionPort> AppModel<S> {
                 );
             }
             // Reconcile live plugin enablement against restored `settings.disabled_plugins`.
-            let plugin_toggles: Vec<(String, bool)> = self
-                .plugins
-                .list()
-                .iter()
-                .filter_map(|p| {
-                    let want_enabled = !active_settings.disabled_plugins.iter().any(|d| d == &p.id);
-                    (p.enabled != want_enabled).then(|| (p.id.clone(), want_enabled))
-                })
-                .collect();
-            let toggled_plugins = !plugin_toggles.is_empty();
-            for (pid, want_enabled) in plugin_toggles {
-                let out = self.with_plugin_ctx(|ctrl, ctx| {
-                    ctrl.toggle_plugin_enabled(ctx, &pid, want_enabled, now)
-                });
-                plugin_outcome.merge(out);
-            }
-            if toggled_plugins {
-                self.reconcile_plugin_outcome(&mut plugin_outcome);
-                if plugin_outcome.dirty_slots.theme || plugin_outcome.domain.theme_changed {
-                    outcome.workbench.theme_changed = true;
-                    outcome.workbench.layout_changed = true;
+            if !self.is_safe_mode() {
+                let plugin_toggles: Vec<(String, bool)> = self
+                    .plugins
+                    .list()
+                    .iter()
+                    .filter_map(|p| {
+                        let want_enabled =
+                            !active_settings.disabled_plugins.iter().any(|d| d == &p.id);
+                        (p.enabled != want_enabled).then(|| (p.id.clone(), want_enabled))
+                    })
+                    .collect();
+                let toggled_plugins = !plugin_toggles.is_empty();
+                for (pid, want_enabled) in plugin_toggles {
+                    if !want_enabled {
+                        self.playback.release_automation_owner(&pid);
+                    }
+                    let out = self.with_plugin_ctx(|ctrl, ctx| {
+                        ctrl.toggle_plugin_enabled(ctx, &pid, want_enabled, now)
+                    });
+                    plugin_outcome.merge(out);
+                }
+                if toggled_plugins {
+                    self.reconcile_plugin_outcome(&mut plugin_outcome);
+                    if plugin_outcome.dirty_slots.theme || plugin_outcome.domain.theme_changed {
+                        outcome.workbench.theme_changed = true;
+                        outcome.workbench.layout_changed = true;
+                    }
                 }
             }
             // Reconcile updater lifecycle against restored `settings.auto_update`.
@@ -1023,14 +1030,16 @@ impl<S: SessionPort> AppModel<S> {
                 }
                 _ => {}
             }
-            if self.reconcile_missing_plugin_theme() {
-                outcome.workbench.theme_changed = true;
-            } else {
-                let theme_id = self.workbench.settings.theme_id.clone();
-                if self.plugins.select_theme(&theme_id).is_err() {
-                    let _ = self.plugins.select_theme("graphite");
-                    let _ = self.workbench.set_theme_id("graphite");
+            if !self.is_safe_mode() {
+                if self.reconcile_missing_plugin_theme() {
                     outcome.workbench.theme_changed = true;
+                } else {
+                    let theme_id = self.workbench.settings.theme_id.clone();
+                    if self.plugins.select_theme(&theme_id).is_err() {
+                        let _ = self.plugins.select_theme("graphite");
+                        let _ = self.workbench.set_theme_id("graphite");
+                        outcome.workbench.theme_changed = true;
+                    }
                 }
             }
             // Reconcile imported `active_preset` onto `PresetRuntime` and live settings.
@@ -1042,10 +1051,12 @@ impl<S: SessionPort> AppModel<S> {
                         .reset_active_preset_to_default(&mut self.workbench.settings);
                 }
             } else if iris_core::preset::is_plugin_preset_id(&wanted) {
-                self.workbench.pending_startup_preset = Some(wanted);
-                if let Some(sw) = self.reconcile_plugin_presets(None, now) {
-                    plugin_outcome.merge(sw.plugin_outcome);
-                    outcome.workbench.merge(sw.workbench);
+                if !self.is_safe_mode() {
+                    self.workbench.pending_startup_preset = Some(wanted);
+                    if let Some(sw) = self.reconcile_plugin_presets(None, now) {
+                        plugin_outcome.merge(sw.plugin_outcome);
+                        outcome.workbench.merge(sw.workbench);
+                    }
                 }
             } else if let Some(preset) = self.workbench.presets().get(&wanted).cloned() {
                 let initial_layout = self.capture_current_layout_snap(None);
@@ -1081,6 +1092,9 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub(super) fn reconcile_missing_plugin_theme(&mut self) -> bool {
+        if self.is_safe_mode() {
+            return false;
+        }
         let plugins = &self.plugins;
         let fell_back = self.workbench.ensure_valid_plugin_theme(|pid| {
             plugins

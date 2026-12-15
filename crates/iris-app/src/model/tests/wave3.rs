@@ -1024,3 +1024,225 @@ fn lazy_activation_scoped_pending_intent_delivers_once_and_drops_on_invalidation
     app.plugins = primary;
     app.shutdown_plugins();
 }
+
+#[test]
+fn dormant_preset_and_dynamic_open_source_trigger_activation_instead_of_deadlocking() {
+    use iris_core::preset::PresetOrigin;
+
+    let dir = TempAppDir::new("wave3-dormant-preset-wake");
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+    let now = Instant::now();
+
+    // 1. Dynamic-only MediaSource plugin (`sources: []` in manifest, registers `dyn_feed` on Init).
+    let set_sources_reply = br#"{"ok":[{"command":"set_sources","sources":[{"id":"dyn_feed","name":"Dynamic Feed"}]}]}"#;
+    let dyn_wasm = fixture_guest(*b"init", set_sources_reply);
+    let dyn_manifest = serde_json::json!({
+        "id": "vendor.dynpreset",
+        "name": "DynPreset",
+        "version": "0.0.1",
+        "protocol": 2,
+        "abi": 2,
+        "api_version": iris_api::PLUGIN_API_VERSION,
+        "entry": "plugin.wasm",
+        "permissions": ["media_source"],
+        "sources": []
+    });
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("plugin.json", opts).unwrap();
+        zip.write_all(dyn_manifest.to_string().as_bytes()).unwrap();
+        zip.start_file("plugin.wasm", opts).unwrap();
+        zip.write_all(&dyn_wasm).unwrap();
+        zip.finish().unwrap();
+    }
+    let pkg = dir.join("vendor.dynpreset.irisplugin");
+    std::fs::write(&pkg, buf.into_inner()).unwrap();
+    let _ = app.review_plugin_package(pkg);
+    wait_until_app("dynpreset review ready", || {
+        let _ = app.poll_plugins(Instant::now());
+        app.plugins().review_summary().is_some()
+    });
+    let _ = app.approve_host_consent();
+    wait_until_app("dynpreset installed dormant", || {
+        let _ = app.poll_plugins(Instant::now());
+        app.plugins()
+            .list()
+            .iter()
+            .any(|p| p.id == "vendor.dynpreset" && p.status == PluginStatus::Dormant)
+    });
+
+    let preset_id = app
+        .workbench
+        .presets
+        .save_custom(WorkspacePreset {
+            id: "open-dyn-feed".into(),
+            name: "Open Dyn Feed".into(),
+            description: String::new(),
+            origin: PresetOrigin::Custom,
+            layout: None,
+            playback: None,
+            plugins: None,
+            open_source: Some(("vendor.dynpreset".into(), "dyn_feed".into())),
+        })
+        .unwrap();
+
+    // Switching to the preset must wake the Dormant plugin and open `dyn_feed` once Ready.
+    let _ = app.switch_preset(&preset_id, None, now);
+    wait_until_app(
+        "dormant open_source plugin activates and opens dyn_feed",
+        || {
+            let _ = app.poll_plugins(Instant::now());
+            let _ = app.reconcile_plugin_presets(None, Instant::now());
+            app.plugins().is_ready("vendor.dynpreset")
+                && matches!(
+                    app.catalog().active_source(),
+                    crate::plugins::ActiveSource::Plugin(ps)
+                        if ps.plugin_id == "vendor.dynpreset" && ps.source_id == "dyn_feed"
+                )
+        },
+    );
+
+    // 2. Dynamic plugin preset (`pending_startup_preset = Some("plugin:vendor.dyn_ps")`)
+    //    whose Wasm plugin is Dormant must also trigger activation on `reconcile_plugin_presets`.
+    let set_preset_reply = br#"{"ok":[{"command":"set_preset","preset":{"name":"Dynamic Mode","layout":{"theme":"studio"}}}]}"#;
+    let ps_wasm = fixture_guest(*b"init", set_preset_reply);
+    let ps_manifest = serde_json::json!({
+        "id": "vendor.dyn_ps",
+        "name": "DynPresetPlugin",
+        "version": "0.0.1",
+        "protocol": 2,
+        "abi": 2,
+        "api_version": iris_api::PLUGIN_API_VERSION,
+        "entry": "plugin.wasm",
+        "permissions": []
+    });
+    let mut buf2 = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut buf2);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("plugin.json", opts).unwrap();
+        zip.write_all(ps_manifest.to_string().as_bytes()).unwrap();
+        zip.start_file("plugin.wasm", opts).unwrap();
+        zip.write_all(&ps_wasm).unwrap();
+        zip.finish().unwrap();
+    }
+    let pkg2 = dir.join("vendor.dyn_ps.irisplugin");
+    std::fs::write(&pkg2, buf2.into_inner()).unwrap();
+    let _ = app.review_plugin_package(pkg2);
+    wait_until_app("dyn_ps review ready", || {
+        let _ = app.poll_plugins(Instant::now());
+        app.plugins().review_summary().is_some()
+    });
+    let _ = app.approve_host_consent();
+    wait_until_app("dyn_ps installed dormant", || {
+        let _ = app.poll_plugins(Instant::now());
+        app.plugins()
+            .list()
+            .iter()
+            .any(|p| p.id == "vendor.dyn_ps" && p.status == PluginStatus::Dormant)
+    });
+
+    app.workbench.pending_startup_preset = Some("plugin:vendor.dyn_ps".into());
+    let _ = app.reconcile_plugin_presets(None, Instant::now());
+    wait_until_app(
+        "pending_startup_preset wakes dormant plugin and applies preset",
+        || {
+            let _ = app.poll_plugins(Instant::now());
+            let _ = app.reconcile_plugin_presets(None, Instant::now());
+            app.plugins().is_ready("vendor.dyn_ps")
+                && app.settings().active_preset == "plugin:vendor.dyn_ps"
+                && app.settings().theme_id == "studio"
+        },
+    );
+
+    app.shutdown_plugins();
+}
+
+#[test]
+fn reconcile_plugin_outcome_releases_automation_ownership_on_disable_and_backup_import() {
+    use iris_core::backup::BackupSelection;
+
+    let dir = TempAppDir::new("wave3-auto-release");
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+    let now = Instant::now();
+
+    let wasm_zip = make_dormant_wasm_zip("vendor.auto-rel", "ping", &["notifications"]);
+    let pkg = dir.join("vendor.auto-rel.irisplugin");
+    std::fs::write(&pkg, wasm_zip).unwrap();
+    let _ = app.review_plugin_package(pkg);
+    wait_until_app("auto-rel review ready", || {
+        let _ = app.poll_plugins(Instant::now());
+        app.plugins().review_summary().is_some()
+    });
+    let _ = app.approve_host_consent();
+    wait_until_app("auto-rel installed", || {
+        let _ = app.poll_plugins(Instant::now());
+        app.plugins()
+            .list()
+            .iter()
+            .any(|p| p.id == "vendor.auto-rel" && p.enabled)
+    });
+
+    // 1. Disabling via backup import must release automation ownership.
+    let (out_a, _, _) =
+        app.apply_plugin_automation_command("vendor.auto-rel", "rule1", Command::SetSpeed(1.5));
+    assert_eq!(out_a, AutomationOutcome::Applied);
+    assert!(app.playback_ownership().is_speed_owned_by_automation());
+
+    let bundle = br#"{
+        "schema_version": 1,
+        "app_version": "0.0.43",
+        "sections": {
+            "settings_conf": "disabled_plugins = vendor.auto-rel\n"
+        }
+    }"#;
+    let sel = BackupSelection {
+        settings: true,
+        keymap: false,
+        bookmarks: false,
+        presets: false,
+    };
+    let _ = app
+        .import_profile_bundle_bytes(bundle, sel, now)
+        .expect("import disabling plugin");
+    assert!(
+        !app.playback_ownership().is_speed_owned_by_automation(),
+        "disabling owner via profile import must release automation ownership"
+    );
+
+    // 2. Re-enable, re-acquire ownership, and verify `reconcile_plugin_outcome` releases
+    //    when a status change marks the owner disabled or absent.
+    let _ = app.toggle_plugin_enabled("vendor.auto-rel", true, now);
+    wait_until_app("auto-rel re-enabled", || {
+        let _ = app.poll_plugins(Instant::now());
+        app.plugins()
+            .list()
+            .iter()
+            .any(|p| p.id == "vendor.auto-rel" && p.enabled)
+    });
+    let (out_b, _, _) =
+        app.apply_plugin_automation_command("vendor.auto-rel", "rule1", Command::SetSpeed(1.25));
+    assert_eq!(out_b, AutomationOutcome::Applied);
+    assert!(app.playback_ownership().is_speed_owned_by_automation());
+
+    let _ = app.toggle_plugin_enabled("vendor.auto-rel", false, now);
+    assert!(!app.playback_ownership().is_speed_owned_by_automation());
+
+    // 3. Ownership held by an unknown/uninstalled plugin is also released on `status_changed`.
+    let (out_c, _, _) =
+        app.apply_plugin_automation_command("vendor.ghost", "rule2", Command::SetSpeed(1.75));
+    assert_eq!(out_c, AutomationOutcome::Applied);
+    assert!(app.playback_ownership().is_speed_owned_by_automation());
+    let mut synthetic = crate::plugins::PluginBatchOutcome {
+        status_changed: true,
+        ..Default::default()
+    };
+    app.reconcile_plugin_outcome(&mut synthetic);
+    assert!(!app.playback_ownership().is_speed_owned_by_automation());
+
+    app.shutdown_plugins();
+}

@@ -7,13 +7,14 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use iris_api::v2::{
-    Capability, ErrorCode, Generation, HostEvent, Id, enhance::Chapter as ApiChapter,
+    Capability, ErrorCode, Generation, HostEvent, Id, SourceErrorKind,
+    enhance::Chapter as ApiChapter,
 };
 use iris_api::{PluginModal, SourceManageAction};
 use iris_core::settings::Settings;
 use iris_core::store::{AnnotationEdit as StoreAnnotationEdit, AnnotationSnapshot, Store};
 use iris_plugin_host::{
-    BeginSubtitleTranslationParams, PluginInfo, PluginStatus, SubtitleTransferGrant,
+    BeginSubtitleTranslationParams, PluginInfo, PluginStatus, SourceError, SubtitleTransferGrant,
 };
 
 use super::PluginController;
@@ -43,6 +44,13 @@ pub enum PendingIntentKind {
     ResolveUrl {
         url: String,
     },
+    ResolveEntry {
+        source_id: String,
+        folder_id: Option<String>,
+        entry_id: String,
+        title: Option<String>,
+        variant: Option<String>,
+    },
     WorkbenchRegion {
         region_id: String,
         canvas_size: [f32; 2],
@@ -70,6 +78,13 @@ pub struct ScopedPendingIntent {
     pub created_at: Instant,
 }
 
+enum PendingDropReason {
+    Expired,
+    StaleGeneration,
+    PluginUnavailable(Option<ErrorCode>),
+    Invalidated,
+}
+
 fn plugin_security_identity(info: &PluginInfo) -> Option<(&str, [u8; 32])> {
     let installed = info
         .binding
@@ -93,7 +108,10 @@ fn intent_replaces_existing(
             PendingIntentKind::Command { command_id: b },
         ) => a == b,
         (PendingIntentKind::BrowseSource { .. }, PendingIntentKind::BrowseSource { .. }) => true,
-        (PendingIntentKind::ResolveUrl { .. }, PendingIntentKind::ResolveUrl { .. }) => true,
+        (
+            PendingIntentKind::ResolveUrl { .. } | PendingIntentKind::ResolveEntry { .. },
+            PendingIntentKind::ResolveUrl { .. } | PendingIntentKind::ResolveEntry { .. },
+        ) => true,
         (
             PendingIntentKind::WorkbenchRegion { region_id: a, .. },
             PendingIntentKind::WorkbenchRegion { region_id: b, .. },
@@ -502,14 +520,27 @@ impl PluginController {
         self.pending_intents.len() != before
     }
 
-    pub(super) fn cancel_pending_resolve_intents(&mut self, pid: Option<&str>) -> bool {
-        let before = self.pending_intents.len();
+    pub(super) fn retain_only_browse_intent_for(&mut self, plugin_id: &str) {
         self.pending_intents.retain(|intent| {
-            !matches!(
-                &intent.kind,
-                PendingIntentKind::ResolveUrl { .. }
-                    if pid.is_none_or(|p| p == intent.plugin_id)
-            )
+            !matches!(intent.kind, PendingIntentKind::BrowseSource { .. })
+                || intent.plugin_id == plugin_id
+        });
+    }
+
+    pub(super) fn cancel_pending_resolve_intents(
+        &mut self,
+        pid: Option<&str>,
+        sid: Option<&str>,
+    ) -> bool {
+        let before = self.pending_intents.len();
+        self.pending_intents.retain(|intent| match &intent.kind {
+            PendingIntentKind::ResolveUrl { .. } => {
+                !(sid.is_none() && pid.is_none_or(|p| p == intent.plugin_id))
+            }
+            PendingIntentKind::ResolveEntry { source_id, .. } => {
+                !(pid.is_none_or(|p| p == intent.plugin_id) && sid.is_none_or(|s| s == source_id))
+            }
+            _ => true,
         });
         self.pending_intents.len() != before
     }
@@ -543,9 +574,12 @@ impl PluginController {
     }
 
     pub(super) fn has_pending_resolve_intent(&self) -> bool {
-        self.pending_intents
-            .iter()
-            .any(|intent| matches!(intent.kind, PendingIntentKind::ResolveUrl { .. }))
+        self.pending_intents.iter().any(|intent| {
+            matches!(
+                intent.kind,
+                PendingIntentKind::ResolveUrl { .. } | PendingIntentKind::ResolveEntry { .. }
+            )
+        })
     }
 
     pub(super) fn has_pending_browse_intent(&self) -> bool {
@@ -611,9 +645,100 @@ impl PluginController {
         self.apply_poll_report_ref(&mut ctx, report, now)
     }
 
+    /// Cleans up loading/resolve UI state and surfaces timeout/failure errors when a queued
+    /// `BrowseSource`, `ResolveUrl`, or `ResolveEntry` intent is dropped before delivery.
+    /// Returns `true` when a `BrowseSource` intent was pruned so the caller reconciles
+    /// `active_source` afterwards.
+    fn handle_dropped_pending_intent(
+        &mut self,
+        active_source: &mut ActiveSource,
+        intent: ScopedPendingIntent,
+        reason: PendingDropReason,
+        cur_gen: Generation,
+        out: &mut PluginBatchOutcome,
+    ) -> bool {
+        match intent.kind {
+            PendingIntentKind::ResolveUrl { .. } | PendingIntentKind::ResolveEntry { .. } => {
+                if intent.generation != cur_gen {
+                    return false;
+                }
+                out.effects.push(PluginSideEffect::MediaLoadCancelled);
+                out.domain.playback_changed = true;
+                match reason {
+                    PendingDropReason::Expired => {
+                        let prefix = self
+                            .locale
+                            .pick("解析请求未能提交", "Resolve request rejected");
+                        let detail = self
+                            .locale
+                            .pick("数据源请求超时", "Source request timed out");
+                        out.push_toast(format!("{prefix} · {detail}"), true);
+                    }
+                    PendingDropReason::PluginUnavailable(Some(code)) => {
+                        self.push_rejected_toast(
+                            out,
+                            "解析请求未能提交",
+                            "Resolve request rejected",
+                            code,
+                        );
+                    }
+                    PendingDropReason::PluginUnavailable(None)
+                    | PendingDropReason::StaleGeneration
+                    | PendingDropReason::Invalidated => {}
+                }
+                false
+            }
+            PendingIntentKind::BrowseSource { source_id, .. } => {
+                if let ActiveSource::Plugin(ps) = active_source
+                    && ps.plugin_id == intent.plugin_id
+                    && ps.source_id == source_id
+                {
+                    ps.loading = false;
+                    out.domain.catalog_changed = true;
+                    let error_detail = match reason {
+                        PendingDropReason::Expired => Some((
+                            self.locale
+                                .pick("数据源请求超时", "Source request timed out")
+                                .to_owned(),
+                            SourceErrorKind::Network,
+                        )),
+                        PendingDropReason::PluginUnavailable(Some(code)) => Some((
+                            crate::i18n::error_code_label(self.locale, code).to_owned(),
+                            SourceErrorKind::Network,
+                        )),
+                        PendingDropReason::PluginUnavailable(None)
+                        | PendingDropReason::StaleGeneration
+                        | PendingDropReason::Invalidated => None,
+                    };
+                    if let Some((msg, kind)) = error_detail {
+                        self.browse
+                            .mark_source_failed(&intent.plugin_id, &source_id);
+                        ps.error = Some(SourceError {
+                            message: msg.clone(),
+                            kind,
+                            focus_field: None,
+                        });
+                        ps.next_page = None;
+                        ps.stale_listing = self.browse.restore_last_seen(
+                            &intent.plugin_id,
+                            &source_id,
+                            ps.folder_id.as_deref(),
+                        );
+                        let prefix = self.locale.pick("数据源错误", "Source Error");
+                        out.push_toast(format!("{prefix} · {msg}"), true);
+                    }
+                }
+                true
+            }
+            PendingIntentKind::Command { .. }
+            | PendingIntentKind::WorkbenchRegion { .. }
+            | PendingIntentKind::SubtitleTranslate { .. } => false,
+        }
+    }
+
     /// Revalidates every queued [`ScopedPendingIntent`] against TTL, generation, digest,
     /// installation identity, and live capabilities, delivering ready intents AT MOST ONCE
-    /// and silently dropping stale, cancelled, or revoked intents.
+    /// and cleaning up stale, failed, expired, or revoked intents.
     pub(super) fn drain_pending_intents_ref<P: SessionPort>(
         &mut self,
         ctx: &mut PluginContext<'_, P>,
@@ -648,32 +773,88 @@ impl PluginController {
 
         let cur_gen = self.window.generation();
         let pending = std::mem::take(&mut self.pending_intents);
+        let mut pruned_browse_intent = false;
         for intent in pending {
             if now.saturating_duration_since(intent.created_at) >= PENDING_INTENT_TTL {
+                pruned_browse_intent |= self.handle_dropped_pending_intent(
+                    ctx.active_source,
+                    intent,
+                    PendingDropReason::Expired,
+                    cur_gen,
+                    &mut out,
+                );
                 continue;
             }
             if intent.generation.context != cur_gen.context {
+                pruned_browse_intent |= self.handle_dropped_pending_intent(
+                    ctx.active_source,
+                    intent,
+                    PendingDropReason::StaleGeneration,
+                    cur_gen,
+                    &mut out,
+                );
                 continue;
             }
             let media_scoped = !matches!(intent.kind, PendingIntentKind::BrowseSource { .. });
             if media_scoped && intent.generation.media != cur_gen.media {
+                pruned_browse_intent |= self.handle_dropped_pending_intent(
+                    ctx.active_source,
+                    intent,
+                    PendingDropReason::StaleGeneration,
+                    cur_gen,
+                    &mut out,
+                );
                 continue;
             }
             let Some(info) = self.window.list().iter().find(|p| p.id == intent.plugin_id) else {
+                pruned_browse_intent |= self.handle_dropped_pending_intent(
+                    ctx.active_source,
+                    intent,
+                    PendingDropReason::PluginUnavailable(None),
+                    cur_gen,
+                    &mut out,
+                );
                 continue;
             };
-            if !info.enabled
-                || matches!(
-                    info.status,
-                    PluginStatus::Disabled | PluginStatus::Failed(_) | PluginStatus::FaultSuspended
-                )
-            {
+            let unavailable_reason = if !info.enabled || info.status == PluginStatus::Disabled {
+                Some(PendingDropReason::PluginUnavailable(None))
+            } else if let PluginStatus::Failed(code) = info.status {
+                Some(PendingDropReason::PluginUnavailable(Some(code)))
+            } else if info.status == PluginStatus::FaultSuspended {
+                Some(PendingDropReason::PluginUnavailable(Some(
+                    ErrorCode::Denied,
+                )))
+            } else {
+                None
+            };
+            if let Some(reason) = unavailable_reason {
+                pruned_browse_intent |= self.handle_dropped_pending_intent(
+                    ctx.active_source,
+                    intent,
+                    reason,
+                    cur_gen,
+                    &mut out,
+                );
                 continue;
             }
             let Some((cur_install_id, cur_digest)) = plugin_security_identity(info) else {
+                pruned_browse_intent |= self.handle_dropped_pending_intent(
+                    ctx.active_source,
+                    intent,
+                    PendingDropReason::Invalidated,
+                    cur_gen,
+                    &mut out,
+                );
                 continue;
             };
             if cur_install_id != intent.installation_id || cur_digest != intent.content_digest {
+                pruned_browse_intent |= self.handle_dropped_pending_intent(
+                    ctx.active_source,
+                    intent,
+                    PendingDropReason::Invalidated,
+                    cur_gen,
+                    &mut out,
+                );
                 continue;
             }
 
@@ -692,6 +873,9 @@ impl PluginController {
                 }
                 PendingIntentKind::ResolveUrl { .. } => {
                     info.has_capability(Capability::UrlResolver)
+                }
+                PendingIntentKind::ResolveEntry { .. } => {
+                    info.has_capability(Capability::MediaSource)
                 }
                 PendingIntentKind::WorkbenchRegion {
                     region_id,
@@ -719,6 +903,13 @@ impl PluginController {
                 }
             };
             if !capability_ok {
+                pruned_browse_intent |= self.handle_dropped_pending_intent(
+                    ctx.active_source,
+                    intent,
+                    PendingDropReason::Invalidated,
+                    cur_gen,
+                    &mut out,
+                );
                 continue;
             }
 
@@ -761,6 +952,26 @@ impl PluginController {
                                 },
                                 created_at: intent.created_at,
                             });
+                        } else {
+                            pruned_browse_intent |= self.handle_dropped_pending_intent(
+                                ctx.active_source,
+                                ScopedPendingIntent {
+                                    plugin_id: intent.plugin_id,
+                                    installation_id: intent.installation_id,
+                                    content_digest: intent.content_digest,
+                                    generation: intent.generation,
+                                    kind: PendingIntentKind::BrowseSource {
+                                        source_id,
+                                        folder_id,
+                                        page,
+                                        query,
+                                    },
+                                    created_at: intent.created_at,
+                                },
+                                PendingDropReason::Invalidated,
+                                cur_gen,
+                                &mut out,
+                            );
                         }
                         continue;
                     }
@@ -777,6 +988,23 @@ impl PluginController {
                 }
                 PendingIntentKind::ResolveUrl { url } => {
                     out.merge(self.dispatch_ready_resolve_url(&intent.plugin_id, &url, now));
+                }
+                PendingIntentKind::ResolveEntry {
+                    source_id,
+                    folder_id,
+                    entry_id,
+                    title,
+                    variant,
+                } => {
+                    out.merge(self.dispatch_ready_resolve_entry(
+                        &intent.plugin_id,
+                        &source_id,
+                        folder_id,
+                        &entry_id,
+                        title,
+                        variant,
+                        now,
+                    ));
                 }
                 PendingIntentKind::WorkbenchRegion {
                     region_id,
@@ -805,6 +1033,9 @@ impl PluginController {
                 }
             }
         }
+        if pruned_browse_intent {
+            out.merge(self.reconcile_active_source(ctx.active_source));
+        }
         out
     }
 
@@ -817,8 +1048,8 @@ impl PluginController {
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
         if !enabled {
-            self.cancel_pending_intents(Some(id));
             out.merge(self.cleanup_playback_ref(&mut ctx, Some(id), None, now));
+            self.cancel_pending_intents(Some(id));
             push_reset_thumbnails(&mut out);
         }
         let snap = self.playback_snapshot(ctx.player, ctx.store);
@@ -858,8 +1089,8 @@ impl PluginController {
         disabled_plugins: &[String],
         now: Instant,
     ) -> (Vec<String>, PluginBatchOutcome) {
-        self.cancel_pending_intents(None);
         let mut out = self.cleanup_playback_ref(&mut ctx, None, None, now);
+        self.cancel_pending_intents(None);
         push_reset_thumbnails(&mut out);
         let snap = self.playback_snapshot(ctx.player, ctx.store);
         let report = self.window.reload_with_snapshot(disabled_plugins, snap);
@@ -946,7 +1177,6 @@ impl PluginController {
             }
         }
         for pid in &disable_plugin_ids {
-            self.cancel_pending_intents(Some(pid));
             if !settings.disabled_plugins.iter().any(|d| d == pid) {
                 settings.disabled_plugins.push(pid.clone());
             }
@@ -959,6 +1189,7 @@ impl PluginController {
                     ownership: None,
                 };
                 out.merge(self.cleanup_playback_ref(&mut ctx, Some(pid), None, now));
+                self.cancel_pending_intents(Some(pid));
                 let snap = self.playback_snapshot(ctx.player, ctx.store);
                 let report = self.window.set_enabled_with_snapshot(pid, false, snap);
                 out.merge(self.apply_poll_report_ref(&mut ctx, report, now));

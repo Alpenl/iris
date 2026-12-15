@@ -482,7 +482,8 @@ impl<S: SessionPort> AppModel<S> {
                 self.last_non_loop_on_eof
             }
         } else {
-            if !self.is_queue_active_for_current() {
+            if !self.is_queue_active_for_current() && !self.workbench.settings.on_eof.is_loop_file()
+            {
                 self.last_non_loop_on_eof = self.workbench.settings.on_eof;
             }
             OnEof::Loop

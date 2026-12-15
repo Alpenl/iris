@@ -13,27 +13,67 @@ use iris_api::v2::{
 };
 use iris_api::{DecorNode, PluginModal, SourceManageAction, WorkbenchSpec};
 use iris_core::library::Kind;
+use iris_core::ownership::ControlledStateKey;
 use iris_core::store::AnnotationEdit;
 use iris_plugin_host::{
     BeginSubtitleTranslationParams, Event as PluginEvent, PluginDiagnosticsSnapshot,
-    PluginLifecycleSnapshot, RegistryKind, SubtitleTransferGrant, ValidatedWorkbenchBundle,
+    PluginLifecycleSnapshot, PluginStatus, RegistryKind, SubtitleTransferGrant,
+    ValidatedWorkbenchBundle,
 };
 
 use super::AppModel;
 use crate::playback::{NowPlayingSnapshot, SessionPort};
 use crate::plugins::{
-    OpenUrlOutcome, PendingHostAnnotation, PluginBatchOutcome, PluginContext, PluginController,
-    PluginGithubMirror, PluginSideEffect, WorkbenchExitReason,
+    DialCancelReason, OpenUrlOutcome, PendingHostAnnotation, PluginBatchOutcome, PluginContext,
+    PluginController, PluginGithubMirror, PluginSideEffect, WorkbenchExitReason,
 };
 use crate::workbench::WorkbenchDomainChanges;
 
 impl<S: SessionPort> AppModel<S> {
+    /// Releases automation ownership for any plugin that is no longer installed, enabled,
+    /// or eligible (e.g. disabled via backup import/reset/sibling window, `Failed`, or
+    /// `FaultSuspended`).
+    pub(super) fn reconcile_automation_owners(&mut self) {
+        let stale_owners: Vec<String> = {
+            let ownership = self.playback.ownership();
+            let list = self.plugins.list();
+            let disabled_prefs = &self.workbench.settings.disabled_plugins;
+            let mut owners = Vec::new();
+            for key in ControlledStateKey::ALL {
+                if let Some(owner) = ownership.active_owner(key) {
+                    let disabled_in_prefs = disabled_prefs.iter().any(|d| d == &owner.plugin_id);
+                    let still_eligible = !disabled_in_prefs
+                        && list.iter().any(|info| {
+                            info.id == owner.plugin_id
+                                && info.enabled
+                                && !matches!(
+                                    info.status,
+                                    PluginStatus::Disabled
+                                        | PluginStatus::Failed(_)
+                                        | PluginStatus::FaultSuspended
+                                )
+                        });
+                    if !still_eligible && !owners.iter().any(|p| p == &owner.plugin_id) {
+                        owners.push(owner.plugin_id.clone());
+                    }
+                }
+            }
+            owners
+        };
+        for pid in stale_owners {
+            self.playback.release_automation_owner(&pid);
+        }
+    }
+
     /// Single-owner post-mutation reconciliation for every plugin batch outcome emitted by
     /// `AppModel`: reloads bookmarks, repairs removed plugin themes, and rebuilds directory
     /// rows exactly once so UI shells never re-run domain reconciliation or duplicate rebuilds.
     pub(super) fn reconcile_plugin_outcome(&mut self, out: &mut PluginBatchOutcome) {
         if out.domain.locations_reloaded {
             self.catalog.reload_locations();
+        }
+        if out.status_changed || out.domain.uninstalled_changed {
+            self.reconcile_automation_owners();
         }
         if out.domain.uninstalled_changed && self.reconcile_missing_plugin_theme() {
             out.domain.theme_changed = true;
@@ -319,6 +359,14 @@ impl<S: SessionPort> AppModel<S> {
             }
             PluginSideEffect::PlaybackStopped => {
                 self.queue_stop_after_current = false;
+                self.playback.on_media_stopped();
+                self.sync_subtitle_track_revisions_to_plugins();
+                self.rebuild_directory_rows();
+                if let Some(wb) = self.custom_workbench.as_mut() {
+                    wb.dial.cancel(DialCancelReason::MediaChanged);
+                    wb.button.cancel();
+                }
+                self.catalog_visits.cancel_in_flight_play();
                 (None, None)
             }
             _ => (None, None),

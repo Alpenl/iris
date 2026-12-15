@@ -92,10 +92,17 @@ impl CatalogCounts {
 #[derive(Debug, Default)]
 struct PlaySource {
     title: String,
-    items: Vec<CatalogItem>,
+    items: Arc<Vec<CatalogItem>>,
+    offset: usize,
     positions: HashMap<MediaUri, usize>,
     shuffle_seed: u64,
     shuffle_plan: Vec<usize>,
+}
+
+impl PlaySource {
+    fn slice(&self) -> &[CatalogItem] {
+        self.items.get(self.offset..).unwrap_or(&[])
+    }
 }
 
 /// Where playback returns once queued items that cut in (插队) have all played, or when
@@ -154,6 +161,7 @@ pub struct CatalogController {
     search_query: String,
     rows: Vec<DirRow>,
     items: Vec<CatalogItem>,
+    items_use_source: bool,
     playable_indices: Vec<usize>,
     catalog_shuffle_seed: u64,
     catalog_shuffle_plan: Vec<usize>,
@@ -163,7 +171,7 @@ pub struct CatalogController {
     uri_slots: OnceLock<HashMap<MediaUri, CatalogItemSlot>>,
     playable_count: usize,
     current_playable_number: Option<usize>,
-    sorted_source_items: Vec<CatalogItem>,
+    sorted_source_items: Arc<Vec<CatalogItem>>,
     capture_sort: taken::CaptureSort,
     local_source_rev: u64,
     built_source_base: Option<BuiltSourceBase>,
@@ -238,6 +246,7 @@ impl CatalogController {
             search_query: String::new(),
             rows: Vec::new(),
             items: Vec::new(),
+            items_use_source: false,
             playable_indices: Vec::new(),
             catalog_shuffle_seed: 0,
             catalog_shuffle_plan: Vec::new(),
@@ -247,7 +256,7 @@ impl CatalogController {
             uri_slots: OnceLock::new(),
             playable_count: 0,
             current_playable_number: None,
-            sorted_source_items: Vec::new(),
+            sorted_source_items: Arc::new(Vec::new()),
             capture_sort: Default::default(),
             local_source_rev: 0,
             built_source_base: None,
@@ -352,7 +361,11 @@ impl CatalogController {
     }
 
     pub fn items(&self) -> &[CatalogItem] {
-        &self.items
+        if self.items_use_source {
+            self.sorted_source_items.as_slice()
+        } else {
+            &self.items
+        }
     }
 
     pub fn playable_count(&self) -> usize {
@@ -477,13 +490,8 @@ impl CatalogController {
         self.store.refresh_from_disk();
         self.invalidate_photo_filter();
         self.reconcile_plugin_store_edits();
-        let next_favs = self.store.favorites();
-        let favs_changed = self.favorite_uris != next_favs;
+        let favs_changed = self.sync_favorites_from_store();
         if favs_changed {
-            self.favorite_uris = next_favs;
-            self.counts.favorite = self.favorite_uris.len();
-            self.favorite_scan_generation = self.favorite_scan_generation.wrapping_add(1);
-            self.favorite_scan_in_flight = None;
             self.built_rows_key = None;
         }
         favs_changed

@@ -315,6 +315,12 @@ impl CatalogController {
         current_title: Option<&str>,
         privacy_mode: bool,
     ) {
+        if current_uri
+            .as_ref()
+            .is_none_or(|uri| !self.queue.contains(uri))
+        {
+            self.queue_return = None;
+        }
         self.store.suppress_playback_progress(privacy_mode);
         if privacy_mode {
             return;

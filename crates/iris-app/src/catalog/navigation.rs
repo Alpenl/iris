@@ -464,11 +464,17 @@ impl CatalogController {
     }
 
     pub fn extend_queue_from_catalog(&mut self) -> usize {
-        self.queue.extend_catalog(&self.items)
+        self.queue.extend_catalog(if self.items_use_source {
+            self.sorted_source_items.as_slice()
+        } else {
+            &self.items
+        })
     }
 
     pub fn replace_queue_from_entries(&mut self, entries: &[Entry]) {
         self.queue.replace_from_entries(entries);
+        self.queue_return = None;
+        self.queue_played.clear();
     }
 
     pub fn remove_queue_uri(&mut self, uri: &MediaUri) -> bool {
@@ -481,6 +487,8 @@ impl CatalogController {
 
     pub fn clear_queue(&mut self) {
         self.queue.clear();
+        self.queue_return = None;
+        self.queue_played.clear();
     }
 
     pub fn move_queue_item(&mut self, from: usize, to: usize) -> bool {
@@ -534,7 +542,7 @@ impl CatalogController {
         let in_source = current.is_some_and(|u| {
             self.play_source
                 .as_ref()
-                .is_some_and(|src| src.items.len() > 1 && src.positions.contains_key(u))
+                .is_some_and(|src| src.slice().len() > 1 && src.positions.contains_key(u))
         });
         self.playable_count > 1 || in_source || plugins.can_step_playlist(current, delta)
     }
@@ -578,7 +586,7 @@ impl CatalogController {
         // The view no longer holds the current item (the user browsed elsewhere): keep
         // following the list playback was started from.
         let source_ix = match (cur_ix, current, &self.play_source) {
-            (None, Some(u), Some(src)) if src.items.len() > 1 => src.positions.get(u).copied(),
+            (None, Some(u), Some(src)) if src.slice().len() > 1 => src.positions.get(u).copied(),
             _ => None,
         };
         let catalog_has_siblings =
@@ -605,7 +613,7 @@ impl CatalogController {
         }
 
         if let (Some(ix), Some(src)) = (source_ix, self.play_source.as_mut()) {
-            let len = src.items.len();
+            let len = src.slice().len();
             return match step_playable(
                 len,
                 Some(ix),
@@ -616,7 +624,7 @@ impl CatalogController {
                 &mut src.shuffle_seed,
             ) {
                 PlayableStep::Replay => StepAction::ReplayCurrent,
-                PlayableStep::Open(next) => StepAction::OpenCatalogItem(src.items[next].clone()),
+                PlayableStep::Open(next) => StepAction::OpenCatalogItem(src.slice()[next].clone()),
                 PlayableStep::End => StepAction::EndOfList,
             };
         }
@@ -645,7 +653,7 @@ impl CatalogController {
         ) {
             PlayableStep::Replay => StepAction::ReplayCurrent,
             PlayableStep::Open(ix) => {
-                StepAction::OpenCatalogItem(self.items[self.playable_indices[ix]].clone())
+                StepAction::OpenCatalogItem(self.items()[self.playable_indices[ix]].clone())
             }
             PlayableStep::End => StepAction::EndOfList,
         }
@@ -686,7 +694,7 @@ impl CatalogController {
                 self.play_source.as_ref().and_then(|src| {
                     src.positions
                         .get(anchor)
-                        .and_then(|&ix| src.items.get(ix))
+                        .and_then(|&ix| src.slice().get(ix))
                         .map(|it| it.name.clone())
                 })
             })
@@ -773,7 +781,7 @@ impl CatalogController {
             }
             if let Some(src) = &self.play_source
                 && let Some(&pos) = src.positions.get(&back.anchor)
-                && let Some(item) = src.items.get(pos).cloned()
+                && let Some(item) = src.slice().get(pos).cloned()
             {
                 return Some(StepAction::OpenCatalogItem(item));
             }
@@ -882,7 +890,7 @@ impl CatalogController {
     ) -> Option<(&str, &[CatalogItem], Option<usize>)> {
         let src = self.play_source.as_ref()?;
         let pos = uri.and_then(|u| src.positions.get(u).copied());
-        Some((src.title.as_str(), src.items.as_slice(), pos))
+        Some((src.title.as_str(), src.slice(), pos))
     }
 
     /// Queue items already played this session after cutting in (oldest first).

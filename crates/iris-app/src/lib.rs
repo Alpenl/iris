@@ -70,13 +70,14 @@ pub use plugins::{
     PluginSideEffect, PluginSourceView, PluginThemeOption, PluginThemeStatus, QuotaItem,
     RegistryEntry, RegistryKind, RuntimeReason, RuntimeState, SafeModePluginRecord,
     ScopedPendingIntent, SourceError, SourceErrorKind, SourceHealth, StaleCursorRecoveryAction,
-    StartedThumbnailFetch, ThumbKey, ThumbnailCache, ViewTimerSlot, WorkbenchButtonState,
-    WorkbenchConsentPrompt, WorkbenchDialState, WorkbenchEnterOutcome, WorkbenchExitOutcome,
-    WorkbenchExitReason, WorkbenchPageEntry, WorkbenchPageState, build_workbench_consent_prompt,
-    can_seek_skip_range, capability_audit_groups, error_code_label, filtered_registry_entries,
-    find_plugin_playlist_index, format_workbench_numeric_binding, plugin_theme_options,
-    plugin_theme_status_for, remote_search_query, resolve_playlist_current, resolve_workbench_text,
-    run_view_timer, should_record_progress, should_suppress_playback_error_toast,
+    StartedThumbnailFetch, ThumbKey, ThumbnailCache, ThumbnailFetchKey, ViewTimerSlot,
+    WorkbenchButtonState, WorkbenchConsentPrompt, WorkbenchDialState, WorkbenchEnterOutcome,
+    WorkbenchExitOutcome, WorkbenchExitReason, WorkbenchPageEntry, WorkbenchPageState,
+    build_workbench_consent_prompt, can_seek_skip_range, capability_audit_groups, error_code_label,
+    filtered_registry_entries, find_plugin_playlist_index, format_workbench_numeric_binding,
+    plugin_theme_options, plugin_theme_status_for, remote_search_query, resolve_playlist_current,
+    resolve_workbench_text, run_view_timer, should_record_progress,
+    should_suppress_playback_error_toast,
 };
 pub use sidebar_pages::{BrowseRecentItem, browse_home_recent_items};
 pub use updater::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterController, UpdaterTransition};

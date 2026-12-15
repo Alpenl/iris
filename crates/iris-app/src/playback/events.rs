@@ -389,6 +389,26 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.poll_now_playing(true, now)
     }
 
+    /// Resets per-media ownership, cached stats, pending loads/subtitles, folder skip state,
+    /// and transient OSD/ramp flags after playback stops.
+    pub fn on_media_stopped(&mut self) {
+        self.forget_folder_skip();
+        self.ownership.on_media_changed();
+        self.subtitle_track_revisions.clear();
+        self.failed_photo = None;
+        self.pending_path = None;
+        self.load_generation += 1;
+        self.loading_visible = false;
+        self.pending_photo_actual = false;
+        self.pending_subtitles.clear();
+        self.cached_stats = None;
+        self.announce_audio = false;
+        self.announce_sub = false;
+        self.speed_ramp = None;
+        self.scrub_seek_pending = false;
+        self.frame_step_pending = false;
+    }
+
     /// Attaches external subtitle sidecars to the current `load_generation` and reports whether
     /// they can be flushed immediately.
     pub fn enqueue_subtitles(&mut self, subtitles: Vec<PathBuf>, media_load_pending: bool) -> bool {

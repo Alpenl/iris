@@ -2,7 +2,7 @@
 //! owned alongside [`super::PluginController`], shared between `SourcePage`
 //! entries and `Widget::ListItem` thumbnails.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,24 @@ const MAX_CACHED_REMOTE_THUMBS: usize = 96;
 
 pub type ThumbKey = (String, String);
 
+/// Monotonically fenced thumbnail fetch key returned inside [`StartedThumbnailFetch`]
+/// and passed back into [`ThumbnailCache::finish_fetch`] / [`ThumbnailCache::finish_widget_fetch`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThumbnailFetchKey {
+    key: ThumbKey,
+    fetch_id: u64,
+}
+
+impl ThumbnailFetchKey {
+    pub fn fetch_id(&self) -> u64 {
+        self.fetch_id
+    }
+
+    pub fn thumb_key(&self) -> &ThumbKey {
+        &self.key
+    }
+}
+
 /// In-flight background thumbnail fetch handle returned by [`ThumbnailCache::begin_fetch`]
 /// and [`ThumbnailCache::begin_widget_fetch`].
 pub struct StartedThumbnailFetch<T> {
@@ -31,7 +49,7 @@ pub struct StartedThumbnailFetch<T> {
     pub view: Id,
     pub binding: Arc<Binding>,
     pub generation: Generation,
-    pub key: ThumbKey,
+    pub key: ThumbnailFetchKey,
     pub rx: ThumbnailReceiver<T>,
 }
 
@@ -146,7 +164,8 @@ fn with_widget_key<R>(
 pub struct ThumbnailCache<T> {
     cache: HashMap<ThumbKey, CachedThumbnail<T>>,
     order: VecDeque<ThumbKey>,
-    pending: HashSet<ThumbKey>,
+    pending: HashMap<ThumbKey, u64>,
+    next_fetch_id: u64,
     cooldown: HashMap<ThumbKey, Instant>,
     source_cancel: HttpCancel,
     widget_cancel: HttpCancel,
@@ -157,7 +176,8 @@ impl<T> Default for ThumbnailCache<T> {
         Self {
             cache: HashMap::new(),
             order: VecDeque::new(),
-            pending: HashSet::new(),
+            pending: HashMap::new(),
+            next_fetch_id: 0,
             cooldown: HashMap::new(),
             source_cancel: HttpCancel::default(),
             widget_cancel: HttpCancel::default(),
@@ -174,7 +194,11 @@ impl<T> Drop for ThumbnailCache<T> {
 
 impl<T> ThumbnailCache<T> {
     pub fn reset(&mut self) {
+        // Keep `next_fetch_id` strictly monotonic across resets so stale in-flight completions
+        // from before `reset()` can never collide with a newly started fetch.
+        let next_fetch_id = self.next_fetch_id;
         *self = Self::default();
+        self.next_fetch_id = next_fetch_id;
     }
 
     /// Cancels and drops only `SourcePage` thumbnails while retaining live widget thumbnails.
@@ -183,7 +207,7 @@ impl<T> ThumbnailCache<T> {
         self.source_cancel = HttpCancel::default();
         self.cache.retain(|k, _| is_widget_key(k));
         self.order.retain(is_widget_key);
-        self.pending.retain(is_widget_key);
+        self.pending.retain(|k, _| is_widget_key(k));
         self.cooldown.retain(|k, _| is_widget_key(k));
     }
 
@@ -210,14 +234,28 @@ impl<T> ThumbnailCache<T> {
             entry.binding.installed.plugin_id != plugin_id && !k.0.starts_with(&prefix)
         });
         self.order.retain(|k| self.cache.contains_key(k));
-        self.pending.retain(|k| !k.0.starts_with(&prefix));
+        self.pending.retain(|k, _| !k.0.starts_with(&prefix));
         self.cooldown.retain(|k, _| !k.0.starts_with(&prefix));
+    }
+
+    fn alloc_fetch_id(&mut self) -> u64 {
+        self.next_fetch_id = self.next_fetch_id.wrapping_add(1);
+        if self.next_fetch_id == 0 {
+            self.next_fetch_id = 1;
+        }
+        self.next_fetch_id
+    }
+
+    fn has_live_cached(&self, lookup: &dyn PairKey, binding: &Arc<Binding>) -> bool {
+        self.cache
+            .get(lookup)
+            .is_some_and(|e| e.binding.is_live() && Arc::ptr_eq(&e.binding, binding))
     }
 
     fn can_start_pair(&self, first: &str, second: &str, now: Instant) -> bool {
         let lookup: &dyn PairKey = &(first, second);
         self.pending.len() < MAX_REMOTE_THUMB_CONCURRENT
-            && !self.pending.contains(lookup)
+            && !self.pending.contains_key(lookup)
             && self.cooldown.get(lookup).is_none_or(|&until| now >= until)
     }
 
@@ -269,6 +307,70 @@ impl<T> ThumbnailCache<T> {
             .insert(key, CachedThumbnail { binding, retained });
     }
 
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn register_spawned_fetch(
+        &mut self,
+        plugin_id: String,
+        view: Id,
+        binding: Arc<Binding>,
+        key: ThumbKey,
+        now: Instant,
+        spawned: Result<Option<(Generation, ThumbnailReceiver<T>)>, ErrorCode>,
+    ) -> Option<StartedThumbnailFetch<T>> {
+        let (generation, rx) = match spawned {
+            Ok(Some(started)) => started,
+            Ok(None) => return None,
+            Err(ErrorCode::QuotaExceeded | ErrorCode::Backpressure) => {
+                self.record_cooldown(key, now);
+                return None;
+            }
+            Err(_) => return None,
+        };
+        let fetch_id = self.alloc_fetch_id();
+        self.pending.insert(key.clone(), fetch_id);
+        Some(StartedThumbnailFetch {
+            plugin_id,
+            view,
+            binding,
+            generation,
+            key: ThumbnailFetchKey { key, fetch_id },
+            rx,
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn apply_fetch_completion(
+        &mut self,
+        binding: &Arc<Binding>,
+        ticket: ThumbnailFetchKey,
+        still_valid: bool,
+        outcome: Result<Result<BackgroundResult<RetainedThumbnail<T>>, ErrorCode>, Canceled>,
+        now: Instant,
+    ) -> bool {
+        if self.pending.get(&ticket.key) != Some(&ticket.fetch_id) {
+            return false;
+        }
+        self.pending.remove(&ticket.key);
+        self.prune_dead();
+        if !still_valid {
+            return false;
+        }
+        match outcome {
+            Ok(Ok(result)) => {
+                self.cooldown.remove(&ticket.key);
+                let retained = result.value;
+                let changed = retained.image.is_some();
+                self.insert_lru(ticket.key, binding.clone(), retained);
+                changed
+            }
+            Ok(Err(ErrorCode::QuotaExceeded | ErrorCode::Backpressure)) => {
+                self.record_cooldown(ticket.key, now);
+                false
+            }
+            Ok(Err(_)) | Err(_) => false,
+        }
+    }
+
     pub fn cached(&self, ctrl: &PluginController, uri: &MediaUri) -> Option<&T> {
         let MediaUri::Plugin {
             plugin_id,
@@ -305,7 +407,7 @@ impl<T> ThumbnailCache<T> {
             return false;
         }
         let lookup: &dyn PairKey = &(source_id.as_str(), entry_id.as_str());
-        if self.cache.contains_key(lookup) || !self.can_start_pair(source_id, entry_id, now) {
+        if self.has_live_cached(lookup, binding) || !self.can_start_pair(source_id, entry_id, now) {
             return false;
         }
         ctrl.source_entry_for_plugin(plugin_id, source_id, entry_id)
@@ -336,7 +438,7 @@ impl<T> ThumbnailCache<T> {
             return None;
         }
         let lookup: &dyn PairKey = &(source_id.as_str(), entry_id.as_str());
-        if self.cache.contains_key(lookup) || !self.can_start_pair(source_id, entry_id, now) {
+        if self.has_live_cached(lookup, binding) || !self.can_start_pair(source_id, entry_id, now) {
             return None;
         }
         let (owner, view) = ctrl.active_browse_view()?;
@@ -350,30 +452,14 @@ impl<T> ThumbnailCache<T> {
         let owner = owner.clone();
         let view = *view;
         let key = (source_id.clone(), entry_id.clone());
-        let (generation, rx) = match ctrl.window().spawn_thumbnail_fetch(
+        let spawned = ctrl.window().spawn_thumbnail_fetch(
             plugin_id,
             binding.clone(),
             resource,
             &self.source_cancel,
             decode,
-        ) {
-            Ok(Some(started)) => started,
-            Ok(None) => return None,
-            Err(ErrorCode::QuotaExceeded | ErrorCode::Backpressure) => {
-                self.record_cooldown(key, now);
-                return None;
-            }
-            Err(_) => return None,
-        };
-        self.pending.insert(key.clone());
-        Some(StartedThumbnailFetch {
-            plugin_id: owner,
-            view,
-            binding,
-            generation,
-            key,
-            rx,
-        })
+        );
+        self.register_spawned_fetch(owner, view, binding, key, now, spawned)
     }
 
     /// Completes a background `SourcePage` thumbnail fetch, returning `true` when the view changed.
@@ -385,32 +471,16 @@ impl<T> ThumbnailCache<T> {
         view: Id,
         binding: &Arc<Binding>,
         generation: Generation,
-        key: ThumbKey,
+        key: ThumbnailFetchKey,
         outcome: Result<Result<BackgroundResult<RetainedThumbnail<T>>, ErrorCode>, Canceled>,
         now: Instant,
     ) -> bool {
-        self.pending.remove(&key);
-        self.prune_dead();
         let view_live = ctrl
             .active_browse_view()
             .is_some_and(|(cur_owner, cur_view)| cur_owner == plugin_id && *cur_view == view);
-        if !binding.is_live() || !view_live || ctrl.generation().context != generation.context {
-            return false;
-        }
-        match outcome {
-            Ok(Ok(result)) => {
-                self.cooldown.remove(&key);
-                let retained = result.value;
-                let changed = retained.image.is_some();
-                self.insert_lru(key, binding.clone(), retained);
-                changed
-            }
-            Ok(Err(ErrorCode::QuotaExceeded | ErrorCode::Backpressure)) => {
-                self.record_cooldown(key, now);
-                false
-            }
-            Ok(Err(_)) | Err(_) => false,
-        }
+        let still_valid =
+            binding.is_live() && view_live && ctrl.generation().context == generation.context;
+        self.apply_fetch_completion(binding, key, still_valid, outcome, now)
     }
 
     /// Side-effect-free lookup of a cached `Widget::ListItem` thumbnail for a live plugin.
@@ -452,7 +522,7 @@ impl<T> ThumbnailCache<T> {
             resource,
             |scope, item| {
                 let lookup: &dyn PairKey = &(scope, item);
-                !self.cache.contains_key(lookup) && self.can_start_pair(scope, item, now)
+                !self.has_live_cached(lookup, binding) && self.can_start_pair(scope, item, now)
             },
         )
     }
@@ -478,7 +548,7 @@ impl<T> ThumbnailCache<T> {
             &resource,
             |scope, item| {
                 let lookup: &dyn PairKey = &(scope, item);
-                self.cache.contains_key(lookup) || !self.can_start_pair(scope, item, now)
+                self.has_live_cached(lookup, binding) || !self.can_start_pair(scope, item, now)
             },
         );
         if should_skip {
@@ -486,30 +556,14 @@ impl<T> ThumbnailCache<T> {
         }
         let binding = binding.clone();
         let key = widget_thumb_key(plugin_id, &binding.installed.installation_id, &resource);
-        let (generation, rx) = match ctrl.window().spawn_widget_thumbnail_fetch(
+        let spawned = ctrl.window().spawn_widget_thumbnail_fetch(
             plugin_id,
             binding.clone(),
             resource,
             &self.widget_cancel,
             decode,
-        ) {
-            Ok(Some(started)) => started,
-            Ok(None) => return None,
-            Err(ErrorCode::QuotaExceeded | ErrorCode::Backpressure) => {
-                self.record_cooldown(key, now);
-                return None;
-            }
-            Err(_) => return None,
-        };
-        self.pending.insert(key.clone());
-        Some(StartedThumbnailFetch {
-            plugin_id: plugin_id.to_owned(),
-            view: Id(0),
-            binding,
-            generation,
-            key,
-            rx,
-        })
+        );
+        self.register_spawned_fetch(plugin_id.to_owned(), Id(0), binding, key, now, spawned)
     }
 
     /// Completes a background `Widget::ListItem` thumbnail fetch, returning `true` if UI should repaint.
@@ -519,29 +573,12 @@ impl<T> ThumbnailCache<T> {
         ctrl: &PluginController,
         binding: &Arc<Binding>,
         generation: Generation,
-        key: ThumbKey,
+        key: ThumbnailFetchKey,
         outcome: Result<Result<BackgroundResult<RetainedThumbnail<T>>, ErrorCode>, Canceled>,
         now: Instant,
     ) -> bool {
-        self.pending.remove(&key);
-        self.prune_dead();
-        if !binding.is_live() || ctrl.generation().context != generation.context {
-            return false;
-        }
-        match outcome {
-            Ok(Ok(result)) => {
-                self.cooldown.remove(&key);
-                let retained = result.value;
-                let changed = retained.image.is_some();
-                self.insert_lru(key, binding.clone(), retained);
-                changed
-            }
-            Ok(Err(ErrorCode::QuotaExceeded | ErrorCode::Backpressure)) => {
-                self.record_cooldown(key, now);
-                false
-            }
-            Ok(Err(_)) | Err(_) => false,
-        }
+        let still_valid = binding.is_live() && ctrl.generation().context == generation.context;
+        self.apply_fetch_completion(binding, key, still_valid, outcome, now)
     }
 }
 
@@ -619,9 +656,9 @@ mod tests {
         let w_key = widget_thumb_key("demo.a", "inst-1", &res);
         let w_key_other = widget_thumb_key("demo.b", "inst-2", &res);
 
-        cache.pending.insert(src_key.clone());
-        cache.pending.insert(w_key.clone());
-        cache.pending.insert(w_key_other.clone());
+        cache.pending.insert(src_key.clone(), 1);
+        cache.pending.insert(w_key.clone(), 2);
+        cache.pending.insert(w_key_other.clone(), 3);
         assert!(!cache.can_start(&("nas".into(), "video-2".into()), now));
 
         cache.record_cooldown(src_key.clone(), now);
@@ -629,17 +666,17 @@ mod tests {
 
         // Resetting source entries clears only source pending/cooldown while preserving widget keys.
         cache.reset_source_entries();
-        assert!(!cache.pending.contains(&src_key));
+        assert!(!cache.pending.contains_key(&src_key));
         assert!(!cache.cooldown.contains_key(&src_key));
-        assert!(cache.pending.contains(&w_key));
+        assert!(cache.pending.contains_key(&w_key));
         assert!(cache.cooldown.contains_key(&w_key));
-        assert!(cache.pending.contains(&w_key_other));
+        assert!(cache.pending.contains_key(&w_key_other));
 
         // Evicting plugin demo.a clears only demo.a widget keys, preserving demo.b.
         cache.evict_plugin("demo.a");
-        assert!(!cache.pending.contains(&w_key));
+        assert!(!cache.pending.contains_key(&w_key));
         assert!(!cache.cooldown.contains_key(&w_key));
-        assert!(cache.pending.contains(&w_key_other));
+        assert!(cache.pending.contains_key(&w_key_other));
     }
 
     #[test]
@@ -683,5 +720,38 @@ mod tests {
         cache.insert(fresh_key, 1000);
         assert_eq!(cache.len(), MAX_CACHED_REMOTE_THUMBS);
         assert!(!cache.contains_key(&("src".to_owned(), "e0".to_owned())));
+    }
+
+    #[test]
+    fn fetch_ids_are_monotonic_across_resets_and_reject_stale_pending_tickets() {
+        let mut cache: ThumbnailCache<u32> = ThumbnailCache::default();
+        let key = ("src".to_owned(), "ep1".to_owned());
+
+        let id1 = cache.alloc_fetch_id();
+        assert_eq!(id1, 1);
+        cache.pending.insert(key.clone(), id1);
+
+        // Resetting source entries clears pending and advances fetch_id so a late completion
+        // carrying `id1` can never remove or overwrite the replacement `id2`.
+        cache.reset_source_entries();
+        let id2 = cache.alloc_fetch_id();
+        assert_eq!(id2, 2);
+        cache.pending.insert(key.clone(), id2);
+
+        let stale_ticket = ThumbnailFetchKey {
+            key: key.clone(),
+            fetch_id: id1,
+        };
+        assert_ne!(
+            cache.pending.get(stale_ticket.thumb_key()),
+            Some(&stale_ticket.fetch_id())
+        );
+        assert_eq!(cache.pending.get(&key), Some(&id2));
+
+        // Full `reset()` must also preserve monotonic `next_fetch_id` to prevent ABA reuse.
+        cache.reset();
+        assert!(cache.pending.is_empty());
+        let id3 = cache.alloc_fetch_id();
+        assert_eq!(id3, 3);
     }
 }
