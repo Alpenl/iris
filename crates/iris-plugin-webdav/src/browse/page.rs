@@ -1,5 +1,6 @@
 use super::super::{
     media::Kind,
+    modal,
     protocol::{self, WebDavConnection, WebDavEntry, WebDavFolder, WebDavListResult},
 };
 use iris_plugin_sdk::{
@@ -7,13 +8,16 @@ use iris_plugin_sdk::{
         RemoteResource, SourceEntryKind,
         v2::{
             ErrorCode, HostCommand, Id,
-            source::{PlaylistEntry, SourceEntry},
+            source::{BreadcrumbItem, PlaylistEntry, SourceEntry},
             stream::Attachment,
         },
     },
     source::{PageBuilder, SourceEntryBuilder, StreamBuilder},
 };
 use std::rc::Rc;
+
+const MAX_BREADCRUMBS: usize = 16;
+const MAX_BREADCRUMB_JSON_BYTES: usize = 16 * 1024;
 
 pub(crate) struct Cache {
     pub conn: WebDavConnection,
@@ -125,14 +129,16 @@ impl Cache {
             items.next().ok_or(ErrorCode::StaleHandle)?;
         }
         let title = if self.listing.path == "/" {
-            self.conn.name.clone()
+            modal::display_name(&self.conn)
         } else {
-            self.listing
+            let seg = self
+                .listing
                 .path
                 .rsplit('/')
                 .next()
-                .unwrap_or(&self.conn.name)
-                .into()
+                .map(|s| modal::clean_descriptor_text(s, 256))
+                .filter(|s| !s.trim().is_empty());
+            seg.unwrap_or_else(|| modal::display_name(&self.conn))
         };
         let serial = self.serial.0;
         let mut page = PageBuilder::new(&self.conn.id, title)
@@ -142,11 +148,38 @@ impl Cache {
             .parent_id(self.listing.parent_path.clone());
         if self.listing.path != "/" {
             let mut acc = String::new();
+            let mut crumbs = Vec::new();
             for seg in self.listing.path.split('/').filter(|s| !s.is_empty()) {
                 acc.push('/');
                 acc.push_str(seg);
-                page = page.breadcrumb(Some(acc.clone()), seg);
+                let label = modal::clean_descriptor_text(seg, 256);
+                if acc.len() <= 4096 && !label.trim().is_empty() {
+                    crumbs.push(BreadcrumbItem {
+                        folder_id: Some(acc.clone()),
+                        label,
+                    });
+                }
             }
+            if crumbs.len() > MAX_BREADCRUMBS {
+                crumbs.drain(..crumbs.len() - MAX_BREADCRUMBS);
+            }
+            let mut keep_bytes = 0usize;
+            let mut keep_start = crumbs.len();
+            while keep_start > 0 {
+                let item = &crumbs[keep_start - 1];
+                let item_bytes = serde_json::to_vec(item)
+                    .map(|v| v.len() + 1)
+                    .unwrap_or(usize::MAX);
+                if keep_bytes.saturating_add(item_bytes) > MAX_BREADCRUMB_JSON_BYTES {
+                    break;
+                }
+                keep_bytes = keep_bytes.saturating_add(item_bytes);
+                keep_start -= 1;
+            }
+            if keep_start > 0 {
+                crumbs.drain(..keep_start);
+            }
+            page = page.breadcrumbs(crumbs);
         }
         let page = page.push_paged(items.map(PageItem::into_source_entry), offset, |next| {
             format!("{serial}:{next}")

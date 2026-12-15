@@ -196,6 +196,79 @@ impl SubtitleTransferSpec {
     }
 }
 
+fn parse_https_port(port_str: &str) -> Option<Option<u16>> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some((port != 443).then_some(port))
+}
+
+fn is_public_ip(address: std::net::IpAddr) -> bool {
+    match address.to_canonical() {
+        std::net::IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !ip.is_loopback()
+                && !ip.is_private()
+                && !(a == 100 && (64..=127).contains(&b))
+                && a != 0
+                && a < 224
+                && !ip.is_link_local()
+                && !(a == 192 && b == 0 && (c == 0 || c == 2))
+                && !(a == 192 && b == 88 && c == 99)
+                && !(a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
+                && !(a == 203 && b == 0 && c == 113)
+        }
+        std::net::IpAddr::V6(ip) => {
+            let [a, b, _, _, _, _, _, _] = ip.segments();
+            !ip.is_loopback()
+                && !ip.is_unique_local()
+                && (a & 0xe000) == 0x2000
+                && a != 0x2002
+                && !(a == 0x2001 && (b < 0x200 || b == 0xdb8))
+                && !(a == 0x3fff && b < 0x1000)
+        }
+    }
+}
+
+fn is_public_domain(domain_lower: &str) -> bool {
+    !domain_lower.is_empty()
+        && domain_lower.contains('.')
+        && domain_lower != "localhost"
+        && !domain_lower.ends_with(".localhost")
+        && !domain_lower.ends_with(".local")
+        && !domain_lower.ends_with(".internal")
+}
+
+fn has_forbidden_encoded_path_chars(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return true;
+            }
+            let Some(hi) = (bytes[i + 1] as char).to_digit(16) else {
+                return true;
+            };
+            let Some(lo) = (bytes[i + 2] as char).to_digit(16) else {
+                return true;
+            };
+            let decoded = ((hi << 4) | lo) as u8;
+            if matches!(decoded, b'.' | b'/' | b'\\' | 0x00..=0x1f | 0x7f) {
+                return true;
+            }
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn normalize_https_endpoint(raw: &str) -> Option<String> {
     if raw.len() > 256 || !raw.is_ascii() {
         return None;
@@ -219,35 +292,53 @@ fn normalize_https_endpoint(raw: &str) -> Option<String> {
     if authority.is_empty() {
         return None;
     }
+    let path_part = suffix.split('?').next().unwrap_or("");
+    if has_forbidden_encoded_path_chars(path_part)
+        || path_part.split('/').any(|seg| matches!(seg, "." | ".."))
+    {
+        return None;
+    }
+
     let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
-        let end = bracketed.find(']')?;
-        let ipv6 = &bracketed[..end];
-        if ipv6.is_empty() || !ipv6.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
+        let (ipv6_raw, after) = bracketed.split_once(']')?;
+        let ipv6: std::net::Ipv6Addr = ipv6_raw.parse().ok()?;
+        if !is_public_ip(std::net::IpAddr::V6(ipv6)) {
             return None;
         }
-        let after = &bracketed[end + 1..];
         let port = if after.is_empty() {
             None
         } else {
-            let p_str = after.strip_prefix(':')?;
-            let p: u16 = p_str.parse().ok()?;
-            if p == 0 {
+            parse_https_port(after.strip_prefix(':')?)?
+        };
+        (format!("[{ipv6}]"), port)
+    } else {
+        if authority.contains(['[', ']']) {
+            return None;
+        }
+        let (host_raw, port) = match authority.rsplit_once(':') {
+            Some((h, p_str)) => {
+                if h.contains(':') {
+                    return None;
+                }
+                (h, parse_https_port(p_str)?)
+            }
+            None => (authority, None),
+        };
+        if let Ok(ipv4) = host_raw.parse::<std::net::Ipv4Addr>() {
+            if !is_public_ip(std::net::IpAddr::V4(ipv4)) {
                 return None;
             }
-            Some(p)
-        };
-        (format!("[{}]", ipv6.to_ascii_lowercase()), port)
-    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
-        let p: u16 = p_str.parse().ok()?;
-        if p == 0 || !is_valid_https_host(h) {
-            return None;
+            (ipv4.to_string(), port)
+        } else {
+            if !super::manifest::is_valid_dns_domain(host_raw) {
+                return None;
+            }
+            let lower = host_raw.to_ascii_lowercase();
+            if !is_public_domain(&lower) {
+                return None;
+            }
+            (lower, port)
         }
-        (h.to_ascii_lowercase(), Some(p))
-    } else {
-        if !is_valid_https_host(authority) {
-            return None;
-        }
-        (authority.to_ascii_lowercase(), None)
     };
 
     let mut out = String::from("https://");
@@ -256,16 +347,119 @@ fn normalize_https_endpoint(raw: &str) -> Option<String> {
         out.push(':');
         out.push_str(&p.to_string());
     }
+    if path_part.is_empty() {
+        out.push('/');
+    }
     out.push_str(suffix);
     Some(out)
 }
 
-fn is_valid_https_host(host: &str) -> bool {
-    !host.is_empty()
-        && !host.starts_with('.')
-        && !host.ends_with('.')
-        && !host.contains("..")
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+#[cfg(test)]
+mod tests {
+    use super::{SubtitleTransferMode, SubtitleTransferSpec, normalize_https_endpoint};
+
+    #[test]
+    fn normalize_https_endpoint_strips_default_port_validates_ipv6_dns_public_and_path() {
+        // Default :443 stripped and bare origin canonicalized with trailing slash.
+        assert_eq!(
+            normalize_https_endpoint("https://API.Example.COM:443/v1/translate"),
+            Some("https://api.example.com/v1/translate".into())
+        );
+        assert_eq!(
+            normalize_https_endpoint("https://api.example.com/v1/translate"),
+            Some("https://api.example.com/v1/translate".into())
+        );
+        assert_eq!(
+            normalize_https_endpoint("https://api.example.com:443"),
+            Some("https://api.example.com/".into())
+        );
+        assert_eq!(
+            normalize_https_endpoint("https://api.example.com/"),
+            Some("https://api.example.com/".into())
+        );
+        assert_eq!(
+            normalize_https_endpoint("https://api.example.com:8443/v1?next=%2fok"),
+            Some("https://api.example.com:8443/v1?next=%2fok".into())
+        );
+
+        // Public IPv4 and canonicalized public IPv6 pass; default :443 stripped.
+        assert_eq!(
+            normalize_https_endpoint("https://1.1.1.1:443/v1"),
+            Some("https://1.1.1.1/v1".into())
+        );
+        assert_eq!(
+            normalize_https_endpoint("https://[2606:4700:4700:0:0:0:0:1111]:443/v1"),
+            Some("https://[2606:4700:4700::1111]/v1".into())
+        );
+
+        // Duplicate detection catches :443 vs implicit 443 and non-compressed IPv6 duplicates.
+        let dup_443 = SubtitleTransferSpec {
+            mode: SubtitleTransferMode::HostMediated,
+            endpoints: vec![
+                "https://api.example.com/v1".into(),
+                "https://api.example.com:443/v1".into(),
+            ],
+            max_payload_bytes: None,
+            disclosure: None,
+        };
+        assert!(dup_443.validate().is_err());
+
+        let dup_ipv6 = SubtitleTransferSpec {
+            mode: SubtitleTransferMode::HostMediated,
+            endpoints: vec![
+                "https://[2606:4700:4700::1111]/v1".into(),
+                "https://[2606:4700:4700:0:0:0:0:1111]:443/v1".into(),
+            ],
+            max_payload_bytes: None,
+            disclosure: None,
+        };
+        assert!(dup_ipv6.validate().is_err());
+
+        // Malformed IPv6, invalid DNS labels, numeric TLDs, non-public/loopback hosts, and
+        // encoded/raw path traversal are all rejected.
+        for bad in [
+            "http://api.example.com/v1",
+            "https://[::::]/v1",
+            "https://[::1]/v1",
+            "https://[fe80::1]/v1",
+            "https://[fd00::1]/v1",
+            "https://[::ffff:127.0.0.1]/v1",
+            "https://[2001:db8::1]/v1",
+            "https://[64:ff9b::101:101]/v1",
+            "https://127.0.0.1/v1",
+            "https://127.0.0.1:8443/v1",
+            "https://10.0.0.1/v1",
+            "https://192.168.1.1/v1",
+            "https://100.64.0.1/v1",
+            "https://169.254.169.254/latest",
+            "https://198.18.0.1/v1",
+            "https://localhost/v1",
+            "https://sub.localhost/v1",
+            "https://nas.local/v1",
+            "https://svc.internal/v1",
+            "https://intranet/v1",
+            "https://---/v1",
+            "https://-bad.example.com/v1",
+            "https://bad-.example.com/v1",
+            "https://api.example.com./v1",
+            "https://0x7f000001/v1",
+            "https://2130706433/v1",
+            "https://api.example.com:+443/v1",
+            "https://api.example.com:0/v1",
+            "https://api.example.com/v1/%2e%2e/secret",
+            "https://api.example.com/v1/%2E/secret",
+            "https://api.example.com/v1/%2f/secret",
+            "https://api.example.com/v1/%5c/secret",
+            "https://api.example.com/v1/%00/secret",
+            "https://api.example.com/v1/%ZZ/secret",
+            "https://api.example.com/v1/../secret",
+            "https://api.example.com/v1/.",
+        ] {
+            assert_eq!(
+                normalize_https_endpoint(bad),
+                None,
+                "expected rejection for endpoint: {bad}"
+            );
+        }
+    }
 }

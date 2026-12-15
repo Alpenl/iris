@@ -555,3 +555,144 @@ fn media_only_generation_advance_preserves_browse_http_job_without_leaking_handl
     assert!(plugin.windows[&Id(1)].jobs.is_empty());
     assert!(plugin.windows[&Id(1)].cache.is_none());
 }
+
+#[test]
+fn bidi_controls_modal_title_cap_breadcrumbs_and_percent_decoded_names_stay_host_valid() {
+    use iris_plugin_sdk::api::{
+        v2::source::{SourceDescriptor, SourceEntrySummary},
+        validate_single_line,
+    };
+
+    // 1. Modal submit rejects Unicode bidi controls in name, base_path, and username.
+    for (field, bad_val) in [
+        ("name", "Home\u{202E}NAS"),
+        ("name", "Home\u{2066}NAS"),
+        ("base_path", "/Movies/\u{202E}4K"),
+        ("username", "alice\u{202E}"),
+    ] {
+        let mut values = BTreeMap::from([
+            ("name".into(), "Home NAS".into()),
+            ("endpoint".into(), "https://nas.example/dav/".into()),
+            ("auth".into(), "basic".into()),
+            ("username".into(), "alice".into()),
+            ("password".into(), "pw".into()),
+            ("base_path".into(), "/Movies".into()),
+        ]);
+        values.insert(field.into(), bad_val.into());
+        assert!(
+            modal::validate_modal_submit(&[], modal::ADD_MODAL_ID, None, &values).is_err(),
+            "expected bidi rejection for field `{field}`"
+        );
+    }
+
+    // 2. Persisted legacy server with bidi controls self-heals in SetSources, summaries,
+    //    and Edit modal (and Edit modal title is clamped <= 256 UTF-8 bytes on char boundaries).
+    let bidi_conn = protocol::WebDavConnection {
+        id: "nas-bidi".into(),
+        name: format!("家庭\u{202E}NAS\u{2066}{}", "影".repeat(85)),
+        endpoint: "https://nas.example/dav/".into(),
+        base_path: "/Movies\u{202E}".into(),
+        auth: protocol::WebDavAuth::None,
+        credential_key: None,
+    };
+    let descriptors = modal::source_descriptors(std::slice::from_ref(&bidi_conn));
+    assert!(SourceDescriptor::validate_all(&descriptors).is_ok());
+    let HostCommand::PublishSourceSummaries { entries, .. } =
+        modal::source_summaries(std::slice::from_ref(&bidi_conn))
+    else {
+        panic!("expected PublishSourceSummaries");
+    };
+    assert!(SourceEntrySummary::validate_all(&entries).is_ok());
+
+    let max_name_conn = protocol::WebDavConnection {
+        id: "nas-long".into(),
+        name: "a".repeat(256),
+        endpoint: "https://nas.example/dav/".into(),
+        base_path: "/".into(),
+        auth: protocol::WebDavAuth::None,
+        credential_key: None,
+    };
+    for conn in [&bidi_conn, &max_name_conn] {
+        let m = modal::build_modal(Some(conn), false);
+        assert!(
+            m.title.len() <= 256 && validate_single_line(&m.title, 256).is_ok(),
+            "edit modal title must stay valid single-line <= 256 bytes, got {}B",
+            m.title.len()
+        );
+    }
+
+    // 3. Breadcrumbs are capped at 16 for >16-level deep paths, and deep long paths leave
+    //    sufficient envelope budget for entries within DEFAULT_PAGE_JSON_BUDGET.
+    let (plugin, _) = fixture("https://nas.example/dav/");
+    let conn = &plugin.servers[0];
+    let deep_path: String = (1..=20).map(|i| format!("/d{i}")).collect();
+    let deep_url = conn.build_url(&deep_path, true).unwrap();
+    let deep_xml = format!(
+        "<d:multistatus xmlns:d='DAV:'><d:response><d:href>/dav{deep_path}/ep1.mp4</d:href><d:prop/></d:response></d:multistatus>"
+    );
+    let deep_listing = parse_listing(&deep_xml, &deep_url, &deep_path).unwrap();
+    let deep_cache =
+        browse::Cache::new(conn.clone(), std::rc::Rc::new(deep_listing), Id(10), None).unwrap();
+    let deep_cmds = deep_cache.first_page(Id(10), Some(&deep_path)).unwrap();
+    let [HostCommand::ProvideSourcePage { page, .. }] = deep_cmds.as_slice() else {
+        panic!("expected ProvideSourcePage");
+    };
+    assert_eq!(page.breadcrumbs.len(), 16);
+    assert_eq!(page.breadcrumbs.first().unwrap().label, "d5");
+    assert_eq!(page.breadcrumbs.last().unwrap().label, "d20");
+    assert_eq!(
+        page.breadcrumbs.last().unwrap().folder_id.as_deref(),
+        Some(deep_path.as_str())
+    );
+    assert_eq!(page.entries.len(), 1);
+
+    let wide_path: String = (1..=20)
+        .map(|i| format!("/s{i:02}_{}", "x".repeat(180)))
+        .collect();
+    let wide_url = conn.build_url(&wide_path, true).unwrap();
+    let wide_xml = format!(
+        "<d:multistatus xmlns:d='DAV:'><d:response><d:href>/dav{wide_path}/ep1.mp4</d:href><d:prop/></d:response></d:multistatus>"
+    );
+    let wide_listing = parse_listing(&wide_xml, &wide_url, &wide_path).unwrap();
+    let wide_cache =
+        browse::Cache::new(conn.clone(), std::rc::Rc::new(wide_listing), Id(11), None).unwrap();
+    let wide_cmds = wide_cache.first_page(Id(11), Some(&wide_path)).unwrap();
+    let [
+        HostCommand::ProvideSourcePage {
+            page: wide_page, ..
+        },
+    ] = wide_cmds.as_slice()
+    else {
+        panic!("expected ProvideSourcePage for wide path");
+    };
+    assert!(wide_page.breadcrumbs.len() <= 16);
+    assert_eq!(wide_page.entries.len(), 1);
+    assert!(
+        serde_json::to_vec(&wide_page).unwrap().len()
+            <= iris_plugin_sdk::source::DEFAULT_PAGE_JSON_BUDGET
+    );
+
+    // 4. Post-percent-decode controls & Unicode bidi chars are rejected in hrefs and stripped
+    //    from displayname fallbacks.
+    let (root_url, _) = conn.root_segments().unwrap();
+    let evil_xml = concat!(
+        "<d:multistatus xmlns:d='DAV:'>",
+        "<d:response><d:href>/dav/bad%0Aline.mp4</d:href><d:prop/></d:response>",
+        "<d:response><d:href>/dav/bad%09tab.mp4</d:href><d:prop/></d:response>",
+        "<d:response><d:href>/dav/bad%7Fdel.mp4</d:href><d:prop/></d:response>",
+        "<d:response><d:href>/dav/bad%E2%80%AEbidi.mp4</d:href><d:prop/></d:response>",
+        "<d:response><d:href>/dav/bad%E2%81%A6iso.mp4</d:href><d:prop/></d:response>",
+        "<d:response><d:href>/dav/opaque123</d:href><d:prop><d:displayname>Clean\u{202E}\u{2066}\t\u{007F}Title.mp4</d:displayname></d:prop></d:response>",
+        "<d:response><d:href>/dav/ok.mp4</d:href><d:prop/></d:response>",
+        "</d:multistatus>"
+    );
+    let parsed = parse_listing(evil_xml, &root_url, "/").unwrap();
+    assert_eq!(
+        parsed
+            .entries
+            .iter()
+            .map(|e| (e.path.as_str(), e.name.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("/opaque123", "CleanTitle.mp4"), ("/ok.mp4", "ok.mp4"),]
+    );
+}

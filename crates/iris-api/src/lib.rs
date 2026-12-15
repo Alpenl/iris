@@ -28,7 +28,10 @@ pub use preset::{
 pub use source::{
     MediaKind, RemoteResource, SourceEntryKind, SourceErrorKind, SourceManageAction, StreamVariant,
 };
-pub use svg::{MAX_SVG_BYTES, validate_safe_svg, validate_safe_svg_str};
+pub use svg::{
+    MAX_SVG_BYTES, ParsedSafeSvg, parse_safe_svg, parse_safe_svg_str, validate_safe_svg,
+    validate_safe_svg_str,
+};
 pub use v2::manifest::{validate_network_declaration, validate_url_pattern};
 pub use version::{ApiCompatibility, ApiVersion, check_api_compatibility};
 pub use workbench::{

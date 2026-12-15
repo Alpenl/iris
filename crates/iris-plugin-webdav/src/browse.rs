@@ -37,17 +37,295 @@ enum Phase {
     Read,
     Finished,
 }
+pub(super) struct PropfindHttpError {
+    pub message: &'static str,
+    pub kind: SourceErrorKind,
+    pub focus_field: Option<&'static str>,
+}
+
+pub(super) enum PropfindStep {
+    Pending {
+        commands: Vec<HostCommand>,
+        next_op: Option<Id>,
+    },
+    CachedReady,
+    Listing(WebDavListResult),
+    HttpError(PropfindHttpError),
+}
+
+/// Shared origin-lookup -> secret-read -> PROPFIND -> streamed XML state machine
+/// used by both [`Job`] (browse/resolve) and `probe::ProbeJob`.
+pub(super) struct PropfindOp {
+    phase: Phase,
+    origin: String,
+    pub grant: Option<Id>,
+    pub headers: Vec<(String, String)>,
+    url: url::Url,
+    handle: Option<Id>,
+    propfind: protocol::Propfind,
+    timeout_ms: u32,
+}
+
+impl PropfindOp {
+    pub fn start(
+        conn: &WebDavConnection,
+        path: &str,
+        timeout_ms: u32,
+        host: &mut impl Host,
+    ) -> Result<(Self, Id), ErrorCode> {
+        let url = conn
+            .build_url(path, true)
+            .map_err(|_| ErrorCode::InvalidArgument)?;
+        let propfind = protocol::Propfind::new(&url, path)?;
+        let origin = url.origin().ascii_serialization();
+        let op = ops::origin_lookup(host, origin.clone())?;
+        Ok((
+            Self {
+                phase: Phase::Origin,
+                origin,
+                grant: None,
+                headers: Vec::new(),
+                url,
+                handle: None,
+                propfind,
+                timeout_ms,
+            },
+            op,
+        ))
+    }
+
+    pub fn waiting_origin(&self) -> bool {
+        matches!(self.phase, Phase::WaitingOrigin)
+    }
+
+    pub fn cancel(mut self, host: &mut impl Host) {
+        if let Some(id) = self.handle.take() {
+            host.close(id);
+        }
+    }
+
+    fn needs_plaintext_consent(&self, auth: &WebDavAuth) -> bool {
+        self.url.scheme() == "http" && *auth != WebDavAuth::None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorized(
+        &mut self,
+        conn: &WebDavConnection,
+        origin: &str,
+        grant: Option<Id>,
+        insecure: bool,
+        inline_secret: Option<&str>,
+        skip_http: bool,
+        host: &mut impl Host,
+    ) -> Result<PropfindStep, ErrorCode> {
+        if url::Url::parse(origin)
+            .map_err(|_| ErrorCode::Denied)?
+            .origin()
+            != self.url.origin()
+            || (self.needs_plaintext_consent(&conn.auth) && !insecure)
+        {
+            return Err(ErrorCode::Denied);
+        }
+        self.grant = Some(grant.ok_or(ErrorCode::Denied)?);
+        if conn.auth == WebDavAuth::None {
+            self.headers.clear();
+            return self.start_http_or_cached(skip_http, host);
+        }
+        if let Some(secret) = inline_secret {
+            self.headers = conn
+                .auth_headers_with_secret(Some(secret))
+                .into_iter()
+                .collect();
+            return self.start_http_or_cached(skip_http, host);
+        }
+        let key = config::secret_key(conn)
+            .ok_or(ErrorCode::AuthFailed)?
+            .to_owned();
+        self.phase = Phase::Secret;
+        let op = ops::secret_read(host, CredentialBucket::Plugin, key)?;
+        Ok(PropfindStep::Pending {
+            commands: Vec::new(),
+            next_op: Some(op),
+        })
+    }
+
+    fn start_http_or_cached(
+        &mut self,
+        skip_http: bool,
+        host: &mut impl Host,
+    ) -> Result<PropfindStep, ErrorCode> {
+        if skip_http {
+            return Ok(PropfindStep::CachedReady);
+        }
+        let mut headers = self.headers.clone();
+        headers.push(("Depth".into(), "1".into()));
+        headers.push((
+            "Content-Type".into(),
+            "application/xml; charset=utf-8".into(),
+        ));
+        let mut body = host.scoped_blob(protocol::PROPFIND_REQUEST_XML)?;
+        let body_id = body.id();
+        let op = body.host().submit(&Task::HttpStart {
+            method: "PROPFIND".into(),
+            url: self.url.to_string(),
+            headers,
+            body_handle: Some(body_id),
+            stream_body: false,
+            // DAV identity is tied to this exact server/root. Configure
+            // its canonical endpoint explicitly instead of forwarding credentials.
+            follow_redirects: false,
+            timeout_ms: Some(self.timeout_ms),
+            origin_grant: self.grant,
+        })?;
+        self.phase = Phase::Http;
+        Ok(PropfindStep::Pending {
+            commands: Vec::new(),
+            next_op: Some(op),
+        })
+    }
+
+    fn read(&mut self, host: &mut impl Host) -> Result<Id, ErrorCode> {
+        self.phase = Phase::Read;
+        ops::http_read(
+            host,
+            self.handle.ok_or(ErrorCode::BadState)?,
+            protocol::PROPFIND_READ_BYTES,
+        )
+    }
+
+    pub fn complete(
+        &mut self,
+        conn: &WebDavConnection,
+        origin_request_id: Id,
+        value: Value,
+        inline_secret: Option<&str>,
+        skip_http: bool,
+        host: &mut impl Host,
+    ) -> Result<PropfindStep, ErrorCode> {
+        let phase = std::mem::replace(&mut self.phase, Phase::Finished);
+        let next_op = match phase {
+            Phase::Origin => match completed::<OriginResult>(value) {
+                Ok(result) if !self.needs_plaintext_consent(&conn.auth) || result.insecure_auth => {
+                    return self.authorized(
+                        conn,
+                        &result.origin,
+                        Some(result.origin_grant),
+                        result.insecure_auth,
+                        inline_secret,
+                        skip_http,
+                        host,
+                    );
+                }
+                Ok(_) | Err(ErrorCode::Denied) => {
+                    self.phase = Phase::WaitingOrigin;
+                    return Ok(PropfindStep::Pending {
+                        commands: vec![HostCommand::RequestOrigin {
+                            request_id: origin_request_id,
+                            origin: self.origin.clone(),
+                        }],
+                        next_op: None,
+                    });
+                }
+                Err(e) => return Err(e),
+            },
+            Phase::Secret => {
+                let secret: StoreRead = completed(value)?;
+                if conn.auth != WebDavAuth::None && secret.store_value.is_none() {
+                    return Err(ErrorCode::AuthFailed);
+                }
+                self.headers = conn
+                    .auth_headers_with_secret(secret.store_value.as_deref())
+                    .into_iter()
+                    .collect();
+                return self.start_http_or_cached(skip_http, host);
+            }
+            Phase::Http => {
+                let HttpResult::Response {
+                    stream_handle,
+                    status,
+                    url,
+                    headers,
+                    ..
+                } = completed::<HttpResult>(value)?
+                else {
+                    return Err(ErrorCode::BadState);
+                };
+                self.handle = Some(stream_handle);
+                if !matches!(status, 200 | 207) {
+                    let is_digest_only = status == 401
+                        && headers.iter().any(|(k, v)| {
+                            k.eq_ignore_ascii_case("www-authenticate")
+                                && v.to_ascii_lowercase().contains("digest")
+                        })
+                        && !headers.iter().any(|(k, v)| {
+                            k.eq_ignore_ascii_case("www-authenticate")
+                                && (v.to_ascii_lowercase().contains("basic")
+                                    || v.to_ascii_lowercase().contains("bearer"))
+                        });
+                    let http_err = if is_digest_only {
+                        Some(PropfindHttpError {
+                            message: "服务器要求用 Digest 方式登录，Iris 现在只支持账号密码（Basic）和令牌（Bearer）。在 NAS 的 WebDAV 设置里打开 Basic 登录后再试。",
+                            kind: SourceErrorKind::Config,
+                            focus_field: None,
+                        })
+                    } else if matches!(status, 401 | 403) {
+                        return Err(ErrorCode::AuthFailed);
+                    } else if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                        Some(PropfindHttpError {
+                            message: "服务器把地址跳转到了别处。请填 WebDAV 的最终地址再试一次。",
+                            kind: SourceErrorKind::Config,
+                            focus_field: Some("endpoint"),
+                        })
+                    } else if status == 404 {
+                        Some(PropfindHttpError {
+                            message: "找不到这个目录（HTTP 404）。检查地址和「从哪个文件夹开始」写得对不对。",
+                            kind: SourceErrorKind::NotFound,
+                            focus_field: Some("base_path"),
+                        })
+                    } else if status == 405 {
+                        Some(PropfindHttpError {
+                            message: "服务器不支持 WebDAV 目录读取（HTTP 405）。请检查地址是不是完整的 WebDAV 路径。",
+                            kind: SourceErrorKind::Config,
+                            focus_field: Some("endpoint"),
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(err) = http_err {
+                        host.close(self.handle.take().unwrap());
+                        return Ok(PropfindStep::HttpError(err));
+                    }
+                    return Err(ErrorCode::IoError);
+                }
+                if url::Url::parse(&url).map_err(|_| ErrorCode::InvalidArgument)? != self.url {
+                    return Err(ErrorCode::Denied);
+                }
+                self.read(host)?
+            }
+            Phase::Read => {
+                let response: ReadResult = completed(value)?;
+                let bytes = host.take_blob(response.blob)?;
+                if let Some(listing) = self.propfind.push(&self.url, &bytes, response.eof)? {
+                    host.close(self.handle.take().ok_or(ErrorCode::BadState)?);
+                    return Ok(PropfindStep::Listing(listing));
+                }
+                self.read(host)?
+            }
+            _ => return Err(ErrorCode::BadState),
+        };
+        Ok(PropfindStep::Pending {
+            commands: Vec::new(),
+            next_op: Some(next_op),
+        })
+    }
+}
+
 pub(super) struct Job {
     request: Id,
     pub conn: WebDavConnection,
     intent: Intent,
-    phase: Phase,
-    origin: String,
-    grant: Option<Id>,
-    headers: Vec<(String, String)>,
-    url: url::Url,
-    handle: Option<Id>,
-    propfind: protocol::Propfind,
+    op: PropfindOp,
     cached: Option<Rc<WebDavListResult>>,
 }
 pub(super) enum Progress {
@@ -71,12 +349,7 @@ impl Job {
                 protocol::parent_dav_path(entry).ok_or(ErrorCode::InvalidArgument)?
             }
         };
-        let url = conn
-            .build_url(&path, true)
-            .map_err(|_| ErrorCode::InvalidArgument)?;
-        let propfind = protocol::Propfind::new(&url, &path)?;
-        let origin = url.origin().ascii_serialization();
-        let id = ops::origin_lookup(host, origin.clone())?;
+        let (op, id) = PropfindOp::start(&conn, &path, 30_000, host)?;
         let cached = matches!(intent, Intent::Resolve { .. })
             .then_some(cache)
             .flatten()
@@ -87,20 +360,14 @@ impl Job {
                 request,
                 conn,
                 intent,
-                phase: Phase::Origin,
-                origin,
-                grant: None,
-                headers: Vec::new(),
-                url,
-                handle: None,
-                propfind,
+                op,
                 cached,
             },
             id,
         ))
     }
     pub fn waiting_origin(&self) -> bool {
-        matches!(self.phase, Phase::WaitingOrigin)
+        self.op.waiting_origin()
     }
     pub fn same_intent(&self, intent: &Intent) -> bool {
         matches!(
@@ -109,13 +376,8 @@ impl Job {
                 | (Intent::Resolve { .. }, Intent::Resolve { .. })
         )
     }
-    pub fn cancel(mut self, host: &mut impl Host) {
-        if let Some(id) = self.handle.take() {
-            host.close(id);
-        }
-    }
-    fn needs_plaintext_consent(&self) -> bool {
-        self.url.scheme() == "http" && self.conn.auth != WebDavAuth::None
+    pub fn cancel(self, host: &mut impl Host) {
+        self.op.cancel(host);
     }
     pub fn authorized(
         &mut self,
@@ -124,202 +386,48 @@ impl Job {
         insecure: bool,
         host: &mut impl Host,
     ) -> Result<Progress, ErrorCode> {
-        if url::Url::parse(&origin)
-            .map_err(|_| ErrorCode::Denied)?
-            .origin()
-            != self.url.origin()
-            || grant.is_none()
-            || (self.needs_plaintext_consent() && !insecure)
-        {
-            return Err(ErrorCode::Denied);
-        }
-        self.grant = grant;
-        if self.conn.auth == WebDavAuth::None {
-            self.headers.clear();
-            return self.start_propfind_or_finish(host);
-        }
-        let key = config::secret_key(&self.conn)
-            .ok_or(ErrorCode::AuthFailed)?
-            .to_owned();
-        self.phase = Phase::Secret;
-        let op = ops::secret_read(host, CredentialBucket::Plugin, key)?;
-        Ok(Progress::Pending {
-            commands: Vec::new(),
-            next_op: Some(op),
-        })
-    }
-    fn start_propfind_or_finish(&mut self, host: &mut impl Host) -> Result<Progress, ErrorCode> {
-        if let Some(cached) = self.cached.take() {
-            return self.finish(cached);
-        }
-        let mut headers = self.headers.clone();
-        headers.push(("Depth".into(), "1".into()));
-        headers.push((
-            "Content-Type".into(),
-            "application/xml; charset=utf-8".into(),
-        ));
-        let mut body = host.scoped_blob(protocol::PROPFIND_REQUEST_XML)?;
-        let body_id = body.id();
-        let op = body.host().submit(&Task::HttpStart {
-            method: "PROPFIND".into(),
-            url: self.url.to_string(),
-            headers,
-            body_handle: Some(body_id),
-            stream_body: false,
-            // DAV identity is tied to this exact server/root. Configure
-            // its canonical endpoint explicitly instead of forwarding credentials.
-            follow_redirects: false,
-            timeout_ms: Some(30_000),
-            origin_grant: self.grant,
-        })?;
-        self.phase = Phase::Http;
-        Ok(Progress::Pending {
-            commands: Vec::new(),
-            next_op: Some(op),
-        })
-    }
-    fn request_origin(&mut self) -> Progress {
-        self.phase = Phase::WaitingOrigin;
-        Progress::Pending {
-            commands: vec![HostCommand::RequestOrigin {
-                request_id: self.request,
-                origin: self.origin.clone(),
-            }],
-            next_op: None,
-        }
+        let step = self.op.authorized(
+            &self.conn,
+            &origin,
+            grant,
+            insecure,
+            None,
+            self.cached.is_some(),
+            host,
+        )?;
+        self.map_step(step)
     }
     pub fn complete(&mut self, value: Value, host: &mut impl Host) -> Result<Progress, ErrorCode> {
-        let phase = std::mem::replace(&mut self.phase, Phase::Finished);
-        let next_op = match phase {
-            Phase::Origin => match completed::<OriginResult>(value) {
-                Ok(result) if !self.needs_plaintext_consent() || result.insecure_auth => {
-                    return self.authorized(
-                        result.origin,
-                        Some(result.origin_grant),
-                        result.insecure_auth,
-                        host,
-                    );
-                }
-                Ok(_) | Err(ErrorCode::Denied) => return Ok(self.request_origin()),
-                Err(e) => return Err(e),
-            },
-            Phase::Secret => {
-                let secret: StoreRead = completed(value)?;
-                if self.conn.auth != WebDavAuth::None && secret.store_value.is_none() {
-                    return Err(ErrorCode::AuthFailed);
-                }
-                self.headers = self
-                    .conn
-                    .auth_headers_with_secret(secret.store_value.as_deref())
-                    .into_iter()
-                    .collect();
-                return self.start_propfind_or_finish(host);
-            }
-            Phase::Http => {
-                let response: HttpResult = completed(value)?;
-                let HttpResult::Response {
-                    stream_handle,
-                    status,
-                    url,
-                    headers,
-                    ..
-                } = response
-                else {
-                    return Err(ErrorCode::BadState);
-                };
-                self.handle = Some(stream_handle);
-                if !matches!(status, 200 | 207) {
-                    if status == 401
-                        && headers.iter().any(|(k, v)| {
-                            k.eq_ignore_ascii_case("www-authenticate")
-                                && v.to_ascii_lowercase().contains("digest")
-                        })
-                        && !headers.iter().any(|(k, v)| {
-                            k.eq_ignore_ascii_case("www-authenticate")
-                                && (v.to_ascii_lowercase().contains("basic")
-                                    || v.to_ascii_lowercase().contains("bearer"))
-                        })
-                    {
-                        host.close(self.handle.take().unwrap());
-                        return Ok(Progress::Finished(
-                            error(
-                                self.request,
-                                "服务器要求用 Digest 方式登录，Iris 现在只支持账号密码（Basic）和令牌（Bearer）。在 NAS 的 WebDAV 设置里打开 Basic 登录后再试。",
-                                SourceErrorKind::Config,
-                                None,
-                            ),
-                            None,
-                        ));
-                    }
-                    if matches!(status, 401 | 403) {
-                        return Err(ErrorCode::AuthFailed);
-                    }
-                    if matches!(status, 301 | 302 | 303 | 307 | 308) {
-                        host.close(self.handle.take().unwrap());
-                        return Ok(Progress::Finished(
-                            error(
-                                self.request,
-                                "服务器把地址跳转到了别处。请填 WebDAV 的最终地址再试一次。",
-                                SourceErrorKind::Config,
-                                Some("endpoint".into()),
-                            ),
-                            None,
-                        ));
-                    }
-                    if status == 404 {
-                        host.close(self.handle.take().unwrap());
-                        return Ok(Progress::Finished(
-                            error(
-                                self.request,
-                                "找不到这个目录（HTTP 404）。检查地址和「从哪个文件夹开始」写得对不对。",
-                                SourceErrorKind::NotFound,
-                                Some("base_path".into()),
-                            ),
-                            None,
-                        ));
-                    }
-                    if status == 405 {
-                        host.close(self.handle.take().unwrap());
-                        return Ok(Progress::Finished(
-                            error(
-                                self.request,
-                                "服务器不支持 WebDAV 目录读取（HTTP 405）。请检查地址是不是完整的 WebDAV 路径。",
-                                SourceErrorKind::Config,
-                                Some("endpoint".into()),
-                            ),
-                            None,
-                        ));
-                    }
-                    return Err(ErrorCode::IoError);
-                }
-                if url::Url::parse(&url).map_err(|_| ErrorCode::InvalidArgument)? != self.url {
-                    return Err(ErrorCode::Denied);
-                }
-                self.read(host)?
-            }
-            Phase::Read => {
-                let response: ReadResult = completed(value)?;
-                let bytes = host.take_blob(response.blob)?;
-                if let Some(listing) = self.propfind.push(&self.url, &bytes, response.eof)? {
-                    host.close(self.handle.take().ok_or(ErrorCode::BadState)?);
-                    return self.finish(Rc::new(listing));
-                }
-                self.read(host)?
-            }
-            _ => return Err(ErrorCode::BadState),
-        };
-        Ok(Progress::Pending {
-            commands: Vec::new(),
-            next_op: Some(next_op),
-        })
-    }
-    fn read(&mut self, host: &mut impl Host) -> Result<Id, ErrorCode> {
-        self.phase = Phase::Read;
-        ops::http_read(
+        let step = self.op.complete(
+            &self.conn,
+            self.request,
+            value,
+            None,
+            self.cached.is_some(),
             host,
-            self.handle.ok_or(ErrorCode::BadState)?,
-            protocol::PROPFIND_READ_BYTES,
-        )
+        )?;
+        self.map_step(step)
+    }
+    fn map_step(&mut self, step: PropfindStep) -> Result<Progress, ErrorCode> {
+        match step {
+            PropfindStep::Pending { commands, next_op } => {
+                Ok(Progress::Pending { commands, next_op })
+            }
+            PropfindStep::CachedReady => {
+                let listing = self.cached.take().ok_or(ErrorCode::BadState)?;
+                self.finish(listing)
+            }
+            PropfindStep::Listing(listing) => self.finish(Rc::new(listing)),
+            PropfindStep::HttpError(err) => Ok(Progress::Finished(
+                error(
+                    self.request,
+                    err.message,
+                    err.kind,
+                    err.focus_field.map(str::to_owned),
+                ),
+                None,
+            )),
+        }
     }
     fn finish(&self, listing: Rc<WebDavListResult>) -> Result<Progress, ErrorCode> {
         let cache = Cache::new(
@@ -337,7 +445,7 @@ impl Job {
                 Some(Box::new(cache)),
             ),
             Intent::Resolve { entry } => (
-                cache.resolve(self.request, entry, &self.headers, self.grant)?,
+                cache.resolve(self.request, entry, &self.op.headers, self.op.grant)?,
                 None,
             ),
         };

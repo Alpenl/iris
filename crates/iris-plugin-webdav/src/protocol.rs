@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use iris_plugin_sdk::api::v2::ErrorCode;
+use iris_plugin_sdk::api::{v2::ErrorCode, validate_single_line};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -153,7 +153,8 @@ fn decoded_segment(part: &str) -> Option<std::borrow::Cow<'_, str>> {
         std::borrow::Cow::Borrowed(part)
     };
     (!matches!(decoded.as_ref(), "." | "..")
-        && !decoded.bytes().any(|b| matches!(b, b'/' | b'\\' | 0)))
+        && !decoded.bytes().any(|b| matches!(b, b'/' | b'\\'))
+        && validate_single_line(decoded.as_ref(), 4096).is_ok())
     .then_some(decoded)
 }
 
@@ -168,7 +169,7 @@ fn href_segments(path: &str) -> Option<Vec<String>> {
 /// authority. Resolve every other form (including //host) against the request.
 /// Both use the same decoded, exactly-one-child scope check.
 fn listing_child(request: &Url, parent: &[String], href: &str) -> Option<(String, bool)> {
-    if href.bytes().any(|b| b == b'\\' || b.is_ascii_control()) {
+    if href.contains('\\') || validate_single_line(href, href.len()).is_err() {
         return None;
     }
     let raw_path = href
@@ -626,8 +627,20 @@ impl Propfind {
                 let kind = library::kind_of(path);
                 (kind.is_some() || library::is_subtitle(path)).then_some((name, kind))
             };
-            let Some((classify_name, kind)) = classify(child_name)
-                .or_else(|| classify(display_name?.replace(['/', '\\', '\0', '\r', '\n'], "")))
+            let clean_display_name = |raw: String| -> Option<String> {
+                let cleaned: String = raw
+                    .chars()
+                    .filter(|&ch| {
+                        !matches!(ch, '/' | '\\')
+                            && !ch.is_control()
+                            && !crate::modal::is_bidi_control(ch)
+                    })
+                    .collect();
+                let trimmed = cleaned.trim();
+                (!trimmed.is_empty() && trimmed.len() <= 256).then(|| trimmed.to_owned())
+            };
+            let Some((classify_name, kind)) =
+                classify(child_name).or_else(|| classify(clean_display_name(display_name?)?))
             else {
                 continue;
             };

@@ -653,7 +653,8 @@ impl ViewNode {
 /// Validation context supplied by the host or packager CLI when validating a workbench view.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkbenchValidationContext {
-    /// `true` when validating an auxiliary window view rather than the main workbench view.
+    /// `true` when validating an auxiliary window or component-slot view rather than the main
+    /// workbench view.
     pub is_auxiliary: bool,
     /// Auxiliary window IDs declared in `WorkbenchSpec.auxiliary`.
     pub auxiliary_ids: BTreeSet<String>,
@@ -855,6 +856,13 @@ impl<'a> Validator<'a> {
                 background,
                 children,
             } => {
+                if in_region_fallback {
+                    self.err(
+                        path,
+                        "container_in_region",
+                        "`canvas` is forbidden inside decorative `region.fallback`",
+                    );
+                }
                 self.check_opt_id(path, id.as_deref());
                 if !valid_pos_finite(size[0], MAX_CANVAS_EXTENT)
                     || !valid_pos_finite(size[1], MAX_CANVAS_EXTENT)
@@ -897,6 +905,13 @@ impl<'a> Validator<'a> {
                 background,
                 children,
             } => {
+                if in_region_fallback {
+                    self.err(
+                        path,
+                        "container_in_region",
+                        "`flow` is forbidden inside decorative `region.fallback`",
+                    );
+                }
                 self.check_opt_id(path, id.as_deref());
                 if let Some(cb) = compact_below
                     && !valid_pos_finite(*cb, MAX_CANVAS_EXTENT)
@@ -949,6 +964,20 @@ impl<'a> Validator<'a> {
                 start,
                 children,
             } => {
+                if in_region_fallback {
+                    self.err(
+                        path,
+                        "container_in_region",
+                        "`pages` is forbidden inside decorative `region.fallback`",
+                    );
+                }
+                if in_item {
+                    self.err(
+                        path,
+                        "pages_in_template",
+                        "`pages` is forbidden inside repeating `list.item` or `grid.item`",
+                    );
+                }
                 self.check_opt_id(path, id.as_deref());
                 if children.is_empty() {
                     self.err(
@@ -1021,6 +1050,13 @@ impl<'a> Validator<'a> {
                         "interactive collection `list` is forbidden inside decorative `region.fallback`",
                     );
                 }
+                if in_item {
+                    self.err(
+                        path,
+                        "collection_in_template",
+                        "repeating collection `list` is forbidden inside `list.item` or `grid.item`",
+                    );
+                }
                 self.check_interactive_id(path, id, page_ids);
                 if !bind.is_collection() {
                     self.err(
@@ -1059,6 +1095,13 @@ impl<'a> Validator<'a> {
                         path,
                         "interactive_in_region",
                         "interactive collection `grid` is forbidden inside decorative `region.fallback`",
+                    );
+                }
+                if in_item {
+                    self.err(
+                        path,
+                        "collection_in_template",
+                        "repeating collection `grid` is forbidden inside `list.item` or `grid.item`",
                     );
                 }
                 self.check_interactive_id(path, id, page_ids);
@@ -1465,11 +1508,25 @@ impl<'a> Validator<'a> {
                 1
             }
             ViewNode::Slot { id, accept } => {
+                if self.ctx.is_auxiliary {
+                    self.err(
+                        path,
+                        "auxiliary_slot_forbidden",
+                        "`slot` is forbidden inside auxiliary or component-slot views",
+                    );
+                }
                 if in_region_fallback {
                     self.err(
                         path,
                         "slot_in_region",
                         "`slot` is forbidden inside decorative `region.fallback`",
+                    );
+                }
+                if in_item {
+                    self.err(
+                        path,
+                        "slot_in_template",
+                        "`slot` is forbidden inside repeating `list.item` or `grid.item`",
                     );
                 }
                 self.check_interactive_id(path, id, page_ids);
@@ -1479,12 +1536,19 @@ impl<'a> Validator<'a> {
                         "invalid_slot_accept",
                         format!("invalid slot accept contract `{accept}`"),
                     );
-                } else {
+                } else if !self.ctx.is_auxiliary && !in_region_fallback && !in_item {
                     self.scope.slot_accepts.insert(accept.clone());
                 }
                 0
             }
             ViewNode::Region { id, fallback } => {
+                if in_region_fallback {
+                    self.err(
+                        path,
+                        "nested_region_forbidden",
+                        "nested `region` is forbidden inside decorative `region.fallback`",
+                    );
+                }
                 self.check_interactive_id(path, id, page_ids);
                 if is_valid_id(id) {
                     if !self.region_ids.insert(id.clone()) {
@@ -2644,5 +2708,187 @@ mod tests {
         let codes: BTreeSet<_> = errs.iter().map(|d| d.code).collect();
         assert!(codes.contains("duplicate_viewport"));
         assert!(codes.contains("interactive_in_region"));
+    }
+
+    #[test]
+    fn validator_forbids_slot_in_auxiliary_and_recursive_region_or_template_nesting() {
+        let base_ctx = WorkbenchValidationContext::default();
+        let aux_ctx = WorkbenchValidationContext {
+            is_auxiliary: true,
+            ..WorkbenchValidationContext::default()
+        };
+
+        // [UI-1] Component-slot / auxiliary views cannot declare `ViewNode::Slot` (blocks cycles).
+        let aux_slot = ViewNode::Flow {
+            id: None,
+            direction: FlowDirection::Column,
+            compact_below: None,
+            gap: None,
+            padding: None,
+            background: None,
+            children: vec![ViewNode::Slot {
+                id: "nested_slot".into(),
+                accept: "media.tools".into(),
+            }],
+        };
+        let errs = validate_workbench_view("assets/slot.json", &aux_slot, &aux_ctx).unwrap_err();
+        assert!(errs.iter().any(|d| d.code == "auxiliary_slot_forbidden"));
+
+        // [UI-8a] `Region.fallback` forbids nested `Region`, `Canvas`, `Flow`, and `Pages`.
+        let bad_region_fallback = ViewNode::Region {
+            id: "outer_region".into(),
+            fallback: vec![
+                ViewNode::Region {
+                    id: "inner_region".into(),
+                    fallback: Vec::new(),
+                },
+                ViewNode::Canvas {
+                    id: None,
+                    size: [100.0, 100.0],
+                    background: None,
+                    children: Vec::new(),
+                },
+                ViewNode::Flow {
+                    id: None,
+                    direction: FlowDirection::Row,
+                    compact_below: None,
+                    gap: None,
+                    padding: None,
+                    background: None,
+                    children: Vec::new(),
+                },
+                ViewNode::Pages {
+                    id: None,
+                    start: "p1".into(),
+                    children: vec![ViewNode::Text {
+                        id: Some("p1".into()),
+                        bind: None,
+                        value: Some("hi".into()),
+                        message_key: None,
+                        format: None,
+                        center: None,
+                        foreground: None,
+                        font_size: None,
+                    }],
+                },
+            ],
+        };
+        let fb_errs =
+            validate_workbench_view("assets/fb.json", &bad_region_fallback, &base_ctx).unwrap_err();
+        let fb_codes: BTreeSet<_> = fb_errs.iter().map(|d| d.code).collect();
+        assert!(fb_codes.contains("nested_region_forbidden"));
+        assert!(fb_codes.contains("container_in_region"));
+
+        // Leaf decorative nodes inside `Region.fallback` remain valid.
+        let ok_region_fallback = ViewNode::Region {
+            id: "ok_region".into(),
+            fallback: vec![
+                ViewNode::Line {
+                    x1: 0.0,
+                    y1: 0.0,
+                    x2: 10.0,
+                    y2: 10.0,
+                    width: 2.0,
+                    color: Color::Accent,
+                },
+                ViewNode::Text {
+                    id: None,
+                    bind: None,
+                    value: Some("Fallback".into()),
+                    message_key: None,
+                    format: None,
+                    center: None,
+                    foreground: None,
+                    font_size: None,
+                },
+            ],
+        };
+        assert!(
+            validate_workbench_view("assets/ok_fb.json", &ok_region_fallback, &base_ctx).is_ok()
+        );
+
+        // [UI-8b] Repeating `list.item` / `grid.item` forbids `List`, `Grid`, `Pages`, and `Slot`.
+        let leaf_btn = |id: &str| ViewNode::Button {
+            id: id.into(),
+            action: ViewAction::PlayEntry,
+            target: None,
+            label: Some(TextSpec {
+                bind: Some(ViewBinding::ItemName),
+                value: None,
+                message_key: None,
+            }),
+            image: None,
+            shape: None,
+            fill: None,
+            foreground: None,
+            icon: None,
+        };
+        let nested_in_item = ViewNode::List {
+            id: "outer_list".into(),
+            bind: ViewBinding::MediaSources,
+            item: Box::new(ViewNode::Flow {
+                id: None,
+                direction: FlowDirection::Column,
+                compact_below: None,
+                gap: None,
+                padding: None,
+                background: None,
+                children: vec![
+                    ViewNode::List {
+                        id: "inner_list".into(),
+                        bind: ViewBinding::SourceEntries,
+                        item: Box::new(leaf_btn("b1")),
+                    },
+                    ViewNode::Grid {
+                        id: "inner_grid".into(),
+                        bind: ViewBinding::SourceEntries,
+                        min_column_width: 120.0,
+                        gap: 8.0,
+                        prefetch_rows: None,
+                        item: Box::new(leaf_btn("b2")),
+                    },
+                    ViewNode::Pages {
+                        id: None,
+                        start: "p1".into(),
+                        children: vec![ViewNode::Text {
+                            id: Some("p1".into()),
+                            bind: None,
+                            value: Some("page".into()),
+                            message_key: None,
+                            format: None,
+                            center: None,
+                            foreground: None,
+                            font_size: None,
+                        }],
+                    },
+                    ViewNode::Slot {
+                        id: "item_slot".into(),
+                        accept: "media.tools".into(),
+                    },
+                ],
+            }),
+        };
+        let item_errs =
+            validate_workbench_view("assets/item.json", &nested_in_item, &base_ctx).unwrap_err();
+        let item_codes: BTreeSet<_> = item_errs.iter().map(|d| d.code).collect();
+        assert!(item_codes.contains("collection_in_template"));
+        assert!(item_codes.contains("pages_in_template"));
+        assert!(item_codes.contains("slot_in_template"));
+
+        // Non-nested `Flow` item template inside `List` remains valid.
+        let ok_item = ViewNode::List {
+            id: "ok_list".into(),
+            bind: ViewBinding::SourceEntries,
+            item: Box::new(ViewNode::Flow {
+                id: None,
+                direction: FlowDirection::Row,
+                compact_below: None,
+                gap: Some(6.0),
+                padding: None,
+                background: None,
+                children: vec![leaf_btn("ok_btn")],
+            }),
+        };
+        assert!(validate_workbench_view("assets/ok_item.json", &ok_item, &base_ctx).is_ok());
     }
 }

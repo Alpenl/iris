@@ -231,6 +231,7 @@ impl SourceEntryBuilder {
 pub struct PageBuilder {
     page: SourcePage,
     bytes: usize,
+    envelope_bytes: Option<usize>,
     byte_budget: usize,
     max_entries: usize,
 }
@@ -251,6 +252,7 @@ impl PageBuilder {
                 breadcrumbs: Vec::new(),
             },
             bytes: 0,
+            envelope_bytes: None,
             byte_budget: DEFAULT_PAGE_JSON_BUDGET,
             max_entries: DEFAULT_PAGE_ENTRY_LIMIT,
         }
@@ -258,27 +260,32 @@ impl PageBuilder {
 
     pub fn folder_id(mut self, folder_id: Option<String>) -> Self {
         self.page.folder_id = folder_id;
+        self.envelope_bytes = None;
         self
     }
 
     pub fn parent_id(mut self, parent_id: Option<String>) -> Self {
         self.page.parent_id = parent_id;
+        self.envelope_bytes = None;
         self
     }
 
     pub fn next_page(mut self, cursor: Option<String>) -> Self {
         self.page.next_page = cursor;
+        self.envelope_bytes = None;
         self
     }
 
     pub fn authenticated(mut self, authenticated: bool, auth_hint: Option<String>) -> Self {
         self.page.authenticated = authenticated;
         self.page.auth_hint = auth_hint;
+        self.envelope_bytes = None;
         self
     }
 
     pub fn filter(mut self, filter: SourceFilter) -> Self {
         self.page.filters.push(filter);
+        self.envelope_bytes = None;
         self
     }
 
@@ -287,11 +294,13 @@ impl PageBuilder {
             folder_id,
             label: label.into(),
         });
+        self.envelope_bytes = None;
         self
     }
 
     pub fn breadcrumbs(mut self, breadcrumbs: Vec<BreadcrumbItem>) -> Self {
         self.page.breadcrumbs = breadcrumbs;
+        self.envelope_bytes = None;
         self
     }
 
@@ -313,19 +322,39 @@ impl PageBuilder {
         self.page.entries.is_empty()
     }
 
-    /// Push `entry` if both the entry-count cap and JSON byte budget allow it.
-    /// Returns `Ok(false)` when adding `entry` would exceed either limit.
+    fn envelope_len(&mut self) -> Result<usize, ErrorCode> {
+        if let Some(len) = self.envelope_bytes {
+            return Ok(len);
+        }
+        let entries = std::mem::take(&mut self.page.entries);
+        let res = serde_json::to_vec(&self.page).map(|v| v.len());
+        self.page.entries = entries;
+        let len = res.map_err(|_| ErrorCode::Internal)?;
+        self.envelope_bytes = Some(len);
+        Ok(len)
+    }
+
+    /// Push `entry` if both the entry-count cap and JSON byte budget (including the
+    /// serialized page envelope: `folder_id`, `parent_id`, `breadcrumbs`, `filters`, etc.)
+    /// allow it. Returns `Ok(false)` when adding `entry` would exceed either limit.
     pub fn try_push(&mut self, entry: SourceEntry) -> Result<bool, ErrorCode> {
         if self.page.entries.len() >= self.max_entries {
             return Ok(false);
         }
+        let envelope = self.envelope_len()?;
         let len = serde_json::to_vec(&entry)
             .map_err(|_| ErrorCode::Internal)?
             .len();
-        if self.bytes + len > self.byte_budget {
+        let separator = usize::from(!self.page.entries.is_empty());
+        if envelope
+            .saturating_add(self.bytes)
+            .saturating_add(separator)
+            .saturating_add(len)
+            > self.byte_budget
+        {
             return Ok(false);
         }
-        self.bytes += len + 1;
+        self.bytes = self.bytes.saturating_add(separator).saturating_add(len);
         self.page.entries.push(entry);
         Ok(true)
     }
@@ -596,6 +625,54 @@ mod tests {
             .push_paged([huge], 0, |_| "next".into())
             .err();
         assert_eq!(err, Some(ErrorCode::QuotaExceeded));
+
+        // [UI-9] Page envelope (folder_id + parent_id + breadcrumbs) counts toward byte_budget.
+        let deep_folder = format!("/{}", "segment".repeat(60));
+        let make_builder = |budget| {
+            let mut b = PageBuilder::new("nas", "Deep")
+                .folder_id(Some(deep_folder.clone()))
+                .parent_id(Some("/parent".into()))
+                .byte_budget(budget);
+            for i in 0..4 {
+                b = b.breadcrumb(Some(format!("{deep_folder}/{i}")), format!("dir-{i}"));
+            }
+            b
+        };
+        // Envelope (~2.4 KiB) exceeds a 2048B budget -> first entry is rejected cleanly.
+        let tiny_entry =
+            SourceEntryBuilder::media("/ep0.mp4", "Episode 0", SourceEntryKind::Video).build();
+        assert_eq!(
+            make_builder(2048)
+                .push_paged([tiny_entry], 0, |_| "next".into())
+                .err(),
+            Some(ErrorCode::QuotaExceeded)
+        );
+        // With a 3072B budget, entries fill only the remaining headroom after envelope overhead.
+        let mut builder = make_builder(3072);
+        let mut pushed = 0usize;
+        for i in 0..20 {
+            let entry = SourceEntryBuilder::media(
+                format!("/ep{i}.mp4"),
+                format!("Episode {i}"),
+                SourceEntryKind::Video,
+            )
+            .build();
+            if builder.try_push(entry).unwrap() {
+                pushed += 1;
+            } else {
+                break;
+            }
+        }
+        let page = builder.build();
+        let encoded_len = serde_json::to_vec(&page).unwrap().len();
+        assert!(
+            pushed > 0 && pushed < 20,
+            "envelope overhead should cap entries before 20 (pushed={pushed}, len={encoded_len})"
+        );
+        assert!(
+            encoded_len <= 3072,
+            "full serialized SourcePage ({encoded_len}B) must not exceed byte_budget (3072B)"
+        );
     }
 
     #[test]

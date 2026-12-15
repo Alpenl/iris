@@ -27,15 +27,39 @@ fn is_forbidden_svg_attr(attr: &str) -> bool {
         || attr.eq_ignore_ascii_case("src")
 }
 
+/// Validated static SVG metadata and root `<svg>` attribute byte spans
+/// (all byte offsets are relative to `svg.trim()`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParsedSafeSvg {
+    /// Byte index of the closing `>` of the root `<svg ...>` opening tag in `svg.trim()`.
+    pub root_open_tag_end: usize,
+    /// Explicit root `width` attribute converted to CSS pixels (`1..=1024`), if declared.
+    pub width_px: Option<f64>,
+    /// Explicit root `height` attribute converted to CSS pixels (`1..=1024`), if declared.
+    pub height_px: Option<f64>,
+    /// Parsed root `viewBox` `(min_x, min_y, width, height)`, if declared.
+    pub view_box: Option<(f64, f64, f64, f64)>,
+    /// Resolved intrinsic `(width, height)` in CSS pixels (`1..=1024`, aspect ratio `<= 64:1`),
+    /// using exact `viewBox` aspect-ratio scaling when only `width` or `height` is set.
+    pub intrinsic_size: (f64, f64),
+    /// Byte range `(start, end)` of the root `width="..."` attribute in `svg.trim()`, if present.
+    pub width_attr_span: Option<(usize, usize)>,
+    /// Byte range `(start, end)` of the root `height="..."` attribute in `svg.trim()`, if present.
+    pub height_attr_span: Option<(usize, usize)>,
+    /// Byte range `(start, end)` of the root `viewBox="..."` attribute in `svg.trim()`, if present.
+    pub view_box_attr_span: Option<(usize, usize)>,
+}
+
 #[derive(Default)]
 struct SvgRootDims<'a> {
-    width: Option<&'a str>,
-    height: Option<&'a str>,
-    viewbox: Option<&'a str>,
+    width: Option<(&'a str, (usize, usize))>,
+    height: Option<(&'a str, (usize, usize))>,
+    viewbox: Option<(&'a str, (usize, usize))>,
 }
 
 fn validate_svg_tag_attrs<'a>(
     attrs: &'a str,
+    attrs_base_offset: usize,
     is_root_svg: bool,
     seen: &mut Vec<&'a str>,
 ) -> Result<SvgRootDims<'a>, &'static str> {
@@ -94,14 +118,15 @@ fn validate_svg_tag_attrs<'a>(
         }
         let value = &attrs[val_start..i];
         i += 1;
+        let attr_span = (attrs_base_offset + name_start, attrs_base_offset + i);
         if i < bytes.len() && !bytes[i].is_ascii_whitespace() {
             return Err("missing whitespace between SVG attributes");
         }
         if is_root_svg {
             match name {
-                "width" => dims.width = Some(value),
-                "height" => dims.height = Some(value),
-                "viewBox" => dims.viewbox = Some(value),
+                "width" => dims.width = Some((value, attr_span)),
+                "height" => dims.height = Some((value, attr_span)),
+                "viewBox" => dims.viewbox = Some((value, attr_span)),
                 other
                     if other.eq_ignore_ascii_case("width")
                         || other.eq_ignore_ascii_case("height")
@@ -187,7 +212,7 @@ fn parse_svg_length_px(raw: &str) -> Result<f64, &'static str> {
     Ok(px)
 }
 
-fn parse_svg_viewbox(raw: &str) -> Result<(f64, f64), &'static str> {
+fn parse_svg_viewbox(raw: &str) -> Result<(f64, f64, f64, f64), &'static str> {
     let s = raw.trim_matches(|c: char| c.is_ascii_whitespace());
     if s.is_empty() {
         return Err("empty SVG viewBox");
@@ -243,24 +268,32 @@ fn parse_svg_viewbox(raw: &str) -> Result<(f64, f64), &'static str> {
             "SVG viewBox coordinates, size (1..=1024), or aspect ratio (<= 64:1) out of bounds",
         );
     }
-    Ok((vb_w, vb_h))
+    Ok((min_x, min_y, vb_w, vb_h))
 }
 
-fn validate_svg_element_dimensions(
-    width: Option<&str>,
-    height: Option<&str>,
-    viewbox: Option<&str>,
-) -> Result<(), &'static str> {
-    let width = width.map(parse_svg_length_px).transpose()?;
-    let height = height.map(parse_svg_length_px).transpose()?;
-    let viewbox = viewbox.map(parse_svg_viewbox).transpose()?;
+fn resolve_svg_root_metadata(
+    root_open_tag_end: usize,
+    dims: &SvgRootDims<'_>,
+) -> Result<ParsedSafeSvg, &'static str> {
+    let width_px = dims
+        .width
+        .map(|(v, _)| parse_svg_length_px(v))
+        .transpose()?;
+    let height_px = dims
+        .height
+        .map(|(v, _)| parse_svg_length_px(v))
+        .transpose()?;
+    let view_box = dims
+        .viewbox
+        .map(|(v, _)| parse_svg_viewbox(v))
+        .transpose()?;
     // Require `viewBox` OR both explicit `width` and `height` so `usvg` never falls
     // back to `calculate_svg_bbox` over unbounded path geometry.
-    let (resolved_w, resolved_h) = match (width, height, viewbox) {
+    let (resolved_w, resolved_h) = match (width_px, height_px, view_box) {
         (Some(w), Some(h), _) => (w, h),
-        (Some(w), None, Some((vb_w, vb_h))) => (w, w * (vb_h / vb_w)),
-        (None, Some(h), Some((vb_w, vb_h))) => (h * (vb_w / vb_h), h),
-        (None, None, Some((vb_w, vb_h))) => (vb_w, vb_h),
+        (Some(w), None, Some((_, _, vb_w, vb_h))) => (w, w * (vb_h / vb_w)),
+        (None, Some(h), Some((_, _, vb_w, vb_h))) => (h * (vb_w / vb_h), h),
+        (None, None, Some((_, _, vb_w, vb_h))) => (vb_w, vb_h),
         _ => return Err("root <svg> must declare viewBox or both width and height"),
     };
     if !resolved_w.is_finite()
@@ -274,7 +307,16 @@ fn validate_svg_element_dimensions(
             "resolved SVG dimensions (1..=1024 px) or aspect ratio (<= 64:1) out of bounds",
         );
     }
-    Ok(())
+    Ok(ParsedSafeSvg {
+        root_open_tag_end,
+        width_px,
+        height_px,
+        view_box,
+        intrinsic_size: (resolved_w, resolved_h),
+        width_attr_span: dims.width.map(|(_, span)| span),
+        height_attr_span: dims.height.map(|(_, span)| span),
+        view_box_attr_span: dims.viewbox.map(|(_, span)| span),
+    })
 }
 
 fn has_forbidden_svg_token(bytes: &[u8]) -> bool {
@@ -301,17 +343,18 @@ fn has_forbidden_svg_token(bytes: &[u8]) -> bool {
     false
 }
 
-/// Validates that an SVG document (UTF-8 bytes) uses strictly the safe static vector subset
-/// (no scripts, external references, embedded styles, entities, event handlers, or nested `<svg>`)
-/// and caps trimmed size to `16 KiB`, tag count to `128`, and intrinsic `<svg>` pixel dimensions
-/// to `1..=1024` pixels (aspect ratio `<= 64:1`).
-pub fn validate_safe_svg(bytes: &[u8]) -> Result<(), &'static str> {
+/// Validates and parses an SVG document (UTF-8 bytes) against the canonical safe static vector
+/// subset (no scripts, external references, embedded styles, entities, event handlers, or nested
+/// `<svg>`) with bounded trimmed size (`<= 16 KiB`), tag count (`<= 128`), and intrinsic pixel
+/// dimensions (`1..=1024`, aspect ratio `<= 64:1`).
+pub fn parse_safe_svg(bytes: &[u8]) -> Result<ParsedSafeSvg, &'static str> {
     let svg = std::str::from_utf8(bytes).map_err(|_| "SVG is not valid UTF-8")?;
-    validate_safe_svg_str(svg)
+    parse_safe_svg_str(svg)
 }
 
-/// String-slice counterpart of [`validate_safe_svg`].
-pub fn validate_safe_svg_str(svg: &str) -> Result<(), &'static str> {
+/// String-slice counterpart of [`parse_safe_svg`], returning root `<svg>` dimensions and byte
+/// spans relative to `svg.trim()`.
+pub fn parse_safe_svg_str(svg: &str) -> Result<ParsedSafeSvg, &'static str> {
     let trimmed = svg.trim();
     if trimmed.is_empty() {
         return Err("SVG document is empty");
@@ -342,29 +385,36 @@ pub fn validate_safe_svg_str(svg: &str) -> Result<(), &'static str> {
     let mut i = 0usize;
     let mut tag_count = 0usize;
     let mut svg_depth = 0usize;
+    let mut parsed_root: Option<ParsedSafeSvg> = None;
     let mut seen_attrs = Vec::with_capacity(8);
     while i < bytes.len() {
         if bytes[i] == b'<' {
             let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'>') else {
                 return Err("unterminated SVG tag");
             };
-            let inner = trimmed[i + 1..i + 1 + rel_end].trim();
+            let gt_idx = i + 1 + rel_end;
+            let raw_inner = &trimmed[i + 1..gt_idx];
+            let inner_lead = raw_inner.len() - raw_inner.trim_start().len();
+            let inner = raw_inner.trim();
             if inner.is_empty() || inner.contains('<') {
                 return Err("malformed SVG tag");
             }
+            let inner_abs_start = i + 1 + inner_lead;
             let is_closing = inner.starts_with('/');
             let is_self_closing = !is_closing && inner.ends_with('/');
             if is_closing && inner.ends_with('/') {
                 return Err("malformed closing SVG tag");
             }
-            let body = if is_closing {
-                &inner[1..]
+            let (raw_body, raw_body_start) = if is_closing {
+                (&inner[1..], inner_abs_start + 1)
             } else if is_self_closing {
-                &inner[..inner.len() - 1]
+                (&inner[..inner.len() - 1], inner_abs_start)
             } else {
-                inner
-            }
-            .trim();
+                (inner, inner_abs_start)
+            };
+            let body_lead = raw_body.len() - raw_body.trim_start().len();
+            let body = raw_body.trim();
+            let body_abs_start = raw_body_start + body_lead;
             let tag_end = body
                 .bytes()
                 .position(|b| b.is_ascii_whitespace())
@@ -398,18 +448,23 @@ pub fn validate_safe_svg_str(svg: &str) -> Result<(), &'static str> {
                 }
                 let is_root_svg = tag_name == "svg";
                 let dims = if tag_end < body.len() {
-                    validate_svg_tag_attrs(&body[tag_end..], is_root_svg, &mut seen_attrs)?
+                    validate_svg_tag_attrs(
+                        &body[tag_end..],
+                        body_abs_start + tag_end,
+                        is_root_svg,
+                        &mut seen_attrs,
+                    )?
                 } else {
                     SvgRootDims::default()
                 };
                 if is_root_svg {
-                    validate_svg_element_dimensions(dims.width, dims.height, dims.viewbox)?;
+                    parsed_root = Some(resolve_svg_root_metadata(gt_idx, &dims)?);
                     if !is_self_closing {
                         svg_depth += 1;
                     }
                 }
             }
-            i = i + 1 + rel_end + 1;
+            i = gt_idx + 1;
         } else {
             i += 1;
         }
@@ -417,12 +472,28 @@ pub fn validate_safe_svg_str(svg: &str) -> Result<(), &'static str> {
     if tag_count < 2 || svg_depth != 0 {
         return Err("SVG must contain balanced root <svg> tags");
     }
-    Ok(())
+    parsed_root.ok_or("SVG must contain balanced root <svg> tags")
+}
+
+/// Validates that an SVG document (UTF-8 bytes) uses strictly the safe static vector subset
+/// (no scripts, external references, embedded styles, entities, event handlers, or nested `<svg>`)
+/// and caps trimmed size to `16 KiB`, tag count to `128`, and intrinsic `<svg>` pixel dimensions
+/// to `1..=1024` pixels (aspect ratio `<= 64:1`).
+pub fn validate_safe_svg(bytes: &[u8]) -> Result<(), &'static str> {
+    parse_safe_svg(bytes).map(|_| ())
+}
+
+/// String-slice counterpart of [`validate_safe_svg`].
+pub fn validate_safe_svg_str(svg: &str) -> Result<(), &'static str> {
+    parse_safe_svg_str(svg).map(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_SVG_BYTES, validate_safe_svg, validate_safe_svg_str};
+    use super::{
+        MAX_SVG_BYTES, ParsedSafeSvg, parse_safe_svg, parse_safe_svg_str, validate_safe_svg,
+        validate_safe_svg_str,
+    };
 
     #[test]
     fn accepts_valid_static_svg_and_exact_trimmed_byte_limit() {
@@ -498,5 +569,76 @@ mod tests {
 
         // Non-UTF-8 rejected
         assert!(validate_safe_svg(&[0xff, 0xfe]).is_err());
+    }
+
+    #[test]
+    fn parse_safe_svg_computes_exact_viewbox_scaling_units_and_root_spans() {
+        // Width-only + viewBox scales height proportionally by viewBox aspect ratio.
+        let width_vb = r#"  <svg xmlns="http://www.w3.org/2000/svg" width="200" viewBox="0 0 100 50"><path d="M0 0"/></svg>  "#;
+        let trimmed = width_vb.trim();
+        let parsed: ParsedSafeSvg = parse_safe_svg_str(width_vb).expect("valid width+viewBox");
+        assert_eq!(parsed.width_px, Some(200.0));
+        assert_eq!(parsed.height_px, None);
+        assert_eq!(parsed.view_box, Some((0.0, 0.0, 100.0, 50.0)));
+        assert_eq!(parsed.intrinsic_size, (200.0, 100.0));
+        assert_eq!(trimmed.as_bytes()[parsed.root_open_tag_end], b'>');
+        let w_span = parsed.width_attr_span.expect("width span");
+        assert_eq!(&trimmed[w_span.0..w_span.1], r#"width="200""#);
+        assert_eq!(parsed.height_attr_span, None);
+        let vb_span = parsed.view_box_attr_span.expect("viewBox span");
+        assert_eq!(&trimmed[vb_span.0..vb_span.1], r#"viewBox="0 0 100 50""#);
+
+        // Height-only + viewBox scales width proportionally by viewBox aspect ratio.
+        let height_vb = r#"<svg height="100" viewBox="-10 -5 200 50"><rect/></svg>"#;
+        let parsed = parse_safe_svg(height_vb.as_bytes()).expect("valid height+viewBox");
+        assert_eq!(parsed.width_px, None);
+        assert_eq!(parsed.height_px, Some(100.0));
+        assert_eq!(parsed.view_box, Some((-10.0, -5.0, 200.0, 50.0)));
+        assert_eq!(parsed.intrinsic_size, (400.0, 100.0));
+        assert_eq!(parsed.width_attr_span, None);
+        let h_span = parsed.height_attr_span.expect("height span");
+        assert_eq!(&height_vb[h_span.0..h_span.1], r#"height="100""#);
+
+        // Absolute CSS units (in, pt, pc, cm, mm, q) convert accurately within 1..=1024 px.
+        let inches = r#"<svg width="2in" height="72pt"><rect width="192" height="96"/></svg>"#;
+        let parsed = parse_safe_svg_str(inches).expect("valid in/pt units");
+        assert!((parsed.intrinsic_size.0 - 192.0).abs() < 1e-6);
+        assert!((parsed.intrinsic_size.1 - 96.0).abs() < 1e-6);
+        assert_eq!(parsed.view_box, None);
+        assert_eq!(parsed.view_box_attr_span, None);
+        let w_span = parsed.width_attr_span.unwrap();
+        let h_span = parsed.height_attr_span.unwrap();
+        assert_eq!(&inches[w_span.0..w_span.1], r#"width="2in""#);
+        assert_eq!(&inches[h_span.0..h_span.1], r#"height="72pt""#);
+
+        // 10in = 960px (<= 1024) accepted; 11in = 1056px (> 1024) rejected.
+        assert!(
+            parse_safe_svg_str(r#"<svg width="10in" height="10in"><path d="M0 0"/></svg>"#).is_ok()
+        );
+        assert!(
+            parse_safe_svg_str(r#"<svg width="11in" height="10in"><path d="M0 0"/></svg>"#)
+                .is_err()
+        );
+
+        // Splicing out width/height spans and appending normalized attrs yields valid SVG.
+        let src = r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100"/></svg>"#;
+        let p = parse_safe_svg_str(src).unwrap();
+        let mut spans = [p.width_attr_span, p.height_attr_span]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        spans.sort_unstable_by_key(|&(s, _)| s);
+        let mut rewritten = String::new();
+        let mut cursor = 0;
+        for (s, e) in spans {
+            rewritten.push_str(&src[cursor..s]);
+            cursor = e;
+        }
+        rewritten.push_str(&src[cursor..p.root_open_tag_end]);
+        rewritten.push_str(r#" width="640" height="320" viewBox="0 0 200 100""#);
+        rewritten.push_str(&src[p.root_open_tag_end..]);
+        let reparsed = parse_safe_svg_str(&rewritten).expect("rewritten svg remains valid");
+        assert_eq!(reparsed.intrinsic_size, (640.0, 320.0));
+        assert_eq!(reparsed.view_box, Some((0.0, 0.0, 200.0, 100.0)));
     }
 }

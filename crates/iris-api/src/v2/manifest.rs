@@ -400,6 +400,27 @@ fn is_whatwg_numeric_label(label: &str) -> bool {
     false
 }
 
+pub(super) fn is_valid_dns_domain(domain: &str) -> bool {
+    if domain.is_empty() || domain.len() > 253 {
+        return false;
+    }
+    let mut last_label = "";
+    for label in domain.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        {
+            return false;
+        }
+        last_label = label;
+    }
+    !is_whatwg_numeric_label(last_label)
+}
+
 fn validate_network_host(raw: &str) -> Result<HostKind, &'static str> {
     let trimmed = raw.trim_end_matches('.');
     if trimmed.is_empty() || trimmed.len() > 253 {
@@ -414,21 +435,7 @@ fn validate_network_host(raw: &str) -> Result<HostKind, &'static str> {
         }
         return Err("invalid network IPv6 host");
     }
-    let mut last_label = "";
-    for label in trimmed.split('.') {
-        if label.is_empty()
-            || label.len() > 63
-            || label.starts_with('-')
-            || label.ends_with('-')
-            || !label
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-        {
-            return Err("invalid network host");
-        }
-        last_label = label;
-    }
-    if is_whatwg_numeric_label(last_label) {
+    if !is_valid_dns_domain(trimmed) {
         return Err("invalid network host");
     }
     Ok(HostKind::Domain)

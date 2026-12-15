@@ -6,6 +6,7 @@ use iris_plugin_sdk::{
     api::{
         Color, FieldCondition, PluginModal, is_valid_id,
         v2::{HostCommand, source::SourceDescriptor},
+        validate_single_line,
     },
     source::SourceSummariesBuilder,
     ui::{self, ModalBuilder},
@@ -27,10 +28,14 @@ pub(super) fn toast(msg: impl Into<String>) -> Vec<HostCommand> {
     vec![ui::toast(msg)]
 }
 
-fn clean_descriptor_text(raw: &str, max_bytes: usize) -> String {
+pub(super) fn is_bidi_control(ch: char) -> bool {
+    matches!(ch, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+pub(super) fn clean_descriptor_text(raw: &str, max_bytes: usize) -> String {
     let mut out = String::with_capacity(raw.len().min(max_bytes));
     for ch in raw.chars() {
-        if ch.is_control() {
+        if ch.is_control() || is_bidi_control(ch) {
             continue;
         }
         if out.len() + ch.len_utf8() > max_bytes {
@@ -41,7 +46,7 @@ fn clean_descriptor_text(raw: &str, max_bytes: usize) -> String {
     out
 }
 
-fn display_name(c: &WebDavConnection) -> String {
+pub(super) fn display_name(c: &WebDavConnection) -> String {
     let name = clean_descriptor_text(&c.name, 256);
     if name.trim().is_empty() {
         c.id.clone()
@@ -141,24 +146,34 @@ pub(super) fn build_modal_with_probe(
     probe_items: Option<usize>,
 ) -> PluginModal {
     let (modal_id, title) = match existing {
-        Some(c) => (EDIT_MODAL_ID, format!("编辑 WebDAV · {}", c.name)),
+        Some(c) => (
+            EDIT_MODAL_ID,
+            clean_descriptor_text(&format!("编辑 WebDAV · {}", display_name(c)), 256),
+        ),
         None => (ADD_MODAL_ID, "添加 WebDAV".into()),
     };
     let (auth_key, username) = match existing.map(|c| &c.auth) {
-        Some(WebDavAuth::Basic { username }) => ("basic", username.as_str()),
-        Some(WebDavAuth::Bearer) => ("token", ""),
-        Some(WebDavAuth::None) => ("anonymous", ""),
-        None => ("basic", ""),
+        Some(WebDavAuth::Basic { username }) => ("basic", clean_descriptor_text(username, 256)),
+        Some(WebDavAuth::Bearer) => ("token", String::new()),
+        Some(WebDavAuth::None) => ("anonymous", String::new()),
+        None => ("basic", String::new()),
     };
+    let name_val = existing
+        .map(|c| clean_descriptor_text(&c.name, 256))
+        .unwrap_or_default();
+    let endpoint_val = existing
+        .map(|c| clean_descriptor_text(&c.endpoint, 4096))
+        .unwrap_or_default();
     let base_val = existing
         .map(|c| {
-            if c.base_path.is_empty() {
-                "/"
+            let cleaned = clean_descriptor_text(&c.base_path, 4096);
+            if cleaned.is_empty() {
+                "/".into()
             } else {
-                c.base_path.as_str()
+                cleaned
             }
         })
-        .unwrap_or("/");
+        .unwrap_or_else(|| "/".into());
     let sec_hint = if has_secret {
         "已保存，留空就沿用。改了地址、登录方式或用户名，要重新填一次。"
     } else {
@@ -166,16 +181,11 @@ pub(super) fn build_modal_with_probe(
     };
     let mut builder = ModalBuilder::new(modal_id, title)
         .subtitle("NAS、Nextcloud、AList、dufs 这类 WebDAV 存储都可以。")
-        .input(
-            "name",
-            "名称",
-            existing.map_or("", |c| &c.name),
-            "例如：家里的 NAS",
-        )
+        .input("name", "名称", name_val, "例如：家里的 NAS")
         .input(
             "endpoint",
             "地址",
-            existing.map_or("", |c| &c.endpoint),
+            endpoint_val,
             "https://nas.local:5006/dav",
         )
         .label("不要把账号密码写进地址里", true, false)
@@ -279,14 +289,13 @@ pub(super) fn validate_modal_submit(
         _ => return Err("请选择有效的登录方式。".into()),
     };
     let invalid_basic_user = matches!(auth, WebDavAuth::Basic { .. })
-        && (username.len() > 256 || username.contains([':', '\r', '\n', '\0']));
+        && (validate_single_line(username, 256).is_err() || username.contains(':'));
     let invalid_secret =
         auth != WebDavAuth::None && (secret.len() > 2048 || secret.contains(['\r', '\n', '\0']));
     if name.is_empty()
-        || name.len() > 256
-        || name.chars().any(char::is_control)
-        || endpoint.len() > 4096
-        || field("base_path").len() > 4096
+        || validate_single_line(name, 256).is_err()
+        || validate_single_line(endpoint, 4096).is_err()
+        || validate_single_line(field("base_path"), 4096).is_err()
         || invalid_basic_user
         || invalid_secret
     {
