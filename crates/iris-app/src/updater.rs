@@ -655,8 +655,6 @@ mod tests {
         std::fs::create_dir(&staging_dir).unwrap();
         let mut staged = StagedUpdate {
             version: "0.0.5".into(),
-            tag: "v0.0.5".into(),
-            html_url: info.html_url.clone(),
             kind: TargetAssetKind::WindowsSetupExe,
             staging_dir: staging_dir.clone(),
             payload_path: staging_dir.join("installer.exe"),

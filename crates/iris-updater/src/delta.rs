@@ -819,6 +819,10 @@ pub(super) fn hex_encode(bytes: &[u8]) -> String {
 
 /// Validates a path inside a `StagedUpdate` delete list before passing it to the OS swap helper.
 pub(super) fn sanitize_delete_rel_path(raw: &str) -> Option<PathBuf> {
+    // The Windows swap helper consumes one UTF-8 relative path per line.
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
     let norm = normalize_manifest_rel_path(raw).ok()?;
     if is_reserved_uninstaller_path(&norm) {
         return None;

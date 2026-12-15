@@ -247,6 +247,7 @@ mod imp {
     pub(crate) struct OpenRequest {
         pub(crate) paths: Vec<PathBuf>,
         pub(crate) ack: oneshot::Sender<()>,
+        pub(crate) deadline: Instant,
     }
 
     struct PrimaryWindowsSlot {
@@ -625,7 +626,13 @@ mod imp {
         let mut io = PipeIo { pipe, deadline };
         let paths = read_batch(&mut io, |units| PathBuf::from(OsString::from_wide(units)))?;
         let (ack, mut acknowledged) = oneshot::channel();
-        let accepted = opened.try_send(OpenRequest { paths, ack }).is_ok()
+        let accepted = opened
+            .try_send(OpenRequest {
+                paths,
+                ack,
+                deadline,
+            })
+            .is_ok()
             && loop {
                 match acknowledged.try_recv() {
                     Ok(Some(())) => break true,

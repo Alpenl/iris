@@ -297,7 +297,14 @@ fn data_section(
     )
     .on_click(model_listener(model, |this, _, _, cx| {
         if this.confirm_destructive("clear-progress", cx) {
-            let n = this.app.clear_progress();
+            let n = match this.app.clear_progress() {
+                Ok(n) => n,
+                Err(err) => {
+                    log::warn!("clearing playback progress failed: {err}");
+                    this.show_toast(s_str::clear_progress_failed(this.ui_locale()), cx);
+                    return;
+                }
+            };
             if n > 0 {
                 let wid = this.window_id;
                 cx.defer(move |cx| {

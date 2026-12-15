@@ -646,6 +646,7 @@ l10n! {
         progress_history_title => ("播放进度历史", "Playback Progress History");
         progress_history_hint => ("清除所有本地与远程媒体的续播时间点，收藏列表不受影响", "Clear saved resume timestamps for local and remote media; favorites stay intact");
         clear_progress_btn => ("清除进度", "Clear Progress");
+        clear_progress_failed => ("无法清空播放进度，请检查记录文件后重试", "Could not clear progress. Check the records file and retry.");
     }
 }
 

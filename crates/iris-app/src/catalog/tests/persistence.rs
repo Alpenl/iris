@@ -36,30 +36,39 @@ fn bookmarks_persistence_and_background_webdav_migration_sync() {
     assert_eq!(bm1.name, "Movies");
     assert_eq!(bm1.uri, MediaUri::Local(movies_dir.clone()));
 
-    let bm2 = rig.catalog.pin_bookmark(
-        "Live Stream".into(),
-        MediaUri::HttpUrl("https://live.example.com/ch1.m3u8".into()),
-        None,
-    );
+    let bm2 = rig
+        .catalog
+        .pin_bookmark(
+            "Live Stream".into(),
+            MediaUri::HttpUrl("https://live.example.com/ch1.m3u8".into()),
+            None,
+        )
+        .unwrap();
     assert_eq!(bm2.id, "bm-2");
 
-    let bm3 = rig.catalog.pin_bookmark(
-        "NAS Anime".into(),
-        MediaUri::Plugin {
-            plugin_id: "iris.webdav".into(),
-            source_id: "dav-slot".into(),
-            entry_id: "/Anime".into(),
-        },
-        Some("/Anime".into()),
-    );
+    let bm3 = rig
+        .catalog
+        .pin_bookmark(
+            "NAS Anime".into(),
+            MediaUri::Plugin {
+                plugin_id: "iris.webdav".into(),
+                source_id: "dav-slot".into(),
+                entry_id: "/Anime".into(),
+            },
+            Some("/Anime".into()),
+        )
+        .unwrap();
     assert_eq!(bm3.id, "bm-3");
 
-    assert!(rig.catalog.remove_bookmark("bm-2"));
-    let bm2_reused = rig.catalog.pin_bookmark(
-        "Backup Stream".into(),
-        MediaUri::HttpUrl("https://live.example.com/ch2.m3u8".into()),
-        None,
-    );
+    assert!(rig.catalog.remove_bookmark("bm-2").unwrap());
+    let bm2_reused = rig
+        .catalog
+        .pin_bookmark(
+            "Backup Stream".into(),
+            MediaUri::HttpUrl("https://live.example.com/ch2.m3u8".into()),
+            None,
+        )
+        .unwrap();
     assert_eq!(bm2_reused.id, "bm-2");
 
     let disk_locations = LocationStore::load_from(&rig.locations_file());
@@ -542,4 +551,22 @@ fn privacy_mode_suppresses_recent_and_progress_writes_without_wiping_existing_re
     assert!(!reloaded.recent().contains(&folder_uri));
     assert!((reloaded.resume_path(&existing) - 36.0).abs() < 0.01);
     assert_eq!(reloaded.resume_path(&secret_clip), 0.0);
+}
+
+#[test]
+fn pin_and_remove_report_write_failure_and_keep_the_last_committed_bookmarks() {
+    let mut rig = CatalogRig::new("catalog-bookmarks-save-failure");
+    let uri = MediaUri::Local(rig.dir.0.join("Movies"));
+    let bm = rig
+        .catalog
+        .pin_bookmark("Movies".into(), uri.clone(), None)
+        .unwrap();
+    std::fs::write(rig.locations_file(), "broken").unwrap();
+    assert!(rig.catalog.pin_bookmark("New".into(), uri, None).is_err());
+    assert!(rig.catalog.remove_bookmark(&bm.id).is_err());
+    assert_eq!(rig.catalog.locations.bookmarks, [bm]);
+    assert_eq!(
+        std::fs::read_to_string(rig.locations_file()).unwrap(),
+        "broken"
+    );
 }

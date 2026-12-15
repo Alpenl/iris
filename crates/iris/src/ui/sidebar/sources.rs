@@ -604,15 +604,7 @@ fn recent_row_actions(
                         {
                             return;
                         }
-                        this.app.reset_progress(&reset_uri);
-                        let wid = this.window_id;
-                        cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
-                        this.notify_ui(cx);
-                        this.show_toast(
-                            this.ui_locale()
-                                .pick("已重置该项播放进度", "Item progress reset"),
-                            cx,
-                        );
+                        this.reset_item_progress(&reset_uri, cx);
                     })),
             )
         })
@@ -962,14 +954,7 @@ fn bookmark_card(
     let bm_id = bm.id.clone();
     let on_remove = model_listener(model, move |this, _, _, cx| {
         if this.confirm_destructive(confirm_key.clone(), cx) {
-            let loc = this.ui_locale();
-            this.app.remove_bookmark(&bm_id);
-            let wid = this.window_id;
-            cx.defer(move |cx| {
-                super::super::window_manager::WindowManager::broadcast_store_sync(wid, cx);
-            });
-            this.notify_ui(cx);
-            this.show_toast(loc.pick("已移除书签", "Bookmark removed"), cx);
+            this.remove_bookmark(&bm_id, cx);
         }
     });
     let remove_el = if confirming {

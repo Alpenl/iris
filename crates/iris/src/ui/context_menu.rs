@@ -1563,7 +1563,6 @@ impl WindowShell {
                 folder_id,
             } => {
                 self.pin_bookmark(title, uri, folder_id, cx);
-                self.notify_ui(cx);
             }
             ContextAction::MediaToggleFavorite(uri) => {
                 self.app.toggle_favorite(&uri);
@@ -1576,10 +1575,7 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
             ContextAction::MediaResetProgress(uri) => {
-                self.app.reset_progress(&uri);
-                let wid = self.window_id;
-                cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
-                self.notify_ui(cx);
+                self.reset_item_progress(&uri, cx);
             }
             ContextAction::CopyText(copy_str) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(copy_str));

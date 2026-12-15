@@ -455,8 +455,8 @@ impl<S: SessionPort> AppModel<S> {
         Some((uri, now_fav))
     }
 
-    pub fn reset_progress(&mut self, uri: &MediaUri) {
-        self.catalog.reset_progress(uri);
+    pub fn reset_progress(&mut self, uri: &MediaUri) -> std::io::Result<bool> {
+        self.catalog.reset_progress(uri)
     }
 
     pub fn clear_recent(&mut self) -> std::io::Result<()> {
@@ -480,7 +480,7 @@ impl<S: SessionPort> AppModel<S> {
         pruned
     }
 
-    pub fn clear_progress(&mut self) -> usize {
+    pub fn clear_progress(&mut self) -> std::io::Result<usize> {
         self.catalog.clear_progress()
     }
 
@@ -488,11 +488,16 @@ impl<S: SessionPort> AppModel<S> {
         self.catalog.pin_current_location()
     }
 
-    pub fn pin_bookmark(&mut self, name: String, uri: MediaUri, folder_id: Option<String>) {
-        self.catalog.pin_bookmark(name, uri, folder_id);
+    pub fn pin_bookmark(
+        &mut self,
+        name: String,
+        uri: MediaUri,
+        folder_id: Option<String>,
+    ) -> std::result::Result<PinnedBookmark, &'static str> {
+        self.catalog.pin_bookmark(name, uri, folder_id)
     }
 
-    pub fn remove_bookmark(&mut self, id: &str) -> bool {
+    pub fn remove_bookmark(&mut self, id: &str) -> std::result::Result<bool, &'static str> {
         self.catalog.remove_bookmark(id)
     }
 

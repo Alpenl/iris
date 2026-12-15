@@ -28,6 +28,12 @@ impl OverlayFocus {
         self.origin.is_some()
     }
 
+    fn needs_capture(&self, blocking: bool, trusted: bool, overlay_focused: bool) -> bool {
+        // A trusted prompt can arrive over a settings or plugin field while
+        // the outer overlay already owns the original focus target.
+        blocking && (!self.active() || (trusted && !overlay_focused))
+    }
+
     fn capture(&mut self, inputs: &mut TextInputBuffers, search: bool, form: bool) {
         let target = if search && inputs.search_open {
             inputs.search_input.marked_range = None;
@@ -119,7 +125,12 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let blocking = self.has_blocking_overlay();
-        if blocking && !self.overlays.focus.active() {
+        let trusted = self.has_trusted_modal();
+        if self.overlays.focus.needs_capture(
+            blocking,
+            trusted,
+            self.text_inputs.overlay_focus.is_focused(window),
+        ) {
             self.begin_overlay_focus(window, cx);
         }
         let ti = &self.text_inputs;
@@ -141,7 +152,7 @@ impl WindowShell {
             || palette_closed
             || form_focused
             || (recorder_focused && !recording);
-        let covering_form = self.has_trusted_modal() || self.overlays.dialog.is_some() || recording;
+        let covering_form = trusted || self.overlays.dialog.is_some() || recording;
         let focused_field = if form_focused {
             ti.active_form_key.as_deref()
         } else {
@@ -421,12 +432,23 @@ mod tests {
             .insert(field.into(), TextInputState::with_text("query"));
         inputs.active_form_key = Some(field.into());
 
-        // 2. Trusted workbench modal opens over focused Settings Global Search:
-        //    capture saves `covered_field`, and while `has_trusted_modal` is true
-        //    (`covering_form == true`) `release` must NOT pop and refocus `form_focus`.
-        overlays.focus.capture(&mut inputs, false, true);
+        // 2. The workbench can reconcile focus before any plugin focus sync.
+        // Capture the search field once, before visibility checks clear its key.
         let has_trusted_modal = true;
         let blocking = overlays.has_menu_or_modal() || has_trusted_modal;
+        assert!(!overlays.focus.needs_capture(blocking, false, false));
+        assert!(
+            overlays
+                .focus
+                .needs_capture(blocking, has_trusted_modal, false)
+        );
+        overlays.focus.capture(&mut inputs, false, true);
+        assert!(inputs.active_form_key.is_none());
+        assert!(
+            !overlays
+                .focus
+                .needs_capture(blocking, has_trusted_modal, true)
+        );
         let covering_form = has_trusted_modal || overlays.dialog.is_some();
         assert_eq!(
             overlays.focus.release(blocking, covering_form, true, None),

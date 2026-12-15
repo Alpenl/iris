@@ -20,6 +20,8 @@ pub enum ShortcutRecordOutcome {
         canonical: String,
         target: ConflictTarget,
     },
+    /// The candidate could not be saved. Existing bindings are unchanged.
+    SaveFailed,
     /// Chord bound and persisted to `keymap.json`; caller should rebind GPUI keys.
     Bound {
         display: String,
@@ -95,16 +97,19 @@ impl WorkbenchController {
                 target: conflict,
             };
         }
-        self.keymap.set_binding(target_id, canonical);
+        if !self.keymap.set_binding(target_id, canonical) {
+            return ShortcutRecordOutcome::SaveFailed;
+        }
         ShortcutRecordOutcome::Bound {
             display,
             changes: Self::keymap_domain_changes(),
         }
     }
 
-    pub fn unbind_shortcut(&mut self, target_id: &str) -> WorkbenchDomainChanges {
-        self.keymap.unbind(target_id);
-        Self::keymap_domain_changes()
+    pub fn unbind_shortcut(&mut self, target_id: &str) -> Option<WorkbenchDomainChanges> {
+        self.keymap
+            .unbind(target_id)
+            .then(Self::keymap_domain_changes)
     }
 
     pub fn force_override_shortcut(
@@ -158,19 +163,20 @@ impl WorkbenchController {
         Ok((count, Self::keymap_domain_changes()))
     }
 
-    pub fn reset_shortcut_binding(&mut self, target_id: &str) -> WorkbenchDomainChanges {
-        self.keymap.reset_binding(target_id);
-        Self::keymap_domain_changes()
+    pub fn reset_shortcut_binding(&mut self, target_id: &str) -> Option<WorkbenchDomainChanges> {
+        self.keymap
+            .reset_binding(target_id)
+            .then(Self::keymap_domain_changes)
     }
 
-    pub fn reset_all_shortcuts(&mut self) -> WorkbenchDomainChanges {
-        self.keymap.reset_all();
-        Self::keymap_domain_changes()
+    pub fn reset_all_shortcuts(&mut self) -> Option<WorkbenchDomainChanges> {
+        self.keymap.reset_all().then(Self::keymap_domain_changes)
     }
 
-    pub fn set_keymap_scheme(&mut self, scheme: KeymapScheme) -> WorkbenchDomainChanges {
-        self.keymap.set_scheme(scheme);
-        Self::keymap_domain_changes()
+    pub fn set_keymap_scheme(&mut self, scheme: KeymapScheme) -> Option<WorkbenchDomainChanges> {
+        self.keymap
+            .set_scheme(scheme)
+            .then(Self::keymap_domain_changes)
     }
 
     const fn keymap_domain_changes() -> WorkbenchDomainChanges {

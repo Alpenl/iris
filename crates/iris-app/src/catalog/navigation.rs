@@ -386,7 +386,7 @@ impl CatalogController {
                 ps.folder_id.clone(),
             ),
         };
-        Ok(self.pin_bookmark(name, uri, folder_id))
+        self.pin_bookmark(name, uri, folder_id)
     }
 
     /// Adds or updates a pinned bookmark with a deterministic `bm-{n}` identifier and saves `locations.json`.
@@ -395,7 +395,7 @@ impl CatalogController {
         name: String,
         uri: MediaUri,
         folder_id: Option<String>,
-    ) -> PinnedBookmark {
+    ) -> Result<PinnedBookmark, &'static str> {
         let id = (1..)
             .map(|n| format!("bm-{n}"))
             .find(|id| !self.locations.bookmarks.iter().any(|bm| &bm.id == id))
@@ -406,12 +406,23 @@ impl CatalogController {
             uri,
             folder_id,
         };
-        self.locations.add_bookmark(bookmark.clone());
-        bookmark
+        self.locations
+            .add_bookmark(bookmark.clone())
+            .map_err(|_| self.bookmark_save_error())?;
+        Ok(bookmark)
     }
 
-    pub fn remove_bookmark(&mut self, id: &str) -> bool {
-        self.locations.remove_bookmark(id)
+    pub fn remove_bookmark(&mut self, id: &str) -> Result<bool, &'static str> {
+        self.locations
+            .remove_bookmark(id)
+            .map_err(|_| self.bookmark_save_error())
+    }
+
+    fn bookmark_save_error(&self) -> &'static str {
+        self.locale.pick(
+            "书签未保存，请检查 locations.json 后重试",
+            "Bookmarks were not saved. Check locations.json and retry.",
+        )
     }
 
     pub fn reload_locations(&mut self) {

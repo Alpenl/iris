@@ -364,11 +364,15 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 - **插件边界**：包、Guest 输出和网络输入均校验；凭据按安装身份分桶，网络和文件能力逐请求检查，取消中资源持续计账，插件日志经宿主限流与统一脱敏。
 - 任意 mpv 控制仅用于 debug／显式 `devtools` 构建，同用户访问，普通 release 不监听；不得把性能测试二进制当发行包。
 - 媒体和所在目录只读；设置（`settings.conf`）、快捷键（`keymap.json`）、常驻书签（`locations.json`）、持久化播放队列（`queue.json`）、媒体标注（`annotations.json`）、日志、收藏进度（`records.tsv`）、最近打开（`recent.tsv`）与外部插件（`plugins-v2/`）全部保存在系统应用数据目录，不往媒体目录写隐藏文件或缓存（缩略图底条仅驻留内存）。读盘或解析失败时锁定写回并保留磁盘原件。保存及恢复设置时，目标文件中的未知键随文件保留，不参与运行时配置。导入的备份若含无法识别的设置则拒绝恢复。
+- 单条重置与批量清除播放进度都在持有 `records.lock` 时重读并提交。失败不排队重放清除操作。后台进度写入按本批次逐项确认，冲突项采用磁盘基线，另一窗口清除的进度不能被旧样本恢复。解析失败时保留原件并阻断写入，重新读取成功后才恢复。
+- 快捷键和书签先提交文件，再更新窗口状态和广播结果。快捷键导入与还原按最终格式化后的 UTF-8 字节数执行与启动读取相同的 256 KiB 限制。
 - 便携配置备份与还原（`crates/iris-core/src/backup.rs`、`crates/iris-app/src/workbench/backup.rs`）以有界 JSON（`<= 2 MiB`、`deny_unknown_fields`）打包四段配置：`settings`（`settings.conf`）、`keymap`（`keymap.json`）、`presets`（`presets.json` 自定义工作区预设）与可选 `locations`（`locations.json`），**严格排除** `CredentialVault`、插件凭据/Cookie、`records.tsv`、`recent.tsv`、`annotations.json` 与 `queue.json`，并在导出时抹除本机 `screenshot_dir`。导入前对所有目标存储执行全量 Fail-Closed `write_blocked` 检查，任一受保护即中止且零改动。
-- Windows 用 `Local\Iris.Player.Batch.<用户 SID>` 互斥量识别当前登录会话的播放器。后启动的进程通过同用户双向管道 `\\.\pipe\iris-open-batch-v2-<会话号>-<用户 SID>` 发送绝对路径并授予前台窗口权限。消息使用有界 UTF-16LE 路径批次，两端核对会话号，主窗口接收后确认。连接、读写或确认超时后，后启动的进程以失败状态退出。`IRIS_SETTINGS` 实例独立运行。
+- Windows 用 `Local\Iris.Player.Batch.<用户 SID>` 互斥量识别当前登录会话的播放器。后启动的进程通过同用户双向管道 `\\.\pipe\iris-open-batch-v2-<会话号>-<用户 SID>` 发送绝对路径并授予前台窗口权限。消息使用有界 UTF-16LE 路径批次，两端核对会话号。主窗口在路由前丢弃超过管道截止时间或已取消的排队请求，路由成功后才确认。连接、读写或确认超时后，后启动的进程以失败状态退出。`IRIS_SETTINGS` 实例独立运行。
 - 命令行参数、Finder 的本地文件 URL、Windows 单实例 IPC 转发、文件选择器、打开 URL、最近记录与视口拖放均经 `iris-app::window_routing` 与 `WindowManager` 路由：当目标窗口处于受保护占用态（视频加载/播放/暂停/播完、音频播放中或媒体加载中）时，新打开的媒体/文件夹在层叠偏移（`+28px`）的新窗口中打开而绝不覆盖当前窗口；纯外挂字幕仍挂载至当前/目标窗口，`.irisplugin` 安装包在目标窗口触发权限审核。每个窗口内部沿用 `open_paths` 规则：单个媒体同目录浏览，多个媒体按序排队，目录展开一层，混选字幕等待本次媒体加载后依次挂载。应用退出时先收口后台窗口（仅刷盘 `Store` 进度，不覆盖 `settings.conf`），最后由 MRU 焦点窗口落盘权威窗口几何与音量/倍速。
 
 ### 应用更新与插件更新
+
+Windows 目录增量更新在缓存命中和交接时核对删除清单。替换助手等待旧进程退出后，按启动时传入的长度和 SHA-256 核验并使用同一份内存快照。无删除项时跳过清单文件。
 
 应用包和插件包各有一条独立的更新通道。两者的信任模型不同，**不合并**。`scripts/check-project.py` 禁止 `iris-plugin-host` 依赖 `iris-updater`；GitHub 插件安装（`github/`）暂留在宿主内。
 

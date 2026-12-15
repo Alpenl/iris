@@ -624,10 +624,12 @@ fn run(initial: Vec<PathBuf>, cli_safe_mode: bool, cli_locale: UiLocale) -> Exit
                 if !launch_mode.is_safe_mode() {
                     cx.spawn(async move |cx| {
                         while let Some(request) = instance_rx.next().await {
-                            let route = cx.update(|cx| {
-                                ui::WindowManager::route_external_open(request.paths, cx)
-                            });
-                            handle_forwarded_open_ack(request.ack, route).await;
+                            handle_forwarded_open(request.ack, request.deadline, || {
+                                cx.update(|cx| {
+                                    ui::WindowManager::route_external_open(request.paths, cx)
+                                })
+                            })
+                            .await;
                         }
                     })
                     .detach();
@@ -641,19 +643,18 @@ fn run(initial: Vec<PathBuf>, cli_safe_mode: bool, cli_locale: UiLocale) -> Exit
     ExitCode::SUCCESS
 }
 
-/// Awaits external-open routing before acknowledging the secondary instance so
-/// forwarded paths dropped during quit/shutdown never receive a false `ACCEPTED`.
+/// The primary may still be opening its first window when the pipe times
+/// out. Routing has immediate side effects, so defer even creating the task.
 #[cfg(any(target_os = "windows", test))]
-async fn handle_forwarded_open_ack(
+async fn handle_forwarded_open<F: std::future::Future<Output = bool>>(
     ack: futures::channel::oneshot::Sender<()>,
-    route: impl std::future::Future<Output = bool>,
+    deadline: std::time::Instant,
+    route: impl FnOnce() -> F,
 ) -> bool {
-    if route.await {
-        let _ = ack.send(());
-        true
-    } else {
-        false
+    if ack.is_canceled() || std::time::Instant::now() >= deadline {
+        return false;
     }
+    route().await && ack.send(()).is_ok()
 }
 
 /// Runs `f` with a minimal headless `gpui::App` on any test worker thread (no AppKit main-thread
@@ -1240,10 +1241,13 @@ mod tests {
 
         // 1. ACK must not be sent while routing is still pending, and sends once routing resolves true.
         let (ack_tx, mut ack_rx) = oneshot::channel();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         let (route_tx, route_rx) = oneshot::channel::<bool>();
-        let mut fut = Box::pin(super::handle_forwarded_open_ack(ack_tx, async move {
-            route_rx.await.unwrap_or(false)
-        }));
+        let mut fut = Box::pin(super::handle_forwarded_open(
+            ack_tx,
+            deadline,
+            || async move { route_rx.await.unwrap_or(false) },
+        ));
         assert_eq!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Pending);
         assert_eq!(ack_rx.try_recv(), Ok(None));
         route_tx.send(true).unwrap();
@@ -1252,8 +1256,40 @@ mod tests {
 
         // 2. When routing returns false (e.g. app shutting down), ACK is dropped (rejected).
         let (ack_tx, mut ack_rx) = oneshot::channel();
-        let mut fut = Box::pin(super::handle_forwarded_open_ack(ack_tx, async { false }));
+        let mut fut = Box::pin(super::handle_forwarded_open(ack_tx, deadline, || async {
+            false
+        }));
         assert_eq!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Ready(false));
         assert!(ack_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn stale_forwarded_opens_do_not_route_before_a_live_retry() {
+        use futures::channel::oneshot;
+        use std::time::{Duration, Instant};
+        let routes = std::cell::Cell::new(0);
+        let route = || {
+            routes.set(routes.get() + 1);
+            std::future::ready(true)
+        };
+        let now = Instant::now();
+        let future = now + Duration::from_secs(3);
+        let (tx, mut rx) = oneshot::channel();
+        assert!(!futures::executor::block_on(super::handle_forwarded_open(
+            tx, now, route
+        )));
+        assert!(rx.try_recv().is_err());
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        assert!(!futures::executor::block_on(super::handle_forwarded_open(
+            tx, future, route
+        )));
+        assert_eq!(routes.get(), 0);
+        let (tx, mut rx) = oneshot::channel();
+        assert!(futures::executor::block_on(super::handle_forwarded_open(
+            tx, future, route
+        )));
+        assert_eq!(routes.get(), 1);
+        assert_eq!(rx.try_recv(), Ok(Some(())));
     }
 }

@@ -654,9 +654,8 @@ impl WindowShell {
     pub(super) fn sync_plugin_modal_focus(&mut self, window: &mut Window, cx: &mut App) {
         if self.has_trusted_modal() {
             self.overlays.close_app_menu();
-            if !self.text_inputs.overlay_focus.is_focused(window) {
-                self.begin_overlay_focus(window, cx);
-            }
+            // Keep plugin focus pending. All trusted prompts take focus in
+            // reconcile_input_focus, including those opened by the workbench.
             return;
         }
         if !self.app.take_plugin_modal_focus_pending() {

@@ -366,9 +366,23 @@ try {
         throw ('Staged payload directory missing: ' + $env:IRIS_UPD_SRC)
       }
       if ($env:IRIS_UPD_MODE -eq 'dir_delta') {
-        if ($env:IRIS_UPD_DELETE_LIST -and (Test-Path -LiteralPath $env:IRIS_UPD_DELETE_LIST)) {
-          Get-Content -LiteralPath $env:IRIS_UPD_DELETE_LIST -Encoding UTF8 | ForEach-Object {
-            $rel = $_.Trim()
+        # The helper waits for Iris to exit. Verify and consume one bounded
+        # snapshot against the expected bytes passed by the launching process.
+        $expectedBytes = [int]$env:IRIS_UPD_DELETE_BYTES
+        if ($expectedBytes -gt 0) {
+          $listPath = [System.IO.Path]::Combine($env:IRIS_UPD_STAGE, 'delete-list.txt')
+          $stream = [System.IO.File]::OpenRead($listPath)
+          try {
+            if ($stream.Length -ne $expectedBytes) { throw 'Delta delete list size changed' }
+            $bytes = [System.IO.BinaryReader]::new($stream).ReadBytes($expectedBytes)
+          } finally { $stream.Dispose() }
+          $sha = [System.Security.Cryptography.SHA256]::Create()
+          try {
+            $actual = [System.BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
+          } finally { $sha.Dispose() }
+          if ($actual -ne $env:IRIS_UPD_DELETE_SHA256) { throw 'Delta delete list changed' }
+          [System.Text.Encoding]::UTF8.GetString($bytes).Split([char]10) | ForEach-Object {
+            $rel = $_
             if (-not $rel) { return }
             $norm = $rel.Replace('/', [System.IO.Path]::DirectorySeparatorChar)
             $lc = $norm.ToLowerInvariant()
@@ -815,8 +829,6 @@ pub(super) fn download_and_stage_update(
     {
         return Ok(StagedUpdate {
             version: info.version.clone(),
-            tag: info.tag.clone(),
-            html_url: info.html_url.clone(),
             kind: asset.kind,
             staging_dir: stage_dir,
             payload_path: existing_payload,
@@ -888,8 +900,6 @@ pub(super) fn download_and_stage_update(
     let payload_path = stage_dir.join(&payload_rel);
     Ok(StagedUpdate {
         version: info.version.clone(),
-        tag: info.tag.clone(),
-        html_url: info.html_url.clone(),
         kind: asset.kind,
         staging_dir: stage_dir,
         payload_path,
@@ -956,13 +966,8 @@ pub(super) fn download_and_stage_delta_update(
         staged_kind,
         true,
     ) {
-        if staged_kind == TargetAssetKind::WindowsDirDelta && !marker.deleted_rel_paths.is_empty() {
-            write_delta_delete_list(&stage_dir, &marker.deleted_rel_paths)?;
-        }
         return Ok(StagedUpdate {
             version: info.version.clone(),
-            tag: info.tag.clone(),
-            html_url: info.html_url.clone(),
             kind: staged_kind,
             staging_dir: stage_dir,
             payload_path: existing_payload,
@@ -1047,8 +1052,6 @@ pub(super) fn download_and_stage_delta_update(
 
     Ok(StagedUpdate {
         version: info.version.clone(),
-        tag: info.tag.clone(),
-        html_url: info.html_url.clone(),
         kind: staged_kind,
         staging_dir: stage_dir,
         payload_path,
@@ -1058,26 +1061,31 @@ pub(super) fn download_and_stage_delta_update(
     })
 }
 
-fn write_delta_delete_list(stage_dir: &Path, deleted_rel_paths: &[String]) -> Result<()> {
-    let mut sanitized = Vec::with_capacity(deleted_rel_paths.len());
-    for rel in deleted_rel_paths {
-        if sanitize_delete_rel_path(rel).is_none() {
-            return Err(StageError::InvalidArchive(format!(
-                "invalid delete path in staged delta: {rel}"
-            ))
-            .into());
+fn delta_delete_list(paths: &[String]) -> Result<String> {
+    let mut list = String::new();
+    for path in paths {
+        if sanitize_delete_rel_path(path).is_none() {
+            return Err(
+                StageError::InvalidArchive("invalid delete path in staged delta".into()).into(),
+            );
         }
-        sanitized.push(rel.as_str());
+        list.push_str(path);
+        list.push('\n');
     }
-    if !sanitized.is_empty() {
-        let delete_list_path = stage_dir.join("delete-list.txt");
-        iris_base::fs_util::atomic_write(
-            &delete_list_path,
-            format!("{}\n", sanitized.join("\n")).into_bytes(),
-        )
-        .context("failed to write delta delete list")?;
+    Ok(list)
+}
+
+fn write_delta_delete_list(stage_dir: &Path, paths: &[String]) -> Result<()> {
+    let list = delta_delete_list(paths)?;
+    if !list.is_empty() {
+        iris_base::fs_util::atomic_write(&stage_dir.join("delete-list.txt"), list)
+            .context("failed to write delta delete list")?;
     }
     Ok(())
+}
+
+fn delete_list_sha256(list: &str) -> String {
+    hex_encode(ring::digest::digest(&SHA256, list.as_bytes()).as_ref())
 }
 
 fn stream_download_verified(
@@ -1516,30 +1524,20 @@ fn verify_cached_windows_payload(
     }
 }
 
-fn verify_delta_delete_list_file(stage_dir: &Path, deleted_rel_paths: &[String]) -> Result<()> {
-    if !deleted_rel_paths
-        .iter()
-        .all(|p| sanitize_delete_rel_path(p).is_some())
-    {
-        return Err(StageError::InvalidArchive(
-            "invalid delete path in staged delta update".into(),
-        )
-        .into());
+fn verify_delta_delete_list_file(stage_dir: &Path, paths: &[String]) -> Result<()> {
+    let expected = delta_delete_list(paths)?;
+    if expected.is_empty() {
+        return Ok(());
     }
-    if !deleted_rel_paths.is_empty() {
-        let rel = Path::new("delete-list.txt");
-        ensure_no_symlink_ancestors(stage_dir, rel)?;
-        let meta = fs::symlink_metadata(stage_dir.join(rel)).map_err(|_| {
-            StageError::InvalidArchive("missing delete-list.txt for staged Windows delta".into())
-        })?;
-        if !meta.file_type().is_file() {
-            return Err(StageError::InvalidArchive(
-                "delete-list.txt for staged Windows delta is not a regular file".into(),
-            )
-            .into());
-        }
+    let rel = Path::new("delete-list.txt");
+    ensure_no_symlink_ancestors(stage_dir, rel)?;
+    let path = stage_dir.join(rel);
+    let meta =
+        fs::symlink_metadata(&path).context("missing delete-list.txt for staged Windows delta")?;
+    if !meta.is_file() || meta.len() != expected.len() as u64 {
+        return Err(StageError::InvalidArchive("invalid Windows delta delete list".into()).into());
     }
-    Ok(())
+    verify_file_sha256_bounded(&path, &delete_list_sha256(&expected), meta.len())
 }
 
 impl StagedUpdate {
@@ -1898,7 +1896,7 @@ pub(super) fn spawn_windows_swap_helper_with_pid(
     // output when started without a console host under DETACHED_PROCESS.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    let mut cmd = windows_swap_command(mode, app_dir, exe_path, staged, wait_pid, wait_ticks);
+    let mut cmd = windows_swap_command(mode, app_dir, exe_path, staged, wait_pid, wait_ticks)?;
     let log_path = set_swap_stdio(&mut cmd, &staged.staging_dir);
     cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .spawn()
@@ -1906,7 +1904,7 @@ pub(super) fn spawn_windows_swap_helper_with_pid(
     Ok(log_path)
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn powershell_exe() -> PathBuf {
     std::env::var_os("SystemRoot")
         .map(|root| {
@@ -1920,7 +1918,7 @@ fn powershell_exe() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("powershell.exe"))
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 pub(super) fn windows_swap_command(
     mode: &str,
     app_dir: &Path,
@@ -1928,7 +1926,8 @@ pub(super) fn windows_swap_command(
     staged: &StagedUpdate,
     wait_pid: u32,
     wait_ticks: u32,
-) -> Command {
+) -> Result<Command> {
+    let list = delta_delete_list(&staged.deleted_rel_paths)?;
     let mut cmd = Command::new(powershell_exe());
     cmd.args([
         "-NoLogo",
@@ -1949,11 +1948,9 @@ pub(super) fn windows_swap_command(
     .env("IRIS_UPD_EXE", exe_path)
     .env("IRIS_UPD_STAGE", &staged.staging_dir)
     .env("IRIS_UPD_VERSION", &staged.version)
-    .env(
-        "IRIS_UPD_DELETE_LIST",
-        staged.staging_dir.join("delete-list.txt"),
-    );
-    cmd
+    .env("IRIS_UPD_DELETE_BYTES", list.len().to_string())
+    .env("IRIS_UPD_DELETE_SHA256", delete_list_sha256(&list));
+    Ok(cmd)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -2193,8 +2190,6 @@ mod tests {
         );
         let staged_setup = super::StagedUpdate {
             version: "1.0.0".into(),
-            tag: "v1.0.0".into(),
-            html_url: String::new(),
             kind: super::TargetAssetKind::WindowsSetupExe,
             staging_dir: dir.clone(),
             payload_path: setup_path.clone(),
@@ -2254,8 +2249,6 @@ mod tests {
         );
         let staged_portable = super::StagedUpdate {
             version: "1.0.0".into(),
-            tag: "v1.0.0".into(),
-            html_url: String::new(),
             kind: super::TargetAssetKind::WindowsPortableZip,
             staging_dir: dir.clone(),
             payload_path: portable_dir.clone(),

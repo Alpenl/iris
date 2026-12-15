@@ -677,3 +677,30 @@ fn recovery_protects_an_oversized_replacement_without_loading_it() {
     assert_eq!(fs::read(journal(&dir)).unwrap(), record);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn expanded_keymap_cannot_commit_any_section_of_a_restore() {
+    let dir = unique_dir("expanded-keymap");
+    seed(&dir);
+    let before = snapshot(&dir);
+    let (mut wb, mut loc) = profile(&dir);
+    let bindings = (0..16_000)
+        .map(|n| (format!("act{n}"), "a"))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let compact = serde_json::json!({"scheme": "iris_default", "overrides": bindings}).to_string();
+    assert!(compact.len() < 256 * 1024);
+    let mut bundle: serde_json::Value = serde_json::from_slice(BUNDLE).unwrap();
+    bundle["sections"]["keymap_json"] = compact.into();
+    let bytes = serde_json::to_vec(&bundle).unwrap();
+    assert!(
+        wb.import_profile_bundle_bytes(&bytes, BackupSelection::all(), &mut loc)
+            .is_err()
+    );
+    assert_eq!(snapshot(&dir), before);
+    assert!(wb.write_blocked_configs().is_empty());
+    assert!(wb.keymap().overrides.is_empty());
+    assert!(wb.settings().privacy_mode);
+    assert_eq!(loc.bookmarks[0].id, "old");
+    assert!(!journal(&dir).exists());
+    fs::remove_dir_all(dir).unwrap();
+}

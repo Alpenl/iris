@@ -814,8 +814,6 @@ impl WindowsSwapFixture {
         }
         let staged = super::StagedUpdate {
             version: "1.0.0".into(),
-            tag: "v1.0.0".into(),
-            html_url: String::new(),
             kind: if inno {
                 TargetAssetKind::WindowsSetupExe
             } else {
@@ -839,6 +837,7 @@ impl WindowsSwapFixture {
 
     fn run(&self, mode: &str, pid: u32) -> std::process::Output {
         super::apply::windows_swap_command(mode, &self.app, &self.relaunch, &self.staged, pid, 3)
+            .unwrap()
             .output()
             .unwrap()
     }
@@ -1051,7 +1050,7 @@ fn windows_dir_delta_swaps_subdirs_atomically_and_rolls_back_on_locked_file() {
     use std::os::windows::fs::OpenOptionsExt;
 
     // 1. Happy path: dir_delta with a nested subdirectory and delete-list entry inside it.
-    let fixture = WindowsSwapFixture::new(false);
+    let mut fixture = WindowsSwapFixture::new(false);
     std::fs::create_dir_all(fixture.app.join("compliance/rust-licenses/old-crate")).unwrap();
     std::fs::create_dir_all(fixture.app.join("compliance/rust-licenses/keep-crate")).unwrap();
     std::fs::write(fixture.app.join("iris.exe"), "old-exe").unwrap();
@@ -1102,9 +1101,10 @@ fn windows_dir_delta_swaps_subdirs_atomically_and_rolls_back_on_locked_file() {
         "new-license",
     )
     .unwrap();
+    fixture.staged.deleted_rel_paths = vec!["compliance/rust-licenses/old-crate/LICENSE".into()];
     std::fs::write(
         fixture.staged.staging_dir.join("delete-list.txt"),
-        "compliance/rust-licenses/old-crate/LICENSE\nunins000.exe\n",
+        "compliance/rust-licenses/old-crate/LICENSE\n",
     )
     .unwrap();
 
@@ -1152,9 +1152,35 @@ fn windows_dir_delta_swaps_subdirs_atomically_and_rolls_back_on_locked_file() {
     assert!(!fixture.staged.staging_dir.exists());
     fixture.assert_restarted(true);
 
+    // A leftover list must be ignored if this update has no deletions.
+    let empty = WindowsSwapFixture::new(false);
+    std::fs::write(
+        empty.staged.staging_dir.join("delete-list.txt"),
+        "keep.dll\n",
+    )
+    .unwrap();
+    std::fs::write(empty.app.join("keep.dll"), "keep").unwrap();
+    std::fs::write(empty.staged.payload_path.join("iris.exe"), "new").unwrap();
+    assert!(empty.run("dir_delta", 999_999_999).status.success());
+    assert!(empty.app.join("keep.dll").is_file());
+
+    // A different list after handoff must abort before any file is swapped.
+    let mut changed = WindowsSwapFixture::new(false);
+    changed.staged.deleted_rel_paths = vec!["old.dll".into()];
+    std::fs::write(changed.app.join("new.dll"), "keep").unwrap();
+    std::fs::write(
+        changed.staged.staging_dir.join("delete-list.txt"),
+        "new.dll\n",
+    )
+    .unwrap();
+    std::fs::write(changed.staged.payload_path.join("iris.exe"), "new").unwrap();
+    assert!(!changed.run("dir_delta", 999_999_999).status.success());
+    assert!(changed.app.join("new.dll").is_file());
+    assert!(!changed.app.join("iris.exe").exists());
+
     // 2. Rollback path: lock target iris.exe exclusively so Apply-TreeFast moves `compliance/`
     // atomically first and then fails on `iris.exe`; both `dst` and staged `src` must roll back.
-    let rb = WindowsSwapFixture::new(false);
+    let mut rb = WindowsSwapFixture::new(false);
     std::fs::create_dir_all(rb.app.join("compliance/rust-licenses/old-crate")).unwrap();
     std::fs::write(rb.app.join("iris.exe"), "old-exe").unwrap();
     std::fs::write(
@@ -1176,6 +1202,7 @@ fn windows_dir_delta_swaps_subdirs_atomically_and_rolls_back_on_locked_file() {
         "new-license",
     )
     .unwrap();
+    rb.staged.deleted_rel_paths = vec!["compliance/rust-licenses/old-crate/LICENSE".into()];
     std::fs::write(
         rb.staged.staging_dir.join("delete-list.txt"),
         "compliance/rust-licenses/old-crate/LICENSE\n",
@@ -2521,7 +2548,7 @@ fn zip_preflight_extraction_and_delta_reject_malicious_symlinks_and_duplicates()
 }
 
 #[test]
-fn windows_dir_delta_cache_hit_rewrites_corrupt_delete_list_and_rebuilds_when_missing() {
+fn windows_dir_delta_cache_and_handoff_require_exact_delete_list() {
     use super::apply::download_and_stage_delta_update;
     use super::{DeltaTargetKind, ReleaseDeltaSpec, ReleaseUpdateInfo};
     use iris_base::rt::CancelToken;
@@ -2548,8 +2575,8 @@ fn windows_dir_delta_cache_hit_rewrites_corrupt_delete_list_and_rebuilds_when_mi
         serde_json::to_vec_pretty(&ready_json).unwrap(),
     )
     .unwrap();
-    // Write a stale/truncated delete-list.txt; cache hit must rewrite it from marker.deleted_rel_paths.
-    std::fs::write(stage_dir.join("delete-list.txt"), "").unwrap();
+    let list = stage_dir.join("delete-list.txt");
+    std::fs::write(&list, "obsolete.dll\nsub/old.txt\n").unwrap();
 
     let info = ReleaseUpdateInfo {
         version: "0.0.18".into(),
@@ -2596,6 +2623,45 @@ fn windows_dir_delta_cache_hit_rewrites_corrupt_delete_list_and_rebuilds_when_mi
         std::fs::read_to_string(stage_dir.join("delete-list.txt")).unwrap(),
         "obsolete.dll\nsub/old.txt\n"
     );
+
+    assert!(staged.verify_for_handoff().is_ok());
+    for changed in [
+        "",
+        "obsolete.dll\n",
+        "obsolete.dll\nsub/new.txt\n",
+        "obsolete.dll\nsub/old.txt\nextra.dll\n",
+    ] {
+        std::fs::write(&list, changed).unwrap();
+        assert!(staged.verify_for_handoff().is_err(), "{changed:?}");
+    }
+    // A stale file is never a deletion source when the marker specifies no removals.
+    let mut empty = staged.clone();
+    empty.deleted_rel_paths.clear();
+    assert!(empty.verify_for_handoff().is_ok());
+
+    // The helper must get its length and digest from the staged transaction,
+    // even though the file now contains an extra entry.
+    for (update, expected) in [(&staged, "obsolete.dll\nsub/old.txt\n"), (&empty, "")] {
+        let cmd = super::apply::windows_swap_command(
+            "dir_delta",
+            &dir.join("app"),
+            &dir.join("app/iris.exe"),
+            update,
+            0,
+            1,
+        )
+        .unwrap();
+        let env: std::collections::BTreeMap<_, _> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.unwrap().to_str().unwrap()))
+            .collect();
+        assert_eq!(env["IRIS_UPD_DELETE_BYTES"], expected.len().to_string());
+        let hash = ring::digest::digest(&ring::digest::SHA256, expected.as_bytes());
+        assert_eq!(
+            env["IRIS_UPD_DELETE_SHA256"],
+            super::delta::hex_encode(hash.as_ref())
+        );
+    }
 
     // Removing delete-list.txt invalidates the cache hit (so download is attempted and fails on unreachable URL).
     std::fs::remove_file(stage_dir.join("delete-list.txt")).unwrap();
@@ -2690,6 +2756,7 @@ fn zip_path_validation_rejects_trailing_dot_space_and_colon_uninstaller_bypass()
     // Leading dotfiles and normal relative paths remain valid.
     assert!(super::validate_relative_zip_path("Iris.app/Contents/.hidden").is_ok());
     assert!(super::delta::sanitize_delete_rel_path("sub/old.dll").is_some());
+    assert!(super::delta::sanitize_delete_rel_path("sub/old.dll\nother.dll").is_none());
     assert!(super::delta::sanitize_delete_rel_path("unins000.exe").is_none());
 }
 

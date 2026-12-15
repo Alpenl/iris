@@ -2,14 +2,15 @@
 //! [`StoreFlushReceipt`] state machine, write-failure dirty-bit retention,
 //! mutation-during-flush continuation, private-identity filtering, and sync shutdown flush.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use iris_api::v2::ErrorCode;
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
-use iris_core::store::{AnnotationEdit, AnnotationSnapshot, ProgressFlush, QueueStoreError, Store};
+use iris_core::store::{
+    AnnotationEdit, AnnotationSnapshot, ProgressFlush, ProgressFlushOutcome, QueueStoreError, Store,
+};
 
 use super::CatalogController;
 use crate::plugins::{
@@ -37,7 +38,7 @@ impl StoreFlushIntent {
     pub fn run(self) -> StoreFlushReceipt {
         StoreFlushReceipt {
             id: self.id,
-            applied: self.flush.run(),
+            outcome: self.flush.run(),
         }
     }
 }
@@ -46,7 +47,7 @@ impl StoreFlushIntent {
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoreFlushReceipt {
     id: u64,
-    applied: Option<BTreeMap<String, (f64, f64)>>,
+    outcome: ProgressFlushOutcome,
 }
 
 impl StoreFlushReceipt {
@@ -55,7 +56,7 @@ impl StoreFlushReceipt {
     }
 
     pub const fn succeeded(&self) -> bool {
-        self.applied.is_some()
+        matches!(self.outcome, ProgressFlushOutcome::Committed { .. })
     }
 }
 
@@ -170,8 +171,7 @@ impl CatalogController {
     /// Applies a [`StoreFlushReceipt`] from a completed background [`StoreFlushIntent`]:
     ///
     /// - Stale receipts (superseded by synchronous `save()` or `flush_on_shutdown()`) are ignored.
-    /// - Failed writes (`!receipt.succeeded()`) retain all dirty bits in `Store` without immediately
-    ///   spin-retrying, so the next periodic tick or shutdown retries cleanly.
+    /// - Failed writes are retried on later ticks. Corrupt records block writes until refresh.
     /// - Successful writes that observed concurrent mutations (`mutated_during_flush`) immediately
     ///   emit a follow-up [`StoreFlushIntent`] (or sync save) so new edits are persisted promptly.
     pub fn complete_store_flush(&mut self, receipt: StoreFlushReceipt) -> Option<StoreFlushIntent> {
@@ -183,7 +183,7 @@ impl CatalogController {
         self.flush_state.mutated_during_flush = false;
 
         let succeeded = receipt.succeeded();
-        self.store.finish_progress_flush(receipt.applied);
+        self.store.finish_progress_flush(receipt.outcome);
         if succeeded && had_concurrent_mutation && self.store.is_dirty() {
             self.begin_store_flush()
         } else {
@@ -365,13 +365,13 @@ impl CatalogController {
         added
     }
 
-    pub fn reset_progress(&mut self, uri: &MediaUri) -> bool {
+    pub fn reset_progress(&mut self, uri: &MediaUri) -> std::io::Result<bool> {
         let reset = self.store.reset_progress(uri);
         self.reconcile_plugin_store_edits();
         reset
     }
 
-    pub fn clear_progress(&mut self) -> usize {
+    pub fn clear_progress(&mut self) -> std::io::Result<usize> {
         let cleared = self.store.clear_progress();
         self.reconcile_plugin_store_edits();
         cleared

@@ -305,25 +305,27 @@ impl LocationStore {
         Ok(json)
     }
 
-    pub fn add_bookmark(&mut self, bookmark: PinnedBookmark) {
-        if let Some(existing) = self.bookmarks.iter_mut().find(|b| {
+    pub fn add_bookmark(&mut self, bookmark: PinnedBookmark) -> std::io::Result<()> {
+        let mut next = self.bookmarks.clone();
+        if let Some(existing) = next.iter_mut().find(|b| {
             b.id == bookmark.id || (b.uri == bookmark.uri && b.folder_id == bookmark.folder_id)
         }) {
             *existing = bookmark;
         } else {
-            self.bookmarks.push(bookmark);
+            next.push(bookmark);
         }
-        self.save();
+        self.replace_bookmarks(next)?;
+        Ok(())
     }
 
-    pub fn remove_bookmark(&mut self, id: &str) -> bool {
-        let before = self.bookmarks.len();
-        self.bookmarks.retain(|b| b.id != id);
-        let changed = self.bookmarks.len() != before;
-        if changed {
-            self.save();
+    pub fn remove_bookmark(&mut self, id: &str) -> std::io::Result<bool> {
+        let mut next = self.bookmarks.clone();
+        next.retain(|b| b.id != id);
+        if next.len() == self.bookmarks.len() {
+            return Ok(false);
         }
-        changed
+        self.replace_bookmarks(next)?;
+        Ok(true)
     }
 }
 
@@ -358,22 +360,24 @@ mod tests {
         );
 
         let mut sibling = LocationStore::load_from(&file);
-        store.add_bookmark(PinnedBookmark {
-            id: "bm-2".into(),
-            name: "Cloud Anime".into(),
-            uri: MediaUri::Plugin {
-                plugin_id: "acme.cloud".into(),
-                source_id: "drive".into(),
-                entry_id: "root".into(),
-            },
-            folder_id: Some("folder-42".into()),
-        });
+        store
+            .add_bookmark(PinnedBookmark {
+                id: "bm-2".into(),
+                name: "Cloud Anime".into(),
+                uri: MediaUri::Plugin {
+                    plugin_id: "acme.cloud".into(),
+                    source_id: "drive".into(),
+                    entry_id: "root".into(),
+                },
+                folder_id: Some("folder-42".into()),
+            })
+            .unwrap();
 
         sibling.reload();
         assert_eq!(sibling.bookmarks.len(), 2);
         assert_eq!(sibling.bookmarks[1].folder_id.as_deref(), Some("folder-42"));
 
-        assert!(sibling.remove_bookmark("bm-1"));
+        assert!(sibling.remove_bookmark("bm-1").unwrap());
         assert_eq!(LocationStore::load_from(&file).bookmarks.len(), 1);
     }
 
@@ -386,12 +390,14 @@ mod tests {
 
         let mut store = LocationStore::load_from(&file);
         assert!(store.bookmarks.is_empty());
-        store.add_bookmark(PinnedBookmark {
-            id: "bm-new".into(),
-            name: "Should Not Clobber".into(),
-            uri: MediaUri::from(dir.join("local")),
-            folder_id: None,
-        });
+        store
+            .add_bookmark(PinnedBookmark {
+                id: "bm-new".into(),
+                name: "Should Not Clobber".into(),
+                uri: MediaUri::from(dir.join("local")),
+                folder_id: None,
+            })
+            .unwrap_err();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), corrupt);
         let err = store
             .replace_bookmarks(vec![PinnedBookmark {
@@ -402,8 +408,7 @@ mod tests {
             }])
             .expect_err("write-blocked store must reject replace_bookmarks");
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-        assert_eq!(store.bookmarks.len(), 1);
-        assert_eq!(store.bookmarks[0].id, "bm-new");
+        assert!(store.bookmarks.is_empty());
         let err = store
             .save_to(&file)
             .expect_err("write-blocked store must reject direct save_to");
@@ -416,12 +421,14 @@ mod tests {
         let dir = crate::test_util::TestDir::new("loc-store-rollback");
         let path = dir.join("locations.json");
         let mut store = LocationStore::load_from(&path);
-        store.add_bookmark(PinnedBookmark {
-            id: "keep".into(),
-            name: "Keep".into(),
-            uri: MediaUri::from(dir.join("local")),
-            folder_id: None,
-        });
+        store
+            .add_bookmark(PinnedBookmark {
+                id: "keep".into(),
+                name: "Keep".into(),
+                uri: MediaUri::from(dir.join("local")),
+                folder_id: None,
+            })
+            .unwrap();
         store.block_writes();
         let other = r#"{ "bookmarks": [] }"#;
         std::fs::write(&path, other).unwrap();
@@ -446,6 +453,33 @@ mod tests {
     }
 
     #[test]
+    fn late_corruption_rejects_bookmark_mutations_without_publishing_them() {
+        let dir = crate::test_util::TestDir::new("loc-bookmark-late-corruption");
+        let path = dir.join("locations.json");
+        let original = PinnedBookmark {
+            id: "bm-1".into(),
+            name: "Original".into(),
+            uri: MediaUri::from(dir.join("one")),
+            folder_id: None,
+        };
+        let mut store = LocationStore::load_from(&path);
+        store.replace_bookmarks(vec![original.clone()]).unwrap();
+        let mut other = LocationStore::load_from(&path);
+        std::fs::write(&path, "broken").unwrap();
+        store
+            .add_bookmark(PinnedBookmark {
+                name: "Updated".into(),
+                ..original.clone()
+            })
+            .unwrap_err();
+        other.remove_bookmark("bm-1").unwrap_err();
+        assert_eq!(store.bookmarks, std::slice::from_ref(&original));
+        assert_eq!(other.bookmarks, [original]);
+        assert!(store.is_write_blocked() && other.is_write_blocked());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "broken");
+    }
+
+    #[test]
     fn replace_bookmarks_disk_write_failure_returns_err_and_preserves_memory() {
         let dir = crate::test_util::TestDir::new("loc-store-write-fail");
         let file = dir.join("locations.json");
@@ -456,7 +490,7 @@ mod tests {
             uri: MediaUri::from(dir.join("keep")),
             folder_id: None,
         };
-        store.add_bookmark(original.clone());
+        store.add_bookmark(original.clone()).unwrap();
         assert_eq!(store.bookmarks, vec![original.clone()]);
 
         // Replace backing file with a directory so save_to fails closed.
@@ -519,7 +553,8 @@ mod tests {
             name: "New".into(),
             uri: MediaUri::from(dir.join("new")),
             folder_id: None,
-        });
+        })
+        .unwrap_err();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), future_item);
     }
 }

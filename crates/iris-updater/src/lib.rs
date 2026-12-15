@@ -100,8 +100,6 @@ pub struct ReleaseUpdateInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StagedUpdate {
     pub version: String,
-    pub tag: String,
-    pub html_url: String,
     pub kind: TargetAssetKind,
     pub staging_dir: PathBuf,
     /// Extracted `Iris.app` (macOS), extracted `Iris` dir (Windows portable/delta), or verified `*-setup.exe`.

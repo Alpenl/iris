@@ -469,7 +469,7 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
         Some("Ctrl+U")
     );
     let scheme_changes = wb.set_keymap_scheme(KeymapScheme::MpvClassic);
-    assert!(scheme_changes.keymap_changed);
+    assert!(scheme_changes.unwrap().keymap_changed);
     assert_eq!(wb.keymap().scheme, KeymapScheme::MpvClassic);
 
     wb.reset_shortcut_binding("plugin:iris.guides:thirds");
@@ -601,7 +601,13 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
             .unwrap_err()
             .contains("Failed to save keymap.json")
     );
+    assert_eq!(
+        io_wb.record_normalized_shortcut("plugin:iris.guides:thirds", "Workspace", "alt-g", true),
+        ShortcutRecordOutcome::SaveFailed
+    );
+    assert!(io_wb.set_keymap_scheme(KeymapScheme::MpvClassic).is_none());
     assert_eq!(io_wb.keymap().scheme, KeymapScheme::Iina);
+    assert!(io_wb.keymap().overrides.is_empty());
 }
 
 #[test]
