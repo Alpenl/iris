@@ -104,20 +104,33 @@ impl PluginEnhancements {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum PhotoResolution {
+    #[default]
+    Fit,
+    Detail,
+    // Apply the latest requested view only when mpv has replaced the
+    // detail buffer. Otherwise it downscales the old full image first.
+    Refitting {
+        zoom: f64,
+        pan: [f64; 2],
+    },
+}
+
 /// Visual orientation and subtitle safe-area state for the active viewport.
 #[derive(Default)]
 struct VisualTransform {
     extra_rotate: u16,
     source_rotation: u16,
     subtitle_inset: f64,
-    photo_detail: bool,
+    photo_resolution: PhotoResolution,
 }
 
 impl VisualTransform {
     fn reset_media(&mut self) {
         self.extra_rotate = 0;
         self.source_rotation = 0;
-        self.photo_detail = false;
+        self.photo_resolution = PhotoResolution::Fit;
     }
 }
 

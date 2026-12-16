@@ -37,13 +37,13 @@ pub fn is_preview_format(path: &Path) -> bool {
 pub(crate) const MAX_SIDE: u32 = 8192;
 
 /// A full 8K upload on Windows can leave DComp waiting over a second
-/// after decode. Bound the fit image by UHD area, retaining thin panoramas.
+/// after decode. Keep the fit surface within 4 megapixels (16 MiB BGRA).
 fn windows_fit_side(w: u32, h: u32) -> u32 {
     let (long, short) = (w.max(h), w.min(h));
     if short == 0 {
         return MAX_SIDE;
     }
-    let pixels = 3840_u64 * 2160;
+    let pixels = 4_u64 << 20;
     let edge = (pixels * u64::from(long) / u64::from(short)).isqrt();
     if edge >= u64::from(long) {
         return MAX_SIDE;
@@ -511,8 +511,8 @@ mod tests {
     #[test]
     fn windows_fit_limits_upload_area_without_changing_detail_or_orientation() {
         for (w, h) in [
-            (3840, 2160),
-            (3839, 2159),
+            (2048, 2048),
+            (2049, 2047),
             (17000, 1024),
             (0, 0),
             (u32::MAX, 1),
@@ -520,10 +520,10 @@ mod tests {
             assert_eq!(windows_fit_side(w, h), MAX_SIDE);
         }
         for (w, h, edge) in [
-            (7680, 4320, 3840),
-            (4320, 7680, 3840),
-            (8000, 6000, 3324),
-            (u32::MAX, u32::MAX, 2880),
+            (7680, 4320, 2730),
+            (4320, 7680, 2730),
+            (8000, 6000, 2364),
+            (u32::MAX, u32::MAX, 2048),
         ] {
             assert_eq!(windows_fit_side(w, h), edge);
         }
@@ -539,7 +539,7 @@ mod tests {
         if cfg!(windows) {
             assert_eq!(
                 photo.vf_chain(0).as_deref(),
-                Some("scale=w=3840:h=-2,format=rotate=90")
+                Some("scale=w=2730:h=-2,format=rotate=90")
             );
         } else {
             assert_eq!(photo.vf_chain(0), detail);
@@ -714,6 +714,7 @@ mod tests {
             heif: true,
             ..Default::default()
         };
+        let fit_edge = if cfg!(windows) { 6476 } else { 8192 };
         assert_eq!(
             portrait.mpv_options(PhotoBackground::Light),
             vec![
@@ -721,7 +722,9 @@ mod tests {
                 ("background", "color".into()),
                 (
                     "vf",
-                    "scale=w=-2:h=8192,format=primaries=display-p3:gamma=srgb:rotate=90".into()
+                    format!(
+                        "scale=w=-2:h={fit_edge},format=primaries=display-p3:gamma=srgb:rotate=90"
+                    )
                 ),
                 ("gamut-mapping-mode", "clip".into()),
             ]

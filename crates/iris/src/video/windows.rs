@@ -780,10 +780,11 @@ impl Renderer {
         // SAFETY: This is D3D11 and runs on the sole render worker.
         let update = unsafe { self.render.update() };
         let new_frame = update & RenderContext::UPDATE_FRAME != 0;
-        let repaint =
-            new_frame || geometry_changed || needs_attach || (handoff.is_some() && self.has_frame);
-        if !repaint {
-            return Ok(());
+        // The load notification can arrive just after this worker submitted
+        // the new frame. Fence that submission without drawing it a second
+        // time. Minimized and native scenes invalidate layout on their own.
+        if !new_frame && !geometry_changed && !needs_attach {
+            return self.confirm_photo_present(handoff, pending);
         }
         let client_size = client_pixel_size(self.hwnd);
         let (ox, oy, size) = physical_rect(layout.rect, layout.scale, client_size);
@@ -836,6 +837,14 @@ impl Renderer {
             }
             self.layout = Some(layout);
         }
+        self.confirm_photo_present(handoff, pending)
+    }
+
+    fn confirm_photo_present(
+        &self,
+        handoff: Option<Arc<[super::PhotoPlane]>>,
+        pending: &Mutex<photo::Requests>,
+    ) -> Result<()> {
         if self.has_frame
             && let Some(request) = handoff
         {

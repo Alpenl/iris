@@ -14,7 +14,7 @@ use crate::settings::{Hwdec, MAX_SUB_SCALE, MIN_SUB_SCALE, OnEof, Settings, SubL
 use super::machine::{FailedTransport, LoadedTransport, MediaSourceState, OpeningTransport};
 use super::model::{AspectMode, Command, PlayerActionError, RemoteMediaRequest};
 use super::scoped::ScopedPlayback;
-use super::{MonitorLutFilter, Session};
+use super::{MonitorLutFilter, PhotoResolution, Session};
 mod commands;
 mod pump;
 mod references;
@@ -346,28 +346,47 @@ impl Session {
         if self.is_native_photo() {
             return Ok(());
         }
-        // Switch only when crossing fit. Rendering the entire detail texture
-        // at fit can keep the next native photo behind a full 48 MP GPU pass.
+        let previous = self.visual.photo_resolution;
         let detail = zoom > 0.;
-        if detail != self.visual.photo_detail
+        if detail != matches!(previous, PhotoResolution::Detail)
             && self.kind() == Some(Kind::Photo)
-            && self
-                .machine
-                .photo_meta()
-                .is_some_and(|photo| photo.mpv_fit_side() < MAX_SIDE)
+            && let Some(edge) = self.machine.photo_meta().map(|photo| photo.mpv_fit_side())
+            && edge < MAX_SIDE
         {
-            self.visual.photo_detail = detail;
+            let (w, h) = self.machine.state.video_size;
+            self.visual.photo_resolution = if detail {
+                PhotoResolution::Detail
+            } else if self.machine.state.loaded && w.max(h) > i64::from(edge) {
+                PhotoResolution::Refitting { zoom, pan }
+            } else {
+                PhotoResolution::Fit
+            };
             if self.machine.state.loaded
                 && let Err(err) = self.apply_vf_filters()
             {
-                self.visual.photo_detail = !detail;
+                self.visual.photo_resolution = previous;
                 return Err(err);
             }
         }
-        self.set_mpv_transform(zoom, pan)
+        if matches!(
+            self.visual.photo_resolution,
+            PhotoResolution::Refitting { .. }
+        ) {
+            self.visual.photo_resolution = PhotoResolution::Refitting { zoom, pan };
+            return Ok(());
+        }
+        self.set_mpv_transform(zoom, pan)?;
+        Ok(())
     }
 
-    fn set_mpv_transform(&self, zoom: f64, pan: [f64; 2]) -> Result<()> {
+    pub(super) fn finish_photo_refit(&mut self) {
+        if let PhotoResolution::Refitting { zoom, pan } = self.visual.photo_resolution {
+            self.visual.photo_resolution = PhotoResolution::Fit;
+            Self::log_mpv_err("fit photo", self.set_mpv_transform(zoom, pan));
+        }
+    }
+
+    fn set_mpv_transform(&self, zoom: f64, pan: [f64; 2]) -> iris_mpv::Result<()> {
         self.mpv.set_property_f64_async("video-zoom", zoom)?;
         self.mpv.set_property_f64_async("video-pan-x", pan[0])?;
         self.mpv.set_property_f64_async("video-pan-y", pan[1])?;
@@ -520,7 +539,7 @@ impl Session {
 
     pub(super) fn apply_restored_photo_vf_if_needed(&self) {
         if self.kind() == Some(Kind::Photo)
-            && (self.visual.photo_detail
+            && (matches!(self.visual.photo_resolution, PhotoResolution::Detail)
                 || self.machine.state.hflip
                 || self.machine.state.vflip
                 || self.enhancements.monitor_lut.is_some()
@@ -545,7 +564,7 @@ impl Session {
                 self.machine.state.hflip,
                 self.machine.state.vflip,
                 filter_rot,
-                if self.visual.photo_detail {
+                if matches!(self.visual.photo_resolution, PhotoResolution::Detail) {
                     MAX_SIDE
                 } else {
                     meta.mpv_fit_side()
@@ -816,6 +835,37 @@ mod tests {
     use crate::library::Kind;
     use crate::player::machine::{MediaIdentity, OpeningTransport};
     use crate::player::{Command, MonitorLutFilter, Session};
+
+    #[test]
+    fn photo_refit_tracks_the_latest_view_and_is_cancelled_on_replacement() {
+        use crate::player::{PhotoResolution, SessionEvent};
+
+        let mut session = Session::new_headless(true).unwrap();
+        session.visual.photo_resolution = PhotoResolution::Refitting {
+            zoom: 0.,
+            pan: [0.; 2],
+        };
+        session.transform(-0.5, [0.; 2]).unwrap();
+        assert!(matches!(
+            session.visual.photo_resolution,
+            PhotoResolution::Refitting { zoom: -0.5, .. }
+        ));
+        session.apply(&SessionEvent::Reconfigured);
+        assert!(matches!(
+            session.visual.photo_resolution,
+            PhotoResolution::Fit
+        ));
+
+        session.visual.photo_resolution = PhotoResolution::Refitting {
+            zoom: 0.,
+            pan: [0.; 2],
+        };
+        session.prepare_enhancements_for_load();
+        assert!(matches!(
+            session.visual.photo_resolution,
+            PhotoResolution::Fit
+        ));
+    }
 
     struct StubMonitorLut(PathBuf);
 

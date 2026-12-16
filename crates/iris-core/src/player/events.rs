@@ -59,6 +59,7 @@ impl Session {
         }
         if matches!(event, SessionEvent::QueueOverflow) {
             self.resync_after_overflow();
+            self.finish_photo_refit();
             return;
         }
 
@@ -90,6 +91,9 @@ impl Session {
         }
 
         let _ = self.run_ops(ops);
+        if matches!(event, SessionEvent::Reconfigured) {
+            self.finish_photo_refit();
+        }
         if matches!(event, SessionEvent::Loaded) && self.machine.state.loaded {
             self.apply_restored_photo_vf_if_needed();
         }
