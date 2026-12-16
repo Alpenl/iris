@@ -79,6 +79,11 @@ def visible(s, name, output, *, layouts=None):
     snapshot = s.private_dir / "photo-pipeline.png"
 
     def read():
+        # During an AppKit hide/restore transition the window can briefly
+        # become occluded again after its first visible frame. ScreenCaptureKit
+        # has no image to sample then, even with a valid viewport.
+        if reply(s, "window-visibility") == "occluded":
+            return None
         state = reply(s, "state")
         rect, width = frames.video_rect(state), frames.window_width(state)
         if not (rect and len(rect) == 4 and min(rect[2:]) > 0 and width):
