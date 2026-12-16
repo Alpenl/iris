@@ -132,13 +132,20 @@ def verify_samples(samples):
             sequence = (0,) * len(rows)
             layouts = (None,) * (len(rows) - 2) + layouts
         previous = -1
+        load_ms = None
         for row, index, layout in zip(rows, sequence, layouts, strict=True):
-            if (not isinstance(row, dict) or set(row) != {"frame", "paused", "ms", "rgb", "native"}
+            if (not isinstance(row, dict) or set(row) != {"frame", "paused", "ms", "open_ms", "rgb", "native"}
                     or row["native"] is not expected_native
                     or type(row["frame"]) is not int or row["frame"] != index
                     or row["paused"] is not (index == 2)
-                    or type(row["ms"]) is not int or not previous < row["ms"] <= 60_000):
+                    or type(row["ms"]) is not int or not previous < row["ms"] <= 60_000
+                    or type(row["open_ms"]) is not int or row["open_ms"] < row["ms"]):
                 raise ValueError(f"wrong playback state for {name}")
+            # Both clocks end on the same screenshot. Allow millisecond rounding.
+            if load_ms is None:
+                load_ms = row["open_ms"] - row["ms"]
+            elif abs(row["open_ms"] - row["ms"] - load_ms) > 1:
+                raise ValueError(f"inconsistent open time for {name}")
             previous = row["ms"]
             if layout is None:
                 verify_outgoing(row["rgb"], name)
@@ -204,7 +211,10 @@ def foreground_transitions(s, path, rows):
 
 def observe(s, path, foreground):
     animated = path.name in MOTION
-    first = PIPELINE["opened"](s, path, native=True if animated else None)
+    previous = interaction(s)["photo_generation"]
+    opened = time.monotonic()
+    s.send(f"open {path}")
+    first = PIPELINE["at"](s, path, after=previous, native=True if animated else None)
     generation = first["photo_generation"]
     native = first["photo_native"]
     start = time.monotonic()
@@ -236,12 +246,14 @@ def observe(s, path, foreground):
         destination.unlink(missing_ok=True)
         started = time.monotonic()
         check(s.snap(destination), "could not capture animation window")
-        elapsed = round((time.monotonic() - start) * 1000)
-        duration = round((time.monotonic() - started) * 1000)
+        captured = time.monotonic()
+        elapsed = round((captured - start) * 1000)
+        duration = round((captured - started) * 1000)
         after = state()
         check(after == (frame, frozen),
               f"{path.name} advanced from {(frame, frozen)} to {after} during {duration} ms capture")
-        shots.append((destination, rect, width, dict(frame=frame, paused=frozen, ms=elapsed, native=native)))
+        shots.append((destination, rect, width, dict(frame=frame, paused=frozen, ms=elapsed,
+                                                   open_ms=round((captured - opened) * 1000), native=native)))
 
     def read_pixels(shot):
         screenshot, (x, y, w, h), width, row = shot
@@ -278,7 +290,7 @@ def observe(s, path, foreground):
             capture(0)
             row = read_pixels(shots[-1])
             samples.append(row)
-            print(f"{path.name} at +{row['ms']} ms after load, pixels {row['rgb']}", flush=True)
+            print(f"{path.name} at +{row['open_ms']} ms from open, +{row['ms']} ms after load, pixels {row['rgb']}", flush=True)
             try:
                 verify_pixels(row["rgb"], LAYOUTS[path.name][0], path.name)
             except ValueError:

@@ -4,9 +4,9 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use super::Mirror;
 use super::exif::{self, ExifSummary};
 use super::icc::{be16, be32};
+use super::{BmpLayout, Mirror};
 
 pub(super) const MAX_ICC: usize = 4 << 20;
 pub(super) const MAX_EXIF: usize = 1 << 20;
@@ -105,7 +105,7 @@ pub(super) struct Header {
     /// The JPEG reader stopped just after the first main-image SOS marker.
     pub jpeg_scan: bool,
     pub animation_candidate: bool,
-    pub opaque_rgb_bmp: bool,
+    pub bmp: Option<BmpLayout>,
     pub exif: Option<ExifSummary>,
     pub capture_time: Option<exif::CaptureTime>,
 }
@@ -256,12 +256,17 @@ pub(super) fn bmp<R: Read>(r: &mut R, h: &mut Header) -> Option<()> {
     if width == 0 || height == 0 || dib[planes..planes + 2] != [1, 0] {
         return None;
     }
-    // BITMAPINFOHEADER + BI_RGB only. System decoders may ignore byte
-    // four of a 32-bit pixel, while mpv preserves it as alpha. Later DIB
-    // versions can also carry colour spaces, profiles or channel masks.
-    h.opaque_rgb_bmp = len == 40
-        && matches!(u16::from_le_bytes([dib[14], dib[15]]), 1 | 4 | 8 | 16 | 24)
-        && dib[16..20] == [0; 4];
+    // Extended DIBs may have colour spaces, profiles or channel masks.
+    h.bmp = Some(
+        match (len, &dib[16..20], u16::from_le_bytes([dib[14], dib[15]])) {
+            (40, [0, 0, 0, 0], 1 | 4 | 8 | 16 | 24) => BmpLayout::Opaque,
+            (40, [0, 0, 0, 0], 32) => BmpLayout::Bgra {
+                offset,
+                bottom_up: dib[11] & 0x80 == 0,
+            },
+            _ => BmpLayout::Other,
+        },
+    );
     h.size = Some((width, height));
     Some(())
 }

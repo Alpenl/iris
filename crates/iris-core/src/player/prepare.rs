@@ -109,10 +109,15 @@ impl Prepared {
             && self.target().is_some_and(|p| !photo::is_preview_format(p))
             && source.0 > 0
             && source.1 > 0
-            && self
-                .photo
-                .as_ref()
-                .is_some_and(|p| !p.bmp_requires_mpv && p.display_dimensions(0) == Some(source));
+            && self.photo.as_ref().is_some_and(|p| {
+                p.display_dimensions(0) == Some(source)
+                    && match p.bmp {
+                        None | Some(photo::BmpLayout::Opaque) => true,
+                        // Only the Windows decoder reads the fourth byte itself.
+                        Some(photo::BmpLayout::Bgra { .. }) => cfg!(windows),
+                        Some(photo::BmpLayout::Other) => false,
+                    }
+            });
         self.native_photo
     }
 }
@@ -322,7 +327,7 @@ mod tests {
     }
 
     #[test]
-    fn system_decoders_must_not_replace_a_bmp_with_ambiguous_alpha() {
+    fn only_the_explicit_bgra_decoder_can_replace_mpv_for_32_bit_bmp() {
         let dir = TestDir::new("bmp-alpha");
         let path = dir.join("alpha.bmp");
         // The fourth byte can be alpha even without an explicit bit mask.
@@ -339,7 +344,10 @@ mod tests {
         std::fs::write(&path, bmp).unwrap();
         let mut prepared = prepare(&path, None).unwrap();
         assert_eq!(prepared.photo.as_ref().unwrap().size, Some((1, 1)));
-        assert!(!prepared.select_native_photo((1, 1)));
+        assert_eq!(prepared.select_native_photo((1, 1)), cfg!(windows));
+        bmp[30] = 3;
+        std::fs::write(&path, bmp).unwrap();
+        assert!(!prepare(&path, None).unwrap().select_native_photo((1, 1)));
     }
 
     #[test]

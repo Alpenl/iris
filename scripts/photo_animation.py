@@ -97,11 +97,15 @@ def _webp(animated):
     return _riff(b"RIFF", data)
 
 
-def _bmp(w, h, rgb):
+def _bmp(w, h, rgb, *, v4=False):
     row = (bytes(reversed(rgb)) * w).ljust((w * 3 + 3) & ~3, b"\0")
     pixels = row * h
-    header = pack("<2sI4xI", b"BM", 54 + len(pixels), 54)
-    info = pack("<IiiHHII16x", 40, w, h, 1, 24, 0, len(pixels))
+    dib = 108 if v4 else 40
+    offset = 14 + dib
+    header = pack("<2sI4xI", b"BM", offset + len(pixels), offset)
+    info = pack("<IiiHHII16x", dib, w, h, 1, 24, 0, len(pixels))
+    if v4:
+        info += pack("<16xI48x", 0x73524742)  # LCS_sRGB
     return header + info + pixels
 
 
@@ -109,8 +113,9 @@ def fixtures():
     return {"motion.gif": _gif(), "motion.apng": _png(True), "poster.png": _png(True, True),
             "motion.webp": _webp(True), "still.png": _png(False), "still.webp": _webp(False),
             "still.bmp": _bmp(*SIZE, GREEN),
-            # Exceeds the 16384 native limit. mpv must scale to 8192 × 128.
-            "panorama.bmp": _bmp(17408, 272, BLUE)}
+            # A V4 colour header requires mpv on both platforms, even when
+            # classic BI_RGB panoramas fit the Windows native memory budget.
+            "panorama.bmp": _bmp(17408, 272, BLUE, v4=True)}
 
 
 def write_samples(folder: Path):

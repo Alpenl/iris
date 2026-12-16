@@ -98,15 +98,21 @@ pub enum Mirror {
     Vertical,
 }
 
+/// Only classic, uncompressed BITMAPINFOHEADER pixels have a known layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BmpLayout {
+    Opaque,
+    Bgra { offset: u32, bottom_up: bool },
+    Other,
+}
+
 /// What a photo's header says.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Photo {
     pub colour: Option<Colour>,
     pub(crate) version: Option<FileVersion>,
     pub(crate) animation_candidate: bool,
-    /// Keep BMP alpha and colour semantics when the system codecs would
-    /// interpret the bitmap differently. Its size still bounds mpv uploads.
-    pub bmp_requires_mpv: bool,
+    pub bmp: Option<BmpLayout>,
     /// Stored pixel size, before any rotation.
     pub size: Option<(u32, u32)>,
     /// EXIF or HEIF mirror in source space, before clockwise rotation.
@@ -307,7 +313,7 @@ fn finish_header(mut h: Header, fmt: PhotoFormat) -> Photo {
         size: h.size,
         version: None,
         animation_candidate: h.animation_candidate,
-        bmp_requires_mpv: fmt == PhotoFormat::Bmp && !h.opaque_rgb_bmp,
+        bmp: h.bmp,
         mirror: h.mirror,
         rotate_cw: h.rotate_cw,
         exif_orientation: h.exif_orientation,
@@ -493,8 +499,8 @@ pub fn probe_bytes(bytes: &[u8], name_or_ext_hint: Option<&str>) -> Photo {
 #[cfg(test)]
 mod tests {
     use super::{
-        Colour, Header, MAX_SIDE, Mirror, Photo, containers, exif_orientation, probe, probe_bytes,
-        source_transform_to_exif, windows_fit_side,
+        BmpLayout, Colour, Header, MAX_SIDE, Mirror, Photo, containers, exif_orientation, probe,
+        probe_bytes, source_transform_to_exif, windows_fit_side,
     };
     use crate::test_util::TestDir;
     use std::path::{Path, PathBuf};
@@ -567,7 +573,7 @@ mod tests {
         ] {
             let photo = probe_bytes(&header(w, h), Some("renamed.png"));
             assert_eq!(photo.size, Some((w as u32, h.unsigned_abs())));
-            assert!(!photo.bmp_requires_mpv);
+            assert_eq!(photo.bmp, Some(BmpLayout::Opaque));
             assert_eq!(
                 photo
                     .vf_chain_with_transforms(0, false, false, false, MAX_SIDE)
@@ -588,7 +594,19 @@ mod tests {
             invalid[i] = 0;
             assert_eq!(probe_bytes(&invalid, Some("sample.bmp")).size, None);
         }
-        for (len, bits, compression) in [(40, 32, 0), (40, 16, 3), (108, 24, 0), (124, 24, 0)] {
+        for height in [1024, -1024] {
+            let mut data = header(17000, height);
+            data[10] = 70;
+            data[28] = 32;
+            assert_eq!(
+                probe_bytes(&data, None).bmp,
+                Some(BmpLayout::Bgra {
+                    offset: 70,
+                    bottom_up: height > 0,
+                })
+            );
+        }
+        for (len, bits, compression) in [(40, 32, 3), (40, 16, 3), (108, 24, 0), (124, 24, 0)] {
             let mut data = header(17000, 1024).to_vec();
             data.resize(14 + len, 0);
             data[10] = (14 + len) as u8;
@@ -596,7 +614,7 @@ mod tests {
             data[28] = bits;
             data[30] = compression;
             let photo = probe_bytes(&data, None);
-            assert!(photo.bmp_requires_mpv);
+            assert_eq!(photo.bmp, Some(BmpLayout::Other));
             assert_eq!(photo.vf_chain(0).as_deref(), Some("scale=w=8192:h=-2"));
         }
     }
