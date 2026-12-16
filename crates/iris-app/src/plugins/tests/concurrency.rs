@@ -1338,7 +1338,10 @@ fn thumbnail_cache_refetches_when_cached_binding_dies_and_fences_stale_fetch() {
     let _ = rig.ctrl.activate_plugin("demo.thumb");
     wait_until("thumb plugin re-activated with fresh binding", || {
         let _ = rig.poll(Instant::now());
+        // The hub can become ready just after poll. Widget lookups also
+        // require this window's catalog to have observed Ready.
         rig.ctrl.is_ready("demo.thumb")
+            && rig.ctrl.is_synced("demo.thumb")
             && rig
                 .ctrl
                 .list()
