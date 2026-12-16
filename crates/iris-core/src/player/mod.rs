@@ -112,6 +112,7 @@ enum PhotoResolution {
     // Apply the latest requested view only when mpv has replaced the
     // detail buffer. Otherwise it downscales the old full image first.
     Refitting {
+        detail_edge: i64,
         zoom: f64,
         pan: [f64; 2],
     },

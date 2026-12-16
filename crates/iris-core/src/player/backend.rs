@@ -357,7 +357,11 @@ impl Session {
             self.visual.photo_resolution = if detail {
                 PhotoResolution::Detail
             } else if self.machine.state.loaded && w.max(h) > i64::from(edge) {
-                PhotoResolution::Refitting { zoom, pan }
+                PhotoResolution::Refitting {
+                    detail_edge: w.max(h),
+                    zoom,
+                    pan,
+                }
             } else {
                 PhotoResolution::Fit
             };
@@ -368,11 +372,14 @@ impl Session {
                 return Err(err);
             }
         }
-        if matches!(
-            self.visual.photo_resolution,
-            PhotoResolution::Refitting { .. }
-        ) {
-            self.visual.photo_resolution = PhotoResolution::Refitting { zoom, pan };
+        if let PhotoResolution::Refitting {
+            zoom: target_zoom,
+            pan: target_pan,
+            ..
+        } = &mut self.visual.photo_resolution
+        {
+            *target_zoom = zoom;
+            *target_pan = pan;
             return Ok(());
         }
         self.set_mpv_transform(zoom, pan)?;
@@ -380,7 +387,18 @@ impl Session {
     }
 
     pub(super) fn finish_photo_refit(&mut self) {
-        if let PhotoResolution::Refitting { zoom, pan } = self.visual.photo_resolution {
+        // VIDEO_RECONFIG can still report the previous output. Wait for
+        // a smaller valid surface. The two dimension events arrive separately.
+        let (w, h) = self.machine.state.video_size;
+        if let PhotoResolution::Refitting {
+            detail_edge,
+            zoom,
+            pan,
+        } = self.visual.photo_resolution
+            && w > 0
+            && h > 0
+            && w.max(h) < detail_edge
+        {
             self.visual.photo_resolution = PhotoResolution::Fit;
             Self::log_mpv_err("fit photo", self.set_mpv_transform(zoom, pan));
         }
@@ -841,25 +859,33 @@ mod tests {
         use crate::player::{PhotoResolution, SessionEvent};
 
         let mut session = Session::new_headless(true).unwrap();
-        session.visual.photo_resolution = PhotoResolution::Refitting {
+        let from = (8000, 6000);
+        session.machine.state.video_size = from;
+        let pending = PhotoResolution::Refitting {
+            detail_edge: from.0,
             zoom: 0.,
             pan: [0.; 2],
         };
+        session.visual.photo_resolution = pending;
         session.transform(-0.5, [0.; 2]).unwrap();
         assert!(matches!(
             session.visual.photo_resolution,
             PhotoResolution::Refitting { zoom: -0.5, .. }
         ));
         session.apply(&SessionEvent::Reconfigured);
+        session.apply(&SessionEvent::Height(0));
+        session.apply(&SessionEvent::Width(2364));
+        assert!(matches!(
+            session.visual.photo_resolution,
+            PhotoResolution::Refitting { .. }
+        ));
+        session.apply(&SessionEvent::Height(1774));
         assert!(matches!(
             session.visual.photo_resolution,
             PhotoResolution::Fit
         ));
 
-        session.visual.photo_resolution = PhotoResolution::Refitting {
-            zoom: 0.,
-            pan: [0.; 2],
-        };
+        session.visual.photo_resolution = pending;
         session.prepare_enhancements_for_load();
         assert!(matches!(
             session.visual.photo_resolution,

@@ -91,7 +91,10 @@ impl Session {
         }
 
         let _ = self.run_ops(ops);
-        if matches!(event, SessionEvent::Reconfigured) {
+        if matches!(
+            event,
+            SessionEvent::Reconfigured | SessionEvent::Width(_) | SessionEvent::Height(_)
+        ) {
             self.finish_photo_refit();
         }
         if matches!(event, SessionEvent::Loaded) && self.machine.state.loaded {
