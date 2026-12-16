@@ -300,7 +300,8 @@ impl Session {
     pub(super) fn reset_backend_for_load(&mut self) -> Result<()> {
         self.mpv.command_async(&["set", "ab-loop-b", "no"])?;
         self.mpv.command_async(&["set", "ab-loop-a", "no"])?;
-        self.transform(0., [0., 0.])?;
+        // A replacement must not reconfigure the outgoing photo's filters.
+        self.set_mpv_transform(0., [0., 0.])?;
         Self::log_mpv_err(
             "reset video-rotate",
             self.mpv.command_async(&["set", "video-rotate", "0"]),
@@ -345,24 +346,28 @@ impl Session {
         if self.is_native_photo() {
             return Ok(());
         }
-        // Upgrade once per open. Returning to fit must not restart the
-        // decoder or discard detail on every zoom gesture.
-        if zoom > 0.
-            && !self.visual.photo_detail
+        // Switch only when crossing fit. Rendering the entire detail texture
+        // at fit can keep the next native photo behind a full 48 MP GPU pass.
+        let detail = zoom > 0.;
+        if detail != self.visual.photo_detail
             && self.kind() == Some(Kind::Photo)
             && self
                 .machine
                 .photo_meta()
                 .is_some_and(|photo| photo.mpv_fit_side() < MAX_SIDE)
         {
-            self.visual.photo_detail = true;
+            self.visual.photo_detail = detail;
             if self.machine.state.loaded
                 && let Err(err) = self.apply_vf_filters()
             {
-                self.visual.photo_detail = false;
+                self.visual.photo_detail = !detail;
                 return Err(err);
             }
         }
+        self.set_mpv_transform(zoom, pan)
+    }
+
+    fn set_mpv_transform(&self, zoom: f64, pan: [f64; 2]) -> Result<()> {
         self.mpv.set_property_f64_async("video-zoom", zoom)?;
         self.mpv.set_property_f64_async("video-pan-x", pan[0])?;
         self.mpv.set_property_f64_async("video-pan-y", pan[1])?;
