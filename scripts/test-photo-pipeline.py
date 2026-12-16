@@ -14,6 +14,7 @@ import runpy
 import shutil
 import sys
 import tempfile
+import time
 
 import photo_frames as frames
 from run_evidence import record_run
@@ -149,8 +150,15 @@ def restore_after_turn(s, target):
     wait(status, lambda value: value == "visible", "visible before hiding")
     key(s, "cmd-h")
     wait(status, lambda value: value == "occluded", "window hidden")
+    hidden_at = time.monotonic()
     before = s.query_ui_json()["renders"]
     opened(s, target, native=True)
+    # AppKit signals occlusion at the start of Cmd-H. Immediate reactivation
+    # can show one frame and then hide the window again during the animation.
+    # Exercise a sustained hidden turn before the single restore request.
+    while time.monotonic() - hidden_at < 0.5:
+        check(status() == "occluded", "window became visible during the hidden turn")
+        time.sleep(0.04)
     check(status() == "occluded", "turn did not finish while hidden")
     reply(s, "focus-window 0")
     wait(status, lambda value: value == "visible", "window restored")
