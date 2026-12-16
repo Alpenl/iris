@@ -643,7 +643,7 @@ mod tests {
                 private_identity: false,
                 kind: Kind::Photo,
                 photo: Some(crate::photo::Photo {
-                    heif: true,
+                    heif: Some(crate::photo::HeifKind::Generic),
                     rotate_cw: 90,
                     ..Default::default()
                 }),

@@ -126,6 +126,12 @@ pub enum BmpLayout {
     Other,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeifKind {
+    Generic,
+    AvifStill,
+}
+
 /// What a photo's header says.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Photo {
@@ -143,7 +149,7 @@ pub struct Photo {
     pub rotate_cw: u16,
     /// EXIF value before decoder-owned orientation is applied.
     pub exif_orientation: Option<u16>,
-    pub(crate) heif: bool,
+    pub(crate) heif: Option<HeifKind>,
     pub(crate) filter_orientation: bool,
     pub exif: Option<ExifSummary>,
 }
@@ -156,14 +162,15 @@ impl Photo {
     }
 
     pub fn is_heif(&self) -> bool {
-        self.heif
+        self.heif.is_some()
     }
 
     /// Returns whether `vf` (`hflip`/`vflip` + `format=rotate=...`) owns orientation
     /// instead of relying on `libavcodec`'s `DISPLAYMATRIX`.
     pub(crate) fn uses_filter_orientation(&self) -> bool {
         self.filter_orientation
-            || (self.heif && (self.size.is_some() || self.rotate_cw != 0 || self.mirror.is_some()))
+            || (self.is_heif()
+                && (self.size.is_some() || self.rotate_cw != 0 || self.mirror.is_some()))
     }
 
     /// Clockwise orientation of the displayed photo, before user rotation.
@@ -273,6 +280,11 @@ impl Photo {
     /// Structured per-file `loadfile_with_options` key-value pairs.
     pub(crate) fn mpv_options(&self, background: PhotoBackground) -> Vec<(&'static str, String)> {
         let mut opts = background.mpv_options();
+        // Stream discovery can decode the AV1 packet a second time. A
+        // local still with verified primary AV1 properties needs no scan.
+        if self.heif == Some(HeifKind::AvifStill) {
+            opts.push(("demuxer-lavf-probe-info", "no".into()));
+        }
         if let Some(chain) = self.vf_chain(0) {
             opts.push(("vf", chain));
         }
@@ -341,7 +353,7 @@ fn finish_header(mut h: Header, fmt: PhotoFormat) -> Photo {
         mirror: h.mirror,
         rotate_cw: h.rotate_cw,
         exif_orientation: h.exif_orientation,
-        heif,
+        heif: heif.then_some(HeifKind::Generic),
         filter_orientation,
         exif: h.exif.filter(|e| !e.is_empty()),
     }
@@ -466,6 +478,7 @@ fn probe_local(path: &Path, opening: bool) -> anyhow::Result<Photo> {
             ..Photo::default()
         });
     };
+    let still_avif = opening && heif::still_avif_brand(prefix);
     let h = if fmt == PhotoFormat::Heif
         && let Some(len) = file_len
     {
@@ -482,10 +495,13 @@ fn probe_local(path: &Path, opening: bool) -> anyhow::Result<Photo> {
     {
         anyhow::bail!("incomplete JPEG scan");
     }
-    Ok(Photo {
-        version,
-        ..finish_header(h, fmt)
-    })
+    let primary_av1 = still_avif && h.primary_av1 && matches!(h.size, Some((1.., 1..)));
+    let mut photo = finish_header(h, fmt);
+    photo.version = version;
+    if primary_av1 {
+        photo.heif = Some(HeifKind::AvifStill);
+    }
+    Ok(photo)
 }
 
 /// Look only after the main SOS, never in an embedded thumbnail. Check
@@ -780,7 +796,7 @@ mod tests {
             }),
             size: Some((4000, 40000)),
             rotate_cw: 90,
-            heif: true,
+            heif: Some(super::HeifKind::Generic),
             ..Default::default()
         };
         let fit_edge = portrait.mpv_fit_side();

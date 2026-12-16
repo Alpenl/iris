@@ -171,6 +171,19 @@ fn find(atoms: &[Atom], kind: &[u8; 4]) -> Option<Span> {
     atoms.iter().find(|(k, _)| k == kind).map(|(_, span)| *span)
 }
 
+/// A sequence can advertise still-image compatibility as well as avis
+/// or msf1. Require the complete brand list in the buffered prefix.
+pub(super) fn still_avif_brand(prefix: &[u8]) -> bool {
+    if prefix.get(4..12) != Some(b"ftypavif") {
+        return false;
+    }
+    let Some(brands) = prefix.get(16..be32(prefix) as usize) else {
+        return false;
+    };
+    let (brands, tail) = brands.as_chunks::<4>();
+    tail.is_empty() && !brands.is_empty() && !brands.iter().any(|b| matches!(b, b"avis" | b"msf1"))
+}
+
 pub(super) fn probe<R: Read + Seek>(r: &mut R, h: &mut Header, goal: ProbeGoal) -> Option<()> {
     let end = r.seek(SeekFrom::End(0)).ok()?;
     r.seek(SeekFrom::Start(0)).ok()?;
@@ -317,6 +330,11 @@ fn properties(
             {
                 for i in indices {
                     if let Some(atom) = i.checked_sub(1).and_then(|i| props.get(i)) {
+                        // A thumbnail can have an AV1 configuration of its own.
+                        // Only trust the explicitly identified primary item.
+                        if !orientation_only && primary.is_some() && &atom.0 == b"av1C" {
+                            h.primary_av1 = matches!(atom.1.prefix::<4>(r), Some([0x81, ..]));
+                        }
                         property(r, *atom, h, true, orientation_only);
                     }
                 }

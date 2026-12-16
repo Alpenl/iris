@@ -149,6 +149,42 @@ fn atom(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
     [&((8 + data.len()) as u32).to_be_bytes()[..], kind, data].concat()
 }
 
+#[test]
+fn skip_stream_probe_only_for_local_still_avif_with_primary_av1_and_dimensions() {
+    use crate::photo::{PhotoBackground, probe_for_open};
+    let dir = crate::test_util::TestDir::new("still-avif");
+    let path = dir.join("input.avif");
+    let skips_probe = |p: Photo| {
+        p.mpv_options(PhotoBackground::Dark)
+            .contains(&("demuxer-lavf-probe-info", "no".into()))
+    };
+    let mut props = atom(b"ispe", &[0, 0, 0, 0, 0, 0, 30, 0, 0, 0, 16, 224]);
+    props.extend(atom(b"av1C", &[0x81, 12, 12, 0]));
+    for (brand, primary, indices, expected) in [
+        (b"avif\0\0\0\0avif", 1, [1, 2], true),
+        (b"heic\0\0\0\0heic", 1, [1, 2], false),
+        (b"avis\0\0\0\0avif", 1, [1, 2], false),
+        (b"avif\0\0\0\0avis", 1, [1, 2], false),
+        (b"avif\0\0\0\0msf1", 1, [1, 2], false),
+        (b"avif\0\0\0\0avif", 2, [1, 2], false),
+        (b"avif\0\0\0\0avif", 1, [1, 0], false),
+        (b"avif\0\0\0\0avif", 1, [0, 2], false),
+    ] {
+        let mut iprp = atom(b"ipco", &props);
+        let mut ipma = vec![0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 2];
+        ipma.extend(indices);
+        iprp.extend(atom(b"ipma", &ipma));
+        let mut meta = vec![0; 4];
+        meta.extend(atom(b"pitm", &[0, 0, 0, 0, 0, primary]));
+        meta.extend(atom(b"iprp", &iprp));
+        let mut bytes = atom(b"ftyp", brand);
+        bytes.extend(atom(b"meta", &meta));
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(skips_probe(probe_for_open(&path).unwrap()), expected);
+        assert!(!skips_probe(probe_bytes(&bytes, Some("remote.avif"))));
+    }
+}
+
 fn heif_image(idat: bool) -> Vec<u8> {
     let mut f = atom(b"ftyp", b"mif1\0\0\0\0mif1");
     let mut item = b"\0\0\0\x06Exif\0\0".to_vec();

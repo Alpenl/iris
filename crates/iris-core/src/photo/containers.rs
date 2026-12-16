@@ -107,6 +107,7 @@ pub(super) struct Header {
     pub animation_candidate: bool,
     pub bmp: Option<BmpLayout>,
     pub primary_tiff: bool,
+    pub primary_av1: bool,
     pub exif: Option<ExifSummary>,
     pub capture_time: Option<exif::CaptureTime>,
 }
