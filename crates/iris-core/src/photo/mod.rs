@@ -88,6 +88,9 @@ pub struct Photo {
     pub colour: Option<Colour>,
     pub(crate) version: Option<FileVersion>,
     pub(crate) animation_candidate: bool,
+    /// Keep BMP alpha and colour semantics when the system codecs would
+    /// interpret the bitmap differently. Its size still bounds mpv uploads.
+    pub bmp_requires_mpv: bool,
     /// Stored pixel size, before any rotation.
     pub size: Option<(u32, u32)>,
     /// EXIF or HEIF mirror in source space, before clockwise rotation.
@@ -276,6 +279,7 @@ fn finish_header(mut h: Header, fmt: PhotoFormat) -> Photo {
         size: h.size,
         version: None,
         animation_candidate: h.animation_candidate,
+        bmp_requires_mpv: fmt == PhotoFormat::Bmp && !h.opaque_rgb_bmp,
         mirror: h.mirror,
         rotate_cw: h.rotate_cw,
         exif_orientation: h.exif_orientation,
@@ -301,7 +305,10 @@ fn run_probe_with_goal<R: Read + Seek>(r: &mut R, fmt: PhotoFormat, goal: ProbeG
         PhotoFormat::Gif if goal == ProbeGoal::Full => {
             let _ = containers::gif(r, &mut h);
         }
-        PhotoFormat::Gif => {}
+        PhotoFormat::Bmp if goal == ProbeGoal::Full => {
+            let _ = containers::bmp(r, &mut h);
+        }
+        PhotoFormat::Gif | PhotoFormat::Bmp => {}
         PhotoFormat::Webp => {
             let _ = containers::webp(r, &mut h, goal);
         }
@@ -339,7 +346,7 @@ pub fn exif_orientation(path: &Path) -> u16 {
         PhotoFormat::Jpeg => {
             let _ = containers::jpeg(&mut r, &mut h, ProbeGoal::OrientationOnly);
         }
-        PhotoFormat::Gif => return 1,
+        PhotoFormat::Gif | PhotoFormat::Bmp => return 1,
         PhotoFormat::Png => {
             let _ = containers::png(&mut r, &mut h, ProbeGoal::OrientationOnly);
         }
@@ -471,6 +478,54 @@ mod tests {
     fn media(rel: &str) -> Option<PathBuf> {
         let p = media_root().join(rel);
         p.exists().then_some(p)
+    }
+
+    #[test]
+    fn bmp_probe_bounds_mpv_uploads_and_preserves_top_down_dimensions() {
+        let header = |w: i32, h: i32| {
+            let mut b = [0_u8; 54];
+            b[..2].copy_from_slice(b"BM");
+            b[10..14].copy_from_slice(&54_u32.to_le_bytes());
+            b[14..18].copy_from_slice(&40_u32.to_le_bytes());
+            b[18..22].copy_from_slice(&w.to_le_bytes());
+            b[22..26].copy_from_slice(&h.to_le_bytes());
+            b[26..30].copy_from_slice(&[1, 0, 24, 0]);
+            b
+        };
+        for (w, h, filter) in [
+            (17000, 1024, Some("scale=w=8192:h=-2")),
+            (2400, -17000, Some("scale=w=-2:h=8192")),
+            (8192, -4096, None),
+        ] {
+            let photo = probe_bytes(&header(w, h), Some("renamed.png"));
+            assert_eq!(photo.size, Some((w as u32, h.unsigned_abs())));
+            assert!(!photo.bmp_requires_mpv);
+            assert_eq!(photo.vf_chain(0).as_deref(), filter);
+            assert_eq!(photo.normalized_orientation(), Default::default());
+        }
+        for (w, h) in [(0, 1), (-1, 1), (1, 0), (1, i32::MIN)] {
+            assert_eq!(probe_bytes(&header(w, h), None).size, None);
+        }
+        let b = header(100, 200);
+        for n in 0..b.len() {
+            assert_eq!(probe_bytes(&b[..n], Some("sample.bmp")).size, None);
+        }
+        for i in [0, 10, 14, 26] {
+            let mut invalid = b;
+            invalid[i] = 0;
+            assert_eq!(probe_bytes(&invalid, Some("sample.bmp")).size, None);
+        }
+        for (len, bits, compression) in [(40, 32, 0), (40, 16, 3), (108, 24, 0), (124, 24, 0)] {
+            let mut data = header(17000, 1024).to_vec();
+            data.resize(14 + len, 0);
+            data[10] = (14 + len) as u8;
+            data[14] = len as u8;
+            data[28] = bits;
+            data[30] = compression;
+            let photo = probe_bytes(&data, None);
+            assert!(photo.bmp_requires_mpv);
+            assert_eq!(photo.vf_chain(0).as_deref(), Some("scale=w=8192:h=-2"));
+        }
     }
 
     #[test]

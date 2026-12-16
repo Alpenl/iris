@@ -109,7 +109,10 @@ impl Prepared {
             && self.target().is_some_and(|p| !photo::is_preview_format(p))
             && source.0 > 0
             && source.1 > 0
-            && self.photo.as_ref().and_then(|p| p.display_dimensions(0)) == Some(source);
+            && self
+                .photo
+                .as_ref()
+                .is_some_and(|p| !p.bmp_requires_mpv && p.display_dimensions(0) == Some(source));
         self.native_photo
     }
 }
@@ -316,6 +319,27 @@ mod tests {
         assert_eq!(s.native_photo_rotation(), Some(0));
         assert_eq!(s.display_flips(), (false, false));
         assert!(s.may_share_current_identity());
+    }
+
+    #[test]
+    fn system_decoders_must_not_replace_a_bmp_with_ambiguous_alpha() {
+        let dir = TestDir::new("bmp-alpha");
+        let path = dir.join("alpha.bmp");
+        // The fourth byte can be alpha even without an explicit bit mask.
+        let mut bmp = [0_u8; 58];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[2] = 58;
+        bmp[10] = 54;
+        bmp[14] = 40;
+        bmp[18] = 1;
+        bmp[22] = 1;
+        bmp[26] = 1;
+        bmp[28] = 32;
+        bmp[54..].copy_from_slice(&[0, 255, 0, 64]);
+        std::fs::write(&path, bmp).unwrap();
+        let mut prepared = prepare(&path, None).unwrap();
+        assert_eq!(prepared.photo.as_ref().unwrap().size, Some((1, 1)));
+        assert!(!prepared.select_native_photo((1, 1)));
     }
 
     #[test]

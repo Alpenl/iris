@@ -3,6 +3,7 @@
 from copy import deepcopy
 from pathlib import Path
 import runpy
+import struct
 import sys
 import unittest
 from unittest.mock import patch
@@ -18,7 +19,7 @@ def observations():
     for name, layouts in CHECKS["LAYOUTS"].items():
         playback = ((1, 100), (2, 550), (2, 1650), (3, 2300), (4, 3100)) if len(layouts) == 5 else ((0, 100), (0, 1200))
         samples[name] = [
-            dict(frame=i, paused=i == 2, ms=ms, native=name != "fallback.bmp",
+            dict(frame=i, paused=i == 2, ms=ms, native=name != "panorama.bmp",
                  rgb=[list(CHECKS["COLORS"][key]) for key in layout])
             for (i, ms), layout in zip(playback, layouts, strict=True)
         ]
@@ -48,20 +49,22 @@ class Animation(unittest.TestCase):
         self.assertEqual(data["motion.webp"].count(b"ANMF"), 3)
         self.assertNotIn(b"acTL", data["still.png"])
         self.assertNotIn(b"ANMF", data["still.webp"])
-        self.assertEqual(data["fallback.bmp"][:2], b"BM")
+        for name, size in (("still.bmp", (192, 128)), ("panorama.bmp", (17408, 272))):
+            self.assertEqual(data[name][:2], b"BM")
+            self.assertEqual(struct.unpack_from("<ii", data[name], 18), size)
 
-    def test_native_webp_and_real_mpv_handoff_must_both_be_observed(self):
+    def test_native_stills_and_real_mpv_handoff_must_both_be_observed(self):
         verify = CHECKS["verify_observations"]
-        for name, native in (("still.webp", False), ("still.webp", 1), ("fallback.bmp", True)):
+        for name, native in (("still.webp", False), ("still.webp", 1), ("still.bmp", False), ("panorama.bmp", True)):
             data = observations()
             data["handoffs"][-1][name][-1]["native"] = native
             with self.subTest(name=name, native=native), self.assertRaises(ValueError):
                 verify(data)
         data = observations()
-        del data["samples"]["fallback.bmp"]
+        del data["samples"]["panorama.bmp"]
         with self.assertRaises(ValueError):
             verify(data)
-        for name in ("still.webp", "fallback.bmp"):
+        for name in ("still.webp", "still.bmp", "panorama.bmp"):
             data = observations()
             for row in data["handoffs"][0][name]:
                 row["ms"] += CHECKS["PRESENTATION_LIMIT_MS"]
@@ -116,7 +119,7 @@ class Animation(unittest.TestCase):
             elif change == "black":
                 rows.insert(0, dict(frame=0, paused=False, ms=20, native=True, rgb=[[0, 0, 0]] * 2))
             elif change == "old-swap":
-                rows.insert(0, dict(frame=0, paused=False, ms=20, native=True, rgb=[[0, 255, 0]] * 2))
+                rows.insert(0, dict(frame=0, paused=False, ms=20, native=True, rgb=[[0, 0, 255]] * 2))
             elif change == "stale":
                 rows[-1]["rgb"] = [[255, 0, 0]] * 2
             else:

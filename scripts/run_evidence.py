@@ -37,7 +37,7 @@ PHOTO_INPUTS = {
     "photo-detail": {"detail.png"},
     "photo-culling": {"a.png", "b.png", "c.png", "d.png"},
     "photo-animation": {"motion.gif", "motion.apng", "poster.png", "motion.webp", "still.png", "still.webp",
-                        "fallback.bmp"},
+                        "still.bmp", "panorama.bmp"},
     "photo-gallery": {"cards.json"},
     "photo-reading": {"dates:0.png", "dates:1.png", "dates:2.png", "broken:a.png", "broken:b.png", "broken:c.png",
                       "none:a.png", "none:b.png", "detail:tall.png", "detail:alpha.png"},

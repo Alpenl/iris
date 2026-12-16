@@ -1,4 +1,4 @@
-//! Image container header parsers (JPEG, GIF, PNG, WebP, HEIF/AVIF, TIFF) with
+//! Image container header parsers (JPEG, GIF, BMP, PNG, WebP, HEIF/AVIF, TIFF) with
 //! magic-byte-first format sniffing.
 
 use std::io::{Read, Seek, SeekFrom};
@@ -40,6 +40,7 @@ impl ProbeGoal {
 pub(super) enum PhotoFormat {
     Jpeg,
     Gif,
+    Bmp,
     Png,
     Webp,
     Heif,
@@ -52,6 +53,9 @@ pub(super) fn detect_photo_format(magic: &[u8], hint: Option<&str>) -> Option<Ph
     }
     if matches!(magic.get(..6), Some(b"GIF87a" | b"GIF89a")) {
         return Some(PhotoFormat::Gif);
+    }
+    if magic.starts_with(b"BM") {
+        return Some(PhotoFormat::Bmp);
     }
     if magic.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
         return Some(PhotoFormat::Png);
@@ -101,6 +105,7 @@ pub(super) struct Header {
     /// The JPEG reader stopped just after the first main-image SOS marker.
     pub jpeg_scan: bool,
     pub animation_candidate: bool,
+    pub opaque_rgb_bmp: bool,
     pub exif: Option<ExifSummary>,
     pub capture_time: Option<exif::CaptureTime>,
 }
@@ -222,6 +227,42 @@ pub(super) fn jpeg<R: Read + Seek>(r: &mut R, h: &mut Header, goal: ProbeGoal) -
             r.seek(SeekFrom::Current(body as i64)).ok()?;
         }
     }
+    Some(())
+}
+
+/// Read only the file and DIB headers. Negative height specifies scanline
+/// storage order, which the decoder handles, not a display transform.
+pub(super) fn bmp<R: Read>(r: &mut R, h: &mut Header) -> Option<()> {
+    let file = read_exact_array::<14, _>(r)?;
+    let offset = u32::from_le_bytes(file[10..14].try_into().ok()?);
+    let len = u32::from_le_bytes(read_exact_array(r)?);
+    if &file[..2] != b"BM"
+        || !matches!(len, 12 | 40 | 52 | 56 | 64 | 108 | 124)
+        || offset < 14 + len
+    {
+        return None;
+    }
+    let mut dib = [0_u8; 124];
+    r.read_exact(&mut dib[4..len as usize]).ok()?;
+    let (width, height, planes) = if len == 12 {
+        let w = u16::from_le_bytes([dib[4], dib[5]]);
+        let h = u16::from_le_bytes([dib[6], dib[7]]);
+        (u32::from(w), u32::from(h), 8)
+    } else {
+        let w = i32::from_le_bytes(dib[4..8].try_into().ok()?);
+        let h = i32::from_le_bytes(dib[8..12].try_into().ok()?);
+        (u32::try_from(w).ok()?, h.checked_abs()? as u32, 12)
+    };
+    if width == 0 || height == 0 || dib[planes..planes + 2] != [1, 0] {
+        return None;
+    }
+    // BITMAPINFOHEADER + BI_RGB only. System decoders may ignore byte
+    // four of a 32-bit pixel, while mpv preserves it as alpha. Later DIB
+    // versions can also carry colour spaces, profiles or channel masks.
+    h.opaque_rgb_bmp = len == 40
+        && matches!(u16::from_le_bytes([dib[14], dib[15]]), 1 | 4 | 8 | 16 | 24)
+        && dib[16..20] == [0; 4];
+    h.size = Some((width, height));
     Some(())
 }
 

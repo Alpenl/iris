@@ -241,7 +241,7 @@ pub fn probe_capture_time_with_buf(
     scratch.resize(prefix_len, 0);
     file.read_exact(scratch).ok()?;
     let fmt = detect_photo_format(scratch, None)?;
-    if fmt == PhotoFormat::Gif {
+    if matches!(fmt, PhotoFormat::Gif | PhotoFormat::Bmp) {
         return None;
     }
     let mut input = LocalSparse {

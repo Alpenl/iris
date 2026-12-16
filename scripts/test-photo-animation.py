@@ -32,16 +32,17 @@ LAYOUTS = {
     "motion.webp": ("RR", "GR", "GR", "GB", "RR"),
     "still.png": ("MM", "MM"),
     "still.webp": ("YY", "YY"),
-    "fallback.bmp": ("GG", "GG"),
+    "still.bmp": ("GG", "GG"),
+    "panorama.bmp": ("BB", "BB"),
 }
 PAUSE_MS = max(HOLDS) + 200
 # The mpv load event precedes presentation. Track any outgoing surface until
 # the first new pixels, then require another matching still after a full hold.
-OUTGOING = {"still.png": "RR", "still.webp": "MM", "fallback.bmp": "YY"}
+OUTGOING = {"still.png": "RR", "still.webp": "MM", "still.bmp": "YY", "panorama.bmp": "GG"}
 PRESENTATION_LIMIT_MS = 1000
 # The first transition exercises a cold swap chain. Repeat with a populated
 # buffer so a previous still cannot stand in for the next native scene.
-# Leave green in mpv after each round. Accidentally revealing it during
+# Leave blue in mpv after each round. Accidentally revealing it during
 # the next red → magenta handoff must fail, even on the third iteration.
 HANDOFF = ("motion.webp", *STILLS)
 REPEATS = 2
@@ -122,7 +123,7 @@ def verify_observations(data):
 def verify_samples(samples):
     for name, rows in samples.items():
         layouts = LAYOUTS[name]
-        expected_native = name != "fallback.bmp"
+        expected_native = name != "panorama.bmp"
         if not isinstance(rows, list) or not 2 <= len(rows) <= 64:
             raise ValueError(f"missing or excessive captures for {name}")
         if name in MOTION:
@@ -286,6 +287,9 @@ def observe(s, path, foreground):
             return True
 
         wait(presented, bool, f"visible {path.name}", timeout=PRESENTATION_LIMIT_MS / 1000)
+        if path.name == "panorama.bmp":
+            size = tuple(s.get_prop(f"video-out-params/{axis}") for axis in ("w", "h"))
+            check(size == ("8192", "128"), f"unexpected mpv panorama output {size}")
         time.sleep(PAUSE_MS / 1000)
         capture(0)
         return [*samples, read_pixels(shots[-1])]

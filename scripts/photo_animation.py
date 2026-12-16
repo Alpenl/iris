@@ -8,7 +8,7 @@ SIZE = (192, 128)
 HOLDS = (500, 650, 800)
 RED, GREEN, BLUE = (255, 0, 0), (0, 255, 0), (0, 0, 255)
 MOTION = ("motion.gif", "motion.apng", "poster.png", "motion.webp")
-STILLS = ("still.png", "still.webp", "fallback.bmp")
+STILLS = ("still.png", "still.webp", "still.bmp", "panorama.bmp")
 
 
 def _gif():
@@ -95,11 +95,8 @@ def _webp(animated):
     return _riff(b"RIFF", data)
 
 
-def _bmp():
-    # The native photo pipeline does not handle BMP. Keep a real mpv
-    # handoff after the opaque WebP, with distinct green pixels.
-    w, h = SIZE
-    row = (bytes(reversed(GREEN)) * w).ljust((w * 3 + 3) & ~3, b"\0")
+def _bmp(w, h, rgb):
+    row = (bytes(reversed(rgb)) * w).ljust((w * 3 + 3) & ~3, b"\0")
     pixels = row * h
     header = pack("<2sI4xI", b"BM", 54 + len(pixels), 54)
     info = pack("<IiiHHII16x", 40, w, h, 1, 24, 0, len(pixels))
@@ -109,7 +106,9 @@ def _bmp():
 def fixtures():
     return {"motion.gif": _gif(), "motion.apng": _png(True), "poster.png": _png(True, True),
             "motion.webp": _webp(True), "still.png": _png(False), "still.webp": _webp(False),
-            "fallback.bmp": _bmp()}
+            "still.bmp": _bmp(*SIZE, GREEN),
+            # Exceeds the 16384 native limit. mpv must scale to 8192 × 128.
+            "panorama.bmp": _bmp(17408, 272, BLUE)}
 
 
 def write_samples(folder: Path):

@@ -5,15 +5,16 @@ use std::io::{BufReader, Read, Seek};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
+use image::ImageFormat;
 use iris_core::geometry::OrientationTransform;
 use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
-    GUID_WICPixelFormat8bppGray, GUID_WICPixelFormat8bppIndexed, GUID_WICPixelFormat24bppBGR,
-    GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppPBGRA, IWICBitmapFrameDecode,
-    IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
-    WICBitmapPaletteTypeCustom, WICColorContextExifColorSpace, WICColorContextProfile,
-    WICDecodeMetadataCacheOnDemand,
+    CLSID_WICImagingFactory, GUID_ContainerFormatBmp, GUID_ContainerFormatJpeg,
+    GUID_ContainerFormatPng, GUID_WICPixelFormat8bppGray, GUID_WICPixelFormat8bppIndexed,
+    GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppPBGRA,
+    IWICBitmapFrameDecode, IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone,
+    WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICColorContextExifColorSpace,
+    WICColorContextProfile, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -56,7 +57,7 @@ fn scaled_size((w, h): (u32, u32), max_edge: u32) -> Option<(u32, u32)> {
 
 /// WIC's PNG decoder can expose an APNG as just its first frame. Check the container
 /// before entering WIC, with the same bounded header reader used by the image crate.
-fn still_format(path: &Path) -> Option<image::ImageFormat> {
+fn still_format(path: &Path) -> Option<ImageFormat> {
     let mut file = File::open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > 256 << 20 {
@@ -65,8 +66,8 @@ fn still_format(path: &Path) -> Option<image::ImageFormat> {
     let mut signature = [0; 12];
     file.read_exact(&mut signature).ok()?;
     match image::guess_format(&signature).ok()? {
-        format @ (image::ImageFormat::Jpeg | image::ImageFormat::WebP) => Some(format),
-        image::ImageFormat::Png => {
+        format @ (ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Bmp) => Some(format),
+        ImageFormat::Png => {
             file.rewind().ok()?;
             let mut limits = image::Limits::default();
             limits.max_alloc = Some(8 << 20);
@@ -82,7 +83,7 @@ fn still_format(path: &Path) -> Option<image::ImageFormat> {
             {
                 return None;
             }
-            Some(image::ImageFormat::Png)
+            Some(ImageFormat::Png)
         }
         _ => None,
     }
@@ -185,9 +186,10 @@ pub(crate) fn decode_photo(path: &Path, max_edge: u32) -> Option<PhotoPixels> {
     let (w, h) = scaled_size(original, max_edge)?;
     let exif = header.normalized_orientation();
     let container = match format {
-        image::ImageFormat::Jpeg => GUID_ContainerFormatJpeg,
-        image::ImageFormat::Png => GUID_ContainerFormatPng,
-        image::ImageFormat::WebP if header.colour.is_none() => {
+        ImageFormat::Bmp if !header.bmp_requires_mpv => GUID_ContainerFormatBmp,
+        ImageFormat::Jpeg => GUID_ContainerFormatJpeg,
+        ImageFormat::Png => GUID_ContainerFormatPng,
+        ImageFormat::WebP if header.colour.is_none() => {
             return still_webp(path, original, (w, h), exif);
         }
         _ => return None,
@@ -226,7 +228,14 @@ pub(crate) fn decode_photo(path: &Path, max_edge: u32) -> Option<PhotoPixels> {
         if (sw, sh) != original {
             return None;
         }
-        let mut source = srgb(&factory, &frame, header.colour.is_some())?;
+        // The accepted BI_RGB header cannot contain a profile and the BMP
+        // codec need not expose WIC colour contexts. Indexed palettes still
+        // go through the same scaler and PBGRA conversion as other sources.
+        let mut source = if container == GUID_ContainerFormatBmp {
+            frame.cast::<IWICBitmapSource>().ok()?
+        } else {
+            srgb(&factory, &frame, header.colour.is_some())?
+        };
         if (w, h) != original {
             let scaler = factory.CreateBitmapScaler().ok()?;
             scaler
@@ -324,6 +333,33 @@ mod tests {
         assert_eq!(frame.size, (2, 1));
         assert_eq!(frame.bytes, 8);
         assert_eq!(&*frame.bgra, &[0, 0, 255, 255, 128, 0, 0, 128]);
+    }
+
+    #[test]
+    fn photo_wic_bmp_respects_row_order_and_padding() {
+        // 1 × 2, 24-bit BI_RGB. Padding bytes must never become alpha.
+        let mut bmp = [0_u8; 62];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[2] = 62;
+        bmp[10] = 54;
+        bmp[14] = 40;
+        bmp[18] = 1;
+        bmp[26] = 1;
+        bmp[28] = 24;
+        bmp[34] = 8;
+        bmp[54..].copy_from_slice(&[0, 0, 255, 0, 255, 0, 0, 0]);
+        for height in [2_i32, -2] {
+            bmp[22..26].copy_from_slice(&height.to_le_bytes());
+            let frame = decode(&bmp, 32).expect("opaque WIC BMP");
+            assert_eq!(frame.source, (1, 2));
+            let top = if height < 0 { 0 } else { 255 };
+            assert_eq!(
+                &*frame.bgra,
+                &[top, 0, 255 - top, 255, 255 - top, 0, top, 255]
+            );
+        }
+        bmp[28] = 32;
+        assert!(decode(&bmp, 32).is_none());
     }
 
     #[test]
