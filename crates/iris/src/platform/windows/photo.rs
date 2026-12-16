@@ -554,12 +554,10 @@ mod tests {
         let preview = decode(&data, 96).unwrap();
         assert_eq!(preview.source, (4096, 2049));
         assert_eq!(preview.size, (96, 48));
-        assert!(
-            preview
-                .bgra
-                .chunks_exact(4)
-                .all(|p| p == [0, 255, 255, 255])
-        );
+        let (pixels, remainder) = preview.bgra.as_chunks::<4>();
+        assert!(remainder.is_empty());
+        assert_eq!(pixels.len(), 96 * 48);
+        assert!(pixels.iter().all(|&p| p == [0, 255, 255, 255]));
 
         // RGB fits in 200 MiB at 8192 x 6401, but VP8L's RGBA workspace does not.
         data[21..25].copy_from_slice(&(8191_u32 | (6400 << 14)).to_le_bytes());
