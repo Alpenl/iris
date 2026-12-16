@@ -1,4 +1,4 @@
-name: Iris photo desktop checks
+name: Iris photo and workbench desktop checks
 description: Sample the display on disposable hosted desktops and retain only redacted receipts.
 runs:
   using: composite
@@ -39,6 +39,18 @@ runs:
           required+=(--require-matrix)
         fi
         python -B scripts/dev.py report "${required[@]}" --github-summary --format json --output target/v2-ci/photo-desktop.json
+    - name: Exercise lazy activation, safe recovery, dials, video and sibling windows
+      if: ${{ !cancelled() && steps.graphics.outputs.available == 'true' }}
+      shell: bash
+      env:
+        PYTHONUTF8: '1'
+      run: |
+        binary=target/debug/iris
+        if [[ "$RUNNER_OS" == Windows ]]; then binary+=.exe; fi
+        fixtures="$RUNNER_TEMP/v2-wasm-fixtures"
+        python -B scripts/test-window-interactions.py --bin "$binary" \
+          --workbench-suite "$fixtures/examples" --movie "$fixtures/workbench.mp4" \
+          --output-report target/v2-ci/workbench-desktop.json
     - name: Preserve desktop receipts without uploading screenshots or logs
       if: ${{ !cancelled() && steps.graphics.outcome == 'success' }}
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -56,5 +68,6 @@ runs:
           target/v2-contracts/photo-detail*.json
           target/v2-contracts/photo-matrix*.json
           target/v2-ci/photo-desktop.json
+          target/v2-ci/workbench-desktop.json
         if-no-files-found: error
         retention-days: 7

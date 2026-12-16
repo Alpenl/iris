@@ -7,12 +7,14 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
 };
 
 pub(super) struct Server {
     pub(super) origin: String,
     stop: Arc<AtomicBool>,
+    release_listing: mpsc::Sender<()>,
     seen: Arc<Mutex<Vec<String>>>,
     join: Option<std::thread::JoinHandle<()>>,
 }
@@ -25,10 +27,11 @@ impl Server {
         let stop = Arc::new(AtomicBool::new(false));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (quit, requests) = (stop.clone(), seen.clone());
+        let (release_listing, gate) = mpsc::channel();
         let join = std::thread::spawn(move || {
             while !quit.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((stream, _)) => serve(stream, &requests),
+                    Ok((stream, _)) => serve(stream, &requests, &gate),
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5))
                     }
@@ -40,6 +43,7 @@ impl Server {
             origin,
             stop,
             seen,
+            release_listing,
             join: Some(join),
         }
     }
@@ -47,6 +51,7 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        let _ = self.release_listing.send(());
         self.stop.store(true, Ordering::Release);
         let joined = self.join.take().unwrap().join();
         if !std::thread::panicking() {
@@ -55,7 +60,7 @@ impl Drop for Server {
     }
 }
 
-fn serve(mut stream: TcpStream, seen: &Mutex<Vec<String>>) {
+fn serve(mut stream: TcpStream, seen: &Mutex<Vec<String>>, gate: &mpsc::Receiver<()>) {
     stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -100,6 +105,15 @@ fn serve(mut stream: TcpStream, seen: &Mutex<Vec<String>>) {
         ),
         "host must forward the explicitly authorized credentials"
     );
+    if header.starts_with("PROPFIND /dav/pending") {
+        // Let the other window cancel after the server has received the
+        // authenticated request. Its connection may be closed by then.
+        gate.recv_timeout(Duration::from_secs(60)).unwrap();
+        let _ = stream.write_all(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return;
+    }
     let mut listing = String::new();
     let (status, mime, body): (&str, &str, &[u8]) = if header.starts_with("PROPFIND /dav/large")
         || header.starts_with("PROPFIND /dav/overflow")
@@ -120,6 +134,8 @@ fn serve(mut stream: TcpStream, seen: &Mutex<Vec<String>>) {
         }
         listing.push_str("</d:multistatus>");
         ("207 Multi-Status", "application/xml", listing.as_bytes())
+    } else if header.starts_with("PROPFIND /dav/expired") {
+        ("401 Unauthorized", "text/plain", b"")
     } else if header.starts_with("PROPFIND /dav/") {
         (
             "207 Multi-Status",
@@ -268,8 +284,27 @@ fn official_webdav_wasm_requires_host_consent_and_preserves_sources_across_reope
     assert_eq!(fetch_loopback_body(&other.url, 4096), bytes);
     other.stream.advance_seek().unwrap();
     assert_eq!(fixture.host.control_stores_used(), 1);
-    let (view, _) = browser.browse("iris.webdav", target()).unwrap();
+    let pending = BrowseTarget {
+        folder: Some("/pending".into()),
+        ..target()
+    };
+    let (view, _) = browser.browse("iris.webdav", pending).unwrap();
+    wait(|| {
+        server
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.starts_with("PROPFIND /dav/pending"))
+    });
     browser.close_view("iris.webdav", view).unwrap();
+    server.release_listing.send(()).unwrap();
+    // A late 503 from the closed view must not reach the replacement view.
+    let (_, request) = browser.browse("iris.webdav", target()).unwrap();
+    assert_eq!(
+        await_page(&mut browser, request).entries[0].id,
+        "/movie.mp4"
+    );
     assert_eq!(
         fetch_loopback_body(&other.stream.root_url().unwrap(), 4096),
         bytes
@@ -461,6 +496,24 @@ fn official_webdav_wasm_pages_large_directory_and_rejects_overflow() {
         start.elapsed()
     );
 
+    // The same credentials worked for the previous page. A subsequent
+    // challenge must not be hidden by a stale listing or an automatic retry.
+    let (_, expired) = one.browse("iris.webdav", folder("/expired")).unwrap();
+    wait(|| {
+        for notice in one.poll().notices {
+            match notice {
+                Notice::Page { .. } => panic!("expired credentials returned a listing"),
+                Notice::SourceError { request, error, .. } => {
+                    assert_eq!(request, expired);
+                    assert_eq!(error.kind, iris_api::SourceErrorKind::Auth);
+                    assert_eq!(error.focus_field.as_deref(), Some("password"));
+                    return true;
+                }
+                other => check_errors(&[other]),
+            }
+        }
+        false
+    });
     let (_, rejected) = one.browse("iris.webdav", folder("/overflow")).unwrap();
     wait(|| {
         for notice in one.poll().notices {
@@ -478,6 +531,16 @@ fn official_webdav_wasm_pages_large_directory_and_rejects_overflow() {
     });
     let (_, request) = one.browse("iris.webdav", target()).unwrap();
     assert_eq!(await_page(&mut one, request).entries[0].id, "/movie.mp4");
+    assert_eq!(
+        server
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.starts_with("PROPFIND /dav/expired"))
+            .count(),
+        1
+    );
     drop(one);
     fixture.shutdown();
 }

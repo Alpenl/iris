@@ -135,3 +135,38 @@ python3 -B scripts/test-window-interactions.py --bin "$BIN" --workbench-video "$
 2. 用 VoiceOver 和 Windows 讲述人分别听取进度环的名称、角色、当前值，实际调节并切换焦点后返回。
 3. 播放中跨屏、进入全屏、物理拔除外接显示器并重新连接，核对主窗、歌词窗和视频底层位置、连续播放和退出回收。
 4. 用实际输入设备与屏幕呈现计时校准软件观测结果。
+
+## 8. 可重复的实窗验收
+
+2026-12-16 合入 #268 后，双窗实测复现了唱盘恢复焦点后空格键无效。没有视频视口时，工作台的焦点节点缺少媒体快捷键上下文。现在它和普通视口共用按键规则，同时保留遮挡层、输入框和侧栏的优先级。
+
+在独立桌面上运行以下命令。Windows 使用 `target/debug/iris.exe`。需要本机 ffmpeg 支持 libx264，或通过 `--movie` 指定和 CI 相同的 100 秒、4 fps 红色视频。Windows 会采样应用所在桌面区域，测试期间请勿遮挡窗口。
+
+```sh
+cargo build --locked -p iris --bin iris --features iris/devtools
+python3 -B scripts/build-example-plugins.py
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris \
+  --workbench-suite target/plugin-v2/examples --output-report target/workbench-desktop.json
+```
+
+[桌面脚本](../../scripts/test-window-interactions.py)用全新临时配置分别检查以下流程。Checks 的 `photo_desktop` 使用相同的调试程序和本轮已校验的示例包，成功后上传 JSON。缺少图形设备时保留原因。
+
+- 普通和安全进程分别持有配置锁时，第二个普通和安全进程按预期退出。损坏的启动记录保留原件。合成连续两次启动失败，检查非交互环境选择安全模式、执行计数为零和本地照片可用。此项未点击原生对话框。
+- 打开照片和菜单，比较仅内置、另装 50 个包、单项命中和安全模式，禁用后正常重启。
+- 两种唱盘检查真实落点、单次提交、取消、键盘与双环，Windows 还通过 UI Automation 检查焦点和旧控件失效。影院切页后验证空格及三个尺寸下的原生画面。
+- 两个窗口分别使用唱盘和影院。打开第二个视频暂停前窗，重复打开歌词窗、全屏往返、聚焦和切换播放权，打开原生照片不暂停音视频，退出工作台后检查关联窗回收、兄弟窗口进度和末窗退出。
+
+[官方 WebDAV 用例](../../crates/iris-plugin-host/tests/support/official_webdav.rs)等待服务端收到请求才关闭目录，放行迟到的 503 后验证新目录与两路供流。另在 10,000 项分页后返回 401，核对认证错误、密码字段提示、单次请求和后续可用性。回环服务可控地复现这些响应，外部服务商的实际网络和自然过期仍需另测。
+
+### 默认播放器配对采样
+
+准备相同媒体 SDK 下分别由 `34172aa1` 和候选代码构建的 `--release --features iris/devtools` 可执行文件。每次开新进程、配置目录和控制端点。下列命令另需 ffmpeg 和 AAC 编码器。Windows 需额外传入 `--allow-desktop-capture`。
+
+```sh
+ffmpeg -nostdin -f lavfi -i color=c=red:s=1280x720:r=24:d=24 \
+  -f lavfi -i anullsrc=r=48000:cl=stereo -t 24 -c:v libx264 -pix_fmt yuv420p -c:a aac target/red.mp4
+python3 -B scripts/bench_workbench.py --baseline "$BASELINE" --candidate "$CANDIDATE" \
+  --movie target/red.mp4 --pairs 8 --output target/workbench-pairs.json
+```
+
+[配对脚本](../../scripts/bench_workbench.py)保留预热对和二进制、媒体摘要。比较时排除第 0 对。控制连接重试间隔为 2 ms，分别记录进程启动到连接、首次 UI 回复、打开到视频参数、首次观察到红色、按键处理及暂停属性可读的时间。macOS 取本窗截图，Windows 仅取前台 Iris 客户区中心的桌面像素。两者包含采样耗时，不代表面板扫描时刻。macOS 唤醒计数来自进程，Windows C1、C2、C3 转换计数来自整机，不能归因到单个进程。音频检查包含输出时钟和 mpv 下溢警告。

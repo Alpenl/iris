@@ -1142,7 +1142,7 @@ def check_workbench_dial(session, package, movie):
     seeks, _, cx, cy, r, start, sweep = open_dial(plugin)
     if plugin == "example.amber-dial-marks":
         wait(lambda: plugin_counters(session),
-             lambda c: c["instances"] == 1 and c["calls"] > 0, "chapter marks guest")
+             lambda c: c["instances"] == 1 and c["calls"] > 0, "chapter marks guest", timeout=60, interval=0.1)
     # A normal secondary window must not inherit the temporary workbench size.
     check(reply(session, "new-window") == "ok", "new window failed")
     wait(lambda: interaction(session), lambda r: r["window_id"] != primary, "second primary")
@@ -1227,12 +1227,202 @@ def check_workbench_dial(session, package, movie):
     return report
 
 
+def make_movie(movie, source):
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i",
+        f"{source}duration={DURATION}:size=256x144:rate=4", "-an", "-c:v", "libx264",
+        "-g", "4", "-crf", "28", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart", str(movie),
+    ], check=True)
+
+
+def check_startup_recovery(binary):
+    """Exercise the real profile lock and noninteractive crash-loop choice."""
+    results = {}
+    for mode in ("normal", "explicit", "crash_loop", "damaged"):
+        profile = tempfile.TemporaryDirectory(prefix="iris-recovery-")
+        with profile as folder:
+            root = Path(folder)
+            health = root / "startup-health.json"
+            damaged = b'{"version":1,'
+            if mode == "crash_loop":
+                health.write_text(json.dumps(dict(version=1, consecutive_incomplete_starts=1,
+                                                  in_progress=True, in_progress_pid=999999,
+                                                  in_progress_started_ms=1, last_success_ms=None)),
+                                  encoding="utf-8")
+            elif mode == "damaged":
+                health.write_bytes(damaged)
+            with IrisHarnessSession(binary, profile=profile, safe_mode=mode == "explicit") as session:
+                reason = {"crash_loop": "Some(CrashLoopPrompt)", "explicit": "Some(CliFlag)"}.get(mode, "None")
+                before = plugin_counters(session)
+                check(before["reason"] == reason, before)
+                codes = []
+                if mode in ("normal", "explicit"):
+                    env = {k: v for k, v in os.environ.items() if not k.startswith("IRIS_")}
+                    env.update(IRIS_HEADLESS="1", IRIS_SETTINGS=str(root / "settings.conf"),
+                               IRIS_PLUGINS_V2=str(root / "plugins-v2"), IRIS_LOG_DIR=str(root / "logs"),
+                               IRIS_TEST_VAULT=str(root / "vault.json"))
+                    for flags in ([], ["--safe-mode"]):
+                        code = subprocess.run([binary, *flags], env=env, capture_output=True, timeout=15).returncode
+                        check(code == (0 if flags else 1), f"unexpected second launch status {code}")
+                        codes.append(code)
+                session.open_and_wait(ui["write_synthetic_test_png"](root / "local.png"))
+                check(interaction(session)["photo_native"], "local playback after recovery")
+                after = plugin_counters(session)
+                check(after["reason"] == reason, "secondary launch changed primary mode")
+                if reason != "None":
+                    check(after["safe"] == "true" and not any(
+                        after[k] for k in ("compiles", "instances", "calls", "active", "standby")
+                    ), after)
+                results[mode] = dict(counters=after, second_launch_exit_codes=codes)
+                reply(session, "close-window")
+                check(session.proc.wait(timeout=12) == 0, "recovery shutdown failed")
+            if mode == "damaged":
+                check(health.read_bytes() == damaged, "startup overwrote damaged health data")
+    return results
+
+
+def check_workbench_windows(session, examples, movie):
+    """Real mpv sessions with independent workbenches and a single timed playback owner."""
+    dial, cinema = "example.amber-dial", "example.deep-cinema"
+    for plugin in (dial, cinema):
+        session.install_dev_plugin(examples / (plugin + ".irisplugin"), expected_plugin_id=plugin)
+
+    def workbench(plugin, count):
+        wait(lambda: reply(session, "workbench"), lambda r: r == f"{plugin} false {count}",
+             f"{plugin} with {count} native windows")
+
+    def enter(plugin, count):
+        reply(session, "workbench open " + plugin)
+        wait(lambda: reply(session, "workbench"), lambda r: r == f"- true {count}", "consent")
+        key(session, "enter")
+        workbench(plugin, count)
+
+    def paused(expected):
+        wait(lambda: session.get_prop("pause"), lambda p: p == ("yes" if expected else "no"),
+             "paused" if expected else "playing")
+
+    def position():
+        return number(session, "time-pos")
+
+    def advancing(seconds=0.25):
+        paused(False)
+        start = wait(position, lambda t: t is not None, "initial playback position")
+        wait(position, lambda t: t is not None and t > start + seconds, "playback advancing")
+
+    def new_window(previous):
+        check(reply(session, "new-window") == "ok", "new window failed")
+        return wait(lambda: interaction(session)["window_id"], lambda w: w != previous, "new window")
+
+    def close_to(count):
+        check(reply(session, "close-window") == "ok", "close window failed")
+        wait(lambda: json.loads(reply(session, "windows")), lambda ws: len(ws) == count, "primary count")
+
+    primary = interaction(session)["window_id"]
+    session.open_and_wait(movie)
+    session.resize(1000, 672)
+    enter(dial, 1)
+    advancing()
+    secondary = new_window(primary)
+    other = movie.with_name("second.mp4")
+    shutil.copyfile(movie, other)
+    session.open_and_wait(other)
+    session.send("mpv seek 15 absolute+exact")
+    wait(position, lambda p: p is not None and p >= 14.6, "second media seek")
+    enter(cinema, 2)
+    advancing()
+    focus_window(session, primary)
+    workbench(dial, 2)
+    paused(True)
+    at_pause = position()
+    for _ in range(2):
+        reply(session, "workbench aux lyrics")
+        workbench(dial, 3)
+    focus_window(session, secondary)
+    workbench(cinema, 3)
+    for fullscreen in ("true", "false"):
+        key(session, "f")
+        wait(lambda: reply(session, "state"), lambda r: f" fullscreen={fullscreen} " in r,
+             "fullscreen " + fullscreen)
+        # AppKit updates the flag before the Space transition finishes.
+        # Check sustained playback across the animation before toggling again.
+        advancing(1.25)
+    focus_window(session, primary)
+    workbench(dial, 3)
+    check(abs(position() - at_pause) < 0.4, "paused media advanced in the background")
+    key(session, "space")
+    advancing()
+    focus_window(session, secondary)
+    paused(True)
+    other_pause = position()
+    check(other_pause >= 14.6, "second window lost its media")
+    # A native photo must not claim playback, even in a newly focused window.
+    new_window(secondary)
+    session.open_and_wait(ui["write_synthetic_test_png"](session.private_dir / "photo.png"))
+    check(interaction(session)["photo_native"], "expected native photo")
+    close_to(2)
+    focus_window(session, primary)
+    workbench(dial, 3)
+    advancing()
+    reply(session, "workbench exit")
+    workbench("-", 2)
+    advancing()
+    focus_window(session, secondary)
+    workbench(cinema, 2)
+    paused(True)
+    check(abs(position() - other_pause) < 0.4, "photo or workbench exit changed sibling playback")
+    close_to(1)
+    focus_window(session, primary)
+    workbench("-", 1)
+    advancing()
+    reply(session, "close-window")
+    check(session.proc.wait(timeout=12) == 0, "last window did not exit cleanly")
+    return dict(first_paused_s=at_pause, second_paused_s=other_pause, photo_kept_playback=True,
+                fullscreen_roundtrip=True, lyrics_closed=True, last_window_exit=True)
+
+
+def check_workbench_suite(binary, examples, movie):
+    """Run the desktop contracts in fresh profiles. Preserve only structured observations."""
+    results = {}
+    with tempfile.TemporaryDirectory(prefix="iris-workbench-") as folder:
+        clip = Path(folder) / "clip.mp4"
+        if movie:
+            shutil.copyfile(movie, clip)
+        else:
+            make_movie(clip, "color=c=red:")
+        for case in ("recovery", "lifecycle", "amber-dial", "amber-dial-marks", "deep-cinema", "windows"):
+            print(f"Checking workbench {case}", flush=True)
+            if case == "recovery":
+                results[case] = check_startup_recovery(binary)
+            elif case == "lifecycle":
+                results[case] = check_plugin_lifecycle(binary, examples / "example.watch-stats.irisplugin")
+            else:
+                with IrisHarnessSession(binary) as session:
+                    focus_test_window(session)
+                    if case == "windows":
+                        results[case] = check_workbench_windows(session, examples, clip)
+                    else:
+                        fixture = examples / f"example.{case}.irisplugin"
+                        local = session.private_dir / clip.name
+                        shutil.copyfile(clip, local)
+                        session.open_and_wait(local)
+                        check(session.pause_playback(), "pause failed")
+                        wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "initial pause")
+                        if case == "deep-cinema":
+                            results[case] = check_workbench_video(session, fixture)
+                        else:
+                            results[case] = check_workbench_dial(session, fixture, local)
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, required=True)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--sweep", type=int, default=0, help="Only run N oversubscribed timeline passes")
     mode.add_argument("--covers", type=int, default=0, help="Only run N full directory passes")
+    mode.add_argument("--workbench-suite", type=Path, metavar="EXAMPLES", help="Run all desktop workbench contracts")
+    parser.add_argument("--movie", type=Path, help="Use the prebuilt 100-second red clip for --workbench-suite")
     mode.add_argument("--workbench-video", type=Path, metavar="PACKAGE", help="Check Deep Cinema native pixels on an unobstructed test desktop")
     mode.add_argument("--workbench-dial", type=Path, metavar="PACKAGE", help="Test the Amber Dial .irisplugin with real playback")
     mode.add_argument("--plugin-lifecycle", type=Path, metavar="WATCH_STATS", help="Test lazy activation and safe launch with 50 copies of the watch-stats example")
@@ -1243,6 +1433,11 @@ def main():
     if args.sweep < 0 or args.covers < 0:
         parser.error("pass counts must be nonnegative")
     log = args.output_report.with_suffix(".log") if args.output_report else None
+    if args.workbench_suite:
+        report = check_workbench_suite(args.bin.resolve(), args.workbench_suite.resolve(), args.movie)
+        return write_report(report, args.output_report)
+    if args.movie:
+        parser.error("--movie requires --workbench-suite")
     if args.plugin_lifecycle:
         return write_report(check_plugin_lifecycle(args.bin.resolve(), args.plugin_lifecycle), args.output_report)
     if args.inline_focus:
@@ -1268,12 +1463,7 @@ def main():
         folder.mkdir()
         movie = folder / "clip-000.mp4"
         source = "color=c=red:" if args.workbench_video else "testsrc2="
-        subprocess.run([
-            "ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i",
-            f"{source}duration={DURATION}:size=256x144:rate=4", "-an", "-c:v", "libx264",
-            "-g", "4", "-crf", "28", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-            "-movflags", "+faststart", str(movie),
-        ], check=True)
+        make_movie(movie, source)
         if args.covers:
             for i in range(1, COVERS):
                 os.link(movie, folder / f"clip-{i:03}.mp4")

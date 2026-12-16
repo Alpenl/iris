@@ -696,6 +696,7 @@ pub(in crate::ui) fn render_custom_workbench(
                 div()
                     .absolute()
                     .size(px(0.))
+                    .key_context(model.read(cx).surface_key_context(window))
                     .track_focus(&model.read(cx).focus),
             )
         })

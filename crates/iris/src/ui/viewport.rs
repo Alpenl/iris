@@ -285,6 +285,28 @@ impl Viewport {
 }
 
 impl WindowShell {
+    /// The surface focus handle carries the same bindings with or without a video slot.
+    pub(super) fn surface_key_context(&self, window: &Window) -> KeyContext {
+        let gallery = self.gallery_open();
+        let mut context = build_viewport_key_context_with_sidebar_modes(
+            self.has_blocking_overlay(),
+            self.overlays.dir_popup.is_open() || gallery,
+            self.sidebar_kb_nav_active(),
+            self.sidebar_grid_nav_active(),
+            self.text_inputs.is_any_focused(window),
+            if self.photo_open_failed() && !self.media_load_pending() {
+                Some(Kind::Photo)
+            } else {
+                self.playback_view().kind()
+            },
+            self.active().image.zoomed(),
+        );
+        if gallery {
+            context.add("PhotoGallery");
+        }
+        context
+    }
+
     pub(super) fn image_geometry(&self) -> ([f64; 2], [f64; 2]) {
         let rect = self.active().rect.get().map(|r| r.0).unwrap_or([0.; 4]);
         let (w, h) = self.playback_view().display_size();
@@ -1033,23 +1055,6 @@ pub(in crate::ui) fn render_viewport(
     let bottom_drawer_open = m.bottom_drawer_open();
     let focus = m.focus.clone();
 
-    let mut kc = build_viewport_key_context_with_sidebar_modes(
-        m.has_blocking_overlay(),
-        dir_popup_open || gallery,
-        m.sidebar_kb_nav_active(),
-        m.sidebar_grid_nav_active(),
-        m.text_inputs.is_any_focused(window),
-        if failed_photo {
-            Some(Kind::Photo)
-        } else {
-            kind
-        },
-        vp.image.zoomed(),
-    );
-    if gallery {
-        kc.add("PhotoGallery");
-    }
-
     let fs_chip_data = m
         .fullscreen_name_chip_visible()
         .then(|| {
@@ -1087,7 +1092,7 @@ pub(in crate::ui) fn render_viewport(
             d.cursor(CursorStyle::OpenHand)
         })
         .child(probe)
-        .key_context(kc)
+        .key_context(m.surface_key_context(window))
         .track_focus(&focus)
         .on_scroll(model_listener(model, WindowShell::on_viewport_wheel))
         .on_mouse_down(

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       photo_desktop:
-        description: Exercise isolated photo windows on the hosted desktops (requires working graphics)
+        description: Exercise isolated photo and workbench windows on the hosted desktops (requires working graphics)
         required: false
         type: boolean
         default: false
@@ -216,6 +216,18 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B scripts/run-plugin-v2-ci.py --build-fixtures-only "$RUNNER_TEMP/wasm-fixtures"
+      - name: Generate a shared seekable clip for real workbench playback
+        if: github.event_name == 'workflow_dispatch' && inputs.photo_desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg > /dev/null; then
+            sudo apt-get update -q
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -y -v error -nostdin -f lavfi -i color=c=red:duration=100:size=256x144:rate=4 \
+            -an -c:v libx264 -g 4 -crf 28 -preset veryfast -pix_fmt yuv420p -movflags +faststart \
+            "$RUNNER_TEMP/wasm-fixtures/workbench.mp4"
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -407,7 +419,7 @@ jobs:
           IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}/verified-official-plugins
           IRIS_V2_PREBUILT_FIXTURES: ${{ runner.temp }}/v2-wasm-fixtures
         run: python3 -B scripts/dev.py report --require-plugins --github-summary --format json --output target/v2-ci/acceptance.json
-      - name: Exercise real photo windows (manual only)
+      - name: Exercise real photo and workbench windows (manual only)
         if: github.event_name == 'workflow_dispatch' && inputs.photo_desktop
         timeout-minutes: 10
         uses: ./.github/actions/photo-desktop
@@ -613,7 +625,7 @@ jobs:
           IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}\verified-official-plugins
           IRIS_V2_PREBUILT_FIXTURES: ${{ runner.temp }}\v2-wasm-fixtures
         run: python -B scripts/dev.py report --require-plugins --github-summary --format json --output target/v2-ci/acceptance.json
-      - name: Exercise real photo windows (manual only)
+      - name: Exercise real photo and workbench windows (manual only)
         if: github.event_name == 'workflow_dispatch' && inputs.photo_desktop
         timeout-minutes: 10
         uses: ./.github/actions/photo-desktop
