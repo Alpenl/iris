@@ -6,12 +6,21 @@ All notable changes to Iris are documented in this file.
 
 ---
 
-## [v0.0.43] — 2026-12-14
+## [v0.0.43] — 2026-12-17
 
-### Playback controls
+**Iris now requires plugin API `0.0.3`.** Third-party plugins and themes built for earlier versions need an update before they can load. Check for compatible versions in **Settings → Plugins**. The bundled WebDAV and Guides plugins are ready to use. Plugin authors can see the [updated plugin guide](https://github.com/Alpenl/iris/blob/v0.0.43/docs/PLUGINS.md).
 
-- Added an opt-in **Dock Precision Controls** toggle under **Settings → Appearance → Window & Controls** (and enabled it by default in the built-in **Study** preset). When enabled, `-1f` / `+1f` frame-step buttons (for non-live video) and an idle `A-B` loop button (for non-live video and audio) appear directly on both Bottom Bar and Floating docks when width allows, backing off cleanly on narrow windows.
-- Added **Previous Frame** and **Next Frame** actions directly to the bottom dock **More** menu and the viewport right-click menu for non-live video so frame-by-frame inspection is always reachable by mouse.
+### Playback and photos
+
+- Starting or resuming audio or video pauses playback in other Iris windows. You can still browse photos and animations while listening to music.
+- Turn on **Dock Precision Controls** in **Settings → Appearance → Window & Controls** to step through video one frame at a time or loop a section of audio or video. The **Study** preset enables these controls by default. Frame stepping is also available from **More** and the video’s right-click menu.
+- Local files start loading while Iris prepares a new window. On Windows, large static WebP, BMP and single-page TIFF images open faster, and very wide or tall images fit the window more reliably.
+
+### Workbenches and recovery
+
+- Plugins can provide a custom workbench for each window. Review the workbench before switching, then move the pointer to the top of the window to exit. Playback keeps its position.
+- You can add a media source from an empty source list. In workbenches with a single playback page, opening a local video takes you straight to that page. Going back to the catalog and returning preserves playback.
+- If a plugin prevents startup, quit Iris and launch it with `--safe-mode`. You can disable or remove the plugin, then restart normally. Local photo viewing and ratings remain available in Safe Mode.
 
 ---
 
