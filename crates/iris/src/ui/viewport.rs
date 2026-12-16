@@ -723,8 +723,7 @@ impl WindowShell {
     }
 }
 
-/// Invisible canvas that reports the viewport's pixel bounds to the native video
-/// surface and installs the window-level capture listeners for pointer drags.
+/// Reports the viewport's pixel bounds to the native video surface.
 fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement + use<> {
     let last_rect = vp.rect.clone();
     let last_window_size = vp.window_size.clone();
@@ -732,11 +731,6 @@ fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement 
     let workbench_hidden = vp.workbench_hidden.clone();
     let video = vp.video.clone();
     let model_weak = model.downgrade();
-    let on_move = model_listener(model, WindowShell::on_root_mouse_move);
-    let on_up = model_listener(model, WindowShell::on_root_mouse_up);
-    let on_exit = model_listener(model, |this, _: &gpui::MouseExitEvent, window, cx| {
-        this.on_window_pointer_exit(window, cx);
-    });
     canvas(
         move |bounds, window, _| {
             if workbench_hidden.get() {
@@ -794,25 +788,7 @@ fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement 
                 });
             });
         },
-        move |_, _, window, _| {
-            // Scrims occlude sibling hitboxes and native drag release may be outside
-            // the client area. Both still belong to the window pointer state machine.
-            window.on_mouse_event(move |event, phase, window, cx| {
-                if phase.capture() {
-                    on_move(event, window, cx);
-                }
-            });
-            window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
-                if phase.capture() && event.button == MouseButton::Left {
-                    on_up(event, window, cx);
-                }
-            });
-            window.on_mouse_event(move |event, phase, window, cx| {
-                if phase.capture() {
-                    on_exit(event, window, cx);
-                }
-            });
-        },
+        |_, _, _, _| {},
     )
     .absolute()
     .inset_0()
@@ -1092,7 +1068,9 @@ pub(in crate::ui) fn render_viewport(
             d.cursor(CursorStyle::OpenHand)
         })
         .child(probe)
-        .key_context(m.surface_key_context(window))
+        .when(m.app.active_custom_workbench().is_none(), |d| {
+            d.key_context(m.surface_key_context(window))
+        })
         .track_focus(&focus)
         .on_scroll(model_listener(model, WindowShell::on_viewport_wheel))
         .on_mouse_down(

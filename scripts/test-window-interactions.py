@@ -1021,24 +1021,10 @@ throw 'Slider focus or value was not updated'
                 provider.kill()
 
 
-def check_workbench_video(session, package):
-    """Exercise the real cinema player layout without requiring a network account."""
+def check_workbench_video(session, package, movie):
+    """Use the unmodified cinema home and a fresh local open, without a network account."""
     plugin = "example.deep-cinema"
-    fixture = session.private_dir / (plugin + ".irisplugin")
-    with zipfile.ZipFile(package) as source, zipfile.ZipFile(fixture, "w") as out:
-        manifest = json.loads(source.read("plugin.json"))
-        check(manifest["id"] == plugin and not manifest["permissions"], "expected Deep Cinema")
-        for entry in source.namelist():
-            data = source.read(entry)
-            if entry == manifest["workbench"]["view"]:
-                view = json.loads(data)
-                # Replace the network source picker, keeping normal page navigation.
-                home = next(page for page in view["children"] if page["id"] == view["start"])
-                home["children"] = [{"kind": "button", "id": "watch", "action": "navigate_to",
-                                     "target": "player", "label": {"value": "Play movie"}}]
-                data = json.dumps(view).encode()
-            out.writestr(entry, data)
-    session.install_dev_plugin(fixture, expected_plugin_id=plugin)
+    session.install_dev_plugin(package.resolve(), expected_plugin_id=plugin)
     show_test_window(session)
     reply(session, f"workbench open {plugin}")
     wait(lambda: reply(session, "workbench"), lambda v: v == "- true 1", "cinema consent")
@@ -1046,18 +1032,30 @@ def check_workbench_video(session, package):
     wait(lambda: reply(session, "workbench"), lambda v: v == f"{plugin} false 1", "cinema home")
     session.resize(1140, 700)
     wait(lambda: video_rect(session), lambda rect: not rect, "home without viewport")
-    reply(session, "click 55 108")
-    wait(lambda: video_rect(session), bool, "navigate to player")
+    local = session.private_dir / "cinema-local.mp4"
+    shutil.copyfile(movie, local)
+    session.open_and_wait(local)
+    rect = wait(lambda: video_rect(session), bool, "local file opens on the player page")
+    check(session.pause_playback(), "pause local playback")
+    wait(lambda: session.get_prop("pause"), lambda value: value == "yes", "paused local clip")
+    wait(lambda: interaction(session), lambda state: state["viewport_focus"], "local open keyboard focus")
+    # The host history controls sit above the viewport in a 34-point bar.
+    bar_y = rect[1] - 17
+    reply(session, f"click 28 {bar_y}")
+    wait(lambda: video_rect(session), lambda r: not r, "back to cinema home")
+    reply(session, f"click 76 {bar_y}")
+    wait(lambda: video_rect(session), bool, "forward to player")
+    check(session.media_is_ready(local) and session.get_prop("pause") == "yes",
+          "page history restarted or replaced the movie")
     wait(lambda: interaction(session), lambda state: state["viewport_focus"], "player keyboard focus")
     for expected in ("no", "yes"):
         key(session, "space")
         wait(lambda: session.get_prop("pause"), lambda value: value == expected, "player shortcut")
 
-
     frame = session.private_dir / "cinema.png"
     heights = []
-    for width in (1140, 564, 1140):
-        size = session.resize(width, 700)["window"]
+    for width, height in ((1140, 700), (564, 700), (450, 330), (1140, 700)):
+        size = session.resize(width, height)["window"]
         x, y, w, h = wait(lambda: video_rect(session), lambda rect: (
             rect and abs(rect[2] - size["w"]) < 2 and rect[3] > 0
         ), "resized cinema viewport")
@@ -1074,11 +1072,12 @@ def check_workbench_video(session, package):
             return red > 160 and green < 80 and blue < 80
 
         wait(red_frame, bool, "native red frame through the workbench background", interval=0.1)
-    check(min(heights[0], heights[2]) > 700 * 0.7, "control row took over the video area")
-    check(0 < heights[1] < heights[0], "narrow layout did not stack controls")
+    check(min(heights[0], heights[-1]) > 700 * 0.7, "control row took over the video area")
+    check(0 < heights[2] < heights[1] < heights[0], "narrow layout lost its viewport")
     reply(session, "workbench exit")
     check(session.get_prop("pause") == "yes", "workbench changed playback")
-    return {"red_frames": len(heights), "viewport_heights": heights}
+    return {"local_open": True, "history_preserved": True, "red_frames": len(heights),
+            "viewport_heights": heights}
 
 
 def concentric_dial_fixture(session, package):
@@ -1175,7 +1174,10 @@ def check_workbench_dial(session, package, movie):
     key(session, "left")
     wait(position, lambda p: abs(p - landed) < 0.4, "slider focus restored")
     check(dial()[0] == seeks + 3, "left arrow did not dispatch exactly once")
-    target = landed
+    for expected in ("no", "yes"):
+        key(session, "space")
+        wait(lambda: session.get_prop("pause"), lambda value: value == expected, "focused dial shortcut")
+    target = position()
     dispatched = seeks + 3
     if sys.platform == "win32":
         target = 12.5
@@ -1183,6 +1185,10 @@ def check_workbench_dial(session, package, movie):
         wait(position, lambda p: abs(p - target) < 0.4, "UI Automation seek")
         dispatched += 1
         check(dial()[0] == dispatched, "SetValue did not dispatch exactly once")
+    session.move_mouse(320, 8)
+    wait(session.query_ui_json, lambda s: s["shell"]["titlebar_visible"] and s["bounds"]["presets"],
+         "exit controls reachable without a video viewport")
+    session.move_mouse(320, 200)
     for cancel in ("escape", "resize", "exit"):
         _, _, cx, cy, r, start, sweep = dial()
         mouse("drag-start", 0.5)
@@ -1202,6 +1208,7 @@ def check_workbench_dial(session, package, movie):
               f"playback changed after {cancel}")
     wait(lambda: session.query_ui_json()["window"], normal_size, "restored normal size")
     report = {"normal_window": normal, "pointer_seeks": 1, "keyboard_steps": 2,
+              "focused_space": True, "hover_header": True,
               "dispatches": int(dial()[0] - seeks), "time_pos": landed, "duration": DURATION,
               "uia_set_value": target if sys.platform == "win32" else None,
               "cancelled": ["escape", "resize", "exit"]}
@@ -1409,7 +1416,7 @@ def check_workbench_suite(binary, examples, movie):
                         check(session.pause_playback(), "pause failed")
                         wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "initial pause")
                         if case == "deep-cinema":
-                            results[case] = check_workbench_video(session, fixture)
+                            results[case] = check_workbench_video(session, fixture, local)
                         else:
                             results[case] = check_workbench_dial(session, fixture, local)
     return results
@@ -1473,7 +1480,7 @@ def main():
         check(session.pause_playback(), "pause failed")
         wait(lambda: session.get_prop("pause"), lambda value: value == "yes", "initial pause")
         if args.workbench_video:
-            return write_report(check_workbench_video(session, args.workbench_video), args.output_report)
+            return write_report(check_workbench_video(session, args.workbench_video, movie), args.output_report)
         if args.workbench_dial:
             return write_report(check_workbench_dial(session, args.workbench_dial, movie), args.output_report)
         show_test_window(session)

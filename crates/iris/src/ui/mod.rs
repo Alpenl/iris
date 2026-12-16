@@ -1569,6 +1569,13 @@ impl Render for IrisWindow {
         let custom_workbench_active = m.app.active_custom_workbench().is_some();
 
         self.sync_cursor_hidden(hide_cursor);
+        // Hover chrome and capture drags belong to the window. A workbench
+        // can have no viewport at all, or hide it while browsing a catalog.
+        let on_move = model_listener(&self.model, WindowShell::on_root_mouse_move);
+        let on_up = model_listener(&self.model, WindowShell::on_root_mouse_up);
+        let on_exit = model_listener(&self.model, |this, _: &gpui::MouseExitEvent, window, cx| {
+            this.on_window_pointer_exit(window, cx);
+        });
         let on_pinch = model_listener(&self.model, WindowShell::handle_pinch);
 
         actions::bind_window_actions(root, &self.model)
@@ -1585,6 +1592,25 @@ impl Render for IrisWindow {
                 canvas(
                     move |_, _, _| probes_reset.reset_frame_anchors(),
                     move |_, _, window, _| {
+                        // Scrims occlude sibling hitboxes and native drag release may be outside
+                        // the client area. Both still belong to the window pointer state machine.
+                        window.on_mouse_event(move |event, phase, window, cx| {
+                            if phase.capture() {
+                                on_move(event, window, cx);
+                            }
+                        });
+                        window.on_mouse_event(
+                            move |event: &gpui::MouseUpEvent, phase, window, cx| {
+                                if phase.capture() && event.button == gpui::MouseButton::Left {
+                                    on_up(event, window, cx);
+                                }
+                            },
+                        );
+                        window.on_mouse_event(move |event, phase, window, cx| {
+                            if phase.capture() {
+                                on_exit(event, window, cx);
+                            }
+                        });
                         window.on_mouse_event(move |ev: &gpui::PinchEvent, phase, window, cx| {
                             if phase.bubble() {
                                 on_pinch(ev, window, cx);

@@ -689,14 +689,15 @@ pub(in crate::ui) fn render_custom_workbench(
 
     div()
         .id("custom-workbench-root")
-        // The normal viewport owns the surface focus handle. Keep it on the
-        // root dispatch path when a workbench omits or hides that viewport.
+        // A focused range is a sibling of the viewport, not its descendant.
+        // Put playback bindings on their common ancestor. Focused controls
+        // still consume their own keys before workspace actions.
+        .key_context(model.read(cx).surface_key_context(window))
         .when(!has_visible_viewport, |root| {
             root.child(
                 div()
                     .absolute()
                     .size(px(0.))
-                    .key_context(model.read(cx).surface_key_context(window))
                     .track_focus(&model.read(cx).focus),
             )
         })
@@ -1227,6 +1228,54 @@ impl WindowShell {
             window,
             cx,
         );
+    }
+
+    // Only a single declared viewport page gives the host an unambiguous
+    // destination. Activation and history navigation never start a load.
+    fn hidden_playback_page(&self) -> Option<&str> {
+        let wb = self.app.active_custom_workbench()?;
+        self.playback_view().kind()?;
+        let root = &wb.bundle.main_view.as_ref()?.root;
+        let mut pages = wb.pages.available_pages.iter().filter(|id| {
+            active_subtree_contains(root, Some(id), &|node| {
+                matches!(node, ViewNode::Viewport { .. })
+            })
+        });
+        let page = pages.next()?.as_str();
+        (pages.next().is_none() && wb.pages.current_page_id() != Some(page)).then_some(page)
+    }
+
+    fn show_workbench_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(page) = self.hidden_playback_page().map(str::to_owned) {
+            self.navigate_workbench_to(&page, None, None, window, cx);
+        }
+    }
+
+    pub(in crate::ui) fn reveal_local_workbench_media(&self, cx: &mut Context<Self>) {
+        let Some(wb) = self.app.active_custom_workbench() else {
+            return;
+        };
+        if !wb.bundle.derived_scope.has_viewport || wb.pages.available_pages.is_empty() {
+            return;
+        }
+        let instance = wb.workbench_instance_id;
+        let generation = self.playback().load_generation();
+        let handle = self.window_handle;
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = weak.update(cx, |shell, cx| {
+                    if shell.playback().load_generation() == generation
+                        && shell
+                            .app
+                            .active_custom_workbench()
+                            .is_some_and(|wb| wb.workbench_instance_id == instance)
+                    {
+                        shell.show_workbench_playback(window, cx);
+                    }
+                });
+            });
+        });
     }
 
     fn navigate_workbench_to(

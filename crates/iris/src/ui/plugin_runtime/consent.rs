@@ -251,7 +251,14 @@ pub(in crate::ui) fn render_host_consent(
         body = body.child(identity_card);
 
         let mut caps_box = vstack(4.).w_full().min_w(px(0.)).child(section_label(
-            loc.pick("安装将授予以下能力", "Capabilities granted on install"),
+            if review.manifest.permissions.is_empty() {
+                loc.pick(
+                    "此插件未申请额外权限",
+                    "No additional permissions requested",
+                )
+            } else {
+                loc.pick("安装将授予以下能力", "Capabilities granted on install")
+            },
             t,
         ));
         for cap in &review.manifest.permissions {

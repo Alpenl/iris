@@ -7,6 +7,7 @@ mod files;
 mod playlist;
 mod queue;
 mod sources;
+pub(in crate::ui) use sources::format_add_provider_label;
 
 use crate::ui::kit::IconSize;
 pub(in crate::ui) use playlist::{

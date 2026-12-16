@@ -31,7 +31,7 @@ use crate::theme::{ThemeFonts, ThemeTokens};
 
 /// Formats `+ 添加 <Provider>` with proper CJK–ASCII word spacing (e.g. `+ 添加 WebDAV 远程存储`
 /// vs `+ 添加百度网盘`).
-fn format_add_provider_label(loc: UiLocale, provider_label: &str) -> String {
+pub(in crate::ui) fn format_add_provider_label(loc: UiLocale, provider_label: &str) -> String {
     let trimmed = provider_label.trim();
     match loc {
         UiLocale::ZhHans => {

@@ -21,17 +21,18 @@ use iris_core::media_uri::MediaUri;
 
 use super::super::kit::form::chip_button;
 use super::super::kit::{
-    ellipsis_text, hstack,
+    IconSize, ellipsis_text, hstack, icon as kit_icon,
     modal::{ModalCallback, ModalShellSpec, modal_shell},
     section_label, surface_card, vstack,
 };
 use super::super::plugin_runtime::{format_digest_chunks, meta_field as meta_line};
 use super::super::views::model_listener;
-use super::super::{IrisWindow, WindowShell};
+use super::super::{IrisWindow, TitlebarState, WindowShell};
 use super::{
     ItemBindContext, WorkbenchRenderCtx, canvas, compute_button_meaning, resolve_button_icon_uri,
     resolve_localized_text, resolve_view_color,
 };
+use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
 /// Responsive `Flow` breakpoint: switches to `Column` strictly when `allocated_width < compact_below`
@@ -498,12 +499,20 @@ fn render_flow(
 
     if has_flex_child || fill_parent {
         container = container.flex_1().w_full();
+    } else {
+        container = container.flex_shrink_0();
     }
 
     container = match eff_dir {
         FlowDirection::Row => container.flex_row().items_center().flex_wrap(),
         FlowDirection::Column => container.flex_col(),
     };
+
+    // A compact column can be taller than its window. Keep its controls
+    // reachable without scrolling a native surface or a virtualized list.
+    if !has_flex_child {
+        container = container.max_h(px(allocated_h)).overflow_y_scroll();
+    }
 
     let count = children.len().max(1) as f32;
     let child_w = match eff_dir {
@@ -512,7 +521,19 @@ fn render_flow(
     };
     let child_h = match eff_dir {
         FlowDirection::Row => inner_h,
-        FlowDirection::Column => (inner_h - g * (count - 1.0)).max(80.0),
+        FlowDirection::Column => {
+            let available = (inner_h - g * (count - 1.0)).max(1.0);
+            // A control row can turn into a tall column at its breakpoint.
+            // Bound its height so it can't squeeze the video down to zero.
+            if children
+                .iter()
+                .any(|child| matches!(child, ViewNode::Viewport { .. }))
+            {
+                available / count
+            } else {
+                available
+            }
+        }
     };
 
     let rendered: Vec<AnyElement> = children
@@ -534,6 +555,51 @@ fn render_flow(
         .collect();
 
     container.children(rendered).into_any_element()
+}
+
+// Host buttons share keyboard focus and accessible activation, including
+// the entry point for configuring a provider from an empty source list.
+fn host_button(
+    model: &Entity<WindowShell>,
+    t: ThemeTokens,
+    btn_id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    enabled: bool,
+    action: impl Fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>) + Clone + 'static,
+) -> AnyElement {
+    let label = label.into();
+    let click = action.clone();
+    let weak = model.downgrade();
+    div()
+        .id(btn_id)
+        .h(px(24.))
+        .px(px(8.))
+        .rounded(t.radius_sm)
+        .border_1()
+        .border_color(t.line)
+        .bg(if enabled { t.panel } else { t.window_bg })
+        .text_size(t.text_xs)
+        .text_color(if enabled { t.text } else { t.text_faint })
+        .flex()
+        .items_center()
+        .when(enabled, |d| {
+            d.cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .key_context("WorkbenchButton")
+                .focus_visible(|s| s.border_1().border_color(t.accent))
+                .hover(|s| s.bg(t.hover))
+                .on_click(model_listener(model, move |shell, _, window, cx| {
+                    click(shell, window, cx)
+                }))
+                .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                    let _ = weak.update(cx, |shell, cx| action(shell, window, cx));
+                })
+        })
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .child(label)
+        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -583,46 +649,6 @@ fn render_pages(
 
     // Host fallback & navigation bar: ALWAYS present even if a plugin page is empty!
     let host_bar_h = 34.0_f32;
-    type NavigationAction = Rc<dyn Fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>)>;
-    let nav_btn = |btn_id: &'static str,
-                   label: &'static str,
-                   enabled: bool,
-                   on_trigger: NavigationAction| {
-        let trigger_click = on_trigger.clone();
-        let trigger_a11y = on_trigger;
-        let weak_a11y = model.downgrade();
-        let weak_click = model.downgrade();
-        div()
-            .id(btn_id)
-            .h(px(24.))
-            .px(px(8.))
-            .rounded(t.radius_sm)
-            .border_1()
-            .border_color(t.line)
-            .bg(if enabled { t.panel } else { t.window_bg })
-            .text_size(t.text_xs)
-            .text_color(if enabled { t.text } else { t.text_faint })
-            .flex()
-            .items_center()
-            .when(enabled, |d| {
-                d.cursor_pointer()
-                    .focusable()
-                    .tab_stop(true)
-                    .key_context("WorkbenchButton")
-                    .focus_visible(|s| s.border_1().border_color(t.accent))
-                    .hover(|s| s.bg(t.hover))
-                    .on_click(move |_, window, cx| {
-                        let _ = weak_click.update(cx, |shell, cx| trigger_click(shell, window, cx));
-                    })
-                    .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                        let _ = weak_a11y.update(cx, |shell, cx| trigger_a11y(shell, window, cx));
-                    })
-            })
-            .role(Role::Button)
-            .aria_label(label)
-            .child(label)
-    };
-
     let mut host_bar = div()
         .id("wb-pages-host-bar")
         .w_full()
@@ -638,35 +664,56 @@ fn render_pages(
         .gap(px(8.))
         .child(
             hstack(6.)
-                .child(nav_btn(
+                .child(host_button(
+                    model,
+                    t,
                     "wb-host-back",
                     loc.pick("后退", "Back"),
                     can_back,
-                    Rc::new(|shell, window, cx| shell.navigate_workbench_back(window, cx)),
+                    WindowShell::navigate_workbench_back,
                 ))
-                .child(nav_btn(
+                .child(host_button(
+                    model,
+                    t,
                     "wb-host-forward",
                     loc.pick("前进", "Forward"),
                     can_fwd,
-                    Rc::new(|shell, window, cx| shell.navigate_workbench_forward(window, cx)),
-                )),
+                    WindowShell::navigate_workbench_forward,
+                ))
+                .when(model.read(cx).hidden_playback_page().is_some(), |bar| {
+                    bar.child(host_button(
+                        model,
+                        t,
+                        "wb-host-now-playing",
+                        loc.pick("播放页", "Now Playing"),
+                        true,
+                        WindowShell::show_workbench_playback,
+                    ))
+                }),
         )
         .child(
             hstack(6.)
-                .child(nav_btn(
+                .child(host_button(
+                    model,
+                    t,
                     "wb-host-open-local",
                     loc.pick("打开本地文件", "Open Local File"),
                     true,
-                    Rc::new(|shell, window, cx| {
-                        shell.trigger_workbench_open_local_file(window, cx)
-                    }),
+                    WindowShell::trigger_workbench_open_local_file,
                 ))
-                .child(nav_btn(
-                    "wb-host-exit-wb",
-                    loc.pick("退出工作台", "Exit Workbench"),
-                    true,
-                    Rc::new(|shell, window, cx| shell.trigger_workbench_exit(window, cx)),
-                )),
+                .when(
+                    model.read(cx).shell_presentation().titlebar != TitlebarState::Docked,
+                    |bar| {
+                        bar.child(host_button(
+                            model,
+                            t,
+                            "wb-host-exit-wb",
+                            loc.pick("退出工作台", "Exit Workbench"),
+                            true,
+                            WindowShell::trigger_workbench_exit,
+                        ))
+                    },
+                ),
         );
 
     if visit_tabs.len() > 1 {
@@ -771,8 +818,6 @@ pub(super) fn render_empty_workbench_fallback(
     cx: &App,
 ) -> AnyElement {
     let loc = model.read(cx).ui_locale();
-    let weak_open = model.downgrade();
-    let weak_exit = model.downgrade();
     div()
         .id("wb-empty-fallback")
         .flex_1()
@@ -791,54 +836,22 @@ pub(super) fn render_empty_workbench_fallback(
         )
         .child(
             hstack(8.)
-                .child(
-                    div()
-                        .id("wb-fallback-open-file")
-                        .px(px(12.))
-                        .py(px(6.))
-                        .rounded(t.radius_sm)
-                        .bg(t.panel)
-                        .border_1()
-                        .border_color(t.line)
-                        .text_size(t.text_sm)
-                        .text_color(t.text)
-                        .cursor_pointer()
-                        .focusable()
-                        .tab_stop(true)
-                        .key_context("WorkbenchButton")
-                        .focus_visible(|s| s.border_1().border_color(t.accent))
-                        .role(Role::Button)
-                        .aria_label(loc.pick("打开本地文件", "Open Local File"))
-                        .on_click(move |_, window, cx| {
-                            let _ = weak_open.update(cx, |shell, cx| {
-                                shell.trigger_workbench_open_local_file(window, cx);
-                            });
-                        })
-                        .child(loc.pick("打开本地文件", "Open Local File")),
-                )
-                .child(
-                    div()
-                        .id("wb-fallback-exit")
-                        .px(px(12.))
-                        .py(px(6.))
-                        .rounded(t.radius_sm)
-                        .bg(t.accent)
-                        .text_size(t.text_sm)
-                        .text_color(t.accent_text)
-                        .cursor_pointer()
-                        .focusable()
-                        .tab_stop(true)
-                        .key_context("WorkbenchButton")
-                        .focus_visible(|s| s.border_1().border_color(t.accent))
-                        .role(Role::Button)
-                        .aria_label(loc.pick("退出工作台", "Exit Workbench"))
-                        .on_click(move |_, window, cx| {
-                            let _ = weak_exit.update(cx, |shell, cx| {
-                                shell.trigger_workbench_exit(window, cx);
-                            });
-                        })
-                        .child(loc.pick("退出工作台", "Exit Workbench")),
-                ),
+                .child(host_button(
+                    model,
+                    t,
+                    "wb-fallback-open-file",
+                    loc.pick("打开本地文件", "Open Local File"),
+                    true,
+                    WindowShell::trigger_workbench_open_local_file,
+                ))
+                .child(host_button(
+                    model,
+                    t,
+                    "wb-fallback-exit",
+                    loc.pick("退出工作台", "Exit Workbench"),
+                    true,
+                    WindowShell::trigger_workbench_exit,
+                )),
         )
         .into_any_element()
 }
@@ -1001,6 +1014,41 @@ fn render_list(
         .role(Role::List)
         .aria_label(id.to_owned())
         .when(rows.is_empty(), |d| {
+            if bind == ViewBinding::MediaSources {
+                let providers = model.read(cx).plugins().source_providers();
+                let prompt = if providers.is_empty() {
+                    loc.pick(
+                        "请先在设置中启用媒体源插件",
+                        "Enable a media source plugin in Settings",
+                    )
+                } else {
+                    loc.pick("还没有媒体源", "No media sources yet")
+                };
+                return d.child(
+                    vstack(10.)
+                        .p(px(12.))
+                        .text_size(t.text_sm)
+                        .text_color(t.text_muted)
+                        .child(prompt)
+                        .children(providers.into_iter().enumerate().map(|(i, (pid, spec))| {
+                            let label = super::super::sidebar::format_add_provider_label(
+                                loc,
+                                spec.display_short_name(),
+                            );
+                            let cmd = spec.add_command_id;
+                            host_button(
+                                model,
+                                t,
+                                ("wb-provider-add", i),
+                                label,
+                                true,
+                                move |shell, window, cx| {
+                                    shell.invoke_plugin_command(&pid, &cmd, window, cx);
+                                },
+                            )
+                        })),
+                );
+            }
             d.child(
                 div()
                     .p(px(12.))
@@ -1576,6 +1624,14 @@ fn render_flow_button(
                     .flex()
                     .items_center()
                     .justify_center()
+                    .when(thumb_img.is_none(), |d| {
+                        let glyph = if item.is_some_and(|it| it.is_folder) {
+                            Icon::Folder
+                        } else {
+                            Icon::Video
+                        };
+                        d.child(kit_icon(glyph, IconSize::Lg, t.text_dim, t))
+                    })
                     .when_some(thumb_img, |d, image| {
                         d.child(img(image).size_full().object_fit(ObjectFit::Cover))
                     }),

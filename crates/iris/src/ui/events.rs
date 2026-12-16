@@ -447,6 +447,9 @@ impl WindowShell {
                 }
                 self.active_mut().image = previous.unwrap_or_default();
                 self.on_media_opened_ui(cx);
+                if self.playback_view().current().is_some() {
+                    self.reveal_local_workbench_media(cx);
+                }
                 if previous.is_some() && self.playback_view().native_photo_rotation().is_none() {
                     self.apply_image_view(cx);
                 }
