@@ -81,6 +81,10 @@ impl<'a, S: SessionPort> PlaybackView<'a, S> {
         self.session.is_failed()
     }
 
+    pub fn is_actively_playing(&self) -> bool {
+        super::state::is_actively_playing(self.kind(), self.state())
+    }
+
     /// Preparation may have finished while the first frame is still decoding.
     /// A failed photo will never deliver that frame.
     pub fn photo_decode_pending(&self) -> bool {

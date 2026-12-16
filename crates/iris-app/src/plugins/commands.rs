@@ -11,7 +11,8 @@ use iris_plugin_host::{PluginStatus, SourceError};
 use super::PluginController;
 use super::lifecycle::PendingIntentKind;
 use super::ports::{
-    OpenUrlOutcome, PluginBatchOutcome, PluginContext, PluginSideEffect, SessionPort,
+    OpenUrlOutcome, PluginBatchOutcome, PluginContext, PluginPlaybackMutation, PluginSideEffect,
+    SessionPort,
 };
 use super::sources::{
     ActiveSource, PendingBrowseRequest, PendingResolveRequest, PendingSourceErrorTarget,
@@ -896,6 +897,8 @@ impl PluginController {
         self.bind_current_file(ctx.player);
         out.domain.stream_meta_cleared = true;
         out.domain.playback_changed = true;
+        out.playback_mutation = Some(PluginPlaybackMutation::Stopped);
+        out.claimed_playback = false;
         out.effects.push(PluginSideEffect::PlaybackStopped);
         let closed = self
             .window

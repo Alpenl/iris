@@ -81,6 +81,7 @@ pub use lifecycle::{
     MAX_PENDING_INTENTS, PENDING_INTENT_TTL, PendingIntentKind, ScopedPendingIntent,
 };
 pub use modal::{PluginModalState, ViewTimerSlot, run_view_timer};
+pub(crate) use ports::PluginPlaybackMutation;
 pub use ports::{
     OpenUrlOutcome, PlayerProgress, PluginBatchOutcome, PluginContext, PluginDomainChanges,
     PluginSideEffect, SessionPort,

@@ -25,7 +25,8 @@ use super::AppModel;
 use crate::playback::{NowPlayingSnapshot, SessionPort};
 use crate::plugins::{
     DialCancelReason, OpenUrlOutcome, PendingHostAnnotation, PluginBatchOutcome, PluginContext,
-    PluginController, PluginGithubMirror, PluginSideEffect, WorkbenchExitReason,
+    PluginController, PluginGithubMirror, PluginPlaybackMutation, PluginSideEffect,
+    WorkbenchExitReason,
 };
 use crate::workbench::WorkbenchDomainChanges;
 
@@ -69,6 +70,25 @@ impl<S: SessionPort> AppModel<S> {
     /// `AppModel`: reloads bookmarks, repairs removed plugin themes, and rebuilds directory
     /// rows exactly once so UI shells never re-run domain reconciliation or duplicate rebuilds.
     pub(super) fn reconcile_plugin_outcome(&mut self, out: &mut PluginBatchOutcome) {
+        match out.playback_mutation.take() {
+            Some(PluginPlaybackMutation::Resumed) => {
+                out.claimed_playback = self.playback.reconcile_plugin_resume();
+            }
+            Some(PluginPlaybackMutation::Paused { superseded_unpause }) => {
+                self.playback.note_explicit_pause_sent(superseded_unpause);
+                out.claimed_playback = false;
+            }
+            Some(PluginPlaybackMutation::Toggled {
+                was_paused_or_ended,
+            }) => {
+                out.claimed_playback = self.playback.reconcile_plugin_toggle(was_paused_or_ended);
+            }
+            Some(PluginPlaybackMutation::Stopped) => {
+                self.playback.clear_playback_claim();
+                out.claimed_playback = false;
+            }
+            None => {}
+        }
         if out.domain.locations_reloaded {
             self.catalog.reload_locations();
         }

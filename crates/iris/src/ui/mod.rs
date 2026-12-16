@@ -576,7 +576,15 @@ impl WindowShell {
             MediaKey::Seek(seconds) => MediaKeyInput::Seek(seconds),
         };
         match self.app.playback_mut().handle_media_key(input) {
-            MediaKeyOutcome::Ignored | MediaKeyOutcome::Executed => {}
+            MediaKeyOutcome::Ignored
+            | MediaKeyOutcome::Executed {
+                claimed_playback: false,
+            } => {}
+            MediaKeyOutcome::Executed {
+                claimed_playback: true,
+            } => {
+                WindowManager::defer_claim_active_playback(self.window_id, cx);
+            }
             MediaKeyOutcome::StepQueue { delta } => self.step(delta, true, cx),
             MediaKeyOutcome::Failed(e) => {
                 log::warn!("media key command failed: {e:#}");

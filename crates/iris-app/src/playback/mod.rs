@@ -27,7 +27,7 @@ pub use shutdown::{VideoAttachSlot, WindowShutdownCoordinator};
 pub use slideshow::{SlideshowContext, SlideshowInterval, SlideshowState, SlideshowTick};
 pub use state::{
     NOW_PLAYING_MIN_INTERVAL, PendingSubtitles, PlaybackController, PlaybackOrchestrator,
-    STATS_REFRESH_INTERVAL, VOLUME_ANNOUNCE_WINDOW, compute_now_playing,
+    STATS_REFRESH_INTERVAL, VOLUME_ANNOUNCE_WINDOW, compute_now_playing, is_actively_playing,
     should_prevent_display_sleep, should_recover_after_gpu_reset, split_open_paths,
 };
 pub use view::{PlaybackView, ReadableSubtitleTrack};

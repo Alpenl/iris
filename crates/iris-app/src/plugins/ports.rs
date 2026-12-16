@@ -179,11 +179,25 @@ pub enum PluginSideEffect {
     },
 }
 
+/// Crate-internal playback pause/resume transition recorded during a plugin batch so
+/// `AppModel::reconcile_plugin_outcome` can synchronize `PlaybackOrchestrator`'s yield tracking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PluginPlaybackMutation {
+    Resumed,
+    Paused { superseded_unpause: bool },
+    Toggled { was_paused_or_ended: bool },
+    Stopped,
+}
+
 /// Complete domain delta and ordered side-effect batch returned by [`super::PluginController`].
 #[derive(Default, Debug)]
 pub struct PluginBatchOutcome {
     pub dirty_slots: DirtySlots,
     pub status_changed: bool,
+    /// `true` when a plugin playback command explicitly resumed timed (`Video` / `Audio`)
+    /// playback and should yield any actively playing sibling windows.
+    pub claimed_playback: bool,
+    pub(crate) playback_mutation: Option<PluginPlaybackMutation>,
     pub domain: PluginDomainChanges,
     pub effects: Vec<PluginSideEffect>,
 }
@@ -192,6 +206,24 @@ impl PluginBatchOutcome {
     pub fn merge(&mut self, mut other: Self) {
         self.dirty_slots.merge(other.dirty_slots);
         self.status_changed |= other.status_changed;
+        if let Some(next) = other.playback_mutation {
+            let had_unpause = self.claimed_playback
+                || matches!(
+                    self.playback_mutation,
+                    Some(PluginPlaybackMutation::Resumed)
+                );
+            self.playback_mutation = Some(match next {
+                PluginPlaybackMutation::Paused { superseded_unpause } => {
+                    PluginPlaybackMutation::Paused {
+                        superseded_unpause: superseded_unpause || had_unpause,
+                    }
+                }
+                other_mut => other_mut,
+            });
+            self.claimed_playback = other.claimed_playback;
+        } else {
+            self.claimed_playback |= other.claimed_playback;
+        }
         self.domain = self.domain.merge(other.domain);
         self.effects.append(&mut other.effects);
     }

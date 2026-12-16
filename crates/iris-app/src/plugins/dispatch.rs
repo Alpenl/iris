@@ -24,7 +24,9 @@ use iris_plugin_host::{
 };
 
 use super::enhance::{EnhancementStep, apply_ready_effect_step, execute_enhancement_step};
-use super::ports::{PluginBatchOutcome, PluginContext, PluginSideEffect, SessionPort};
+use super::ports::{
+    PluginBatchOutcome, PluginContext, PluginPlaybackMutation, PluginSideEffect, SessionPort,
+};
 use super::sources::{
     ActiveSource, ActiveStreamMeta, StreamReply, prefer_fresh_stream_variants,
     resolve_playlist_current, save_player_progress_sync, should_fallback_error_toast,
@@ -408,12 +410,41 @@ impl PluginController {
                     return out;
                 }
                 out.domain.playback_changed = true;
+                let mutation = match &cmd {
+                    iris_core::player::Command::SetPaused(false) => {
+                        Some(PluginPlaybackMutation::Resumed)
+                    }
+                    iris_core::player::Command::SetPaused(true) => {
+                        Some(PluginPlaybackMutation::Paused {
+                            superseded_unpause: false,
+                        })
+                    }
+                    iris_core::player::Command::TogglePlayback => {
+                        let st = ctx.player.state();
+                        Some(PluginPlaybackMutation::Toggled {
+                            was_paused_or_ended: st.paused || st.ended,
+                        })
+                    }
+                    _ => None,
+                };
                 if let Err(err) = ctx.player.execute(cmd) {
                     log::warn!("player command failed: {err:#}");
                     out.push_toast(
                         crate::i18n::player_action_error_label(self.locale, &err),
                         true,
                     );
+                } else if let Some(mutation) = mutation {
+                    let timed = matches!(ctx.player.kind(), Some(Kind::Video | Kind::Audio))
+                        && !ctx.player.is_failed();
+                    out.playback_mutation = Some(mutation);
+                    out.claimed_playback = timed
+                        && matches!(
+                            mutation,
+                            PluginPlaybackMutation::Resumed
+                                | PluginPlaybackMutation::Toggled {
+                                    was_paused_or_ended: true
+                                }
+                        );
                 }
             }
             ActionKind::StopPlayback => {
