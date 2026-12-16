@@ -1177,6 +1177,7 @@ pub(crate) fn synth_key_up(
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub(crate) fn synth_mouse(
     window: &gpui::Window,
+    _: &gpui::App,
     action: super::SyntheticMouse,
     x: f64,
     y: f64,

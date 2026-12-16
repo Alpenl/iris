@@ -133,14 +133,20 @@ def verify_samples(samples):
             layouts = (None,) * (len(rows) - 2) + layouts
         previous = -1
         load_ms = None
+        fields = {"frame", "paused", "ms", "open_ms", "rgb", "native"}
+        if name in MOTION:
+            fields.add("frame_ms")
         for row, index, layout in zip(rows, sequence, layouts, strict=True):
-            if (not isinstance(row, dict) or set(row) != {"frame", "paused", "ms", "open_ms", "rgb", "native"}
+            if (not isinstance(row, dict) or set(row) != fields
                     or row["native"] is not expected_native
                     or type(row["frame"]) is not int or row["frame"] != index
                     or row["paused"] is not (index == 2)
                     or type(row["ms"]) is not int or not previous < row["ms"] <= 60_000
                     or type(row["open_ms"]) is not int or row["open_ms"] < row["ms"]):
                 raise ValueError(f"wrong playback state for {name}")
+            if name in MOTION and (type(row["frame_ms"]) is not int
+                                   or not max(previous, 0) <= row["frame_ms"] <= row["ms"]):
+                raise ValueError(f"invalid frame observation time for {name}")
             # Both clocks end on the same screenshot. Allow millisecond rounding.
             if load_ms is None:
                 load_ms = row["open_ms"] - row["ms"]
@@ -156,8 +162,10 @@ def verify_samples(samples):
             raise ValueError(f"late still after media load for {name}")
         if rows[start + 1]["ms"] - rows[start]["ms"] < PAUSE_MS:
             raise ValueError(f"insufficient observation of stationary pixels for {name}")
-        if name in MOTION and rows[-1]["ms"] - rows[-2]["ms"] < HOLDS[-1] // 2:
-            raise ValueError(f"did not observe the last frame's delay for {name}")
+        if name in MOTION:
+            held = rows[-1]["frame_ms"] - rows[-2]["frame_ms"]
+            if held < HOLDS[-1] // 2:
+                raise ValueError(f"did not observe the last frame's delay for {name} ({held} ms)")
 
 
 def foreground_transitions(s, path, rows):
@@ -233,6 +241,10 @@ def observe(s, path, foreground):
 
     def capture(ordinal, paused=False):
         reach(ordinal, paused)
+        # Time the frame transition before the compositor wait and screenshot.
+        # Subtracting screenshot completion times includes the difference in
+        # readback latency and can make a full last frame look too short.
+        observed = time.monotonic()
         # The DComp and Core Animation commits are asynchronous. Anchor the
         # screenshot between two observations of the same displayed frame.
         if animated:
@@ -252,8 +264,11 @@ def observe(s, path, foreground):
         after = state()
         check(after == (frame, frozen),
               f"{path.name} advanced from {(frame, frozen)} to {after} during {duration} ms capture")
-        shots.append((destination, rect, width, dict(frame=frame, paused=frozen, ms=elapsed,
-                                                   open_ms=round((captured - opened) * 1000), native=native)))
+        row = dict(frame=frame, paused=frozen, ms=elapsed,
+                   open_ms=round((captured - opened) * 1000), native=native)
+        if animated:
+            row["frame_ms"] = round((observed - start) * 1000)
+        shots.append((destination, rect, width, row))
 
     def read_pixels(shot):
         screenshot, (x, y, w, h), width, row = shot

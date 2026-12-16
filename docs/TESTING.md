@@ -499,6 +499,7 @@ cargo test --release --locked -p iris-plugin-host --lib stream::tests::bench::lo
 #### 复测范围与待验收项
 
 - 在 Checks 手动启用 `photo_desktop` 后，具备图形设备的两端还会跑 [工作台实窗验收](plugin-workbench/15-platform-verification.md#8-可重复的实窗验收)。结果在 `iris-photo-*` 工件的 `workbench-desktop.json`，图形设备缺失时只记录环境。不能把无头测试计作实窗通过。
+- 照片实窗测试对动画记录首次观测到目标帧的 `frame_ms`，用末帧到下一轮首帧的观测间隔校验停留时长，避免两次截图耗时不同造成误差。截图前后须为同一帧，像素、暂停和静态图首显继续用截图完成时的 `ms` 和 `open_ms` 验证。
 - 真实播放进度环可用 `python3 -B scripts/test-window-interactions.py --bin target/debug/iris --workbench-dial <example.amber-dial.irisplugin>` 单独复测。使用带 devtools 的构建和打包后的示例。脚本检查命中、预览、提交、键盘与取消后的延迟松手。
 - 官方 WebDAV 的回环测试同时覆盖一万条目录和超限拒绝。使用内嵌官方包，显式运行默认忽略的集成测试，命令见[七项验收清单](plugin-workbench/12-acceptance.md)。
 - 在带 devtools 的构建上用同一脚本的 `--plugin-lifecycle <example.watch-stats.irisplugin>` 测照片、菜单、50 个无关插件和安全模式重启。用 `--workbench-video <example.deep-cinema.irisplugin>` 在无遮挡的测试桌面检查宽窄窗口中的视频像素。`--workbench-dial` 也可传入 `example.amber-dial-marks.irisplugin` 验证章节刻度增强。基础版还会检查同一画布的两个进度环。Windows 通过 UI Automation 验证切换媒体后旧控件失效、新控件能设置绝对进度。实窗回归会切换焦点和全屏，应在独立测试桌面执行。

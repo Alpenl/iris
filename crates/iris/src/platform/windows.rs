@@ -1525,10 +1525,26 @@ pub(crate) fn synth_key_up(
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub(crate) fn synth_mouse(
     window: &gpui::Window,
+    cx: &gpui::App,
     action: super::SyntheticMouse,
     x: f64,
     y: f64,
 ) -> Option<Box<dyn FnOnce() -> bool>> {
+    use gpui::{
+        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point, px,
+    };
+
+    // PostMessage(WM_LBUTTONDOWN) makes GPUI capture the real pointer but
+    // does not press the physical button. Windows can then insert a buttonless
+    // WM_MOUSEMOVE on repaint, which correctly cancels a real drag. Deliver
+    // the entire synthetic gesture to GPUI without taking OS capture.
+    let mut target = window.to_async(cx);
+    let position = point(px(x as f32), px(y as f32));
+    let mut dispatch = move |event| {
+        target
+            .update(|window, cx| window.dispatch_event(event, cx))
+            .is_ok()
+    };
     let handle = hwnd(window)?.0 as isize;
     let scale = window.scale_factor() as f64;
     let pos =
@@ -1537,8 +1553,10 @@ pub(crate) fn synth_mouse(
         let hwnd = HWND(handle as *mut _);
         let post = |msg, buttons| PostMessageW(Some(hwnd), msg, WPARAM(buttons), pos).is_ok();
         use super::SyntheticMouse;
-        if !matches!(action, SyntheticMouse::DragMove | SyntheticMouse::DragEnd)
-            && !post(WM_MOUSEMOVE, 0)
+        if !matches!(
+            action,
+            SyntheticMouse::DragStart | SyntheticMouse::DragMove | SyntheticMouse::DragEnd
+        ) && !post(WM_MOUSEMOVE, 0)
         {
             return false;
         }
@@ -1567,9 +1585,24 @@ pub(crate) fn synth_mouse(
                 )
                 .is_ok()
             }
-            SyntheticMouse::DragStart => post(WM_LBUTTONDOWN, 1),
-            SyntheticMouse::DragMove => post(WM_MOUSEMOVE, 1), // MK_LBUTTON
-            SyntheticMouse::DragEnd => post(WM_LBUTTONUP, 0),
+            SyntheticMouse::DragStart => dispatch(PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            })),
+            SyntheticMouse::DragMove => dispatch(PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Default::default(),
+            })),
+            SyntheticMouse::DragEnd => dispatch(PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Default::default(),
+                click_count: 1,
+            })),
             SyntheticMouse::Click | SyntheticMouse::DoubleClick => {
                 // GPUI counts consecutive down messages itself on Windows.
                 let count = if action == SyntheticMouse::DoubleClick {

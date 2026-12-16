@@ -23,6 +23,9 @@ def observations():
                  rgb=[list(CHECKS["COLORS"][key]) for key in layout])
             for (i, ms), layout in zip(playback, layouts, strict=True)
         ]
+        if name in CHECKS["MOTION"]:
+            for row in samples[name]:
+                row["frame_ms"] = row["ms"] - 90
     foreground = {"pixels": [list(CHECKS["COLORS"]["G"])] * 2}
     for phase, frame, generation, ms in [
         ("pause", 4, 1, 10), ("private", 4, 1, 20), ("public", 4, 1, 1030), ("playing", 5, 1, 1530),
@@ -39,6 +42,24 @@ def observations():
 
 
 class Animation(unittest.TestCase):
+    def test_last_frame_hold_uses_observation_times_independent_of_capture_cost(self):
+        verify = CHECKS["verify_observations"]
+        data = observations()
+        last, loop = data["handoffs"][-1]["motion.webp"][-2:]
+        # The last frame lasted 800 ms but its screenshot took 500 ms longer.
+        last["ms"] += 500
+        last["open_ms"] += 500
+        verify(data)
+        for invalid in (None, True, -1, last["ms"] + 1, loop["frame_ms"] - 399):
+            with self.subTest(observed=invalid), patch.dict(last, frame_ms=invalid), self.assertRaises(ValueError):
+                verify(data)
+        # A genuinely early loop must fail even if the screenshots are far apart.
+        last["ms"] -= 500
+        last["open_ms"] -= 500
+        loop["frame_ms"] = last["frame_ms"] + 399
+        with self.assertRaisesRegex(ValueError, "399 ms"):
+            verify(data)
+
     def test_fixture_signatures_are_repeatable_and_cover_real_animation_controls(self):
         data = fixtures()
         self.assertEqual(data, fixtures())

@@ -2293,7 +2293,7 @@ impl WindowManager {
             let send = mru
                 .handle
                 .update(cx, |iris, window, cx| {
-                    iris.shell_entity().update(cx, |this, _| {
+                    iris.shell_entity().update(cx, |this, cx| {
                         let vp = window.viewport_size();
                         let inside = x.is_finite()
                             && y.is_finite()
@@ -2301,7 +2301,7 @@ impl WindowManager {
                             && y >= 0.
                             && x <= f32::from(vp.width)
                             && y <= f32::from(vp.height);
-                        let send = platform::synth_mouse(window, action, x as f64, y as f64);
+                        let send = platform::synth_mouse(window, cx, action, x as f64, y as f64);
                         if send.is_some() {
                             this.chrome.synth_pointer_active = inside;
                         }
