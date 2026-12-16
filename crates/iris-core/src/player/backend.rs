@@ -8,6 +8,7 @@ use anyhow::Result;
 use iris_mpv::{Format, Mpv};
 
 use crate::library::Kind;
+use crate::photo::MAX_SIDE;
 use crate::settings::{Hwdec, MAX_SUB_SCALE, MIN_SUB_SCALE, OnEof, Settings, SubLang};
 
 use super::machine::{FailedTransport, LoadedTransport, MediaSourceState, OpeningTransport};
@@ -344,6 +345,24 @@ impl Session {
         if self.is_native_photo() {
             return Ok(());
         }
+        // Upgrade once per open. Returning to fit must not restart the
+        // decoder or discard detail on every zoom gesture.
+        if zoom > 0.
+            && !self.visual.photo_detail
+            && self.kind() == Some(Kind::Photo)
+            && self
+                .machine
+                .photo_meta()
+                .is_some_and(|photo| photo.mpv_fit_side() < MAX_SIDE)
+        {
+            self.visual.photo_detail = true;
+            if self.machine.state.loaded
+                && let Err(err) = self.apply_vf_filters()
+            {
+                self.visual.photo_detail = false;
+                return Err(err);
+            }
+        }
         self.mpv.set_property_f64_async("video-zoom", zoom)?;
         self.mpv.set_property_f64_async("video-pan-x", pan[0])?;
         self.mpv.set_property_f64_async("video-pan-y", pan[1])?;
@@ -496,7 +515,8 @@ impl Session {
 
     pub(super) fn apply_restored_photo_vf_if_needed(&self) {
         if self.kind() == Some(Kind::Photo)
-            && (self.machine.state.hflip
+            && (self.visual.photo_detail
+                || self.machine.state.hflip
                 || self.machine.state.vflip
                 || self.enhancements.monitor_lut.is_some()
                 || (self.uses_filter_orientation() && self.visual.extra_rotate != 0))
@@ -520,6 +540,11 @@ impl Session {
                 self.machine.state.hflip,
                 self.machine.state.vflip,
                 filter_rot,
+                if self.visual.photo_detail {
+                    MAX_SIDE
+                } else {
+                    meta.mpv_fit_side()
+                },
             )
             .unwrap_or_default()
         } else {

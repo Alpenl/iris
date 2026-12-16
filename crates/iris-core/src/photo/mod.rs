@@ -33,8 +33,24 @@ pub fn is_preview_format(path: &Path) -> bool {
         })
 }
 
-/// Longest side handed to mpv's GPU renderer (leaves 48 MP 8064×6048 untouched).
-const MAX_SIDE: u32 = 8192;
+/// Longest side handed to mpv's GPU renderer, including at actual size.
+pub(crate) const MAX_SIDE: u32 = 8192;
+
+/// A full 8K upload on Windows can leave DComp waiting over a second
+/// after decode. Bound the fit image by UHD area, retaining thin panoramas.
+fn windows_fit_side(w: u32, h: u32) -> u32 {
+    let (long, short) = (w.max(h), w.min(h));
+    if short == 0 {
+        return MAX_SIDE;
+    }
+    let pixels = 3840_u64 * 2160;
+    let edge = (pixels * u64::from(long) / u64::from(short)).isqrt();
+    if edge >= u64::from(long) {
+        return MAX_SIDE;
+    }
+    // Match scale's even short axis without rounding an in-budget original.
+    (edge.min(u64::from(MAX_SIDE)) as u32) & !1
+}
 
 /// Window-local display choice. Never baked into a photo or a decoded frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -158,6 +174,16 @@ impl Photo {
         })
     }
 
+    pub(crate) fn mpv_fit_side(&self) -> u32 {
+        if cfg!(windows)
+            && !self.animation_candidate
+            && let Some((w, h)) = self.size
+        {
+            return windows_fit_side(w, h);
+        }
+        MAX_SIDE
+    }
+
     /// Video filter chain with an optional extra clockwise rotation (`0/90/180/270`).
     pub(crate) fn vf_chain(&self, extra_rotate_cw: u16) -> Option<String> {
         self.vf_chain_with_transforms(
@@ -165,6 +191,7 @@ impl Photo {
             false,
             false,
             self.uses_filter_orientation(),
+            self.mpv_fit_side(),
         )
     }
 
@@ -176,15 +203,16 @@ impl Photo {
         extra_hflip: bool,
         extra_vflip: bool,
         set_filter_rotation: bool,
+        max_side: u32,
     ) -> Option<String> {
         let mut vf = Vec::new();
         if let Some((w, h)) = self.size
-            && w.max(h) > MAX_SIDE
+            && w.max(h) > max_side
         {
             vf.push(if w >= h {
-                format!("scale=w={MAX_SIDE}:h=-2")
+                format!("scale=w={max_side}:h=-2")
             } else {
-                format!("scale=w=-2:h={MAX_SIDE}")
+                format!("scale=w=-2:h={max_side}")
             });
         }
         let net_hflip = (self.mirror == Some(Mirror::Horizontal)) ^ extra_hflip;
@@ -465,8 +493,8 @@ pub fn probe_bytes(bytes: &[u8], name_or_ext_hint: Option<&str>) -> Photo {
 #[cfg(test)]
 mod tests {
     use super::{
-        Colour, Header, Mirror, Photo, containers, exif_orientation, probe, probe_bytes,
-        source_transform_to_exif,
+        Colour, Header, MAX_SIDE, Mirror, Photo, containers, exif_orientation, probe, probe_bytes,
+        source_transform_to_exif, windows_fit_side,
     };
     use crate::test_util::TestDir;
     use std::path::{Path, PathBuf};
@@ -478,6 +506,46 @@ mod tests {
     fn media(rel: &str) -> Option<PathBuf> {
         let p = media_root().join(rel);
         p.exists().then_some(p)
+    }
+
+    #[test]
+    fn windows_fit_limits_upload_area_without_changing_detail_or_orientation() {
+        for (w, h) in [
+            (3840, 2160),
+            (3839, 2159),
+            (17000, 1024),
+            (0, 0),
+            (u32::MAX, 1),
+        ] {
+            assert_eq!(windows_fit_side(w, h), MAX_SIDE);
+        }
+        for (w, h, edge) in [
+            (7680, 4320, 3840),
+            (4320, 7680, 3840),
+            (8000, 6000, 3324),
+            (u32::MAX, u32::MAX, 2880),
+        ] {
+            assert_eq!(windows_fit_side(w, h), edge);
+        }
+        let mut photo = Photo {
+            size: Some((7680, 4320)),
+            rotate_cw: 90,
+            filter_orientation: true,
+            ..Default::default()
+        };
+        let detail = photo.vf_chain_with_transforms(0, false, false, true, MAX_SIDE);
+        assert_eq!(detail.as_deref(), Some("format=rotate=90"));
+        assert_eq!(photo.display_dimensions(0), Some((4320, 7680)));
+        if cfg!(windows) {
+            assert_eq!(
+                photo.vf_chain(0).as_deref(),
+                Some("scale=w=3840:h=-2,format=rotate=90")
+            );
+        } else {
+            assert_eq!(photo.vf_chain(0), detail);
+        }
+        photo.animation_candidate = true;
+        assert_eq!(photo.vf_chain(0), detail);
     }
 
     #[test]
@@ -500,7 +568,12 @@ mod tests {
             let photo = probe_bytes(&header(w, h), Some("renamed.png"));
             assert_eq!(photo.size, Some((w as u32, h.unsigned_abs())));
             assert!(!photo.bmp_requires_mpv);
-            assert_eq!(photo.vf_chain(0).as_deref(), filter);
+            assert_eq!(
+                photo
+                    .vf_chain_with_transforms(0, false, false, false, MAX_SIDE)
+                    .as_deref(),
+                filter
+            );
             assert_eq!(photo.normalized_orientation(), Default::default());
         }
         for (w, h) in [(0, 1), (-1, 1), (1, 0), (1, i32::MIN)] {
@@ -666,7 +739,7 @@ mod tests {
         // A source-space vertical flip preserves the P3 format tail.
         assert_eq!(
             portrait
-                .vf_chain_with_transforms(0, false, true, true)
+                .vf_chain_with_transforms(0, false, true, true, MAX_SIDE)
                 .as_deref(),
             Some("scale=w=-2:h=8192,vflip,format=primaries=display-p3:gamma=srgb:rotate=90")
         );
@@ -680,7 +753,7 @@ mod tests {
         };
         assert_eq!(
             p3_png
-                .vf_chain_with_transforms(0, true, false, false)
+                .vf_chain_with_transforms(0, true, false, false, MAX_SIDE)
                 .as_deref(),
             Some("hflip,format=primaries=display-p3:gamma=srgb")
         );
@@ -704,7 +777,7 @@ mod tests {
             });
             for extra in [0, 90, 180, 270] {
                 let chain = photo
-                    .vf_chain_with_transforms(extra, horizontal, !horizontal, true)
+                    .vf_chain_with_transforms(extra, horizontal, !horizontal, true, MAX_SIDE)
                     .unwrap();
                 assert_eq!(
                     chain,

@@ -110,6 +110,15 @@ struct VisualTransform {
     extra_rotate: u16,
     source_rotation: u16,
     subtitle_inset: f64,
+    photo_detail: bool,
+}
+
+impl VisualTransform {
+    fn reset_media(&mut self) {
+        self.extra_rotate = 0;
+        self.source_rotation = 0;
+        self.photo_detail = false;
+    }
 }
 
 pub struct Session {
@@ -274,8 +283,7 @@ impl Session {
         if self.is_native_photo() {
             self.machine.transition_to_idle(false);
             self.enhancements.timeline_owner = None;
-            self.visual.extra_rotate = 0;
-            self.visual.source_rotation = 0;
+            self.visual.reset_media();
             return Ok(());
         }
         let ended_now = self.machine.state.ended
@@ -319,8 +327,7 @@ impl Session {
         self.event_pump.set_relay(Default::default());
         self.event_pump.set_scoped(scoped::empty_scoped());
         self.enhancements.timeline_owner = None;
-        self.visual.extra_rotate = 0;
-        self.visual.source_rotation = 0;
+        self.visual.reset_media();
         Ok(())
     }
 
@@ -348,8 +355,7 @@ impl Session {
         }
         self.enhancements.tracks.loading();
         self.enhancements.timeline_owner = None;
-        self.visual.extra_rotate = 0;
-        self.visual.source_rotation = 0;
+        self.visual.reset_media();
     }
 
     fn snapshot_failed_enhancements(&mut self) -> FailedEnhancements {
@@ -384,8 +390,7 @@ impl Session {
                     self.stop()?;
                 }
                 self.enhancements.timeline_owner = None;
-                self.visual.extra_rotate = 0;
-                self.visual.source_rotation = 0;
+                self.visual.reset_media();
                 self.machine.show_native_photo(
                     MediaIdentity {
                         uri: MediaUri::Local(path.clone()).to_uri_string(),

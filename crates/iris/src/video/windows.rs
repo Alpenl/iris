@@ -352,15 +352,19 @@ impl VideoSurfaceBackend for WinVideoSurface {
                 .is_some_and(|worker| !worker.is_finished())
     }
 
-    fn awaiting_photo_present(&self) -> bool {
-        self.worker
+    fn awaiting_photo_present(&self, generation: u64) -> bool {
+        if self
+            .worker
             .as_ref()
-            .is_some_and(|worker| !worker.is_finished())
-            && self
-                .photos
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .awaiting_present
+            .is_none_or(|worker| worker.is_finished())
+        {
+            return false;
+        }
+        let mut photos = self.photos.lock().unwrap_or_else(PoisonError::into_inner);
+        if photos.request_mpv(generation) {
+            self.request_redraw();
+        }
+        photos.awaiting_present
     }
 
     fn request_redraw(&self) {
@@ -486,6 +490,38 @@ fn skip_render_update(render: &RenderContext) -> iris_mpv::Result<bool> {
     unsafe { render.skip_frame()? };
     render.report_swap();
     Ok(true)
+}
+
+/// Present queues work. DComp can commit the visual while the GPU is still
+/// drawing the first replacement buffer. Drain only this device's rendering
+/// before the desktop flush, once per mpv photo load.
+fn wait_for_photo_render(device: &ID3D11Device) -> Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows::Win32::{Foundation::HANDLE, Graphics::Dxgi::IDXGIDevice2};
+    use windows_sys::Win32::{
+        Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::Threading::{CreateEventW, WaitForSingleObject},
+    };
+
+    let dxgi: IDXGIDevice2 = device.cast()?;
+    // SAFETY: The worker owns the unnamed event. No layout or request
+    // locks are held while waiting. A device removal also signals the event.
+    unsafe {
+        let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+        if event.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let event = OwnedHandle::from_raw_handle(event);
+        dxgi.EnqueueSetEvent(HANDLE(event.as_raw_handle()))?;
+        // Bound worker shutdown on a stalled device. Leave the handoff
+        // pending for normal frame recovery if rendering has not finished.
+        match WaitForSingleObject(event.as_raw_handle(), 2000) {
+            WAIT_OBJECT_0 => device.GetDeviceRemovedReason()?,
+            WAIT_TIMEOUT => anyhow::bail!("photo GPU work timed out"),
+            _ => return Err(std::io::Error::last_os_error().into()),
+        }
+    }
+    Ok(())
 }
 
 fn rebuild_renderer(
@@ -810,6 +846,7 @@ impl Renderer {
             // all locks, once per photo handoff, never during normal video.
             unsafe {
                 self.comp.WaitForCommitCompletion()?;
+                wait_for_photo_render(&self._device)?;
                 DwmFlush()?;
             }
             pending
