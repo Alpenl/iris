@@ -1153,8 +1153,12 @@ def check_workbench_dial(session, package, movie):
          lambda ws: len(ws) == 1 and ws[0]["id"] == primary, "primary survives")
     focus_window(session, primary)
     before = position()
-    mouse("click", 0.5, 0.60)
+    # Use the same ordered input path for both gestures. A Win32 click only
+    # acknowledges posting, so its move/up could arrive during the next drag.
+    mouse("drag-start", 0.5, 0.60)
     check(dial()[:2] == (seeks, -1), "miss outside ring started a seek")
+    mouse("drag-end", 0.5, 0.60)
+    check(dial()[:2] == (seeks, -1), "miss outside ring committed a seek")
     mouse("drag-start", 0.20)
     wait(dial, lambda d: abs(d[1] - 0.20) < 0.01, "arc press")
     mouse("drag-move", 0.50)
@@ -1189,6 +1193,8 @@ def check_workbench_dial(session, package, movie):
     wait(session.query_ui_json, lambda s: s["shell"]["titlebar_visible"] and s["bounds"]["presets"],
          "exit controls reachable without a video viewport")
     session.move_mouse(320, 200)
+    wait(session.query_ui_json, lambda s: not s["shell"]["titlebar_visible"],
+         "pointer left the header before the next drag")
     for cancel in ("escape", "resize", "exit"):
         _, _, cx, cy, r, start, sweep = dial()
         mouse("drag-start", 0.5)
