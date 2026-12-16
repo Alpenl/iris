@@ -169,7 +169,7 @@ python3 -B scripts/dev.py test photo --desktop --matrix target/photo-cases
 python3 -B scripts/dev.py report --require-matrix
 ```
 
-生成与复核会检查素材和清单的一致性。实窗再核对 EXIF 八种方向、旋转与镜像、ICC、透明和半透明合成、灰度与 CMYK、巨幅长图、48 MP、特殊文件名，以及打开损坏或不存在的文件之后的画面和恢复。报告分别计数原生展示和 mpv 回退。单页 TIFF 的八个方向均要求原生展示，并核对旋转和镜像后的实际像素。元数据损坏样本与无法解码的文件分开验证。若需要保留抽样截图，可直接运行 `scripts/test-photo-matrix.py --bin target/debug/iris --matrix target/photo-cases --screenshots target/photo-shots`。仅当截图无色彩标签且已确定显示器配置时，才为该脚本指定 `--display-profile`。
+生成与复核会检查素材和清单的一致性。实窗再核对 EXIF 八种方向、旋转与镜像、ICC、透明和半透明合成、灰度与 CMYK、巨幅长图、48 MP、特殊文件名，以及打开损坏或不存在的文件之后的画面和恢复。报告分别计数原生展示和 mpv 回退。单页 TIFF 的八个方向均要求原生展示，并核对旋转和镜像后的实际像素。Windows 还要求 40000 × 400 和 400 × 40000 的 PNG 均由原生路径展示。元数据损坏样本与无法解码的文件分开验证。若需要保留抽样截图，可直接运行 `scripts/test-photo-matrix.py --bin target/debug/iris --matrix target/photo-cases --screenshots target/photo-shots`。仅当截图无色彩标签且已确定显示器配置时，才为该脚本指定 `--display-profile`。
 
 在其他系统用 `generate --portable` 省略 HEIC 和带 ICC 的色块。区分大小写的卷会多测仅大小写不同的同名文件。报告标出实际图册范围，缺少的样本不算通过。翻页时间和细节时间见[测量方法](PERFORMANCE.md#照片翻页与原图细节)。
 

@@ -25,11 +25,10 @@ use windows::core::{Interface, PCWSTR};
 
 use super::ComScope;
 use crate::platform::photo::Charge;
-use crate::platform::{
-    ComInitAction, MAX_SOURCE_DIM, classify_com_init_hr, valid_thumbnail_source,
-};
+use crate::platform::{ComInitAction, classify_com_init_hr, valid_thumbnail_source};
 
 const MAX_BYTES: u32 = 200 << 20;
+const MAX_PHOTO_DIM: u32 = u16::MAX as u32;
 
 pub(crate) struct PhotoPixels {
     /// Original and scaled dimensions in display order, before user transforms.
@@ -47,17 +46,19 @@ impl PhotoPixels {
     }
 }
 
-fn scaled_size((w, h): (u32, u32), max_edge: u32, format: ImageFormat) -> Option<(u32, u32)> {
-    // Admit long, thin BMP and TIFF rasters by expanded pixel cost. Their
-    // container, frame count, dimensions and pixel format are checked below.
-    let panorama = matches!(format, ImageFormat::Bmp | ImageFormat::Tiff)
-        && w.min(h) > 0
-        && u16::try_from(w.max(h)).is_ok()
-        && u64::from(w) * u64::from(h) * 4 <= u64::from(MAX_BYTES);
-    if max_edge == 0 || !(panorama || valid_thumbnail_source(w.into(), h.into())) {
+fn scaled_size((w, h): (u32, u32), max_edge: u32) -> Option<(u32, u32)> {
+    // A long, narrow raster can exceed the thumbnail dimension limit but
+    // still fit in one bounded BGRA plane. Keep the same budget for all
+    // formats, including the header check before WIC sees a PNG.
+    let long = w.max(h);
+    if max_edge == 0 || w.min(h) == 0 || long > MAX_PHOTO_DIM {
         return None;
     }
-    let long = w.max(h);
+    if !valid_thumbnail_source(w.into(), h.into())
+        && u64::from(w) * u64::from(h) * 4 > u64::from(MAX_BYTES)
+    {
+        return None;
+    }
     let edge = max_edge.min(8192).min(long);
     let scale = |n: u32| ((n * edge + long / 2) / long).max(1);
     let size = (scale(w), scale(h));
@@ -82,8 +83,8 @@ fn still_format(path: &Path) -> Option<ImageFormat> {
             file.rewind().ok()?;
             let mut limits = image::Limits::default();
             limits.max_alloc = Some(8 << 20);
-            limits.max_image_width = Some(MAX_SOURCE_DIM);
-            limits.max_image_height = Some(MAX_SOURCE_DIM);
+            limits.max_image_width = Some(MAX_PHOTO_DIM);
+            limits.max_image_height = Some(MAX_PHOTO_DIM);
             let png =
                 image::codecs::png::PngDecoder::with_limits(BufReader::new(file), limits).ok()?;
             if png.is_apng().ok()?
@@ -336,7 +337,7 @@ pub(crate) fn decode_photo(path: &Path, max_edge: u32) -> Option<PhotoPixels> {
     let format = still_format(path)?;
     let header = iris_core::photo::probe(path);
     let original = header.size?;
-    let (w, h) = scaled_size(original, max_edge, format)?;
+    let (w, h) = scaled_size(original, max_edge)?;
     let mut exif = header.normalized_orientation();
     let container = match format {
         ImageFormat::Bmp
@@ -419,7 +420,7 @@ mod tests {
         codecs::{jpeg::JpegEncoder, png::PngEncoder},
     };
 
-    use super::{File, ImageFormat, OrientationTransform, PhotoPixels, decode_photo, scaled_size};
+    use super::{File, OrientationTransform, PhotoPixels, decode_photo, scaled_size};
 
     fn decode(bytes: &[u8], edge: u32) -> Option<PhotoPixels> {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -438,25 +439,22 @@ mod tests {
     fn photo_wic_limits_source_and_allocation_before_decoding() {
         fn send_sync<T: Send + Sync>() {}
         send_sync::<PhotoPixels>();
-        let jpeg = ImageFormat::Jpeg;
-        assert_eq!(scaled_size((8064, 6048), 8192, jpeg), Some((8064, 6048)));
-        assert_eq!(scaled_size((3000, 2000), 160, jpeg), Some((160, 107)));
-        assert_eq!(scaled_size((16_384, 1), 1, jpeg), Some((1, 1)));
-        assert_eq!(scaled_size((17000, 1024), 1024, jpeg), None);
-        for format in [ImageFormat::Bmp, ImageFormat::Tiff] {
-            assert_eq!(scaled_size((17000, 1024), 1024, format), Some((1024, 62)));
-            assert_eq!(scaled_size((2400, 17000), 8192, format), Some((1157, 8192)));
-            assert_eq!(scaled_size((17000, 4096), 1024, format), None);
-            assert_eq!(scaled_size((65536, 1), 1024, format), None);
-        }
+        assert_eq!(scaled_size((8064, 6048), 8192), Some((8064, 6048)));
+        assert_eq!(scaled_size((3000, 2000), 160), Some((160, 107)));
+        assert_eq!(scaled_size((16_384, 1), 1), Some((1, 1)));
+        assert_eq!(scaled_size((17000, 1024), 1024), Some((1024, 62)));
+        assert_eq!(scaled_size((2400, 17000), 8192), Some((1157, 8192)));
+        assert_eq!(scaled_size((65535, 1), 1024), Some((1024, 1)));
         for (size, edge) in [
             ((0, 1), 1),
+            ((17000, 4096), 1024),
+            ((65536, 1), 1024),
             ((1, 1), 0),
             ((u32::MAX, 2), 1),
             ((8192, 8192), 8192),
             ((16_384, 16_384), 20),
         ] {
-            assert!(scaled_size(size, edge, jpeg).is_none());
+            assert!(scaled_size(size, edge).is_none());
         }
         assert!(decode(b"GIF89a\x01\x00\x01\x00", 1).is_none());
         assert!(decode(b"\x89PNG\r\n\x1a\n", 1).is_none());
@@ -485,6 +483,27 @@ mod tests {
 
         let dng = include_bytes!("../../../../../tests/fixtures/preview/right.dng");
         assert!(decode(dng, 1024).is_none());
+    }
+
+    #[test]
+    fn photo_wic_png_and_jpeg_admit_long_strips_in_both_directions() {
+        for (w, h, expected) in [(40000, 4, (1024, 1)), (4, 40000, (1, 1024))] {
+            let pixels = vec![255; (w * h * 3) as usize];
+            let mut png = Vec::new();
+            PngEncoder::new(&mut png)
+                .write_image(&pixels, w, h, ExtendedColorType::Rgb8)
+                .unwrap();
+            let mut jpeg = Vec::new();
+            JpegEncoder::new(&mut jpeg)
+                .write_image(&pixels, w, h, ExtendedColorType::Rgb8)
+                .unwrap();
+            for data in [png, jpeg] {
+                let frame = decode(&data, 1024).expect("bounded panorama");
+                assert_eq!(frame.source, (w, h));
+                assert_eq!(frame.size, expected);
+                assert_eq!(frame.bgra.len(), 1024 * 4);
+            }
+        }
     }
 
     #[test]
