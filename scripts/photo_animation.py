@@ -5,7 +5,9 @@ from struct import pack
 from zlib import compress, crc32
 
 SIZE = (192, 128)
-HOLDS = (500, 650, 800)
+# The loop boundary is sampled while playing. On hosted Windows the
+# screenshot alone can take 578 ms after the compositor settles.
+HOLDS = (750, 650, 800)
 RED, GREEN, BLUE = (255, 0, 0), (0, 255, 0), (0, 0, 255)
 MOTION = ("motion.gif", "motion.apng", "poster.png", "motion.webp")
 STILLS = ("still.png", "still.webp", "still.bmp", "panorama.bmp")
