@@ -115,6 +115,11 @@ class RenderMatrix(unittest.TestCase):
         self.assertIn("manifest", fixtures)
         self.assertEqual(len(fixtures), 72)
 
+    def test_windows_tiff_matrix_requires_native_pixels(self):
+        row = self.rows["valid/exif/o6.tiff"]
+        with patch.dict(row, native=False, source=None, output=None), self.assertRaisesRegex(ValueError, "TIFF fallback"):
+            self.ui["verify_observations"](self.data, "windows")
+
     def test_incomplete_evidence_and_substituted_frames_fail(self):
         for row, changes in [
             (self.data, dict(rejected=[])),

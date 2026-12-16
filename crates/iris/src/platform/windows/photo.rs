@@ -11,11 +11,12 @@ use iris_core::photo::BmpLayout;
 use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatBmp, GUID_ContainerFormatJpeg,
-    GUID_ContainerFormatPng, GUID_WICPixelFormat8bppGray, GUID_WICPixelFormat8bppIndexed,
-    GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGR, GUID_WICPixelFormat32bppBGRA,
-    GUID_WICPixelFormat32bppPBGRA, IWICBitmapFrameDecode, IWICBitmapSource, IWICImagingFactory,
-    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
-    WICColorContextExifColorSpace, WICColorContextProfile, WICDecodeMetadataCacheOnDemand,
+    GUID_ContainerFormatPng, GUID_ContainerFormatTiff, GUID_WICPixelFormat8bppGray,
+    GUID_WICPixelFormat8bppIndexed, GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat24bppRGB,
+    GUID_WICPixelFormat32bppBGR, GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppPBGRA,
+    IWICBitmapFrameDecode, IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone,
+    WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICColorContextExifColorSpace,
+    WICColorContextProfile, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -46,14 +47,14 @@ impl PhotoPixels {
     }
 }
 
-fn scaled_size((w, h): (u32, u32), max_edge: u32, bmp: Option<BmpLayout>) -> Option<(u32, u32)> {
-    // A long, narrow BI_RGB source has a fixed pixel cost. Bound its
-    // expanded size separately, without relaxing limits for other codecs.
-    let bounded_rgb = matches!(bmp, Some(BmpLayout::Opaque | BmpLayout::Bgra { .. }))
+fn scaled_size((w, h): (u32, u32), max_edge: u32, format: ImageFormat) -> Option<(u32, u32)> {
+    // Admit long, thin BMP and TIFF rasters by expanded pixel cost. Their
+    // container, frame count, dimensions and pixel format are checked below.
+    let panorama = matches!(format, ImageFormat::Bmp | ImageFormat::Tiff)
         && w.min(h) > 0
         && u16::try_from(w.max(h)).is_ok()
         && u64::from(w) * u64::from(h) * 4 <= u64::from(MAX_BYTES);
-    if max_edge == 0 || !(bounded_rgb || valid_thumbnail_source(w.into(), h.into())) {
+    if max_edge == 0 || !(panorama || valid_thumbnail_source(w.into(), h.into())) {
         return None;
     }
     let long = w.max(h);
@@ -74,7 +75,9 @@ fn still_format(path: &Path) -> Option<ImageFormat> {
     let mut signature = [0; 12];
     file.read_exact(&mut signature).ok()?;
     match image::guess_format(&signature).ok()? {
-        format @ (ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Bmp) => Some(format),
+        format @ (ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Bmp | ImageFormat::Tiff) => {
+            Some(format)
+        }
         ImageFormat::Png => {
             file.rewind().ok()?;
             let mut limits = image::Limits::default();
@@ -110,7 +113,9 @@ fn srgb(
             GUID_WICPixelFormat8bppGray,
             GUID_WICPixelFormat8bppIndexed,
             GUID_WICPixelFormat24bppBGR,
+            GUID_WICPixelFormat24bppRGB,
             GUID_WICPixelFormat32bppBGRA,
+            GUID_WICPixelFormat32bppPBGRA,
         ]
         .contains(&format)
         {
@@ -302,7 +307,7 @@ pub(crate) fn decode_photo(path: &Path, max_edge: u32) -> Option<PhotoPixels> {
     let format = still_format(path)?;
     let header = iris_core::photo::probe(path);
     let original = header.size?;
-    let (w, h) = scaled_size(original, max_edge, header.bmp)?;
+    let (w, h) = scaled_size(original, max_edge, format)?;
     let mut exif = header.normalized_orientation();
     let container = match format {
         ImageFormat::Bmp
@@ -310,6 +315,7 @@ pub(crate) fn decode_photo(path: &Path, max_edge: u32) -> Option<PhotoPixels> {
         {
             GUID_ContainerFormatBmp
         }
+        ImageFormat::Tiff if header.primary_tiff => GUID_ContainerFormatTiff,
         ImageFormat::Jpeg => GUID_ContainerFormatJpeg,
         ImageFormat::Png => GUID_ContainerFormatPng,
         ImageFormat::WebP if header.colour.is_none() => {
@@ -377,7 +383,7 @@ mod tests {
         codecs::{jpeg::JpegEncoder, png::PngEncoder},
     };
 
-    use super::{BmpLayout, File, OrientationTransform, PhotoPixels, decode_photo, scaled_size};
+    use super::{File, ImageFormat, OrientationTransform, PhotoPixels, decode_photo, scaled_size};
 
     fn decode(bytes: &[u8], edge: u32) -> Option<PhotoPixels> {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -396,15 +402,17 @@ mod tests {
     fn photo_wic_limits_source_and_allocation_before_decoding() {
         fn send_sync<T: Send + Sync>() {}
         send_sync::<PhotoPixels>();
-        assert_eq!(scaled_size((8064, 6048), 8192, None), Some((8064, 6048)));
-        assert_eq!(scaled_size((3000, 2000), 160, None), Some((160, 107)));
-        assert_eq!(scaled_size((16_384, 1), 1, None), Some((1, 1)));
-        let rgb = Some(BmpLayout::Opaque);
-        assert_eq!(scaled_size((17000, 1024), 1024, rgb), Some((1024, 62)));
-        assert_eq!(scaled_size((2400, 17000), 8192, rgb), Some((1157, 8192)));
-        assert_eq!(scaled_size((17000, 1024), 1024, None), None);
-        assert_eq!(scaled_size((17000, 4096), 1024, rgb), None);
-        assert_eq!(scaled_size((65536, 1), 1024, rgb), None);
+        let jpeg = ImageFormat::Jpeg;
+        assert_eq!(scaled_size((8064, 6048), 8192, jpeg), Some((8064, 6048)));
+        assert_eq!(scaled_size((3000, 2000), 160, jpeg), Some((160, 107)));
+        assert_eq!(scaled_size((16_384, 1), 1, jpeg), Some((1, 1)));
+        assert_eq!(scaled_size((17000, 1024), 1024, jpeg), None);
+        for format in [ImageFormat::Bmp, ImageFormat::Tiff] {
+            assert_eq!(scaled_size((17000, 1024), 1024, format), Some((1024, 62)));
+            assert_eq!(scaled_size((2400, 17000), 8192, format), Some((1157, 8192)));
+            assert_eq!(scaled_size((17000, 4096), 1024, format), None);
+            assert_eq!(scaled_size((65536, 1), 1024, format), None);
+        }
         for (size, edge) in [
             ((0, 1), 1),
             ((1, 1), 0),
@@ -412,10 +420,35 @@ mod tests {
             ((8192, 8192), 8192),
             ((16_384, 16_384), 20),
         ] {
-            assert!(scaled_size(size, edge, None).is_none());
+            assert!(scaled_size(size, edge, jpeg).is_none());
         }
         assert!(decode(b"GIF89a\x01\x00\x01\x00", 1).is_none());
         assert!(decode(b"\x89PNG\r\n\x1a\n", 1).is_none());
+    }
+
+    #[test]
+    fn wic_tiff_uses_the_primary_raster_and_rejects_camera_previews() {
+        use image::codecs::tiff::TiffEncoder;
+        use std::io::Cursor;
+
+        let mut data = Cursor::new(Vec::new());
+        TiffEncoder::new(&mut data)
+            .write_image(&[255, 0, 0, 0, 0, 255], 2, 1, ExtendedColorType::Rgb8)
+            .unwrap();
+        let frame = decode(data.get_ref(), 2).expect("single-page TIFF");
+        assert_eq!(frame.source, (2, 1));
+        assert_eq!(&*frame.bgra, &[0, 0, 255, 255, 255, 0, 0, 255]);
+
+        let mut wide = Cursor::new(Vec::new());
+        TiffEncoder::new(&mut wide)
+            .write_image(&vec![255; 17000 * 3], 17000, 1, ExtendedColorType::Rgb8)
+            .unwrap();
+        let fit = decode(wide.get_ref(), 1024).expect("bounded TIFF panorama");
+        assert_eq!(fit.source, (17000, 1));
+        assert_eq!(fit.size, (1024, 1));
+
+        let dng = include_bytes!("../../../../../tests/fixtures/preview/right.dng");
+        assert!(decode(dng, 1024).is_none());
     }
 
     #[test]

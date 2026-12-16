@@ -113,6 +113,9 @@ pub struct Photo {
     pub(crate) version: Option<FileVersion>,
     pub(crate) animation_candidate: bool,
     pub bmp: Option<BmpLayout>,
+    /// Classic TIFF with a primary raster in IFD0. The decoder must still
+    /// verify the frame count, colour format and dimensions.
+    pub primary_tiff: bool,
     /// Stored pixel size, before any rotation.
     pub size: Option<(u32, u32)>,
     /// EXIF or HEIF mirror in source space, before clockwise rotation.
@@ -314,6 +317,7 @@ fn finish_header(mut h: Header, fmt: PhotoFormat) -> Photo {
         version: None,
         animation_candidate: h.animation_candidate,
         bmp: h.bmp,
+        primary_tiff: h.primary_tiff,
         mirror: h.mirror,
         rotate_cw: h.rotate_cw,
         exif_orientation: h.exif_orientation,
@@ -552,6 +556,26 @@ mod tests {
         }
         photo.animation_candidate = true;
         assert_eq!(photo.vf_chain(0), detail);
+    }
+
+    #[test]
+    fn only_primary_tiff_rasters_can_use_a_still_decoder() {
+        let mut data = b"II*\0\x08\0\0\0\x03\0".to_vec();
+        for (tag, value) in [(256_u16, 17000_u32), (257, 1024), (274, 6)] {
+            data.extend(tag.to_le_bytes());
+            data.extend([4, 0, 1, 0, 0, 0]);
+            data.extend(value.to_le_bytes());
+        }
+        data.extend([0; 4]);
+        let image = probe_bytes(&data, None);
+        assert!(image.primary_tiff);
+        assert_eq!(image.display_dimensions(0), Some((1024, 17000)));
+        for tag in [254_u16, 255, 330, 50706, 34675] {
+            data[34..36].copy_from_slice(&tag.to_le_bytes());
+            let other = probe_bytes(&data, None);
+            assert!(!other.primary_tiff);
+            assert_eq!(other.size, Some((17000, 1024)));
+        }
     }
 
     #[test]

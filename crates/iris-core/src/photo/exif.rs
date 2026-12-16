@@ -379,6 +379,9 @@ pub(super) fn tiff<R: Read + Seek>(r: &mut R, h: &mut Header, mode: Mode) -> Opt
     let mut summary = ExifSummary::default();
     let (mut make, mut model, mut sub_ifd, mut icc) = (None, None, None, None);
     let (mut width, mut height) = (None, None);
+    // A TIFF-based RAW may put a small preview in IFD0. Keep its dimensions
+    // for metadata, but never authorize that preview as the original image.
+    let mut primary = mode == Mode::Image && !layout.big;
     for bytes in entries.chunks_exact(layout.entry_size()) {
         let e = layout.entry(bytes);
         if e.tag == 0x0112
@@ -393,11 +396,15 @@ pub(super) fn tiff<R: Read + Seek>(r: &mut R, h: &mut Header, mode: Mode) -> Opt
             continue;
         }
         match (e.tag, e.ty) {
+            (254, _) => primary &= e.integer() == Some(0), // NewSubfileType
+            (255, _) => primary &= e.integer() == Some(1), // SubfileType
+            (330 | 50706, _) => primary = false,           // SubIFDs or DNGVersion
             (256, _) => width = e.integer().and_then(|v| u32::try_from(v).ok()),
             (257, _) => height = e.integer().and_then(|v| u32::try_from(v).ok()),
             (34675, 1 | 7) if mode == Mode::Image && (1..=MAX_ICC as u64).contains(&e.count) => {
                 icc = Some(e)
             }
+            (34675, _) => primary = false,
             (0x010f, 2 | 129) => make = e.text(r),
             (0x0110, 2 | 129) => model = e.text(r),
             (0x8769, _) => sub_ifd = e.integer(),
@@ -493,6 +500,7 @@ pub(super) fn tiff<R: Read + Seek>(r: &mut R, h: &mut Header, mode: Mode) -> Opt
         e.read(r, &mut profile)?;
         h.colour = Some(ColourTag::Icc(profile));
     }
+    h.primary_tiff = primary && h.size.is_some();
     Some(())
 }
 
