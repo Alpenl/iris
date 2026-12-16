@@ -220,3 +220,42 @@ fn verified_previews_decode_natively_and_never_accept_renamed_photos() {
         assert!(!item.select_native_photo((2, 1)));
     }
 }
+
+#[test]
+fn unopened_window_cancels_its_first_decode() {
+    let (launch, request) = LaunchDecode::begin();
+    assert!(request.scope.live());
+    drop(launch);
+    assert!(!request.scope.live());
+}
+
+#[test]
+fn first_decode_adopts_window_cancellation_and_codec_lock() {
+    let album = Album::new("launch");
+    let path = album.add("first.png", 8);
+    let prepared = iris_core::player::prepare(&path, None).unwrap();
+    let (launch, request) = LaunchDecode::begin();
+    let scope = request.scope.clone();
+    let decoded = block_on(request.decode_open(&prepared)).unwrap();
+    let mut photos = NativePhotos::default();
+    launch.attach(&mut photos);
+    assert!(scope.live());
+    assert!(Arc::ptr_eq(&scope.lock, &photos.scope.lock));
+    assert!(
+        decoded
+            .frame
+            .select(&mut iris_core::player::prepare(&path, None).unwrap())
+    );
+    photos.clear_history();
+    assert!(!scope.live());
+    assert!(photos.request(&path).scope.live());
+
+    let (launch, request) = LaunchDecode::begin();
+    launch.attach(&mut photos);
+    photos.cancel();
+    assert!(block_on(request.decode_open(&prepared)).is_none());
+    let (launch, request) = LaunchDecode::begin();
+    launch.attach(&mut photos);
+    drop(photos);
+    assert!(!request.scope.live());
+}

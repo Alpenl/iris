@@ -49,10 +49,9 @@ const CASCADE_STEP_PX: f32 = 28.0;
 const MAX_TOTAL_AUXILIARY_WINDOWS: usize = WORKBENCH_MAX_AUXILIARY_WINDOWS;
 
 /// Initial action dispatched to a newly opened window once its shell initializes.
-#[derive(Clone, Debug)]
 pub(crate) enum WindowLaunchAction {
     /// Local files/folders/subtitles/packages (or empty for `Cmd/Ctrl+N`).
-    Paths(Vec<PathBuf>),
+    Paths(Box<super::events::LaunchPaths>),
     /// Open a local, HTTP, or plugin media URI with optional display title.
     MediaUri {
         uri: MediaUri,
@@ -65,6 +64,24 @@ pub(crate) enum WindowLaunchAction {
     },
     /// Open a user-submitted stream/plugin URL from the Open URL dialog.
     UserUrl { url: String, resolver: String },
+}
+
+impl WindowLaunchAction {
+    pub(crate) fn paths(paths: Vec<PathBuf>) -> Self {
+        Self::Paths(Box::new(super::events::LaunchPaths::new(paths)))
+    }
+
+    /// Only start a window's work after its profile has been restored.
+    pub(crate) fn start(
+        mut self,
+        executor: &gpui::BackgroundExecutor,
+    ) -> (Task<anyhow::Result<Session>>, Self) {
+        let session = executor.spawn(async { Session::new() });
+        if let Self::Paths(paths) = &mut self {
+            paths.start(executor);
+        }
+        (session, self)
+    }
 }
 
 /// Plugin lifecycle mutation broadcast from one window to all sibling windows so stale
@@ -348,7 +365,7 @@ impl WindowManager {
     /// background coordinators once the first window is registered.
     pub(crate) fn bootstrap(
         startup: StartupWorkbench,
-        initial_paths: Vec<PathBuf>,
+        first_action: WindowLaunchAction,
         launch_mode: LaunchMode,
         startup_health: Option<StartupHealthStore>,
         first_session: Task<anyhow::Result<Session>>,
@@ -407,14 +424,8 @@ impl WindowManager {
 
         cx.on_window_closed(Self::on_window_closed).detach();
 
-        let open_first = Self::open_window_inner(
-            first_session,
-            startup,
-            WindowLaunchAction::Paths(initial_paths),
-            None,
-            false,
-            cx,
-        );
+        let open_first =
+            Self::open_window_inner(first_session, startup, first_action, None, false, cx);
         cx.spawn(async move |cx| {
             open_first.await?;
             cx.update(|cx| {
@@ -1077,7 +1088,7 @@ impl WindowManager {
 
     /// Spawns an empty cascaded window (`Cmd/Ctrl+N`, File → New Window, App Menu, Palette).
     pub(crate) fn spawn_new_empty_window(anchor_id: Option<u64>, cx: &mut App) {
-        Self::spawn_window_with_action(anchor_id, WindowLaunchAction::Paths(Vec::new()), cx);
+        Self::spawn_window_with_action(anchor_id, WindowLaunchAction::paths(Vec::new()), cx);
     }
 
     fn report_spawn_window_failure(err: &anyhow::Error, cx: &mut App) {
@@ -1108,7 +1119,7 @@ impl WindowManager {
                 return Task::ready(false);
             }
         };
-        let session = cx.background_executor().spawn(async { Session::new() });
+        let (session, action) = action.start(cx.background_executor());
         let open_task = Self::open_window_inner(session, startup, action, anchor_id, true, cx);
         cx.spawn(async move |cx| {
             if let Err(err) = open_task.await {
@@ -1208,7 +1219,7 @@ impl WindowManager {
         let Some(win) = target else {
             return Self::spawn_window_with_action_task(
                 anchor_id,
-                WindowLaunchAction::Paths(paths),
+                WindowLaunchAction::paths(paths),
                 cx,
             );
         };
@@ -2087,7 +2098,7 @@ impl WindowManager {
             return DebugControlOutcome::AwaitWindow {
                 task: Self::spawn_window_with_action_task(
                     None,
-                    WindowLaunchAction::Paths(paths),
+                    WindowLaunchAction::paths(paths),
                     cx,
                 ),
                 command: "new-window",

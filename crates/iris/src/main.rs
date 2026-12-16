@@ -23,7 +23,6 @@ use gpui::{App, CursorHideMode, QuitMode};
 use iris_api::workbench_view::{DerivedWorkbenchScope, ViewAction};
 use iris_app::StartupWorkbench;
 use iris_core::locale::{AppLocale, UiLocale, resolve_locale};
-use iris_core::player::Session;
 use iris_core::safe_mode::{
     LaunchMode, SafeModeReason, StartupDecision, StartupHealthStore, current_unix_ms,
     resolve_launch_mode,
@@ -527,9 +526,10 @@ fn run(initial: Vec<PathBuf>, cli_safe_mode: bool, cli_locale: UiLocale) -> Exit
         .with_assets(assets::Assets)
         // WindowManager includes queued GPUI opens when deciding whether this was the last window.
         .with_quit_mode(QuitMode::Explicit);
-    // Start libmpv only after locking and restoring the profile. Its non-UI setup
-    // can overlap the app launch callbacks, menu creation and plugin discovery.
-    let first_session = app.background_executor().spawn(async { Session::new() });
+    // Start the session and first file together, after locking and restoring the
+    // profile. Both can overlap GPUI startup, plugin discovery and window creation.
+    let (first_session, first_action) =
+        ui::WindowLaunchAction::paths(initial).start(&app.background_executor());
     app.on_open_urls(move |urls| {
         let paths: Vec<_> = urls
             .iter()
@@ -600,7 +600,7 @@ fn run(initial: Vec<PathBuf>, cli_safe_mode: bool, cli_locale: UiLocale) -> Exit
 
         let initial_window = ui::WindowManager::bootstrap(
             startup,
-            initial,
+            first_action,
             launch_mode,
             startup_health,
             first_session,

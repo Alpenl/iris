@@ -750,7 +750,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         match action {
-            WindowLaunchAction::Paths(paths) => self.open_paths_in(paths, window, cx),
+            WindowLaunchAction::Paths(paths) => self.open_launch_paths(*paths, window, cx),
             WindowLaunchAction::MediaUri { uri, title } => {
                 self.open_media_uri(&uri, title, cx);
             }

@@ -1,6 +1,7 @@
 //! Native photos and animations stay below GPUI. All filesystem checks and decoding run on
 //! the background executor. Only the playback generation can commit an open.
 mod animation;
+pub(super) use animation::Decoded;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -117,6 +118,31 @@ impl DecodeScope {
             version,
             pixels,
         })
+    }
+}
+
+/// Own cancellation until the new window takes over. Failed session or
+/// surface creation can drop the launch action while a codec is running.
+pub(super) struct LaunchDecode(DecodeScope);
+
+impl LaunchDecode {
+    pub(super) fn begin() -> (Self, PhotoRequest) {
+        let scope = DecodeScope::default();
+        let request = PhotoRequest {
+            scope: scope.clone(),
+            cached: None,
+        };
+        (Self(scope), request)
+    }
+
+    pub(super) fn attach(mut self, photos: &mut NativePhotos) {
+        std::mem::swap(&mut photos.scope, &mut self.0);
+    }
+}
+
+impl Drop for LaunchDecode {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 
