@@ -1079,6 +1079,19 @@ mod tests {
             self.poll_bounded(usize::MAX, usize::MAX)
         }
 
+        pub(crate) fn queued_commands(&self) -> usize {
+            let (_, inbox) = self.live().unwrap();
+            inbox
+                .lock()
+                .notices
+                .iter()
+                .filter_map(|notice| match notice {
+                    Notice::Commands(batch) => Some(batch.indices.len()),
+                    _ => None,
+                })
+                .sum()
+        }
+
         pub(crate) fn reload(&self) -> Result<(), ErrorCode> {
             self.queue(Command::Reload { disabled: None })
         }

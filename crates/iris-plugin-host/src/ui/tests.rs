@@ -241,17 +241,11 @@ fn bounded_poll_enforces_action_limits_rearms_wake_and_drops_stale_generations()
     activate_ws(&mut session, "test.burst");
 
     // `WindowOpened` emits 40 `toggle_playback` commands (> POLL_ACTION_LIMIT = 32).
-    let mut first_batch = 0;
-    wait(|| {
-        let r = session.poll();
-        if !r.actions.is_empty() {
-            first_batch = r.actions.len();
-            true
-        } else {
-            false
-        }
-    });
-    assert_eq!(first_batch, POLL_ACTION_LIMIT);
+    wait(|| session.client.queued_commands() == 40);
+    while wake_rx.try_recv().is_ok() {}
+    let first = session.poll();
+    assert_eq!(first.actions.len(), POLL_ACTION_LIMIT);
+    drop(first);
     // Remaining 8 commands stayed in Inbox and re-armed `wake_rx`!
     assert!(
         futures::executor::block_on(async { futures::poll!(wake_rx.next()) }).is_ready(),
@@ -263,10 +257,10 @@ fn bounded_poll_enforces_action_limits_rearms_wake_and_drops_stale_generations()
         a.kind,
         ActionKind::Player(iris_core::player::Command::TogglePlayback)
     )));
-    while wake_rx.try_recv().is_ok() {}
 
-    // Trigger another burst, wait for wake notification (commands queued in Inbox),
-    // then advance media BEFORE polling -> stale generation must be dropped!
+    // Lifecycle and command notifications share a coalescing wake. Draining
+    // the channel does not clear the inbox's wake_pending bit. Wait for the
+    // actual batch before invalidating its generation.
     let sent = session.send_to(
         "test.burst",
         HostEvent::Command {
@@ -275,7 +269,7 @@ fn bounded_poll_enforces_action_limits_rearms_wake_and_drops_stale_generations()
         },
     );
     assert!(sent.notices.is_empty());
-    wait(|| wake_rx.try_recv().is_ok());
+    wait(|| session.client.queued_commands() == 40);
     session.advance_media().unwrap();
     let after_advance = session.poll();
     assert!(
