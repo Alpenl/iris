@@ -298,9 +298,10 @@ fn official_webdav_wasm_requires_host_consent_and_preserves_sources_across_reope
             .any(|s| s.starts_with("PROPFIND /dav/pending"))
     });
     browser.close_view("iris.webdav", view).unwrap();
-    server.release_listing.send(()).unwrap();
-    // A late 503 from the closed view must not reach the replacement view.
+    // Replace the view while the previous listing is still in flight. Its late
+    // 503 must not reach the replacement or prevent the guest admitting it.
     let (_, request) = browser.browse("iris.webdav", target()).unwrap();
+    server.release_listing.send(()).unwrap();
     assert_eq!(
         await_page(&mut browser, request).entries[0].id,
         "/movie.mp4"

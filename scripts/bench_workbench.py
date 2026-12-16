@@ -83,22 +83,40 @@ def idle_counters(pid):
 
 
 def windows_pixel(pid):
-    """Sample only the foreground Iris client's center after desktop composition."""
+    """Read one unobstructed pixel of the pinned Iris window, even if another app has focus."""
     from ctypes import wintypes as wt
     user = c.WinDLL("user32")
-    user.GetForegroundWindow.restype = wt.HWND
+    user.WindowFromPoint.restype = wt.HWND
+    user.WindowFromPoint.argtypes = [wt.POINT]
     user.GetDC.restype = wt.HDC
     gdi = c.WinDLL("gdi32")
     gdi.GetPixel.argtypes = [wt.HDC, c.c_int, c.c_int]
     user.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
-    hwnd = wt.HWND(user.GetForegroundWindow())
-    owner, rect = wt.DWORD(), wt.RECT()
-    user.GetWindowThreadProcessId(hwnd, c.byref(owner))
-    if owner.value != pid or not user.GetClientRect(hwnd, c.byref(rect)):
-        raise RuntimeError("Iris is not the foreground window")
-    pt = wt.POINT(rect.right // 2, rect.bottom // 2)
-    if not user.ClientToScreen(hwnd, c.byref(pt)):
-        raise RuntimeError("unavailable client coordinates")
+    def owned(hwnd):
+        owner = wt.DWORD()
+        user.GetWindowThreadProcessId(wt.HWND(hwnd), c.byref(owner))
+        return owner.value == pid
+
+    # The video underlay and GPUI window share a process. During a fit
+    # their positions can change, so resolve and verify the point each time.
+    pt = None
+
+    @c.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def find(hwnd, _):
+        nonlocal pt
+        handle = wt.HWND(hwnd)
+        rect = wt.RECT()
+        if (owned(hwnd) and user.IsWindowVisible(handle) and not user.IsIconic(handle)
+                and user.GetClientRect(handle, c.byref(rect)) and min(rect.right, rect.bottom) > 100):
+            center = wt.POINT(rect.right // 2, rect.bottom // 2)
+            if user.ClientToScreen(handle, c.byref(center)) and owned(user.WindowFromPoint(center)):
+                pt = center
+                return False
+        return True
+
+    user.EnumWindows(find, 0)
+    if pt is None:
+        raise RuntimeError("Iris center is not visible on the desktop")
     dc = user.GetDC(None)
     try:
         color = gdi.GetPixel(dc, pt.x, pt.y)

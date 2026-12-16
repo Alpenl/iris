@@ -227,6 +227,11 @@ impl Worker {
             self.close_windows();
             self.expire_reviews();
             self.expire_origins();
+            // close_view publishes cancellation in the inbox before queuing a
+            // replacement browse. Drain it after taking this batch, but before
+            // dispatching it, so a guest never sees two simultaneous listings
+            // for a window that has already closed the first one.
+            self.cancellations();
             for command in commands {
                 self.command(command);
             }
@@ -234,7 +239,6 @@ impl Worker {
                 self.jobs -= 1;
                 self.completed(work);
             }
-            self.cancellations();
             self.expire_reviews();
             self.expire_origins();
             self.poll_plugins();
