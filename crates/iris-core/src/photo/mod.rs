@@ -36,18 +36,38 @@ pub fn is_preview_format(path: &Path) -> bool {
 /// Longest side handed to mpv's GPU renderer, including at actual size.
 pub(crate) const MAX_SIDE: u32 = 8192;
 
+// Small desktops cannot show a four-megapixel fit surface. Use the
+// virtual desktop (all monitors), not just the primary monitor, so moving
+// a window to a larger display never depends on the starting monitor.
+#[cfg(windows)]
+fn desktop_size() -> (i32, i32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    };
+    // SAFETY: These queries have no pointer arguments or thread affinity.
+    unsafe {
+        (
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    }
+}
+
 /// A full 8K upload on Windows can leave DComp waiting over a second
-/// after decode. Keep the fit surface within 4 megapixels (16 MiB BGRA).
-fn windows_fit_side(w: u32, h: u32) -> u32 {
+/// after decode. Only reduce pictures that already exceed the fit limit
+/// at MAX_SIDE. This preserves narrow strips and smaller originals.
+#[cfg(any(windows, test))]
+fn windows_fit_side(w: u32, h: u32, desktop: (i32, i32)) -> u32 {
+    const LIMIT: u64 = 4 << 20;
     let (long, short) = (w.max(h), w.min(h));
-    if short == 0 {
+    if u64::from(long.min(MAX_SIDE)).pow(2) * u64::from(short) <= LIMIT * u64::from(long) {
         return MAX_SIDE;
     }
-    let pixels = 4_u64 << 20;
+    let pixels = match desktop {
+        (x, y) if x > 0 && y > 0 => (x as u64 * y as u64).clamp(1 << 20, LIMIT),
+        _ => LIMIT,
+    };
     let edge = (pixels * u64::from(long) / u64::from(short)).isqrt();
-    if edge >= u64::from(long) {
-        return MAX_SIDE;
-    }
     // Match scale's even short axis without rounding an in-budget original.
     (edge.min(u64::from(MAX_SIDE)) as u32) & !1
 }
@@ -184,11 +204,11 @@ impl Photo {
     }
 
     pub(crate) fn mpv_fit_side(&self) -> u32 {
-        if cfg!(windows)
-            && !self.animation_candidate
+        #[cfg(windows)]
+        if !self.animation_candidate
             && let Some((w, h)) = self.size
         {
-            return windows_fit_side(w, h);
+            return windows_fit_side(w, h, desktop_size());
         }
         MAX_SIDE
     }
@@ -527,7 +547,7 @@ mod tests {
             (0, 0),
             (u32::MAX, 1),
         ] {
-            assert_eq!(windows_fit_side(w, h), MAX_SIDE);
+            assert_eq!(windows_fit_side(w, h, (1024, 768)), MAX_SIDE);
         }
         for (w, h, edge) in [
             (7680, 4320, 2730),
@@ -535,8 +555,13 @@ mod tests {
             (8000, 6000, 2364),
             (u32::MAX, u32::MAX, 2048),
         ] {
-            assert_eq!(windows_fit_side(w, h), edge);
+            assert_eq!(windows_fit_side(w, h, (3840, 2160)), edge);
         }
+        assert_eq!(windows_fit_side(7680, 4320, (0, 0)), 2730);
+        assert_eq!(windows_fit_side(7680, 4320, (1920, 1080)), 1920);
+        assert_eq!(windows_fit_side(4320, 7680, (1024, 768)), 1364);
+        assert_eq!(windows_fit_side(4000, 40000, (3840, 2160)), 6476);
+        assert_eq!(windows_fit_side(1600, 900, (1024, 768)), MAX_SIDE);
         let mut photo = Photo {
             size: Some((7680, 4320)),
             rotate_cw: 90,
@@ -547,9 +572,11 @@ mod tests {
         assert_eq!(detail.as_deref(), Some("format=rotate=90"));
         assert_eq!(photo.display_dimensions(0), Some((4320, 7680)));
         if cfg!(windows) {
+            let edge = photo.mpv_fit_side();
+            assert!((1364..=2730).contains(&edge));
             assert_eq!(
-                photo.vf_chain(0).as_deref(),
-                Some("scale=w=2730:h=-2,format=rotate=90")
+                photo.vf_chain(0),
+                Some(format!("scale=w={edge}:h=-2,format=rotate=90"))
             );
         } else {
             assert_eq!(photo.vf_chain(0), detail);
@@ -756,7 +783,7 @@ mod tests {
             heif: true,
             ..Default::default()
         };
-        let fit_edge = if cfg!(windows) { 6476 } else { 8192 };
+        let fit_edge = portrait.mpv_fit_side();
         assert_eq!(
             portrait.mpv_options(PhotoBackground::Light),
             vec![

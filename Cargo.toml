@@ -52,8 +52,8 @@ disallowed_types = "deny"
 [profile.dev]
 debug = 0
 
-# Unoptimized VP8 decoding dominates cold photo opens in desktop tests.
-[profile.dev.package.image-webp]
+# Keep the Windows still decoder optimized in the desktop test build.
+[profile.dev.package.libwebp-sys]
 opt-level = 2
 
 # Optimize Wasmtime's Pulley interpreter and Cranelift bytecode compiler in dev/test builds
