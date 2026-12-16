@@ -5,6 +5,7 @@ mod photo;
 pub(super) mod photo_transfer;
 pub(crate) use photo::{PhotoPixels, decode_photo};
 
+use std::cell::LazyCell;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use futures::channel::mpsc::{UnboundedReceiver, unbounded};
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui::RenderImage;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Foundation::{TimeSpan, TypedEventHandler};
@@ -1189,7 +1190,13 @@ impl Drop for WinRtApartment {
     }
 }
 
+type OpenControls = Box<dyn FnOnce() -> Option<TransportControls>>;
+
 pub(crate) struct MediaKeyBridge {
+    controls: LazyCell<Option<TransportControls>, OpenControls>,
+}
+
+struct TransportControls {
     controls: SystemMediaTransportControls,
     display: SystemMediaTransportControlsDisplayUpdater,
     timeline: SystemMediaTransportControlsTimelineProperties,
@@ -1224,16 +1231,41 @@ impl MediaKeyBridge {
     }
 
     pub(crate) fn attach(window: &gpui::Window) -> Option<(Self, UnboundedReceiver<MediaKey>)> {
-        match Self::for_window(hwnd(window)?) {
-            Ok(bridge) => Some(bridge),
-            Err(err) => {
-                log::warn!("Could not attach Windows media controls: {err}");
-                None
-            }
-        }
+        let hwnd = hwnd(window)?;
+        let (tx, rx) = unbounded();
+        // GetForWindow and WinRT activation are synchronous. Photos and idle
+        // windows have no Now Playing metadata and never need an SMTC session.
+        // The bridge stays on the window STA and is dropped before its HWND.
+        let open: OpenControls = Box::new(move || {
+            TransportControls::for_window(hwnd, tx)
+                .inspect_err(|err| log::warn!("Could not attach Windows media controls: {err}"))
+                .ok()
+        });
+        Some((
+            Self {
+                controls: LazyCell::new(open),
+            },
+            rx,
+        ))
     }
 
-    fn for_window(hwnd: HWND) -> WinResult<(Self, UnboundedReceiver<MediaKey>)> {
+    pub(crate) fn update_now_playing(&mut self, media: Option<NowPlaying<'_>>) {
+        let controls = if media.is_some() {
+            LazyCell::force_mut(&mut self.controls).as_mut()
+        } else {
+            // Clear an existing session on stop or a switch to photos.
+            LazyCell::get_mut(&mut self.controls).and_then(Option::as_mut)
+        };
+        if let Some(controls) = controls
+            && let Err(err) = controls.publish(media)
+        {
+            log::warn!("Could not update Windows media controls: {err}");
+        }
+    }
+}
+
+impl TransportControls {
+    fn for_window(hwnd: HWND, tx: UnboundedSender<MediaKey>) -> WinResult<Self> {
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
         let apartment = WinRtApartment(std::marker::PhantomData);
         let interop =
@@ -1249,7 +1281,6 @@ impl MediaKeyBridge {
         let timeline = SystemMediaTransportControlsTimelineProperties::new()?;
         timeline.SetStartTime(TimeSpan::default())?;
         timeline.SetMinSeekTime(TimeSpan::default())?;
-        let (tx, rx) = unbounded();
         let button_tx = tx.clone();
         let button_handler =
             TypedEventHandler::<SystemMediaTransportControls, ButtonArgs>::new(move |_, args| {
@@ -1282,7 +1313,7 @@ impl MediaKeyBridge {
                 return Err(err);
             }
         };
-        let bridge = Self {
+        Ok(Self {
             controls,
             display,
             timeline,
@@ -1290,14 +1321,7 @@ impl MediaKeyBridge {
             seek,
             published: None,
             _apartment: apartment,
-        };
-        Ok((bridge, rx))
-    }
-
-    pub(crate) fn update_now_playing(&mut self, media: Option<NowPlaying<'_>>) {
-        if let Err(err) = self.publish(media) {
-            log::warn!("Could not update Windows media controls: {err}");
-        }
+        })
     }
 
     fn publish(&mut self, media: Option<NowPlaying<'_>>) -> WinResult<()> {
@@ -1358,7 +1382,7 @@ impl MediaKeyBridge {
     }
 }
 
-impl Drop for MediaKeyBridge {
+impl Drop for TransportControls {
     fn drop(&mut self) {
         let _ = self.controls.RemoveButtonPressed(self.buttons);
         let _ = self
@@ -2067,6 +2091,21 @@ mod tests {
         assert!(super::install_window_subclass(missing, 1., false).is_err());
         assert!(!super::WIN_WINDOW_STATES.lock().unwrap().contains_key(&0));
         assert!(super::sync_video_underlay(missing, missing).is_err());
+    }
+
+    #[test]
+    fn idle_and_photo_updates_do_not_activate_windows_media_controls() {
+        let mut bridge = super::MediaKeyBridge {
+            controls: super::LazyCell::new(Box::new(|| None)),
+        };
+        bridge.update_now_playing(None);
+        assert!(super::LazyCell::get(&bridge.controls).is_none());
+        bridge.update_now_playing(Some(super::NowPlaying {
+            title: "clip".into(),
+            is_video: true,
+            state: &iris_core::player::PlaybackState::default(),
+        }));
+        assert!(matches!(super::LazyCell::get(&bridge.controls), Some(None)));
     }
 
     #[test]
