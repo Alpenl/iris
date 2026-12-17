@@ -6,6 +6,11 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## Unreleased
+
+- Iris accepts plugins built for API 0.0.3 throughout the 0.1 series. Source errors identify whether Iris or the plugin needs an update.
+- Release builds check the current community directory and published plugin archives against the packaged app.
+
 ## [v0.0.43] — 2026-12-17
 
 **Iris now requires plugin API `0.0.3`.** Third-party plugins and themes built for earlier versions need an update before they can load. Check for compatible versions in **Settings → Plugins**. The bundled WebDAV and Guides plugins are ready to use. Plugin authors can see the [updated plugin guide](https://github.com/Alpenl/iris/blob/v0.0.43/docs/PLUGINS.md).

@@ -26,6 +26,7 @@ sys.path.insert(0, str(RELEASE_DIR.parent))
 sys.path.insert(0, str(RELEASE_DIR))
 
 import package  # noqa: E402
+import community_plugins  # noqa: E402
 from release_notes import changes_for_version  # noqa: E402
 
 _payload_spec = spec_from_file_location("verify_payload", RELEASE_DIR / "verify_payload.py")
@@ -444,6 +445,36 @@ dependencies = ["dep 2.0.0 (registry+https://github.com/rust-lang/crates.io-inde
             sys.executable, "-B", package.ROOT / "scripts/build-official-plugins.py",
             "--verify-embedded", "--output", str(out / "official-plugin-verify"),
         ], package.ROOT, {}))
+
+
+class CommunityPluginTests(unittest.TestCase):
+    def test_real_archive_identity_hash_and_api_are_all_required(self):
+        entry = {"id": "test.theme", "github_spec": "community/theme", "api_version": "0.0.3"}
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            archive.writestr("plugin.json", json.dumps({"api_version": "0.0.3"}))
+        raw = data.getvalue()
+        sums = f"{hashlib.sha256(raw).hexdigest()}  test.theme-v1.2.3.irisplugin".encode()
+        report = {"ok": True, "plugin_id": "test.theme", "version": "1.2.3", "api_version": "0.1.0"}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(community_plugins, "fetch") as fetch, patch.object(
+            subprocess, "run"
+        ) as run:
+            def check(payload=raw, result=report, **changes):
+                fetch.side_effect = [sums, payload]
+                run.return_value = subprocess.CompletedProcess([], 0, json.dumps(result))
+                community_plugins.check_entry({**entry, **changes}, Path("iris"), "0.0.43", Path(tmp))
+
+            check()
+            self.assertIn("--check-plugin-archive", run.call_args.args[0])
+            with self.assertRaisesRegex(ValueError, "SHA256SUMS"):
+                check(payload=raw + b"changed")
+            with self.assertRaisesRegex(ValueError, "API differ"):
+                check(api_version="0.0.2")
+            with self.assertRaisesRegex(ValueError, "newer Iris"):
+                check(min_iris_version="0.0.44")
+            for mismatch in ({"ok": False}, {"plugin_id": "other"}, {"version": "1.2.4"}):
+                with self.assertRaisesRegex(ValueError, "host rejected"):
+                    check(result={**report, **mismatch})
 
 
 class PluginRuntimeTests(unittest.TestCase):

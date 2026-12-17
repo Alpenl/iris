@@ -2,7 +2,7 @@
 
 > 写插件请从 [`iris-plugins`](https://github.com/iris-plugins) 组织开始：[插件文档](https://iris-plugins.github.io/iris-website/plugins/overview/)、[插件模板](https://github.com/iris-plugins/iris-plugin-template)、[主题模板](https://github.com/iris-plugins/iris-theme-template)。本文记录宿主侧契约与实现细节。
 
-当前源码使用 Wasm 插件协议 2（接口版本 `PLUGIN_API_VERSION = "0.0.3"`）。旧 Python/stdio 插件和 `BuiltinPlugin` 已退役；零调用方的外部工具（BYOB `external_tool` / `export_files`）、DASH 与受限 HLS 文本通道已精简移除。完整契约、配额与验收项见 [架构规范](PLUGIN_V2_ARCHITECTURE.md)，API 演进与版本策略见 [DECISIONS.md](DECISIONS.md)（4.13 / 4.17 / 4.20）与 [迁移指南](PLUGIN_API_0_0_1_MIGRATION.md)，实际测试和未验证范围见 [TESTING.md](TESTING.md) 与 [实施证据](PLUGIN_V2_IMPLEMENTATION.md)。
+当前源码使用 Wasm 插件协议 2（接口版本 `PLUGIN_API_VERSION = "0.1.0"`）。旧 Python/stdio 插件和 `BuiltinPlugin` 已退役；零调用方的外部工具（BYOB `external_tool` / `export_files`）、DASH 与受限 HLS 文本通道已精简移除。完整契约、配额与验收项见 [架构规范](PLUGIN_V2_ARCHITECTURE.md)，API 演进与版本策略见 [DECISIONS.md](DECISIONS.md)（4.13 / 4.17 / 4.20）与 [迁移指南](PLUGIN_API_0_0_1_MIGRATION.md)，实际测试和未验证范围见 [TESTING.md](TESTING.md) 与 [实施证据](PLUGIN_V2_IMPLEMENTATION.md)。
 
 ## 1. 安装、GitHub 分发与自动更新
 
@@ -40,15 +40,15 @@
 | `example.nordic-glass` | 纯声明式冰蓝暗色 Theme v2（保留半透明 `dock_bg`、显式 `danger` 与圆润静态 SVG 图标包），无 Wasm 实例 |
 | `example.pot-studio` | 纯声明式高对比工作台 Theme v2（显式 `danger` 与几何静态 SVG 图标包），无 Wasm 实例 |
 
-官方包来自 `crates/iris-plugin-guides`、`crates/iris-plugin-webdav`，采用与宿主版本解耦的独立版本（Guides `0.1.0`、WebDAV `0.1.1`，目标接口 `api_version: "0.0.3"`），在构建前生成到 `Resources/Plugins/` 并嵌入宿主（宿主版本号递增不会改动 `Resources/Plugins/` 的源码哈希）。宿主使用编译时摘要验证身份；第三方包不能自称 `iris.*`。官方包遵守同样的能力与资源检查。社区扩展插件放在作者自己的仓库里（Bilibili、红果短剧、YouTube、百度网盘、Slate 等目前在 [`iris-plugins`](https://github.com/iris-plugins) 组织下），通过公开 `iris-plugin-sdk`（`0.0.3`）构建并发布 `.irisplugin` 归档包。
+官方包来自 `crates/iris-plugin-guides`、`crates/iris-plugin-webdav`，采用与宿主版本解耦的独立版本（Guides `0.1.1`、WebDAV `0.1.2`，目标接口 `api_version: "0.1.0"`），在构建前生成到 `Resources/Plugins/` 并嵌入宿主（宿主版本号递增不会改动 `Resources/Plugins/` 的源码哈希）。宿主使用编译时摘要验证身份；第三方包不能自称 `iris.*`。官方包遵守同样的能力与资源检查。社区扩展插件放在作者自己的仓库里（Bilibili、红果短剧、YouTube、百度网盘、Slate 等目前在 [`iris-plugins`](https://github.com/iris-plugins) 组织下），通过公开 `iris-plugin-sdk`（面向 v0.0.43 的发布包使用 `0.0.3`）构建并发布 `.irisplugin` 归档包。
 
 用户包存放于应用数据目录 `plugins-v2/`（开发时可用 `IRIS_PLUGINS_V2` 指定受管安装目录；初始化故障隔离记录存于 `plugins-v2/faults/<installation_id>.json`）；不要手工修改其中的安装授权记录。状态位于 `plugin-v2-state/`（含不透明源条目摘要 `<installation_id>.summaries.json`），临时产物位于 `plugin-v2-temp/`。敏感凭据按安装身份保存在系统凭据库，不降级写明文。
 
 ## 2. 选择与宿主接口对应的 SDK
 
-当前源码使用 `0.0.3`（`iris-api` 与 `iris-plugin-sdk` 按 DECISIONS 4.13 / 4.17 保持同步锁定；SDK 独立发版记为未来目标方向）。在 [iris-api](https://crates.io/crates/iris-api) 和 [iris-plugin-sdk](https://crates.io/crates/iris-plugin-sdk) 均发布对应版本前，使用同一次检出的本地 SDK。在仓库中运行 `init` 创建 `basic` 或 `source` 项目时，脚手架会把这两个 crate 的源码和许可证放入项目的 `vendor/`。将该目录和 `.github/` 一并提交到插件仓库，开发机和 CI 就能使用同一份源码。它们不会进入安装包。单独复制脚本时，用 `--sdk-path /绝对路径/iris/crates/iris-plugin-sdk` 指向匹配版本的检出目录。纯主题（`theme`）与纯声明式工作台（`workbench`）项目无需 SDK。仅在两个包都已发布后，才可在独立工程中使用 `iris-plugin-sdk = "0.0.3"`。SDK 会引入对应版本的 `iris-api`。
+Iris v0.0.43 使用已发布的 [iris-api](https://crates.io/crates/iris-api/0.0.3) 与 [iris-plugin-sdk](https://crates.io/crates/iris-plugin-sdk/0.0.3)。[社区模板](https://github.com/iris-plugins/iris-plugin-template)以这版为最低目标。当前源码 API `0.1.0` 冻结了同一份契约。两版都能加载现有社区包。脚手架默认将检出版本的源码与许可证放入 `vendor/`，请和工作流一起提交。
 
-使用 [iris-plugin-template](https://github.com/iris-plugins/iris-plugin-template) 时也要核对依赖和清单接口版本。两个 crate 的版本跟随插件接口版本，不跟随宿主版本，由 `.github/workflows/plugin-sdk-publish.yml` 发布（推 `plugin-sdk-v<版本>` 标签或手动触发，只上传 crates.io 上还没有的版本；凭据走 crates.io Trusted Publishing，不存长期 token）。**发布后**，只要改了 `crates/iris-api` 或 `crates/iris-plugin-sdk` 里会进入发布包的内容，就要在发版前把对应 crate 的版本号加一（`0.0.x` 下每次加一都视为不兼容版本，外部插件需手动升级依赖），否则 crates.io 上的旧版本与仓库源码不一致。下面的脚本用于本仓库内开发：
+API 与 SDK 通过 `.github/workflows/plugin-sdk-publish.yml` 同步发布。变更发布包内容必须升版本。兼容变更递增补丁位，破坏既有插件的变更才切换系列。完整规则、协商示例与发布步骤见[升级指南](PLUGIN_API_0_0_1_MIGRATION.md)。
 
 ```text
 rustup target add wasm32-unknown-unknown
@@ -82,7 +82,7 @@ Rust Guest 使用 `iris-plugin-sdk` 的 `export_typed_plugin!`、`guest::dispatc
   "version": "0.1.0",
   "protocol": 2,
   "abi": 2,
-  "api_version": "0.0.3",
+  "api_version": "0.1.0",
   "entry": "plugin.wasm",
   "permissions": ["read_state", "ui_status"],
   "commands": [{"id":"reset","title":"重置计时","context_menu":true}]
@@ -91,10 +91,10 @@ Rust Guest 使用 `iris-plugin-sdk` 的 `export_typed_plugin!`、`guest::dispatc
 
 命令面板、快捷键与当前视口右键共用声明的命令；每插件最多 16 个右键项，菜单总共最多 32 个。清单支持可选 `settings_command_id`（必须指向 `commands` 中已声明的命令 ID），宿主将在「设置 → 插件 → 详情页」渲染「插件设置 / Settings」按钮一键触发该命令。
 
-**接口版本控制、事件订阅与严格解码（`protocol: 2 / ABI: 2 / api_version: "0.0.3"`）**：
-- **接口版本控制（`PLUGIN_API_VERSION = "0.0.3"`）**：`plugin.json` 与社区目录条目在安装、审核、加载与自动更新阶段须显式声明兼容的 `"api_version"`（当前 `"0.0.3"`），由 `iris_api::check_api_compatibility` 按 Cargo SemVer `^P` 语义判定（`0.0.x` 要求精确相等，`0.x.y` `x>=1` 同次版本向后兼容，`>=1.0.0` 同主版本向后兼容）。宿主在 `HostEvent::Init` 中同步携带 `api_version: String`。
+**接口版本控制、事件订阅与严格解码（`protocol: 2 / ABI: 2 / api_version: "0.1.0"`）**：
+- **接口版本控制**。清单和社区目录声明最低接口版本，安装、审核、加载与自动更新统一调用 `iris_api::check_api_compatibility`。宿主通过 `HostEvent::Init` 提供自身 API 与授权集合，插件使用 `Init::supports` 判断可选操作。
 - **Opt-in 增量事件**：宿主仅向在清单 `subscribe_events` 中显式声明订阅的插件派发增量事件：`media_closed`（`HostEvent::MediaClosed`）、`media_ended`（`HostEvent::MediaEnded`）、`seeked`（`HostEvent::Seeked`）、`workspace_changed`（`HostEvent::WorkspaceChanged`）、`queue_changed`（`HostEvent::QueueChanged`）；`HostEvent::SourceEntryAction` 仅派发给在自身 `SourceEntry.actions` 中声明了该动作的插件；单元事件 `HostEvent::PresetActivated` / `HostEvent::PresetDeactivated` 仅在用户进入或退出该插件自身的预设模式时单播给所属插件（无需 `read_state`）；工作台区域重绘 `HostEvent::WorkbenchRegionRequest` 与受限字幕翻译 `HostEvent::SubtitleTranslateRequest` / `HostEvent::SubtitleTransferCompleted` 按需定向单播给目标插件。
-- **全量严格解码（`bounded_json::decode_exact` / `deny_unknown_fields`）**：宿主解析 `Manifest`（含 `theme`/`theme.shell`/`preset`/`workbench`/`locales`/`subtitle_transfer`/`component_slots`/`auto_rules`）、`WorkbenchViewDoc`、`LocaleCatalog` 与 `HostCommand` 全程严格拒绝重复键、超深嵌套、未知键与非法枚举值，不保留任何静默跳过或历史字段兼容垫片。协议演进统一通过 `iris-api` / `iris-plugin-sdk` 升版切断。
+- **全量严格解码（`bounded_json::decode_exact` / `deny_unknown_fields`）**：宿主解析 `Manifest`（含 `theme`/`theme.shell`/`preset`/`workbench`/`locales`/`subtitle_transfer`/`component_slots`/`auto_rules`）、`WorkbenchViewDoc`、`LocaleCatalog` 与 `HostCommand` 全程严格拒绝重复键、超深嵌套、未知键与非法枚举值，不保留任何静默跳过或历史字段兼容垫片。新增功能必须保持已发布报文可解码。
 
 **播放快照、回放、队列、源操作与剪贴板**：
 - 没有 `read_state` 时，命令事件的播放快照为空；拥有 `read_state` 时，宿主对 `PlaybackSnapshot` 任一字段变化执行去重广播 `StateChanged`（覆盖音量、静音、轨道、字幕显示/偏移/位置/副字幕、章节列表、循环、比例、旋转/镜像、音频延迟、缓冲时长、`max_volume`、`video_fps`、编解码器、`ended`、置顶/侧栏/语言/主题与队列摘要；私密流下不泄露外挂轨标题）。
@@ -118,7 +118,7 @@ Rust Guest 使用 `iris-plugin-sdk` 的 `export_typed_plugin!`、`guest::dispatc
 - **专属侧栏（`layout.exclusive_sidebar: true`）**：插件预设激活期间，侧栏只显示该插件自己的面板，隐藏「播放列表 / 浏览」标签条与插件管理入口；其他插件的侧栏面板、工具栏按钮和状态徽章同时隐藏。空白视口也不再显示打开本地文件、管理数据源和最近播放，只留一句提示。需要 `Capability::UiSidebar`；该插件没有在显示的侧栏面板时（未就绪、崩溃或已清空）自动退回普通侧栏，避免空侧栏。只改变显示，不改写用户保存的侧栏标签，退出预设即恢复；预设菜单、设置和应用菜单入口始终保留作为退路。
 - **生命周期协作与用户交互门禁**：用户从标题栏右上角预设下拉菜单、命令面板、快捷键或插件详情页切入/切出插件预设（规范 ID `plugin:<plugin_id>`，与主题 `plugin:<plugin_id>` 对称）时，宿主自动单播单元事件 `HostEvent::PresetActivated` 与 `HostEvent::PresetDeactivated` 供插件同步开关弹幕/HUD/侧栏状态；插件在响应真实用户交互（`Command` / `Action` / `ModalSubmit` / `SourceEntryAction`）时可通过 `HostCommand::ActivatePreset { active: true | false }` 激活自身预设或退回 `"default"`，后台 `Tick`/`ViewTimer`/`Completed` 调用将返回 `ErrorCode::Denied`，且程序化激活同样校验对应权限（`ControlPlayback` / `UiTheme` / `UiSidebar`），禁止零权限插件借 `SetPreset` + `ActivatePreset` 越权改动播放或窗口状态。切回 `"default"` 始终完整恢复用户的个人基线配置，不污染 `settings.conf`。
 
-**声明式与 Wasm 增强自定义工作台、本地化、组件槽位与自动化规则（API `0.0.3`）**：
+**声明式与 Wasm 增强自定义工作台、本地化、组件槽位与自动化规则（API `0.1.0`）**：
 - **声明式工作台（`Manifest.workbench` / `WorkbenchViewDoc`）**：支持纯声明式工作台包（`entry: null`，零 Wasm / 零权限）与可选 Wasm 局部增强。`WorkbenchSpec` 声明主视图 JSON（`view`）、可选窗口初始尺寸与边框（`WorkbenchWindowSpec`，`240..=3840 × 120..=2160`）、最多 **128** 枚安全静态 SVG 图标（`icons`）及最多 **8** 个辅助窗（`AuxiliaryWindowSpec`，由 `ViewAction::OpenAuxiliary` 打开；辅助窗禁止放置媒体视口与嵌套再开辅助窗）。视图树 `ViewNode` 包含 13 类受控原语：`Canvas`、`Flow`（含 `compact_below` 响应式切换）、`Pages`（多页声明式导航）、`List`、`Grid`（由 `GridMetrics` 统一计算列数与虚拟化可见行，`min_column_width >= 48`、`prefetch_rows <= 4`）、`Range`（支持条形与弧形 `ArcSpec` 拖动几何与中心死区保护）、`Button`、`Text`（`Time`/`Percent`/`Speed`/`Plain` 宿主格式化）、`Viewport`（每个主工作台布局至多 **1** 个原生矩形媒体视口，禁止置于模板或 `Region` 内）、`Slot`、`Region`（含无 Wasm 或故障时的静态 `fallback`）、`SvgDecor`（支持宿主时钟 `DecorClock::{Static, EffectivePlaybackTime, MediaPosition}` 零 Wasm 唤醒旋转）与 `Line`；单视图树限 **512** 节点、深度 **≤ 16**。宿主通过 `validate_workbench_view` 统一计算 `DerivedWorkbenchScope`，在审核/切换界面向用户呈现工作台直接操作范围；激活态与临时几何覆盖严格为**窗口本地状态**，不影响其他窗口或持久化基线。
 - **可选 Wasm 非交互装饰区域与窄章节权限**：声明了 `ViewNode::Region` 的 Wasm 插件可响应 `HostEvent::WorkbenchRegionRequest` 并发送 `HostCommand::SetWorkbenchRegion { region_id, generation, nodes }`，仅可提交最多 **256** 个严格非交互矢量图元 `DecorNode::{Line, Arc, Circle, Polyline}`（零按钮、零动作、零文本/URL，不按帧驱动）。仅需绘制章节刻度而无需读取完整播放状态的插件可只申请窄权限 `Capability::ReadChapters`（`read_chapters`），宿主在未授 `read_state` 时仅提供章节信息（`PlaybackSnapshot.chapters`）。
 - **包内本地化目录（`Manifest.locales`）**：`PluginLocalesSpec` 声明 `default_locale` 与最多 **32** 份 `assets/*.json` `LocaleCatalog`（单文件 ≤ **512** 条消息、单条 ≤ **1024 B**、格式化结果 ≤ **2048 B**）。宿主按 BCP-47 校验标签并执行 CLDR 字形感知解析（`resolve_locale_tag`：`zh-TW`/`zh-HK`/`zh-MO` 归 `Hant`、`zh-CN`/`zh-SG` 归 `Hans`，`zh-Hant` 绝不回退至 `zh-Hans`）；缺失键按整条回退至 `default_locale`，`format_message_with_fallback` 仅执行单遍非递归 `{name}` 占位替换。
@@ -135,7 +135,7 @@ Rust Guest 使用 `iris-plugin-sdk` 的 `export_typed_plugin!`、`guest::dispatc
 
 ### 升级插件接口时的版本契约
 
-`api_version`、协议与 ABI、`min_iris_version`、插件自己的发布版本分别检查。仓库索引满足最低应用版本时，宿主仍要验证接口兼容、权限和事件订阅。遇到不兼容或缺失的 `api_version`，在加载 Wasm 前即拒绝并指出需要更新的是插件还是 Iris。在 `0.0.x` 演进阶段，改动已发布到 crates.io 的 `iris-api` / `iris-plugin-sdk` 协议时，在同一变更中递增 patch 版本（如 `0.0.2 → 0.0.3`）直接切断，并同步重建 `Resources/Plugins/` 与示例清单，不在源码中保留旧协议兼容垫片。
+`api_version`、协议与 ABI、`min_iris_version`、插件自己的发布版本分别检查。仓库索引满足最低应用版本时，宿主仍要验证接口兼容、权限和事件订阅。遇到不兼容或缺失的 `api_version`，在加载 Wasm 前即拒绝并指出需要更新的是插件还是 Iris。
 
 ## 3. 运行时、安全模式、按需生命周期与故障隔离
 

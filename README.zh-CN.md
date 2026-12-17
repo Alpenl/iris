@@ -152,12 +152,12 @@ crates/
 ├── iris-updater/          客户端自动更新（只依赖 iris-base）：Ed25519 签名清单校验、
 │                          流式 SHA-256 下载暂存与跨平台原地替换
 │  # 插件接口与官方插件
-├── iris-api/              宿主与插件共用的协议（protocol 2 / ABI 2，源码接口 0.0.2，仅依赖 serde）
-├── iris-plugin-sdk/       Wasm 插件开发 SDK（源码 0.0.2，发布前使用本地路径）
+├── iris-api/              宿主与插件共用的协议（protocol 2 / ABI 2，源码接口 0.1.0，仅依赖 serde）
+├── iris-plugin-sdk/       Wasm 插件开发 SDK（API 0.1 系列）
 ├── iris-plugin-webdav/    官方 WebDAV 数据源插件（iris.webdav，独立版本 0.1.1）
 └── iris-plugin-guides/    官方构图辅助线插件（iris.guides，独立版本 0.1.0）
 examples/
-├── registry.json          社区发现目录样例（schema_version = 1，api_version = 0.0.2）
+├── registry.json          社区发现目录样例（schema_version = 1，api_version = 0.0.3）
 └── plugins/               宿主回归测试夹具（写插件请用 iris-plugins 组织的模板）
     ├── slate-minimal/     纯声明式极简无边框 Theme v2 + 单工作区预设示例
     ├── daylight-studio/   纯声明式浅色 Theme v2 + 细线 SVG 图标包示例
@@ -174,7 +174,7 @@ scripts/                   项目检查与构建工具
 
 </details>
 
-设计文档：[架构](docs/ARCHITECTURE.md) · [决策与路线图](docs/DECISIONS.md) · [决议讨论录](docs/DISCUSSIONS.md) · [插件契约](docs/PLUGINS.md) · [插件 API 0.0.2 升级指南](docs/PLUGIN_API_0_0_1_MIGRATION.md) · [社区插件目录规范](docs/PLUGIN_REGISTRY.md) · [Plugin V2 架构](docs/PLUGIN_V2_ARCHITECTURE.md)与[决议](docs/PLUGIN_V2_DECISIONS.md) · [测试](docs/TESTING.md) · [变更日志](CHANGELOG.md)（英文）
+设计文档：[架构](docs/ARCHITECTURE.md) · [决策与路线图](docs/DECISIONS.md) · [决议讨论录](docs/DISCUSSIONS.md) · [插件契约](docs/PLUGINS.md) · [插件 API 0.1 升级指南](docs/PLUGIN_API_0_0_1_MIGRATION.md) · [社区插件目录规范](docs/PLUGIN_REGISTRY.md) · [Plugin V2 架构](docs/PLUGIN_V2_ARCHITECTURE.md)与[决议](docs/PLUGIN_V2_DECISIONS.md) · [测试](docs/TESTING.md) · [变更日志](CHANGELOG.md)（英文）
 
 ## 许可
 

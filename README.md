@@ -152,8 +152,8 @@ crates/
 ├── iris-updater/          Client self-updater (depends only on iris-base): Ed25519-signed
 │                          manifest verification, SHA-256 staging, and in-place replacement
 │  # Plugin API and official plugins
-├── iris-api/              Plugin protocol shared by host and plugins (serde only, source API 0.0.2)
-├── iris-plugin-sdk/       Guest-side SDK for Wasm plugins (use a local path until 0.0.2 is published)
+├── iris-api/              Plugin protocol shared by host and plugins (serde only, source API 0.1.0)
+├── iris-plugin-sdk/       Guest-side SDK for Wasm plugins (API 0.1 series)
 ├── iris-plugin-webdav/    Official WebDAV source plugin (iris.webdav)
 └── iris-plugin-guides/    Official composition guides plugin (iris.guides)
 examples/plugins/          Host regression fixtures (themes and SDK examples)
@@ -165,7 +165,7 @@ Dependencies point one way: `iris` → `iris-app` → `iris-plugin-host` → `ir
 
 </details>
 
-Design documents, currently in Chinese: [Architecture](docs/ARCHITECTURE.md) · [Decisions and roadmap](docs/DECISIONS.md) · [Design discussions](docs/DISCUSSIONS.md) · [Plugin contract](docs/PLUGINS.md) · [Plugin API 0.0.2 guide](docs/PLUGIN_API_0_0_1_MIGRATION.md) · [Plugin registry](docs/PLUGIN_REGISTRY.md) · [Plugin V2 architecture](docs/PLUGIN_V2_ARCHITECTURE.md) and [decisions](docs/PLUGIN_V2_DECISIONS.md) · [Testing](docs/TESTING.md) · [Changelog](CHANGELOG.md) (in English)
+Design documents, currently in Chinese: [Architecture](docs/ARCHITECTURE.md) · [Decisions and roadmap](docs/DECISIONS.md) · [Design discussions](docs/DISCUSSIONS.md) · [Plugin contract](docs/PLUGINS.md) · [Plugin API 0.1 guide](docs/PLUGIN_API_0_0_1_MIGRATION.md) · [Plugin registry](docs/PLUGIN_REGISTRY.md) · [Plugin V2 architecture](docs/PLUGIN_V2_ARCHITECTURE.md) and [decisions](docs/PLUGIN_V2_DECISIONS.md) · [Testing](docs/TESTING.md) · [Changelog](CHANGELOG.md) (in English)
 
 ## License
 

@@ -152,6 +152,17 @@ pub struct PluginInfo {
     pub source_summaries: BTreeMap<String, Vec<SourceEntrySummary>>,
 }
 impl PluginInfo {
+    /// Static discovery can expose a source before its control actor is loaded.
+    pub fn api_compatibility(&self) -> iris_api::ApiCompatibility {
+        self.binding
+            .as_ref()
+            .map(|b| b.manifest.as_ref())
+            .or(self.manifest.as_deref())
+            .map_or(iris_api::ApiCompatibility::Compatible, |m| {
+                m.check_api_compatibility(iris_api::PLUGIN_API_VERSION)
+            })
+    }
+
     /// Only explicit window-level opt-in may wake an approved automation on media open.
     pub fn allows_media_trigger(&self) -> bool {
         self.enabled

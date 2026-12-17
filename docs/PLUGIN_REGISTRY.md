@@ -27,7 +27,7 @@ Iris 在 **设置 → 插件 → 发现** 内提供只读的社区插件与主�
 
 ## 2. Schema 定义（`schema_version = 1`）
 
-默认拉取地址：`https://raw.githubusercontent.com/iris-plugins/.github/main/registry.json`（完整可提交清单及接口契约见 [PLUGIN_API_0_0_1_MIGRATION.md](PLUGIN_API_0_0_1_MIGRATION.md)；仓库内 [examples/registry.json](../examples/registry.json) 与宿主同步维护，所有条目显式声明与 `PLUGIN_API_VERSION` 一致的 `api_version`）。
+默认拉取地址：`https://raw.githubusercontent.com/iris-plugins/.github/main/registry.json`（完整可提交清单及接口契约见 [PLUGIN_API_0_0_1_MIGRATION.md](PLUGIN_API_0_0_1_MIGRATION.md)；仓库内 [examples/registry.json](../examples/registry.json) 保留已验收的目录快照，每个条目的 `api_version` 与实际发布包一致）。
 
 | 字段 | 类型 | 必填 | 约束 |
 |---|---|---|---|
@@ -50,7 +50,7 @@ Iris 在 **设置 → 插件 → 发现** 内提供只读的社区插件与主�
 | `tags` | `string[]` | 否 | 最多 8 个，每个非空 ≤ 32B，自动去重 |
 | `homepage` | `string` | 否 | 仅允许无凭据 `https://` 链接，≤ 512B |
 | `min_iris_version` | `string` | 否 | 合法 SemVer（如 `"0.0.26"`）；宿主版本低于此值时禁止安装并提示升级 |
-| `api_version` | `string` | 是（兼容性必填） | 合法 `major.minor.patch` 插件接口版本（当前 `"0.0.2"`，≤ 32B）；缺失或不兼容时禁止安装并提示升级插件或宿主 |
+| `api_version` | `string` | 是（兼容性必填） | 合法 `major.minor.patch` 插件接口版本（例如 `"0.0.3"`，≤ 32B）；缺失或不兼容时禁止安装并提示升级插件或宿主 |
 | `permissions_hint` | `Capability[]` | 否 | 仅作浏览期预览提示；实际授权仍以 `.irisplugin` 内 `plugin.json` 与宿主审核弹窗为准 |
 
 ### 示例片段（`iris-plugins/.github/main/registry.json`）
@@ -71,8 +71,8 @@ Iris 在 **设置 → 插件 → 发现** 内提供只读的社区插件与主�
       "author": "Iris Community",
       "tags": ["theme", "preset", "minimal", "declarative"],
       "homepage": "https://github.com/iris-plugins/iris-plugin-slate",
-      "min_iris_version": "0.0.7",
-      "api_version": "0.0.2",
+      "min_iris_version": "0.0.43",
+      "api_version": "0.0.3",
       "permissions_hint": ["ui_theme"]
     }
   ]

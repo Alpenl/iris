@@ -218,6 +218,14 @@ jobs:
         run: |
           rm -f "$RUNNER_TEMP/signing.p12"
           if [[ -f "$RUNNER_TEMP/iris-signing.keychain-db" ]]; then security delete-keychain "$RUNNER_TEMP/iris-signing.keychain-db"; fi
+      - name: Validate live community releases with the signed application
+        if: inputs.mode == 'release'
+        shell: bash
+        run: |
+          set -euo pipefail
+          host="$RUNNER_TEMP/iris-dist/stage/Iris.app/Contents/MacOS/iris"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then host="$RUNNER_TEMP/iris-dist/stage/Iris/iris.exe"; fi
+          python -B scripts/release/community_plugins.py "$host" "$IRIS_PACKAGE_VERSION"
       - name: Verify source sidecars and compare each macOS disk image to its ZIP
         shell: bash
         env:
