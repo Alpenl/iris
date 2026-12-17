@@ -529,24 +529,20 @@ mod tests {
                 .count(),
             4
         );
-        assert!(reg.entries.iter().all(|e| {
-            e.api_compatibility()
-                == iris_api::check_api_compatibility(e.api_version.as_deref(), PLUGIN_API_VERSION)
-        }));
         assert!(
             reg.entries
                 .iter()
-                .all(|e| e.is_compatible_with_host("0.0.11"))
+                .all(|e| e.api_compatibility().is_compatible())
         );
         assert!(
             reg.entries
                 .iter()
-                .all(|e| e.is_compatible_with_host("0.0.7"))
+                .all(|e| e.is_compatible_with_host(env!("CARGO_PKG_VERSION")))
         );
         assert!(
             reg.entries
                 .iter()
-                .all(|e| !e.is_compatible_with_host("0.0.6"))
+                .all(|e| !e.is_compatible_with_host("0.0.42"))
         );
     }
 

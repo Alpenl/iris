@@ -75,15 +75,19 @@ impl ApiCompatibility {
 
 /// The first stable contract was shipped with Iris 0.0.43. The 0.1 series
 /// freezes that exact wire format. Later minor/major lines start at patch zero.
-fn contract_floor(host: ApiVersion) -> ApiVersion {
-    match (host.major, host.minor) {
-        (0, 0) => host,
-
-        (0, _) => ApiVersion { patch: 0, ..host },
+fn contract_floor(api: ApiVersion) -> ApiVersion {
+    match (api.major, api.minor) {
+        (0, 0) => api,
+        (0, 1) => ApiVersion {
+            major: 0,
+            minor: 0,
+            patch: 3,
+        },
+        (0, _) => ApiVersion { patch: 0, ..api },
         _ => ApiVersion {
             minor: 0,
             patch: 0,
-            ..host
+            ..api
         },
     }
 }
@@ -105,24 +109,7 @@ pub fn check_api_compatibility(plugin_api: Option<&str>, host_api: &str) -> ApiC
         };
     };
 
-    if plugin <= host
-        && (plugin >= contract_floor(host)
-            || matches!(
-                (plugin, host),
-                (
-                    ApiVersion {
-                        major: 0,
-                        minor: 0,
-                        patch: 3
-                    },
-                    ApiVersion {
-                        major: 0,
-                        minor: 1,
-                        ..
-                    }
-                )
-            ))
-    {
+    if plugin <= host && contract_floor(plugin) == contract_floor(host) {
         ApiCompatibility::Compatible
     } else if host < plugin {
         ApiCompatibility::HostTooOld { plugin, host }

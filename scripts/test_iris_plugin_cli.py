@@ -520,6 +520,12 @@ class IrisPluginCliTests(unittest.TestCase):
                 self.assertIn("theme.mode", result.stderr)
                 self.assertFalse((project / "dist").exists())
 
+    def test_minimum_api_is_independent_of_app_and_sdk_patch_versions(self):
+        for required in ("0.0.3", "0.1.0", "0.1.1"):
+            self.assertTrue(iris_plugin.compatible_api(required, "0.1.1"))
+        for required in ("0.0.2", "0.0.4", "0.1.2", "0.2.0", "0.01.0", None):
+            self.assertFalse(iris_plugin.compatible_api(required, "0.1.1"))
+
     def test_validate_manifest_allows_declarative_preset_only_package(self):
         preset_only = {
             "id": "vendor.study-presets",

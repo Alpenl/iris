@@ -1,81 +1,155 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-13",
+  "updated_at": "2026-12-17",
   "entries": [
     {
       "id": "community.bilibili",
       "name": "哔哩哔哩 (BiliSail)",
       "name_en": "Bilibili (BiliSail)",
-      "summary": "B站 Wasm 沙箱插件：扫码/Cookie 登录，推荐/热门/动态/收藏/番剧/历史/直播浏览、DASH 选流、CC 字幕与实时弹幕。",
-      "summary_en": "Bilibili Wasm plugin: QR/Cookie sign-in, feeds, favorites, bangumi, history, live streams, DASH, subtitles, and danmaku.",
+      "summary": "面向 Iris 的哔哩哔哩 Wasm 插件：一体化三页侧栏（在看 / 发现 / 我的）、扫码/Cookie 登录、WBI 签名、DASH 分轨选流、CC/AI 字幕、章节与实时弹幕。",
+      "summary_en": "Bilibili Wasm plugin: 3-tab sidebar, QR/Cookie sign-in, WBI signing, DASH streams, CC/AI subtitles, chapters, and live danmaku.",
       "kind": "source",
       "github_spec": "iris-plugins/iris-plugin-bilibili",
-      "author": "Iris Community",
-      "tags": ["bilibili", "video", "live", "danmaku"],
+      "author": "Alpenl",
+      "tags": [
+        "bilibili",
+        "video",
+        "live",
+        "danmaku"
+      ],
       "homepage": "https://github.com/iris-plugins/iris-plugin-bilibili",
-      "min_iris_version": "0.0.7",
-      "api_version": "0.1.0",
-      "permissions_hint": ["media_source", "url_resolver", "media_enhance", "net_http", "secrets", "ui_sidebar", "ui_overlay"]
+      "min_iris_version": "0.0.43",
+      "api_version": "0.0.3",
+      "permissions_hint": [
+        "read_state",
+        "media_source",
+        "url_resolver",
+        "media_enhance",
+        "secrets",
+        "notifications",
+        "ui_sidebar",
+        "ui_status",
+        "ui_toolbar",
+        "ui_overlay",
+        "ui_modal",
+        "net_http"
+      ]
     },
     {
       "id": "hongguo.drama",
       "name": "红果短剧",
       "name_en": "Hongguo Drama",
-      "summary": "红果短剧 Wasm 沙箱插件：热门榜单、分类片库、全集剧集浏览与安全剧集直连播放。",
-      "summary_en": "Hongguo Drama Wasm plugin: trending charts, genre catalog, full-series episode browsing, and sandboxed direct playback.",
+      "summary": "红果短剧追剧插件：三页一体化侧栏（在看 / 发现 / 我的）一键选剧选集、扫码同步收藏与记录、竖屏/横屏切换、加密 MP4 边下边解与顶部定时弹幕。",
+      "summary_en": "Hongguo short-drama Wasm plugin: 3-tab sidebar, QR sync, portrait/landscape layout, encrypted MP4 streaming, and top timed danmaku.",
       "kind": "source",
       "github_spec": "iris-plugins/iris-plugin-hongguo",
-      "author": "Iris Community",
-      "tags": ["hongguo", "drama", "short-video", "series"],
+      "author": "Alpenl",
+      "tags": [
+        "drama",
+        "video",
+        "danmaku",
+        "streaming"
+      ],
       "homepage": "https://github.com/iris-plugins/iris-plugin-hongguo",
-      "min_iris_version": "0.0.7",
-      "api_version": "0.1.0",
-      "permissions_hint": ["net_http", "media_source", "read_state", "control_playback", "ui_theme", "ui_sidebar", "ui_modal", "ui_status", "ui_toolbar", "ui_overlay", "notifications"]
+      "min_iris_version": "0.0.43",
+      "api_version": "0.0.3",
+      "permissions_hint": [
+        "net_http",
+        "media_source",
+        "read_state",
+        "control_playback",
+        "secrets",
+        "ui_theme",
+        "ui_sidebar",
+        "ui_modal",
+        "ui_status",
+        "ui_toolbar",
+        "ui_overlay",
+        "notifications"
+      ]
     },
     {
       "id": "community.youtube",
       "name": "YouTube",
       "name_en": "YouTube",
-      "summary": "YouTube Wasm 沙箱插件：InnerTube 与 Piped/Invidious 代理，4K60 AV1/VP9 与直播、字幕、章节与 SponsorBlock 跳过。",
+      "summary": "YouTube Wasm 沙箱插件：InnerTube 与 Piped/Invidious 代理，4K60 AV1/VP9 音画分轨与直播、多语言字幕、章节、高能热力条与 SponsorBlock 跳过。",
       "summary_en": "YouTube Wasm plugin: InnerTube and Piped/Invidious backends, 4K60 AV1/VP9 & live streams, subtitles, chapters, and SponsorBlock.",
       "kind": "source",
       "github_spec": "iris-plugins/iris-plugin-youtube",
-      "author": "Iris Community",
-      "tags": ["youtube", "video", "live", "sponsorblock"],
+      "author": "Alpenl",
+      "tags": [
+        "youtube",
+        "video",
+        "live",
+        "sponsorblock"
+      ],
       "homepage": "https://github.com/iris-plugins/iris-plugin-youtube",
-      "min_iris_version": "0.0.7",
-      "api_version": "0.1.0",
-      "permissions_hint": ["media_source", "url_resolver", "media_enhance", "net_http", "secrets", "ui_sidebar"]
+      "min_iris_version": "0.0.43",
+      "api_version": "0.0.3",
+      "permissions_hint": [
+        "read_state",
+        "media_source",
+        "url_resolver",
+        "media_enhance",
+        "secrets",
+        "notifications",
+        "ui_sidebar",
+        "ui_status",
+        "ui_modal",
+        "net_http"
+      ]
     },
     {
       "id": "community.baidupan",
-      "name": "百度网盘",
+      "name": "百度网盘 (BaiduNetdisk)",
       "name_en": "Baidu Netdisk",
-      "summary": "百度网盘 Wasm 沙箱插件：扫码/Cookie/OAuth 登录，全盘目录、视频/照片/音频分类浏览、原画直链与转码 HLS 切换。",
-      "summary_en": "Baidu Netdisk Wasm plugin: QR/Cookie/OAuth sign-in, full drive browsing, video/photo/audio views, direct and HLS playback.",
+      "summary": "百度网盘 Wasm 沙箱插件：扫码/Cookie/OAuth 登录，全盘目录与分类浏览、原画直链与转码 HLS 切换、同目录外挂字幕自动挂载。",
+      "summary_en": "Baidu Netdisk Wasm plugin: QR/Cookie/OAuth sign-in, full drive browsing, direct and HLS playback, and auto-mounted subtitles.",
       "kind": "source",
       "github_spec": "iris-plugins/iris-plugin-baidupan",
-      "author": "Iris Community",
-      "tags": ["baidupan", "cloud", "video", "photo"],
+      "author": "Alpenl",
+      "tags": [
+        "baidupan",
+        "cloud",
+        "video",
+        "photo"
+      ],
       "homepage": "https://github.com/iris-plugins/iris-plugin-baidupan",
-      "min_iris_version": "0.0.7",
-      "api_version": "0.1.0",
-      "permissions_hint": ["media_source", "media_enhance", "net_http", "secrets", "ui_sidebar"]
+      "min_iris_version": "0.0.43",
+      "api_version": "0.0.3",
+      "permissions_hint": [
+        "read_state",
+        "media_source",
+        "media_enhance",
+        "secrets",
+        "notifications",
+        "ui_sidebar",
+        "ui_status",
+        "ui_modal",
+        "net_http"
+      ]
     },
     {
       "id": "community.slate",
-      "name": "Slate 极简主题",
-      "name_en": "Slate Minimal Theme",
-      "summary": "纯声明式深石板配色主题、极简悬浮播控预设与统一几何 SVG 图标包，不执行 Guest 代码。",
-      "summary_en": "Declarative dark slate visual theme, minimal floating player preset, and crisp geometric static SVG icon pack, zero Guest code.",
+      "name": "Slate 极简",
+      "name_en": "Slate Minimal",
+      "summary": "冷灰配色、直角控件的极简深色主题，建议搭配悬浮沉浸（Floating）布局。灵感来自 Zed 编辑器，非官方项目。",
+      "summary_en": "Minimal dark theme with cool gray tones and sharp corners, paired with Floating chrome. Inspired by Zed; unofficial.",
       "kind": "theme",
       "github_spec": "iris-plugins/iris-plugin-slate",
-      "author": "Iris Community",
-      "tags": ["theme", "preset", "minimal", "declarative"],
+      "author": "Alpenl",
+      "tags": [
+        "theme",
+        "dark",
+        "minimal",
+        "floating"
+      ],
       "homepage": "https://github.com/iris-plugins/iris-plugin-slate",
-      "min_iris_version": "0.0.7",
-      "api_version": "0.1.0",
-      "permissions_hint": ["ui_theme"]
+      "min_iris_version": "0.0.43",
+      "api_version": "0.0.3",
+      "permissions_hint": [
+        "ui_theme"
+      ]
     }
   ]
 }
